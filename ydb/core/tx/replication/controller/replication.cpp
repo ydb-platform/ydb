@@ -278,10 +278,17 @@ class TReplication::TImpl: public TLagProvider {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
         THashSet<ui64> linked;
+        const bool adopting = SchemaSync.InitialRoundDone && !SchemaSync.SourceDatabaseIdentity
+            && SchemaSync.SourceRootIdentities.empty();
         for (const auto& [_, object] : SchemaSync.Objects) {
             linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+                auto& known = request.Known.back();
+                const auto* target = adopting && object.TargetId ? FindTarget(object.TargetId) : nullptr;
+                if (target && target->GetStreamState() == EStreamState::Ready) {
+                    known.StreamName = target->GetStreamName();
+                }
             }
         }
         for (const auto& [tid, target] : Targets) {

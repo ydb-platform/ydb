@@ -34,6 +34,7 @@ struct TSchemaRoundRequest {
         TString SrcPath;
         TString Identity;
         TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+        TString StreamName = {}; // set only before a first identity is adopted: the stream must be at the source
     };
 
     TVector<std::pair<TString, TString>> Roots; // src, dst

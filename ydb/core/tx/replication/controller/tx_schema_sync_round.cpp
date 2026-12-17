@@ -343,6 +343,10 @@ private:
             // Without a describe matching the listed creation step, the TxId match is cluster-local too.
             return TStringBuilder() << "Source identity not adopted: " << result.UndescribedFollowed << " could not be described";
         }
+        if (result.MissingStream) {
+            // The stream name is not cluster-local: an object without it is not the replicated one.
+            return TStringBuilder() << "Source identity not adopted: " << result.MissingStream;
+        }
         THashMap<TString, const TSeenObject*> seenByPath;
         for (const auto& seen : result.Objects) {
             seenByPath[seen.SrcPath] = &seen;

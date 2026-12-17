@@ -127,7 +127,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                 const TString ast(*explain.GetStats()->GetAst());
                 const auto* core = Broadcast ? "ScalarHashJoinCore" : (enabled ? "BlockHashJoinCore" : "GraceJoinCore");
                 UNIT_ASSERT_C(ast.Contains(core), ast);
-                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("RightAny"), !Broadcast || enabled, ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("RightAny"), !Broadcast || (enabled && !leftAny), ast);
                 UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("LeftAny"), !Broadcast && leftAny, ast);
 
                 // Key 2 occurs twice on each side. Both left rows must see the same right row.

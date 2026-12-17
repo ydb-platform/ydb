@@ -3320,7 +3320,7 @@ TExprBase DqBuildJoin(
         return node;
     }
 
-    if (!enableHashJoinAny && join.Flags() && !join.Flags().Cast().Empty()) {
+    if (!enableHashJoinAny && DqJoinHasAny(join)) {
         // GraceJoinCore consumes the original ANY flags. Never drop them on a block join.
         useBlockHashJoin = false;
         useScalarHashJoinForMap = false;

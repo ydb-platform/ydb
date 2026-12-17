@@ -34,6 +34,10 @@ NNodes::TExprBase DqBuildPhyJoin(const NNodes::TDqJoin& join, bool pushLeftStage
 
 NNodes::TDqJoin DqFlipJoin(const NNodes::TDqJoin& join, TStringBuf joinType, TExprContext& ctx);
 
+inline bool DqJoinHasAny(const NNodes::TDqJoin& join) {
+    return join.Flags() && !join.Flags().Cast().Empty();
+}
+
 bool DqCanUseScalarHashJoin(const NNodes::TDqJoin& join, TExprContext& ctx);
 
 NNodes::TExprBase DqBuildJoin(

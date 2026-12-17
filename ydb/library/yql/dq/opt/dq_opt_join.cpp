@@ -301,12 +301,12 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
         rightJoinKeyNames.emplace_back(rightColumnName);
     }
 
-    const bool needAnyJoinFallback = linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin
-        && (mode == EHashJoinMode::Off || mode == EHashJoinMode::Map);
-    // Only the broadcast input is complete on every task. Left ANY still needs global partitioning.
-    const bool scalarRightAny = needAnyJoinFallback && rightAny && callbacks.UseScalarHashJoinForAny
-        && !lStreaming && !rStreaming && (joinType == "Inner" || joinType.StartsWith("Left"))
+    // DqBuildPhyJoin either passes ANY to ScalarHashJoin or deduplicates the inputs itself.
+    const bool anyInMapJoin = callbacks.UseScalarHashJoinForAny && !lStreaming && !rStreaming
+        && (joinType == "Inner" || joinType.StartsWith("Left"))
         && (linkSettings.JoinAlgo == EJoinAlgoType::MapJoin || linkSettings.JoinAlgo == EJoinAlgoType::Undefined);
+    const bool needAnyJoinFallback = linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin
+        && (mode == EHashJoinMode::Off || mode == EHashJoinMode::Map) && !anyInMapJoin;
 
     if (needAnyJoinFallback && ((leftAny && lStreaming) || (rightAny && rStreaming))) {
         ctx.AddError(TIssue(ctx.GetPosition(joinTuple.Pos()), "Using ANY JOIN is not supported for streaming inputs"));
@@ -318,7 +318,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
         Build<TDqJoin>(ctx, joinTuple.Pos())
             .LeftInput(BuildDqJoinInput(ctx, joinTuple.Pos(), left->Input, leftJoinKeys, needAnyJoinFallback && leftAny))
             .LeftLabel(leftTableLabel)
-            .RightInput(BuildDqJoinInput(ctx, joinTuple.Pos(), right->Input, rightJoinKeys, needAnyJoinFallback && rightAny && !scalarRightAny))
+            .RightInput(BuildDqJoinInput(ctx, joinTuple.Pos(), right->Input, rightJoinKeys, needAnyJoinFallback && rightAny))
             .RightLabel(rightTableLabel)
             .JoinType(joinTuple.Type())
             .JoinKeys(joinKeysBuilder.Done())
@@ -387,12 +387,12 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
             .Add(std::move(shuffleRhsBy))
             .Build();
 
-    if ((needAnyJoinFallback && !scalarRightAny) || !(leftAny || rightAny || !linkSettings.JoinAlgoOptions.empty())) {
+    if (needAnyJoinFallback || !(leftAny || rightAny || !linkSettings.JoinAlgoOptions.empty())) {
         auto dqJoin = dqJoinBuilder.Done();
         return TJoinInputDesc(Nothing(), dqJoin, std::move(resultKeys), lStreaming ? lStreaming : rStreaming);
     } else {
         TVector<TCoAtom> flags;
-        if (leftAny && !needAnyJoinFallback) {
+        if (leftAny) {
             flags.emplace_back(ctx.NewAtom(joinTuple.Pos(), "LeftAny", TNodeFlags::Default));
         }
         if (rightAny) {
@@ -503,12 +503,10 @@ TVector<TCoNameValueTuple> BuildAnyJoinSettings(const TDqJoin& join, TExprContex
     TVector<TCoNameValueTuple> settings;
     if (const auto flags = join.Flags()) {
         for (const auto flag : flags.Cast()) {
-            if (flag.Value() == "LeftAny" || flag.Value() == "RightAny") {
-                settings.push_back(Build<TCoNameValueTuple>(ctx, join.Pos())
-                    .Name(flag)
-                    .Value<TCoAtom>().Build("true")
-                    .Done());
-            }
+            settings.push_back(Build<TCoNameValueTuple>(ctx, join.Pos())
+                .Name(flag)
+                .Value<TCoAtom>().Build("true")
+                .Done());
         }
     }
     return settings;
@@ -984,13 +982,13 @@ TExprBase DqBuildPhyJoin(const TDqJoin& join, bool pushLeftStage, TExprContext& 
 
     // Decide which operator can actually run before relying on it to deduplicate ANY keys.
     useScalarHashJoinForMap = useScalarHashJoinForMap && DqCanUseScalarHashJoin(join, ctx);
-    if (const auto flags = join.Flags(); flags && !flags.Cast().Empty()) {
+    if (DqJoinHasAny(join)) {
         bool leftAny = false, rightAny = false;
-        for (const auto flag : flags.Cast()) {
+        for (const auto flag : join.Flags().Cast()) {
             leftAny |= flag.Value() == "LeftAny";
             rightAny |= flag.Value() == "RightAny";
         }
-        // A flipped broadcast or an unsupported scalar layout may need the original fallback.
+        // ScalarHashJoin deduplicates only the broadcast side. Left ANY needs global partitioning.
         if (leftAny || (rightAny && !useScalarHashJoinForMap)) {
             const auto [leftKeys, rightKeys] = GetJoinKeys(join, ctx);
             return Build<TDqJoin>(ctx, join.Pos())
@@ -1950,8 +1948,7 @@ TExprBase DqBuildHashJoin(
     TString callableName = "GraceJoinCore";
     int shift = 2;
     bool selfJoin = false;
-    if (mode == EHashJoinMode::GraceAndSelf && leftIn.Stage().Ptr() == rightIn.Stage().Ptr()
-        && (!join.Flags() || join.Flags().Cast().Empty())) {
+    if (mode == EHashJoinMode::GraceAndSelf && leftIn.Stage().Ptr() == rightIn.Stage().Ptr() && !DqJoinHasAny(join)) {
         callableName = "GraceSelfJoinCore";
         shift = 1;
         selfJoin = true;

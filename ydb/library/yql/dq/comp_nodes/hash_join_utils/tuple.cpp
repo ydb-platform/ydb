@@ -1001,13 +1001,12 @@ TPackResult TTupleLayout::Flatten(TArrayRef<TPackResult> tuples) const {
 ui32 TTupleLayout::GetTupleVarSize(const ui8* inTuple) const {
     ui32 result = 0;
     for (const auto& col: VariableColumns) {
-        size_t size = ReadUnaligned<ui8>(inTuple + col.Offset);
+        ui32 size = ReadUnaligned<ui8>(inTuple + col.Offset);
         if (size == 255) { // overflow buffer used
             const auto prefixSize = col.DataSize - 1 - 2 * sizeof(ui32);
             const auto overflowSize = ReadUnaligned<ui32>(inTuple + col.Offset + 1 + 1 * sizeof(ui32));
             size = prefixSize + overflowSize;
         }
-        MKQL_ENSURE(size <= std::numeric_limits<ui32>::max() - result, "tuple variable data exceeds ui32 range");
         result += size;
     }
     return result;

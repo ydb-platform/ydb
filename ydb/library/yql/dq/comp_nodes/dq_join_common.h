@@ -4,7 +4,6 @@
 #include "dq_join_filters.h"
 #include "dq_mark_join.h"
 #include <algorithm>
-#include <memory>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -684,7 +683,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             return false;
         }
         if (!ProbeKeys_) {
-            ProbeKeys_ = std::make_unique<NJoinTable::TAnyJoinKeys>(Layouts_.Probe, /*copyKeys=*/true);
+            ProbeKeys_.emplace(Layouts_.Probe, /*copyKeys=*/true);
         }
         return !ProbeKeys_->Insert(row);
     }
@@ -1287,7 +1286,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
     const TSides<bool> Any_;
-    std::unique_ptr<NJoinTable::TAnyJoinKeys> ProbeKeys_;
+    std::optional<NJoinTable::TAnyJoinKeys> ProbeKeys_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
     std::optional<TMarkJoin<Settings>> Mark_;

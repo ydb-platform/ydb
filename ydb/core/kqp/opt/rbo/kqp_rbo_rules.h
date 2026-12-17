@@ -507,7 +507,7 @@ public:
 class TExpandViewIndexReadRule: public ISimplifiedRule {
 public:
     TExpandViewIndexReadRule()
-        : ISimplifiedRule("Expand view index read") {
+        : ISimplifiedRule("Expand view index read", ERuleProperties::RequireParents) {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;

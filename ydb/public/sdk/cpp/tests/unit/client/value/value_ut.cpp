@@ -565,6 +565,31 @@ TEST(YdbValue, ParseOptionalVariantWithNullPayload) {
     }
 }
 
+TEST(YdbValue, ParseWrappedVariantWhenFirstAlternativeIsAnotherVariant) {
+    Ydb::Type type;
+    auto* outer = type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_tuple_items();
+    auto* inner = outer->add_elements()->mutable_variant_type()->mutable_tuple_items();
+    inner->add_elements()->set_type_id(Ydb::Type::UINT32);
+    inner->add_elements()->set_type_id(Ydb::Type::UTF8);
+    outer->add_elements()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+    outer->add_elements()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+
+    // Index 2 does not exist in the inner variant. Index 1 exists but cannot hold NULL.
+    for (const auto index : {2u, 1u}) {
+        Ydb::Value value;
+        auto* variant = value.mutable_nested_value();
+        variant->set_variant_index(index);
+        variant->mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+        TValueParser parser(TValue(type, value));
+        parser.OpenOptional();
+        ASSERT_EQ(parser.GetVariantIndex(), index);
+        parser.OpenVariant();
+        ASSERT_FALSE(parser.GetOptionalUtf8().has_value());
+        parser.CloseVariant();
+        parser.CloseOptional();
+    }
+}
+
 TEST(YdbValue, RejectOptionalVariantWithoutAlternatives) {
     Ydb::Type type;
     type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_tuple_items();

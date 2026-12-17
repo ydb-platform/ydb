@@ -113,6 +113,18 @@ Ydb::Type& TType::GetProto()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+static const Ydb::Type* FindVariantAlternative(const Ydb::VariantType& variant, size_t index) {
+    if (variant.has_tuple_items()) {
+        const auto& tuple = variant.tuple_items();
+        return index < static_cast<size_t>(tuple.elements_size()) ? &tuple.elements(index) : nullptr;
+    }
+    if (variant.has_struct_items()) {
+        const auto& structure = variant.struct_items();
+        return index < static_cast<size_t>(structure.members_size()) ? &structure.members(index).type() : nullptr;
+    }
+    return nullptr;
+}
+
 class TTypeParser::TImpl {
 public:
     TImpl(const TType& type)
@@ -162,30 +174,13 @@ public:
         ForwardStep();
     }
 
-    void OpenVariant(int index) {
+    void OpenVariant(size_t index) {
         CheckKind(ETypeKind::Variant, "Open");
         const Ydb::VariantType& variantType = GetProto().variant_type();
-        const google::protobuf::Message* nextPtr = nullptr;
-        switch (variantType.type_case()) {
-            case Ydb::VariantType::kTupleItems: {
-                auto& tupleType = variantType.tuple_items();
-                if (index >= tupleType.elements_size()) {
-                    return FatalError("variant index is out of range");
-                }
-                nextPtr = &tupleType.elements(index);
-                break;
-            }
-            case Ydb::VariantType::kStructItems: {
-                auto& structType = variantType.struct_items();
-                if (index >= structType.members_size()) {
-                    return FatalError("variant index is out of range");
-                }
-                nextPtr = &structType.members(index).type();
-                break;
-            }
-            default: {
-                return FatalError("unknown variant type case");
-            }
+        const auto* nextPtr = FindVariantAlternative(variantType, index);
+        if (!nextPtr) {
+            return FatalError(variantType.type_case() == Ydb::VariantType::TYPE_NOT_SET
+                ? "unknown variant type case" : "variant index is out of range");
         }
         Path_.emplace_back(TProtoPosition{nextPtr, -1});
     }
@@ -1490,19 +1485,17 @@ private:
         }
 
         // Index zero is indistinguishable from an absent index in proto3.
-        // Prefer the compact form if the first alternative can account for
-        // the extra nesting (another variant or a nested optional null).
-        const auto& variant = type->variant_type();
-        if (variant.tuple_items().elements_size()) {
-            type = &variant.tuple_items().elements(0);
-        } else if (variant.struct_items().members_size()) {
-            type = &variant.struct_items().members(0).type();
-        } else {
-            return false;
+        // Prefer the compact form only if its alternatives can account for
+        // each nested index and, for a null payload, the terminal NULL.
+        while (value->has_nested_value()) {
+            type = FindVariantAlternative(type->variant_type(), value->variant_index());
+            if (!type) {
+                return false;
+            }
+            value = &value->nested_value();
+            type = SkipPresentOptionals(type, value);
         }
-        const auto* payload = &GetProto().nested_value();
-        type = SkipPresentOptionals(type, payload);
-        return type->has_variant_type() || type->has_optional_type();
+        return !value->has_null_flag_value() || type->has_optional_type() || type->has_null_type() || type->has_pg_type();
     }
 
     const TProtoPosition& GetPathBack() const {

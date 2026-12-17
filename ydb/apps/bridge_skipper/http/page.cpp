@@ -732,18 +732,39 @@ constexpr TStringBuf Javascript = R"js(
             text($('#review-status'),review.failure||'Relevant state changed. Refresh the plan before executing.')
         }
     }
+    const stateUrl=new URL('/api/state',location.href).href;
+    let stateTiming;
+    function recordStateTiming(entries){
+        for(const entry of entries){
+            if(entry.name===stateUrl&&entry.initiatorType==='fetch')stateTiming=entry;
+        }
+    }
+    // Observe new entries even after the resource timing buffer fills.
+    const stateTimingObserver=globalThis.PerformanceObserver?.supportedEntryTypes?.includes('resource')
+        ? new PerformanceObserver(list=>recordStateTiming(list.getEntries()))
+        : null;
+    stateTimingObserver?.observe({type:'resource'});
+
     async function readState(){
         if(readBusy){
             readAgain=true;
             return
         }readBusy=true;
+        stateTimingObserver?.takeRecords();
+        stateTiming=undefined;
         const seq=++readSequence, requestStarted=performance.now();
         try{
-            const r=await fetch('/api/state',{
+            const r=await fetch(stateUrl,{
                 cache:'no-store',headers:{'X-Skipper-Database-Revision':state.database_revision}
             });
             if(!r.ok)throw Error('State request failed ('+r.status+')');
-            apply(await r.json(),seq,requestStarted)
+            const next=await r.json();
+            if(stateTimingObserver)recordStateTiming(stateTimingObserver.takeRecords());
+            const sent=stateTiming?.requestStart;
+            const requestSent=!r.redirected&&r.url===stateUrl&&stateTiming?.startTime>=requestStarted
+                &&sent>0&&sent>=stateTiming.startTime&&sent<=stateTiming.responseEnd&&stateTiming.responseEnd>requestStarted
+                ? sent : requestStarted;
+            apply(next,seq,requestSent)
         }catch(e){
             text($('#controller-status'),'Connection unavailable: '+e.message)
         }finally{

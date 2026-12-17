@@ -1,5 +1,4 @@
 #pragma once
-#include "dq_any_join.h"
 #include "dq_hash_join_table.h"
 #include "dq_block_hash_join_settings.h"
 #include "dq_join_filters.h"
@@ -411,6 +410,75 @@ template <typename Source> class TInMemoryHashJoin {
     size_t BuildCursor_ = 0;
 };
 
+// Keeps the first row of each key of an ANY input. The rows are split into hash buckets that spill
+// like the build side of the join, then each bucket is read back and deduplicated on its own.
+template <TSpillerSettings Settings> class TAnyRows {
+  public:
+    TAnyRows(ISpiller::TPtr spiller, const NPackedTuple::TTupleLayout* layout)
+        : Spiller_(spiller)
+        , Layout_(layout)
+        , Input_(std::in_place, std::move(spiller), layout)
+    {}
+
+    FetchResult<TPackResult> FetchRow(auto& source, std::predicate auto lowMemory) {
+        while (Input_) {
+            if (Input_->SpillWhile(lowMemory) == ESpillResult::Spilling) {
+                return Yield{};
+            }
+            FetchResult<TPackResult> page = source.FetchRow();
+            switch (AsStatus(page)) {
+            case NYql::NUdf::EFetchStatus::Yield:
+                return Yield{};
+            case NYql::NUdf::EFetchStatus::Ok:
+                for (TSingleTuple row : GetPayload(page)) {
+                    Input_->AddRow(row);
+                }
+                break;
+            case NYql::NUdf::EFetchStatus::Finish:
+                Buckets_ = std::move(Input_->GetBuckets());
+                Input_.reset();
+                break;
+            }
+        }
+        for (; BucketIndex_ < std::ssize(Buckets_); ++BucketIndex_) {
+            TBucket& bucket = Buckets_[BucketIndex_];
+            if (Reads_.empty() && bucket.SpilledPages) {
+                for (ISpiller::TKey key : *bucket.SpilledPages) {
+                    Reads_.push_back(Spiller_->Extract(key));
+                }
+            }
+            if (!std::ranges::all_of(Reads_, [](const TFuturePage& read) { return read.IsReady(); })) {
+                return Yield{};
+            }
+            // Spilled pages are older than the ones left in memory.
+            TMKQLVector<TPackResult> pages;
+            for (TFuturePage& read : Reads_) {
+                std::optional<NYql::TChunkedBuffer> buffer = read.ExtractValueSync();
+                MKQL_ENSURE(buffer, "spilled ANY join page is lost");
+                pages.push_back(Parse(std::move(*buffer), Layout_));
+            }
+            Reads_.clear();
+            bucket.DetatchBuildingPage();
+            for (TPackResult& page : bucket.ReleaseInMemoryPages()) {
+                pages.push_back(std::move(page));
+            }
+            if (!pages.empty()) {
+                ++BucketIndex_;
+                return One<TPackResult>{NJoinTable::FlattenAny(Layout_, pages)};
+            }
+        }
+        return Finish{};
+    }
+
+  private:
+    ISpiller::TPtr Spiller_;
+    const NPackedTuple::TTupleLayout* Layout_;
+    std::optional<TBucketsSpiller<Settings>> Input_;
+    TBuckets Buckets_;
+    int BucketIndex_ = 0;
+    TMKQLVector<TFuturePage> Reads_;
+};
+
 constexpr size_t PrefetchBatchRows = 32;
 
 template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class THybridHashJoin {
@@ -676,16 +744,16 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         return Layouts_.Build->Flatten(tuples);
     }
 
-    FetchResult<TPackResult> FetchInput(Source& source, ESide side) {
+    FetchResult<TPackResult> FetchInput(Source& source, ESide side, std::predicate auto lowMemory) {
         if (!Any_.SelectSide(side)) {
             return source.FetchRow();
         }
-        if (!Distinct_) {
-            Distinct_.emplace(Spiller_, Layouts_.SelectSide(side));
+        if (!AnyRows_) {
+            AnyRows_.emplace(Spiller_, Layouts_.SelectSide(side));
         }
-        auto result = Distinct_->FetchRow(source);
+        auto result = AnyRows_->FetchRow(source, lowMemory);
         if (std::holds_alternative<NMiniKQL::Finish>(result)) {
-            Distinct_.reset();
+            AnyRows_.reset();
         }
         return result;
     }
@@ -815,7 +883,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         } else if (auto* s = std::get_if<FetchingBuild>(&State_)) {
             FetchingBuild& state = *s;
             if (!state.Pack.has_value()) {
-                FetchResult<TPackResult> var = FetchInput(state.Build, ESide::Build);
+                FetchResult<TPackResult> var = FetchInput(state.Build, ESide::Build, notEnoughMemory);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
@@ -895,7 +963,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         } else if (auto* s = std::get_if<Probing>(&State_)) {
             Probing& state = *s;
             if (!state.FetchedPack.has_value()) {
-                FetchResult<TPackResult> var = FetchInput(state.Probe, ESide::Probe);
+                FetchResult<TPackResult> var = FetchInput(state.Probe, ESide::Probe, notEnoughMemory);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
@@ -1282,7 +1350,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
     const TSides<bool> Any_;
-    std::optional<TAnyJoin<Settings>> Distinct_;
+    std::optional<TAnyRows<Settings>> AnyRows_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
     std::optional<TMarkJoin<Settings>> Mark_;

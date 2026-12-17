@@ -3439,8 +3439,9 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         td.JoinMemoryConstraint = 1_MB;
         td.ExpectsSpilling = true;
         // A single build row cannot trigger regular join spilling. Every other
-        // key is unmatched and appears twice, with a different payload.
-        constexpr ui64 keyCount = 8192;
+        // key is unmatched and appears twice, with a different payload. The probe
+        // side has to fill whole spilling pages in every bucket.
+        constexpr ui64 keyCount = 1 << 17;
         TVector<ui64> keys, values;
         for (ui64 i = 0; i < 2 * keyCount; ++i) {
             keys.push_back(i % keyCount);
@@ -3487,37 +3488,18 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     };
 
-    Y_UNIT_TEST(TestAnyJoinIndexGrowth) {
+    Y_UNIT_TEST(TestAnyRowsSpillCollidingKeys) {
         TScopedAlloc alloc(__LOCATION__);
         TAnyJoinTestSource source;
-        // Cross the old 16,384-key resize (a single 4 MiB allocation), then
-        // look up every key while the last bucket split round is incomplete.
-        constexpr ui32 count = 16385;
-        source.AddKeys(count);
-        source.AddKeys(count);
-        alloc.SetLimit(alloc.GetAllocated() + 1);
-        alloc.Ref().SetIncreaseMemoryLimitCallback([&alloc](ui64 limit, ui64 required) {
-            alloc.SetLimit(std::min<ui64>(required, limit + 1_MB));
-        });
-        NJoinPackedTuples::TAnyJoin<TestStorageSettings> distinct(nullptr, source.Layout.Get());
-        auto first = distinct.FetchRow(source);
-        UNIT_ASSERT_VALUES_EQUAL(GetPayload(first).NTuples, count);
-        UNIT_ASSERT(std::holds_alternative<Finish>(distinct.FetchRow(source)));
-    }
-
-    Y_UNIT_TEST(TestAnyJoinSpillsPreviouslyEmittedKeys) {
-        TScopedAlloc alloc(__LOCATION__);
-        TAnyJoinTestSource source;
-        // Force repeated splits of the same bucket, including hash collisions.
+        // All rows land in one bucket, which spills, and their hashes collide.
         source.AddKeys(32, /*collide=*/true);
         source.AddKeys(64, /*collide=*/true);
         auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
         constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
-        NJoinPackedTuples::TAnyJoin<settings> distinct(spiller, source.Layout.Get());
+        NJoinPackedTuples::TAnyRows<settings> distinct(spiller, source.Layout.Get());
         TVector<ui64> result;
-        alloc.Ref().ForcefullySetMemoryYellowZone(false);
         for (;;) {
-            auto page = distinct.FetchRow(source);
+            auto page = distinct.FetchRow(source, [] { return true; });
             if (std::holds_alternative<Finish>(page)) {
                 break;
             }
@@ -3528,7 +3510,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             for (auto row : GetPayload(page)) {
                 result.push_back(ReadUnaligned<ui64>(row.PackedData + source.Layout->KeyColumnsOffset));
             }
-            alloc.Ref().ForcefullySetMemoryYellowZone(true);
         }
         UNIT_ASSERT_GT(spiller->TotalPuts(), 0u);
         UNIT_ASSERT_LE(spiller->MaxPendingPuts(), 2u);

@@ -11,6 +11,9 @@ using TSizedTuple = std::span<const NYql::NUdf::TUnboxedValue>;
 
 bool NeedToTrackUnusedRightTuples(EJoinKind kind);
 
+// Keeps the first row of each key. Rows with keys that never match, such as NULL keys, are all kept.
+TPackResult FlattenAny(const NPackedTuple::TTupleLayout* layout, TArrayRef<TPackResult> pages);
+
 bool NeedToTrackUnusedLeftTuples(EJoinKind kind);
 
 class TStdJoinTable {

@@ -880,7 +880,6 @@ void TTupleLayout::TupleDeepCopy(
             auto overflowOffset = ReadUnaligned<ui32>(inTuple + col.Offset + 1 + 0 * sizeof(ui32));
             auto overflowSize   = ReadUnaligned<ui32>(inTuple + col.Offset + 1 + 1 * sizeof(ui32));
             std::memcpy(outOverflow, inOverflow + overflowOffset, overflowSize);
-            outOverflow += overflowSize;
             MKQL_ENSURE(outOverflowSize <= std::numeric_limits<ui32>::max(),
                         "overflow offset exceeds ui32 range");
             WriteUnaligned<ui32>(outTuple + col.Offset + 1 + 0 * sizeof(ui32), outOverflowSize);

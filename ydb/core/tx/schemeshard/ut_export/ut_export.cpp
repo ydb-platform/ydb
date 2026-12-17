@@ -2071,6 +2071,145 @@ namespace {
             env.TestWaitNotification(Runtime(), txId);
         }
 
+        void CheckItemProgress(bool reboot) {
+            Env(); // Init test env
+            ui64 txId = 100;
+            Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+            Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+            TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
+                return ev->Get()->Request.GetKey() == "/data_01.csv";
+            });
+
+            TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
+            )");
+            Env().TestWaitNotification(Runtime(), txId);
+
+            WriteRow(Runtime(), ++txId, "/MyRoot/Table", 0, 1, "v1");
+            Env().TestWaitNotification(Runtime(), txId);
+            WriteRow(Runtime(), ++txId, "/MyRoot/Table", 1, 100, "v100");
+            Env().TestWaitNotification(Runtime(), txId);
+
+            ui64 partition00 = 0;
+            ui32 partition00Reports = 0;
+            THolder<IEventHandle> duplicate;
+            THashSet<ui64> reported;
+            NYql::NDigest::TState expected(NYql::NDigest::EAlgorithm::CityHash64);
+            TTestBasicRuntime& runtime = Runtime();
+            auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                const auto& digest = record.GetOpResult().GetDataDigest();
+                if (digest.empty()) {
+                    return;
+                }
+                UNIT_ASSERT(record.GetOpResult().GetSuccess());
+                if (reported.insert(record.GetOrigin()).second) {
+                    expected.Merge(NYql::NDigest::TState::Deserialize(digest));
+                }
+                if (!partition00) {
+                    partition00 = record.GetOrigin();
+                    auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
+                    notification->Record = record;
+                    notification->Record.SetGeneration(record.GetGeneration() + 1);
+                    duplicate = MakeHolder<IEventHandle>(
+                        ev->GetRecipientRewrite(), ev->Sender, notification.Release());
+                }
+                if (record.GetOrigin() == partition00) {
+                    ++partition00Reports;
+                }
+            });
+
+            TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                  endpoint: "localhost:%d"
+                  scheme: HTTP
+                  items {
+                    source_path: "/MyRoot/Table"
+                    destination_prefix: ""
+                  }
+                }
+            )", S3Port()));
+
+            Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
+
+            // S3 uses real I/O, so wait for its completion before polling in simulated time.
+            Runtime().WaitFor("backup completion from partition 00", [&] {
+                return partition00 != 0;
+            });
+
+            bool found = false;
+            for (int attempt = 0; attempt < 100 && !found; ++attempt) {
+                Runtime().SimulateSleep(TDuration::MilliSeconds(100));
+                const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
+                const auto& item = desc.GetResponse().GetEntry().GetItemsProgress(0);
+                if (item.parts_completed() > 0) {
+                    found = true;
+                    UNIT_ASSERT_VALUES_EQUAL(item.parts_total(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 1);
+                    UNIT_ASSERT(item.has_start_time());
+                }
+            }
+            UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
+
+            CheckNoSuchS3Files({ "/data_complete.json", "/export_complete.json" });
+            const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+            UNIT_ASSERT(!metadata.GetTableChecksum());
+            UNIT_ASSERT(metadata.IsTableChecksumEnabled());
+            const TString checksumKey = TStringBuilder() << '/' << NBackup::TableChecksumFileName;
+
+            UNIT_ASSERT(duplicate);
+            Runtime().Send(duplicate.Release(), 0, true);
+            Runtime().WaitFor("duplicate partition 00 completion", [&] {
+                return partition00Reports >= 2;
+            });
+            if (reboot) {
+                const auto reportsBeforeReboot = partition00Reports;
+                Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+                RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+                Runtime().WaitFor("partition 00 completion replay", [&] {
+                    return partition00Reports > reportsBeforeReboot;
+                });
+            }
+
+            TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockMetadata(
+                Runtime(),
+                [&](auto&& ev) {
+                    return ev->Get()->Request.GetKey() == checksumKey;
+                });
+            blockPartition01.Stop();
+            blockPartition01.Unblock();
+            Runtime().WaitFor("metadata publication", [&] {
+                return !blockMetadata.empty();
+            });
+            CheckNoSuchS3Files({
+                checksumKey,
+                TString("/data_complete.json"),
+                TString("/export_complete.json"),
+            });
+            if (reboot) {
+                RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+                Runtime().WaitFor("metadata publication replay", [&] {
+                    return blockMetadata.size() >= 2;
+                });
+            }
+            blockMetadata.Stop().Unblock();
+
+            Env().TestWaitNotification(Runtime(), txId);
+
+            const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
+            const auto entry = desc.GetResponse().GetEntry();
+
+            UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
+            const auto checksum = NBackup::ParseTableChecksumFile(GetS3FileContent(checksumKey));
+            UNIT_ASSERT_VALUES_EQUAL(checksum.Count, 2);
+            UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
+        }
+
     protected:
         TS3Mock::TSettings& S3Settings() {
             if (!S3ServerSettings) {
@@ -3606,143 +3745,13 @@ partitioning_settings {
         UNIT_ASSERT_STRINGS_EQUAL(expected.DebugString(), afterForget.DebugString());
     }
 
-    Y_UNIT_TEST_TWIN(CheckItemProgress, Reboot) {
-        Env(); // Init test env
-        ui64 txId = 100;
-        Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
-        TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockPartition01(Runtime(), [](auto&& ev) {
-            return ev->Get()->Request.GetKey() == "/data_01.csv";
-        });
-
-        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
-        )");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        WriteRow(Runtime(), ++txId, "/MyRoot/Table", 0, 1, "v1");
-        Env().TestWaitNotification(Runtime(), txId);
-        WriteRow(Runtime(), ++txId, "/MyRoot/Table", 1, 100, "v100");
-        Env().TestWaitNotification(Runtime(), txId);
-
-        ui64 partition00 = 0;
-        ui32 partition00Reports = 0;
-        THolder<IEventHandle> duplicate;
-        THashSet<ui64> reported;
-        NYql::NDigest::TState expected(NYql::NDigest::EAlgorithm::CityHash64);
-        TTestBasicRuntime& runtime = Runtime();
-        auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
-            const auto& record = ev->Get()->Record;
-            const auto& digest = record.GetOpResult().GetDataDigest();
-            if (digest.empty()) {
-                return;
-            }
-            UNIT_ASSERT(record.GetOpResult().GetSuccess());
-            if (reported.insert(record.GetOrigin()).second) {
-                expected.Merge(NYql::NDigest::TState::Deserialize(digest));
-            }
-            if (!partition00) {
-                partition00 = record.GetOrigin();
-                auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
-                notification->Record = record;
-                notification->Record.SetGeneration(record.GetGeneration() + 1);
-                duplicate = MakeHolder<IEventHandle>(
-                    ev->GetRecipientRewrite(), ev->Sender, notification.Release());
-            }
-            if (record.GetOrigin() == partition00) {
-                ++partition00Reports;
-            }
-        });
-
-        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port()));
-
-        Runtime().WaitFor("put object request from 01 partition", [&]{ return blockPartition01.size() >= 1; });
-
-        // S3 uses real I/O, so wait for its completion before polling in simulated time.
-        Runtime().WaitFor("backup completion from partition 00", [&] {
-            return partition00 != 0;
-        });
-
-        bool found = false;
-        for (int attempt = 0; attempt < 100 && !found; ++attempt) {
-            Runtime().SimulateSleep(TDuration::MilliSeconds(100));
-            const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
-            const auto& item = desc.GetResponse().GetEntry().GetItemsProgress(0);
-            if (item.parts_completed() > 0) {
-                found = true;
-                UNIT_ASSERT_VALUES_EQUAL(item.parts_total(), 2);
-                UNIT_ASSERT_VALUES_EQUAL(item.parts_completed(), 1);
-                UNIT_ASSERT(item.has_start_time());
-            }
-        }
-        UNIT_ASSERT_C(found, "partition 00 export didn't complete in time");
-
-        CheckNoSuchS3Files({ "/data_complete.json", "/export_complete.json" });
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        UNIT_ASSERT(!metadata.GetTableChecksum());
-        UNIT_ASSERT(metadata.IsTableChecksumEnabled());
-        const TString checksumKey = TStringBuilder() << '/' << NBackup::TableChecksumFileName;
-
-        UNIT_ASSERT(duplicate);
-        Runtime().Send(duplicate.Release(), 0, true);
-        Runtime().WaitFor("duplicate partition 00 completion", [&] {
-            return partition00Reports >= 2;
-        });
-        if constexpr (Reboot) {
-            const auto reportsBeforeReboot = partition00Reports;
-            Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
-            RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
-            Runtime().WaitFor("partition 00 completion replay", [&] {
-                return partition00Reports > reportsBeforeReboot;
-            });
-        }
-
-        TBlockEvents<NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest> blockMetadata(
-            Runtime(),
-            [&](auto&& ev) {
-                return ev->Get()->Request.GetKey() == checksumKey;
-            });
-        blockPartition01.Stop();
-        blockPartition01.Unblock();
-        Runtime().WaitFor("metadata publication", [&] {
-            return !blockMetadata.empty();
-        });
-        CheckNoSuchS3Files({
-            checksumKey,
-            TString("/data_complete.json"),
-            TString("/export_complete.json"),
-        });
-        if constexpr (Reboot) {
-            RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
-            Runtime().WaitFor("metadata publication replay", [&] {
-                return blockMetadata.size() >= 2;
-            });
-        }
-        blockMetadata.Stop().Unblock();
-
-        Env().TestWaitNotification(Runtime(), txId);
-
-        const auto desc = TestGetExport(Runtime(), txId, "/MyRoot");
-        const auto entry = desc.GetResponse().GetEntry();
-
-        UNIT_ASSERT_VALUES_EQUAL(entry.ItemsProgressSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
-        const auto checksum = NBackup::ParseTableChecksumFile(GetS3FileContent(checksumKey));
-        UNIT_ASSERT_VALUES_EQUAL(checksum.Count, 2);
-        UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
+    Y_UNIT_TEST_FLAG(CheckItemProgress, Reboot) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.CheckItemProgress(Reboot);
     }
 
     Y_UNIT_TEST(ShouldRestartOnScanErrors) {

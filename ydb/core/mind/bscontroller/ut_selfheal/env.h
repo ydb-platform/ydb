@@ -206,14 +206,11 @@ struct TEnvironmentSetup {
     }
 
     void WaitForNodeWardensToConnect() {
-        std::vector<TActorId> edges;
-        for (ui32 nodeId : Runtime->GetNodes()) {
+        // Wardens can reconnect in any order. Only the edge being waited on can receive a reply.
+        for (const ui32 nodeId : Runtime->GetNodes()) {
             const TActorId wardenId = MakeBlobStorageNodeWardenID(nodeId);
             const TActorId edge = Runtime->AllocateEdgeActor(nodeId);
             Runtime->Send(new IEventHandle(wardenId, edge, new TEvCheckState(EState::CONNECTED)), nodeId);
-            edges.push_back(edge);
-        }
-        for (TActorId edge : edges) {
             WaitForEdgeActorEvent<TEvDone>(edge);
         }
         Ctest << "All node wardens are connected to BSC" << Endl;

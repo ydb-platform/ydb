@@ -57,6 +57,8 @@ class TMemoryChanges: public TSimpleRefCount<TMemoryChanges> {
     using TTxState = std::pair<TOperationId, THolder<TTxState>>;
     TStack<TTxState> TxStates;
 
+    TStack<std::pair<TTxId*, TTxId>> ExportItemWaitTxIds;
+
     using TReplicationSourceCleanupState = std::pair<TOperationId, NKikimrReplication::ESourceCleanupPolicy>;
     TStack<TReplicationSourceCleanupState> ReplicationSourceCleanups;
 
@@ -108,6 +110,10 @@ public:
     ~TMemoryChanges() = default;
 
     void GrabNewTxState(TSchemeShard* ss, const TOperationId& op);
+    void GrabExportItemWaitTxId(TTxId& waitTxId) {
+        ExportItemWaitTxIds.emplace(&waitTxId, waitTxId);
+    }
+
     void GrabReplicationSourceCleanup(TSchemeShard* ss, const TOperationId& op);
 
     void GrabNewPath(TSchemeShard* ss, const TPathId& pathId);

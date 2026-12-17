@@ -110,6 +110,17 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
         ss->PersistTxState(db, opId);
     }
 
+    for (const auto& pathId : BackupSettings) {
+        const auto* table = ss->Tables.FindPtr(pathId);
+        const auto& settings = table ? (*table)->BackupSettings
+            : ss->ColumnTables.GetVerified(pathId)->BackupSettings;
+        ss->PersistBackupSettings(db, pathId, settings);
+    }
+
+
+    for (const auto& [exportId, itemIdx] : ExportItems) {
+        ss->PersistExportItemState(db, *ss->Exports.at(exportId), itemIdx);
+    }
 
     for (const auto& pId : AlterSubDomains) {
         auto subdomainInfo = ss->SubDomains.at(pId);
@@ -173,6 +184,13 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
 
     for (const auto& pId : TestShardSets) {
         ss->PersistTestShardSet(db, pId);
+    }
+
+    for (const auto& pathId : TableSchemeSnapshots) {
+        const auto* table = ss->Tables.FindPtr(pathId);
+        const auto& settings = table ? (*table)->BackupSettings
+            : ss->ColumnTables.GetVerified(pathId)->BackupSettings;
+        ss->PersistTableSchemeSnapshot(db, pathId, settings);
     }
 }
 

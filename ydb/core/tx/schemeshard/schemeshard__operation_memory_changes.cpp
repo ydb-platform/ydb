@@ -39,7 +39,7 @@ void TMemoryChanges::GrabNewTable(TSchemeShard* ss, const TPathId& pathId) {
 }
 
 void TMemoryChanges::GrabTable(TSchemeShard* ss, const TPathId& pathId) {
-    Grab<TTableInfo>(pathId, ss->Tables, Tables);
+    Tables.emplace(pathId, TTableInfo::DeepCopy(*ss->Tables.at(pathId)));
 }
 
 void TMemoryChanges::GrabNewColumnTable(TSchemeShard* ss, const TPathId& pathId) {
@@ -230,6 +230,12 @@ void TMemoryChanges::GrabTestShardSet(TSchemeShard* ss, const TPathId& pathId) {
 }
 
 void TMemoryChanges::UnDo(TSchemeShard* ss) {
+    while (!ExportItemWaitTxIds.empty()) {
+        auto [waitTxId, previous] = ExportItemWaitTxIds.top();
+        ExportItemWaitTxIds.pop();
+        *waitTxId = previous;
+    }
+
     // be aware of the order of grab & undo ops
     // stack is the best way to manage it right
 
@@ -339,6 +345,7 @@ void TMemoryChanges::UnDo(TSchemeShard* ss) {
         if (!elem) {
             // The path counters have already been restored above.
             if (auto* txState = ss->TxInFlight.FindPtr(id)) {
+                ss->TabletCounters->Simple()[TxTypeInFlightCounter(txState->TxType)].Sub(1);
                 txState->DisarmPathRefs();
             }
             ss->TxInFlight.erase(id);

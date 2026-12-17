@@ -1,5 +1,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
+#include <ydb/core/tx/schemeshard/schemeshard_table_scheme_snapshot.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
 #include <ydb/core/base/subdomain.h>
@@ -359,6 +360,7 @@ public:
 
         const auto acceptExisted = !Transaction.GetFailOnExist();
         const auto& opDescr = Transaction.GetCreateColumnTable();
+        const bool captureTableSchemeSnapshot = Transaction.GetCaptureTableSchemeSnapshot();
 
         const TString& parentPath = Transaction.GetWorkingDir();
         const TString& srcPathStr = opDescr.GetCopyFromTable();
@@ -404,6 +406,12 @@ public:
                 result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
+        }
+
+        const auto srcTable = context.SS->ColumnTables.GetVerified(srcPath.Base()->PathId);
+        if (!srcTable->IsStandalone()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Backup requires a standalone column table");
+            return result;
         }
 
         TPath parent = TPath::Resolve(parentPath, context.SS);
@@ -513,6 +521,14 @@ public:
             return result;
         }
 
+        NKikimrSchemeOp::TBackupTask tableSchemeSnapshot;
+        if (captureTableSchemeSnapshot && !MakeTableSchemeSnapshot(
+                context.SS, context.Ctx, srcPath.Base()->PathId, tableSchemeSnapshot, errStr))
+        {
+            result->SetError(NKikimrScheme::StatusSchemeError, errStr);
+            return result;
+        }
+
         auto guard = context.DbGuard();
         TPathId allocatedPathId = context.SS->AllocatePathId();
         context.MemChanges.GrabNewPath(context.SS, allocatedPathId);
@@ -553,7 +569,6 @@ public:
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxReadOnlyCopyColumnTable, dstPath.Base()->PathId, srcPath.Base()->PathId);
         txState.State = TTxState::ConfigureParts;
 
-        const auto srcTable = context.SS->ColumnTables.GetVerified(srcPath.Base()->PathId);
         {
             auto tableInfo = context.SS->ColumnTables.BuildNew(
                 dstPath.Base()->PathId,
@@ -561,7 +576,13 @@ public:
             tableInfo->AlterVersion += 1;
             tableInfo->IsReadOnly = true;
             tableInfo->Stats = {};
+            if (captureTableSchemeSnapshot) {
+                tableInfo->BackupSettings.Swap(&tableSchemeSnapshot);
+            }
             context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
+        }
+        if (captureTableSchemeSnapshot) {
+            context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
         }
         context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "copy table info");
 
@@ -589,6 +610,9 @@ public:
     }
 
     void AbortPropose(TProposeContext& context) override {
+        if (context.SS->FindTx(OperationId)) {
+            context.SS->TabletCounters->Simple()[COUNTER_COLUMN_TABLE_COUNT].Sub(1);
+        }
         YDB_LOG_NOTICE_CTX(context.Ctx, "");
     }
 

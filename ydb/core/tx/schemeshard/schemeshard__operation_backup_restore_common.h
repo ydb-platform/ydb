@@ -638,7 +638,11 @@ public:
         SetState(state);
     }
 
-    void PrepareChanges(TPathElement::TPtr path, TOperationContext& context) {
+    void PrepareChanges(TPathElement::TPtr path, TProposeContext& context) {
+        if (TxType == TTxState::TxBackup) {
+            context.MemChanges.GrabPath(context.SS, path->PathId);
+            context.MemChanges.GrabNewTxState(context.SS, OperationId);
+        }
         if (path->IsColumnTable()) {
             PrepareColumnTableChanges(path, context);
         } else {
@@ -646,7 +650,17 @@ public:
         }
     }
 
-    void PrepareColumnTableChanges(TPathElement::TPtr path, TOperationContext& context) {
+    void PersistProposal(const TPathId& pathId, TProposeContext& context) {
+        if (TxType == TTxState::TxBackup) {
+            context.DbChanges.PersistTxState(OperationId);
+        } else {
+            NIceDb::TNiceDb db(context.GetDB());
+            context.SS->PersistTxState(db, OperationId);
+        }
+        TKind::PersistTask(pathId, Transaction, context);
+    }
+
+    void PrepareColumnTableChanges(TPathElement::TPtr path, TProposeContext& context) {
         Y_ABORT_UNLESS(context.SS->ColumnTables.contains(path->PathId));
         auto table = context.SS->ColumnTables.at(path->PathId);
 
@@ -661,16 +675,13 @@ public:
             txState.Shards.emplace_back(shardIdx, ETabletType::ColumnShard, TTxState::ConfigureParts);
         }
 
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistTxState(db, OperationId);
-
-        TKind::PersistTask(path->PathId, Transaction, context);
+        PersistProposal(path->PathId, context);
 
         txState.State = TTxState::CreateParts;
         context.OnComplete.ActivateTx(OperationId);
     }
 
-    void PrepareTableChanges(TPathElement::TPtr path, TOperationContext& context) {
+    void PrepareTableChanges(TPathElement::TPtr path, TProposeContext& context) {
         Y_ABORT_UNLESS(context.SS->Tables.contains(path->PathId));
         const TTableInfo::TPtr& table = context.SS->Tables.at(path->PathId);
 
@@ -684,10 +695,7 @@ public:
             txState.Shards.emplace_back(shard->ShardIdx, ETabletType::DataShard, TTxState::ConfigureParts);
         }
 
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistTxState(db, OperationId);
-
-        TKind::PersistTask(path->PathId, Transaction, context);
+        PersistProposal(path->PathId, context);
 
         for (auto splitTx: table->GetSplitOpsInFlight()) {
             context.OnComplete.Dependence(splitTx.GetTxId(), OperationId.GetTxId());
@@ -789,6 +797,12 @@ public:
             }
         }
 
+        if (TxType == TTxState::TxBackup && path->IsColumnTable()
+            && !context.SS->ColumnTables.GetVerified(path.Base()->PathId)->IsStandalone()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Backup requires a standalone column table");
+            return result;
+        }
+
         if (TxType == TTxState::TxBackup && !CheckChecksumBackupProposal(path, internal, *result, context)) {
             return result;
         }
@@ -823,7 +837,7 @@ public:
     }
 
     void AbortPropose(TProposeContext&) override {
-        Y_ABORT("no AbortPropose for TBackupRestoreOperationBase");
+        Y_ABORT_UNLESS(TxType == TTxState::TxBackup, "no AbortPropose for restore");
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {

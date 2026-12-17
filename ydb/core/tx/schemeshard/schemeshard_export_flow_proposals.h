@@ -55,6 +55,8 @@ TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,
     NKikimrSchemeOp::TBackupTask& task);
+TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& exportInfo);
+
 TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 
 // IV of a separate index impl-table export item

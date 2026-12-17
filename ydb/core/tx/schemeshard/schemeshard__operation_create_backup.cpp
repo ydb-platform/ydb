@@ -386,44 +386,25 @@ struct TBackup {
         context.SS->PersistCompletedBackup(db, opId.GetTxId(), txState, backupInfo);
     }
 
-    static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
+    static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TProposeContext& context) {
         const TPath path = TPath::Init(pathId, context.SS);
         if (path->IsColumnTable()) {
-            return PersistColumnTableTask(pathId, tx, context);
+            context.MemChanges.GrabColumnTable(context.SS, pathId);
+            context.SS->ColumnTables.GetVerified(pathId).GetPtr()->BackupSettings = tx.GetBackup();
         } else {
-            return PersistTableTask(pathId, tx, context);
+            context.MemChanges.GrabTable(context.SS, pathId);
+            context.SS->Tables.at(pathId)->BackupSettings = tx.GetBackup();
         }
-    }
-
-    static void PersistColumnTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
-        auto table = context.SS->ColumnTables.at(pathId);
-
-        table.GetPtr()->BackupSettings = tx.GetBackup();
-
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistBackupSettings(db, pathId, tx.GetBackup());
-        if (tx.GetBackup().HasS3Settings()) {
-            PersistExportBackupTxId(pathId, tx, context, db);
+        context.DbChanges.PersistBackupSettings(pathId);
+        if (!path->IsColumnTable() || tx.GetBackup().HasS3Settings()) {
+            PersistExportBackupTxId(pathId, tx, context);
         }
-    }
-
-    static void PersistTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        Y_ABORT_UNLESS(context.SS->Tables.contains(pathId));
-        TTableInfo::TPtr table = context.SS->Tables.at(pathId);
-
-        table->BackupSettings = tx.GetBackup();
-
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistBackupSettings(db, pathId, table->BackupSettings);
-        PersistExportBackupTxId(pathId, tx, context, db);
     }
 
     static void PersistExportBackupTxId(
         const TPathId& pathId,
         const TTxTransaction& tx,
-        TOperationContext& context,
-        NIceDb::TNiceDb& db)
+        TProposeContext& context)
     {
         const auto& backup = tx.GetBackup();
         if (!tx.GetInternal()
@@ -444,8 +425,9 @@ struct TBackup {
         if (item.WaitTxId != InvalidTxId) {
             return;
         }
+        context.MemChanges.GrabExportItemWaitTxId(item.WaitTxId);
         item.WaitTxId = backupTxId;
-        context.SS->PersistExportItemState(db, *info, itemIdx);
+        context.DbChanges.PersistExportItemState(info->Id, itemIdx);
     }
 
     static void PersistDone(const TPathId& pathId, TOperationContext& context) {

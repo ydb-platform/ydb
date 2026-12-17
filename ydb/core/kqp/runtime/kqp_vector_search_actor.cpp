@@ -104,7 +104,7 @@ namespace NKikimr {
                 // the process has provisioned a non-empty cache.
                 const auto& levelTableId = Settings.GetLevelTable().GetTableId();
                 LevelTablePathId = TPathId(levelTableId.GetOwnerId(), levelTableId.GetTableId());
-                UseLevelCache = LevelsCache && LevelsCache->MaxBytes() > 0;
+                UseLevelCache = LevelsCache && LevelsCache->IsEnabled();
 
                 MainKeyTypeInfos.reserve(Settings.MainTableKeyColumnsSize());
                 for (const auto& pk : Settings.GetMainTableKeyColumns()) {

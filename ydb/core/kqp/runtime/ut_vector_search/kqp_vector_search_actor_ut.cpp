@@ -130,7 +130,7 @@ namespace NKikimr::NKqp {
 
         TIntrusivePtr<TVectorIndexLevelsCache> MakeLevelsCache() {
             auto cache = MakeIntrusive<TVectorIndexLevelsCache>();
-            // UseLevelCache is off until the cache has a non-zero byte cap.
+            cache->SetEnabled(true);
             cache->SetMaxBytes(1 << 20);
             return cache;
         }
@@ -1125,7 +1125,7 @@ namespace NKikimr::NKqp {
 
             cache->Put(tableId, hugeKey, std::move(huge));
             UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
-            UNIT_ASSERT_VALUES_EQUAL(cache->HasRejectedEntry(), true);
+            UNIT_ASSERT_VALUES_EQUAL(cache->HasPut(), true);
 
             cache->SetMaxBytes(hugeBytes);
             cache->Put(tableId, hugeKey, CachedChildren({{10, hugeCentroid}}));

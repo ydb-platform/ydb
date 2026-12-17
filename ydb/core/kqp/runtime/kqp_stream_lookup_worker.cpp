@@ -133,7 +133,7 @@ public:
         const NMiniKQL::THolderFactory& holderFactory, TIntrusivePtr<TVectorIndexLevelsCache> vectorIndexLevelsCache)
         : TKqpStreamLookupWorker(std::move(settings), typeEnv, holderFactory)
         , VectorIndexLevelsCache(
-            IsVectorIndexLevelTable(Settings.TablePath) && vectorIndexLevelsCache && vectorIndexLevelsCache->MaxBytes() > 0
+            IsVectorIndexLevelTable(Settings.TablePath) && vectorIndexLevelsCache && vectorIndexLevelsCache->IsEnabled()
                 ? std::move(vectorIndexLevelsCache)
                 : nullptr)
     {

@@ -107,8 +107,9 @@ public:
         ui64 maxAllowedSizeBytes = RmConfig.GetKqpLevelCacheMaxSizeBytes();
         ui64 increaseBatchSize = RmConfig.GetKqpLevelCacheIncreaseBatchSizeBytes();
 
-        if ((maxCurrentSizeBytes == 0 || Cache_->HasPut()) &&
-            static_cast<ui64>(maxCurrentSizeBytes) < maxAllowedSizeBytes) {
+        Cache_->SetEnabled(maxAllowedSizeBytes > 0);
+
+        if (Cache_->HasPut() && static_cast<ui64>(maxCurrentSizeBytes) < maxAllowedSizeBytes) {
             ui64 maxIncrease = maxAllowedSizeBytes - static_cast<ui64>(maxCurrentSizeBytes);
             increaseBatchSize = increaseBatchSize < maxIncrease ? increaseBatchSize : maxIncrease;
             auto res = ResourceManager->AllocateResources(*Tx, 1, NRm::TKqpResourcesRequest{.Memory = increaseBatchSize});

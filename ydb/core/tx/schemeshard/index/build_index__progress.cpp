@@ -6187,10 +6187,6 @@ public:
 
         return true;
     }
-
-    void DoComplete(const TActorContext& ctx) override {
-        Y_UNUSED(ctx);
-    }
 };
 
 struct TSchemeShard::TIndexBuilder::TTxReplyAllocate: public TSchemeShard::TIndexBuilder::TTxReply {

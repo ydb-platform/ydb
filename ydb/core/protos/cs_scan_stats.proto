@@ -26,19 +26,14 @@ message TAssembleDetails {
 }
 
 message TReserveMemoryDetails {
-    enum EStage {
-        ACCESSORS = 0;
-        FILTER = 1;
-        FETCHING = 2;
-        MERGE = 3;
+    enum EMemType {
+        BLOB = 0;
+        RAW = 1;
+        RAW_SEQUENTIAL = 2;
     }
 
-    message TStageInfo {
-        EStage Stage = 1;
-        map<string, uint64> RequestedBytesByMemType = 2;
-    }
-
-    repeated TStageInfo RequestedBytes = 1;
+    // One entry per EMemType, indexed by its numeric value.
+    repeated uint64 RequestedBytesByMemType = 1;
 }
 
 message TPKFilterDetails {

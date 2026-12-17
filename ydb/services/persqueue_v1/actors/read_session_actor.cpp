@@ -13,6 +13,7 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
+#include <optional>
 #include <utility>
 
 namespace NKikimr::NGRpcProxy::V1 {
@@ -1146,10 +1147,18 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
                 SLIBigLatency.Inc();
             }
         }
+        std::optional<NPQ::TWriteModeError> firstWriteModeError;
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
-            if (const auto error = NPQ::GetWriteModeError(t.WriteMode)) {
-                CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
-                return;
+            if (auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                LOG_I("Skipping topic with restricted write mode",
+                    {"topic", t.TopicNameConverter->GetPrimaryPath()},
+                    {"reason", error->Reason});
+                if (!firstWriteModeError) {
+                    firstWriteModeError = std::move(error);
+                }
+                // Future ACL checks describe only topics admitted to this session.
+                TopicsList.Topics.erase(name);
+                continue;
             }
 
             auto internalName = t.TopicNameConverter->GetInternalName();
@@ -1201,6 +1210,10 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
                 return CloseSession(PersQueue::ErrorCode::BAD_REQUEST,
                     "cannot read from topics with different metering modes", ctx);
             }
+        }
+
+        if (Topics.empty() && firstWriteModeError) {
+            return CloseSession(ConvertOldCode(firstWriteModeError->Code), firstWriteModeError->Reason, ctx);
         }
 
         if (IsQuotaRequired()) {

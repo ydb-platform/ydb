@@ -186,6 +186,24 @@ namespace NKikimr::NPersQueueTests {
 
     Y_UNIT_TEST_SUITE(ReadSessionMultiTopic) {
 
+        Y_UNIT_TEST(SkipsTopicWithRestrictedWriteMode) {
+            for (const auto* mode : {"unavailable", "prohibited"}) {
+                TTopicSdkTestSetup setup = CreateTwoTopicsSetup();
+                Write(setup, TopicA, 0, "message from topic a");
+
+                TTopicClient client = setup.MakeClient();
+                auto result = client.AlterTopic(TopicB, TAlterTopicSettings().BeginAlterAttributes()
+                    .Alter("_write_mode", mode).EndAlterAttributes()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+                TReader reader(setup, /*autoPartitioningSupport=*/true, /*partitionIds=*/{0});
+                UNIT_ASSERT_VALUES_EQUAL_C(reader.Next(1), "start_partition_session topic-a:0", mode);
+                reader.ConfirmStartPartitionSession("topic-a:0");
+                reader.ReadData();
+                UNIT_ASSERT_VALUES_EQUAL_C(reader.Next(1), "data topic-a:0 message from topic a", mode);
+            }
+        }
+
         Y_UNIT_TEST(EachSplitPartitionEndsItsOwnSession) {
             TTopicSdkTestSetup setup = CreateTwoTopicsSetup();
             ui64 txId = 1006;

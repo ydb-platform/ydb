@@ -1,4 +1,5 @@
 #include "kqp_compile_service.h"
+#include "kqp_warmup_compile_actor.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
@@ -149,7 +150,9 @@ public:
         return std::nullopt;
     }
 
-    TMaybe<TKqpCompileRequest> Dequeue(const TInstant& now) {
+    // Takes the oldest request that can start now: client and warmup compilations have separate slots,
+    // so a request whose kind has no free slot is skipped.
+    TMaybe<TKqpCompileRequest> Dequeue(const TInstant& now, bool clientSlotFree, bool warmupSlotFree) {
         auto it = Queue.begin();
 
         while (it != Queue.end()) {
@@ -171,7 +174,8 @@ public:
                 continue;
             }
 
-            if (!ActiveRequests.contains(request.Query)) {
+            const bool slotFree = request.CompileSettings.IsWarmupCompilation ? warmupSlotFree : clientSlotFree;
+            if (slotFree && !ActiveRequests.contains(request.Query)) {
                 auto result = std::move(request);
 
                 Counters->ReportCompileQueueWaitTime(now - result.CompileQueueEnqueuedAt);
@@ -229,17 +233,29 @@ public:
 
         auto request = std::move(it->second);
         ActiveRequests.erase(it);
+        if (request.CompileSettings.IsWarmupCompilation) {
+            Y_ENSURE(ActiveWarmupRequests > 0);
+            --ActiveWarmupRequests;
+        }
 
         return request;
     }
 
-    size_t ActiveRequestsCount() const {
-        return ActiveRequests.size();
+    size_t ActiveClientRequestsCount() const {
+        return ActiveRequests.size() - ActiveWarmupRequests;
+    }
+
+    size_t ActiveWarmupRequestsCount() const {
+        return ActiveWarmupRequests;
     }
 
     void AddActiveRequest(TKqpCompileRequest&& request) {
+        const bool isWarmup = request.CompileSettings.IsWarmupCompilation;
         auto result = ActiveRequests.emplace(request.Query, std::move(request));
         Y_ENSURE(result.second);
+        if (isWarmup) {
+            ++ActiveWarmupRequests;
+        }
     }
 
 private:
@@ -248,6 +264,7 @@ private:
     TRequestsList Queue;
     THashMap<TKqpQueryId, TRequestsIteratorSet> QueryIndex;
     THashMap<TKqpQueryId, TKqpCompileRequest> ActiveRequests;
+    size_t ActiveWarmupRequests = 0;
 };
 
 class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
@@ -974,11 +991,24 @@ private:
         return QueryCache->Insert(newCompileResult);
     }
 
+    // Warmup compilations do not take the client slots: while warmup runs, the proxy keeps client
+    // queries away from the node, so warmup may use more parallelism than CompileMaxActiveRequests.
+    ui32 WarmupCompileSlots() const {
+        return ResolveWarmupMaxConcurrentCompilations(TableServiceConfig.GetCompileCacheWarmupConfig().GetMaxConcurrentCompilations());
+    }
+
     void ProcessQueue(const TActorContext& ctx) {
-        auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
+        const ui32 clientSlots = TableServiceConfig.GetCompileMaxActiveRequests();
+        const ui32 warmupSlots = WarmupCompileSlots();
         TInstant processStartedAt = TInstant::Now();
-        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
-            auto request = RequestsQueue.Dequeue(processStartedAt);
+        while (true) {
+            const bool clientSlotFree = RequestsQueue.ActiveClientRequestsCount() < clientSlots;
+            const bool warmupSlotFree = RequestsQueue.ActiveWarmupRequestsCount() < warmupSlots;
+            if (!clientSlotFree && !warmupSlotFree) {
+                break;
+            }
+
+            auto request = RequestsQueue.Dequeue(processStartedAt, clientSlotFree, warmupSlotFree);
             if (!request) {
                 break;
             }

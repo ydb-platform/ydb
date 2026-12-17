@@ -7,6 +7,7 @@
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/library/aclib/aclib.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -883,6 +884,89 @@ namespace {
                 "Warmup should complete successfully: " << warmupComplete->Get()->Message);
             UNIT_ASSERT_C(warmupComplete->Get()->EntriesLoaded > 0,
                 "At least some queries should be compiled. Loaded: " << warmupComplete->Get()->EntriesLoaded);
+        }
+
+        // Warmup compilations have their own slots in the compile service: with one client slot,
+        // warmup still runs MaxConcurrentCompilations compilations at once.
+        Y_UNIT_TEST(WarmupCompilationsDoNotWaitForClientSlots) {
+            TWarmupTestParams params;
+            params.UseRealThreads = false;
+            params.FillCache = false;
+            params.FillImplicitParams = false;
+            auto settings = MakeWarmupTestSettings(params);
+            settings.AppConfig.MutableTableServiceConfig()->SetCompileMaxActiveRequests(1);
+            TKikimrRunner kikimr(settings);
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+            GrantPermissions(kikimr, "/Root/KeyValue", {"warmup-user"}, true);
+
+            // Only node 1 caches the queries, so node 0 has to compile every one of them.
+            const NACLib::TUserToken token("warmup-user@builtin", {"all-users@well-known"});
+            constexpr ui32 QueryCount = 4;
+            for (ui32 i = 0; i < QueryCount; ++i) {
+                const TString query = TStringBuilder() << "SELECT Key, Value FROM `/Root/KeyValue` WHERE Key = " << i << "u";
+                UNIT_ASSERT_VALUES_EQUAL(ExecuteQueryWithToken(runtime, 1, token, query), Ydb::StatusIds::SUCCESS);
+            }
+            const auto peersObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
+                [&](TEvKqp::TEvListProxyNodesResponse::TPtr& event) {
+                    event->Get()->ProxyNodes = {runtime.GetNodeId(1)};
+                });
+
+            // A compile actor's reply to the compile service frees its slot; holding the replies keeps the
+            // slots busy, so the number of held replies is the number of compilations running at once.
+            const auto compileServiceId = runtime.GetLocalServiceId(MakeKqpCompileServiceID(runtime.GetNodeId(0)), 0);
+            NActors::TBlockEvents<TEvKqp::TEvCompileResponse> compilations(runtime,
+                [&](const TEvKqp::TEvCompileResponse::TPtr& event) {
+                    const auto& result = event->Get()->CompileResult;
+                    return event->Recipient == compileServiceId && result && result->Query
+                        && result->Query->Text().Contains("/Root/KeyValue");
+                });
+
+            TKqpWarmupConfig config;
+            config.SoftDeadline = TDuration::Seconds(30);
+            config.HardDeadline = TDuration::Seconds(60);
+            config.MaxConcurrentCompilations = 3;
+            auto warmupEdge = runtime.AllocateEdgeActor(0);
+            auto warmupActorId = runtime.Register(CreateKqpWarmupActor(config, "/Root", "", {warmupEdge}), 0);
+            {
+                TDispatchOptions opts;
+                opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+                runtime.DispatchEvents(opts, TDuration::Seconds(1));
+            }
+            TWarmupTestEnv env{kikimr, runtime, true, 0, params.NodeCount, {}, 0};
+            runtime.Send(new IEventHandle(warmupActorId, warmupEdge,
+                new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), 0);
+
+            {
+                TDispatchOptions opts;
+                opts.CustomFinalCondition = [&] { return compilations.size() >= config.MaxConcurrentCompilations; };
+                opts.FinalEvents.emplace_back([](IEventHandle&) { return false; });  // run the full simulation
+                runtime.DispatchEvents(opts, TDuration::Seconds(10));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<ui32>(compilations.size()), config.MaxConcurrentCompilations,
+                "Warmup compilations must not wait for the single client compilation slot");
+
+            compilations.Stop().Unblock();
+            auto complete = runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(warmupEdge, config.HardDeadline);
+            UNIT_ASSERT(complete);
+            UNIT_ASSERT_C(complete->Get()->Success, complete->Get()->Message);
+            UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, QueryCount);
+        }
+
+        // MaxConcurrentCompilations = 0 takes one compilation per user pool thread.
+        Y_UNIT_TEST(WarmupZeroConcurrencyUsesUserPoolThreads) {
+            TWarmupTestParams params;
+            params.UserSids = {"user0", "user1"};
+
+            TKikimrRunner kikimr(MakeWarmupTestSettings(params));
+            TWarmupTestEnv env = PrepareWarmupTest(kikimr, params);
+
+            TKqpWarmupConfig config;
+            config.MaxConcurrentCompilations = 0;
+            auto warmupComplete = RunWarmup(env, config, config.HardDeadline + TDuration::Seconds(1));
+
+            UNIT_ASSERT_C(warmupComplete, "Warmup actor should complete");
+            UNIT_ASSERT_C(warmupComplete->Get()->Success, warmupComplete->Get()->Message);
+            UNIT_ASSERT_VALUES_EQUAL(warmupComplete->Get()->EntriesLoaded, env.ExpectedUniqueCount);
         }
 
         Y_UNIT_TEST(WarmupRespectsHardDeadline) {

@@ -20,7 +20,6 @@ struct TOptimizerStatistics;
 namespace NDq {
 
 struct TEquiJoinCallbacks {
-    bool UseScalarHashJoinForAny = false;
     std::function<EJoinAlgoType(const TVector<TString>&)>   GetAlgoHint       = {};
     std::function<void(const TVector<TString>&)>            OnAlgoHintApplied = {};
     std::function<void(const TExprNode*, const TExprNode*)> TransferStats     = {};
@@ -31,6 +30,9 @@ NNodes::TMaybeNode<NNodes::TExprBase> DqRewriteEquiJoin(const NNodes::TExprBase&
 NNodes::TMaybeNode<NNodes::TExprBase> DqRewriteEquiJoin(const NNodes::TExprBase& node, EHashJoinMode mode, bool useCBO, TExprContext& ctx, TTypeAnnotationContext& typeCtx, int& joinCounter, const TEquiJoinCallbacks& callbacks = {});
 
 NNodes::TExprBase DqBuildPhyJoin(const NNodes::TDqJoin& join, bool pushLeftStage, TExprContext& ctx, IOptimizationContext& optCtx, bool useGraceCoreForMap, bool buildCollectStage=true, bool useScalarHashJoinForMap = false);
+
+bool IsHashJoinAnyEnabled(const TTypeAnnotationContext& typeCtx);
+NNodes::TDqJoin DqFlipJoin(const NNodes::TDqJoin& join, TStringBuf joinType, TExprContext& ctx);
 
 bool DqCanUseScalarHashJoin(const NNodes::TDqJoin& join, TExprContext& ctx);
 
@@ -51,8 +53,7 @@ NNodes::TExprBase DqBuildJoin(
     bool buildCollectStage=true,
     bool blockHashJoinBuildSideLeft = false,
     bool useScalarHashJoin = false,
-    bool useScalarHashJoinForMap = false,
-    bool enableHashJoinAny = false
+    bool useScalarHashJoinForMap = false
 );
 
 NNodes::TExprBase DqBuildHashJoin(

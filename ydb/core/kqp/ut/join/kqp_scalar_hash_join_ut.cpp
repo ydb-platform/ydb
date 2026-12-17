@@ -116,47 +116,21 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                     << "PRAGMA ydb.OptimizerHints='JoinType(L R " << (Broadcast ? "Broadcast" : "Shuffle") << ")';\n"
                     << "PRAGMA ydb.UseBlockHashJoin='true';\n"
                     << "PRAGMA ydb.UseScalarHashJoinForMap='true';\n"
-                    << "PRAGMA ydb.EnableHashJoinAny='" << (enabled ? "true" : "false") << "';\n"
-                    << "SELECT L.id AS lid, R.id AS rid FROM " << (leftAny ? "ANY " : "")
+                    << (enabled ? "PRAGMA config.flags('OptimizerFlags', 'HashJoinAny');\n" : "")
+                    << "SELECT COUNT(*), COUNT(DISTINCT R.id) FROM " << (leftAny ? "ANY " : "")
                     << "L INNER JOIN ANY R ON L.k = R.k;";
 
                 auto explain = client.ExecuteQuery(query, TTxControl::NoTx(),
                     TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
                 UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
                 const TString ast(*explain.GetStats()->GetAst());
-                if (Broadcast) {
-                    UNIT_ASSERT_C(ast.Contains("ScalarHashJoinCore"), ast);
-                    UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("RightAny"), enabled, ast);
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoinCore"), enabled, ast);
-                    UNIT_ASSERT_C(enabled || ast.Contains("GraceJoinCore"), ast);
-                    UNIT_ASSERT_C(ast.Contains("RightAny"), ast);
-                    UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("LeftAny"), leftAny, ast);
-                }
+                const auto* core = Broadcast ? "ScalarHashJoinCore" : (enabled ? "BlockHashJoinCore" : "GraceJoinCore");
+                UNIT_ASSERT_C(ast.Contains(core), ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("RightAny"), !Broadcast || enabled, ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("LeftAny"), !Broadcast && leftAny, ast);
 
-                auto result = client.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
-                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-                TResultSetParser rows(result.GetResultSet(0));
-                TVector<i32> leftIds;
-                std::optional<i32> selectedRightId;
-                while (rows.TryNextRow()) {
-                    const auto l = rows.ColumnParser("lid").GetInt32();
-                    const auto r = rows.ColumnParser("rid").GetInt32();
-                    if (l == 2 || l == 3) {
-                        UNIT_ASSERT(r == 2 || r == 3);
-                        UNIT_ASSERT(!selectedRightId || *selectedRightId == r);
-                        selectedRightId = r;
-                    } else {
-                        UNIT_ASSERT_VALUES_EQUAL(l, r);
-                    }
-                    leftIds.push_back(l);
-                }
-                Sort(leftIds);
-                if (leftAny) {
-                    UNIT_ASSERT(leftIds == TVector<i32>({1, 2, 5}) || leftIds == TVector<i32>({1, 3, 5}));
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL(leftIds, TVector<i32>({1, 2, 3, 5}));
-                }
+                // Key 2 occurs twice on each side. Both left rows must see the same right row.
+                CompareYson(leftAny ? "[[3u;3u]]" : "[[4u;3u]]", RunQuery(client, query));
             }
         }
     }

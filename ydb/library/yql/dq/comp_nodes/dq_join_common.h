@@ -4,6 +4,7 @@
 #include "dq_join_filters.h"
 #include "dq_mark_join.h"
 #include <algorithm>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -287,7 +288,6 @@ struct TPendingProbeMatchWrite {
 
 struct TTableAndSomeData {
     NJoinTable::TNeumannJoinTable Table;
-    std::unique_ptr<NJoinTable::TAnyJoinKeys> ProbeKeys;
     TMKQLDeque<TFuturePage> Futures;
     TMKQLDeque<TFuturePage> FutureMatchBits;
     TMKQLDeque<size_t> FutureGridProbeIndices;
@@ -483,7 +483,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         Probing(Self& self, TProbeSpiller<Settings>::State&& init)
             : Probe(std::move(self.Sources_).Probe())
             , Spiller(self.Spiller_, self.Layouts_.Probe, std::move(init))
-            , ProbeKeys(self.MakeProbeKeys())
         {
             using SpillerType = TProbeSpiller<Settings>;
             int inMemoryBuckets =
@@ -503,7 +502,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
         Source Probe;
         TProbeSpiller<Settings> Spiller;
-        std::unique_ptr<NJoinTable::TAnyJoinKeys> ProbeKeys;
         std::optional<TPackResult> FetchedPack;
         ui32 ResumeIndex = 0;
         size_t BuildCursor = 0;
@@ -668,7 +666,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         }
     }
 
-    void ReleaseMarkGroups() {
+    void FinishProbePartition() {
+        ProbeKeys_.reset();
         if constexpr (Join.Mark) {
             Mark_->ReleaseGroups();
         }
@@ -679,8 +678,15 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                           : Layouts_.Build->Flatten(tuples);
     }
 
-    std::unique_ptr<NJoinTable::TAnyJoinKeys> MakeProbeKeys() const {
-        return Any_.Probe ? std::make_unique<NJoinTable::TAnyJoinKeys>(Layouts_.Probe) : nullptr;
+    bool IsDuplicateProbe(TSingleTuple row, size_t buildCursor) {
+        // A nonzero cursor resumes the same row after an output flush.
+        if (!Any_.Probe || buildCursor) {
+            return false;
+        }
+        if (!ProbeKeys_) {
+            ProbeKeys_ = std::make_unique<NJoinTable::TAnyJoinKeys>(Layouts_.Probe);
+        }
+        return !ProbeKeys_->Insert(row, /*copyKey=*/true);
     }
 
     EFetchResult WaitWhileSpilling() {
@@ -897,7 +903,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     PrepareRows(*state.FetchedPack, ESide::Probe);
                 } else {
                     MKQL_ENSURE(status == NYql::NUdf::EFetchStatus::Finish, "unexpected enum");
-                    ReleaseMarkGroups();
+                    FinishProbePartition();
                     if constexpr (PreservedRowsInBuildTable()) {
                         if (!EmitPreservedBuildRowsFromInMemoryBuckets(state.Spiller, state.PreservedBucketIndex,
                                                                        state.PreservedResumeIndex, consume, isFull)) {
@@ -1007,8 +1013,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                     {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
                             }
                         } else {
-                            // A nonzero cursor resumes the same probe row after an output flush.
-                            if (state.ProbeKeys && !state.BuildCursor && !state.ProbeKeys->InsertProbe(tuple)) {
+                            if (IsDuplicateProbe(tuple, state.BuildCursor)) {
                                 continue;
                             }
                             TTable* thisTable = std::get_if<TTable>(&state.Spiller.GetState().Buckets[bucketIndex]);
@@ -1089,8 +1094,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         NJoinTable::TNeumannJoinTable table{Layouts_.Build, PreservedRowsInBuildTable()};
                         table.BuildWith(Flatten(std::move(vec)));
                         AddBuildTable(state.SelectedPair->BucketIndex, table);
-                        state.SelectedPair->Table = TTableAndSomeData{
-                            .Table = std::move(table), .ProbeKeys = MakeProbeKeys(), .Futures = {}};
+                        state.SelectedPair->Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
                     } else {
                         return WaitWhileSpilling();
                     }
@@ -1149,7 +1153,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                             if (idx++ < table->ProbeResumeIndex) {
                                 continue;
                             }
-                            if (table->ProbeKeys && !table->BuildCursor && !table->ProbeKeys->InsertProbe(probeTuple)) {
+                            if (IsDuplicateProbe(probeTuple, table->BuildCursor)) {
                                 continue;
                             }
                             bool matched = false;
@@ -1213,7 +1217,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                 return EFetchResult::One;
                             }
                         }
-                        ReleaseMarkGroups();
+                        FinishProbePartition();
                         state.SelectedPair = std::nullopt;
                     } else {
                         const bool matchBitsReady = [&]() {
@@ -1283,6 +1287,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
     const TSides<bool> Any_;
+    std::unique_ptr<NJoinTable::TAnyJoinKeys> ProbeKeys_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
     std::optional<TMarkJoin<Settings>> Mark_;

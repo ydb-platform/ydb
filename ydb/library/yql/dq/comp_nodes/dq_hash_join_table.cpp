@@ -21,11 +21,6 @@ TPackResult TAnyJoinKeys::Flatten(const NPackedTuple::TTupleLayout* layout, TArr
     return result;
 }
 
-bool TAnyJoinKeys::InsertProbe(TSingleTuple row) {
-    // Probe pages are released as we go, including during replay of a spilled partition.
-    return Insert(row, /*copyKey=*/true);
-}
-
 bool TAnyJoinKeys::Insert(TSingleTuple row, bool copyKey) {
     // As in GraceJoin, rows with a non-matching NULL key are individually unmatched.
     // Do not put them in the set, where identical NULLs would form a long collision chain.

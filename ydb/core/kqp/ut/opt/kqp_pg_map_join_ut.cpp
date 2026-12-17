@@ -172,7 +172,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
             PRAGMA TablePathPrefix='/Root';
             PRAGMA ydb.OptimizerHints='JoinType(L R Broadcast)';
             PRAGMA ydb.UseScalarHashJoinForMap='true';
-            PRAGMA ydb.EnableHashJoinAny='true';
+            PRAGMA config.flags('OptimizerFlags', 'HashJoinAny');
             SELECT R.name AS name
             FROM L INNER JOIN ANY R ON L.id = R.k;
         )";

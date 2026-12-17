@@ -14,6 +14,11 @@ namespace NYql::NDq {
 
 using namespace NYql::NNodes;
 
+bool IsHashJoinAnyEnabled(const TTypeAnnotationContext& typeCtx) {
+    static const char Flag[] = "HashJoinAny";
+    return IsOptimizerEnabled<Flag>(typeCtx) && !IsOptimizerDisabled<Flag>(typeCtx);
+}
+
 namespace {
 
 struct TJoinInputDesc {
@@ -304,7 +309,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
     const bool needAnyJoinFallback = linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin
         && (mode == EHashJoinMode::Off || mode == EHashJoinMode::Map);
     // Only the broadcast input is complete on every task. Left ANY still needs global partitioning.
-    const bool scalarRightAny = needAnyJoinFallback && rightAny && callbacks.UseScalarHashJoinForAny
+    const bool scalarRightAny = needAnyJoinFallback && rightAny && IsHashJoinAnyEnabled(typeCtx)
         && !lStreaming && !rStreaming && (joinType == "Inner" || joinType.StartsWith("Left"))
         && (linkSettings.JoinAlgo == EJoinAlgoType::MapJoin || linkSettings.JoinAlgo == EJoinAlgoType::Undefined);
 
@@ -453,6 +458,19 @@ TMaybe<TJoinInputDesc> PrepareJoinInput(const TCoEquiJoinInput& input) {
     }
 
     return TJoinInputDesc(labels, input.List(), std::move(keys), input.List().Ref().GetConstraint<TStreamingConstraintNode>());
+}
+
+TStringBuf RotateRightJoinType(TStringBuf joinType) {
+    if (joinType == "Right") {
+        return "Left";
+    }
+    if (joinType == "RightOnly") {
+        return "LeftOnly";
+    }
+    if (joinType == "RightSemi") {
+        return "LeftSemi";
+    }
+    YQL_ENSURE(false, "unexpected right join type " << joinType);
 }
 
 std::pair<TVector<TCoAtom>, TVector<TCoAtom>> GetJoinKeys(const TDqJoin& join, TExprContext& ctx) {
@@ -749,7 +767,53 @@ TExprBase DqRewriteRightJoinToLeft(const TExprBase node, TExprContext& ctx) {
         return node;
     }
 
-    return DqFlipJoin(dqJoin, ctx).Cast();
+    return DqFlipJoin(dqJoin, RotateRightJoinType(dqJoin.JoinType().Value()), ctx);
+}
+
+TDqJoin DqFlipJoin(const TDqJoin& dqJoin, TStringBuf joinType, TExprContext& ctx) {
+    TMaybeNode<TCoAtomList> newFlags;
+    if (TMaybeNode<TCoAtomList> flags = dqJoin.Flags()) {
+        auto flagsBuilder = Build<TCoAtomList>(ctx, flags.Cast().Pos());
+        for (auto flag: flags.Cast()) {
+            TStringBuf tail;
+            if( flag.Value().AfterPrefix("Left", tail)) {
+                flagsBuilder.Add().Value("Right" + TString(tail)).Build();
+            } else if ( flag.Value().AfterPrefix("Right", tail)) {
+                flagsBuilder.Add().Value("Left" + TString(tail)).Build();
+            } else {
+                flagsBuilder.Add(flag);
+            }
+        }
+        newFlags = flagsBuilder.Done();
+    }
+
+    auto joinKeysBuilder = Build<TDqJoinKeyTupleList>(ctx, dqJoin.Pos());
+    for (const auto& keys : dqJoin.JoinKeys()) {
+        joinKeysBuilder.Add<TDqJoinKeyTuple>()
+            .LeftLabel(keys.RightLabel())
+            .LeftColumn(keys.RightColumn())
+            .RightLabel(keys.LeftLabel())
+            .RightColumn(keys.LeftColumn())
+            .Build();
+    }
+
+    return Build<TDqJoin>(ctx, dqJoin.Pos())
+        .LeftInput(dqJoin.RightInput())
+        .RightInput(dqJoin.LeftInput())
+        .LeftLabel(dqJoin.RightLabel())
+        .RightLabel(dqJoin.LeftLabel())
+        .JoinType()
+            .Value(joinType)
+            .Build()
+        .JoinKeys(joinKeysBuilder.Done())
+        .LeftJoinKeyNames(dqJoin.RightJoinKeyNames())
+        .RightJoinKeyNames(dqJoin.LeftJoinKeyNames())
+        .JoinAlgo(dqJoin.JoinAlgo())
+        .ShuffleLeftSideBy(dqJoin.ShuffleRightSideBy())
+        .ShuffleRightSideBy(dqJoin.ShuffleLeftSideBy())
+        .JoinAlgoOptions(dqJoin.JoinAlgoOptions())
+        .Flags(newFlags)
+        .Done();
 }
 
 TExprBase DqRewriteLeftPureJoin(const TExprBase node, TExprContext& ctx, const TParentsMap& parentsMap,
@@ -1891,7 +1955,7 @@ TExprBase DqBuildHashJoin(
     TString callableName = "GraceJoinCore";
     int shift = 2;
     bool selfJoin = false;
-    if (!useBlockHashJoin && mode == EHashJoinMode::GraceAndSelf && leftIn.Stage().Ptr() == rightIn.Stage().Ptr()
+    if (mode == EHashJoinMode::GraceAndSelf && leftIn.Stage().Ptr() == rightIn.Stage().Ptr()
         && (!join.Flags() || join.Flags().Cast().Empty())) {
         callableName = "GraceSelfJoinCore";
         shift = 1;
@@ -1924,9 +1988,7 @@ TExprBase DqBuildHashJoin(
         case EHashJoinMode::GraceAndSelf:
         case EHashJoinMode::Grace:
             if (useBlockHashJoin) {
-                auto joinSettings = BuildBlockHashJoinSettings(join.Pos(), joinAlgo, ctx);
-                const auto anySettings = BuildAnyJoinSettings(join, ctx);
-                joinSettings.insert(joinSettings.end(), anySettings.begin(), anySettings.end());
+                const auto joinSettings = BuildBlockHashJoinSettings(join.Pos(), joinAlgo, ctx);
 
                 hashJoin = Build<TDqPhyBlockHashJoin>(ctx, join.Pos())
                     .LeftInput(leftInputArg)
@@ -1939,6 +2001,7 @@ TExprBase DqBuildHashJoin(
                     .RightJoinKeyNames(join.RightJoinKeyNames())
                     .Settings()
                         .Add(joinSettings)
+                        .Add(BuildAnyJoinSettings(join, ctx))
                         .Build()
                     .Done().Ptr();
                 if (useScalarHashJoin && DqCanUseScalarHashJoin(join, ctx)) {

@@ -3250,47 +3250,7 @@ TMaybeNode<TDqJoin> DqFlipJoin(const TDqJoin& join, TExprContext& ctx) {
         return {};
     }
 
-    TMaybeNode<TCoAtomList> newFlags;
-    if (TMaybeNode<TCoAtomList> flags = join.Flags()) {
-        auto flagsBuilder = Build<TCoAtomList>(ctx, flags.Cast().Pos());
-        for (auto flag : flags.Cast()) {
-            TStringBuf tail;
-            if (flag.Value().AfterPrefix("Left", tail)) {
-                flagsBuilder.Add().Value("Right" + TString(tail)).Build();
-            } else if (flag.Value().AfterPrefix("Right", tail)) {
-                flagsBuilder.Add().Value("Left" + TString(tail)).Build();
-            } else {
-                flagsBuilder.Add(flag);
-            }
-        }
-        newFlags = flagsBuilder.Done();
-    }
-
-    auto joinKeysBuilder = Build<TDqJoinKeyTupleList>(ctx, join.Pos());
-    for (const auto& keys : join.JoinKeys()) {
-        joinKeysBuilder.Add<TDqJoinKeyTuple>()
-            .LeftLabel(keys.RightLabel())
-            .LeftColumn(keys.RightColumn())
-            .RightLabel(keys.LeftLabel())
-            .RightColumn(keys.LeftColumn())
-            .Build();
-    }
-
-    return Build<TDqJoin>(ctx, join.Pos())
-        .LeftInput(join.RightInput())
-        .LeftLabel(join.RightLabel())
-        .RightInput(join.LeftInput())
-        .RightLabel(join.LeftLabel())
-        .JoinType().Build(joinType)
-        .JoinKeys(joinKeysBuilder.Done())
-        .LeftJoinKeyNames(join.RightJoinKeyNames())
-        .RightJoinKeyNames(join.LeftJoinKeyNames())
-        .JoinAlgo(join.JoinAlgo())
-        .ShuffleLeftSideBy(join.ShuffleRightSideBy())
-        .ShuffleRightSideBy(join.ShuffleLeftSideBy())
-        .JoinAlgoOptions(join.JoinAlgoOptions())
-        .Flags(newFlags)
-        .Done();
+    return DqFlipJoin(join, joinType, ctx);
 }
 
 TExprBase DqBuildJoin(
@@ -3310,8 +3270,7 @@ TExprBase DqBuildJoin(
     bool buildCollectStage,
     bool blockHashJoinBuildSideLeft,
     bool useScalarHashJoin,
-    bool useScalarHashJoinForMap,
-    bool enableHashJoinAny
+    bool useScalarHashJoinForMap
 ) {
     if (!node.Maybe<TDqJoin>()) {
         return node;
@@ -3360,7 +3319,7 @@ TExprBase DqBuildJoin(
         return node;
     }
 
-    if (!enableHashJoinAny && join.Flags() && !join.Flags().Cast().Empty()) {
+    if (join.Flags() && !join.Flags().Cast().Empty() && !IsHashJoinAnyEnabled(typeCtx)) {
         // GraceJoinCore consumes the original ANY flags. Never drop them on a block join.
         useBlockHashJoin = false;
         useScalarHashJoinForMap = false;

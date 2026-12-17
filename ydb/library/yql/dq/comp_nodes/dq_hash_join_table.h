@@ -89,7 +89,7 @@ class TAnyJoinKeys {
     explicit TAnyJoinKeys(const NPackedTuple::TTupleLayout* layout);
 
     static TPackResult Flatten(const NPackedTuple::TTupleLayout* layout, TArrayRef<TPackResult> pages);
-    bool InsertProbe(TSingleTuple row);
+    bool Insert(TSingleTuple row, bool copyKey);
 
   private:
     struct TEqual {
@@ -98,8 +98,6 @@ class TAnyJoinKeys {
             return Layout->KeysEqual(lhs.PackedData, lhs.OverflowBegin, rhs.PackedData, rhs.OverflowBegin);
         }
     };
-
-    bool Insert(TSingleTuple row, bool copyKey);
 
     const NPackedTuple::TTupleLayout* Layout_;
     TPagedArena Arena_{TlsAllocState};

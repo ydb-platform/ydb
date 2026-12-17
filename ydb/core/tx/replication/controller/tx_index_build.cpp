@@ -548,6 +548,14 @@ class TController::TTxIndexReady: public TTxBase {
         indexes.push_back(name);
         Sort(indexes);
         Self->SaveNotReplicatedIndexes(db, Replication->GetId(), *base, indexes, ctx);
+        if (!IsSchemaSync(Replication->GetConfig())) {
+            return;
+        }
+
+        auto* object = Self->FindSchemaObject(*Replication, *base);
+        if (object && SetNotReplicatedIndexes(*object, indexes)) {
+            PersistSchemaObject(db, Replication->GetId(), *object);
+        }
     }
 
 public:

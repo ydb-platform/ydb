@@ -32,6 +32,16 @@ TString InterruptInheritanceExceptDescribe(const TString& initialAcl) {
     return resultAcl;
 }
 
+bool IsValidSecretMode(const NKikimrSchemeOp::TSecretSchemaOp& secret) {
+    const auto& unknown = secret.unknown_fields();
+    for (int i = 0; i < unknown.field_count(); ++i) {
+        if (unknown.field(i).number() == NKikimrSchemeOp::TSecretSchemaOp::kModeFieldNumber) {
+            return false;
+        }
+    }
+    return !secret.HasMode() || NKikimrSchemeOp::TSecretDescription::EMode_IsValid(secret.GetMode());
+}
+
 } // namespace NKikimr::NSchemeShard
 
 namespace {
@@ -220,6 +230,11 @@ public:
         TString errStr;
         if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
+            return result;
+        }
+
+        if (!IsValidSecretMode(createSecretProto)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid secret mode");
             return result;
         }
 

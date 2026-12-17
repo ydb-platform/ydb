@@ -1,5 +1,4 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
-#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/logger/stream.h>
 
@@ -93,13 +92,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         env.TestWaitNotification(runtime, txId);
 
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "")",
-            {{EStatus::StatusPreconditionFailed}});
+            {{EStatus::StatusPreconditionFailed, "Cannot modify a read-only secret"}});
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: READ_ONLY)",
             {{EStatus::StatusPreconditionFailed}});
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" InheritPermissions: false)",
             {{EStatus::StatusPreconditionFailed}});
         TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "replacement")",
-            {{EStatus::StatusPreconditionFailed}});
+            {{EStatus::StatusPreconditionFailed, "Cannot modify a read-only secret"}});
         TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "")",
             {{EStatus::StatusPreconditionFailed}});
         TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret")",
@@ -129,7 +128,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         TestLs(runtime, "/MyRoot/secret", false, NLs::PathNotExist);
     }
 
-    Y_UNIT_TEST_TWIN(ReadOnlySecretWithEmptyValue, ExplicitValue) {
+    Y_UNIT_TEST_FLAG(ReadOnlySecretWithEmptyValue, ExplicitValue) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
@@ -162,7 +161,36 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 1);
     }
 
-    Y_UNIT_TEST(AlterSecretChangesModeAndValue) {
+    Y_UNIT_TEST(AlterSecretModePreservesValue) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial")");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: READ_ONLY)");
+        env.TestWaitNotification(runtime, txId);
+        const auto locked = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(locked, "secret", "initial", 1);
+        UNIT_ASSERT(locked.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: NONE)");
+        env.TestWaitNotification(runtime, txId);
+        const auto unlocked = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(unlocked, "secret", "initial", 2);
+        UNIT_ASSERT(unlocked.GetPathDescription().GetSecretDescription().HasMode());
+        UNIT_ASSERT(unlocked.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: READ_ONLY Value: "")");
+        env.TestWaitNotification(runtime, txId);
+        const auto cleared = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(cleared, "secret", "", 3);
+        UNIT_ASSERT(cleared.GetPathDescription().GetSecretDescription().HasValue());
+        UNIT_ASSERT(cleared.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+    }
+
+    Y_UNIT_TEST_FLAG(AlterSecretChangesModeAndValue, ExplicitEmptyValue) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
@@ -196,13 +224,45 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 2);
         UNIT_ASSERT(path.GetSelf().GetACL().empty());
 
-        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "" InheritPermissions: false)");
+        TestAlterSecret(runtime, ++txId, "/MyRoot", ExplicitEmptyValue
+            ? R"(Name: "secret" Value: "" InheritPermissions: false)"
+            : R"(Name: "secret" InheritPermissions: false)");
         env.TestWaitNotification(runtime, txId);
         const auto updatedPath = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         const auto& updated = updatedPath.GetSecretDescription();
         UNIT_ASSERT(updated.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(updated.GetValue(), "");
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 3);
         UNIT_ASSERT(NACLib::TACL(updatedPath.GetSelf().GetACL()).GetInterruptInheritance());
+    }
+
+    Y_UNIT_TEST(RejectInvalidSecretMode) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        // Encode an unsupported Mode on the wire without calling the enum setter.
+        NKikimrSchemeOp::TSecretSchemaOp invalid;
+        invalid.mutable_unknown_fields()->AddVarint(NKikimrSchemeOp::TSecretSchemaOp::kModeFieldNumber, 7);
+        const auto invalidMode = invalid.SerializeAsString();
+
+        auto* create = CreateSecretRequest(++txId, "/MyRoot", R"(Name: "secret" Value: "initial")");
+        UNIT_ASSERT(create->Record.MutableTransaction(0)->MutableCreateSecret()->MergeFromString(invalidMode));
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, create);
+        TestModificationResults(runtime, txId, {{EStatus::StatusInvalidParameter, "Invalid secret mode"}});
+        TestLs(runtime, "/MyRoot/secret", false, NLs::PathNotExist);
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial" Mode: READ_ONLY)");
+        env.TestWaitNotification(runtime, txId);
+
+        auto* alter = AlterSecretRequest(++txId, "/MyRoot", R"(Name: "secret" Value: "replacement")");
+        UNIT_ASSERT(alter->Record.MutableTransaction(0)->MutableAlterSecret()->MergeFromString(invalidMode));
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, alter);
+        TestModificationResults(runtime, txId, {{EStatus::StatusInvalidParameter, "Invalid secret mode"}});
+
+        const auto result = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(result, "secret", "initial", 0);
+        UNIT_ASSERT(result.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
     }
 
     Y_UNIT_TEST(CreateSecret) {

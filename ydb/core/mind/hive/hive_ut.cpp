@@ -13206,7 +13206,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         };
 
         for (const auto& [page, flag] : TVector<std::pair<TString, TString>>{
-                {"SetDown", "down"}, {"SetFreeze", "freeze"}, {"StopDomain", "stop"}}) {
+                {"SetDown", "down"},
+                {"SetFreeze", "freeze"},
+                {"StopDomain", "stop"},
+        }) {
             auto state = [&]() -> bool& {
                 if (page == "SetDown") {
                     return hive->Node(nodeId).Down;

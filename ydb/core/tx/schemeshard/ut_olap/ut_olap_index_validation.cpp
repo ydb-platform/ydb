@@ -1,0 +1,429 @@
+#include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
+#include <ydb/core/scheme_types/scheme_types_defs.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_parameters.h>
+#include <ydb/core/tx/schemeshard/olap/schema/schema.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <limits>
+
+namespace NKikimr::NSchemeShard {
+namespace {
+
+NKikimrSchemeOp::TOlapIndexDescription MakeIndex(const TString& className) {
+    NKikimrSchemeOp::TOlapIndexDescription index;
+    index.SetId(3);
+    index.SetName("test_index");
+    index.SetClassName(className);
+    if (className == "MIN_MAX") {
+        index.MutableMinMaxIndex()->SetColumnId(2);
+    } else if (className == "BLOOM_NGRAMM_FILTER") {
+        index.MutableBloomNGrammFilter()->SetColumnId(2);
+    } else if (className == "COUNT_MIN_SKETCH") {
+        index.MutableCountMinSketch()->AddColumnIds(2);
+    } else {
+        index.MutableBloomFilter()->AddColumnIds(2);
+    }
+    return index;
+}
+
+NKikimrSchemeOp::TOlapIndexRequested MakeRequest(const TString& className) {
+    NKikimrSchemeOp::TOlapIndexRequested index;
+    index.SetName("test_index");
+    index.SetClassName(className);
+    if (className == "MIN_MAX") {
+        index.MutableMinMaxIndex()->SetColumnName("value");
+    } else if (className == "BLOOM_NGRAMM_FILTER") {
+        index.MutableBloomNGrammFilter()->SetColumnName("value");
+    } else if (className == "COUNT_MIN_SKETCH") {
+        index.MutableCountMinSketch()->AddColumnNames("value");
+    } else {
+        index.MutableBloomFilter()->AddColumnNames("value");
+    }
+    return index;
+}
+
+TOlapSchema MakeSchema(const TString& typeName, ui32 typeId, bool subColumns = false) {
+    NKikimrSchemeOp::TColumnTableSchema proto;
+    proto.SetNextColumnId(3);
+    proto.SetVersion(1);
+    auto* key = proto.AddColumns();
+    key->SetId(1);
+    key->SetName("key");
+    key->SetType("Uint64");
+    key->SetTypeId(NScheme::NTypeIds::Uint64);
+    key->SetNotNull(true);
+    proto.AddKeyColumnNames("key");
+    auto* value = proto.AddColumns();
+    value->SetId(2);
+    value->SetName("value");
+    value->SetType(typeName);
+    value->SetTypeId(typeId);
+    if (subColumns) {
+        *value->MutableDataAccessorConstructor() = NArrow::NAccessor::NSubColumns::TConstructor().SerializeToProto();
+        value->MutableDataAccessorConstructor()->SetClassName("SUB_COLUMNS");
+    }
+    TOlapSchema schema;
+    schema.ParseFromLocalDB(proto);
+    return schema;
+}
+
+void CheckIndexError(const NKikimrSchemeOp::TOlapIndexDescription& index, const TString& message) {
+    NKikimrSchemeOp::TColumnTableSchema proto;
+    *proto.AddIndexes() = index;
+    TOlapIndexesDescription indexes;
+    TSimpleErrorCollector errors;
+    UNIT_ASSERT(!indexes.Parse(proto, errors));
+    UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusInvalidParameter);
+    UNIT_ASSERT_C(errors->GetErrorDescription().Contains(index.GetName()), errors->GetErrorDescription());
+    UNIT_ASSERT_C(errors->GetErrorDescription().Contains(message), errors->GetErrorDescription());
+}
+
+void CheckRequestError(const NKikimrSchemeOp::TOlapIndexRequested& index, const TString& message) {
+    NKikimrSchemeOp::TAlterColumnTableSchema proto;
+    *proto.AddUpsertIndexes() = index;
+    TOlapIndexesUpdate update;
+    TSimpleErrorCollector errors;
+    UNIT_ASSERT(!update.Parse(proto, errors));
+    UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusInvalidParameter);
+    UNIT_ASSERT_C(errors->GetErrorDescription().Contains(index.GetName()), errors->GetErrorDescription());
+    UNIT_ASSERT_C(errors->GetErrorDescription().Contains(message), errors->GetErrorDescription());
+}
+
+void CheckSchema(TOlapSchema schema, const NKikimrSchemeOp::TOlapIndexDescription& index, const TString& message = {}) {
+    NKikimrSchemeOp::TColumnTableSchema proto;
+    *proto.AddIndexes() = index;
+    TSimpleErrorCollector errors;
+    const bool success = schema.ParseIndexesFromFullSchema(proto, errors);
+    UNIT_ASSERT_VALUES_EQUAL_C(success, message.empty(), errors->GetErrorDescription());
+    if (!success) {
+        UNIT_ASSERT_C(errors->GetErrorDescription().Contains(message), errors->GetErrorDescription());
+    }
+}
+
+void SetSubColumn(NKikimrSchemeOp::TIndexDataExtractor* extractor) {
+    extractor->SetClassName("SUB_COLUMN");
+    extractor->MutableSubColumn()->SetSubColumnName("field");
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(OlapIndexValidation) {
+    Y_UNIT_TEST(PersistedIndexesRoundTripWithLegacyIds) {
+        auto schema = MakeSchema("Utf8", NScheme::NTypeIds::Utf8);
+        NKikimrSchemeOp::TColumnTableSchema proto;
+        schema.Serialize(proto);
+        ui32 id = 1;
+        for (const TString className : {"MIN_MAX", "BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER", "COUNT_MIN_SKETCH"}) {
+            auto index = MakeIndex(className);
+            index.SetId(id++);
+            index.SetName(className);
+            *proto.AddIndexes() = index;
+        }
+        TOlapSchema restored;
+        restored.ParseFromLocalDB(proto);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetNextColumnId(), id);
+        restored.Serialize(proto);
+        TOlapSchema roundTrip;
+        roundTrip.ParseFromLocalDB(proto);
+        UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetNextColumnId(), id);
+        UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetIndexes().GetIndexes().size(), 5);
+    }
+
+    Y_UNIT_TEST(ProbabilityErrorsReachSchemaCollector) {
+        for (const TString className : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER"}) {
+            for (double probability : {0.0, -0.1, 1.0, 1.5, std::numeric_limits<double>::quiet_NaN(),
+                     std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
+                auto index = MakeIndex(className);
+                auto request = MakeRequest(className);
+                if (className == "BLOOM_NGRAMM_FILTER") {
+                    index.MutableBloomNGrammFilter()->SetFalsePositiveProbability(probability);
+                    request.MutableBloomNGrammFilter()->SetFalsePositiveProbability(probability);
+                } else {
+                    index.MutableBloomFilter()->SetFalsePositiveProbability(probability);
+                    request.MutableBloomFilter()->SetFalsePositiveProbability(probability);
+                }
+                CheckIndexError(index, "interval");
+                CheckRequestError(request, "interval");
+            }
+            // Omitted and explicitly valid probabilities remain supported after failed requests.
+            for (bool explicitProbability : {false, true}) {
+                auto index = MakeIndex(className);
+                auto request = MakeRequest(className);
+                if (explicitProbability) {
+                    if (className == "BLOOM_NGRAMM_FILTER") {
+                        index.MutableBloomNGrammFilter()->SetFalsePositiveProbability(0.1);
+                        request.MutableBloomNGrammFilter()->SetFalsePositiveProbability(0.1);
+                    } else {
+                        index.MutableBloomFilter()->SetFalsePositiveProbability(0.1);
+                        request.MutableBloomFilter()->SetFalsePositiveProbability(0.1);
+                    }
+                }
+                TOlapIndexSchema parsed;
+                UNIT_ASSERT(parsed.DeserializeFromProto(index));
+                TOlapIndexUpsert upsert;
+                UNIT_ASSERT(upsert.DeserializeFromProto(request));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(NgramRangeErrorsReachSchemaCollector) {
+        for (ui32 size : {2, 9}) {
+            auto index = MakeIndex("BLOOM_NGRAMM_FILTER");
+            index.MutableBloomNGrammFilter()->SetNGrammSize(size);
+            CheckIndexError(index, "[3, 8]");
+            auto request = MakeRequest("BLOOM_NGRAMM_FILTER");
+            request.MutableBloomNGrammFilter()->SetNGrammSize(size);
+            CheckRequestError(request, "[3, 8]");
+        }
+        for (ui32 size : {3, 8}) {
+            auto index = MakeIndex("BLOOM_NGRAMM_FILTER");
+            index.MutableBloomNGrammFilter()->SetNGrammSize(size);
+            CheckSchema(MakeSchema("Utf8", NScheme::NTypeIds::Utf8), index);
+        }
+    }
+
+    Y_UNIT_TEST(MalformedDescriptionsReturnErrors) {
+        for (const TString className : {"MIN_MAX", "BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER", "COUNT_MIN_SKETCH"}) {
+            NKikimrSchemeOp::TOlapIndexDescription index;
+            index.SetId(3);
+            index.SetName("test_index");
+            index.SetClassName(className);
+            CheckIndexError(index, "Missing");
+            auto valid = MakeIndex(className);
+            valid.SetId(0);
+            CheckIndexError(valid, "zero");
+            valid.SetId(Max<ui32>());
+            CheckIndexError(valid, "range");
+        }
+        for (const TString className : {"UNKNOWN", "__UNDEFINED", ""}) {
+            CheckIndexError(MakeIndex(className), "Unknown index class");
+            CheckRequestError(MakeRequest(className), "Unknown index class");
+        }
+        for (const TString className : {"BLOOM_FILTER", "CATEGORY_BLOOM_FILTER", "COUNT_MIN_SKETCH"}) {
+            auto index = MakeIndex(className);
+            if (className == "COUNT_MIN_SKETCH") {
+                index.MutableCountMinSketch()->AddColumnIds(2);
+            } else {
+                index.MutableBloomFilter()->AddColumnIds(2);
+            }
+            CheckIndexError(index, "exactly one");
+        }
+        auto index = MakeIndex("MIN_MAX");
+        index.MutableMinMaxIndex()->MutableDataExtractor()->SetClassName("__UNDEFINED");
+        CheckIndexError(index, "extractor");
+        auto request = MakeRequest("MIN_MAX");
+        request.MutableMinMaxIndex()->MutableDataExtractor()->SetClassName("__UNDEFINED");
+        CheckRequestError(request, "extractor");
+    }
+
+    Y_UNIT_TEST(DuplicateNamesAndIdsReturnErrors) {
+        for (bool duplicateName : {false, true}) {
+            NKikimrSchemeOp::TColumnTableSchema proto;
+            *proto.AddIndexes() = MakeIndex("MIN_MAX");
+            auto second = MakeIndex("BLOOM_FILTER");
+            if (duplicateName) {
+                second.SetId(4);
+            } else {
+                second.SetName("another_index");
+            }
+            *proto.AddIndexes() = second;
+            TOlapIndexesDescription indexes;
+            TSimpleErrorCollector errors;
+            UNIT_ASSERT(!indexes.Parse(proto, errors));
+            UNIT_ASSERT_C(errors->GetErrorDescription().Contains("Duplicate"), errors->GetErrorDescription());
+        }
+    }
+
+    Y_UNIT_TEST(InvalidNamesAndNestedSettingsReturnErrors) {
+        auto request = MakeRequest("MIN_MAX");
+        request.SetName("");
+        CheckRequestError(request, "name cannot be empty");
+        request = MakeRequest("MIN_MAX");
+        request.MutableMinMaxIndex()->SetColumnName("");
+        CheckRequestError(request, "column_name cannot be empty");
+
+        std::shared_ptr<NOlap::NIndexes::IIndexMetaConstructor> constructor(
+            NOlap::NIndexes::IIndexMetaConstructor::TFactory::Construct("MIN_MAX"));
+        UNIT_ASSERT(constructor);
+        NJson::TJsonValue json;
+        json["column_name"] = "";
+        UNIT_ASSERT(constructor->DeserializeFromJson(json).IsFail());
+
+        for (const TString className : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER"}) {
+            auto index = MakeIndex(className);
+            request = MakeRequest(className);
+            if (className == "BLOOM_NGRAMM_FILTER") {
+                index.MutableBloomNGrammFilter()->MutableBitsStorage()->SetClassName("UNKNOWN");
+                request.MutableBloomNGrammFilter()->MutableBitsStorage()->SetClassName("UNKNOWN");
+            } else {
+                index.MutableBloomFilter()->MutableBitsStorage()->SetClassName("UNKNOWN");
+                request.MutableBloomFilter()->MutableBitsStorage()->SetClassName("UNKNOWN");
+            }
+            CheckIndexError(index, "bits_storage_type");
+            CheckRequestError(request, "bits_storage_type");
+        }
+    }
+
+    Y_UNIT_TEST(EmptyColumnNamesReturnErrorsForNewIndexes) {
+        for (const TString className : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER"}) {
+            auto request = MakeRequest(className);
+            if (className == "BLOOM_NGRAMM_FILTER") {
+                request.MutableBloomNGrammFilter()->ClearColumnName();
+            } else {
+                request.MutableBloomFilter()->SetColumnNames(0, "");
+            }
+            NKikimrSchemeOp::TAlterColumnTableSchema proto;
+            *proto.AddUpsertIndexes() = request;
+            TOlapSchemaUpdate update;
+            TSimpleErrorCollector errors;
+            UNIT_ASSERT(update.Parse(proto, errors));
+            auto schema = MakeSchema("Utf8", NScheme::NTypeIds::Utf8);
+            UNIT_ASSERT(!schema.Update(update, errors));
+            UNIT_ASSERT_C(errors->GetErrorDescription().Contains("column_name cannot be empty"), errors->GetErrorDescription());
+
+            // ALTER can resolve an omitted column name from the existing index.
+            if (className != "CATEGORY_BLOOM_FILTER") {
+                schema = MakeSchema("Utf8", NScheme::NTypeIds::Utf8);
+                NKikimrSchemeOp::TColumnTableSchema indexes;
+                *indexes.AddIndexes() = MakeIndex(className);
+                TSimpleErrorCollector alterErrors;
+                UNIT_ASSERT(schema.ParseIndexesFromFullSchema(indexes, alterErrors));
+                UNIT_ASSERT_C(schema.Update(update, alterErrors), alterErrors->GetErrorDescription());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ValidateIndexColumnTypes) {
+        for (bool subColumns : {false, true}) {
+            CheckSchema(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, subColumns), MakeIndex("MIN_MAX"), "min_max");
+        }
+        auto subColumnMinMax = MakeIndex("MIN_MAX");
+        SetSubColumn(subColumnMinMax.MutableMinMaxIndex()->MutableDataExtractor());
+        CheckSchema(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), subColumnMinMax, "min_max");
+        CheckSchema(MakeSchema("Json", NScheme::NTypeIds::Json), MakeIndex("MIN_MAX"), "min_max");
+        CheckSchema(MakeSchema("Int32", NScheme::NTypeIds::Int32), MakeIndex("MIN_MAX"));
+        CheckSchema(MakeSchema("Int32", NScheme::NTypeIds::Int32), MakeIndex("BLOOM_NGRAMM_FILTER"), "bloom ngramm");
+        CheckSchema(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), MakeIndex("BLOOM_NGRAMM_FILTER"), "bloom ngramm");
+        CheckSchema(MakeSchema("String", NScheme::NTypeIds::String), MakeIndex("BLOOM_NGRAMM_FILTER"));
+        auto index = MakeIndex("MIN_MAX");
+        index.MutableMinMaxIndex()->SetColumnId(100);
+        CheckSchema(MakeSchema("Int32", NScheme::NTypeIds::Int32), index, "Unknown index column");
+    }
+
+    Y_UNIT_TEST(SubColumnIndexesRequireSubColumnsAccessor) {
+        for (const TString className : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER"}) {
+            auto index = MakeIndex(className);
+            auto request = MakeRequest(className);
+            if (className == "BLOOM_NGRAMM_FILTER") {
+                SetSubColumn(index.MutableBloomNGrammFilter()->MutableDataExtractor());
+                SetSubColumn(request.MutableBloomNGrammFilter()->MutableDataExtractor());
+            } else {
+                SetSubColumn(index.MutableBloomFilter()->MutableDataExtractor());
+                SetSubColumn(request.MutableBloomFilter()->MutableDataExtractor());
+            }
+            CheckSchema(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument), index, "sub_columns");
+            CheckSchema(MakeSchema("Utf8", NScheme::NTypeIds::Utf8), index, "JsonDocument");
+            CheckSchema(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), index);
+
+            for (bool subColumns : {false, true}) {
+                auto schema = MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, subColumns);
+                NKikimrSchemeOp::TAlterColumnTableSchema proto;
+                *proto.AddUpsertIndexes() = request;
+                TOlapSchemaUpdate update;
+                TSimpleErrorCollector errors;
+                UNIT_ASSERT(update.Parse(proto, errors));
+                UNIT_ASSERT_VALUES_EQUAL_C(schema.Update(update, errors), subColumns, errors->GetErrorDescription());
+                if (!subColumns) {
+                    UNIT_ASSERT_C(errors->GetErrorDescription().Contains("sub_columns"), errors->GetErrorDescription());
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(InvalidSubColumnPathsReturnErrors) {
+        auto index = MakeIndex("BLOOM_FILTER");
+        auto request = MakeRequest("BLOOM_FILTER");
+        SetSubColumn(index.MutableBloomFilter()->MutableDataExtractor());
+        SetSubColumn(request.MutableBloomFilter()->MutableDataExtractor());
+        index.MutableBloomFilter()->MutableDataExtractor()->MutableSubColumn()->SetSubColumnName("\"unterminated");
+        request.MutableBloomFilter()->MutableDataExtractor()->MutableSubColumn()->SetSubColumnName("\"unterminated");
+        auto schema = MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true);
+        CheckSchema(schema, index, "Invalid sub_column_name");
+
+        // Existing persisted schemas can still be loaded so an invalid index can be dropped.
+        NKikimrSchemeOp::TColumnTableSchema persisted;
+        schema.Serialize(persisted);
+        *persisted.AddIndexes() = index;
+        TOlapSchema restored;
+        restored.ParseFromLocalDB(persisted);
+        UNIT_ASSERT(restored.GetIndexes().GetByName(index.GetName()));
+        NKikimrSchemeOp::TAlterColumnTableSchema dropProto;
+        dropProto.AddDropIndexes(index.GetName());
+        TOlapSchemaUpdate dropUpdate;
+        TSimpleErrorCollector dropErrors;
+        UNIT_ASSERT(dropUpdate.Parse(dropProto, dropErrors));
+        UNIT_ASSERT_C(restored.Update(dropUpdate, dropErrors), dropErrors->GetErrorDescription());
+
+        NKikimrSchemeOp::TAlterColumnTableSchema proto;
+        *proto.AddUpsertIndexes() = request;
+        TOlapSchemaUpdate update;
+        TSimpleErrorCollector errors;
+        UNIT_ASSERT(update.Parse(proto, errors));
+        UNIT_ASSERT(!schema.Update(update, errors));
+        UNIT_ASSERT_C(errors->GetErrorDescription().Contains("Invalid sub_column_name"), errors->GetErrorDescription());
+    }
+
+    Y_UNIT_TEST(CannotRemoveAccessorWhileSubColumnIndexExists) {
+        auto schema = MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true);
+        NKikimrSchemeOp::TColumnTableSchema indexes;
+        auto index = MakeIndex("BLOOM_FILTER");
+        SetSubColumn(index.MutableBloomFilter()->MutableDataExtractor());
+        *indexes.AddIndexes() = index;
+        TSimpleErrorCollector errors;
+        UNIT_ASSERT(schema.ParseIndexesFromFullSchema(indexes, errors));
+        NKikimrSchemeOp::TAlterColumnTableSchema proto;
+        auto* column = proto.AddAlterColumns();
+        column->SetName("value");
+        column->MutableDataAccessorConstructor()->SetClassName("UNDEFINED");
+        TOlapSchemaUpdate update;
+        UNIT_ASSERT(update.Parse(proto, errors));
+        auto changed = schema;
+        UNIT_ASSERT(!changed.Update(update, errors));
+        UNIT_ASSERT_C(errors->GetErrorDescription().Contains("sub_columns"), errors->GetErrorDescription());
+
+        // Removing the index in the same schema change makes removing the accessor valid.
+        proto.AddDropIndexes("test_index");
+        TOlapSchemaUpdate validUpdate;
+        TSimpleErrorCollector validErrors;
+        UNIT_ASSERT(validUpdate.Parse(proto, validErrors));
+        UNIT_ASSERT_C(schema.Update(validUpdate, validErrors), validErrors->GetErrorDescription());
+    }
+
+    Y_UNIT_TEST(CountMinSketchRejectsMultipleColumns) {
+        auto schema = MakeSchema("Utf8", NScheme::NTypeIds::Utf8);
+        NKikimrSchemeOp::TAlterColumnTableSchema proto;
+        *proto.AddUpsertIndexes() = MakeRequest("COUNT_MIN_SKETCH");
+        proto.MutableUpsertIndexes(0)->MutableCountMinSketch()->AddColumnNames("key");
+        TOlapSchemaUpdate update;
+        TSimpleErrorCollector errors;
+        UNIT_ASSERT(update.Parse(proto, errors));
+        UNIT_ASSERT(!schema.Update(update, errors));
+        UNIT_ASSERT_C(errors->GetErrorDescription().Contains("exactly one"), errors->GetErrorDescription());
+    }
+
+    Y_UNIT_TEST(JsonUintParametersDoNotTruncate) {
+        using namespace NOlap::NIndexes::NIndexParameters;
+        std::optional<ui32> size;
+        NJson::TJsonValue json;
+        json[NGrammSize] = (ui64(1) << 32) + 3;
+        auto status = MakeOptionalUintField(NGrammSize, size, "invalid ngram size").Parse(json);
+        UNIT_ASSERT(status.IsFail());
+        UNIT_ASSERT(!size);
+        json[NGrammSize] = ui64(3);
+        UNIT_ASSERT(MakeOptionalUintField(NGrammSize, size, "invalid ngram size").Parse(json));
+        UNIT_ASSERT_VALUES_EQUAL(*size, 3);
+    }
+}
+
+} // namespace NKikimr::NSchemeShard

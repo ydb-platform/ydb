@@ -38,7 +38,7 @@ struct TRequestSettings {
 
 inline TConclusionStatus ValidateRequest(const TRequestSettings& request) {
     const double fpp = request.ResolvedFalsePositiveProbability();
-    if (fpp <= 0 || fpp >= 1) {
+    if (!std::isfinite(fpp) || fpp <= 0 || fpp >= 1) {
         return TConclusionStatus::Fail("false_positive_probability have to be in bloom filter features as double field in interval (0, 1)");
     }
 

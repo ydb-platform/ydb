@@ -27,7 +27,7 @@ TVector<ISubOperation::TPtr> CreateColumnTableWithLocalIndexes(TOperationId next
         TOlapSchema tableSchema;
         if (!tableSchema.ParseFromProto(schema, errors, AppData()->ColumnShardConfig.GetAllowNullableColumnsInPK())) {
             TString msg = errors->Ok() ? TString("Failed to parse column table schema") : errors->GetErrorMessage();
-            return {CreateReject(nextId, NKikimrScheme::StatusSchemeError, msg)};
+            return {CreateReject(nextId, errors->Ok() ? NKikimrScheme::StatusSchemeError : errors->GetStatus(), msg)};
         }
 
         NKikimrSchemeOp::TColumnTableSchema normalizedSchema;

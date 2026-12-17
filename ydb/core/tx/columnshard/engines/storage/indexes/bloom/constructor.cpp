@@ -34,6 +34,10 @@ bool IsSupportedColumnType(const NScheme::TTypeId typeId, const TReadDataExtract
 
 std::shared_ptr<IIndexMeta> TBloomIndexConstructor::DoCreateIndexMeta(
     const ui32 indexId, const TString& indexName, const NSchemeShard::TOlapSchema& currentSchema, NSchemeShard::IErrorCollector& errors) const {
+    if (ColumnName.empty()) {
+        errors.AddError("column_name cannot be empty for a new index");
+        return nullptr;
+    }
     auto* columnInfo = currentSchema.GetColumns().GetByName(GetColumnName());
     if (!columnInfo) {
         errors.AddError("no column with name " + GetColumnName());

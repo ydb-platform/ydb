@@ -171,7 +171,7 @@ public:
 
     static TConclusionStatus ValidateParams(const double falsePositiveProbability, const ui32 nGrammSize, const std::optional<ui32>& hashesCount,
         const std::optional<ui32>& filterSizeBytes) {
-        if (falsePositiveProbability <= 0 || falsePositiveProbability >= 1) {
+        if (!std::isfinite(falsePositiveProbability) || falsePositiveProbability <= 0 || falsePositiveProbability >= 1) {
             return TConclusionStatus::Fail("FalsePositiveProbability have to be in interval (0, 1)");
         }
 
@@ -194,6 +194,10 @@ public:
     }
 
     static TConclusionStatus ValidateRequest(const TRequestSettings& request) {
+        const double probability = request.ResolvedFalsePositiveProbability();
+        if (!std::isfinite(probability) || probability <= 0 || probability >= 1) {
+            return TConclusionStatus::Fail("FalsePositiveProbability have to be in interval (0, 1)");
+        }
         if (request.IsOldSizingMode() && !CheckRecordsCount(request.ResolvedRecordsCount())) {
             return TConclusionStatus::Fail("records_count have to be in bloom ngramm filter in interval " + GetRecordsCountIntervalString());
         }

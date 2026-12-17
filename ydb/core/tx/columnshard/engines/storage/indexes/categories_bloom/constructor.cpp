@@ -4,12 +4,18 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
 
+#include <cmath>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NIndexes::NCategoriesBloom {
 
 std::shared_ptr<IIndexMeta> TBloomIndexConstructor::DoCreateIndexMeta(
     const ui32 indexId, const TString& indexName, const NSchemeShard::TOlapSchema& currentSchema, NSchemeShard::IErrorCollector& errors) const {
+    if (ColumnName.empty()) {
+        errors.AddError("column_name cannot be empty for a new index");
+        return nullptr;
+    }
     auto* columnInfo = currentSchema.GetColumns().GetByName(GetColumnName());
     if (!columnInfo) {
         errors.AddError("no column with name " + GetColumnName());
@@ -31,7 +37,7 @@ NKikimr::TConclusionStatus TBloomIndexConstructor::DoDeserializeFromJson(const N
         return TConclusionStatus::Fail("false_positive_probability have to be in bloom filter features as double field");
     }
     FalsePositiveProbability = jsonInfo["false_positive_probability"].GetDouble();
-    if (FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
+    if (!std::isfinite(FalsePositiveProbability) || FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
         return TConclusionStatus::Fail("false_positive_probability have to be in bloom filter features as double field in interval [0.01, 1)");
     }
     return TConclusionStatus::Success();
@@ -53,7 +59,7 @@ NKikimr::TConclusionStatus TBloomIndexConstructor::DoDeserializeFromProto(const 
     }
     FalsePositiveProbability =
         bFilter.HasFalsePositiveProbability() ? bFilter.GetFalsePositiveProbability() : NDefaults::FalsePositiveProbability;
-    if (FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
+    if (!std::isfinite(FalsePositiveProbability) || FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
         const TString errorMessage = "FalsePositiveProbability have to be in interval[0.01, 1)";
         YDB_LOG_ERROR("",
             {"problem", errorMessage});

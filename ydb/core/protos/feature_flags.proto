@@ -563,4 +563,7 @@ message TFeatureFlags {
     optional bool EnableKqpPeepholeCache = 433 [default = false];
     // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
     optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
+    // In NORMAL with only two writable realms available, send MinLatency puts to up to
+    // three disks per realm. The write quorum stays 2+2. Explicit 3x3 takes precedence.
+    optional bool Enable3x3RequestsForDegradedMirror3DCMinLatencyPut = 435 [default = false];
 }

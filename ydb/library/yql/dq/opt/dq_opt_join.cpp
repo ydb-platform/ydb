@@ -1377,7 +1377,13 @@ TExprNode::TPtr SqueezeJoinInputToDict(TExprNode::TPtr&& input, size_t width, co
         .Seal().Build();
 }
 
-using TModifyKeysList = std::vector<std::tuple<TCoAtom, TCoAtom, ui32, const TTypeAnnotationNode*>>;
+struct TJoinKeyCast {
+    TCoAtom Source;
+    TCoAtom Member;
+    TCoAtom Column;
+    ui32 Index;
+    const TTypeAnnotationNode* Type;
+};
 
 const TTypeAnnotationNode* GetBlockHashShuffleKeyType(
     const TTypeAnnotationNode* leftType,
@@ -1400,7 +1406,7 @@ TCoLambda PrepareJoinSide(
     TPositionHandle pos,
     const std::map<std::string_view, ui32>& columns,
     const std::vector<TCoAtom>& keys,
-    TModifyKeysList& remap,
+    const std::vector<TJoinKeyCast>& remap,
     bool filter,
     TExprNode::TListType& keysList,
     TExprContext& ctx) {
@@ -1425,13 +1431,13 @@ TCoLambda PrepareJoinSide(
                         }
                         for (const auto& key : remap) {
                             parent.List(i++)
-                                .Add(0, std::get<1>(key).Ptr())
+                                .Add(0, key.Member.Ptr())
                                 .Callable(1, "StrictCast")
                                     .Callable(0, "Member")
                                         .Arg(0, "row")
-                                        .Add(1, std::get<0>(key).Ptr())
+                                        .Add(1, key.Source.Ptr())
                                     .Seal()
-                                    .Add(1, ExpandType(pos, *std::get<const TTypeAnnotationNode*>(key), ctx))
+                                    .Add(1, ExpandType(pos, *key.Type, ctx))
                                 .Seal()
                             .Seal();
                         }
@@ -1446,8 +1452,8 @@ TCoLambda PrepareJoinSide(
         check.reserve(keys.size() + remap.size());
         unwrap.reserve(remap.size());
         std::transform(keys.cbegin(), keys.cend(), std::back_inserter(check), [&](const TCoAtom& key) { return key.Ptr(); });
-        std::for_each(remap.cbegin(), remap.cend(), [&](const TModifyKeysList::value_type& key) {
-            (ETypeAnnotationKind::Optional == std::get<const TTypeAnnotationNode*>(key)->GetKind() ? check : unwrap).emplace_back(std::get<1>(key).Ptr());
+        std::for_each(remap.cbegin(), remap.cend(), [&](const TJoinKeyCast& key) {
+            (ETypeAnnotationKind::Optional == key.Type->GetKind() ? check : unwrap).emplace_back(key.Member.Ptr());
         });
         preprocess = Build<TCoSkipNullMembers>(ctx, preprocess->Pos())
             .Input(std::move(preprocess))
@@ -1461,9 +1467,9 @@ TCoLambda PrepareJoinSide(
         }
     }
 
-    for (auto& key : remap) {
-        const auto index = std::get<ui32>(key);
-        keysList[index] = ctx.ChangeChild(*keysList[index], LeftOrRight ? TDqJoinKeyTuple::idx_LeftColumn : TDqJoinKeyTuple::idx_RightColumn, std::get<1>(key).Ptr());
+    for (const auto& key : remap) {
+        auto& tuple = keysList[key.Index];
+        tuple = ctx.ChangeChild(*tuple, LeftOrRight ? TDqJoinKeyTuple::idx_LeftColumn : TDqJoinKeyTuple::idx_RightColumn, key.Column.Ptr());
     }
 
     return Build<TCoLambda>(ctx, preprocess->Pos())
@@ -1611,11 +1617,19 @@ TExprBase DqBuildHashJoin(
     const bool filter = joinType == "Inner"sv || joinType.ends_with("Semi");
     const bool leftKind = joinType.starts_with("Left"sv);
     const bool rightKind = joinType.starts_with("Right"sv);
-    TModifyKeysList remapLeft, remapRight;
+    std::vector<TJoinKeyCast> remapLeft, remapRight;
     bool shuffleLeftSide = !join.ShuffleLeftSideBy() || !join.ShuffleLeftSideBy().Cast().Empty() || !shuffleElimination;
     bool shuffleRightSide = !join.ShuffleRightSideBy() || !join.ShuffleRightSideBy().Cast().Empty() || !shuffleElimination;
     THashMap<TString, TString> leftColumnRemap;
     THashMap<TString, TString> rightColumnRemap;
+
+    // The join tuple stores the label separately. Multi-label rows and shuffles use the full name.
+    const auto castMember = [&](const TExprBase& labels, const TCoAtom& label, const TCoAtom& column) {
+        return labels.Maybe<TCoAtomList>()
+            ? TCoAtom(ctx.NewAtom(column.Pos(), FullColumnName(label.Value(), column.Value())))
+            : column;
+    };
+
     if (shuffleLeftSide && shuffleRightSide /* for columnshardhashv1 (shuffle elimination) it is important to save original types for join predicate */) {
         for (ui32 i = 0U; i < rightJoinKeys.size() && !badKey; ++i) {
             const auto keyType1 = leftStructType->FindItemType(leftJoinKeys[i]);
@@ -1636,14 +1650,18 @@ TExprBase DqBuildHashJoin(
                         commonType = GetBlockHashShuffleKeyType(keyType1, keyType2, commonType, ctx);
                     }
                     if (!IsSameAnnotation(*keyType1, *commonType)) {
-                        TString rename = (TString("_yql_dq_key_left_") + ToString(i));
-                        leftColumnRemap[leftJoinKeys[i].StringValue()] = rename;
-                        remapLeft.emplace_back(leftJoinKeys[i], ctx.NewAtom(leftJoinKeys[i].Pos(), std::move(rename), TNodeFlags::Default), i, commonType);
+                        const auto& source = leftJoinKeys[i];
+                        const TCoAtom column(ctx.NewAtom(source.Pos(), TString("_yql_dq_key_left_") + ToString(i), TNodeFlags::Default));
+                        const auto member = castMember(join.LeftLabel(), join.JoinKeys().Item(i).LeftLabel(), column);
+                        leftColumnRemap[source.StringValue()] = member.StringValue();
+                        remapLeft.push_back({source, member, column, i, commonType});
                     }
                     if (!IsSameAnnotation(*keyType2, *commonType)) {
-                        TString rename = TString("_yql_dq_key_right_") + ToString(i);
-                        rightColumnRemap[rightJoinKeys[i].StringValue()] = rename;
-                        remapRight.emplace_back(rightJoinKeys[i], ctx.NewAtom(rightJoinKeys[i].Pos(), rename, TNodeFlags::Default), i, commonType);
+                        const auto& source = rightJoinKeys[i];
+                        const TCoAtom column(ctx.NewAtom(source.Pos(), TString("_yql_dq_key_right_") + ToString(i), TNodeFlags::Default));
+                        const auto member = castMember(join.RightLabel(), join.JoinKeys().Item(i).RightLabel(), column);
+                        rightColumnRemap[source.StringValue()] = member.StringValue();
+                        remapRight.push_back({source, member, column, i, commonType});
                     }
                 }
             } else

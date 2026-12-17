@@ -2178,6 +2178,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
         UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
+        UNIT_ASSERT(result->Objects[0].Undescribed);
         UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
         UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 2);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
@@ -2207,6 +2208,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 10);
         result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!result->Objects[0].Undescribed);
         UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
     }
@@ -2340,6 +2342,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT_VALUES_EQUAL(topic.Identity, "20");
             UNIT_ASSERT(topic.Finished);
             UNIT_ASSERT_C(!topic.Issue, "no issue to fail the target with");
+            UNIT_ASSERT(topic.Undescribed);
             UNIT_ASSERT(topic.Targets.empty());
             UNIT_ASSERT_VALUES_EQUAL(topic.PartitionCount, 0);
             UNIT_ASSERT(!result->Version);

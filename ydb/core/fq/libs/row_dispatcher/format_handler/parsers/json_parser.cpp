@@ -1286,12 +1286,22 @@ private:
                         ReplayBuffer[0] = '[';
                         std::copy(rawJson.begin(), rawJson.end(), ReplayBuffer.begin() + 1);
                         ReplayBuffer[replaySize - 1] = ']';
+                        simdjson::ondemand::document replayDocument;
+                        bool indexed = false;
                         for (const size_t columnId : columnIds) {
-                            simdjson::ondemand::document replayDocument;
-                            if (const auto error =
-                                    ReplayParser.iterate(ReplayBuffer.data(), replaySize, ReplayBuffer.size()).get(replayDocument);
-                                error) {
-                                return replayError(error);
+                            if (indexed && replayDocument.is_alive()) {
+                                // Reuse stage 1's structural index; all previous value wrappers
+                                // have left scope before resetting the string and token cursors.
+                                replayDocument.rewind();
+                            } else {
+                                // A fatal projection error may abandon the iterator. Re-index
+                                // only in that case, so later projections still get a fresh view.
+                                if (const auto error =
+                                        ReplayParser.iterate(ReplayBuffer.data(), replaySize, ReplayBuffer.size()).get(replayDocument);
+                                    error) {
+                                    return replayError(error);
+                                }
+                                indexed = true;
                             }
                             simdjson::ondemand::array replayArray;
                             if (const auto error = replayDocument.get_array().get(replayArray); error) {

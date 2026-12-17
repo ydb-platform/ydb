@@ -369,9 +369,10 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_EQUAL(f.Receive(true), plan);
     }
 
-    Y_UNIT_TEST(RestoresPreparedGraphAfterMetadataFailure) {
+    Y_UNIT_TEST_TWIN(RestoresPreparedGraphAfterMetadataFailure, LegacyFallback) {
         auto settings = MakeSettings(true, true, 100, {});
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
         TPreCboFixture f(settings, /*mockOptimizer=*/false);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
         UNIT_ASSERT_VALUES_EQUAL(counters.CompileQueryCacheVersion->Val(), 2);
@@ -413,7 +414,15 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
                 }
             });
             f.SendByUid(uid);
-            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNAVAILABLE);
+            if (LegacyFallback) {
+                f.Hold();
+                f.ReleaseUncacheable();
+                const auto fallback = f.Receive(false);
+                UNIT_ASSERT(!fallback->UsedNewRbo);
+                UNIT_ASSERT_VALUES_EQUAL(fallback->Uid, uid);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNAVAILABLE);
+            }
             UNIT_ASSERT(injected);
         }
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 1);

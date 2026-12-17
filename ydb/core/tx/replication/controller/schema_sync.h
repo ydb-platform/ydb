@@ -40,6 +40,8 @@ struct TNotReplicatedObject {
     bool operator==(const TNotReplicatedObject&) const = default;
 };
 
+inline constexpr TStringBuf IndexBuildCancelledReason = "Index build was cancelled at DONE";
+
 struct TSchemaObject {
     ui64 Id = 0;
     TString SrcPath;

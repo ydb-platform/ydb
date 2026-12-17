@@ -523,7 +523,7 @@ public:
 
         NKikimrSchemeOp::TBackupTask tableSchemeSnapshot;
         if (captureTableSchemeSnapshot && !MakeTableSchemeSnapshot(
-                context.SS, context.Ctx, srcPath.Base()->PathId, tableSchemeSnapshot, errStr))
+                context.SS, context.Ctx, srcPath.Base()->PathId, /*includeIndexData=*/ false, tableSchemeSnapshot, errStr))
         {
             result->SetError(NKikimrScheme::StatusSchemeError, errStr);
             return result;

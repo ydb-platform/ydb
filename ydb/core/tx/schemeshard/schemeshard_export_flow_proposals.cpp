@@ -150,7 +150,7 @@ static TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(
 TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {
     auto description = GetDescription(ss, tablePathId);
     auto& table = *description.MutableTable();
-    FilterExportIndexes(ss, tablePathId, table);
+    FilterExportIndexes(ss, tablePathId, table, /*includeIndexData=*/ true);
     return PrepareIndexExportMetadata(table, encrypted);
 }
 
@@ -469,8 +469,9 @@ static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
 }
 
 static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task,
-        const TPath& sourcePath, const TPath& exportItemPath, bool allowMissingSource, TString& error) {
+        const TPath& sourcePath, const TPath& exportItemPath, const TExportInfo& exportInfo, TString& error) {
     error.clear();
+    const bool allowMissingSource = exportInfo.Kind == TExportInfo::EKind::YT;
     const auto* snapshot = FindTableSchemeSnapshot(ss, exportItemPath);
     const bool validateCopyLayout = !allowMissingSource && (!snapshot || !snapshot->HasTable());
     NKikimrSchemeOp::TBackupTask legacySnapshot;
@@ -489,7 +490,8 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
                 {"exportItemPath", exportItemPath.PathString()},
             );
         }
-        if (!MakeTableSchemeSnapshot(ss, TlsActivationContext->AsActorContext(), sourcePath.Base()->PathId, legacySnapshot, error)) {
+        if (!MakeTableSchemeSnapshot(ss, TlsActivationContext->AsActorContext(), sourcePath.Base()->PathId,
+                exportInfo.IncludeIndexData, legacySnapshot, error)) {
             return false;
         }
         snapshot = &legacySnapshot;
@@ -569,7 +571,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         task.SetTableName(ToString(itemIdx));
 
         if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss),
-                exportPath.Child(ToString(itemIdx)), exportInfo.Kind == TExportInfo::EKind::YT, error)) {
+                exportPath.Child(ToString(itemIdx)), exportInfo, error)) {
             return nullptr;
         }
     } else {
@@ -589,7 +591,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         task.SetTableName(childName);
 
         if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss),
-                parentPath.Child(childName), exportInfo.Kind == TExportInfo::EKind::YT, error)) {
+                parentPath.Child(childName), exportInfo, error)) {
             return nullptr;
         }
     }

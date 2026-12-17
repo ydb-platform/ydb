@@ -1897,35 +1897,45 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(
     return DescribePath(self, ctx, path, options);
 }
 
+static bool IsTemporaryRebuildIndex(
+    const TSchemeShard* ss,
+    const TPathId& tablePathId,
+    const TPathId& indexPathId,
+    TStringBuf indexName
+) {
+    const auto name = indexName;
+    ui64 buildId;
+    if (!indexName.SkipPrefix("__ydb_rebuild_") || !TryFromString(indexName, buildId) || indexName != ToString(buildId)) {
+        return false;
+    }
+    const auto* build = ss->IndexBuilds.FindPtr(TIndexBuildId(buildId));
+    // A replacement may be Ready while it still has its temporary name.
+    return build && (*build)->TablePathId == tablePathId && (*build)->RebuildIndexName == name
+        && ss->PathsById.at(indexPathId)->CreateTxId == (*build)->InitiateTxId;
+}
+
 bool IsIndexReadyForExport(
     const TSchemeShard* ss,
     const TPathId& tablePathId,
     const TPathId& indexPathId,
     TStringBuf indexName
 ) {
-    const auto& index = ss->Indexes.at(indexPathId);
-    if (index->State != NKikimrSchemeOp::EIndexStateReady) {
-        return false;
-    }
-
-    const auto name = indexName;
-    ui64 buildId;
-    if (indexName.SkipPrefix("__ydb_rebuild_") && TryFromString(indexName, buildId) && indexName == ToString(buildId)) {
-        const auto* build = ss->IndexBuilds.FindPtr(TIndexBuildId(buildId));
-        // A replacement may be Ready while it still has its temporary name.
-        if (build && (*build)->TablePathId == tablePathId && (*build)->RebuildIndexName == name
-            && ss->PathsById.at(indexPathId)->CreateTxId == (*build)->InitiateTxId) {
-            return false;
-        }
-    }
-    return true;
+    return ss->Indexes.at(indexPathId)->State == NKikimrSchemeOp::EIndexStateReady
+        && !IsTemporaryRebuildIndex(ss, tablePathId, indexPathId, indexName);
 }
 
-void FilterExportIndexes(const TSchemeShard* ss, const TPathId& tablePathId, NKikimrSchemeOp::TTableDescription& table) {
+void FilterExportIndexes(
+    const TSchemeShard* ss,
+    const TPathId& tablePathId,
+    NKikimrSchemeOp::TTableDescription& table,
+    bool includeIndexData
+) {
     auto& indexes = *table.MutableTableIndexes();
     indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](const auto& index) {
-        return !IsIndexReadyForExport(ss, tablePathId,
-            TPathId(index.GetPathOwnerId(), index.GetLocalPathId()), index.GetName());
+        const TPathId indexPathId(index.GetPathOwnerId(), index.GetLocalPathId());
+        // A definition-only export can rebuild an index whose data is unavailable.
+        return (includeIndexData && index.GetState() != NKikimrSchemeOp::EIndexStateReady)
+            || IsTemporaryRebuildIndex(ss, tablePathId, indexPathId, index.GetName());
     }), indexes.end());
 }
 
@@ -1933,6 +1943,7 @@ bool MakeTableSchemeSnapshot(
     TSchemeShard* self,
     const TActorContext& ctx,
     const TPathId& sourcePathId,
+    bool includeIndexData,
     NKikimrSchemeOp::TBackupTask& snapshot,
     TString& error
 ) {
@@ -1977,7 +1988,7 @@ bool MakeTableSchemeSnapshot(
     }
 
     if (sourceDescription.HasTable()) {
-        FilterExportIndexes(self, sourcePathId, *sourceDescription.MutableTable());
+        FilterExportIndexes(self, sourcePathId, *sourceDescription.MutableTable(), includeIndexData);
         for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
             const int topicCount = snapshot.GetChangefeedUnderlyingTopics().size();
             NKikimrSchemeOp::TPathDescription cdcDescription;

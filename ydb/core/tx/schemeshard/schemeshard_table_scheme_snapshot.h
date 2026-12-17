@@ -11,12 +11,18 @@ bool IsIndexReadyForExport(
     TStringBuf indexName
 );
 
-void FilterExportIndexes(const TSchemeShard* ss, const TPathId& tablePathId, NKikimrSchemeOp::TTableDescription& table);
+void FilterExportIndexes(
+    const TSchemeShard* ss,
+    const TPathId& tablePathId,
+    NKikimrSchemeOp::TTableDescription& table,
+    bool includeIndexData
+);
 
 bool MakeTableSchemeSnapshot(
     TSchemeShard* self,
     const TActorContext& ctx,
     const TPathId& sourcePathId,
+    bool includeIndexData,
     NKikimrSchemeOp::TBackupTask& snapshot,
     TString& error
 );

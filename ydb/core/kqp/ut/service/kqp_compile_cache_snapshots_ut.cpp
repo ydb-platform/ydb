@@ -232,8 +232,9 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
             appData.UpdateRuntimeFlags(flags);
             f.Runtime.Send(f.ServiceActor, f.Edge, new TEvFeatureFlags::TEvChanged());
         };
+        const TString selectIds = "SELECT id FROM `/Root/foo` WHERE id > 1;";
         auto sendOneOff = [&](TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-            f.Send("root@builtin", std::move(tempTables), "SELECT id FROM `/Root/foo` WHERE id > 1;", /*prepare=*/false, /*keepInCache=*/false);
+            f.Send("root@builtin", std::move(tempTables), selectIds, /*prepare=*/false, /*keepInCache=*/false);
         };
 
         TString key = "first";
@@ -253,24 +254,25 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
 
         f.Send();
         const auto firstPlan = f.Receive(false);
-        const auto firstFragment = lastFragment;
-        UNIT_ASSERT(!firstFragment.expired());
 
-        // The rejected result must leave the shared key empty and the existing fragment live.
-        key = "shared";
-        sendOneOff();
+        // The next compilation can reuse the fragment even though the full plan was uncacheable.
+        key = "uncacheable-plan";
+        f.Send("root@builtin", nullptr, selectIds);
         f.Hold();
         f.ReleaseUncacheable();
+        UNIT_ASSERT(!f.Receive(false)->AllowCache);
+        const auto fragment = lastFragment;
+        UNIT_ASSERT(!fragment.expired());
+        sendOneOff();
         f.Receive(false);
-        UNIT_ASSERT(lastFragment.expired());
-        UNIT_ASSERT(!firstFragment.expired());
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), fragment.lock());
 
         // The hook returns a shareable fragment while this query reads a temp table.
+        key = "shared";
         executeInSession("SELECT id FROM TempFragments WHERE id > 1;", NYdb::NQuery::TTxControl::BeginTx().CommitTx());
         UNIT_ASSERT(hasLookup);
         const auto shared = lastFragment;
         UNIT_ASSERT(!shared.expired());
-        UNIT_ASSERT(firstFragment.expired());
         f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
         f.Receive(false);
         UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
@@ -287,7 +289,7 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         sendOneOff(NTest::SomeTempTables());
         f.Receive(false);
         UNIT_ASSERT_EQUAL(lastFragment.lock(), overrideFragment.lock());
-        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true, false, true}));
+        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, true, false, true, false, true}));
 
         // Hold one response across a flag restart. Other queries can finish while it is held.
         key = "pending";

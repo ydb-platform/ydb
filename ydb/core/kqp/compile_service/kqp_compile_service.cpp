@@ -1264,7 +1264,7 @@ private:
                     }
                 }
 
-                if (compileResult->AllowCache && !isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
+                if (!isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
                     PeepholeCache->Publish(std::move(ev->Get()->CacheOutput.NewPeephole));
                 }
 

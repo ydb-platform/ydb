@@ -20,15 +20,6 @@
 #include <map>
 #include <set>
 
-#define SRC_LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG(prio, s) LOG_LOG_S(*TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-
 namespace NFq::NMessageStream {
 
 using namespace NYql;
@@ -439,7 +430,7 @@ private:
         if (ev.Get()->Cookie && !Clusters.empty()) {
             auto index = ev.Get()->Cookie - 1;
             auto& clusterState = Clusters[index];
-            SRC_LOG_T("SessionId: " << GetSessionId(index) << " Source data ready");
+            LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId(index) << " Source data ready");
             clusterState.SubscribedOnEvent = false;
             Metrics.InFlySubscribe->Dec();
             if (clusterState.WaitEventStartedAt) {
@@ -469,7 +460,7 @@ private:
 
     void Handle(TEvPrivate::TEvReconnectSession::TPtr&) {
         for (auto& clusterState : Clusters) {
-            SRC_LOG_D("SessionId: " << GetSessionId(clusterState.Index)
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId(clusterState.Index)
                                     << ", Reconnect epoch: " << (Metrics.ReconnectRate ? Metrics.ReconnectRate->Val() : 0));
         }
         CloseSessions();
@@ -521,7 +512,7 @@ private:
     void Handle(TEvPrivate::TEvRequestPartitionStatus::TPtr&) {
         StatusRequestScheduled = false;
         for (const auto& [key, session] : ActivePartitionSessions) {
-            SRC_LOG_D("RequestStatus for partition " << key.PartitionId << " cluster \"" << key.Cluster << "\"");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "RequestStatus for partition " << key.PartitionId << " cluster \"" << key.Cluster << "\"");
             session->RequestStatus();
         }
         ScheduleStatusRequest();
@@ -553,7 +544,7 @@ private:
 
         for (const auto& clusterState : Clusters) {
             if (const auto& readSession = clusterState.ReadSession) {
-                SRC_LOG_D("Check Read Session, cluster: " << clusterState.Config.Name << ", is ready: " << readSession->WaitEvent().IsReady());
+                LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Check Read Session, cluster: " << clusterState.Config.Name << ", is ready: " << readSession->WaitEvent().IsReady());
             }
         }
     }
@@ -571,7 +562,7 @@ private:
             Metrics.InFlyAsyncInputData->Dec();
             CaNotified = false;
         }
-        SRC_LOG_T("SessionId: " << GetSessionId() << " GetAsyncInputData freeSpace = " << freeSpace);
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId() << " GetAsyncInputData freeSpace = " << freeSpace);
         finished = FinishedByOffsets && ReadyBuffer.empty();
 
         const auto now = TInstant::Now();
@@ -638,7 +629,7 @@ private:
             const auto watermark = WatermarkTracker->HandleIdleness(now);
 
             if (watermark) {
-                SRC_LOG_T("SessionId: " << GetSessionId() << " Idleness watermark " << *watermark << " was produced");
+                LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId() << " Idleness watermark " << *watermark << " was produced");
                 PushWatermarkToReady(*watermark);
                 recheckBatch = true;
             }
@@ -670,7 +661,7 @@ private:
         if (Partitions.size() != FinishedPartitions.size()) {
             return;
         }
-        SRC_LOG_I("SessionId: " << GetSessionId() << ", Finish by offsets");
+        LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId() << ", Finish by offsets");
         FinishedByOffsets = true;
 
         // Keep the session alive for checkpoint acknowledgements. PassAway
@@ -857,7 +848,7 @@ private:
             Send(SelfId(), new TEvPrivate::TEvSourceDataReady());
         }
 
-        SRC_LOG_T("SessionId: " << GetSessionId() << " Return ready batch."
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId() << " Return ready batch."
                                 << " DataCount = " << buffer.RowCount() << " Watermark = " << (watermark ? ToString(*watermark) : "none")
                                 << " Used space = " << usedSpace);
         return true;
@@ -865,7 +856,7 @@ private:
 
     // must be called with bound allocator
     void PushWatermarkToReady(TInstant watermark) {
-        SRC_LOG_D("SessionId: " << GetSessionId() << " New watermark " << watermark << " was generated");
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId() << " New watermark " << watermark << " was generated");
 
         if (Y_UNLIKELY(ReadyBuffer.empty() || ReadyBuffer.back().Watermark.Defined())) {
             ReadyBuffer.emplace_back(watermark, 0);
@@ -895,14 +886,14 @@ private:
 
         for (auto& clusterState : Clusters) {
             const auto checkTime = CheckPartitionCountPeriod * RandomNumber<double>();
-            SRC_LOG_T("Next partition count check in " << checkTime << " seconds (cluster \"" << clusterState.Config.Name << "\")");
+            LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Next partition count check in " << checkTime << " seconds (cluster \"" << clusterState.Config.Name << "\")");
             Schedule(checkTime, new TEvPrivate::TEvCheckPartitionCount(clusterState.Index));
         }
     }
 
     void Handle(TEvPrivate::TEvCheckPartitionCount::TPtr& ev) {
         auto& clusterState = Clusters[ev->Get()->ClusterIndex];
-        SRC_LOG_T("Checking partition count for topic \"" << Settings.Stream << "\", cluster \"" << clusterState.Config.Name << "\"");
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Checking partition count for topic \"" << Settings.Stream << "\", cluster \"" << clusterState.Config.Name << "\"");
 
         GetTopicClient(clusterState)
             .DescribeStream()
@@ -928,7 +919,7 @@ private:
         auto partitionsCount = ev->Get()->PartitionsCount;
 
         if (ev->Get()->Issues) {
-            SRC_LOG_W("Periodic DescribeTopic failed for topic \"" << Settings.Stream << "\""
+            LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Periodic DescribeTopic failed for topic \"" << Settings.Stream << "\""
                                                                    << " on cluster index " << clusterIndex << ": "
                                                                    << ev->Get()->Issues->ToOneLineString());
             return;
@@ -941,7 +932,7 @@ private:
             }
             message << " is changed from " << Clusters[clusterIndex].Config.PartitionsCount << " to " << partitionsCount
                     << ". You need to restart (alter with text or drop / create) query to read all partitions.";
-            SRC_LOG_E(message);
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << message);
             Send(ComputeActorId, new TEvAsyncInputError(InputIndex, TIssues({ TIssue(message) }), NYql::NDqProto::StatusIds::SCHEME_ERROR));
             return;
         }
@@ -992,12 +983,12 @@ private:
                 if (Self.Settings.TraceRecord) {
                     Self.Settings.TraceRecord(record);
                 }
-                SRC_LOG_T(
+                LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix <<
                     "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Data received, offset " << record.Id.Offset);
 
                 bool needSkip = false;
                 if (Self.Settings.StopAtCurrentEndOffsets && partitionInfo.EndOffset && *partitionInfo.EndOffset <= record.Id.Offset) {
-                    SRC_LOG_T("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. Message offset: "
+                    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. Message offset: "
                                             << record.Id.Offset << ", end offset: " << *partitionInfo.EndOffset << ")");
                     needSkip = true;
                 }
@@ -1008,7 +999,7 @@ private:
                 }
                 const auto partitionTime = record.WriteTime.value_or(TInstant::Zero());
                 if (Self.Settings.StopAtCurrentEndOffsets && partitionInfo.EndWriteTime && *partitionInfo.EndWriteTime <= partitionTime) {
-                    SRC_LOG_T("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. Message writetime: "
+                    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. Message writetime: "
                                             << partitionTime << ", end write time: " << *partitionInfo.EndWriteTime << ")");
                     needSkip = true;
                 }
@@ -1018,7 +1009,7 @@ private:
                 }
 
                 if (partitionTime < Self.StartingMessageTimestamp) {
-                    SRC_LOG_T("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. StartingMessageTimestamp: "
+                    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " Skip data. StartingMessageTimestamp: "
                                             << Self.StartingMessageTimestamp << ". Write time: " << partitionTime);
                     needSkip = true;
                 }
@@ -1052,14 +1043,14 @@ private:
                     continue;
                 }
                 activeBatch.Watermark = *maybeNewWatermark;
-                SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " New watermark " << *maybeNewWatermark << " was generated");
+                LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " New watermark " << *maybeNewWatermark << " was generated");
             }
         }
 
         void operator()(NFq::TMessageStreamSessionClosedEvent& ev) {
             TString message = (TStringBuilder() << "Read session to topic \"" << Self.Settings.Stream << "\""
                                                 << (Cluster ? (" [" + Cluster + ']') : "") << " was closed");
-            SRC_LOG_W("SessionId: " << Self.GetSessionId(Index) << " " << message << ": " << ev.Issues.ToOneLineString());
+            LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " " << message << ": " << ev.Issues.ToOneLineString());
 
             ClusterState.Available = false;
             Self.UpdateAvailableClustersMetric();
@@ -1086,7 +1077,7 @@ private:
                 TStringBuilder unavailableMessage;
                 unavailableMessage << "Failed to read topic \"" << Self.Settings.Stream << "\": " << unavailableClusters.size()
                                    << " clusters are unavailable simultaneously: " << JoinSeq(", ", unavailableClusters);
-                SRC_LOG_E(unavailableMessage);
+                LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << unavailableMessage);
                 Self.Send(Self.ComputeActorId,
                     new TEvAsyncInputError(Self.InputIndex, TIssues({ TIssue(unavailableMessage) }), NYql::NDqProto::StatusIds::UNAVAILABLE));
                 return;
@@ -1126,7 +1117,7 @@ private:
                 message << "Requested offsets do not exist in the topic \"" << Self.Settings.Stream << "\": offset " << *partitionInfo.Offset
                         << " for partition " << partitionKey.PartitionId << " exceeds the end offset " << endOffset
                         << ". The topic may have been recreated. Recreate or restart the streaming query.";
-                SRC_LOG_E("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " " << message);
+                LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " " << message);
                 Self.Send(Self.ComputeActorId,
                     new TEvAsyncInputError(Self.InputIndex, TIssues({ TIssue(message) }), NYql::NDqProto::StatusIds::BAD_REQUEST));
                 return;
@@ -1136,7 +1127,7 @@ private:
                 partitionInfo.EndOffset = endOffset;
                 if (Self.EndOffset && *Self.EndOffset < *partitionInfo.EndOffset) {
                     *partitionInfo.EndOffset = *Self.EndOffset;
-                    SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " End offset was changed to "
+                    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " End offset was changed to "
                                             << *partitionInfo.EndOffset);
                 }
 
@@ -1150,7 +1141,7 @@ private:
                 maxOffset = *partitionInfo.EndOffset - 1;
             }
 
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << "StartPartitionSessionEvent received (end offset "
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << "StartPartitionSessionEvent received (end offset "
                                     << endOffset << "), confirm StartPartitionSession with start offset "
                                     << (partitionInfo.Offset ? ToString(*partitionInfo.Offset) : "<null>") << ", max offset "
                                     << (maxOffset ? ToString(*maxOffset) : "<null>"));
@@ -1159,7 +1150,7 @@ private:
 
         void operator()(NFq::TMessageStreamPartitionStopRequestedEvent& event) {
             const auto partitionKey = MakePartitionKey(Cluster, event.PartitionControl);
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " StopPartitionSessionEvent received");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " StopPartitionSessionEvent received");
             auto it = Self.ActivePartitionSessions.find(partitionKey);
             if (it != Self.ActivePartitionSessions.end() && it->second == event.PartitionControl) {
                 Self.ActivePartitionSessions.erase(it);
@@ -1169,11 +1160,11 @@ private:
 
         void operator()(NFq::TMessageStreamPartitionExhaustedEvent& event) {
             const auto partitionKey = MakePartitionKey(Cluster, event.PartitionControl);
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " EndPartitionSessionEvent received");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " EndPartitionSessionEvent received");
             if (!Self.Settings.EnableStreamingAutopartitioning && !Self.Settings.StopAtCurrentEndOffsets) {
                 TStringBuilder message;
                 message << "Topic (" << Self.Settings.Stream << ") with auto partitioning is not supported.";
-                SRC_LOG_E(message);
+                LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << message);
                 Self.Send(Self.ComputeActorId,
                     new TEvAsyncInputError(Self.InputIndex, TIssues({ TIssue(message) }), NYql::NDqProto::StatusIds::SCHEME_ERROR));
             } else {
@@ -1188,7 +1179,7 @@ private:
             if (active == Self.ActivePartitionSessions.end() || active->second != event.PartitionControl) {
                 return;
             }
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " PartitionSessionStatusEvent:"
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " PartitionSessionStatusEvent:"
                                     << " CommittedOffset=" << (event.CommittedOffset ? ToString(*event.CommittedOffset) : "<unknown>")
                                     << " ReadOffset=" << (event.ReadOffset ? ToString(*event.ReadOffset) : "<unknown>") << " EndOffset="
                                     << (event.EndOffset ? ToString(*event.EndOffset) : "<unknown>") << " WriteTimeHighWatermark="
@@ -1205,7 +1196,7 @@ private:
                 // still delivered to the CA, since CheckFinishedByOffsets only closes the read
                 // session but does not clear ReadyBuffer.
                 if (partitionInfo.EndOffset && event.ReadOffset && *event.ReadOffset >= *partitionInfo.EndOffset) {
-                    SRC_LOG_I("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey
+                    LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey
                                             << " Partition finished by status check: ReadOffset="
                                             << (event.ReadOffset ? ToString(*event.ReadOffset) : "<unknown>")
                                             << " EndOffset=" << *partitionInfo.EndOffset);
@@ -1217,7 +1208,7 @@ private:
 
         void operator()(NFq::TMessageStreamPartitionClosedEvent& event) {
             const auto partitionKey = MakePartitionKey(Cluster, event.PartitionControl);
-            SRC_LOG_D("SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " PartitionSessionClosedEvent received");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << Self.GetSessionId(Index) << " Key: " << partitionKey << " PartitionSessionClosedEvent received");
             auto it = Self.ActivePartitionSessions.find(partitionKey);
             if (it != Self.ActivePartitionSessions.end() && it->second == event.PartitionControl) {
                 Self.ActivePartitionSessions.erase(it);

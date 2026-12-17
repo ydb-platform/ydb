@@ -21,11 +21,6 @@
 #include <yql/essentials/minikql/comp_nodes/mkql_saveload.h>
 #include <yql/essentials/utils/log/log.h>
 
-#define SRC_LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-
 namespace NYql::NDq::NInternal {
 
 namespace {
@@ -165,7 +160,7 @@ private:
                 continue;
             }
 
-            SRC_LOG_I("Rewind consumer \"" << Connection.GetConsumerName() << "\", topic \"" << Connection.GetTopicPath() << "\", partition "
+            LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Rewind consumer \"" << Connection.GetConsumerName() << "\", topic \"" << Connection.GetTopicPath() << "\", partition "
                                            << partition.GetPartitionId() << " from " << partition.GetCommittedOffset() << " to " << offset);
             ++PendingRequests;
 
@@ -209,7 +204,7 @@ private:
     }
 
     void Fail(const TString& message, const NYdb::TStatus& status) {
-        SRC_LOG_E(message << ": " << status.GetIssues().ToOneLineString());
+        LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << message << ": " << status.GetIssues().ToOneLineString());
 
         TIssue issue(message);
         for (const auto& subIssue : status.GetIssues()) {
@@ -355,7 +350,7 @@ void TPqReadState::SaveState(const NDqProto::TCheckpoint& /*checkpoint*/, TSourc
         partitionState->SetOffset(*info.Offset);
     }
 
-    SRC_LOG_D("SessionId: " << GetSessionId() << " SaveState, offsets: " << LogPartitionToOffset());
+    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "SessionId: " << GetSessionId() << " SaveState, offsets: " << LogPartitionToOffset());
 
     stateProto.SetStartingMessageTimestampMs(StartingMessageTimestamp.MilliSeconds());
     stateProto.SetIngressBytes(IngressStats.Bytes);
@@ -406,7 +401,7 @@ void TPqReadState::LoadState(const TSourceState& state) {
         ingressBytes += stateProto.GetIngressBytes();
     }
 
-    SRC_LOG_D(
+    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix <<
         "SessionId: " << GetSessionId() << " StartingMessageTs " << minStartingMessageTs << " Restoring offset: " << LogPartitionToOffset());
 
     StartingMessageTimestamp = minStartingMessageTs;

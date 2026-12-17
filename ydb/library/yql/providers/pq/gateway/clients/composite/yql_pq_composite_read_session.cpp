@@ -17,22 +17,6 @@
 #include <exception>
 #include <ranges>
 
-#define SRC_LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-
-#define SRC_LOG_AS_T(s) LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_D(s) LOG_DEBUG_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_I(s) LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_N(s) LOG_NOTICE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_W(s) LOG_WARN_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_E(s) LOG_ERROR_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_C(s) LOG_CRIT_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-
 namespace NYql {
 
 namespace {
@@ -259,7 +243,7 @@ public:
         ReadTimeValue.SetActorSystem(ActorContext());
         LogPrefix = TStringBuilder() << "[" << ActorName << "] TxId: " << TxId << ", TaskId: " << TaskId << ", Cluster: " << Cluster
                                      << ", TopicPath: " << TopicPath << ", SelfId: " << SelfId() << ". ";
-        SRC_LOG_D("Start, AmountPartitionsCount: " << AmountPartitionsCount);
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Start, AmountPartitionsCount: " << AmountPartitionsCount);
 
         ScheduleWakeup();
         SendValues();
@@ -272,7 +256,7 @@ public:
     );
 
     bool OnUnhandledException(const std::exception& e) final {
-        SRC_LOG_E("Unhandled exception: " << e.what());
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Unhandled exception: " << e.what());
         return true;
     }
 
@@ -284,12 +268,12 @@ private:
         const auto& counterId = record.GetCounterId();
         const auto value = record.GetScalar();
         const ui64 seqNo = record.GetSeqNo();
-        SRC_LOG_D("Received TEvOnAggregateUpdated, from " << ev->Sender << ", counter id: " << counterId << ", seq no: " << seqNo
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Received TEvOnAggregateUpdated, from " << ev->Sender << ", counter id: " << counterId << ", seq no: " << seqNo
                                                           << ", value: " << value);
 
         if (const auto [it, inserted] = ExternalSeqNo.emplace(counterId, seqNo); !inserted) {
             if (it->second > seqNo) {
-                SRC_LOG_N("Ignoring TEvOnAggregateUpdated, seq no is less than current seq no "
+                LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Ignoring TEvOnAggregateUpdated, seq no is less than current seq no "
                           << it->second << ", counter id: " << counterId << ", seq no: " << seqNo << ", value: " << value);
                 return;
             }
@@ -300,11 +284,11 @@ private:
         if (counterId == PartitionsCountValue.GetId()) {
             AllPartitionsStarted = value == AmountPartitionsCount;
             Metrics.UpdatePendingPartitionsCount(AmountPartitionsCount - value);
-            SRC_LOG_D("Partitions started: " << value << ", AmountPartitionsCount: " << AmountPartitionsCount);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Partitions started: " << value << ", AmountPartitionsCount: " << AmountPartitionsCount);
         } else if (counterId == ReadTimeValue.GetId()) {
             ExternalReadTime = TInstant::MilliSeconds(value);
             Metrics.UpdateExternalReadTime(*ExternalReadTime);
-            SRC_LOG_D("ExternalReadTime: " << *ExternalReadTime);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "ExternalReadTime: " << *ExternalReadTime);
 
             PartitionsCountValue.MaybeFlush(!PartitionCountReported);
             PartitionCountReported = true;
@@ -319,13 +303,13 @@ private:
     }
 
     void Handle(TEvents::TEvPoison::TPtr&) {
-        SRC_LOG_I("Received TEvPoison");
+        LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Received TEvPoison");
         PassAway();
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         const auto tag = ev->Get()->Tag;
-        SRC_LOG_T("Received TEvWakeup, tag: " << tag);
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Received TEvWakeup, tag: " << tag);
 
         switch (static_cast<EWakeup>(tag)) {
             case EWakeup::Periodic:
@@ -364,7 +348,7 @@ private:
         }
 
         const auto readTime = sharedController->GetReadTime();
-        SRC_LOG_D("Send values" << ", local ReadTime: " << readTime << ", PartitionCountReported: " << PartitionCountReported
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Send values" << ", local ReadTime: " << readTime << ", PartitionCountReported: " << PartitionCountReported
                                 << ", AllPartitionsStarted: " << AllPartitionsStarted
                                 << ", ExternalReadTime: " << ExternalReadTime.value_or(TInstant::Zero()));
 
@@ -387,7 +371,7 @@ private:
 
         if (const auto delta = now - LastHangingCheckTime; delta > HANGING_CHECK_PERIOD) {
             const auto sharedController = Controller.lock();
-            SRC_LOG_E("Hanging check failed, there is no progress during last "
+            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Hanging check failed, there is no progress during last "
                       << delta << ", LocalReadTime: " << readTime
                       << ", ExternalReadTime: " << (ExternalReadTime ? ToString(*ExternalReadTime) : "<null>")
                       << ", PartitionCountReported: " << PartitionCountReported << ", AllPartitionsStarted: " << AllPartitionsStarted
@@ -584,7 +568,7 @@ public:
 
         const auto& partitions = settings.BaseSettings.PartitionIds;
         Y_VALIDATE(partitions.size() > 0, "Cannot start read session without partitions");
-        SRC_LOG_AS_I("Created" << ", MaxPartitionReadSkew: " << MaxPartitionReadSkew << ", IdleTimeout: " << settings.IdleTimeout
+        LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "Created" << ", MaxPartitionReadSkew: " << MaxPartitionReadSkew << ", IdleTimeout: " << settings.IdleTimeout
                                << ", LocalPartitionsCount: " << partitions.size() << ", AmountPartitionsCount: "
                                << settings.AmountPartitionsCount << ", AggregatorActor: " << settings.AggregatorActor);
 
@@ -647,7 +631,7 @@ public:
         RefreshReadyPartitions();
         if (!ReadyPartitions.empty()) {
             // There are already ready events
-            SRC_LOG_AS_T("WaitEvent, ready partitions #" << ReadyPartitions.size());
+            LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "WaitEvent, ready partitions #" << ReadyPartitions.size());
             return NThreading::MakeFuture();
         }
 
@@ -660,7 +644,7 @@ public:
 
         waitPendingPartitions = PendingPartitions.size();
         waitIdlePartitions = IdlePartitions.size();
-        SRC_LOG_AS_T("WaitEvent, suspended partitions #" << SuspendedPartitions.size() << ", pending partitions #" << PendingPartitions.size()
+        LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "WaitEvent, suspended partitions #" << SuspendedPartitions.size() << ", pending partitions #" << PendingPartitions.size()
                                                          << ", idle partitions #" << IdlePartitions.size());
 
         if (!SuspendedPartitions.empty()) {
@@ -741,7 +725,7 @@ public:
         if (Closed) {
             return CloseFuture;
         }
-        SRC_LOG_AS_I("Closing session");
+        LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "Closing session");
         Closed = true;
         // Publish the stable future before waking waiters, which may reenter Close.
         auto closePromise = NThreading::NewPromise<void>();
@@ -785,13 +769,13 @@ public:
     // ICompositeTopicReadSessionControl
 
     void AdvancePartitionTime(ui64 partitionId, TInstant lastEventTime) final {
-        SRC_LOG_AS_T("AdvancePartitionTime, partitionId: " << partitionId << ", lastEventTime: " << lastEventTime);
+        LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "AdvancePartitionTime, partitionId: " << partitionId << ", lastEventTime: " << lastEventTime);
 
         const auto it = PartitionSessions.find(partitionId);
         Y_VALIDATE(it != PartitionSessions.end(), "Partition " << partitionId << " not found");
         const TPartitionKey key(it->second);
         if (key->GetReadTime() >= lastEventTime) {
-            SRC_LOG_AS_D("Partition " << partitionId << " already advanced to " << key->GetReadTime() << ", but got time: " << lastEventTime);
+            LOG_DEBUG_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "Partition " << partitionId << " already advanced to " << key->GetReadTime() << ", but got time: " << lastEventTime);
             return;
         }
 
@@ -814,7 +798,7 @@ public:
     }
 
     void AdvanceExternalTime(TInstant readTime) final {
-        SRC_LOG_AS_T("AdvanceExternalTime: " << readTime << ", previous ExternalReadTime: " << ExternalReadTime);
+        LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "AdvanceExternalTime: " << readTime << ", previous ExternalReadTime: " << ExternalReadTime);
         ExternalReadTime = readTime;
         RefreshPartitionsState();
     }
@@ -822,7 +806,7 @@ public:
     TInstant GetReadTime() final {
         RefreshPartitionsState();
         const auto result = GetMinimalLocalReadTime();
-        SRC_LOG_AS_T("GetReadTime result: " << result);
+        LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "GetReadTime result: " << result);
         return result;
     }
 
@@ -858,7 +842,7 @@ private:
             return;
         }
 
-        SRC_LOG_AS_I("Clear balancer actor: " << BalancerActor);
+        LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "Clear balancer actor: " << BalancerActor);
         ActorSystem->Send(BalancerActor, new TEvents::TEvPoison());
         BalancerActor = {};
     }
@@ -890,7 +874,7 @@ private:
             SuspendedPartitions.erase(SuspendedPartitions.begin());
         }
 
-        SRC_LOG_AS_T("RefreshPartitionsState, unsuspended partitions count: "
+        LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << "RefreshPartitionsState, unsuspended partitions count: "
                      << unsuspendedPartitionsCount << ", suspended partitions #" << SuspendedPartitions.size() << ", ready partitions #"
                      << ReadyPartitions.size() << ", pending partitions #" << PendingPartitions.size() << ", idle partitions #"
                      << IdlePartitions.size());

@@ -35,14 +35,6 @@
 #include <queue>
 #include <variant>
 
-#define SINK_LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-#define SINK_LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << s)
-
 namespace NYql::NDq {
 
 using namespace NActors;
@@ -683,7 +675,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
         }
 
         bool operator()(NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent& ev) {
-            SINK_LOG_T("Received continuation token, buffer size: " << Self.Buffer.GetMessages().size());
+            LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Received continuation token, buffer size: " << Self.Buffer.GetMessages().size());
             Self.Metrics.ReportFirstContinuationToken();
             Self.ContinuationToken = std::move(ev.ContinuationToken);
             return true;
@@ -691,12 +683,12 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
 
         bool operator()(const NYdb::NTopic::TWriteSessionEvent::TAcksEvent& ev) {
             const auto& acks = ev.Acks;
-            SINK_LOG_T("Got acks #" << acks.size());
+            LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Got acks #" << acks.size());
 
             for (const auto& sdkAck : ev.Acks) {
                 const auto sdkAckSeqNo = sdkAck.SeqNo;
                 const auto state = sdkAck.State;
-                SINK_LOG_T("Ack seq no (from TAcksEvent) " << sdkAckSeqNo << ", state: " << state);
+                LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Ack seq no (from TAcksEvent) " << sdkAckSeqNo << ", state: " << state);
 
                 if (state == NYdb::NTopic::TWriteSessionEvent::TWriteAck::EEventState::EES_DISCARDED) {
                     Self.Fail(TStringBuilder() << "Message with seqNo " << sdkAckSeqNo << " was discarded");
@@ -710,7 +702,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
                 Y_VALIDATE(!Self.Buffer.GetInflight().empty(), "Got unexpected ack with seq no: " << sdkAckSeqNo);
                 const auto& ackInfo = Self.Buffer.PopAck();
                 Self.FreeSpace += ackInfo.MessageSize;
-                SINK_LOG_T("Ack seq no (from inflight ack) " << ackInfo.SeqNo << ", message size: " << ackInfo.MessageSize
+                LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Ack seq no (from inflight ack) " << ackInfo.SeqNo << ", message size: " << ackInfo.MessageSize
                                                              << ", free space: " << Self.FreeSpace);
             }
 
@@ -807,7 +799,7 @@ private:
     }
 
     void SendData(TUnboxedValueBatch&& batch, const i64 dataSize, const TMaybe<NDqProto::TCheckpoint>& checkpoint, const bool finished) final {
-        SINK_LOG_T("SendData. Batch: " << batch.RowCount() << ". Has checkpoint: " << checkpoint.Defined() << ". Finished: " << finished);
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "SendData. Batch: " << batch.RowCount() << ". Has checkpoint: " << checkpoint.Defined() << ". Finished: " << finished);
         Y_UNUSED(dataSize);
 
         if (finished) {
@@ -832,7 +824,7 @@ private:
                 TString data(dataCol.AsStringRef());
 
                 LWPROBE(PqWriteDataToSend, ToString(TxId), SinkParams.GetTopicPath(), data);
-                SINK_LOG_T("Received data for sending: " << data);
+                LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Received data for sending: " << data);
 
                 const auto messageSize = GetItemSize(data);
                 FreeSpace -= messageSize;
@@ -844,26 +836,26 @@ private:
 
         if (checkpoint) {
             const auto lastBufferedSeqNo = Buffer.GetLastBufferedSeqNo();
-            SINK_LOG_D(CheckpointLogString(*checkpoint) << " Register checkpoint for seq no: " << lastBufferedSeqNo);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() <<CheckpointLogString(*checkpoint) << " Register checkpoint for seq no: " << lastBufferedSeqNo);
             CheckpointsState.PushCheckpoint(lastBufferedSeqNo, *checkpoint);
         }
 
         if (initialFreeSpace > 0 && FreeSpace <= 0) {
-            SINK_LOG_D("Sink paused by free space: " << initialFreeSpace << " -> " << FreeSpace);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Sink paused by free space: " << initialFreeSpace << " -> " << FreeSpace);
         }
 
         Process();
     }
 
     void CommitState(const NDqProto::TCheckpoint& checkpoint) final {
-        SINK_LOG_D("Commit state: " << CheckpointLogString(checkpoint));
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Commit state: " << CheckpointLogString(checkpoint));
 
         if (const auto& info = CheckpointsState.CommitCheckpoints(checkpoint); info && info->DeferredPublicationIntId) {
-            SINK_LOG_D("Commit deferred publication " << info->DeferredPublicationIntId << " on checkpoint " << CheckpointLogString(checkpoint));
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Commit deferred publication " << info->DeferredPublicationIntId << " on checkpoint " << CheckpointLogString(checkpoint));
             DeferredPublishState.CommitPublication(
                 info->DeferredPublicationIntId, checkpoint, info->DataSizeUnderCheckpoint, GetDeferredPublishClient());
         } else {
-            SINK_LOG_D("Commit checkpoint immediately " << CheckpointLogString(checkpoint));
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Commit checkpoint immediately " << CheckpointLogString(checkpoint));
             Callbacks->OnAsyncOutputStateCommitted(OutputIndex, checkpoint);
         }
 
@@ -876,7 +868,7 @@ private:
 
         NPq::NProto::TDqPqTopicSinkState stateProto;
         YQL_ENSURE(stateProto.ParseFromString(data.Blob), "Serialized state is corrupted");
-        SINK_LOG_D("Load state: " << stateProto);
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Load state: " << stateProto);
 
         SourceId = stateProto.GetSourceId();
         EgressStats.Bytes = stateProto.GetEgressBytes();
@@ -893,7 +885,7 @@ private:
     // Events
 
     void Handle(TEvPrivate::TEvPqEventsReady::TPtr&) {
-        SINK_LOG_T("New PQ write session events arrived");
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "New PQ write session events arrived");
         Process();
         SubscribeOnNextEvent();
     }
@@ -908,7 +900,7 @@ private:
         }
 
         const auto intPublicationId = result.GetIntPublicationId();
-        SINK_LOG_D("Publication created, internal id: " << intPublicationId
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Publication created, internal id: " << intPublicationId
                                                         << ", external id: " << result.GetPublication().ExtPublicationId.value_or("<null>"));
         DeferredPublishState.OnPublicationCreated(intPublicationId);
 
@@ -948,7 +940,7 @@ private:
             return;
         }
 
-        SINK_LOG_D("Stale publication #" << publicationIntId << " canceled, status: " << result.GetStatus());
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Stale publication #" << publicationIntId << " canceled, status: " << result.GetStatus());
         if (result.IsSuccess()) {
             Metrics.CanceledPublications->Inc();
         }
@@ -966,9 +958,9 @@ private:
         }
 
         if (result.IsSuccess()) {
-            SINK_LOG_D("Publication #" << publicationIntId << " committed");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Publication #" << publicationIntId << " committed");
         } else {
-            SINK_LOG_I("Publication #" << publicationIntId << " not found, considering as committed");
+            LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Publication #" << publicationIntId << " not found, considering as committed");
         }
 
         if (const auto& info = DeferredPublishState.OnPublicationCommitted(); info.Checkpoint) {
@@ -981,11 +973,11 @@ private:
     void Handle(TEvents::TEvWakeup::TPtr&) {
         if (const auto& diagnostics =
                 CheckpointsState.GetSlowCheckpointDiagnostics(Buffer.GetLastSentMessageSeqNo(), Buffer.GetConfirmedSeqNo())) {
-            SINK_LOG_W(diagnostics);
+            LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << diagnostics);
         }
 
         if (const auto& diagnostics = DeferredPublishState.GetSlowPublicationDiagnostics()) {
-            SINK_LOG_W(diagnostics);
+            LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << diagnostics);
         }
     }
 
@@ -1033,7 +1025,7 @@ private:
     const TString& GetSourceId() {   // Must be called after state loading
         if (!SourceId) {
             SourceId = CreateGuidAsString();   // Not loaded from state, so this is the first run.
-            SINK_LOG_D("Created new source id: " << SourceId);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Created new source id: " << SourceId);
         }
 
         return SourceId;
@@ -1070,7 +1062,7 @@ private:
 
     void CreateSessionIfNotExists() {
         if (!WriteSession) {
-            SINK_LOG_D("Create new PQ write session");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Create new PQ write session");
             WriteSession = GetFederatedTopicClient().CreateWriteSession(GetWriteSessionSettings());
             SubscribeOnNextEvent();
         }
@@ -1105,12 +1097,12 @@ private:
         }
 
         if (const auto& info = CheckpointsState.AdvanceConfirmedSeqNo(Buffer.GetConfirmedSeqNo())) {
-            SINK_LOG_D(CheckpointLogString(info->Checkpoint) << " Save state for deferred checkpoint with seq no: " << info->WaitConfirmedSeqNo);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() <<CheckpointLogString(info->Checkpoint) << " Save state for deferred checkpoint with seq no: " << info->WaitConfirmedSeqNo);
             Callbacks->OnAsyncOutputStateSaved(BuildState(*info), OutputIndex, info->Checkpoint);
         }
 
         if (!Buffer.GetMessages().empty() && DeferredPublishState.NeedToCreatePublication()) {
-            SINK_LOG_D("Creating new deferred publication");
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Creating new deferred publication");
             DeferredPublishState.CreatePublication(GetDeferredPublishClient());
         }
 
@@ -1122,7 +1114,7 @@ private:
             return;
         }
 
-        SINK_LOG_T("Subscribe on next event");
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Subscribe on next event");
         const auto* actorSystem = TActivationContext::ActorSystem();
         WriteSession->WaitEvent().Subscribe([actorSystem, selfId = SelfId()](const auto&) {
             actorSystem->Send(selfId, new TEvPrivate::TEvPqEventsReady());
@@ -1136,7 +1128,7 @@ private:
 
         auto events = WriteSession->GetEvents();
         const auto initialFreeSpace = FreeSpace;
-        SINK_LOG_T("Extracted #" << events.size() << " PQ write session events, free space: " << initialFreeSpace);
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Extracted #" << events.size() << " PQ write session events, free space: " << initialFreeSpace);
 
         for (auto& event : events) {
             if (!std::visit(TTopicEventProcessor{ *this }, event)) {
@@ -1145,7 +1137,7 @@ private:
         }
 
         if (initialFreeSpace <= 0 && FreeSpace > 0) {
-            SINK_LOG_D("Sink resumed by free space: " << initialFreeSpace << " -> " << FreeSpace);
+            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Sink resumed by free space: " << initialFreeSpace << " -> " << FreeSpace);
             Callbacks->ResumeExecution();
         }
 
@@ -1158,7 +1150,7 @@ private:
         }
 
         const auto& [seqNo, messageData] = Buffer.PopMessage();
-        SINK_LOG_T("Write message into PQ session: " << messageData);
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Write message into PQ session: " << messageData);
 
         NYdb::NTopic::TWriteMessage message(messageData);
         message.SeqNo(seqNo);
@@ -1184,7 +1176,7 @@ private:
         auto& data = sinkState.Data;
         data.Version = STATE_VERSION;
         YQL_ENSURE(stateProto.SerializeToString(&data.Blob));
-        SINK_LOG_T("Save checkpoint " << info.Checkpoint << " state: " << stateProto);
+        LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Save checkpoint " << info.Checkpoint << " state: " << stateProto);
 
         return sinkState;
     }
@@ -1196,19 +1188,19 @@ private:
 
         if (const auto publicationIntId = DeferredPublishState.GetDeferredPublicationIntId()) {
             if (HasCheckpoints) {
-                SINK_LOG_T("Waiting for one checkpoint after last write");
+                LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Waiting for one checkpoint after last write");
                 return;
             }
 
             // In case of disabled checkpoints, publications should be committed once on finish
-            SINK_LOG_I("Commit publication " << publicationIntId << " after finish without checkpoints");
+            LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Commit publication " << publicationIntId << " after finish without checkpoints");
             DeferredPublishState.ResetCurrentPublication();
             DeferredPublishState.CommitPublication(publicationIntId, /* checkpoint */ std::nullopt,
                 EgressStats.Bytes - CheckpointsState.GetWrittenDataUnderCheckpoint(), GetDeferredPublishClient());
             return;
         }
 
-        SINK_LOG_D("Notify PQ sink finished");
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Notify PQ sink finished");
         Callbacks->OnAsyncOutputFinished(OutputIndex);
     }
 
@@ -1224,7 +1216,7 @@ private:
 
         Y_VALIDATE(!IsIn({ NDqProto::StatusIds::SUCCESS, NDqProto::StatusIds::UNSPECIFIED }, status),
             "Invalid fail status: " << NDqProto::StatusIds::StatusCode_Name(status));
-        SINK_LOG_W("Fail. Status: " << NDqProto::StatusIds::StatusCode_Name(status) << ". Issues: " << issues.ToOneLineString());
+        LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix() << "Fail. Status: " << NDqProto::StatusIds::StatusCode_Name(status) << ". Issues: " << issues.ToOneLineString());
         Callbacks->OnAsyncOutputError(OutputIndex, issues, status);
     }
 

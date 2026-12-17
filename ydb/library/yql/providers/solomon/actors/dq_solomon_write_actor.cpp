@@ -30,15 +30,6 @@
 #include <queue>
 #include <variant>
 
-#define SINK_LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_W(s) LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_N(s) LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG_C(s) LOG_CRIT_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SINK_LOG(prio, s) LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-
 namespace NYql::NDq {
 
 using namespace NActors;
@@ -116,7 +107,7 @@ public:
             "solomon.WriteMaxPointsPerRequest must be between 1 and " << NSo::NConstants::MaxWritePointsPerRequest);
         YQL_ENSURE(MaxPointsPerRequest >= static_cast<ui64>(WriteParams.Shard.GetScheme().SensorsSize()),
             "solomon.WriteMaxPointsPerRequest must be at least the number of sensors in a row");
-        SINK_LOG_D("Init");
+        LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Init");
         EgressStats.Level = statsLevel;
     }
 
@@ -136,7 +127,7 @@ public:
         }
 
         YQL_ENSURE(!batch.IsWide(), "Wide streams are not supported");
-        SINK_LOG_T("Got " << batch.RowCount() << " items to send. Checkpoint: " << checkpoint.Defined()
+        LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Got " << batch.RowCount() << " items to send. Checkpoint: " << checkpoint.Defined()
                           << ". Send queue: " << SendingBuffer.size() << ". Inflight: " << InflightBuffer.size()
                           << ". Checkpoint in progress: " << CheckpointInProgress.has_value());
 
@@ -287,7 +278,7 @@ private:
             }
 
             TIssues issues{ TIssue(errorBuilder) };
-            SINK_LOG_W("Got " << (res->IsTerminal ? "terminal " : "") << "error response[" << ev->Cookie
+            LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Got " << (res->IsTerminal ? "terminal " : "") << "error response[" << ev->Cookie
                               << "] from solomon: " << issues.ToOneLineString());
             Metrics.Errors->Inc();
 
@@ -444,7 +435,7 @@ private:
             if (InflightBuffer.size() >= MaxRequestsInflight) {
                 skipReason << "MaxRequestsInflight ";
             }
-            SINK_LOG_T(skipReason);
+            LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << skipReason);
             return false;
         }
 
@@ -479,7 +470,7 @@ private:
             const TActorId httpSenderId = Register(CreateHttpSenderActor(SelfId(), HttpProxyId, RetryPolicy));
             Send(
                 httpSenderId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(*httpRequest, /*allowConnectionReuse=*/true), /*flags=*/0, Cookie);
-            SINK_LOG_T("Sent " << metricsToSend.MetricsCount << " metrics with size of " << metricsToSend.Data.size() << " bytes to solomon");
+            LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Sent " << metricsToSend.MetricsCount << " metrics with size of " << metricsToSend.Data.size() << " bytes to solomon");
 
             *Metrics.SentMetrics += metricsToSend.MetricsCount;
             Y_VALIDATE(InflightBuffer.emplace(Cookie++, TMetricsInflight{ httpSenderId, metricsToSend.MetricsCount, bodySize }).second,
@@ -490,7 +481,7 @@ private:
         }
 
         if (std::holds_alternative<NDqProto::TCheckpoint>(SendingBuffer.front())) {
-            SINK_LOG_D("Process checkpoint. Inflight before checkpoint: " << InflightBuffer.size());
+            LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Process checkpoint. Inflight before checkpoint: " << InflightBuffer.size());
             CheckpointInProgress = std::get<NDqProto::TCheckpoint>(std::move(SendingBuffer.front()));
             SendingBuffer.pop();
             if (InflightBuffer.empty()) {
@@ -504,13 +495,13 @@ private:
     }
 
     void HandleSuccessSolomonResponse(const NHttp::TEvHttpProxy::TEvHttpIncomingResponse& response, ui64 cookie) {
-        SINK_LOG_T("Solomon response[" << cookie << "]: " << response.Response->GetObfuscatedData());
+        LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Solomon response[" << cookie << "]: " << response.Response->GetObfuscatedData());
 
         // Look up the inflight entry first so we can always restore FreeSpace
         // before reporting an error — regardless of which parse step fails.
         auto ptr = InflightBuffer.find(cookie);
         if (ptr == InflightBuffer.end()) {
-            SINK_LOG_E("Solomon response[" << cookie << "] was not found in inflight");
+            LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Solomon response[" << cookie << "] was not found in inflight");
             TIssues issues{ TIssue("Internal error in monitoring writer") };
             Callbacks->OnAsyncOutputError(OutputIndex, issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
@@ -540,14 +531,14 @@ private:
         TVector<TString> res;
         if (!parser.Parse(TString(response.Response->Body), &res)) {
             TIssues issues{ TIssue(TStringBuilder() << "Invalid monitoring response: " << response.Response->GetObfuscatedData()) };
-            SINK_LOG_E("Failed to parse response[" << cookie << "] from solomon: " << issues.ToOneLineString());
+            LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Failed to parse response[" << cookie << "] from solomon: " << issues.ToOneLineString());
             reportError(issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
         }
         if (res.size() != 2) {
             TIssues issues{ TIssue(TStringBuilder() << "Unexpected monitoring response format (fields=" << res.size()
                                                     << "): " << response.Response->GetObfuscatedData()) };
-            SINK_LOG_E("Unexpected response size[" << cookie << "] from solomon: " << issues.ToOneLineString());
+            LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Unexpected response size[" << cookie << "] from solomon: " << issues.ToOneLineString());
             reportError(issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
         }
@@ -557,7 +548,7 @@ private:
             writtenMetricsCount = std::stoull(res[0]);
         } catch (const std::exception& e) {
             TIssues issues{ TIssue(TStringBuilder() << "Failed to parse writtenMetricsCount from monitoring response: " << e.what()) };
-            SINK_LOG_E("Failed to parse writtenMetricsCount[" << cookie << "] from solomon: " << issues.ToOneLineString());
+            LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Failed to parse writtenMetricsCount[" << cookie << "] from solomon: " << issues.ToOneLineString());
             reportError(issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             return;
         }
@@ -567,7 +558,7 @@ private:
             // TIssues issues { TIssue(TStringBuilder() << ToString(ptr->second.MetricsCount - writtenMetricsCount) << " metrics were not written: " << res[1]) };
             // Callbacks->OnAsyncOutputError(OutputIndex, issues, NYql::NDqProto::StatusIds::EXTERNAL_ERROR);
             // return;
-            SINK_LOG_W("Some metrics were not written. MetricsCount=" << ptr->second.MetricsCount
+            LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << "Some metrics were not written. MetricsCount=" << ptr->second.MetricsCount
                                                                       << " writtenMetricsCount=" << writtenMetricsCount
                                                                       << " Solomon response: " << response.Response->GetObfuscatedData());
         }

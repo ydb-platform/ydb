@@ -483,6 +483,8 @@ enum EServiceKikimr {
     BLOB_CHECKER_WORKER = 4301;
 
     DBS_CONTROLLER = 4400;
+
+    SCHEME_OBJECT_EVENTS = 4500;
 };
 
 message TActivity {

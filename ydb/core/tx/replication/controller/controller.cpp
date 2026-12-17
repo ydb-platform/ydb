@@ -226,6 +226,7 @@ void TController::Reset() {
     UnresolvedDatabaseReplications.clear();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    ReplicationsWithProposedFirstCommit.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
@@ -1361,6 +1362,7 @@ void TController::Remove(ui64 id) {
     }
 
     ReplicationsWithSourceOffsetMismatch.erase(id);
+    ReplicationsWithProposedFirstCommit.erase(id);
     it->second->SetLagChangedCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);

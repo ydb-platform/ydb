@@ -22,6 +22,13 @@ PEERDIR(
     contrib/libs/apache/arrow
     contrib/libs/fmt
     library/cpp/streams/zstd
+<<<<<<< HEAD
+=======
+    library/cpp/testing/hook
+    ydb/core/backup/common
+    ydb/core/protos
+    ydb/core/protos/schemeshard
+>>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
     ydb/core/testlib/pg
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/tx/columnshard/test_helper

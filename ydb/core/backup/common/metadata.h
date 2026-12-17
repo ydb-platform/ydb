@@ -44,6 +44,11 @@ struct TChangefeedMetadata {
 struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
+<<<<<<< HEAD
+=======
+    TAsyncReplicationFeeds AsyncReplicationFeeds = std::nullopt;
+    TMaybe<TEncryptionIV> IV = Nothing();
+>>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 };
 
 struct TRateLimiterResourceMetadata {
@@ -135,6 +140,8 @@ public:
         TString ExportPrefix;
         TString ObjectPath;
         TMaybe<NBackup::TEncryptionIV> IV;
+        TMap<TString, TEncryptionIV> IndexIVs = {};
+        TMap<TString, TString> IndexExportPrefixes = {};
     };
 
     TSchemaMapping() = default;

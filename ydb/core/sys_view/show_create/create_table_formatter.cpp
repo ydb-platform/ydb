@@ -469,7 +469,13 @@ TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TStr
                 // Row-table local indexes represented as named scheme objects (e.g. prefix bloom
                 // filter) have no impl table. (Column-table/OLAP local indexes use a separate path.)
                 if (indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree
+<<<<<<< HEAD:ydb/core/sys_view/show_create/create_table_formatter.cpp
                     && indexDesc.IndexImplTableDescriptionsSize() > 0) {
+=======
+                    && indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw
+                    && indexDesc.IndexImplTableDescriptionsSize() > 0
+                    && HasCompleteIndexImplTableDescriptions(indexDesc)) {
+>>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317)):ydb/core/sys_view/show_create/formatters/create_table_formatter.cpp
                     FormatIndexImplTable(tablePath, indexDesc.GetName(), indexDesc.GetIndexImplTableDescriptions(0));
                 }
             }

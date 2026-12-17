@@ -1319,28 +1319,8 @@ private:
                             {"requestGeneration", compileRequest.ConfigGeneration},
                             {"currentGeneration", ConfigGeneration});
                     } else {
-                        if (compileRequest.GenericPlanBuild && ev->Get()->CapturedGenericPlan && rule.OnMiss != ECacheMissPolicy::Skip) {
-                            const auto& plan = ev->Get()->CapturedGenericPlan;
-                            YQL_ENSURE(plan->Execution.Llvm);
-                            if (QueryCache->PublishGenericPlan(plan)) {
-                                Counters->CompileQueryCacheEvicted->Inc();
-                            }
-                            compileRequest.GenericPlanBuild->Finish(plan);
-                        }
-                        // A bound plan is private to this execution. A joined PREPARE still needs a UID.
-                        if (!compileRequest.Attempt.SkipExactCache || AnyOf(waiting, [](auto it) {
-                            return it->CompileSettings.IsQueryActionPrepare;
-                        })) {
-                            // A bound text keeps its exact entry for a joined PREPARE, without a source graph.
-                            // A prepared truncate UID must keep its original table binding.
-                            const bool preCbo =
-                                compileRequest.Attempt.EnablePreCboCache && !compileRequest.Attempt.SkipExactCache && !hasUnsafeTruncate;
-                            auto graph = preCbo ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
-                            if (preCbo && ev->Get()->PreCboSnapshot) {
-                                graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));
-                            }
-                            published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
-                        }
+                        auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
+                        published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
                     }
                 }
 

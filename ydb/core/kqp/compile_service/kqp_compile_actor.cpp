@@ -588,10 +588,12 @@ private:
         if (ReplayMessageUserView) {
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
-        auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvCompileResponse>(KqpCompileResult);
-        responseEv->PreCboSnapshot = std::move(preCboSnapshot);
-
+        auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
         responseEv->CacheOutput = std::move(cacheOutput);
+        if (preCboSnapshot) {
+            // A graph this compilation built wins over the one the optimizer resumed from.
+            responseEv->CacheOutput.PreCboGraph = std::make_shared<TPreCboGraph>(std::move(*preCboSnapshot));
+        }
         responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         if (GenericPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
             responseEv->CapturedGenericPlan = std::move(GenericPlanResult.Captured);

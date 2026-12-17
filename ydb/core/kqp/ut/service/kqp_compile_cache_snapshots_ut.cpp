@@ -389,10 +389,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
         f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
         f.Hold();
-        const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
-        UNIT_ASSERT(cold->PreCboSnapshot && !cold->PreCboSnapshot->empty());
-        const TString bytes = *cold->PreCboSnapshot;
-        const auto coldCpuUs = cold->Stats.CpuTimeUs;
+        const auto graph = f.Held->Get<TEvKqp::TEvCompileResponse>()->CacheOutput.PreCboGraph;
+        UNIT_ASSERT(graph && !graph->Serialized.empty());
         f.Release();
         const auto uid = f.Receive(false)->Uid;
         UNIT_ASSERT_VALUES_EQUAL(samples(counters.WithoutPreCboGraphDuration), coldSamples + 1);
@@ -424,11 +422,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
         f.SendByUid(uid);
         f.Hold();
-        const auto* warm = f.Held->Get<TEvKqp::TEvCompileResponse>();
-        UNIT_ASSERT(!warm->PreCboSnapshot);
-        UNIT_ASSERT(warm->CacheOutput.PreCboGraph);
-        UNIT_ASSERT_VALUES_EQUAL(warm->CacheOutput.PreCboGraph->Serialized, bytes);
-        const auto warmCpuUs = warm->Stats.CpuTimeUs;
+        // The restored compilation hands back the cached graph itself, not a new serialization.
+        UNIT_ASSERT_EQUAL(f.Held->Get<TEvKqp::TEvCompileResponse>()->CacheOutput.PreCboGraph, graph);
         f.Release();
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 2);

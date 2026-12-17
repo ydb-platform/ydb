@@ -147,8 +147,6 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     }
 
     TKqpCompileResult::TConstPtr CompileResult;
-    // Serialized pre-CBO operator IR sent from the compile actor to the compile service.
-    std::optional<TString> PreCboSnapshot;
     TKqpStatsCompile Stats;
     std::shared_ptr<const TGenericPlan> CapturedGenericPlan;
     // The query declared table bindings, so its plan names the tables of this request.

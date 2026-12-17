@@ -622,7 +622,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
     // A split seen while the last PAUSE detach waits for a tx id must not cancel the detach.
     Y_UNIT_TEST(SplitDuringPauseDetachWaitsForTheDetach) {
         const TString srcTopic = "/Root/src/d/topic";
-        TTopicSyncEnv env({}, TSchemaSyncEnv::TopicFlags(), "root@builtin", 0, "/Root/src/d");
+        TTopicSyncEnv env({}, WithoutSplitReplay(), "root@builtin", 0, "/Root/src/d");
         env.WaitFor([&] { return env.Describe().GetSchemaSync().HasRoundIssue(); }, "failed first round");
 
         // The table stays undescribed: the first walk is partial and the rounds go on during PAUSE.
@@ -643,7 +643,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitFor([&] { return env.AllocateHeldCount->load() > held; }, "detach held");
 
         env.SplitSourcePartition(srcTopic, 0);
-        env.WaitFor([&] { return env.TargetIssue(DstTopic).Contains("unsplit contiguous partitions"); }, "split issue");
+        env.WaitFor([&] { return env.TargetIssue(DstTopic).Contains("split replay is disabled"); }, "split issue");
 
         env.HoldAllocateTxId(false);
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
@@ -651,7 +651,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
     }
 
     Y_UNIT_TEST(SplitFailsReplicationUnderStrictPolicy) {
-        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, WithoutSplitReplay());
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
             NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
         env.WriteTopic(env.Source, SrcTopic, {"a"});
@@ -695,6 +695,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitFor([&] { return env.HasTopicIssue("partition merges"); }, "merge issue");
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"before"}));
+    }
+
+    Y_UNIT_TEST(MergeFailsReplicationUnderStrictPolicy) {
+        TTopicSyncEnv env({}, TopicSchemaReplicationFlags());
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+        env.CreateTopic(env.Source, SrcTopic, 3);
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterPartitioningSettings()
+                .MaxActivePartitions(4)
+                .BeginAlterAutoPartitioningSettings()
+                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                .EndAlterAutoPartitioningSettings()
+            .EndAlterTopicPartitioningSettings());
+        for (ui32 partition = 0; partition < 3; ++partition) {
+            env.WriteTopic(env.Source, SrcTopic, {"before"}, partition);
+            env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, partition) == 1u; }, "mirrored partition");
+        }
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+
+        env.MergeSourcePartitions();
+        env.WaitFor([&] { return env.ReplicationIssue().Contains("partition merges"); }, "replication error");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
     }
 
     Y_UNIT_TEST(TopicSchemaReplicationOwnsPartitionIncrease) {

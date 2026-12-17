@@ -6,6 +6,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/testlib/helpers.h>
@@ -549,6 +550,54 @@ private:
     const TString Path;
     const std::shared_ptr<std::atomic<EGate>> Mode;
     ui64 Described = 0;
+    ui64 LastId = 0;
+    THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
+};
+
+// Shifts the creation step in describes of one path through the tx proxy, as DescribeTable on another database would.
+class TDescribeStepGate: public TActor<TDescribeStepGate> {
+public:
+    TDescribeStepGate(const TActorId& txProxy, const TString& path)
+        : TActor(&TThis::StateWork)
+        , TxProxy(txProxy)
+        , Path(path)
+    {
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxUserProxy::TEvNavigate, Handle);
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            default:
+                TActivationContext::Forward(ev, TxProxy);
+        }
+    }
+
+private:
+    void Handle(TEvTxUserProxy::TEvNavigate::TPtr& ev) {
+        if (CanonizePath(ev->Get()->Record.GetDescribePath().GetPath()) != Path) {
+            Send(ev->Forward(TxProxy));
+            return;
+        }
+        const ui64 id = ++LastId;
+        Requesters.emplace(id, std::make_pair(ev->Sender, ev->Cookie));
+        Send(TxProxy, ev->Release().Release(), 0, id);
+    }
+
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto it = Requesters.find(ev->Cookie);
+        UNIT_ASSERT(it != Requesters.end());
+        const auto [sender, cookie] = it->second;
+        Requesters.erase(it);
+        auto* self = ev->Get()->MutableRecord()->MutablePathDescription()->MutableSelf();
+        if (self->GetCreateStep()) {
+            self->SetCreateStep(self->GetCreateStep() + 1);
+        }
+        Send(sender, ev->Release().Release(), 0, cookie);
+    }
+
+    const TActorId TxProxy;
+    const TString Path;
     ui64 LastId = 0;
     THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
 };
@@ -1108,6 +1157,46 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
         env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
             << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // B answers the listings, A only DescribeTable: A's changefeed does not vouch for B's table with the same TxId.
+    Y_UNIT_TEST(UpgradedCatalogChecksTheChangefeedOnTheListedTable) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        auto& runtime = env.Source.GetRuntime();
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TDescribeStepGate(txProxy, "/Root/src/t1")));
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: listing and describe disagree on the creation of /Root/src/t1";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
         env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
         UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
     }

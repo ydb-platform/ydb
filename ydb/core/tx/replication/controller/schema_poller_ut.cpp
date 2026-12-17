@@ -2007,6 +2007,34 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(FindTable(*result, "/Root/app/t").SrcPath);
     }
 
+    // B lists the table, A answers DescribeTable with the changefeed: same TxId, another plan step proves nothing.
+    Y_UNIT_TEST(ExpectedChangefeedCountsOnlyOnTheListedCreation) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20)};
+        auto table = TableProto(false);
+        table.add_changefeeds()->set_name("feed");
+        table.mutable_self()->mutable_created_at()->set_plan_step(99);
+        table.mutable_self()->mutable_created_at()->set_tx_id(20);
+        f.State->Tables["/Root/app/t"] = table;
+
+        const TVector<TSchemaRoundRequest::TKnown> adopting = {{"/Root/app/t", "20", TReplication::ETargetKind::Table, "feed"}};
+        auto result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(f.Calls("table:/Root/app/t") > 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/t");
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
+
+        f.State->Tables["/Root/app/t"].mutable_self()->mutable_created_at()->set_plan_step(10);
+        result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+    }
+
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
         TFixture f;
         f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);

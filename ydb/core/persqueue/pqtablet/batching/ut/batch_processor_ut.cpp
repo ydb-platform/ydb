@@ -472,6 +472,27 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 11u);
     }
 
+    Y_UNIT_TEST(SupportedBatchCodecKeepsBatchWhenProcessingOtherCodecs) {
+        TEnv env;
+        const auto actor = env.RegisterConsumer();
+
+        auto context = MakeReadContext(
+            env.Edge,
+            {MakeKafkaBatchReadResult(MakeKafkaBatchPayload()), MakePlainReadResult(12, "other-batch", true)},
+            "user",
+            7,
+            11);
+        context.SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA};
+        env.Send(actor, new TEvProcessBatch(std::move(context)));
+
+        const auto ev = env.Grab<TEvProcessBatchResult>();
+        const auto& results = GetCmdReadResult(ev->Get()->Context).GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
+        UNIT_ASSERT(results.Get(0).GetIsBatch());
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 10u);
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetLogicalMessageCount(), 2u);
+    }
+
     Y_UNIT_TEST(CorruptKafkaBatchKeepsOriginalAndReplies) {
         TEnv env(true);
         const auto actor = env.RegisterConsumer();

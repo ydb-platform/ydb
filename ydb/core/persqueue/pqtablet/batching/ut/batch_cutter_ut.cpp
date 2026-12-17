@@ -20,7 +20,7 @@ namespace {
 using TReadResult = NKikimrClient::TCmdReadResult::TResult;
 
 NPersQueueCommon::ECodec KafkaBatchCodec() {
-    return static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1);
+    return static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1);
 }
 
 NKafka::TKafkaRecord MakeKafkaRecord(

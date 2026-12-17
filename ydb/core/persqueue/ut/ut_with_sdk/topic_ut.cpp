@@ -129,7 +129,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
 
         NKikimrPQClient::TDataChunk dataChunk;
         dataChunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
-        dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
+        dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1));
         dataChunk.SetData(MakeKafkaBatchPayload(values, seqNo));
 
         TString serializedDataChunk;

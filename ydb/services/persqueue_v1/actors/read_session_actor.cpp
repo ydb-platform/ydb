@@ -878,7 +878,11 @@ void TReadSessionActor<Protocol>::Handle(typename TEvReadInit::TPtr& ev, const T
         ReadTimestampMs = 0; // read_from per topic only
         ReadOnlyLocal = true;
         DirectRead = init.direct_read();
-        BatchingSupported = init.is_batching_supported();
+        for (const auto codec : init.client_codecs().codecs()) {
+            if (codec >= NPQ::MIN_BATCH_CODEC_ID && codec <= NPQ::MAX_BATCH_CODEC_ID) {
+                SupportedBatchCodecs.insert(codec);
+            }
+        }
         if (init.reader_name()) {
             PeerName = init.reader_name();
         }
@@ -1433,7 +1437,7 @@ void TReadSessionActor<Protocol>::Handle(TEvPersQueue::TEvLockPartition::TPtr& e
         ctx.SelfID, ClientId, ClientPath, Cookie, Session, partitionId, record.GetGeneration(),
         record.GetStep(), record.GetTabletId(), it->second, ClientDC, RangesMode,
         converterIter->second, database, DirectRead, Protocol, maxLag, readTimestampMs,
-        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, BatchingSupported));
+        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, SupportedBatchCodecs));
 
     if (SessionsActive) {
         PartsPerSession.DecFor(Partitions.size(), 1);

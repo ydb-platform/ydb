@@ -44,7 +44,7 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
     const auto& dataBytes = messageData.data();
 
     switch (codec) {
-        case Ydb::Topic::CODEC_KAFKA_BATCH:
+        case Ydb::Topic::CODEC_BATCH_KAFKA:
             if (const auto header = NKafka::ReadKafkaBatchHeader(dataBytes)) {
                 return static_cast<size_t>(header->RecordsCount);
             }
@@ -675,7 +675,13 @@ inline void TSingleClusterReadSessionImpl<false>::InitImpl(TDeferredActions<fals
         init.set_partition_max_in_flight_bytes(*Settings.PartitionMaxInFlightBytes_);
     }
 
-    init.set_is_batching_supported(true);
+    auto* clientCodecs = init.mutable_client_codecs();
+    clientCodecs->add_codecs(Ydb::Topic::CODEC_RAW);
+    for (const auto codecId : TCodecMap::GetTheCodecMap().GetRegisteredCodecIds()) {
+        if (codecId != Ydb::Topic::CODEC_RAW) {
+            clientCodecs->add_codecs(codecId);
+        }
+    }
 
     for (const TTopicReadSettings& topic : Settings.Topics_) {
         auto* topicSettings = init.add_topics_read_settings();

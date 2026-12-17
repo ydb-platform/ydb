@@ -408,11 +408,15 @@ public:
         return true;
     }
 
+    bool HasParsedRow(size_t rowId) const {
+        return ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId;
+    }
+
     bool ParseJsonValue(ui64 offset, size_t rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue) {
         if (Y_UNLIKELY(!SkipErrors && Status.IsFail())) {
             return false;
         }
-        if (ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId) {
+        if (HasParsedRow(rowId)) {
             // duplicated key, ignore
             return true;
         }
@@ -454,7 +458,7 @@ public:
     }
 
     bool ClearParsedRow(size_t rowId) {
-        if (ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId) {
+        if (HasParsedRow(rowId)) {
             --ParsedRowsCount;
             return true;
         }
@@ -1243,6 +1247,12 @@ private:
                         continue;
                     }
                     const auto& columnIds = it->second;
+                    if (std::all_of(columnIds.begin(), columnIds.end(), [&](size_t columnId) {
+                            return Columns[columnId].HasParsedRow(rowId);
+                        })) {
+                        // Ignore duplicate keys before copying or allocating replay storage.
+                        continue;
+                    }
                     auto parseColumn = [&](size_t columnId, simdjson::ondemand::value jsonValue) {
                         auto& column = Columns[columnId];
                         auto& value = ParsedValues[columnId][rowId];

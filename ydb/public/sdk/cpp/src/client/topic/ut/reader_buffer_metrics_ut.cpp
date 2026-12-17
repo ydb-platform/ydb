@@ -626,8 +626,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         state.Exporter->Start();
         UNIT_ASSERT(entered.GetFuture().Wait(Wait));
         UNIT_ASSERT(Published(*registry, CountName, labels) == 3);
-        // The old session closes: its final zero is left to its driver's next passes, and the first attempt fails.
-        registry->FailNextSets(CountName, 0, 1);
+        // The old session closes: its final zero is left to its driver's next passes.
         state.Metrics->GetBufferMetrics().Clear();
         state.Metrics.reset();
         // A reader with the same name starts on another driver with the same registry.

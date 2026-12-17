@@ -245,6 +245,9 @@ private:
     TReplication::ITarget* FindTarget(const TWorkerId& id) const;
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
     size_t CountHeartbeatParticipants() const;
+    bool IsBeforeFirstInitialScanCommit(const TReplication& replication) const;
+    bool ShouldShareFirstWriteTx(const TReplication& replication) const;
+    bool ShouldJoinFirstWriteTx(const TReplication& replication) const;
     void AllocateTxIds(const TActorContext& ctx);
     void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
@@ -520,6 +523,7 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
+    THashSet<ui64> ReplicationsWithProposedFirstCommit;
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;

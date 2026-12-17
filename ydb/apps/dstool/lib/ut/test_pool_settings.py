@@ -67,3 +67,24 @@ def test_set_bridge_mode_retain_pile(mode, retain_pile, error):
     cmd = request.Command[0].ChangeStoragePoolBridgeMode
     assert cmd.BridgeMode == (mode == '--bridged')
     assert cmd.RetainPileName == (retain_pile if retain_pile is not None else '')
+
+
+@pytest.mark.parametrize(('mode', 'error'), [
+    ('--ordinary', '--retain-pile must not be empty'),
+    ('--bridged', '--retain-pile requires --ordinary'),
+])
+def test_set_bridge_mode_reports_empty_retain_pile_as_json(mode, error, capsys):
+    command = dstool_cmd_pool_set_bridge_mode
+    parser = argparse.ArgumentParser()
+    command.add_options(parser)
+    args = parser.parse_args(['--pool-name', 'pool', mode, '--retain-pile=', '--format=json'])
+    pool = TDefineStoragePool(Name='pool', BoxId=1, StoragePoolId=2)
+
+    with patch.object(command.common, 'fetch_storage_pools', return_value=[pool]), \
+            patch.object(command, 'perform_request') as perform_request:
+        with pytest.raises(SystemExit) as exc:
+            command.do(args)
+
+    perform_request.assert_not_called()
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out) == {'status': 'error', 'description': error}

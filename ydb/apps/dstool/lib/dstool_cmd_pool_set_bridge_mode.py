@@ -62,5 +62,5 @@ def do(args):
         if not is_successful_response(response):
             sys.exit(1)
     except Exception as e:
-        common.print_status(args, success=False, error_reason=e)
+        common.print_status(args, success=False, error_reason=str(e))
         sys.exit(1)

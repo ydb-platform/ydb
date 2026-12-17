@@ -3,10 +3,11 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/formats/arrow/program/graph_execute.h>
-#include <ydb/core/tx/columnshard/engines/metadata_accessor.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 
 #include <algorithm>
 #include <functional>
+#include <utility>
 
 namespace NKikimr::NColumnShard {
 
@@ -69,10 +70,9 @@ void TScanCounters::FillStats(::NKikimrTableStats::TTableStats& output) const {
     output.SetRangeReads(ScansFinishedByStatus[(ui32)EStatusFinish::Success]->Val());
 }
 
-TConcreteScanCounters::TConcreteScanCounters(const TScanCounters& counters,
-    const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program, std::optional<NOlap::NReader::EReaderClass> statsReader)
+TConcreteScanCounters::TConcreteScanCounters(
+    const TScanCounters& counters, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program)
     : TBase(counters)
-    , FetchingStepCounters(statsReader ? TMetastepCounters::ForReader(*statsReader) : std::nullopt)
 {
     if (program) {
         for (auto&& i : program->GetNodes()) {
@@ -130,230 +130,112 @@ TStep& AddStep(TMetastep& metastep, const char* name) {
     return step;
 }
 
-void MergeColumnIds(google::protobuf::RepeatedField<ui32>& target, const google::protobuf::RepeatedField<ui32>& source) {
-    if (source.empty() || std::equal(target.begin(), target.end(), source.begin(), source.end())) {
-        return;
-    }
-    target.Add(source.begin(), source.end());
-    std::sort(target.begin(), target.end());
-    target.Truncate(std::unique(target.begin(), target.end()) - target.begin());
-}
-
-void MergeMeasurement(TMeasurement& target, const TMeasurement& source) {
-    target.SetSum(target.GetSum() + source.GetSum());
-    target.SetCount(target.GetCount() + source.GetCount());
-}
-
-void MergeAssemble(TAssembleDetails& target, const TAssembleDetails& source) {
-    auto& columns = *target.MutableColumns();
-    for (const auto& column : source.GetColumns()) {
-        const auto it = std::find_if(columns.begin(), columns.end(), [&column](const auto& current) {
-            return current.GetColumnId() == column.GetColumnId() && current.HasCodec() == column.HasCodec() &&
-                   current.GetCodec() == column.GetCodec();
-        });
-        if (it == columns.end()) {
-            *columns.Add() = column;
-            continue;
-        }
-        auto& current = *it;
-        auto& encodings = *current.MutableEncodings();
-        for (const auto& encoding : column.GetEncodings()) {
-            if (std::find(encodings.begin(), encodings.end(), encoding) == encodings.end()) {
-                *encodings.Add() = encoding;
-            }
-        }
-        if (column.HasInputBytes()) {
-            MergeMeasurement(*current.MutableInputBytes(), column.GetInputBytes());
-        }
-        if (column.HasOutputBytes()) {
-            MergeMeasurement(*current.MutableOutputBytes(), column.GetOutputBytes());
-        }
-    }
-}
-
-template <class T>
-void MergeFilterRows(T& target, const T& source) {
-    if (source.HasInputRows()) {
-        MergeMeasurement(*target.MutableInputRows(), source.GetInputRows());
-    }
-    if (source.HasOutputRows()) {
-        MergeMeasurement(*target.MutableOutputRows(), source.GetOutputRows());
-    }
-}
-
-void MergeReserveMemory(TReserveMemoryDetails& target, const TReserveMemoryDetails& source) {
-    auto& stages = *target.MutableRequestedBytes();
-    for (const auto& stage : source.GetRequestedBytes()) {
-        const auto it = std::find_if(stages.begin(), stages.end(), [&stage](const auto& current) {
-            return stage.GetStage() == current.GetStage();
-        });
-        auto& current = it == stages.end() ? *stages.Add() : *it;
-        current.SetStage(stage.GetStage());
-        auto& bytesByType = *current.MutableRequestedBytesByMemType();
-        for (const auto& [type, bytes] : stage.GetRequestedBytesByMemType()) {
-            bytesByType[type] += bytes;
-        }
+void InitMetastep(TMetastep& metastep, EMetastepKind kind) {
+    metastep.SetKind(kind);
+    // Keep this order aligned with TSpecialReadContext::BuildColumnsFetchingPlan.
+    switch (kind) {
+        case PREPARE_SOURCE:
+            AddStep(metastep, "INITIALIZE_SOURCE");
+            AddStep(metastep, "DETECT_IN_MEM_FLAG");
+            break;
+        case SHARDING_FILTER:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
+            AddStep(metastep, "ASSEMBLER::SPEC_SHARDING").MutableAssemble();
+            AddStep(metastep, "SHARDING").MutableShardingFilter();
+            break;
+        case FETCH_FILTER_INPUTS:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
+            break;
+        case DELETION_FILTER:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "ASSEMBLER::SPEC_DELETION").MutableAssemble();
+            AddStep(metastep, "DELETION").MutableDeletionFilter();
+            break;
+        case PK_FILTER:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "ASSEMBLER::PREDICATE").MutableAssemble();
+            AddStep(metastep, "PREDICATE").MutablePKFilter();
+            break;
+        case CONFLICT_CHECK:
+            AddStep(metastep, "CONFLICT_DETECTOR");
+            break;
+        case DUPLICATE_FILTER:
+            AddStep(metastep, "DUPLICATE").MutableDuplicateFilter();
+            break;
+        case PROGRAM:
+            AddStep(metastep, "PROGRAM_EXECUTION").MutableProgram();
+            break;
+        case FETCH_PROJECTION_COLUMNS:
+            AddStep(metastep, "ALLOCATE_MEMORY::FETCHING").MutableReserveMemory();
+            AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
+            AddStep(metastep, "ASSEMBLER::LAST").MutableAssemble();
+            break;
+        case BUILD_RESULT:
+            AddStep(metastep, "BUILD_STAGE_RESULT");
+            AddStep(metastep, "PREPARE_RESULT");
+            AddStep(metastep, "BUILD_RESULT");
+            break;
+        default:
+            Y_ABORT("Unexpected metastep %d", kind);
     }
 }
 
-void MergeStepDetails(TStep& target, const TStep& source) {
+void MergeSourceStepDetails(TStep& target, const TStep& source) {
     Y_ABORT_UNLESS(source.GetDetailsCase() == TStep::DETAILS_NOT_SET || target.GetDetailsCase() == source.GetDetailsCase(),
         "Inconsistent details type for step %s", target.GetName().c_str());
-    switch (source.GetDetailsCase()) {
-        case TStep::kReserveMemory:
-            MergeReserveMemory(*target.MutableReserveMemory(), source.GetReserveMemory());
-            break;
-        case TStep::kFetchColumns: {
-            auto& bytesByColumn = *target.MutableFetchColumns()->MutableReadBytesPerColumn();
-            for (const auto& [columnId, bytes] : source.GetFetchColumns().GetReadBytesPerColumn()) {
-                bytesByColumn[columnId] += bytes;
-            }
-            break;
-        }
-        case TStep::kAssemble:
-            MergeAssemble(*target.MutableAssemble(), source.GetAssemble());
-            break;
-        case TStep::kPKFilter: {
-            auto& filter = *target.MutablePKFilter();
-            MergeColumnIds(*filter.MutableColumnIds(), source.GetPKFilter().GetColumnIds());
-            MergeFilterRows(filter, source.GetPKFilter());
-            break;
-        }
-        case TStep::kShardingFilter: {
-            auto& filter = *target.MutableShardingFilter();
-            MergeColumnIds(*filter.MutableColumnIds(), source.GetShardingFilter().GetColumnIds());
-            MergeFilterRows(filter, source.GetShardingFilter());
-            break;
-        }
-        case TStep::kDeletionFilter: {
-            auto& filter = *target.MutableDeletionFilter();
-            filter.SetSkipped(filter.GetSkipped() + source.GetDeletionFilter().GetSkipped());
-            MergeFilterRows(filter, source.GetDeletionFilter());
-            break;
-        }
-        case TStep::kDuplicateFilter:
-            MergeFilterRows(*target.MutableDuplicateFilter(), source.GetDuplicateFilter());
-            break;
-        case TStep::kProgram:
-            break;
-        case TStep::DETAILS_NOT_SET:
-            break;
-    }
+    NKqp::MergeStepDetails(target, source);
 }
 
 }   // namespace
 
-std::optional<TThreadSafeValue<TConcreteScanCounters::TMetastepCounters>> TConcreteScanCounters::TMetastepCounters::ForReader(
-    NOlap::NReader::EReaderClass readerClass) {
-    using NOlap::NReader::EReaderClass;
-    if (readerClass == EReaderClass::Simple || readerClass == EReaderClass::Trivial) {
-        return std::optional<TThreadSafeValue<TMetastepCounters>>(std::in_place);
-    }
-    return std::nullopt;
-}
-
-TConcreteScanCounters::TMetastepCounters::TMetastepCounters() {
-    const auto addMetastep = [this](EMetastepKind kind) -> TMetastep& {
-        auto& metastep = Metasteps[kind];
-        metastep.SetKind(kind);
-        return metastep;
-    };
-
-    // Depend from TSpecialReadContext::BuildColumnsFetchingPlan
-
-    auto& prepareSource = addMetastep(PREPARE_SOURCE);
-    AddStep(prepareSource, "INITIALIZE_SOURCE");
-    AddStep(prepareSource, "DETECT_IN_MEM_FLAG");
-
-    auto& shardingFilter = addMetastep(SHARDING_FILTER);
-    AddStep(shardingFilter, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
-    AddStep(shardingFilter, "FETCHING_COLUMNS").MutableFetchColumns();
-    AddStep(shardingFilter, "ASSEMBLER::SPEC_SHARDING").MutableAssemble();
-    AddStep(shardingFilter, "SHARDING").MutableShardingFilter();
-
-    auto& filterInputs = addMetastep(FETCH_FILTER_INPUTS);
-    AddStep(filterInputs, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
-    AddStep(filterInputs, "FETCHING_COLUMNS").MutableFetchColumns();
-
-    auto& deletionFilter = addMetastep(DELETION_FILTER);
-    AddStep(deletionFilter, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
-    AddStep(deletionFilter, "ASSEMBLER::SPEC_DELETION").MutableAssemble();
-    AddStep(deletionFilter, "DELETION").MutableDeletionFilter();
-
-    auto& pkFilter = addMetastep(PK_FILTER);
-    AddStep(pkFilter, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
-    AddStep(pkFilter, "ASSEMBLER::PREDICATE").MutableAssemble();
-    AddStep(pkFilter, "PREDICATE").MutablePKFilter();
-
-    AddStep(addMetastep(CONFLICT_CHECK), "CONFLICT_DETECTOR");
-    AddStep(addMetastep(DUPLICATE_FILTER), "DUPLICATE").MutableDuplicateFilter();
-    AddStep(addMetastep(PROGRAM), "PROGRAM_EXECUTION").MutableProgram();
-
-    auto& fetchProjectionColumns = addMetastep(FETCH_PROJECTION_COLUMNS);
-    AddStep(fetchProjectionColumns, "ALLOCATE_MEMORY::FETCHING").MutableReserveMemory();
-    AddStep(fetchProjectionColumns, "FETCHING_COLUMNS").MutableFetchColumns();
-    AddStep(fetchProjectionColumns, "ASSEMBLER::LAST").MutableAssemble();
-
-    auto& buildResult = addMetastep(BUILD_RESULT);
-    AddStep(buildResult, "BUILD_STAGE_RESULT");
-    AddStep(buildResult, "PREPARE_RESULT");
-    AddStep(buildResult, "BUILD_RESULT");
-}
-
-TStep& TConcreteScanCounters::TMetastepCounters::GetStep(EMetastepKind kind, TStringBuf name) {
+TStep& TMetastepCounters::GetStep(EMetastepKind kind, TStringBuf name) {
     Y_ABORT_UNLESS(kind > UNSPECIFIED && kind < EMetastepKind_ARRAYSIZE);
     Y_ABORT_UNLESS(!name.empty());
-    auto& metastep = Metasteps[kind];
-    const auto& steps = metastep.GetSteps();
-    const auto position = std::find_if(steps.begin(), steps.end(), [name](const TStep& step) {
+    auto& metasteps = *Stats.MutableMetasteps();
+    const auto it = std::ranges::lower_bound(metasteps, kind, {}, &TMetastep::GetKind);
+    const int index = it - metasteps.begin();
+    if (it == metasteps.end() || it->GetKind() != kind) {
+        InitMetastep(*metasteps.Add(), kind);
+        for (int i = metasteps.size() - 1; i > index; --i) {
+            metasteps.SwapElements(i, i - 1);
+        }
+    }
+    auto& steps = *metasteps.Mutable(index)->MutableSteps();
+    const auto position = std::ranges::find_if(steps, [name](const TStep& step) {
         return TStringBuf(step.GetName()) == name;
     });
     Y_ABORT_UNLESS(position != steps.end(), "Unexpected step %.*s for metastep %d", static_cast<int>(name.size()), name.data(), kind);
-    const size_t index = position - steps.begin();
-    return *metastep.MutableSteps(index);
+    return *position;
 }
 
-void TConcreteScanCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) const {
-    if (!FetchingStepCounters) {
-        return;
-    }
-    auto lock = FetchingStepCounters->WriteGuard();
-    auto& step = lock.Value.GetStep(kind, description.GetName());
-    MergeStepDetails(step, description);
+void TMetastepCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) {
+    auto& step = GetStep(kind, description.GetName());
+    MergeSourceStepDetails(step, description);
     step.SetCalls(step.GetCalls() + 1);
     step.SetActiveTimeUs((TDuration::MicroSeconds(step.GetActiveTimeUs()) + activeTime).MicroSeconds());
 }
 
-void TConcreteScanCounters::AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) const {
-    if (!FetchingStepCounters) {
-        return;
-    }
-    auto lock = FetchingStepCounters->WriteGuard();
-    auto& step = lock.Value.GetStep(kind, name);
+void TMetastepCounters::AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) {
+    auto& step = GetStep(kind, name);
     step.SetWaitTimeUs((TDuration::MicroSeconds(step.GetWaitTimeUs()) + waitTime).MicroSeconds());
 }
 
-void TConcreteScanCounters::AddStepDetails(EMetastepKind kind, const TStep& description) const {
-    if (!FetchingStepCounters) {
-        return;
-    }
-    auto lock = FetchingStepCounters->WriteGuard();
-    auto& step = lock.Value.GetStep(kind, description.GetName());
-    MergeStepDetails(step, description);
+void TMetastepCounters::AddStepDetails(EMetastepKind kind, const TStep& description) {
+    MergeSourceStepDetails(GetStep(kind, description.GetName()), description);
 }
 
-std::optional<TScanStats> TConcreteScanCounters::GetStepStats() const {
-    if (!FetchingStepCounters) {
-        return std::nullopt;
+std::optional<TScanStats> TMetastepCounters::TakeStepStats(std::optional<TScanStats> pending) {
+    if (Stats.GetMetasteps().empty()) {
+        return pending;
     }
-    auto lock = FetchingStepCounters->ReadGuard();
-    TScanStats stats;
-    for (const auto& metastep : lock.Value.Metasteps) {
-        if (metastep.GetKind() != UNSPECIFIED) {
-            *stats.AddMetasteps() = metastep;
-        }
+    if (!pending) {
+        return std::exchange(Stats, {});
     }
-    return stats;
+    NKqp::MergeScanStats(*pending, Stats);
+    Stats.Clear();
+    return pending;
 }
 
 TConcreteScanCounters::TPerStepAtomicCounters TConcreteScanCounters::CountersForStep(TStringBuf stepName) const {

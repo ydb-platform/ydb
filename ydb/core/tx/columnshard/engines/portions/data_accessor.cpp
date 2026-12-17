@@ -23,6 +23,7 @@
 #include <ydb/library/formats/arrow/size_calcer.h>
 
 #include <algorithm>
+#include <ranges>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -81,9 +82,8 @@ void ReportChunkMetrics(NColumnShard::TAssembleDetails& assemblerStats, const in
     }
     auto& groups = *assemblerStats.MutableColumns();
     const TString codec = GetChunkCodec(blob, loader, type);
-    const auto it = std::find_if(groups.begin() + firstGroup, groups.end(), [&codec](const auto& group) {
-        return group.GetCodec() == codec;
-    });
+    const auto it =
+        std::ranges::find(groups | std::views::drop(firstGroup), codec, &NColumnShard::TAssembleDetails::TColumnAssemblerInfo::GetCodec);
     const bool newGroup = it == groups.end();
     auto& group = newGroup ? *groups.Add() : *it;
     if (newGroup) {
@@ -98,7 +98,7 @@ void ReportChunkMetrics(NColumnShard::TAssembleDetails& assemblerStats, const in
     }
 
     auto& encodings = *group.MutableEncodings();
-    if (std::find(encodings.begin(), encodings.end(), encoding) == encodings.end()) {
+    if (std::ranges::find(encodings, encoding) == encodings.end()) {
         *encodings.Add() = std::move(encoding);
     }
     auto& input = *group.MutableInputBytes();

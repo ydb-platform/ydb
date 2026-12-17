@@ -158,6 +158,7 @@ private:
         if (source.GetType() == IDataSource::EType::SimpleAggregation) {
             const auto& aggrSource = static_cast<const TAggregationDataSource&>(source);
             for (auto&& i : aggrSource.GetSources()) {
+                i->GetSource().FlushStepStats();
                 Collection->OnSourceFinished(i->GetSource());
                 --SourcesCount;
             }
@@ -198,9 +199,10 @@ private:
             {"table", resultChunk->GetTable()->num_rows()},
             {"originalCount", source.GetRecordsCount()},
             {"activity", AggregationActivity});
-        reader.OnIntervalResult(
-            std::make_unique<TPartialReadResult>(source.ExtractResourceGuards(), source.MutableAs<IDataSource>()->ExtractGroupGuard(),
-                resultChunk->ExtractTable(), std::move(cursor), Context->GetCommonContext(), std::nullopt, source.GetSourceId()));
+        source.FinishStepWait();
+        reader.OnIntervalResult(std::make_unique<TPartialReadResult>(source.ExtractResourceGuards(),
+            source.MutableAs<IDataSource>()->ExtractGroupGuard(), resultChunk->ExtractTable(), std::move(cursor), Context->GetCommonContext(),
+            std::nullopt, source.GetSourceId(), source.TakeResultStats()));
         source.MutableAs<IDataSource>()->ClearResult();
         return ESourceAction::Finish;
     }

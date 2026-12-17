@@ -10,7 +10,7 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TBlobsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    Step.StartStepWait();
+    sourceLease->GetSource().StartStepWait(Step.GetCurrentStep());
     auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), std::move(Step), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
@@ -21,8 +21,8 @@ void TBlobsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::NSu
     auto blobsData = ExtractBlobsData();
     auto chunks = source.DecodeBlobAddresses(std::move(blobsData));
     const auto& fetching = Step.GetCurrentStep();
-    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
-    if (fetching.GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+    const auto& stepCounters = source.GetStepCounters();
+    if (fetching.GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
         NColumnShard::TStep description;
         description.SetName(fetching.GetName());
         fetching.BuildStatisticsDetails(description, source.GetContext().get());
@@ -30,7 +30,7 @@ void TBlobsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::NSu
         for (const auto& [address, data] : chunks) {
             bytes[address.GetColumnId()] += data.size();
         }
-        counters.AddStepDetails(fetching.GetMetastepKind(), description);
+        stepCounters->AddStepDetails(fetching.GetMetastepKind(), description);
     }
     source.MutableStageData().AddBlobs(std::move(chunks));
     YDB_LOG_VERIFY(Step.Next());
@@ -66,7 +66,7 @@ TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsRea
 }
 
 void TColumnsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    Cursor.StartStepWait();
+    sourceLease->GetSource().StartStepWait(Cursor.GetCurrentStep());
     auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), std::move(Cursor), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }

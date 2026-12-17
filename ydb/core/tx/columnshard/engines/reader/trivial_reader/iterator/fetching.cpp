@@ -26,8 +26,8 @@ void SetRowCount(NColumnShard::TMeasurement& measurement, ui32 rows) {
 
 void ApplyStepFilter(NCommon::IDataSource& source, const IFetchingStep& step, const NArrow::TColumnFilter* filter, auto mutableDetails) {
     auto& data = source.MutableStageData();
-    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
-    const bool collect = step.GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats();
+    const auto& stepCounters = source.GetStepCounters();
+    const bool collect = step.GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters;
     const auto inputRows = collect ? data.GetTable().GetRecordsCountActualOptional() : std::nullopt;
     if (filter) {
         data.AddFilter(*filter);
@@ -45,7 +45,7 @@ void ApplyStepFilter(NCommon::IDataSource& source, const IFetchingStep& step, co
         if (!filter && description.HasDeletionFilter()) {
             description.MutableDeletionFilter()->SetSkipped(1);
         }
-        counters.AddStepDetails(step.GetMetastepKind(), description);
+        stepCounters->AddStepDetails(step.GetMetastepKind(), description);
     }
 }
 
@@ -208,7 +208,7 @@ public:
             const ui64 rawBytes = source.GetAs<IDataSource>()->GetUsedRawBytes();
             const ui32 totalRows = source.GetRecordsCount();
             const ui64 reservedMemory = source.GetReservedMemory();
-            Step.StartStepWait();
+            source.StartStepWait(Step.GetCurrentStep());
             auto applyAction = std::make_shared<TApplySourceResult>(std::move(sourceLease), std::move(Step));
             NActors::TActivationContext::AsActorContext().Send(
                 scanActorId, new NColumnShard::TEvPrivate::TEvTaskProcessedResult(std::move(applyAction), std::move(guard), sourceId, blobBytes,
@@ -478,14 +478,14 @@ void TDuplicateFilter::TFilterSubscriber::OnFilterReady(NArrow::TColumnFilter&& 
             filter = filter.ApplyFilterFrom(*appliedFilter);
         }
         source.MutableStageData().AddFilter(std::move(filter));
-        const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
+        const auto& stepCounters = source.GetStepCounters();
         const auto& step = Step.GetCurrentStep();
-        if (step.GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+        if (step.GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
             if (const auto rows = source.GetStageData().GetTable().GetRecordsCountActualOptional()) {
                 NColumnShard::TStep description;
                 description.SetName(step.GetName());
                 SetRowCount(*description.MutableDuplicateFilter()->MutableOutputRows(), *rows);
-                counters.AddStepDetails(step.GetMetastepKind(), description);
+                stepCounters->AddStepDetails(step.GetMetastepKind(), description);
             }
         }
         Step.Next();
@@ -511,19 +511,19 @@ TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(
 
 void TDuplicateFilter::TFilterSubscriber::TStartJob::Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) {
     const auto& portionSource = *sourceLease->GetSource().GetAs<TPortionDataSource>();
-    Step.StartStepWait();
+    sourceLease->GetSource().StartStepWait(Step.GetCurrentStep());
     auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), std::move(Step), OutputResourceId);
     NActors::TActivationContext::AsActorContext().Send(DuplicatesManager, new NDuplicateFiltering::TEvRequestFilter(portionSource, subscriber));
 }
 
 TConclusion<TExecutionResult> TDuplicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
-    const auto& counters = source.GetContext()->GetCommonContext()->GetCounters();
-    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
+    const auto& stepCounters = source.GetStepCounters();
+    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
         if (const auto rows = source.GetStageData().GetTable().GetRecordsCountActualOptional()) {
             NColumnShard::TStep description;
             description.SetName(GetName());
             SetRowCount(*description.MutableDuplicateFilter()->MutableInputRows(), *rows);
-            counters.AddStepDetails(GetMetastepKind(), description);
+            stepCounters->AddStepDetails(GetMetastepKind(), description);
         }
     }
     return Start(source, step, std::nullopt);

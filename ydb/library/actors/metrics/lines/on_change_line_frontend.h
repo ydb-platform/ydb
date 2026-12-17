@@ -100,6 +100,8 @@ namespace NActors {
                 .Name = "on_change",
                 .ReadRange = &TOnChangeLineFrontend<TValue, TStoragePolicy>::ReadRange,
                 .ReadNumericRange = &ReadNumericRange,
+                .StorageFormat = MetricStorageFormat<TOnChangeLineFrontend<TValue, TStoragePolicy>>(),
+                .TimestampStep = MetricTimestampStep<TStoragePolicy>(),
             };
             return descriptor;
         }

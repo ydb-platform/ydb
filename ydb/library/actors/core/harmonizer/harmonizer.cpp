@@ -107,10 +107,10 @@ public:
 
 namespace {
 
-    constexpr TStringBuf PoolSharedCpuQuotaMetric = "harmonizer.pool.shared_cpu_quota";
-    constexpr TStringBuf PoolIsNeedyMetric = "harmonizer.pool.is_needy";
-    constexpr TStringBuf PoolIsStarvedMetric = "harmonizer.pool.is_starved";
-    constexpr TStringBuf PoolIsHoggishMetric = "harmonizer.pool.is_hoggish";
+    constexpr TStringBuf PoolSharedCpuQuotaMetric = "actor_system.harmonizer.pool.shared_cpu_quota";
+    constexpr TStringBuf PoolIsNeedyMetric = "actor_system.harmonizer.pool.is_needy";
+    constexpr TStringBuf PoolIsStarvedMetric = "actor_system.harmonizer.pool.is_starved";
+    constexpr TStringBuf PoolIsHoggishMetric = "actor_system.harmonizer.pool.is_hoggish";
 
 } // namespace
 
@@ -152,8 +152,8 @@ void THarmonizer::EnsureInMemoryMetricsInitialized() {
         stateFields.push_back({TString(PoolIsHoggishMetric), labels, EGroupValueType::Bool});
     }
     if (!Pools.empty()) {
-        InMemoryMetrics.Cpu = TDynamicGroupLine::Create(registry, "harmonizer.pools.cpu", std::move(cpuFields));
-        InMemoryMetrics.State = TDynamicGroupLine::Create(registry, "harmonizer.pools.state",
+        InMemoryMetrics.Cpu = TDynamicGroupLine::Create(registry, "actor_system.harmonizer.pools.cpu", std::move(cpuFields));
+        InMemoryMetrics.State = TDynamicGroupLine::Create(registry, "actor_system.harmonizer.pools.state",
             std::move(stateFields), EGroupUpdateMode::OnChangePartial);
     }
 

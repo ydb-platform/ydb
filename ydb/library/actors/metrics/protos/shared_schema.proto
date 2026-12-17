@@ -1,0 +1,20 @@
+syntax = "proto2";
+package NActors.NProto;
+
+// Version 1 dynamic-group descriptor. The slot's storage key identifies
+// the field order, types, names, labels and decoder identity together.
+message TSharedGroupSchema {
+    message TLabel {
+        required bytes Name = 1;
+        required bytes Value = 2;
+    }
+    message TField {
+        required bytes Name = 1;
+        required uint32 Type = 2;
+        repeated TLabel Labels = 3;
+    }
+    required bytes LineName = 1;
+    repeated TLabel LineLabels = 2;
+    required uint32 Mode = 3;
+    repeated TField Fields = 4;
+}

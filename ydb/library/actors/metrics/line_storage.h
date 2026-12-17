@@ -19,6 +19,11 @@
 
 namespace NActors {
 
+    class TMetricPool;
+    class TChunkPool;
+    class TSharedMetricMapping;
+    struct TSharedMetricSlot;
+
     enum class ELineState : ui8 {
         Open,
         Closed,
@@ -37,14 +42,17 @@ namespace NActors {
     public:
         static constexpr size_t Alignment = 4096;
 
-        explicit TAlignedChunkPayload(size_t size)
+        explicit TAlignedChunkPayload(size_t size, char* mapped = nullptr)
             : Size(size)
-            , Data(static_cast<char*>(::operator new(size, std::align_val_t(Alignment))))
+            , Data(mapped ? mapped : static_cast<char*>(::operator new(size, std::align_val_t(Alignment))))
+            , Mapped(mapped != nullptr)
         {
         }
 
         ~TAlignedChunkPayload() {
-            ::operator delete(Data, std::align_val_t(Alignment));
+            if (!Mapped) {
+                ::operator delete(Data, std::align_val_t(Alignment));
+            }
         }
 
         TAlignedChunkPayload(const TAlignedChunkPayload&) = delete;
@@ -67,14 +75,15 @@ namespace NActors {
     private:
         size_t Size = 0;
         char* Data = nullptr;
+        bool Mapped;
     };
 
     struct TChunk : public TIntrusiveListItem<TChunk>, public TIntrusiveFunnelQueueItem<TChunk> {
         static constexpr size_t PayloadAlignment = TAlignedChunkPayload::Alignment;
 
-        explicit TChunk(ui32 chunkId, ui32 chunkSize)
+        explicit TChunk(ui32 chunkId, ui32 chunkSize, char* mapped = nullptr)
             : ChunkId(chunkId)
-            , Payload(chunkSize)
+            , Payload(chunkSize, mapped)
         {
         }
 
@@ -93,6 +102,8 @@ namespace NActors {
         std::atomic<TLineReader*> Owner = nullptr;
         std::atomic<ui32> OwnerLineId = 0;
         TAlignedChunkPayload Payload;
+        TChunkPool* Pool = nullptr;
+        TSharedMetricSlot* SharedSlot = nullptr;
     };
 
     struct TLineStorage {
@@ -109,6 +120,13 @@ namespace NActors {
         TLineMeta Meta;
         std::atomic<ELineState> State = ELineState::Open;
         TLineStorage Storage;
+        TMetricPool* Pool = nullptr;
+        TTimeAnchor TimeAnchor;
+        ui64 TimestampStep = 1;
+        std::pair<ui64, ui64> StorageKey{};
+        ui64 LineGeneration = 0;
+        bool Recovered = false;
+        bool Bound = false;
         std::unique_ptr<TChunkReserve> Reserve;
         std::shared_ptr<TLineWriterState> WriteState;
     };
@@ -117,7 +135,9 @@ namespace NActors {
     // shutdown disables and drains notification callbacks before backend teardown.
     class TChunkPool {
     public:
-        TChunkPool(ui32 chunkCount, ui32 chunkSize);
+        TChunkPool(ui32 chunkCount, ui32 chunkSize, const TString& sharedPath = {});
+        ~TChunkPool();
+        std::unique_ptr<TSharedMetricMapping> Mapping;
         TChunk* TryAcquire();
         void Return(TChunk* chunk) noexcept;
         void ReleasePin(TChunk* chunk) noexcept;
@@ -165,8 +185,7 @@ namespace NActors {
             TSnapshot();
             ~TSnapshot();
 
-            std::shared_ptr<TChunkPool> Pool;
-            TTimeAnchor Anchor;
+            TVector<std::shared_ptr<TChunkPool>> Pools;
             TVector<TSnapshotPinnedChunk> SnapshotChunks;
             TVector<TLineSnapshot> SnapshotLines;
             TVector<TLabel> CommonLabels;

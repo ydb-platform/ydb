@@ -260,6 +260,48 @@ public:
         WaitForMirror(env, DestinationTopic);
     }
 
+    static void DeferredDoneDuringMirrorStart() {
+        auto flags = CdcReplicationFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TEnv<> env(flags, true, ERuntimeMode::Simulated);
+        SetupSource(env);
+        auto& runtime = env.GetRuntime();
+        ui64 feed = 0;
+        IEventHandle::TPtr started, altered;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (const auto* result = GetPrivateEvent<TEvPrivate::TEvCreateDstResult>(*ev); result && result->CdcStreamPathId) {
+                feed = result->TargetId;
+            }
+            if (const auto* result = GetPrivateEvent<TEvPrivate::TEvAlterDstResult>(*ev); result && result->TargetId == feed) {
+                UNIT_ASSERT(result->IsSuccess());
+                started = std::move(ev);
+            } else if (GetPrivateEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(*ev)) {
+                altered = std::move(ev);
+            }
+        });
+        env.RunCall([&] {
+            Scheme(env, "CREATE TABLE `/Root/other` (key Uint32, PRIMARY KEY (key));");
+            AdminExec(env, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication`
+                FOR `/Root/source` AS `/Root/replica`, `/Root/other` AS `/Root/copy`
+                WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                    CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
+        });
+        runtime.WaitFor("mirror start result", [&] { return bool(started); }, TDuration::Seconds(30));
+        env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/other` ADD COLUMN extra Uint32;"); });
+        runtime.WaitFor("schema barrier on another table", [&] { return bool(altered); }, TDuration::Seconds(30));
+
+        ForceDone(env);
+        observer.Remove();
+        // Deliver the old start while DONE still waits for the other table.
+        runtime.Send(started.Release());
+        runtime.Send(altered.Release());
+
+        WaitForReplication(env, [&] {
+            return env.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription().GetState()
+                == NKikimrSchemeOp::ECdcStreamStateReady;
+        }, "CDC activation after deferred DONE");
+    }
+
     static void DeferredDoneDuringSetup() {
         TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
         SetupSource(env);
@@ -368,14 +410,33 @@ public:
         DropWithAbsentStream(forceDone, sourceFeedId);
     }
 
-    void SwitchoverWithoutDestinationStream(bool forceDone) {
-        const auto sourceFeedId = Source.GetPathId(SourceFeed);
-        Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
+    void CreateSwitchover() {
         AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", Source.GetEndpoint().c_str()));
+    }
+
+    void SwitchoverWithoutDestinationStream(bool forceDone) {
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
+        CreateSwitchover();
         WaitForState(NKikimrReplication::TReplicationState::kError, "CDC switchover requires an existing destination stream");
         DropWithAbsentStream(forceDone, sourceFeedId);
+    }
+
+    void DropAfterIncompatibleSwitchover() {
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
+        Scheme(Destination, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'KEYS_ONLY');");
+        const auto feedId = Destination.GetPathId(DestinationFeed);
+
+        CreateSwitchover();
+        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination stream configuration changed");
+        DropAndCheckSource(sourceFeedId);
+
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(DestinationFeed), feedId);
+        const auto feed = Destination.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription();
+        UNIT_ASSERT_VALUES_EQUAL(feed.GetState(), NKikimrSchemeOp::ECdcStreamStateReady);
     }
 
     void DropWithAbsentStream(bool forceDone, const TPathId& sourceFeedId) {
@@ -385,12 +446,16 @@ public:
             Execute(Destination, "UPSERT INTO `/Root/replica` (key, value) VALUES (2u, 20u);");
         }
 
+        DropAndCheckSource(sourceFeedId);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+    }
+
+    void DropAndCheckSource(const TPathId& sourceFeedId) {
         const auto dropped = Session(Destination).ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication`;",
             NYdb::NTable::TExecSchemeQuerySettings().ClientTimeout(TDuration::Seconds(60))).GetValueSync();
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription("/Root/replication").GetSchemeStatus(),
-            NKikimrScheme::StatusPathDoesNotExist);
-        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceFeed), sourceFeedId);
         const auto source = NYdb::NTopic::TTopicClient(Source.GetDriver()).DescribeTopic(SourceFeed).GetValueSync();
@@ -576,6 +641,10 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror::ResumeAttachedSwitchover();
     }
 
+    Y_UNIT_TEST(DeferredDoneDuringMirrorStart) {
+        TLiveCdcMirror::DeferredDoneDuringMirrorStart();
+    }
+
     Y_UNIT_TEST(DeferredDoneDuringSetup) {
         TLiveCdcMirror::DeferredDoneDuringSetup();
     }
@@ -587,6 +656,11 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
     Y_UNIT_TEST_TWIN(DropAfterCdcCreationFailed, ForceDone) {
         TLiveCdcMirror test(CdcReplicationFlags(ForceDone), 2);
         test.DropAfterCdcCreationFailed(ForceDone);
+    }
+
+    Y_UNIT_TEST(DropAfterIncompatibleSwitchover) {
+        TLiveCdcMirror test(CdcReplicationFlags(true));
+        test.DropAfterIncompatibleSwitchover();
     }
 
     Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {

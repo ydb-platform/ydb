@@ -93,9 +93,12 @@ bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
         return false;
     }
 
+    // Invalidate a pending mirror start before STOPPING, even if DONE is deferred.
+    // Keep the actor completing an admitted CREATE.
+    TBase::Shutdown(ctx);
+
     if (Cdc->HasSourceStream() && !Cdc->HasInitialCreateTxId()) {
         // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
-        Shutdown(ctx);
         SetDstState(TReplication::EDstState::Done);
         Cdc->SetPhase(TCdc::FINISHED);
         if (GetStreamState() != TReplication::EStreamState::Error) {
@@ -113,8 +116,10 @@ bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource
         return false;
     }
 
-    // Direct DROP reconciles an admitted CREATE. CASCADE removes the parent table.
-    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade;
+    // SWITCHOVER only attaches an existing feed. Until CompleteCreate saves its topic id,
+    // no mirror can have started, so DROP must not retry the attachment.
+    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade
+        && !IsSwitchover(GetReplication()->GetConfig());
     const bool removeSource = !abandonSource && !GetStreamName().empty();
     const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
     const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;

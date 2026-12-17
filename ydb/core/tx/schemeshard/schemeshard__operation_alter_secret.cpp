@@ -167,6 +167,11 @@ public:
             return result;
         }
 
+        if (!IsValidSecretMode(alterSecretProto)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid secret mode");
+            return result;
+        }
+
         // The conversion from CREATE OR REPLACE keeps the original CreateSecret payload.
         const bool replaceExisting = Transaction.GetReplaceIfExists() && Transaction.HasCreateSecret();
         const auto currentMode = secretInfo->GetMode();
@@ -205,7 +210,9 @@ public:
         if (alterSecretProto.HasMode()) {
             alterData->Description.SetMode(alterSecretProto.GetMode());
         }
-        if (alterSecretProto.HasValue()) {
+        // Replication can switch modes without resending the value.
+        // For ordinary ALTER requests, omitting Value still clears it.
+        if (!alterSecretProto.HasMode() || alterSecretProto.HasValue()) {
             alterData->Description.SetValue(alterSecretProto.GetValue());
         }
         alterData->Description.SetVersion(secretInfo->AlterVersion);

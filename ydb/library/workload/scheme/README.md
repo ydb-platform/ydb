@@ -4,6 +4,13 @@
 Optional `init` creates an initial set of empty row tables and topics.
 `run` executes the selected operations until `--seconds` expires or no work remains.
 
+This workload is available only in the [experimental CLI](../../../apps/ydb/experimental/ydb/README.md).
+Build it from the repository root and save the example below as `scheme.yaml`.
+
+```bash
+./ya make --build relwithdebinfo ydb/apps/ydb/experimental/ydb
+```
+
 ```yaml
 path: scheme_load_001
 operations:
@@ -24,12 +31,13 @@ topics:
 ```
 
 ```bash
-ydb -e grpc://localhost:2135 -d /local workload scheme init --config scheme.yaml
-ydb -e grpc://localhost:2135 -d /local workload scheme run --config scheme.yaml --seconds 60 --threads 10
+YDB=./ydb/apps/ydb/experimental/ydb/ydb
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme init --config scheme.yaml
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --config scheme.yaml --seconds 60 --threads 10
 # Replace the entire operation set for a read-only run on existing objects:
-ydb -e grpc://localhost:2135 -d /local workload scheme run --config scheme.yaml --operations describe=32,list=1
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --config scheme.yaml --operations describe=32,list=1
 # Run without a YAML file:
-ydb -e grpc://localhost:2135 -d /local workload scheme run --path scheme_load_002 \
+"$YDB" -e grpc://localhost:2135 -d /local workload scheme run --path scheme_load_002 \
   --tables 100 --topics 50 --partitions 16 --operations create=16,alter=16,describe=32
 ```
 

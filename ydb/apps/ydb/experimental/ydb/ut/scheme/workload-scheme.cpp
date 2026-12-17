@@ -1,4 +1,4 @@
-#include "run_ydb.h"
+#include <ydb/apps/ydb/ut/run_ydb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>

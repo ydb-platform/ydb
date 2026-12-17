@@ -27,7 +27,6 @@ SRCS(
     supported_codecs_fixture.cpp
     relative_paths.cpp
     workload-topic.cpp
-    workload-scheme.cpp
     workload-transfer-topic-to-table.cpp
     ydb-dump.cpp
 )

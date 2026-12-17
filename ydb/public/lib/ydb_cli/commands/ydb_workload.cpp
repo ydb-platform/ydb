@@ -6,7 +6,6 @@
 #include "ydb_workload_testshard.h"
 
 #include "topic_workload/topic_workload.h"
-#include "scheme_workload/scheme_workload.h"
 #include "transfer_workload/transfer_workload.h"
 
 #ifndef _win_
@@ -74,7 +73,6 @@ TCommandWorkload::TCommandWorkload()
     : TClientCommandTree("workload", {}, "YDB workload service")
 {
     AddCommand(std::make_unique<TCommandWorkloadTopic>());
-    AddCommand(std::make_unique<TCommandWorkloadScheme>());
 #ifndef _win_
     AddHiddenCommand(std::make_unique<TCommandWorkloadSqs>());
 #endif

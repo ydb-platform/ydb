@@ -18,6 +18,19 @@
 
 namespace NKikimr::NOlap::NIndexes::NBloomNGramm {
 
+TConclusionStatus TIndexMeta::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (auto status = TBase::ValidateForSchema(schema); status.IsFail()) {
+        return status;
+    }
+    const auto* column = schema.GetColumns().GetById(GetColumnId());
+    const auto typeId = column->GetType().GetTypeId();
+    if (typeId != NScheme::NTypeIds::String && typeId != NScheme::NTypeIds::Utf8 &&
+        !(typeId == NScheme::NTypeIds::JsonDocument && GetDataExtractor().HasSubColumn())) {
+        return TConclusionStatus::Fail("inappropriate column type for bloom ngramm index: " + column->GetTypeName());
+    }
+    return TConclusionStatus::Success();
+}
+
 class TNGrammBuilder {
 private:
     const ui32 HashesCount;

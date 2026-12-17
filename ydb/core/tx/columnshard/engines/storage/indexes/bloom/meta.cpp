@@ -120,30 +120,43 @@ TConclusionStatus TBloomIndexMeta::DoCheckModificationCompatibility(const IIndex
     return TBase::CheckSameColumnsForModification(newMeta);
 }
 
-bool TBloomIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
-    YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
-    YDB_LOG_VERIFY(proto.HasBloomFilter());
+TConclusionStatus TBloomIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
+    if (auto status = TBase::DoDeserializeFromProto(proto); status.IsFail()) {
+        return status;
+    }
+    if (!proto.HasBloomFilter()) {
+        return TConclusionStatus::Fail("Missing BloomFilter section");
+    }
     auto& bFilter = proto.GetBloomFilter();
     {
         auto conclusion = TBase::DeserializeFromProtoImpl(bFilter);
         if (conclusion.IsFail()) {
             YDB_LOG_ERROR("",
                 {"indexParsing", conclusion.GetErrorMessage()});
-            return false;
+            return conclusion;
         }
     }
 
     Request = TRequestSettings::FromProtoFilter(bFilter);
-
-    for (auto&& i : bFilter.GetColumnIds()) {
-        AddColumnId(i);
+    if (auto status = ValidateRequest(); status.IsFail()) {
+        YDB_LOG_WARN("",
+            {"indexInit", status.GetErrorMessage()});
+        return status;
     }
+
+    if (bFilter.ColumnIdsSize() != 1 || !bFilter.GetColumnIds(0)) {
+        return TConclusionStatus::Fail("Bloom index must reference exactly one nonzero column id");
+    }
+    AddColumnId(bFilter.GetColumnIds(0));
 
     if (!MutableDataExtractor().DeserializeFromProto(bFilter.GetDataExtractor())) {
-        return false;
+        return TConclusionStatus::Fail("Invalid Bloom data extractor");
     }
 
-    return Initialize();
+    if (!Initialize()) {
+        return TConclusionStatus::Fail("Cannot initialize Bloom index");
+    }
+    return TConclusionStatus::Success();
 }
 
 void TBloomIndexMeta::DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const {

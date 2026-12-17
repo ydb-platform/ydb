@@ -26,10 +26,9 @@ TConclusionStatus TReadDataExtractorContainer::DeserializeFromJson(const NJson::
 
 bool TReadDataExtractorContainer::DeserializeFromProto(const IReadDataExtractor::TProto& data) {
     if (!data.GetClassName()) {
-        YDB_LOG_VERIFY(Initialize(TDefaultDataExtractor::GetClassNameStatic()));
-        return true;
+        return Initialize(TDefaultDataExtractor::GetClassNameStatic());
     } else {
-        return TBase::DeserializeFromProto(data);
+        return TBase::DeserializeFromProto(data) && HasObject();
     }
 }
 

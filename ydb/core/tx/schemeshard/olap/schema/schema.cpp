@@ -45,6 +45,10 @@ bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector&
         return false;
     }
 
+    if (!Indexes.ValidateForSchema(*this, errors)) {
+        return false;
+    }
+
     if (!Options.ApplyUpdate(schemaUpdate.GetOptions(), errors)) {
         return false;
     }
@@ -61,7 +65,9 @@ bool TOlapSchema::ParseFromProto(const NKikimrSchemeOp::TColumnTableSchema& tabl
     if (!Update(schemaDiff, errors)) {
         return false;
     }
-    ParseIndexesFromFullSchema(tableSchema);
+    if (!ParseIndexesFromFullSchema(tableSchema, errors)) {
+        return false;
+    }
     if (!Indexes.ValidateNoDuplicateMinMaxAndBloomFilterIndexes(*this, errors)) {
         return false;
     }
@@ -73,14 +79,18 @@ void TOlapSchema::ParseFromLocalDB(const NKikimrSchemeOp::TColumnTableSchema& ta
     Version = tableSchema.GetVersion();
 
     Columns.Parse(tableSchema);
-    Indexes.Parse(tableSchema);
+    TSimpleErrorCollector errors;
+    Y_ABORT_UNLESS(Indexes.Parse(tableSchema, errors), "%s", errors->GetErrorMessage().c_str());
     Options.Parse(tableSchema);
     AdvanceNextColumnIdPastIndexes(NextColumnId, tableSchema);
 }
 
-void TOlapSchema::ParseIndexesFromFullSchema(const NKikimrSchemeOp::TColumnTableSchema& tableSchema) {
-    Indexes.Parse(tableSchema);
+bool TOlapSchema::ParseIndexesFromFullSchema(const NKikimrSchemeOp::TColumnTableSchema& tableSchema, IErrorCollector& errors) {
+    if (!Indexes.Parse(tableSchema, errors) || !Indexes.ValidateForSchema(*this, errors)) {
+        return false;
+    }
     AdvanceNextColumnIdPastIndexes(NextColumnId, tableSchema);
+    return true;
 }
 
 void TOlapSchema::Serialize(NKikimrSchemeOp::TColumnTableSchema& tableSchemaExt) const {

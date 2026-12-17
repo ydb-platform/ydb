@@ -22,6 +22,78 @@ void CheckPushedFilterColumns(const TString& ast, const TVector<TString>& column
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpOlapFilter) {
+    Y_UNIT_TEST_TWIN(StructComparisonWithScalarFields, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapScalarApply(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto result = client.ExecuteQuery(R"(
+            CREATE TABLE `/Root/t` (
+                id Uint64 NOT NULL,
+                metric Int64 NOT NULL,
+                other Int64 NOT NULL,
+                PRIMARY KEY (id)
+            )
+            PARTITION BY HASH(id)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        result = client.ExecuteQuery(R"(
+            UPSERT INTO `/Root/t` (id, metric, other) VALUES
+                (1ul, 10l, 1l),
+                (2ul, 20l, 1l),
+                (3ul, 10l, 0l),
+                (4ul, 10l, 2l);
+        )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        for (const bool withPushableConjunct : {false, true}) {
+            // In the legacy optimizer, the retry's peephole expands this single struct comparison
+            // into three conjuncts. Both parameter comparisons must remain outside the column shard.
+            const TString query = TStringBuilder() << R"(
+                PRAGMA Kikimr.OptEnableOlapPushdown = "true";
+                DECLARE $p AS Uint64;
+                DECLARE $q AS Uint64;
+                SELECT id, metric FROM `/Root/t`
+                WHERE AsStruct(metric AS a, $p AS b, $q AS c)
+                    = AsStruct(10l AS a, 7u AS b, 9u AS c)
+            )" << (withPushableConjunct ? " AND other > 0" : "") << " ORDER BY id;";
+
+            for (const auto& [p, q] : TVector<std::pair<ui64, ui64>>{{7, 9}, {8, 9}, {7, 10}}) {
+                const auto params = NYdb::TParamsBuilder()
+                    .AddParam("$p").Uint64(p).Build()
+                    .AddParam("$q").Uint64(q).Build()
+                    .Build();
+                if (p == 7 && q == 9) {
+                    auto explained = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params,
+                        NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
+                    UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+                    UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
+                    const TString ast(*explained.GetStats()->GetAst());
+                    TVector<TString> pushedColumns;
+                    if (NewRbo) {
+                        pushedColumns.push_back("metric");
+                    }
+                    if (withPushableConjunct) {
+                        pushedColumns.push_back("other");
+                    }
+                    CheckPushedFilterColumns(ast, pushedColumns);
+                    const TOlapPhysicalPlan physical(ast);
+                    UNIT_ASSERT_C(!physical.FindInProcess("Parameter"), ast);
+                }
+
+                auto executed = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).GetValueSync();
+                UNIT_ASSERT_C(executed.IsSuccess(), executed.GetIssues().ToString());
+                const TString expected = p != 7 || q != 9 ? "[]"
+                    : withPushableConjunct ? "[[1u;10];[4u;10]]" : "[[1u;10];[3u;10];[4u;10]]";
+                CompareYson(expected, FormatResultSetYson(executed.GetResultSet(0)));
+            }
+        }
+    }
+
     // YDBBUGS-1424: a WHERE clause whose conjuncts are a row-independent comparison
     // and a row-dependent predicate that cannot be pushed down. Partial pushdown used to send the row-independent
     // comparison alone to the column shard, so the shard program became Filter(NotEquals(Const, Const)).

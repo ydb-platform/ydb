@@ -1478,6 +1478,8 @@ void TPartition::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
             ScaleStatus = record.GetScaleStatus();
             PartitionScaleParticipants.ConstructInPlace();
             PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
+            // Periodic status reports must carry the same boundary as the initial notification.
+            SplitBoundary = record.HasSplitBoundary() ? MakeMaybe(record.GetSplitBoundary()) : Nothing();
             ctx.Send(TabletActorId, ev->Release());
         } else {
             LOG_W(
@@ -4320,7 +4322,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+    const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || MirroringEnabled(Config) != MirroringEnabled(config)
         || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
     const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;

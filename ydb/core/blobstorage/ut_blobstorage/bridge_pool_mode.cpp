@@ -4,6 +4,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/blobstorage/vdisk/scrub/scrub_actor.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <set>
 
@@ -51,7 +52,7 @@ namespace {
         return MakePileSettings(2);
     }
 
-    constexpr ui32 FirstNodeOfPile[] = {1, 10};
+    constexpr ui32 FirstNodeOfPile[] = {1, 10, 19};
 
     // ordinary pool with the settings of pool 1, its groups reside in the datacenter of the designated pile
     void CreateOrdinaryPool(TEnvironmentSetup& env, ui64 storagePoolId, ui32 numGroups, ui32 pileIndex,
@@ -151,7 +152,7 @@ namespace {
         }
     }
 
-    // the group has synced parts in both piles and relies on none of them in particular
+    // the group has two synced parts and relies on neither of them in particular
     bool IsFullyBridged(const NKikimrBlobStorage::TGroupInfo& info) {
         const auto& state = info.GetBridgeGroupState();
         size_t numSynced = 0;
@@ -1194,6 +1195,36 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         }
     }
 
+    Y_UNIT_TEST(MakeBridgedWithDisconnectedPile) {
+        TEnvironmentSetup env(MakePileSettings(3));
+        env.CreatePool();
+        CreateOrdinaryPool(env, 2, 1, 1);
+        const auto groups = GetLogicalPoolGroups(env, 2);
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const ui32 groupId = groups.front();
+        TDataChecker checker(env);
+        checker.Write(groupId);
+
+        SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForPileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
+        MakeLocatedPoolBridged(env, 2, groups);
+        WaitUntil(env, [&] { return IsFullyBridged(GetGroupInfo(env, groupId)); }, "group bridged in piles 0 and 1",
+            [&] { return GetGroupInfo(env, groupId).GetBridgeGroupState().ShortDebugString(); });
+        checker.Write(groupId);
+
+        // The original pile goes out while the third pile is still disconnected.
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForLocalPileState(env, 1, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        checker.Write(groupId);
+        checker.CheckAll();
+
+        for (ui32 pileIndex : {2, 1}) {
+            SwitchBridgePileState(env, pileIndex, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+            WaitForPileState(env, pileIndex, NKikimrBridge::TClusterState::SYNCHRONIZED);
+            CheckPileData(env, checker, pileIndex, FirstNodeOfPile[pileIndex]);
+        }
+    }
+
     // the VDisks of a group made bridged keep running as its inline pile; their deep scrubbing checks this part from
     // then on, fenced with its generation, instead of checking every part of the group through its bridge proxy
     Y_UNIT_TEST(DeepScrubbingAfterMakingBridged) {
@@ -1242,10 +1273,8 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         checker.CheckAll();
     }
 
-    // the group being made bridged one relies on its original part solely: when the pile of the part goes out, the
-    // group is not written to (the new part already getting writes would take them alone otherwise), and the part keeps
-    // its synced state when the pile gets back, so that the new part gets synced from it afterwards
-    Y_UNIT_TEST(OriginalPileOutWhileMakingBridged) {
+    // While the original pile is out, the group must reject writes even if the last sync report arrives.
+    Y_UNIT_TEST_TWIN(OriginalPileOutWhileMakingBridged, finishWhileOut) {
         TEnvironmentSetup env(MakeTwoPileSettings());
         env.CreatePool();
         CreateOrdinaryPool(env, 2, 1, 1);
@@ -1290,32 +1319,44 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         checker.Write(groupId);
         checker.CheckAll();
 
+        auto finishSync = [&] {
+            hold = false;
+            for (auto& [nodeId, ev] : held) {
+                env.Runtime->Send(ev.release(), nodeId);
+            }
+        };
+
         // the pile of the original part goes out
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         WaitForLocalPileState(env, 1, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        if (finishWhileOut) {
+            finishSync();
+            WaitUntil(env, [&] {
+                const auto info = GetGroupInfo(env, groupId);
+                const auto *part = NBridge::GetGroupPile(info.GetBridgeGroupState(), TBridgePileId::FromPileIndex(0));
+                return part && part->GetStage() == NKikimrBridge::TGroupState::SYNCED;
+            }, "new part synced while the original pile is out");
+        }
         const TString data = "data written while the original part is out";
         const TLogoBlobID id(100501, 1, 1, 0, data.size(), 0);
         UNIT_ASSERT_UNEQUAL(TryPut(env, groupId, 1, id, data), NKikimrProto::OK);
         checker.Write(bridgedGroupId); // the bridged group keeps working
+        UNIT_ASSERT(NBridge::GetAuthorityPileId(GetGroupInfo(env, groupId).GetBridgeGroupState()) ==
+            TBridgePileId::FromPileIndex(1));
 
         // the pile gets back, the part it has is still synced
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
         WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
-        {
+        if (!finishWhileOut) {
             const auto info = GetGroupInfo(env, groupId);
             const auto& state = info.GetBridgeGroupState();
             const auto *pile = NBridge::GetGroupPile(state, TBridgePileId::FromPileIndex(1));
             UNIT_ASSERT_C(pile && pile->GetStage() == NKikimrBridge::TGroupState::SYNCED, info.ShortDebugString());
             UNIT_ASSERT_C(TBridgePileId::FromProto(&state, &NKikimrBridge::TGroupState::GetAuthorityPileId) ==
                 TBridgePileId::FromPileIndex(1), info.ShortDebugString());
-        }
-        checker.Write(groupId);
-        checker.CheckAll();
-
-        // the new part gets synced
-        hold = false;
-        for (auto& [nodeId, ev] : held) {
-            env.Runtime->Send(ev.release(), nodeId);
+            checker.Write(groupId);
+            checker.CheckAll();
+            finishSync();
         }
         WaitUntil(env, [&] { return IsFullyBridged(GetGroupInfo(env, groupId)); }, "group fully bridged");
         checker.Write(groupId);

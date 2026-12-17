@@ -165,12 +165,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     {"database", req->SrcPath},
                     {"status", StatusString(result)});
             }
-            if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
-                // Nothing visible changed in the source database since the last walk.
+            const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
+            if (!Request.WalkDue && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
+                // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
                 Result->Walked = false;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
-                    {"version", *Result->Version});
+                    {"version", *Result->Version},
+                    {"knownVersion", *Request.KnownVersion});
+                Result->Version = Request.KnownVersion;
                 Send(Parent, Result.Release());
                 return PassAway();
             }
@@ -267,6 +270,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     Result->NotReplicated.push_back(src);
                     break;
                 }
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                    if (KnownKinds.contains(src)) {
+                        // The listing shows a new creation at a followed path: retire the old target, join nothing.
+                        ReplacedPaths.insert(src);
+                    }
+                    Result->NotReplicated.push_back(src);
+                    break;
+                }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
@@ -316,8 +327,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
-        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
-            result.GetTableDescription());
+        const auto& description = result.GetTableDescription();
+        if (const auto index = FindBuildingIndex(description)) {
+            // Joined now, the destination index would be ready before its data: the join waits for a later round.
+            YDB_LOG_INFO("Table join deferred, source index is building",
+                {"path", req->SrcPath},
+                {"index", index});
+            Result->Objects[req->ObjectIdx].Issue = TStringBuilder() << "Waiting for source index build: " << index;
+            return MaybeDone();
+        }
+        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
         MaybeDone();
     }
 

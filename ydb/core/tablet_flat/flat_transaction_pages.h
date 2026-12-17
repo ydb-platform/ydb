@@ -213,7 +213,7 @@ public:
         THolder<IPageCacheRestartState>& restartState, const IPageCacheLoadedCollections* loaded) const = 0;
     // The environment owns its prebuilt collections independently of the restart state
     virtual THolder<NTable::IPartLoaderEnv> MakeLoaderEnvironment(
-        TConstArrayRef<NPageCollection::TLargeGlobId> collections = {},
+        TConstArrayRef<NPageCollection::TPageCollectionId> collections = {},
         const IPageCacheRestartState* restartState = nullptr) const = 0;
     // Resolve this executor's requested modes in place using backend-specific Sticky rules
     virtual void PrepareCollectionModes(const NTable::TPartStore& partStore, TVector<NTable::NPage::ECacheMode>& modes,

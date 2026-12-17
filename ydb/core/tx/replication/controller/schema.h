@@ -104,6 +104,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -128,7 +129,8 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathLocalId,
             IndexBuild,
             SrcIsImpl,
-            HeldError
+            HeldError,
+            NotReplicatedIndexes
         >;
     };
 
@@ -229,10 +231,16 @@ struct TControllerSchema: NIceDb::Schema {
             static constexpr Type Default = TReplication::ETargetKind::Table;
         };
         struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct RetryAfter: Column<13, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
+        struct RetryDelay: Column<14, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
+        struct RemovalRetryAfter: Column<16, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
+        struct RemovalRetryDelay: Column<17, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
+        struct RemovalAttemptDelayed: Column<18, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
-            NotReplicatedIndexes, Kind, PartitionCount>;
+            NotReplicatedIndexes, Kind, PartitionCount, RetryAfter, RetryDelay, RemovalRetryAfter, RemovalRetryDelay,
+            RemovalAttemptDelayed>;
     };
 
     struct SchemaSync: Table<13> {

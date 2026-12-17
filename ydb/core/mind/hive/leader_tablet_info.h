@@ -26,6 +26,10 @@ struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
 
+    static TString NormalizeStoragePoolName(const TString& storagePool) {
+        return storagePool.empty() ? DEFAULT_STORAGE_POOL_NAME : storagePool;
+    }
+
     struct TChannel {
         TTabletId TabletId;
         ui32 ChannelId;

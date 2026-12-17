@@ -56,11 +56,6 @@ private:
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
 
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const NArrow::NSSA::IDataSource::TFetchHeaderContext& /*fetchContext*/) override {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-
     virtual const std::shared_ptr<ISnapshotSchema>& GetSourceSchema() const override {
         return SourceSchema;
     }
@@ -139,11 +134,6 @@ private:
     virtual bool DoAddTxConflict() override {
         YDB_LOG_VERIFY(false);
         return false;
-    }
-
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        return TConclusionStatus::Fail("incorrect method usage DoCheckHeader");
     }
 
     std::optional<ui64> GetPortionIdOptional() const override {

@@ -4,6 +4,7 @@
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
+#include "topic_mirror.h"
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
@@ -16,10 +17,13 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -96,6 +100,27 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     return result;
 }
 
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
+    THashSet<TString> building;
+    for (const auto& index : NYdb::TProtoAccessor::GetProto(desc).indexes()) {
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            building.insert(TString{index.name()});
+        }
+    }
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const TString name{index.GetIndexName()};
+        if (!building.contains(name) || index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+            continue;
+        }
+        const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+            AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+        if (indexType && NTableIndex::HasReplicatedImplTables(*indexType)) {
+            return name;
+        }
+    }
+    return {};
+}
+
 TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {
     if (!rowConsistency) {
         return "Topic replication supports row consistency only";
@@ -125,11 +150,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         Pending.insert(idx);
     }
 
-    void DescribeTopicParent(ui32 idx) {
-        const auto& path = Paths.at(idx).first;
-        const bool isAbsolutePath = IsStartWithSlash(path);
-        const auto absolutePath = CanonizePath(isAbsolutePath ? path
+    TString CanonicalSourcePath(const TString& path) const {
+        return CanonizePath(IsStartWithSlash(path) ? path
             : Config.GetSrcConnectionParams().GetDatabase() + "/" + path);
+    }
+
+    void DescribeTopicParent(ui32 idx) {
+        const auto absolutePath = CanonicalSourcePath(Paths.at(idx).first);
         Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(TString(ExtractParent(absolutePath)), {}), 0, idx);
         TopicParents.insert(idx);
     }
@@ -159,7 +186,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 // DescribePath exposes a CDC stream as its hidden topic. Its parent is
                 // a table; the hidden topic's parent is the stream, also exposed as Topic.
                 if (!EqualToOneOf(entry.Type, NYdb::NScheme::ESchemeEntryType::Table,
-                    NYdb::NScheme::ESchemeEntryType::Topic))
+                    NYdb::NScheme::ESchemeEntryType::Topic, NYdb::NScheme::ESchemeEntryType::PqGroup))
                 {
                     return DescribeTopic(ev->Cookie);
                 }
@@ -178,9 +205,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                     return DescribeTable(ev->Cookie);
                 }
                 break;
+            case NYdb::NScheme::ESchemeEntryType::PqGroup:
             case NYdb::NScheme::ESchemeEntryType::Topic:
                 if (IsReplication()) {
-                    if (!AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                    if (!TopicReplicationEnabled) {
                         return RejectTarget(ev->Cookie, "Topic replication is disabled by EnableTopicReplication");
                     }
                     return DescribeTopicParent(ev->Cookie);
@@ -291,6 +319,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 if (auto error = CheckTopic(row, result.GetTopicDescription(), IsSwitchover(Config))) {
                     return RejectTarget(ev->Cookie, error);
                 }
+                if (TopicMirrorError) {
+                    return RejectTarget(ev->Cookie, TopicMirrorError);
+                }
+
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,
                     std::make_shared<TTargetTopic::TTopicConfig>(path.first, path.second));
             } else {
@@ -314,17 +346,67 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    void RejectTarget(ui32 idx, const TString& error) {
+    void AddFailure(const TString& src, const TString& error) {
         NYdb::NIssue::TIssues issues;
         issues.AddIssue(error);
-        Failed.emplace_back(Paths.at(idx).first, NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+        Failed.emplace_back(src, NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)));
+    }
+
+    void RejectTarget(ui32 idx, const TString& error) {
+        AddFailure(Paths.at(idx).first, error);
         Pending.erase(idx);
         MaybeReply();
+    }
+
+    void ValidateAndDeduplicateTargets() {
+        THashMap<TString, std::pair<TReplication::ETargetKind, TString>> owners;
+        THashSet<TString> topicSources;
+
+        EraseIf(ToAdd, [&](const auto& target) {
+            const auto src = CanonicalSourcePath(target.Config->GetSrcPath());
+            const auto dst = CanonizePath(target.Config->GetDstPath());
+            const auto owner = std::make_pair(target.Kind, src);
+            const auto [it, inserted] = owners.emplace(dst, owner);
+            if (!inserted) {
+                if (it->second != owner) {
+                    AddFailure(src, TStringBuilder() << "Conflicting replication targets for destination " << dst);
+                }
+                return true;
+            }
+
+            if (target.Kind == TReplication::ETargetKind::Topic && !topicSources.insert(src).second) {
+                AddFailure(src, "A source topic cannot be replicated to multiple destinations");
+            }
+            return false;
+        });
+
+        if (Failed) {
+            return;
+        }
+
+        for (const auto& [dst, owner] : owners) {
+            // Index implementation tables are generated below their base table.
+            if (owner.first == TReplication::ETargetKind::IndexTable) {
+                continue;
+            }
+
+            for (auto parent = ExtractParent(dst); parent; parent = parent.RBefore('/')) {
+                if (owners.contains(parent)) {
+                    AddFailure(owner.second, TStringBuilder() << "Conflicting replication targets for destination "
+                        << dst << ": " << parent << " is also a target and cannot be a directory");
+                    return;
+                }
+            }
+        }
     }
 
     void MaybeReply() {
         if (Pending || Listings) {
             return;
+        }
+
+        if (!Failed) {
+            ValidateAndDeduplicateTargets();
         }
 
         if (Failed) {
@@ -365,6 +447,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Listing succeeded",
                 {"path", path.first});
 
+            const auto addPath = [&](const auto& name) {
+                Paths.emplace_back(path.first + '/' + name, path.second + '/' + name);
+                return Paths.size() - 1;
+            };
+
             for (const auto& child : result.GetChildren()) {
                 switch (child.Type) {
                 case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -378,10 +465,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                     }
                     break;
                 case NYdb::NScheme::ESchemeEntryType::Table:
-                    Paths.emplace_back(
-                        path.first  + '/' + child.Name,
-                        path.second + '/' + child.Name);
-                    DescribeTable(Paths.size() - 1);
+                    DescribeTable(addPath(child.Name));
+                    break;
+                case NYdb::NScheme::ESchemeEntryType::PqGroup:
+                case NYdb::NScheme::ESchemeEntryType::Topic:
+                    if (TopicReplicationEnabled) {
+                        DescribeTopic(addPath(child.Name));
+                    }
                     break;
                 default:
                     break;
@@ -469,6 +559,11 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        TopicReplicationEnabled = AppData()->FeatureFlags.GetEnableTopicReplication();
+        if (TopicReplicationEnabled && IsReplication()) {
+            TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
+
         for (ui32 i = 0; i < Paths.size(); ++i) {
             DescribePath(i);
         }
@@ -499,6 +594,9 @@ private:
 
     ui64 NextListingId = 1;
     THashMap<ui64, std::pair<TString, TString>> Listings;
+
+    bool TopicReplicationEnabled = false;
+    TString TopicMirrorError;
 
     THashSet<ui32> Pending;
     THashSet<ui32> TopicParents;

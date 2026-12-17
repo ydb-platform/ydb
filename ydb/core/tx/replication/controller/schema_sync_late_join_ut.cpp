@@ -3,10 +3,140 @@
 #include "schema_sync_ut_env.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
+
+#include <util/system/mutex.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NReplication::NController {
+
+// Holds stream create requests at the controller until released; logs create and drop results.
+struct TStreamLimiterLog {
+    TMutex Lock;
+    TVector<std::pair<ui64, NYdb::EStatus>> Creates;
+    TVector<TActorId> Requests;
+    THashMap<TActorId, ui64> RequesterTargets;
+    THashMap<ui64, ui32> Drops;
+    std::atomic<ui32> HeldCreates = 0;
+
+    TVector<std::pair<ui64, NYdb::EStatus>> GetCreates() {
+        with_lock (Lock) {
+            return Creates;
+        }
+    }
+
+    // Targets in the order their creators first asked for a slot.
+    TVector<ui64> GetInitialGrantOrder() {
+        with_lock (Lock) {
+            TVector<ui64> order;
+            for (const auto& requester : Requests) {
+                const ui64 target = RequesterTargets.Value(requester, 0);
+                if (Find(order, target) == order.end()) {
+                    order.push_back(target);
+                }
+            }
+            return order;
+        }
+    }
+
+    ui32 GetDrops(ui64 targetId) {
+        with_lock (Lock) {
+            return Drops.Value(targetId, 0);
+        }
+    }
+};
+
+class TStreamLimiterGate: public TDecorator {
+public:
+    static constexpr ui64 ReleaseTag = 0x1539;
+
+    TStreamLimiterGate(THolder<IActor> actor, std::shared_ptr<TStreamLimiterLog> log)
+        : TDecorator(std::move(actor))
+        , Log(std::move(log))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        switch (ev->GetTypeRewrite()) {
+        case TEvPrivate::TEvRequestCreateStream::EventType:
+            with_lock (Log->Lock) {
+                Log->Requests.push_back(ev->Sender);
+            }
+            if (Holding) {
+                Pending.push_back(std::move(ev));
+                ++Log->HeldCreates;
+                return false;
+            }
+            break;
+        case TEvPrivate::TEvCreateStreamResult::EventType:
+            with_lock (Log->Lock) {
+                const auto* result = ev->Get<TEvPrivate::TEvCreateStreamResult>();
+                Log->Creates.emplace_back(result->TargetId, result->Status.GetStatus());
+                Log->RequesterTargets[ev->Sender] = result->TargetId;
+            }
+            break;
+        case TEvPrivate::TEvDropStreamResult::EventType:
+            with_lock (Log->Lock) {
+                ++Log->Drops[ev->Get<TEvPrivate::TEvDropStreamResult>()->TargetId];
+            }
+            break;
+        case TEvents::TEvWakeup::EventType:
+            if (ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+                // Back to the controller's mailbox in arrival order, ahead of any later grant.
+                Holding = false;
+                for (auto& pending : Pending) {
+                    ctx.Send(pending.Release());
+                }
+                Pending.clear();
+                return false;
+            }
+            break;
+        }
+        return true;
+    }
+
+private:
+    std::shared_ptr<TStreamLimiterLog> Log;
+    bool Holding = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
+class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
+public:
+    explicit TRegisterGateInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {}
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TRegisterGateInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
+TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId controller = ResolveTablet(runtime, env.ControllerId);
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller, log] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TStreamLimiterGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId())), log));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), gate.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TRegisterGateInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
+    return controller;
+}
 
 Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
     Y_UNIT_TEST(LateTableJoinsWithRowsAndLaterWrites) {
@@ -205,9 +335,25 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         ))", rid, rid, *objectId, tid, first));
     }
 
+    // The backoff survives a restart: expire it so the restart retries the join at once.
+    void ExpireBackoff(TSchemaSyncEnv& env) {
+        const auto rid = env.GetReplicationId();
+        const auto objects = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < objects.ListSize(); ++i) {
+            env.LocalQuery(Sprintf(R"((
+                (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (return (AsList (UpdateRow 'SchemaObjects object '('('RetryAfter (Uint64 '0))))))
+            ))", rid, objects.GetList(i).GetStruct(0).GetOptional().GetUint64()));
+        }
+    }
+
     // After cleanup the join is retried once the path is freed and replicates the table and its index.
     void FreePathAndRejoin(TSchemaSyncEnv& env, bool indexed = true) {
         env.Exec(env.Destination, "DROP TABLE `/Root/dst/late`;");
+        ExpireBackoff(env);
         env.RebootController();
         if (!indexed) {
             env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/late") == R"([[[1u];["a"]]])"; },
@@ -558,6 +704,151 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 
+    // A failed cleanup of a blocked join backs off on its own: the join keeps its 30 s delay.
+    Y_UNIT_TEST(FailedCleanupKeepsJoinBackoff) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        const auto rid = env.GetReplicationId();
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        const auto joinRetryDelay = [&] {
+            const auto rows = env.LocalQuery(Sprintf(R"((
+                (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+                (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('RetryDelay 'SrcPath) '()))))
+            ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            for (ui32 i = 0; i < rows.ListSize(); ++i) {
+                if (rows.GetList(i).GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                    return rows.GetList(i).GetStruct(0).GetOptional().GetUint64();
+                }
+            }
+            UNIT_FAIL("no object");
+            return ui64(0);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(joinRetryDelay(), TDuration::Seconds(30).MicroSeconds());
+
+        env.WaitFor([&] {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+            ))", rid, tid)).GetValue().GetStruct(0).GetOptional();
+            return row.GetOptional().GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Error);
+        }, "stream drop failed");
+        UNIT_ASSERT_VALUES_EQUAL(joinRetryDelay(), TDuration::Seconds(30).MicroSeconds());
+    }
+
+    ui64 LateObjectColumn(TSchemaSyncEnv& env, const TString& column) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('SrcPath '%s) '()))))
+        ))", rid, rid, column.c_str())).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < rows.ListSize(); ++i) {
+            // Struct members are sorted by name: the RemovalRetry* column comes before SrcPath.
+            if (rows.GetList(i).GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                const auto& value = rows.GetList(i).GetStruct(0);
+                return value.HasOptional() ? value.GetOptional().GetUint64() : 0;
+            }
+        }
+        UNIT_FAIL("no object");
+        return 0;
+    }
+
+    void SetLateObjectColumn(TSchemaSyncEnv& env, const TString& column, ui64 value) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id 'SrcPath) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (ui32 i = 0; i < rows.ListSize(); ++i) {
+            if (rows.GetList(i).GetStruct(1).GetOptional().GetText() == "/Root/src/late") {
+                env.LocalQuery(Sprintf(R"((
+                    (let object '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                    (return (AsList (UpdateRow 'SchemaObjects object '('('%s (Uint64 '%lu))))))
+                ))", rid, rows.GetList(i).GetStruct(0).GetOptional().GetUint64(), column.c_str(), value));
+                return;
+            }
+        }
+        UNIT_FAIL("no object");
+    }
+
+    ui32 LateStreamState(TSchemaSyncEnv& env, ui64 tid) {
+        const auto row = env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+        ))", env.GetReplicationId(), tid)).GetValue().GetStruct(0).GetOptional();
+        return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
+    }
+
+    // A stream-only cleanup of a blocked join that succeeds after a failure leaves no removal history on the row.
+    Y_UNIT_TEST(StreamOnlyCleanupResetsRemovalBackoff) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        const auto rid = env.GetReplicationId();
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        env.WaitFor([&] {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            return LateStreamState(env, tid) == ui32(TReplication::EStreamState::Error);
+        }, "stream drop failed");
+        UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
+
+        env.SetDropStreamLimit(1);
+        env.WaitFor([&] {
+            env.PokeDropStreamQueue();
+            return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
+        }, "cleanup retried after the backoff");
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+        UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryAfter"), 0);
+    }
+
+    // A sibling's stream create completing resumes the cleanup but leaves a failed removal to its backoff.
+    Y_UNIT_TEST(CreateCompletionKeepsFailedSiblingBackoff) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Error, TReplication::EStreamState::Error},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Creating},
+        });
+        SetLateObjectColumn(env, "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
+        SetLateObjectColumn(env, "RemovalRetryAfter", (TInstant::Now() + TDuration::Minutes(9)).MicroSeconds());
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+        ui64 tid = 0;
+        ui64 indexTid = 0;
+        const auto desc = env.Describe();
+        for (const auto& target : desc.GetTargets()) {
+            (target.GetDstPath() == "/Root/dst/late" ? tid : indexTid) = target.GetId();
+        }
+        UNIT_ASSERT(tid && indexTid);
+        UNIT_ASSERT_VALUES_EQUAL(LateStreamState(env, tid), ui32(TReplication::EStreamState::Error));
+
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] { return LateStreamState(env, indexTid) == ui32(TReplication::EStreamState::Removing); },
+            "index cleanup resumed by its create result");
+        UNIT_ASSERT_VALUES_EQUAL(LateStreamState(env, tid), ui32(TReplication::EStreamState::Error));
+    }
+
     // A blocked join waiting out its backoff, its cleanup done, leaves the rounds to the version check.
     Y_UNIT_TEST(BlockedJoinInBackoffDoesNotForceWalks) {
         TSchemaSyncEnv env;
@@ -572,6 +863,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetLastWalkTime().seconds() * 1000000ull
             + desc.GetSchemaSync().GetLastWalkTime().nanos() / 1000, lastWalk, desc.ShortDebugString());
         UNIT_ASSERT_C(desc.GetSchemaSync().GetLastRoundTime().seconds() > lastRound, desc.ShortDebugString());
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
+    // The backoff is persisted: a restarted controller does not retry the join (and touch the source) at once.
+    Y_UNIT_TEST(BlockedJoinBackoffSurvivesReboot) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        const ui64 pathVersion = env.Source.GetDescription("/Root/src/late").GetPathDescription().GetSelf().GetPathVersion();
+        env.RebootController();
+        env.WaitRound();
+        env.WaitRound();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(
+            env.Source.GetDescription("/Root/src/late").GetPathDescription().GetSelf().GetPathVersion(), pathVersion);
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 
@@ -626,6 +933,315 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().CdcStreamsSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), R"([[[7u];["mine"]]])");
+    }
+
+    // /Root/src/late seen by rounds only while its sync index by_v is held under build at the source.
+    struct TDeferredJoin {
+        TSchemaSyncEnv& Env;
+        TActorId Edge;
+        ui64 Hold = 0;
+        NYdb::NTable::TTableClient Client;
+        NYdb::NTable::TSession Session;
+        NYdb::TAsyncStatus Build;
+
+        explicit TDeferredJoin(TSchemaSyncEnv& env)
+            : Env(env)
+            , Client(env.Source.GetDriver())
+            , Session(Client.CreateSession().GetValueSync().GetSession())
+        {
+            using namespace NResourceBroker;
+            Env.WaitFor([&] { return Env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+            Alter("STATE = 'PAUSED'");
+            Env.WaitFor([&] { return Env.Describe().GetState().HasPaused(); }, "paused");
+
+            Env.Exec(Env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, v Uint32, PRIMARY KEY (key));");
+            Env.ExecData(Env.Source, "UPSERT INTO `/Root/src/late` (key, v) VALUES (1u, 10u), (2u, 20u), (3u, 30u);");
+
+            // A task holding the whole build queue keeps the source index build from filling.
+            auto& source = Env.Source.GetRuntime();
+            Edge = source.AllocateEdgeActor();
+            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+            const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
+            UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
+            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
+                "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+            Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
+
+            Build = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/late` ADD INDEX by_v GLOBAL SYNC ON (v);");
+            Env.WaitFor([&] {
+                return Env.Source.GetDescription("/Root/src/late").GetPathDescription().GetTable().TableIndexesSize() == 1;
+            }, "source index under build");
+
+            Alter("STATE = 'STANDBY'");
+            Env.WaitRound();
+            Env.WaitRound();
+            const auto desc = Env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+            UNIT_ASSERT_C(HasObject(Env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING), desc.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(desc.GetSchemaSync().GetObjects(0).GetIssue(), "by_v");
+            UNIT_ASSERT_VALUES_UNEQUAL(Env.Destination.GetDescription("/Root/dst/late").GetSchemeStatus(),
+                (int)NKikimrScheme::StatusSuccess);
+            UNIT_ASSERT(!Build.HasValue());
+        }
+
+        void Alter(const TString& settings) {
+            Env.Exec(Env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (" << settings << ");");
+        }
+
+        void Release() {
+            Env.Source.GetRuntime().Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Edge,
+                new NResourceBroker::TEvResourceBroker::TEvFinishTask(Hold)));
+            const auto built = Build.GetValueSync();
+            UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
+        }
+    };
+
+    Y_UNIT_TEST(JoinWaitsForSourceIndexBuild) {
+        TSchemaSyncEnv env;
+        TDeferredJoin join(env);
+        join.Release();
+
+        NYdb::NTable::TTableClient dst(env.Destination.GetDriver());
+        auto dstSession = dst.CreateSession().GetValueSync().GetSession();
+        TString viaIndex;
+        env.WaitFor([&] {
+            const auto result = dstSession.ExecuteDataQuery(
+                "SELECT key, v FROM `/Root/dst/late` VIEW by_v WHERE v >= 10u ORDER BY key;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            viaIndex = result.IsSuccess() ? NYdb::FormatResultSetYson(result.GetResultSet(0)) : TString(result.GetIssues().ToOneLineString());
+            return viaIndex == "[[[1u];[10u]];[[2u];[20u]];[[3u];[30u]]]";
+        }, "rows through the destination index");
+    }
+
+    // The round never takes a table's deferred-join issue for a topic that cannot be followed.
+    Y_UNIT_TEST(BuildingIndexIssueNeverFailsTableTarget) {
+        TSchemaSyncEnv env;
+        TDeferredJoin join(env);
+
+        // A table row that holds a target but is not Active is still described by every round.
+        auto& appData = env.Destination.GetRuntime().GetAppData();
+        appData.ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Paused, TReplication::EStreamState::Error},
+        });
+        env.RebootController();
+        const auto rid = env.GetReplicationId();
+        for (int i = 0; i < 2; ++i) {
+            const auto since = TInstant::Now();
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+            env.WaitFor([&] {
+                const auto desc = env.Describe();
+                const auto last = desc.GetSchemaSync().GetLastRoundTime();
+                return desc.GetState().HasError()
+                    || TInstant::Seconds(last.seconds()) + TDuration::MicroSeconds(last.nanos() / 1000) > since;
+            }, "requested round");
+        }
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
+        join.Release();
+    }
+
+    enum class EForbiddenOrder {
+        SameBatchForbiddenFirst,
+        SameBatchForbiddenLast,
+        SameRoundForbiddenAndNeighbour,
+        NeighbourAfterBlock,
+        ForbiddenAfterNeighbour,
+    };
+
+    // YDBBUGS-1539: the replication account may only describe t3; t4 in the same directory must still flow.
+    void ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder order) {
+        const TString user = "replicator@builtin";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key));",
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t1` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "t1 replicated");
+        // A single create slot: a queued create waits for the one before it.
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetRuntime().GetAppData().ReplicationConfig
+            .GetSchemeOperationLimits().GetInflightCreateStreamLimit(), 1);
+
+        const auto object = [&](const TString& path) {
+            std::optional<NKikimrReplication::TSchemaSyncState::TObject> result;
+            const auto desc = env.Describe();
+            for (const auto& item : desc.GetSchemaSync().GetObjects()) {
+                if (item.GetSrcPath() == path) {
+                    result = item;
+                }
+            }
+            return result;
+        };
+        const auto targetId = [&](const TString& path) {
+            const auto desc = env.Describe();
+            for (const auto& target : desc.GetTargets()) {
+                if (target.GetSrcPath() == path) {
+                    return target.GetId();
+                }
+            }
+            return ui64(0);
+        };
+        const auto createT3 = [&] {
+            env.Exec(env.Source, "CREATE TABLE `/Root/src/t3` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        };
+        // The grant on t4 lands before its changefeed create, which the gate holds.
+        const auto createT4 = [&] {
+            env.Exec(env.Source, "CREATE TABLE `/Root/src/t4` (key Uint32, value Utf8, PRIMARY KEY (key));");
+            env.Exec(env.Source, TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t4` TO `" << user << "`;");
+            env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (1u, "a"u);)");
+        };
+        const auto t3Blocked = [&] {
+            const auto t3 = object("/Root/src/t3");
+            return t3 && t3->GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED;
+        };
+        const auto log = std::make_shared<TStreamLimiterLog>();
+        TActorId controller;
+        const auto release = [&] {
+            env.Destination.GetRuntime().Send(new IEventHandle(controller, env.Destination.GetSender(),
+                new TEvents::TEvWakeup(TStreamLimiterGate::ReleaseTag)));
+        };
+        // Both creates reach the limiter in this order, back to back; the first takes the only slot.
+        const auto sameBatch = [&](auto first, auto second) {
+            first();
+            env.WaitFor([&] { return log->HeldCreates.load() == 1; }, "first create held");
+            second();
+            env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "second create held");
+            release();
+        };
+
+        // Bounded: a few poll intervals plus the initial scan, far below the 30 s backoff of t3.
+        const auto bound = TDuration::Seconds(20);
+        TInstant deadline;
+        const auto left = [&] { return deadline - Min(deadline, TInstant::Now()); };
+        switch (order) {
+        case EForbiddenOrder::SameBatchForbiddenFirst:
+            controller = InstallStreamLimiterGate(env, log);
+            deadline = TInstant::Now() + bound;
+            sameBatch(createT3, createT4);
+            break;
+        case EForbiddenOrder::SameBatchForbiddenLast:
+            controller = InstallStreamLimiterGate(env, log);
+            deadline = TInstant::Now() + bound;
+            sameBatch(createT4, createT3);
+            break;
+        case EForbiddenOrder::SameRoundForbiddenAndNeighbour: {
+            controller = InstallStreamLimiterGate(env, log);
+            // No round starts while paused; let one in flight finish, then create both before the resume.
+            NKikimrSchemeOp::TReplicationDescription pause;
+            pause.MutableState()->MutablePaused();
+            UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+            Sleep(TDuration::Seconds(3));
+            const auto lastRound = env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString();
+            createT3();
+            createT4();
+            UNIT_ASSERT_VALUES_EQUAL(env.Describe().GetSchemaSync().GetLastRoundTime().ShortDebugString(), lastRound);
+            NKikimrSchemeOp::TReplicationDescription resume;
+            resume.MutableState()->MutableStandBy();
+            deadline = TInstant::Now() + bound;
+            UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+            // Both targets are registered by the first round after the resume: both creates reach the limiter.
+            env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "both creates held", left());
+            release();
+            break;
+        }
+        case EForbiddenOrder::NeighbourAfterBlock:
+            createT3();
+            env.WaitFor(t3Blocked, "t3 blocked");
+            controller = InstallStreamLimiterGate(env, log);
+            deadline = TInstant::Now() + bound;
+            createT4();
+            release();
+            break;
+        case EForbiddenOrder::ForbiddenAfterNeighbour:
+            controller = InstallStreamLimiterGate(env, log);
+            createT4();
+            release();
+            env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 replicated");
+            deadline = TInstant::Now() + bound;
+            createT3();
+            break;
+        }
+
+        // One deadline from the creation through registration, the create results and the first rows.
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 initial rows", left());
+        env.WaitFor(t3Blocked, "t3 blocked", left());
+        const ui64 t3 = targetId("/Root/src/t3");
+        const ui64 t4 = targetId("/Root/src/t4");
+        UNIT_ASSERT(t3 && t4);
+        // Each target's final create status, whatever the arrival order of retries.
+        std::optional<NYdb::EStatus> t3Final, t4Final;
+        for (const auto& [id, status] : log->GetCreates()) {
+            if (id == t3) {
+                t3Final = status;
+            } else if (id == t4) {
+                t4Final = status;
+            }
+        }
+        // In NeighbourAfterBlock t3 failed before the gate was installed; the object issue below covers it.
+        if (order != EForbiddenOrder::NeighbourAfterBlock) {
+            UNIT_ASSERT_C(t3Final == NYdb::EStatus::UNAUTHORIZED, "t3 final create status");
+        }
+        UNIT_ASSERT_C(t4Final == NYdb::EStatus::SUCCESS, "t4 final create status");
+        // The order of the initial grants: the first request holds the only slot.
+        const auto grants = log->GetInitialGrantOrder();
+        if (order == EForbiddenOrder::SameBatchForbiddenFirst) {
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not queued behind t3");
+        } else if (order == EForbiddenOrder::SameBatchForbiddenLast) {
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not queued behind t4");
+        }
+
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "t4 control rows", bound);
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "t1 control rows", bound);
+
+        // While the failed changefeed drop of t3 is retried.
+        const ui32 drops = log->GetDrops(t3);
+        env.WaitFor([&] { return log->GetDrops(t3) >= drops + 2; }, "t3 drop retried", bound);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (3u, "c"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]];[[2u];["b"]];[[3u];["c"]]])";
+        }, "t4 later rows", bound);
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        const auto t3Object = object("/Root/src/t3");
+        UNIT_ASSERT_C(t3Object && t3Object->GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(t3Object->GetIssue(), "UNAUTHORIZED");
+        const auto t4Object = object("/Root/src/t4");
+        UNIT_ASSERT_C(!t4Object || t4Object->GetState() != NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED, desc.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenFirst) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenFirst);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameBatchForbiddenLast) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameBatchForbiddenLast);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourInSameRound) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::SameRoundForbiddenAndNeighbour);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockNeighbourJoiningAfterBlock) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::NeighbourAfterBlock);
+    }
+
+    Y_UNIT_TEST(ForbiddenTableDoesNotBlockReplicatedNeighbour) {
+        ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::ForbiddenAfterNeighbour);
     }
 }
 

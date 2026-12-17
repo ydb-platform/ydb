@@ -983,16 +983,20 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto legacy = TargetIds(env.Describe());
         const auto dstId = env.Destination.GetPathId(DstTopic);
 
-        // No topic joins until the decorator is in: the controller boots straight into a round.
-        auto& flags = env.Destination.GetRuntime().GetAppData().FeatureFlags;
-        flags.SetEnableTopicReplication(false);
+        // No adoption until the decorator is in: the controller boots straight into a round.
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto failed = std::make_shared<std::atomic<ui32>>(0);
+        auto& source = env.Source.GetRuntime();
+        source.RegisterService(MakeSchemeCacheID(), source.Register(new TSourceDescribeGate(
+            source.GetLocalServiceId(MakeSchemeCacheID()), SrcTopic, closed, failed)));
         StartCatalog(env, true);
         {
             const auto desc = env.Describe();
             UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 0, desc.ShortDebugString());
+            UNIT_ASSERT_GT(failed->load(), 0);
         }
         DecorateController<TUnmarkTopicConsumers>(env);
-        flags.SetEnableTopicReplication(true);
+        closed->store(false);
         UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "unrelated"), NMsgBusProxy::MSTATUS_OK); // a new version walks
 
         NKikimrReplication::TEvDescribeReplicationResult desc;
@@ -1078,6 +1082,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+    }
+
+    // EnableTopicReplication off stops new topic mirrors only: a running legacy mirror is still adopted and followed.
+    Y_UNIT_TEST(LegacyTopicAdoptedWithTopicReplicationDisabled) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(3, 3));
+        UNIT_ASSERT_VALUES_EQUAL(DstPartitions(env), 1);
+
+        env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableTopicReplication(false);
+        StartCatalog(env, true);
+        env.WaitFor([&] { return DstPartitions(env) == 3; }, "destination partitions");
+        env.WriteTopic(env.Source, SrcTopic, {"p2-a"}, 2);
+        env.WaitFor([&] { return DstEndOffset(env, 2) == 1u; }, "new partition mirrored");
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"p2-a"}));
+        env.Exec(env.Source, "CREATE TOPIC `/Root/src/fresh`;");
+        env.WaitRound();
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
     }
 }
 

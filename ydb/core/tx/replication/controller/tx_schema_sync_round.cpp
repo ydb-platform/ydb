@@ -440,6 +440,8 @@ private:
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && !IsBlockedRetryDue(row, Now)) {
             return;
+        } else if (row.Kind == TReplication::ETargetKind::Topic && !AppData()->FeatureFlags.GetEnableTopicReplication()) {
+            row.Issue = "Topic replication is disabled by EnableTopicReplication";
         } else if (seen.Issue && (!seen.Targets || row.Kind == TReplication::ETargetKind::Topic)) {
             row.Issue = seen.Issue; // a topic described only for adoption must not join
         } else if (CanJoin(state) && seen.Targets) {

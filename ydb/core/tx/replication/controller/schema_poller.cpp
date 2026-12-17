@@ -272,7 +272,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     Result->NotReplicated.push_back(src);
                     break;
                 }
-                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                // A legacy mirror is still described: the round may adopt it, but joins nothing new.
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))
+                    && !Request.LegacyTopics.contains(src))
+                {
                     if (KnownKinds.contains(src)) {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);

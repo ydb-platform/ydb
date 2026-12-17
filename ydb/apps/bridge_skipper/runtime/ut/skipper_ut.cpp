@@ -11,6 +11,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/folder/tempdir.h>
+#include <util/string/cast.h>
 
 #include <algorithm>
 
@@ -2175,6 +2176,32 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(review.Body["alternate_synchronized_pile_names"][0].GetString(), "a");
         UNIT_ASSERT_VALUES_EQUAL(review.Body["alternate_synchronized_pile_names"][1].GetString(), "c");
         UNIT_ASSERT(f.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(ReviewExpiryAccountsForTimeSpentPreparingThePlan) {
+        THarness f(EMode::Manual);
+        f.Run(22);
+        f.BreakWrites();
+        UNIT_ASSERT_VALUES_EQUAL(f.Mode(EMode::Manual, "failed-save").Status, 503);
+        f.RestoreWrites();
+
+        // The command retries the pending write before planning. Recovery
+        // advances the snapshot revision once, and the write takes three seconds.
+        const auto blocked = f.Store->Read();
+        const auto separator = blocked->SnapshotRevision.rfind(':');
+        const auto revision = FromString<ui64>(blocked->SnapshotRevision.substr(separator + 1));
+        TControllerCommand command;
+        command.Action = EOperationKind::Failover;
+        command.SnapshotRevision = blocked->SnapshotRevision.substr(0, separator + 1) + ::ToString(revision + 1);
+        const auto startedAt = f.Runtime.GetCurrentTime();
+        f.AfterWrite = [&](const TPersistentState&) {
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(3));
+        };
+
+        const auto review = f.Command(command);
+        UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(f.Runtime.GetCurrentTime(), startedAt + TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["expires_at"].GetString(), (startedAt + TDuration::Seconds(120)).ToString());
     }
 
     Y_UNIT_TEST(ExecuteExpiresEvidenceWithoutAnInterveningTickAndConsumesPlan) {

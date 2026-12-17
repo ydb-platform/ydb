@@ -55,6 +55,25 @@ constexpr auto ManualCmsCheckBudget = TDuration::Seconds(2);
 constexpr auto DatabaseDirectoryPollInterval = TDuration::Seconds(20);
 constexpr auto MaxStorageRetryDelay = TDuration::Minutes(5);
 
+TInstant ReviewDeadlineUtc(TMonotonic deadline) {
+    // Retry if the scheduler advances while we sample the wall clock.
+    constexpr int MaxClockSamples = 3;
+    TInstant wallNow;
+    TMonotonic before;
+    TMonotonic after;
+    for (int attempt = 0; attempt < MaxClockSamples; ++attempt) {
+        before = NActors::TActivationContext::Monotonic();
+        wallNow = NActors::TActivationContext::Now();
+        after = NActors::TActivationContext::Monotonic();
+        if (before == after) {
+            break;
+        }
+    }
+    // Bound the retries and use the last interval's midpoint if all samples straddle a tick.
+    const auto monotonicNow = before + (after - before) / 2;
+    return wallNow + (deadline - monotonicNow);
+}
+
 using TSlot = std::pair<TString, EYdbMethod>;
 
 struct TEndpointData {
@@ -1498,8 +1517,8 @@ private:
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
         auto impactJson = AssessDatabases(*decision.Plan, command.Action, now, true).ToJson();
         // Keep only the reviewed assessment's digest for the lifetime of the plan.
-        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
-            ImpactDigest(impactJson)});
+        const auto expiresAt = now + TDuration::Seconds(120);
+        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, expiresAt, ImpactDigest(impactJson)});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
             Reviews.erase(ReviewOrder.front());
@@ -1513,7 +1532,6 @@ private:
         result.Body["target_pile"] = command.Target ? NJson::TJsonValue(*command.Target) : NJson::TJsonValue();
         result.Body["cluster_id"] = Options.Config.ClusterId;
         result.Body["mode_revision"] = ::ToString(ModeRevision);
-        result.Body["expires_at"] = (NActors::TActivationContext::Now() + TDuration::Seconds(120)).ToString();
         result.Body["reason"] = decision.Reason;
         result.Body["before"] = UpdateJson(Selection.View->Piles);
         auto after = Selection.View->Piles;
@@ -1549,6 +1567,7 @@ private:
                 result.Body["evidence"][name]["reasons"].AppendValue(reason);
             }
         }
+        result.Body["expires_at"] = ReviewDeadlineUtc(expiresAt).ToString();
         return result;
     }
 

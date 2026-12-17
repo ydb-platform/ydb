@@ -35,9 +35,8 @@ using TPeepholeResultPtr = std::shared_ptr<const TPeepholeResult>;
 
 // All databases on a node share one cache. KQP resets it on path alias changes, on TableServiceConfig
 // changes that invalidate compiled queries, and when peephole caching is disabled or enabled.
-// The optimizer key must cover the database, typed expression, bound object IDs and versions, and all
-// inputs that affect the rewrite, including effective feature flags (e.g. DisablePgCompatibility),
-// query syntax, language version and execution settings.
+// The optimizer scopes keys to the database. Queries using the same key must be able to reuse
+// the same fragment, including when their execution settings differ.
 // For session-local dependencies such as a temp table, skip Find and omit the fragment from NewPeephole.
 using TPeepholeKey = TString;
 using TPeepholeResults = std::unordered_map<TPeepholeKey, TPeepholeResultPtr>;

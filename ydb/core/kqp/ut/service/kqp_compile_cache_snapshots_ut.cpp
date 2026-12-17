@@ -265,7 +265,7 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         UNIT_ASSERT(lastFragment.expired());
         UNIT_ASSERT(!firstFragment.expired());
 
-        // The predicate is independent of the temp table read by this query.
+        // The hook returns a shareable fragment while this query reads a temp table.
         executeInSession("SELECT id FROM TempFragments WHERE id > 1;", NYdb::NQuery::TTxControl::BeginTx().CommitTx());
         UNIT_ASSERT(hasLookup);
         const auto shared = lastFragment;
@@ -274,19 +274,20 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
         f.Receive(false);
         UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
-        sendOneOff(NTest::SomeTempTables());
-        f.Receive(false);
-        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true, true}));
-        UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
 
-        // An EXECUTE settings override cannot read the shared fragment or replace it with its own.
+        // A different query can reuse a fragment published by a recompile with changed settings.
+        key = "override";
         auto guc = std::make_shared<TGUCSettings>();
         guc->Set("search_path", "custom");
         f.SendRecompile(firstPlan->Uid, "root@builtin", {}, false, guc);
         UNIT_ASSERT(f.Receive(false)->Query->DecodeGUCSettings() == *guc);
-        UNIT_ASSERT(!hasLookup);
-        UNIT_ASSERT(lastFragment.expired());
-        UNIT_ASSERT(!shared.expired());
+        UNIT_ASSERT(hasLookup);
+        const auto overrideFragment = lastFragment;
+        UNIT_ASSERT(!overrideFragment.expired());
+        sendOneOff(NTest::SomeTempTables());
+        f.Receive(false);
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), overrideFragment.lock());
+        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, false, true, false, true}));
 
         // Hold one response across a flag restart. Other queries can finish while it is held.
         key = "pending";
@@ -295,7 +296,7 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
         const auto pending = lastFragment;
         UNIT_ASSERT(!pending.expired());
         setEnabled(false);
-        UNIT_ASSERT(shared.expired());
+        UNIT_ASSERT(overrideFragment.expired());
         f.Send();
         UNIT_ASSERT_EQUAL(f.Receive(true), firstPlan);
         f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id = 42;");

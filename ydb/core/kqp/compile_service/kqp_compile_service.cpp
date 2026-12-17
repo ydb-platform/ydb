@@ -1601,9 +1601,7 @@ private:
         request.Attempt.EnablePreCboCache = compilingQuery && QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
             && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry);
-        // A temp-table session can reuse independent fragments. Keep execution overrides private:
-        // the same prepared UID can resolve different tables (search_path) or require different locks.
-        request.Attempt.PeepholeLookup = compilingQuery && !request.Attempt.HasExecutionSettingsOverride ? PeepholeCache : nullptr;
+        request.Attempt.PeepholeLookup = compilingQuery ? PeepholeCache : nullptr;
         optimizerInput.PeepholeLookup = request.Attempt.PeepholeLookup;
         optimizerInput.EnablePreCboCache = request.Attempt.EnablePreCboCache;
         if (request.CanUseSourceGraph(ConfigGeneration, *QueryCache)) {

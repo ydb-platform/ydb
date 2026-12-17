@@ -998,10 +998,14 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         const auto probe = session.ExecuteQuery(R"(
             CREATE TABLE `/Root/probe` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id))
                 PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+            CREATE TABLE `/Root/shadow` (_kqp_join_key_0 Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (_kqp_join_key_0))
+                PARTITION BY HASH(_kqp_join_key_0) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
         )", NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(probe.IsSuccess(), probe.GetIssues().ToString());
-        const auto fill = session.ExecuteQuery("UPSERT INTO `/Root/probe` SELECT * FROM `/Root/ints`;",
-            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        const auto fill = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/probe` SELECT * FROM `/Root/ints`;
+            UPSERT INTO `/Root/shadow` SELECT 17 - id AS _kqp_join_key_0, k FROM `/Root/ints`;
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
 
         auto check = [&](TStringBuf from, TStringBuf hints, size_t shuffles, bool checkCast = false,
@@ -1039,6 +1043,19 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         check("(SELECT k AS _kqp_join_key_0, id FROM `/Root/ints`) AS a "
               "JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 2, false,
               "COUNT(*), SUM(a._kqp_join_key_0)", "[[16u;[136]]]");
+        // The name id survives, but its Int64 partitioning cannot be used for Decimal.
+        check("(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`) AS a "
+              "JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 2);
+        check("(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`) AS a "
+              "JOIN `/Root/probe` AS b ON a.id = b.k", twoTables, 2);
+        // The pruned partition key must not be confused with the generated cast of k.
+        check("`/Root/shadow` AS a JOIN `/Root/decimals` AS b ON a.k = b.k", twoTables, 2);
+        // A filter and a cast of a different column preserve the partitioning by id.
+        check("(SELECT id, CAST(k AS Int32) AS k FROM `/Root/ints` WHERE id > 0) AS a "
+              "JOIN `/Root/decimals` AS b ON a.id = b.int_key", twoTables, 1, false,
+              "COUNT(b.id), SUM(a.k)", "[[16u;[136]]]");
+        check("(SELECT id AS x FROM `/Root/ints`) AS a "
+              "JOIN `/Root/decimals` AS b ON a.x = b.int_key", twoTables, 1);
         // A nullable foreign key still hashes like the non-null partition key.
         check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.int_key", twoTables, 1);
         // Both joins can use the original partitioning through the nullable foreign key.

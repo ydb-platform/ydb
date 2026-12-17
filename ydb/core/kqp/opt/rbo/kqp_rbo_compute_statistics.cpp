@@ -459,9 +459,11 @@ void TOpIndexLookupJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planPro
     // As in the CBO, a cost-based lookup join costs the lookups of its left rows instead of reading the right side
     if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
         const size_t prefixLen = probe.LookupKeys.Items().size() + (probe.Prefix ? probe.Prefix->Columns.size() : 0);
-        const double points = probe.Prefix && probe.Prefix->ExpectedMaxPoints ? static_cast<double>(*probe.Prefix->ExpectedMaxPoints) : 1.0;
+        const double lookupsPerLeftRow = probe.Prefix && probe.Prefix->ExpectedMaxPoints ? static_cast<double>(*probe.Prefix->ExpectedMaxPoints) : 1.0;
         const double costPerLeftRow = EstimateLookupCostPerLeftRow(probeMeta, GetMainTableMeta(probeMeta, ctx), lookups.size() == 1,
-                                                                   prefixLen, points, &ctx.TypeCtx);
+                                                                   prefixLen, lookupsPerLeftRow, &ctx.TypeCtx,
+                                                                   probe.Prefix ? probe.Prefix->Columns.size() : 0,
+                                                                   probe.Prefix ? probe.Prefix->Selectivity : Nothing());
         Props.Cost = EstimateLookupJoinCost(ctx.CBOCtx, *leftStats, *rightStats, CBOStats.Nrows, CBOStats.ByteSize, costPerLeftRow);
     }
 }

@@ -1551,6 +1551,16 @@ TKeyRangeMatch MatchDisjunction(const TTreeNode& node, const TVector<TString>& k
         }
     }
 
+    // Every disjunct pins at least the common point prefix
+    result.PointConsumed.push_back(nullptr);
+    for (size_t len = 1; len <= result.PointPrefixLen; ++len) {
+        TVector<std::shared_ptr<TTreeNode>> pinned;
+        for (const auto& match : matches) {
+            pinned.push_back(match.PointConsumed[len]);
+        }
+        result.PointConsumed.push_back(MakeLogicalNode(ELogicalOperator::Or, std::move(pinned)));
+    }
+
     result.Tuples = std::move(tuples);
     result.Consumed = MakeLogicalNode(ELogicalOperator::Or, std::move(consumed));
     return result;
@@ -1566,6 +1576,7 @@ TKeyRangeMatch MatchConjunction(const TVector<std::shared_ptr<TTreeNode>>& conju
     }
 
     TKeyRangeMatch result;
+    result.PointConsumed.push_back(nullptr);
     TVector<bool> consumed(conjuncts.size(), false);
     TVector<std::shared_ptr<TTreeNode>> consumedNodes;
     size_t ranges = 1;
@@ -1641,6 +1652,7 @@ TKeyRangeMatch MatchConjunction(const TVector<std::shared_ptr<TTreeNode>>& conju
         }
         ++result.PointPrefixLen;
         result.PointRanges = ranges;
+        result.PointConsumed.push_back(MakeLogicalNode(ELogicalOperator::And, consumedNodes));
     }
 
     bool consumedHasResidual = false;
@@ -1692,6 +1704,10 @@ TKeyRangeMatch MatchKey(const std::shared_ptr<TTreeNode>& node, const TVector<TS
     TVector<std::shared_ptr<TTreeNode>> conjuncts;
     FlattenConjuncts(node, conjuncts);
     return MatchConjunction(conjuncts, keyColumns, maxRanges);
+}
+
+std::shared_ptr<TTreeNode> PointPrefixConsumed(const TKeyRangeMatch& match, size_t len) {
+    return len > 0 && len < match.PointConsumed.size() ? match.PointConsumed[len] : nullptr;
 }
 
 TString RangesToString(const TKeyRangeMatch& match) {

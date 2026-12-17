@@ -154,6 +154,23 @@ std::pair<double, double> GetRowsAndBytes(const TKikimrTableMetadata& meta, cons
     return {static_cast<double>(mainTableMeta.RecordsCount), static_cast<double>(mainTableMeta.DataSize) * columnShare};
 }
 
+// Rows under a point prefix of prefixRows rows with one value of the key columns after it, which are spread over the
+// prefix as over the table
+std::optional<double> EstimateRowsPerJoinKey(const TKikimrTableMetadata& meta, size_t pointPrefixLen, size_t lookupPrefixLen,
+                                             double prefixRows, const TString& statsTable, const NYql::TTypeAnnotationContext* typeCtx) {
+    double distinct = 1;
+    for (size_t i = pointPrefixLen; i < lookupPrefixLen; ++i) {
+        const auto ndv = GetDistinctCount(typeCtx, statsTable, meta.KeyColumnNames[i]);
+        if (!ndv) {
+            return std::nullopt;
+        }
+        distinct *= *ndv;
+    }
+
+    prefixRows = std::max(prefixRows, 0.0);
+    return prefixRows / std::max(1.0, std::min(distinct, prefixRows));
+}
+
 } // anonymous namespace
 
 double EstimateRowsPerKeyPrefix(const TKikimrTableMetadata& meta, size_t prefixLen, double rows, const TString& statsTable,
@@ -176,16 +193,28 @@ double EstimateRowsPerKeyPrefix(const TKikimrTableMetadata& meta, size_t prefixL
 }
 
 double EstimateLookupCostPerLeftRow(const TKikimrTableMetadata& target, const TKikimrTableMetadata& mainTableMeta, bool covering,
-                                    size_t lookupPrefixLen, double points, const NYql::TTypeAnnotationContext* typeCtx) {
+                                    size_t lookupPrefixLen, double lookupsPerLeftRow, const NYql::TTypeAnnotationContext* typeCtx,
+                                    size_t pointPrefixLen, TMaybe<double> pointPrefixSelectivity) {
     const auto [rows, bytes] = GetRowsAndBytes(target, mainTableMeta);
     const double rowBytes = rows > 0 ? bytes / rows : 0;
-    const double fetched = points * EstimateRowsPerKeyPrefix(target, lookupPrefixLen, rows, mainTableMeta.Name, typeCtx);
-    double cost = 1000.0 * points + 1.0 * fetched * rowBytes;
+    double fetched = lookupsPerLeftRow * EstimateRowsPerKeyPrefix(target, lookupPrefixLen, rows, mainTableMeta.Name, typeCtx);
+
+    // The read's predicate estimates the rows under the point prefix, seeing the skew of its points and the correlation
+    // of its columns, which the product of the distinct counts of the key columns does not
+    if (pointPrefixSelectivity && pointPrefixLen < lookupPrefixLen && lookupPrefixLen < target.KeyColumnNames.size()) {
+        if (const auto perJoinKey = EstimateRowsPerJoinKey(target, pointPrefixLen, lookupPrefixLen, rows * *pointPrefixSelectivity,
+                                                           mainTableMeta.Name, typeCtx)) {
+            fetched = *perJoinKey;
+        }
+    }
+
+    double cost = 1000.0 * lookupsPerLeftRow + 1.0 * fetched * rowBytes;
 
     if (!covering) {
         // every row found in the index is looked up in the main table by its primary key
         const double mainRowBytes = mainTableMeta.RecordsCount > 0
             ? static_cast<double>(mainTableMeta.DataSize) / static_cast<double>(mainTableMeta.RecordsCount) : 0;
+
         cost += fetched * (1000.0 + 1.0 * mainRowBytes);
     }
 
@@ -367,8 +396,9 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
 
         double cost = 0;
         if (costBased) {
-            const double points = prefix && prefix->ExpectedMaxPoints ? static_cast<double>(*prefix->ExpectedMaxPoints) : 1.0;
-            cost = EstimateLookupCostPerLeftRow(*meta, *mainTableDesc.Metadata, !mainTable, len, points, typeCtx);
+            const double lookupsPerLeftRow = prefix && prefix->ExpectedMaxPoints ? static_cast<double>(*prefix->ExpectedMaxPoints) : 1.0;
+            cost = EstimateLookupCostPerLeftRow(*meta, *mainTableDesc.Metadata, !mainTable, len, lookupsPerLeftRow, typeCtx, pointPrefixLen,
+                                                prefix ? prefix->Selectivity : Nothing());
         }
         candidates.push_back(TCandidate{TLookupJoinTarget{meta, prefix, mainTable, cost}, {len, !mainTable}});
     };

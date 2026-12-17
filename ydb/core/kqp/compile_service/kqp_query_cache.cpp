@@ -42,9 +42,10 @@ class TKqpQueryCacheV2 final
 
 public:
     // At zero capacity only an explicit PREPARE can occupy the single UID slot.
-    TKqpQueryCacheV2(size_t maxEntries, TDuration ttl)
+    TKqpQueryCacheV2(size_t maxEntries, TDuration ttl, TIntrusivePtr<TKqpCounters> counters)
         : TBase(Max<size_t>(maxEntries, 1), ttl)
         , Enabled(maxEntries != 0)
+        , Counters(std::move(counters))
     {}
 
     bool SupportsPreCboCache() const override { return Enabled; }
@@ -86,10 +87,9 @@ public:
             return {.Record = entry->Record}; // Preserve the published metadata and token.
         }
 
-        bool evicted = false;
+        size_t evicted = 0;
         if (entry && entry->Record.GetQuery() == *result->Query) {
-            CacheBytes -= entry->Size();
-            PreCboGraphBytes -= entry->PreCboGraphBytes();
+            SubtractEntry(*entry);
             entry->AccessCount += write.Deliveries.Count;
             std::swap(entry->Record, fresh.Record);
             entry->BodyBytes = fresh.BodyBytes;
@@ -103,7 +103,7 @@ public:
             // Drop hooks remove the old text mapping and return the bytes of all retired entries.
             auto stored = InsertLocked(result->Uid, std::move(fresh), now, dropped);
             entry = &stored.Value;
-            evicted = stored.Evicted != 0;
+            evicted = stored.Evicted;
             if (Enabled) {
                 if (pgModeChanged) {
                     QueryIndex.try_emplace(*result->Query, result->Uid);
@@ -114,15 +114,26 @@ public:
             }
         }
 
-        if (entry->PreCboGraphBytes() > PreCboGraphBudget - PreCboGraphBytes) {
+        const bool budgetRejected = entry->PreCboGraphBytes() > PreCboGraphBudget - PreCboGraphBytes;
+        if (budgetRejected) {
             // Release the rejected graph after unlocking.
             rejected = std::move(entry->Record);
             entry->Record = result;
             entry->BodyBytes = result->PreparedQuery->ByteSize();
+            if (Counters) {
+                Counters->PreCboGraphBudgetRejected->Inc();
+            }
         }
         CacheBytes += entry->Size();
-        PreCboGraphBytes += entry->PreCboGraphBytes();
-        return {.Record = entry->Record, .Inserted = inserted, .Evicted = evicted};
+        if (entry->Record.GetPreCboEntry()) {
+            PreCboGraphBytes += entry->BodyBytes;
+            ++PreCboGraphs;
+            if (Counters) {
+                Counters->PreCboGraphStored->Inc();
+            }
+        }
+        UpdateCounters();
+        return {.Record = entry->Record, .Inserted = inserted, .Evicted = evicted, .BudgetRejected = budgetRejected};
     }
 
     void CountSourceAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
@@ -155,6 +166,9 @@ public:
 
         if (auto* entry = FindEntryLocked(uid, false, now, dropped)) {
             CacheBytes = CacheBytes - entry->ReplayMessage.size() + replayMessage.size();
+            if (Counters) {
+                *Counters->CompileQueryCacheBytes = CacheBytes;
+            }
             entry->ReplayMessage = std::move(replayMessage);
             entry->LastReplayTime = now;
         }
@@ -199,7 +213,9 @@ public:
             TGuard<TAdaptiveLock> guard(Lock);
             auto* entry = key.Uid ? FindByUidImpl(*key.Uid, options.Promote, now, dropped, key.DisablePgCompatibility)
                                   : FindByQueryImpl(*key.Query, options.Promote, now, dropped);
-            read = {entry ? entry->Record : TQueryCacheRecord{}, SizeLocked(), CacheBytes};
+            if (entry) {
+                read.Record = entry->Record;
+            }
             if (entry && !options.HasExpensiveFilter) {
                 if (!options.Accept(read.Record)) {
                     read.Record = {};
@@ -287,10 +303,27 @@ private:
         return TAppData::TimeProvider->Now();
     }
 
+    void UpdateCounters() const {
+        if (Counters) {
+            *Counters->CompileQueryCacheSize = SizeLocked();
+            *Counters->CompileQueryCacheBytes = CacheBytes;
+            *Counters->PreCboGraphs = PreCboGraphs;
+            *Counters->PreCboGraphBytes = PreCboGraphBytes;
+        }
+    }
+
+    void SubtractEntry(const TQueryCacheEntryV2& entry) {
+        CacheBytes -= entry.Size();
+        if (entry.Record.GetPreCboEntry()) {
+            PreCboGraphBytes -= entry.BodyBytes;
+            --PreCboGraphs;
+        }
+    }
+
     void OnDropped(const TEvicted& evicted) {
         const auto& entry = evicted.Value;
-        CacheBytes -= entry.Size();
-        PreCboGraphBytes -= entry.PreCboGraphBytes();
+        SubtractEntry(entry);
+        UpdateCounters();
 
         // Only if the text still maps to this uid: a late drop of a replaced entry must not take
         // the live mapping with it.
@@ -303,6 +336,8 @@ private:
     void OnCleared() {
         CacheBytes = 0;
         PreCboGraphBytes = 0;
+        PreCboGraphs = 0;
+        UpdateCounters();
         QueryIndex.clear();
         ResetWarmupLocked();
     }
@@ -393,7 +428,9 @@ private:
 
     ui64 CacheBytes = 0;
     ui64 PreCboGraphBytes = 0;
+    size_t PreCboGraphs = 0;
     const bool Enabled;
+    const TIntrusivePtr<TKqpCounters> Counters;
     // One UID for text lookup. Other prepared UIDs remain addressable directly.
     THashMap<TKqpQueryId, TString> QueryIndex;
 
@@ -407,9 +444,13 @@ private:
 
 } // anonymous namespace
 
-TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl) {
+TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl, TIntrusivePtr<TKqpCounters> counters) {
+    if (counters) {
+        *counters->CompileQueryCacheVersion = compileCacheV2 ? 2 : 1;
+        *counters->PreCboGraphBudgetBytes = compileCacheV2 ? PreCboGraphBudget : 0;
+    }
     if (compileCacheV2) {
-        return MakeIntrusive<TKqpQueryCacheV2>(size, ttl);
+        return MakeIntrusive<TKqpQueryCacheV2>(size, ttl, std::move(counters));
     }
     return MakeIntrusive<TKqpQueryCacheV1>(size, ttl);
 }

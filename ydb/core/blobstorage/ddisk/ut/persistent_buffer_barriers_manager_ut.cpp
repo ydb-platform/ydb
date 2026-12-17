@@ -382,22 +382,12 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         TPersistentBufferBarriersManager mgr2;
         mgr2.Initialize(1, 1, 1, 1);
 
-        // Build a header that correctly reflects what Compact() produced.
-        std::vector<ui64> allLsns;
-        for (ui64 i = 1; i <= 540; i++) allLsns.push_back(i);
-        std::vector<ui64> emptyOld;
-        TPersistentBufferFastErases compactHeader{};
-        bool ok = mgr2.Compact(emptyOld, allLsns, compactHeader);
-        UNIT_ASSERT(ok);
-        UNIT_ASSERT(compactHeader.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
+        UNIT_ASSERT(r2->Header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
+        UNIT_ASSERT(mgr2.AddErase(&r2->Header.Header, r2->ChunkIdx, r2->SectorIdx));
 
-        compactHeader.Header.Flags |= TPersistentBufferHeader::IS_ERASE;
-        compactHeader.Header.RecordLsn = 1;
-        compactHeader.TabletId = tabletId;
-
-        bool added = mgr2.AddErase((TPersistentBufferHeader*)&compactHeader, 0, 0);
-        UNIT_ASSERT(added);
-        UNIT_ASSERT_VALUES_EQUAL(mgr2.GetErasesCount(tabletId), 540u);
+        std::vector<ui64> expectedLsns = firstBatch;
+        expectedLsns.insert(expectedLsns.end(), secondBatch.begin(), secondBatch.end());
+        UNIT_ASSERT_VALUES_EQUAL(mgr2.Erases.at({tabletId, 0}).Lsns, expectedLsns);
     }
 
     Y_UNIT_TEST(AddEraseCompact) {

@@ -5,18 +5,15 @@ import {createInMemoryMetricsClient, parseQuery, queryMatches} from '../client.j
 for (const value of ['*prod', '**prod', 'prod', '']) {
  const labels=[{name:'env',value}];
  test(`wildcard star matches env=${JSON.stringify(value)}`,()=>{
-  const {filters}=parseQuery('cpu{env="*"}');
-  assert.equal(queryMatches(labels,filters),true);
+  assert.equal(queryMatches(labels,parseQuery('cpu{env="*"}').filters),true);
  });
  test(`negated wildcard star excludes env=${JSON.stringify(value)}`,()=>{
-  const {filters}=parseQuery('cpu{env!="*"}');
-  assert.equal(queryMatches(labels,filters),false);
+  assert.equal(queryMatches(labels,parseQuery('cpu{env!="*"}').filters),false);
  });
 }
 
 test('a trailing wildcard also matches a literal star at the start of its suffix',()=>{
- const {filters}=parseQuery('cpu{env="db*"}');
- assert.equal(queryMatches([{name:'env',value:'db*prod'}],filters),true);
+ assert.equal(queryMatches([{name:'env',value:'db*prod'}],parseQuery('cpu{env="db*"}').filters),true);
 });
 
 test('exact match and missing labels retain their semantics',()=>{

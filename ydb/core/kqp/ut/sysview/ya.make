@@ -24,6 +24,7 @@ PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/ut/common
     ydb/core/sys_view/scan_factory
+    ydb/public/api/grpc/draft
     ydb/library/query_actor
     ydb/services/workload_manager/ut/common
     yql/essentials/sql/pg_dummy

@@ -66,6 +66,8 @@ struct TEvTxUserProxy {
 
         EvResolveTablesResponse,
 
+        EvEraseRowsResponse,
+
         EvEnd
     };
 
@@ -224,6 +226,16 @@ struct TEvTxUserProxy {
             , Issues(issues)
         {}
     };
+
+    struct TEvEraseRowsResponse: public TEventLocal<TEvEraseRowsResponse, EvEraseRowsResponse> {
+        Ydb::StatusIds::StatusCode Status;
+        NYql::TIssues Issues;
+
+        TEvEraseRowsResponse(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues)
+            : Status(status)
+            , Issues(issues)
+        {}
+    };
 };
 
 struct TEvTxProxyReq {
@@ -313,6 +325,7 @@ namespace NTxProxy {
         const TRequestControls& requestControls, TIntrusivePtr<NACLib::TUserContext> userCtx);
     IActor* CreateTxProxyFlatSchemeReq(const TTxProxyServices &services, const ui64 txid, TAutoPtr<TEvTxProxyReq::TEvSchemeRequest> request, const TIntrusivePtr<TTxProxyMon>& txProxyMon);
     IActor* CreateTxProxyDescribeFlatSchemeReq(const TTxProxyServices &services, const TIntrusivePtr<TTxProxyMon>& txProxyMon);
+    IActor* CreatePublishChecksumResultReq(const TTxProxyServices& services, TEvTxUserProxy::TEvProposeTransaction::TPtr request);
     IActor* CreateTxProxySnapshotReq(const TTxProxyServices &services, const ui64 txid, TEvTxUserProxy::TEvProposeTransaction::TPtr&& ev, const TIntrusivePtr<TTxProxyMon>& mon);
     IActor* CreateTxProxyCommitWritesReq(const TTxProxyServices &services, const ui64 txid, TEvTxUserProxy::TEvProposeTransaction::TPtr&& ev,
         const TIntrusivePtr<TTxProxyMon>& mon, TIntrusivePtr<NACLib::TUserContext> userCtx);

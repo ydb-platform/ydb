@@ -9,6 +9,7 @@
 #include <ydb/core/base/wilson_tracing_control.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/discovery/discovery.h>
 #include <ydb/core/grpc_services/counters/proxy_counters.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/scheme_board/scheme_board.h>
@@ -74,6 +75,13 @@ private:
     void HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr& ev);
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void HandleProxyService(TEvTxUserProxy::TEvGetProxyServicesResponse::TPtr& ev);
+    void HandleRediscovery(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+        if (DiscoveryCacheActorID) {
+            TActivationContext::Send(ev->Forward(DiscoveryCacheActorID));
+        } else {
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
+        }
+    }
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev);
     void HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev, const TActorContext& ctx);
     void HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev);
@@ -133,12 +141,12 @@ private:
     template<typename TEvent>
     void HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
     template<typename TEvent>
-    static constexpr bool IsBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
+    static NRuntimeEvents::EType GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event);
 
     template<class TEvent>
     void PreHandle(TAutoPtr<TEventHandle<TEvent>>& event, const TActorContext& ctx) {
         IRequestProxyCtx* requestBaseCtx = event->Get();
-        requestBaseCtx->InitializePathNormalization(AppData(ctx)->PathNormalizer);
+        requestBaseCtx->InitializePathNormalization(PathNormalizer);
         requestBaseCtx->CountRequestPaths();
 
         LogRequest(event);
@@ -185,7 +193,8 @@ private:
         const EEmptyDatabaseMode emptyDatabaseMode = requestBaseCtx->GetEmptyDatabaseMode();
 
         if (state.State == NYdbGrpc::TAuthState::AS_NOT_PERFORMED) {
-            if (IsBootstrapClusterEvent(event)) {
+            const auto eventType = GetRuntimeEventType(event);
+            if (eventType == NRuntimeEvents::EType::BOOTSTRAP_CLUSTER) {
                 // Allow handle bootstrap cluster event without database
                 HandleBootstrapClusterEvent(event);
                 return;
@@ -193,6 +202,7 @@ private:
             const auto& maybeDatabaseName = requestBaseCtx->GetDatabaseName();
             if (maybeDatabaseName && !maybeDatabaseName.GetRef().empty()) {
                 databaseName = CanonizePath(maybeDatabaseName.GetRef());
+                skipResourceCheck = eventType == NRuntimeEvents::EType::TRIGGER_REDISCOVERY;
             } else {
                 if (!std::is_same_v<TEvent, TEvHttpRequestAuthAndCheck>) { // TEvHttpRequestAuthAndCheck is allowed to be processed without database
                     Counters->IncEmptyDatabaseNameCounter();
@@ -324,6 +334,8 @@ private:
     }
 
     virtual void PassAway() override {
+        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+             new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest);
         for (auto& [_, queue] : DeferredEvents) {
             for (TEventReqHolder& req : queue) {
                 req.Ctx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
@@ -351,15 +363,18 @@ private:
     bool DynamicNode = false;
     TString RootDatabase;
     IGRpcProxyCounters::TPtr Counters;
+    std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 };
 
 void TGRpcRequestProxyImpl::Bootstrap(const TActorContext& ctx) {
+    PathNormalizer = AppData(ctx)->GetPathNormalizer();
     AllowYdbRequestsWithoutDatabase = AppData(ctx)->FeatureFlags.GetAllowYdbRequestsWithoutDatabase();
 
     // Subscribe for TableService config changes
     ui32 tableServiceConfigKind = (ui32) NKikimrConsole::TConfigItem::TableServiceConfigItem;
     Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-         new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({tableServiceConfigKind}),
+         new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({
+             tableServiceConfigKind, NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem}),
          IEventHandle::FlagTrackDelivery);
 
     Send(MakeTxProxyID(), new TEvTxUserProxy::TEvGetProxyServicesRequest);
@@ -411,6 +426,9 @@ void TGRpcRequestProxyImpl::HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetC
 
 void TGRpcRequestProxyImpl::HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
     auto &event = ev->Get()->Record;
+    if (ev->Get()->PathNormalizer.has_value()) {
+        PathNormalizer = *ev->Get()->PathNormalizer;
+    }
 
     ChannelBufferSize.store(
         event.GetConfig().GetTableServiceConfig().GetResourceManager().GetChannelBufferSize());
@@ -486,17 +504,11 @@ void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TE
 }
 
 template<typename TEvent>
-constexpr bool TGRpcRequestProxyImpl::IsBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event) {
+NRuntimeEvents::EType TGRpcRequestProxyImpl::GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event) {
     if constexpr (TEvent::EventType == TRpcServices::EvGrpcRuntimeRequest) {
-        switch (event->Get()->GetRuntimeEventType()) {
-        case NRuntimeEvents::EType::BOOTSTRAP_CLUSTER:
-            return true;
-        case NRuntimeEvents::EType::COMMON:
-            return false;
-        }
-    } else {
-        return false;
+        return event->Get()->GetRuntimeEventType();
     }
+    return NRuntimeEvents::EType::COMMON;
 }
 
 template<class TEvent>
@@ -650,9 +662,11 @@ void TGRpcRequestProxyImpl::StateFunc(TAutoPtr<IEventHandle>& ev) {
     // handle internal events
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvTxUserProxy::TEvGetProxyServicesResponse, HandleProxyService);
+        hFunc(TEvDiscovery::TEvTriggerRediscovery, HandleRediscovery);
         hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
         hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
         hFunc(TEvents::TEvUndelivered, HandleUndelivery);
+        cFunc(TEvents::TSystem::Poison, PassAway);
         HFunc(TSchemeBoardEvents::TEvNotifyUpdate, HandleSchemeBoard);
         hFunc(TSchemeBoardEvents::TEvNotifyDelete, HandleSchemeBoard);
 

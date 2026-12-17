@@ -34,6 +34,7 @@ SRCS(
     bootstrap.proto
     bootstrapper.proto
     bridge.proto
+    bridge_storage.proto
     change_exchange.proto
     channel_purpose.proto
     cms.proto
@@ -102,10 +103,13 @@ SRCS(
     kafka.proto
     kesus.proto
     key.proto
+    kqp_column_expressions.proto
     kqp_compile_settings.proto
     kqp_tablemetadata.proto
     kqp.proto
     kqp_physical.proto
+    kqp_physical_types.proto
+    kqp_table_sink.proto
     kqp_stats.proto
     kqp_lookup_source.proto
     labeled_counters.proto
@@ -136,6 +140,7 @@ SRCS(
     pqevents_global.proto
     profiler.proto
     query_stats.proto
+    reassign_tablets.proto
     recoveryshard_config.proto
     replication.proto
     resource_broker.proto

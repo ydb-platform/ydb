@@ -401,9 +401,13 @@ struct TEqualTType {
 
 class TTypeEnvironment: private TNonCopyable {
 public:
-    explicit TTypeEnvironment(TScopedAlloc& alloc);
+    explicit TTypeEnvironment(TScopedAlloc& alloc, bool voidWithEffects = false);
 
     ~TTypeEnvironment();
+
+    bool GetVoidWithEffects() const {
+        return VoidWithEffects_;
+    }
 
     template <typename T>
     T* Allocate() const {
@@ -466,6 +470,7 @@ public:
 
 private:
     TScopedAlloc& Alloc_;
+    const bool VoidWithEffects_;
     mutable TPagedArena Arena_;
     mutable std::stack<NUdf::TStringValue> Strings_;
     mutable THashSet<TStringBuf> NamesPool_;

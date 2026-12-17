@@ -1,7 +1,6 @@
 #pragma once
 
 #include "flat_sausage_packet.h"
-#include "flat_sausagecache.h"
 #include "flat_part_outset.h"
 #include "flat_part_laid.h"
 #include "flat_store_bundle.h"
@@ -18,7 +17,7 @@ namespace NTabletFlatExecutor {
 
     class TPageCollectionProtoHelper {
     public:
-        using TLargeGlobId = NPageCollection::TLargeGlobId;
+        using TPageCollectionId = NPageCollection::TPageCollectionId;
         using TPartView = NTable::TPartView;
         using TColdPart = NTable::TColdPart;
         using TPartComponents = NTable::TPartComponents;
@@ -42,17 +41,15 @@ namespace NTabletFlatExecutor {
         void Do(TBundle *bundle, const TIntrusiveConstPtr<TColdPart> &part);
         void Do(TBundle *bundle, const TPartComponents &pc);
 
+        static TPageCollectionId GetPageCollectionId(const NKikimrExecutorFlat::TPageCollection& proto);
         static TPartComponents MakePageCollectionComponents(const TBundle &proto, bool unsplit = false);
 
     private:
-        void Bundle(NKikimrExecutorFlat::TPageCollection *pageCollectionProto, const TPrivatePageCache::TPageCollection &pageCollection);
+        void Bundle(NKikimrExecutorFlat::TPageCollection* pageCollectionProto,
+            const NPageCollection::IPageCollection& pageCollection);
         void Bundle(
                 NKikimrExecutorFlat::TPageCollection *pageCollectionProto,
-                const TLargeGlobId &largeGlobId,
-                const NPageCollection::TPageCollection *pack);
-        void Bundle(
-                NKikimrExecutorFlat::TPageCollection *pageCollectionProto,
-                const TLargeGlobId &largeGlobId,
+                const TPageCollectionId &id,
                 const TSharedData &rawMeta);
 
     private:

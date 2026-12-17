@@ -30,6 +30,8 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/string/subst.h>
+
 using TJMap = NJson::TJsonValue::TMapType;
 using TJVector = NJson::TJsonValue::TArray;
 
@@ -59,6 +61,12 @@ T GetByPath(const NJson::TJsonValue& msg, TStringBuf path) {
     }
 }
 
+// ApacheHttpRequestFactory appendUri(..., escapeDoubleSlash=true): "//" -> "/%2F".
+inline TString EncodeJavaSdkQueueTarget(TString path) {
+    SubstGlobal(path, "//", "/%2F");
+    return path;
+}
+
 class THttpProxyTestMock : public NUnitTest::TBaseFixture {
 public:
     THttpProxyTestMock();
@@ -76,7 +84,6 @@ public:
         bool EnableTopicPartitionSplitBasedOnKllSketch : 1 = false;
         bool EnableTopicPartitionSplitBasedOnMessages : 1 = false;
         bool EnableTopicMessagesBatching : 1 = false;
-        bool EnableAccessServiceV2Interface : 1 = false;
         bool TopicsAreFirstClassCitizen : 1 = true;
     };
 
@@ -338,9 +345,9 @@ private:
 
     void InitKikimr(const TInitParameters& initParameters);
 
-    void InitAccessServiceService(bool enableAccessServiceV2Interface);
+    void InitAccessServiceService();
 
-    void InitHttpServer(bool yandexCloudMode, bool enableSqsTopic, bool enableAccessServiceV2Interface);
+    void InitHttpServer(bool yandexCloudMode, bool enableSqsTopic);
 
 public:
     std::shared_ptr<NKikimr::NHttpProxy::IAuthFactory> AuthFactory;
@@ -348,7 +355,6 @@ public:
     TPortManager PortManager;
     TTestActorRuntime* ActorRuntime = nullptr;
     TAccessServiceMock AccessServiceMock;
-    TAccessServiceMockV2 AccessServiceMockV2;
     TString AccessServiceEndpoint;
     std::unique_ptr<grpc::Server> AccessServiceServer;
     std::unique_ptr<grpc::Server> IamTokenServer;
@@ -410,15 +416,6 @@ public:
     void SetUp(NUnitTest::TTestContext&) override {
         InitAll(TInitParameters{
             .EnableTopicPartitionSplitBasedOnKllSketch = true,
-        });
-    }
-};
-
-class THttpProxyTestMockForAccessServiceV2 : public THttpProxyTestMock {
-public:
-    void SetUp(NUnitTest::TTestContext&) override {
-        InitAll(TInitParameters{
-            .EnableAccessServiceV2Interface = true,
         });
     }
 };

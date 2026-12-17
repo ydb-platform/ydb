@@ -24,13 +24,25 @@ using namespace NYTree;
 using TYsonStringTypes = ::testing::Types<TYsonString, TYsonStringBuf>;
 
 template <typename T>
-class TYsonTypedTest
+class TYsonStringTest
     : public ::testing::Test
 { };
 
-TYPED_TEST_SUITE(TYsonTypedTest, TYsonStringTypes);
+TYPED_TEST_SUITE(TYsonStringTest, TYsonStringTypes);
 
-TYPED_TEST(TYsonTypedTest, GetYPath)
+TYPED_TEST(TYsonStringTest, SerializeNull)
+{
+    auto node = BuildYsonNodeFluently().Value(TypeParam());
+    EXPECT_EQ(node->GetType(), ENodeType::Entity);
+}
+
+TYPED_TEST(TYsonStringTest, SerializeEmptyString)
+{
+    TypeParam value(TStringBuf("\"\""));
+    EXPECT_EQ(ConvertTo<std::string>(BuildYsonNodeFluently().Value(value)), "");
+}
+
+TYPED_TEST(TYsonStringTest, GetYPath)
 {
     std::string yson = "{key=value; submap={ other_key=other_value; }}";
     auto node = NYT::NYTree::ConvertToNode(TypeParam(yson));
@@ -38,7 +50,7 @@ TYPED_TEST(TYsonTypedTest, GetYPath)
     EXPECT_EQ("/submap/other_key", node->AsMap()->GetChildOrThrow("submap")->AsMap()->GetChildOrThrow("other_key")->GetPath());
 }
 
-TYPED_TEST(TYsonTypedTest, SetNodeByYPath)
+TYPED_TEST(TYsonStringTest, SetNodeByYPath)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{}")));
     ForceYPath(node, "/submap/other_key");
@@ -53,7 +65,7 @@ TYPED_TEST(TYsonTypedTest, SetNodeByYPath)
     EXPECT_EQ(4, ConvertTo<int>(submap->GetChildOrThrow("other_key")));
 }
 
-TYPED_TEST(TYsonTypedTest, SetNodeByYPathForce)
+TYPED_TEST(TYsonStringTest, SetNodeByYPathForce)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{}")));
     auto value = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("77")));
@@ -63,7 +75,7 @@ TYPED_TEST(TYsonTypedTest, SetNodeByYPathForce)
     EXPECT_EQ(77, ConvertTo<int>(submap->GetChildOrThrow("other_key")));
 }
 
-TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathMap)
+TYPED_TEST(TYsonStringTest, RemoveNodeByYPathMap)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{x={y={z=1}}}")));
     EXPECT_EQ(true, RemoveNodeByYPath(node, "/x/y/z"));
@@ -72,7 +84,7 @@ TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathMap)
     EXPECT_EQ(0, submap->GetChildCount());
 }
 
-TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathList)
+TYPED_TEST(TYsonStringTest, RemoveNodeByYPathList)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{x={y=[1]}}")));
     EXPECT_EQ(true, RemoveNodeByYPath(node, "/x/y/0"));
@@ -81,7 +93,7 @@ TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathList)
     EXPECT_EQ(0, sublist->GetChildCount());
 }
 
-TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathInvalid)
+TYPED_TEST(TYsonStringTest, RemoveNodeByYPathInvalid)
 {
     auto node = NYT::NYTree::ConvertToNode(TypeParam(TStringBuf("{map={a=1};list=[1]}")));
     auto nodeCopy = CloneNode(node);
@@ -94,7 +106,7 @@ TYPED_TEST(TYsonTypedTest, RemoveNodeByYPathInvalid)
     EXPECT_TRUE(AreNodesEqual(node, nodeCopy));
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToNode)
+TYPED_TEST(TYsonStringTest, ConvertToNode)
 {
     std::string yson = "{key=value; other_key=10}";
     auto node = NYT::NYTree::ConvertToNode(TypeParam(yson));
@@ -122,7 +134,7 @@ TYPED_TEST(TYsonTypedTest, ConvertToNode)
     }
 }
 
-TYPED_TEST(TYsonTypedTest, ListFragment)
+TYPED_TEST(TYsonStringTest, ListFragment)
 {
     std::string yson = "{a=b};{c=d}";
     NYT::NYTree::INodePtr node;
@@ -133,7 +145,7 @@ TYPED_TEST(TYsonTypedTest, ListFragment)
         ConvertToYsonString(node, EYsonFormat::Text).AsStringBuf());
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertFromStream)
+TYPED_TEST(TYsonStringTest, ConvertFromStream)
 {
     std::string yson = "{key=value}";
     TMemoryInput ysonStream(yson);
@@ -144,22 +156,23 @@ TYPED_TEST(TYsonTypedTest, ConvertFromStream)
         ConvertToYsonString(node, EYsonFormat::Text).AsStringBuf());
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToProducerNode)
+TYPED_TEST(TYsonStringTest, ConvertToProducerNode)
 {
     // Make consumer
     TStringStream output;
-    TYsonWriter writer(&output, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Text);
 
     // Make producer
     auto ysonProducer = ConvertToProducer(TypeParam(TStringBuf("{key=value}")));
 
     // Apply producer to consumer
     ysonProducer.Run(&writer);
+    writer.Flush();
 
     EXPECT_EQ("{\"key\"=\"value\";}", output.Str());
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToProducerListFragment)
+TYPED_TEST(TYsonStringTest, ConvertToProducerListFragment)
 {
     {
         auto producer = ConvertToProducer(TypeParam(TStringBuf("{a=b}; {c=d}"), EYsonType::ListFragment));
@@ -174,7 +187,7 @@ TYPED_TEST(TYsonTypedTest, ConvertToProducerListFragment)
     }
 }
 
-TYPED_TEST(TYsonTypedTest, ConvertToForPodTypes)
+TYPED_TEST(TYsonStringTest, ConvertToForPodTypes)
 {
     {
         auto node = ConvertToNode(42);

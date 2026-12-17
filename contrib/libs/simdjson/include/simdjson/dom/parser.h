@@ -250,6 +250,64 @@ public:
   simdjson_inline simdjson_result<element> parse(const char *buf) noexcept = delete;
 
   /**
+   * Parse a JSON document whose buffer is **not** padded, in place and without
+   * copying it.
+   *
+   * *This feature is currently experimental.*
+   *
+   * The standard parse() methods require the input buffer to have at least
+   * SIMDJSON_PADDING extra readable bytes after the document (or they copy it
+   * into a padded buffer when realloc_if_needed is true). parse_unpadded() lifts
+   * that requirement: it parses directly from your buffer of exactly `len` bytes,
+   * never reading past `buf + len`, and never allocating a full padded copy.
+   *
+   *   dom::parser parser;
+   *   std::string_view json = get_json(); // no trailing padding needed
+   *   dom::element doc = parser.parse_unpadded(json);
+   *
+   * This is the convenient way to use simdjson when you cannot (or do not want
+   * to) pad your input, e.g. a std::string_view into a larger buffer or a memory
+   * mapped file whose tail you do not control. It is generally a little slower
+   * than parsing a padded buffer with parse() (the very end of the document is
+   * handled with extra care), but it avoids the O(n) copy that
+   * parse(buf, len, true) performs when realloc_if_needed is true.
+   *
+   * The input is read but not modified, and it must remain valid (and the parser
+   * alive) for as long as you navigate the returned document, exactly like
+   * parse(buf, len, false).
+   *
+   * @param buf The JSON to parse. Only `len` bytes are read; no padding required.
+   * @param len The length of the JSON.
+   * @return An element pointing at the root of the document, or an error:
+   *         - MEMALLOC if the parser does not have enough capacity and allocation fails.
+   *         - CAPACITY if the parser does not have enough capacity and len > max_capacity.
+   *         - other json errors if parsing fails.
+   */
+  inline simdjson_result<element> parse_unpadded(const uint8_t *buf, size_t len) & noexcept;
+  inline simdjson_result<element> parse_unpadded(const uint8_t *buf, size_t len) && =delete;
+  /** @overload parse_unpadded(const uint8_t *buf, size_t len) */
+  simdjson_inline simdjson_result<element> parse_unpadded(const char *buf, size_t len) & noexcept;
+  simdjson_inline simdjson_result<element> parse_unpadded(const char *buf, size_t len) && =delete;
+  /** @overload parse_unpadded(const uint8_t *buf, size_t len) */
+  simdjson_inline simdjson_result<element> parse_unpadded(std::string_view s) & noexcept;
+  simdjson_inline simdjson_result<element> parse_unpadded(std::string_view s) && =delete;
+
+  /**
+   * Parse a non-padded JSON document into a caller-provided document instance, in
+   * place and without copying. This is to parse_unpadded() what
+   * parse_into_document() is to parse(). See parse_unpadded() for the padding and
+   * lifetime semantics.
+   *
+   * *This feature is currently experimental.*
+   *
+   * @param doc The document instance where the parsed data will be stored (on success).
+   * @param buf The JSON to parse. Only `len` bytes are read; no padding required.
+   * @param len The length of the JSON.
+   */
+  inline simdjson_result<element> parse_into_document_unpadded(document& doc, const uint8_t *buf, size_t len) & noexcept;
+  inline simdjson_result<element> parse_into_document_unpadded(document& doc, const uint8_t *buf, size_t len) && =delete;
+
+  /**
    * Parse a JSON document into a provide document instance and return a temporary reference to it.
    * It is similar to the function `parse` except that instead of parsing into the internal
    * `document` instance associated with the parser, it allows the user to provide a document
@@ -474,7 +532,7 @@ public:
    * @param batch_size The batch size to use. MUST be larger than the largest document. The sweet
    *                   spot is cache-related: small enough to fit in cache, yet big enough to
    *                   parse as many documents as possible in one tight loop.
-   *                   Defaults to 10MB, which has been a reasonable sweet spot in our tests.
+   *                   Defaults to 1MB, which has been a reasonable sweet spot in our tests.
    * @return The stream, or an error. An empty input will yield 0 documents rather than an EMPTY error. Errors:
    *         - MEMALLOC if the parser does not have enough capacity and memory allocation fails
    *         - CAPACITY if the parser does not have enough capacity and batch_size > max_capacity.
@@ -484,15 +542,52 @@ public:
   inline simdjson_result<document_stream> parse_many(const uint8_t *buf, size_t len, size_t batch_size = dom::DEFAULT_BATCH_SIZE) noexcept;
   /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size) */
   inline simdjson_result<document_stream> parse_many(const char *buf, size_t len, size_t batch_size = dom::DEFAULT_BATCH_SIZE) noexcept;
-  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size) */
+  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size)
+   * Returns INSUFFICIENT_PADDING if s lacks SIMDJSON_PADDING bytes of spare capacity (or trailing whitespace). */
   inline simdjson_result<document_stream> parse_many(const std::string &s, size_t batch_size = dom::DEFAULT_BATCH_SIZE) noexcept;
-  inline simdjson_result<document_stream> parse_many(const std::string &&s, size_t batch_size) = delete;// unsafe
+  inline simdjson_result<document_stream> parse_many(const std::string &&s, size_t batch_size = dom::DEFAULT_BATCH_SIZE) = delete;// unsafe
   /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size) */
   inline simdjson_result<document_stream> parse_many(const padded_string &s, size_t batch_size = dom::DEFAULT_BATCH_SIZE) noexcept;
-  inline simdjson_result<document_stream> parse_many(const padded_string &&s, size_t batch_size) = delete;// unsafe
+  inline simdjson_result<document_stream> parse_many(const padded_string &&s, size_t batch_size = dom::DEFAULT_BATCH_SIZE) = delete;// unsafe
+  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size)
+   *
+   * Because padded_string_view guarantees SIMDJSON_PADDING trailing bytes, this
+   * overload is safe to use with buffers that the caller owns elsewhere (for
+   * example, a padded_memory_map), with no extra copy. Without this overload,
+   * passing a padded_string_view would silently bind to the padded_string
+   * overload via an implicit conversion, allocating and copying the input, and
+   * -- because that temporary is destroyed at the end of the full-expression --
+   * leaving the returned document_stream pointing at freed memory. */
+  inline simdjson_result<document_stream> parse_many(const padded_string_view &v, size_t batch_size = dom::DEFAULT_BATCH_SIZE) noexcept;
 
   /** @private We do not want to allow implicit conversion from C string to std::string. */
   simdjson_result<document_stream> parse_many(const char *buf, size_t batch_size = dom::DEFAULT_BATCH_SIZE) noexcept = delete;
+
+  /**
+   * Parse a stream of JSON documents with explicit format specification.
+   *
+   * @param buf The concatenated JSON documents.
+   * @param len The length of the buffer.
+   * @param batch_size The batch size to use.
+   * @param format The stream format.
+   * @return A stream of documents, or an error.
+   */
+  inline simdjson_result<document_stream> parse_many(const uint8_t *buf, size_t len, size_t batch_size, stream_format format) noexcept;
+  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size, stream_format format) */
+  inline simdjson_result<document_stream> parse_many(const char *buf, size_t len, size_t batch_size, stream_format format) noexcept;
+  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size, stream_format format) */
+  inline simdjson_result<document_stream> parse_many(const std::string &s, size_t batch_size, stream_format format) noexcept;
+  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size, stream_format format) */
+  inline simdjson_result<document_stream> parse_many(const padded_string &s, size_t batch_size, stream_format format) noexcept;
+  /** @overload parse_many(const uint8_t *buf, size_t len, size_t batch_size, stream_format format) */
+  inline simdjson_result<document_stream> parse_many(const padded_string_view &v, size_t batch_size, stream_format format) noexcept;
+  /** @private An rvalue input is destroyed at the end of the full-expression, while
+   * the returned document_stream only holds a pointer to it: iterating the stream would
+   * then read freed memory. These deleted overloads also catch a std::string_view
+   * argument, which would otherwise convert implicitly to a padded_string temporary. */
+  inline simdjson_result<document_stream> parse_many(const std::string &&s, size_t batch_size, stream_format format) = delete;// unsafe
+  /** @private @overload parse_many(const std::string &&s, size_t batch_size, stream_format format) */
+  inline simdjson_result<document_stream> parse_many(const padded_string &&s, size_t batch_size, stream_format format) = delete;// unsafe
 
   /**
    * Ensure this parser has enough memory to process JSON documents up to `capacity` bytes in length
@@ -557,6 +652,20 @@ public:
    * @param max_capacity The new maximum capacity, in bytes.
    */
   simdjson_inline void set_max_capacity(size_t max_capacity) noexcept;
+
+  /**
+   * Route the allocation of the buffers that grow with the largest document
+   * (the structural indexes, and the tape and string buffer of the documents
+   * this parser allocates) through a buffer_allocator. nullptr, the default,
+   * uses new[]. The allocator must outlive the parser and those documents.
+   *
+   * Buffers that already exist keep the allocator that allocated them until
+   * they grow, so set the allocator before the first document or the first
+   * call to allocate(). A failed allocation makes the parser return MEMALLOC.
+   */
+  simdjson_inline void set_allocator(const buffer_allocator *allocator) noexcept;
+  /** The buffer_allocator set by set_allocator(), or nullptr. */
+  simdjson_pure simdjson_inline const buffer_allocator *get_allocator() const noexcept;
 
 #ifdef SIMDJSON_THREADS_ENABLED
   /**
@@ -627,6 +736,8 @@ private:
 
   /** Whether to store big integers as strings instead of returning BIGINT_ERROR */
   bool _number_as_string{false};
+
+  const buffer_allocator *_allocator{nullptr};
 
   /**
    * The loaded buffer (reused each time load() is called)

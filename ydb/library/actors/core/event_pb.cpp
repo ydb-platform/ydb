@@ -424,7 +424,8 @@ namespace NActors {
         return true;
     }
 
-    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload, IRcBufAllocator* allocator) {
+    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload,
+        IRcBufAllocator* allocator, TStringBuf preSerializedData) {
         TRope result;
         auto sz = CalculateSerializedHeaderSizeImpl(payload);
         if (sz) {
@@ -448,11 +449,16 @@ namespace NActors {
 
         {
             ui32 size = msg.ByteSizeLong();
-            TRcBuf recordsSerializedBuf = allocator->AllocRcBuf(size, 0, 0);
+            TRcBuf recordsSerializedBuf = allocator->AllocRcBuf(preSerializedData.size() + size, 0, 0);
             if (!recordsSerializedBuf) {
                 return {};
             }
-            bool serializationDone = msg.SerializePartialToArray(recordsSerializedBuf.GetDataMut(), size);
+            char* data = recordsSerializedBuf.GetDataMut();
+            if (!preSerializedData.empty()) {
+                std::memcpy(data, preSerializedData.data(), preSerializedData.size());
+                data += preSerializedData.size();
+            }
+            bool serializationDone = msg.SerializePartialToArray(data, size);
             Y_ABORT_UNLESS(serializationDone);
             result.Insert(result.End(), std::move(recordsSerializedBuf));
         }

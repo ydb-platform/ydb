@@ -5,6 +5,7 @@
 #include <yt/yt/client/table_client/name_table.h>
 
 #include <yt/yt/core/concurrency/async_stream.h>
+#include <yt/yt/core/concurrency/async_stream_helpers.h>
 
 namespace NYT::NFormats {
 
@@ -20,7 +21,7 @@ TSchemafulWriter::TSchemafulWriter(
     NConcurrency::IAsyncOutputStreamPtr stream,
     NTableClient::TTableSchemaPtr schema,
     const std::function<std::unique_ptr<IFlushableYsonConsumer>(IZeroCopyOutput*)>& consumerBuilder)
-    : Stream_(std::move(stream))
+    : Stream_(CreateZeroCopyAdapter(std::move(stream)))
     , Schema_(std::move(schema))
     , Consumer_(consumerBuilder(&Buffer_))
 {
@@ -45,13 +46,17 @@ TFuture<void> TSchemafulWriter::Close()
 
 bool TSchemafulWriter::Write(TRange<TUnversionedRow> rows)
 {
+    if (!Result_.IsSet() || !Result_.GetOrCrash().IsOK()) {
+        return false;
+    }
+
     Buffer_.Clear();
 
     int columnCount = Schema_->GetColumnCount();
-    for (auto row : rows) {
+    auto consumeRow = [&] (TUnversionedRow row) {
         if (!row) {
             Consumer_->OnEntity();
-            continue;
+            return;
         }
 
         YT_ASSERT(static_cast<int>(row.GetCount()) >= columnCount);
@@ -101,11 +106,27 @@ bool TSchemafulWriter::Write(TRange<TUnversionedRow> rows)
             }
         }
         Consumer_->OnEndMap();
+    };
+
+    try {
+        for (auto row : rows) {
+            consumeRow(row);
+            Consumer_->Flush();
+            if (Buffer_.Size() > RowBufferFlushThreshold) {
+                Result_ = Stream_->Write(Buffer_.Flush());
+            }
+        }
+
+        if (Buffer_.Size() > 0) {
+            Result_ = Stream_->Write(Buffer_.Flush());
+        }
+    } catch (const std::exception& ex) {
+        Result_ = Result_.Apply(BIND([error = TError(ex)] (const TError& writeError) {
+            return error.With(writeError);
+        }));
+        return false;
     }
 
-    Consumer_->Flush();
-    auto buffer = Buffer_.Flush();
-    Result_ = Stream_->Write(buffer);
     return Result_.IsSet() && Result_.GetOrCrash().IsOK();
 }
 

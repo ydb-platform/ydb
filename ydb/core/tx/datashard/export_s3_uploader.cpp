@@ -13,6 +13,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
@@ -176,6 +177,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         MultiPart = false;
         Last = false;
         Parts.clear();
+        UploadId.Clear();
 
         if (Attempt) {
             this->Send(std::exchange(Client, TActorId()), new TEvents::TEvPoisonPill());
@@ -478,6 +480,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         MultiPart = MultiPart || !Last;
         ev->Get()->Buffer.AsString(Buffer);
         DataChecksum = std::move(ev->Get()->Checksum);
+        if (Last) {
+            DataDigest = std::move(ev->Get()->DataDigest);
+        }
 
         UploadData();
     }
@@ -526,6 +531,21 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         }
     }
 
+    void CreateMultipartUpload() {
+        CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
+        auto request = Aws::S3::Model::CreateMultipartUploadRequest()
+            .WithKey(CurrentObjectKey);
+        this->Send(Client, new TEvExternalStorage::TEvCreateMultipartUploadRequest(request));
+    }
+
+    void AbortMultipartUpload() {
+        auto request = Aws::S3::Model::AbortMultipartUploadRequest()
+            .WithKey(CurrentObjectKey)
+            .WithUploadId(*UploadId);
+        this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
+        this->Become(&TThis::StateAbortMultipartUpload);
+    }
+
     void Handle(TEvDataShard::TEvS3Upload::TPtr& ev) {
         auto& upload = ev->Get()->Upload;
 
@@ -533,17 +553,27 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"upload", upload});
 
         if (!upload) {
-            CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
-            auto request = Aws::S3::Model::CreateMultipartUploadRequest()
-                .WithKey(CurrentObjectKey);
-            this->Send(Client, new TEvExternalStorage::TEvCreateMultipartUploadRequest(request));
+            if (UploadId) {
+                Error = "Multipart upload no longer accepts this completion request";
+                return PassAway();
+            }
+            CreateMultipartUpload();
         } else if (ForceNewUpload) {
             ForceNewUpload = false;
-            UploadId = upload->Id;
+            UploadId.Clear();
             Parts.clear();
+            // Persist restart intent before aborting: a reboot must rescan, not complete the old upload.
             this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(
                 this->SelfId(), TxId,
                 TS3Upload::EStatus::UploadParts, TVector<TString>{}));
+        } else if (upload->Status == TS3Upload::EStatus::UploadParts && !UploadId) {
+            // A new scan must use a fresh session: the old one may have extra parts or requests in flight.
+            RestartingUpload = true;
+            CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
+            auto request = Aws::S3::Model::AbortMultipartUploadRequest()
+                .WithKey(CurrentObjectKey)
+                .WithUploadId(upload->Id);
+            this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
         } else {
             UploadId = upload->Id;
 
@@ -552,6 +582,10 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                     return UploadData();
 
                 case TS3Upload::EStatus::Complete: {
+                    DataDigest = std::move(upload->DataDigest);
+                    if (ComputeDataDigest && DataDigest.empty()) {
+                        return Finish(false, "Completed multipart upload has no table digest");
+                    }
                     CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
                     Parts = std::move(upload->Parts);
 
@@ -577,11 +611,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                         Error = "<empty>";
                     }
 
-                    auto request = Aws::S3::Model::AbortMultipartUploadRequest()
-                        .WithKey(CurrentObjectKey)
-                        .WithUploadId(*UploadId);
-                    this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
-                    break;
+                    return AbortMultipartUpload();
                 }
             }
         }
@@ -597,7 +627,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             return;
         }
 
-        this->Send(DataShard, new TEvDataShard::TEvStoreS3UploadId(this->SelfId(), TxId, result.GetResult().GetUploadId().c_str()));
+        // The Store reply can resume this session; a saved UploadParts reply with no local id must restart it.
+        UploadId = result.GetResult().GetUploadId().c_str();
+        this->Send(DataShard, new TEvDataShard::TEvStoreS3UploadId(this->SelfId(), TxId, *UploadId));
     }
 
     void Handle(TEvExternalStorage::TEvUploadPartResponse::TPtr& ev) {
@@ -654,6 +686,19 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_UPLOAD) {
+            if (ComputeDataDigest) {
+                // An object at this key may belong to a previous export
+                if (Attempt < Retries) {
+                    ForceNewUpload = true;
+                    UploadId.Clear();
+                    return Retry();
+                }
+                Error = TStringBuilder()
+                    << "Cannot verify multipart upload completion after NoSuchUpload: '"
+                    << CurrentObjectKey
+                    << "'";
+                return PassAway();
+            }
             CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
             // ListObjects orders prefix matches lexicographically, so the exact key, if present, is first.
             auto request = Aws::S3::Model::ListObjectsRequest()
@@ -717,6 +762,16 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         YDB_LOG_DEBUG("[Export] Handle TEvExternalStorage::TEvAbortMultipartUploadResponse",
             {"result", result});
 
+        if (RestartingUpload) {
+            RestartingUpload = false;
+            if (!result.IsSuccess() && result.GetError().GetErrorType() != Aws::S3::S3Errors::NO_SUCH_UPLOAD) {
+                YDB_LOG_WARN("[Export] Cannot abort previous multipart upload before restarting",
+                    {"key", CurrentObjectKey},
+                    {"error", result.GetError()});
+            }
+            return CreateMultipartUpload();
+        }
+
         if (result.IsSuccess()) {
             return PassAway();
         }
@@ -726,7 +781,6 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (CanRetry(error)) {
-            UploadId.Clear(); // force getting info after restart
             Retry();
         } else {
             Y_ENSURE(Error);
@@ -816,8 +870,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             PassAway();
         } else {
             if (success) {
-                this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
-                    TS3Upload::EStatus::Complete, std::move(Parts)));
+                this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(
+                    this->SelfId(), TxId, TS3Upload::EStatus::Complete, std::move(Parts),
+                    *UploadId, std::move(DataDigest)));
             } else {
                 this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
                     TS3Upload::EStatus::Abort, *Error));
@@ -832,7 +887,12 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         }
 
         if (Scanner) {
-            this->Send(Scanner, new TEvExportScan::TEvFinish(Error.Empty(), Error.GetOrElse(TString())));
+            auto event =
+                MakeHolder<TEvExportScan::TEvFinish>(Error.Empty(), Error.GetOrElse(TString()));
+            if (ComputeDataDigest && Error.Empty()) {
+                event->DataDigest = std::move(DataDigest);
+            }
+            this->Send(Scanner, std::move(event));
         }
 
         this->Send(Client, new TEvents::TEvPoisonPill());
@@ -883,6 +943,7 @@ public:
         , Scheme(std::move(scheme))
         , Changefeeds(std::move(changefeeds))
         , Metadata(std::move(metadata))
+        , ComputeDataDigest(task.GetComputeTableChecksum())
         , Permissions(std::move(permissions))
         , Retries(task.GetNumberOfRetries())
         , Attempt(0)
@@ -1022,6 +1083,17 @@ public:
         }
     }
 
+    STATEFN(StateAbortMultipartUpload) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix(),
+            {"actorState", "StateAbortMultipartUpload"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvExternalStorage::TEvAbortMultipartUploadResponse, Handle);
+            sFunc(TEvents::TEvWakeup, AbortMultipartUpload);
+        default:
+            return StateBase(ev);
+        }
+    }
+
 private:
     NWrappers::IExternalStorageConfig::TPtr ExternalStorageConfig;
     TStorageSettings Settings;
@@ -1038,6 +1110,8 @@ private:
     const TMaybe<Ydb::Table::CreateTableRequest> Scheme;
     const TVector<TChangefeedExportDescriptions> Changefeeds;
     const TString Metadata;
+    const bool ComputeDataDigest;
+    TString DataDigest;
     const TMaybe<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
 
     const ui32 Retries;
@@ -1060,6 +1134,7 @@ private:
 
     TMaybe<TString> UploadId;
     bool ForceNewUpload = false;
+    bool RestartingUpload = false;
     TVector<TString> Parts;
     TMaybe<TString> Error;
     TString CurrentObjectKey;
@@ -1111,9 +1186,28 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     TMetadata metadata;
     metadata.SetVersion(Task.GetEnableChecksums() ? 1 : 0);
     metadata.SetEnablePermissions(Task.GetEnablePermissions());
+    metadata.SetSourceDatabase(Task.GetSourceDatabase());
+    metadata.SetTableChecksumEnabled(Task.GetComputeTableChecksum());
 
     TVector<TChangefeedExportDescriptions> changefeeds;
-    if (AppData()->FeatureFlags.GetEnableChangefeedsExport()) {
+    // Computed by the SchemeShard against the snapshot the export copied, and recorded whether
+    // or not changefeed definitions are exported.
+    const auto toFeedMetadata = [](const NKikimrSchemeOp::TAsyncReplicationFeed& feed) {
+        return TAsyncReplicationFeedMetadata{
+            .Name = feed.GetName(),
+            .CreateStep = feed.GetCreateStep(),
+            .CreateTxId = feed.GetCreateTxId(),
+        };
+    };
+    if (Task.GetAsyncReplicationFeedsKnown()) {
+        metadata.MarkAsyncReplicationFeedsKnown();
+        for (const auto& feed : Task.GetAsyncReplicationFeeds()) {
+            metadata.AddAsyncReplicationFeed(toFeedMetadata(feed));
+        }
+    }
+
+    const bool exportChangefeeds = AppData()->FeatureFlags.GetEnableChangefeedsExport();
+    if (exportChangefeeds) {
         const auto& persQueues = Task.GetChangefeedUnderlyingTopics();
         const auto& cdcStreams = Task.GetTable().GetTable().GetCdcStreams();
         Y_ASSERT(persQueues.size() == cdcStreams.size());
@@ -1125,6 +1219,9 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
             Ydb::Table::ChangefeedDescription changefeed;
             const auto& cdcStream = cdcStreams.at(i);
             FillChangefeedDescription(changefeed, cdcStream);
+            if (NBackup::IsChangefeedOmittedFromBackup(changefeed)) {
+                continue;
+            }
 
             Ydb::Topic::DescribeTopicResult topic;
             const auto& pq = persQueues.at(i);
@@ -1140,7 +1237,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
             if (encrypted) {
                 // Anonymize changefeed name in export
                 std::stringstream prefix;
-                prefix << std::setfill('0') << std::setw(3) << std::right << (i + 1);
+                prefix << std::setfill('0') << std::setw(3) << std::right << changefeeds.size();
                 descr.Prefix = prefix.str();
             } else {
                 descr.Prefix = descr.Name;
@@ -1154,8 +1251,13 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     }
 
     if (scheme) {
-        int idx = changefeeds.size() + 1;
+        // Omitted feeds still reserve their slots before the indexes. This must
+        // match ComputeIndexItemSuffix in the SchemeShard export path.
+        int idx = exportChangefeeds ? Task.GetTable().GetTable().CdcStreamsSize() + 1 : 1;
         for (const auto& index : scheme->indexes()) {
+            if (index.has_global_async_index()) {
+                continue;
+            }
             const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
             if (!indexType) {
                 continue;
@@ -1174,9 +1276,21 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
                     exportPrefix = implTablePrefix;
                 }
 
+                TAsyncReplicationFeeds feeds;
+                if (Task.GetAsyncReplicationFeedsKnown()) {
+                    feeds.emplace();
+                    for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
+                        if (entry.GetImplTablePrefix() == implTablePrefix) {
+                            for (const auto& feed : entry.GetFeeds()) {
+                                feeds->push_back(toFeedMetadata(feed));
+                            }
+                        }
+                    }
+                }
                 metadata.AddIndex(TIndexMetadata{
                     .ExportPrefix = exportPrefix,
                     .ImplTablePrefix = implTablePrefix,
+                    .AsyncReplicationFeeds = std::move(feeds),
                 });
             }
         }

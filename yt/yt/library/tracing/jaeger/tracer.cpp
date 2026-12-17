@@ -11,6 +11,7 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <yt/yt/library/tvm/service/tvm_service.h>
+#include <yt/yt/library/tvm/service/tvm_manager.h>
 
 #include <yt/yt/core/rpc/grpc/channel.h>
 
@@ -215,8 +216,9 @@ TJaegerChannelManager::TJaegerChannelManager(
     const TJaegerTracerConfigPtr& config,
     const std::string& endpoint,
     const ITvmServicePtr& tvmService)
-    : TvmService_(tvmService)
+    : TvmService_(tvmService ? tvmService : TTvmManager::Get()->TryGetTvmService())
     , Endpoint_(endpoint)
+    , CollectorHeaders_(config->CollectorHeaders)
     , ReopenTime_(TInstant::Now() + config->ReconnectPeriod + RandomDuration(config->ReconnectPeriod))
     , RpcTimeout_(config->RpcTimeout)
     , PushedBytes_(Profiler().WithTag("endpoint", endpoint).Counter("/pushed_bytes"))
@@ -244,6 +246,13 @@ bool TJaegerChannelManager::Push(const std::vector<TSharedRef>& batches, int spa
             auto* ticketExt = req->Header().MutableExtension(NRpc::NProto::TCustomMetadataExt::custom_metadata_ext);
             ticketExt->mutable_entries()->insert(
                 {ServiceTicketMetadataName, TvmService_->GetServiceTicket(TracingServiceAlias)});
+        }
+
+        if (!CollectorHeaders_.empty()) {
+            auto* metadataExt = req->Header().MutableExtension(NRpc::NProto::TCustomMetadataExt::custom_metadata_ext);
+            for (const auto& [key, value] : CollectorHeaders_) {
+                metadataExt->mutable_entries()->insert({NYT::ToProto(key), NYT::ToProto(value)});
+            }
         }
 
         YT_TLOG_DEBUG("Sending spans")

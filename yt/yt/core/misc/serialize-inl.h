@@ -13,6 +13,7 @@
 
 #include <library/cpp/yt/compact_containers/compact_flat_map.h>
 #include <library/cpp/yt/compact_containers/compact_flat_set.h>
+#include <library/cpp/yt/compact_containers/compact_map.h>
 #include <library/cpp/yt/compact_containers/compact_set.h>
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
@@ -24,6 +25,9 @@
 #include <library/cpp/yt/system/atomic_object.h>
 
 #include <library/cpp/yt/assert/assert.h>
+
+#include <library/cpp/containers/absl/flat_hash_map.h>
+#include <library/cpp/containers/absl/flat_hash_set.h>
 
 #include <optional>
 #include <variant>
@@ -1133,6 +1137,12 @@ struct TSorterSelector<std::map<T...>, C, TSortedTag>
 };
 
 template <class C, class... T>
+struct TSorterSelector<absl::flat_hash_set<T...>, C, TSortedTag>
+{
+    using TSorter = TCollectionSorter<absl::flat_hash_set<T...>, TValueSorterComparer<C>>;
+};
+
+template <class C, class... T>
 struct TSorterSelector<std::unordered_set<T...>, C, TSortedTag>
 {
     using TSorter = TCollectionSorter<std::unordered_set<T...>, TValueSorterComparer<C>>;
@@ -1175,6 +1185,12 @@ struct TSorterSelector<std::unordered_map<T...>, C, TSortedTag>
 };
 
 template <class C, class... T>
+struct TSorterSelector<absl::flat_hash_map<T...>, C, TSortedTag>
+{
+    using TSorter = TCollectionSorter<absl::flat_hash_map<T...>, TKeySorterComparer<C>>;
+};
+
+template <class C, class... T>
 struct TSorterSelector<THashMap<T...>, C, TSortedTag>
 {
     using TSorter = TCollectionSorter<THashMap<T...>, TKeySorterComparer<C>>;
@@ -1184,6 +1200,12 @@ template <class K, class V, size_t N, class C>
 struct TSorterSelector<TCompactFlatMap<K, V, N>, C, TSortedTag>
 {
     using TSorter = TCollectionSorter<TCompactFlatMap<K, V, N>, TKeySorterComparer<C>>;
+};
+
+template <class K, class V, size_t N, class Q, class C>
+struct TSorterSelector<TCompactMap<K, V, N, Q>, C, TSortedTag>
+{
+    using TSorter = TNoopSorter<TCompactMap<K, V, N, Q>, C>;
 };
 
 template <class C, class... T>
@@ -1997,6 +2019,12 @@ struct TSerializerTraits<THashSet<T, H, E, A>, C, void>
     using TSerializer = TSetSerializer<>;
 };
 
+template <class T, class H, class E, class A, class C>
+struct TSerializerTraits<absl::flat_hash_set<T, H, E, A>, C, void>
+{
+    using TSerializer = TSetSerializer<>;
+};
+
 template <class T, size_t N, class Q, class C>
 struct TSerializerTraits<TCompactSet<T, N, Q>, C, void>
 {
@@ -2063,6 +2091,12 @@ struct TSerializerTraits<std::unordered_map<K, V, H, P, A>, C, void>
     using TSerializer = TMapSerializer<>;
 };
 
+template <class K, class V, class H, class P, class A, class C>
+struct TSerializerTraits<absl::flat_hash_map<K, V, H, P, A>, C, void>
+{
+    using TSerializer = TMapSerializer<>;
+};
+
 template <class K, class V, class Q, class A, class C>
 struct TSerializerTraits<THashMap<K, V, Q, A>, C, void>
 {
@@ -2071,6 +2105,12 @@ struct TSerializerTraits<THashMap<K, V, Q, A>, C, void>
 
 template <class K, class V, size_t N, class C>
 struct TSerializerTraits<TCompactFlatMap<K, V, N>, C, void>
+{
+    using TSerializer = TMapSerializer<>;
+};
+
+template <class K, class V, size_t N, class Q, class C>
+struct TSerializerTraits<TCompactMap<K, V, N, Q>, C, void>
 {
     using TSerializer = TMapSerializer<>;
 };

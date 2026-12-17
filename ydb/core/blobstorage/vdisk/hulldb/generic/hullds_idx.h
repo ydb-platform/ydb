@@ -203,13 +203,11 @@ namespace NKikimr {
         TCompactedLsn CompactedLsn;
         // DataInplaced aggregated from all levels
         ui64 AllLevelsDataInplaced = 0;
-        // Takes snapshot of the database, actorSystem must be provided, if actorSystem is null,
-        // optimization applies;
-        // This function is private and must not be called directly
-        TLevelIndexSnapshot PrivateGetSnapshot(TActorSystem *actorSystemToNotifyLevelIndex) {
+        TLevelIndexSnapshot PrivateGetSnapshot(TActorSystem *actorSystemToNotifyLevelIndex,
+                std::optional<EFreshSnapshot> mode) {
             Y_DEBUG_ABORT_UNLESS(Loaded);
-            return TLevelIndexSnapshot(CurSlice, Fresh.GetSnapshot(), CurSlice->Level0CurSstsNum(),
-                    AllLevelsDataInplaced, actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
+            return TLevelIndexSnapshot(CurSlice, mode ? Fresh.GetSnapshot(*mode) : TFreshDataSnapshot(),
+                    CurSlice->Level0CurSstsNum(), actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
         }
 
     public:
@@ -264,7 +262,20 @@ namespace NKikimr {
         TLevelIndexSnapshot GetSnapshot(TActorSystem *as);
 
         TLevelIndexSnapshot GetIndexSnapshot() {
-            return PrivateGetSnapshot(nullptr);
+            return PrivateGetSnapshot(nullptr, EFreshSnapshot::Index);
+        }
+
+        // A synchronous read on the writer mailbox can hold Fresh directly until it returns.
+        TLevelIndexSnapshot GetSnapshotForLocalRead() {
+            return PrivateGetSnapshot(nullptr, EFreshSnapshot::Data);
+        }
+
+        TLevelIndexSnapshot GetSliceSnapshot() {
+            return PrivateGetSnapshot(nullptr, std::nullopt);
+        }
+
+        ui64 GetAllLevelsDataInplaced() const {
+            return AllLevelsDataInplaced;
         }
 
         //////////////////////////////////////////////////////////////////////////////////////
@@ -488,19 +499,17 @@ namespace NKikimr {
     ///////////////////////////////////////////////////////////////////////////////////////////
     template <>
     inline TLevelIndexSnapshot<TKeyLogoBlob, TMemRecLogoBlob> TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::GetSnapshot(TActorSystem *as) {
-        return PrivateGetSnapshot(as);
+        return PrivateGetSnapshot(as, EFreshSnapshot::Data);
     }
 
     template <>
     inline TLevelIndexSnapshot<TKeyBlock, TMemRecBlock> TLevelIndex<TKeyBlock, TMemRecBlock>::GetSnapshot(TActorSystem *) {
-        // we never want to take data snapshots for Blocks Database
-        return PrivateGetSnapshot(nullptr);
+        return GetIndexSnapshot();
     }
 
     template <>
     inline TLevelIndexSnapshot<TKeyBarrier, TMemRecBarrier> TLevelIndex<TKeyBarrier, TMemRecBarrier>::GetSnapshot(TActorSystem *) {
-        // we never want to take data snapshots for Barriers Database
-        return PrivateGetSnapshot(nullptr);
+        return GetIndexSnapshot();
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -508,28 +517,18 @@ namespace NKikimr {
     ///////////////////////////////////////////////////////////////////////////////////////////
     template <>
     inline void TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::UpdateLevelStat(NMonGroup::TLsmAllLevelsStat &stat) {
-        struct TLevelGroupInfo {
-            ui64 SstNum = 0;
-            ui64 NumItems = 0;
-            ui64 NumItemsInplaced = 0;
-            ui64 NumItemsHuge = 0;
-            ui64 DataInplaced = 0;
-            ui64 DataHuge = 0;
-        };
+        using TLevelGroupInfo = NMonGroup::TLsmLevelStats;
+        std::array<TLevelGroupInfo, NMonGroup::TLsmAllLevelsStat::MaxCounterLevels> levels;
 
-        TLevelGroupInfo levels[NMonGroup::TLsmAllLevelsStat::MaxCounterLevels];
+        TLevelGroupInfo sorted;
 
-        ui64 allLevelsDataInplaced = 0;
-
-        auto process = [&allLevelsDataInplaced](TLevelGroupInfo& info, TLevelSegment *seg) {
+        auto process = [](TLevelGroupInfo& info, TLevelSegment *seg) {
             info.SstNum += 1;
             info.NumItems += seg->Info.Items;
             info.NumItemsInplaced += seg->Info.ItemsWithInplacedData;
             info.NumItemsHuge += seg->Info.ItemsWithHugeData;
             info.DataInplaced += seg->Info.InplaceDataTotalSize;
             info.DataHuge += seg->Info.HugeDataTotalSize;
-
-            allLevelsDataInplaced += seg->Info.InplaceDataTotalSize;
         };
 
         for (const auto& seg : CurSlice->Level0.Segs->Segments) {
@@ -538,28 +537,20 @@ namespace NKikimr {
 
         ui32 levelIndex = 1;
         for (const auto& level : CurSlice->SortedLevels) {
-            TLevelGroupInfo& info = levels[levelIndex];
+            TLevelGroupInfo info;
             for (const auto& seg : level.Segs->Segments) {
                 process(info, seg.Get());
             }
-            if (++levelIndex >= NMonGroup::TLsmAllLevelsStat::MaxCounterLevels) {
-                break;
+            sorted += info;
+            if (levelIndex < levels.size()) {
+                levels[levelIndex] = info;
             }
+            ++levelIndex;
         }
 
-        AllLevelsDataInplaced = allLevelsDataInplaced;
+        AllLevelsDataInplaced = levels[0].DataInplaced + sorted.DataInplaced;
 
-        for (ui32 level = 0; level < NMonGroup::TLsmAllLevelsStat::MaxCounterLevels; ++level) {
-            TLevelGroupInfo& from = levels[level];
-            auto& to = stat.Levels[level];
-
-            to->SstNum() = from.SstNum;
-            to->NumItems() = from.NumItems;
-            to->NumItemsInplaced() = from.NumItemsInplaced;
-            to->NumItemsHuge() = from.NumItemsHuge;
-            to->DataInplaced() = from.DataInplaced;
-            to->DataHuge() = from.DataHuge;
-        }
+        stat.Update(levels, sorted);
     }
 
     template <>

@@ -56,11 +56,6 @@ private:
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
 
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const NArrow::NSSA::IDataSource::TFetchHeaderContext& /*fetchContext*/) override {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-
     virtual const std::shared_ptr<ISnapshotSchema>& GetSourceSchema() const override {
         return SourceSchema;
     }
@@ -80,7 +75,7 @@ private:
 
     virtual THashMap<TChunkAddress, TString> DecodeBlobAddresses(
         NBlobOperations::NRead::TCompositeReadBlobs&& /*blobsOriginal*/) const override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return THashMap<TChunkAddress, TString>();
     }
 
@@ -105,7 +100,7 @@ private:
     }
 
     virtual NColumnShard::TInternalPathId GetPathId() const override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return NColumnShard::TInternalPathId::FromRawValue(0);
     }
 
@@ -124,7 +119,7 @@ private:
     }
 
     virtual void InitUsedRawBytes() override {
-        AFL_VERIFY(!UsedRawBytes);
+        YDB_LOG_VERIFY(!UsedRawBytes);
         UsedRawBytes = 0;
     }
 
@@ -137,13 +132,8 @@ private:
     }
 
     virtual bool DoAddTxConflict() override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return false;
-    }
-
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        return TConclusionStatus::Fail("incorrect method usage DoCheckHeader");
     }
 
     std::optional<ui64> GetPortionIdOptional() const override {
@@ -154,7 +144,7 @@ protected:
     virtual TConclusionStatus DoAssembleAccessor(
         const NArrow::NSSA::TProcessorContext& context, const ui32 columnId, const TString& subColumnName) override {
         const ui32 recordsCount = GetRecordsCount();
-        AFL_VERIFY(!subColumnName);
+        YDB_LOG_VERIFY(!subColumnName);
         if (columnId == (ui64)IIndexInfo::ESpecialColumn::PLAN_STEP || columnId == (ui64)IIndexInfo::ESpecialColumn::TX_ID ||
             columnId == (ui64)IIndexInfo::ESpecialColumn::WRITE_ID) {
             context.MutableResources().AddVerified(columnId,

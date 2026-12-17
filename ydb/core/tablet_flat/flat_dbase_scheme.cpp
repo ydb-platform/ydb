@@ -9,6 +9,22 @@
 namespace NKikimr {
 namespace NTable {
 
+bool TScheme::TTableInfo::UsesTiering() const {
+    if (SpecialTableType == NKikimrSchemeOp::ESpecialTableType::ESpecialTableTypeFulltextCompact
+            || SpecialTableType == NKikimrSchemeOp::ESpecialTableType::ESpecialTableTypeFulltextCompactRelevance) {
+        return false;
+    }
+    if (TieringPolicy) {
+        return true;
+    }
+    for (const auto& generation : CompactionPolicy->Generations) {
+        if (generation.TierId.value_or(0) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TAutoPtr<TSchemeChanges> TScheme::GetSnapshot() const {
     TAlter delta;
 
@@ -30,11 +46,14 @@ TAutoPtr<TSchemeChanges> TScheme::GetSnapshot() const {
         for(const auto& it : itTable.second.Families) {
             auto &family = it.second;
 
-            delta.AddFamily(table, it.first, family.Room);
-            delta.SetFamilyCompression(table, it.first, family.Codec);
+            delta.AddFamily(table, it.first, family.Room, family.IsNamedTier);
+            delta.SetFamilyCompression(table, it.first, family.Codec, family.CodecLevel);
             delta.SetFamilyCacheMode(table, it.first, family.CacheMode);
             delta.SetFamilyCache(table, it.first, family.Cache);
             delta.SetFamilyBlobs(table, it.first, family.Small, family.Large);
+            if (family.IsNamedTier && (!family.KeyIndexInDescriptor || !family.GroupIndexesInDescriptor)) {
+                delta.SetFamilyIndexPlacement(table, it.first, family.KeyIndexInDescriptor, family.GroupIndexesInDescriptor);
+            }
         }
 
         for(const auto& it : itTable.second.Columns) {
@@ -91,6 +110,11 @@ TAutoPtr<TSchemeChanges> TScheme::GetSnapshot() const {
 
         if (itTable.second.SpecialTableType != 0) {
             delta.SetSpecialTableType(table, itTable.second.SpecialTableType);
+        }
+
+        // The policy refers to families and to a column
+        if (itTable.second.TieringPolicy) {
+            delta.SetTieringPolicy(table, *itTable.second.TieringPolicy);
         }
     }
 
@@ -191,13 +215,16 @@ TAlter& TAlter::AddColumnToFamily(ui32 table, ui32 column, ui32 family)
     return ApplyLastRecord();
 }
 
-TAlter& TAlter::AddFamily(ui32 table, ui32 family, ui32 room)
+TAlter& TAlter::AddFamily(ui32 table, ui32 family, ui32 room, bool isNamedTier)
 {
     TAlterRecord& delta = *Log.AddDelta();
     delta.SetDeltaType(TAlterRecord::AddFamily);
     delta.SetTableId(table);
     delta.SetFamilyId(family);
     delta.SetRoomId(room);
+    if (isNamedTier) {
+        delta.SetIsNamedTier(true);
+    }
 
     return ApplyLastRecord();
 }
@@ -212,12 +239,15 @@ TAlter& TAlter::AddColumnToKey(ui32 table, ui32 column)
     return ApplyLastRecord();
 }
 
-TAlter& TAlter::SetFamilyCompression(ui32 table, ui32 family, ECodec codec) {
+TAlter& TAlter::SetFamilyCompression(ui32 table, ui32 family, ECodec codec, ui32 codecLevel) {
     TAlterRecord& delta = *Log.AddDelta();
     delta.SetDeltaType(TAlterRecord::SetFamily);
     delta.SetTableId(table);
     delta.SetFamilyId(family);
     delta.SetCodec(ui32(codec));
+    if (codecLevel != 1) {
+        delta.SetCodecLevel(codecLevel);
+    }
 
     return ApplyLastRecord();
 }
@@ -263,6 +293,29 @@ TAlter& TAlter::SetFamilyBlobs(ui32 table, ui32 family, ui32 small, ui32 large)
     delta.SetFamilyId(family);
     delta.SetSmall(small);
     delta.SetLarge(large);
+
+    return ApplyLastRecord();
+}
+
+TAlter& TAlter::SetFamilyIndexPlacement(ui32 table, ui32 family, bool keyIndexInDescriptor, bool groupIndexesInDescriptor)
+{
+    TAlterRecord& delta = *Log.AddDelta();
+    delta.SetDeltaType(TAlterRecord::SetFamily);
+    delta.SetTableId(table);
+    delta.SetFamilyId(family);
+    delta.SetKeyIndexInDescriptor(keyIndexInDescriptor);
+    delta.SetGroupIndexesInDescriptor(groupIndexesInDescriptor);
+
+    return ApplyLastRecord();
+}
+
+TAlter& TAlter::DropFamily(ui32 table, ui32 family)
+{
+    // A SetTable record instead of a new delta type: older versions ignore it and keep the family
+    TAlterRecord& delta = *Log.AddDelta();
+    delta.SetDeltaType(TAlterRecord::SetTable);
+    delta.SetTableId(table);
+    delta.AddDropFamilies(family);
 
     return ApplyLastRecord();
 }
@@ -421,6 +474,26 @@ TAlter& TAlter::SetSpecialTableType(ui32 tableId, ui32 type)
     delta.SetDeltaType(TAlterRecord::SetTable);
     delta.SetTableId(tableId);
     delta.SetSpecialTableType(type);
+
+    return ApplyLastRecord();
+}
+
+TAlter& TAlter::SetTieringPolicy(ui32 tableId, const TTieringPolicy& policy)
+{
+    TAlterRecord &delta = *Log.AddDelta();
+    delta.SetDeltaType(TAlterRecord::SetTable);
+    delta.SetTableId(tableId);
+    TieringPolicyToProto(policy, *delta.MutableTieringPolicy());
+
+    return ApplyLastRecord();
+}
+
+TAlter& TAlter::ResetTieringPolicy(ui32 tableId)
+{
+    TAlterRecord &delta = *Log.AddDelta();
+    delta.SetDeltaType(TAlterRecord::SetTable);
+    delta.SetTableId(tableId);
+    delta.SetResetTieringPolicy(true);
 
     return ApplyLastRecord();
 }

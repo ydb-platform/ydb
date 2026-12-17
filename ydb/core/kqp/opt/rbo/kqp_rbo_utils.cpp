@@ -1,13 +1,33 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
+#include "copy_logical_subtree.h"
 
 namespace NKikimr {
 namespace NKqp {
 
 using namespace NYql;
 
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props) {
+    root.PlanProps = std::move(props);
+    for (const auto& item : IterateSubtreeWithSubplans(&root, root.PlanProps)) {
+        item.Current->BindExpressionPlanProps(&root.PlanProps);
+    }
+    root.RecomputeOutputIUsSubtree();
+    root.ComputeParents();
+}
+
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props) {
     return expr.GetRawInputIUs().HasAny(props.Subplans.Bindings());
+}
+
+bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx) {
+    const auto& config = *kqpCtx.Config;
+    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 3;
+}
+
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx) {
+    const auto& config = *kqpCtx.Config;
+    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 4;
 }
 
 bool JoinOutputsLeft(const TString& joinKind) {
@@ -15,7 +35,7 @@ bool JoinOutputsLeft(const TString& joinKind) {
 }
 
 bool JoinOutputsRight(const TString& joinKind) {
-    return joinKind != "LeftOnly" && joinKind != "LeftSemi";
+    return joinKind != "LeftOnly" && joinKind != "LeftSemi" && joinKind != "LeftMark";
 }
 
 TString GetValidJoinKind(const TString& joinKind) {
@@ -28,6 +48,30 @@ TString GetValidJoinKind(const TString& joinKind) {
         return "Cross";
     }
     return joinKind;
+}
+
+TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {
+    if (!aggregate.IsDistinctAll()) {
+        return aggregate.GetKeyColumns();
+    }
+
+    TOrderedIUs<> result;
+    for (const auto& [output, trait] : aggregate.GetAggregationTraits().Items()) {
+        result.Append(trait.Input);
+    }
+    return result;
+}
+
+TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate) {
+    if (!aggregate.IsDistinctAll()) {
+        return aggregate.GetKeyColumns();
+    }
+
+    TOrderedIUs<> result;
+    for (const auto output : aggregate.GetAggregationTraits().Keys()) {
+        result.Append(output);
+    }
+    return result;
 }
 
 TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
@@ -80,6 +124,11 @@ bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOConte
     return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
 }
 
+bool CanEvaluateRowReadLimit(const TExpression& limit) {
+    // The source evaluates the count independently of the final limit, before any rows are available.
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
+}
+
 bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
     if (sortColumns.empty() || pointPrefixLen > keyColumns.size()) {
         return false;
@@ -88,18 +137,39 @@ bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TStr
     const THashSet<TString> pointKeys(keyColumns.begin(), keyColumns.begin() + pointPrefixLen);
     size_t next = pointPrefixLen;
     for (const auto& sortColumn : sortColumns) {
+        // The key is unique, so sort columns after the full key cannot change the order.
+        if (next == keyColumns.size()) {
+            return true;
+        }
         if (sortColumn.empty()) {
             return false;
         }
         if (pointKeys.contains(sortColumn)) {
             continue;
         }
-        if (next >= keyColumns.size() || keyColumns[next] != sortColumn) {
+        if (keyColumns[next] != sortColumn) {
             return false;
         }
         ++next;
     }
     return true;
+}
+
+std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements) {
+    const auto& items = sortElements.Items();
+    if (items.empty()) {
+        return std::nullopt;
+    }
+    // The nulls order of a sort does not matter: the physical sort orders by the direction only, with NULLs smaller
+    // than any value, as in the key order of a datashard table. A read in the reverse order returns NULLs last, as
+    // a descending sort does, although the YQL translator always marks NULLs first.
+    const bool ascending = items.front().second.Ascending;
+    for (const auto& [column, order] : items) {
+        if (order.Ascending != ascending) {
+            return std::nullopt;
+        }
+    }
+    return ascending;
 }
 
 }

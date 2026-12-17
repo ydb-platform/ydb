@@ -312,6 +312,18 @@ The following system view contains detailed information about current sessions a
 | `WmState` | Query state in Workload Manager.<br/>Type: `Utf8`. |
 | `WmEnterTime` | Time when the query transitioned to PENDING or DELAYED status.<br/>Type: `Timestamp`. |
 | `WmExitTime` | Time when the query was submitted for execution.<br/>Type: `Timestamp`. |
+| `DurationUs` | Execution time of the current query since `QueryStartAt`, in microseconds. Time spent waiting in the Workload Manager queue is not included.<br/>Type: `Uint64`. |
+| `CpuTimeUs` | CPU time accumulated by the current query according to the latest statistics snapshot, in microseconds.<br/>Type: `Uint64`. |
+| `ComputeMemoryBytes` | Total current memory quota of the query's compute tasks, in bytes.<br/>Type: `Uint64`. |
+| `ReadIngressBytesRate` | Average rate at which data from sources arrives at the query's compute tasks between consecutive statistics snapshots, in bytes per second.<br/>Type: `Uint64`. |
+
+The `DurationUs`, `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns contain values only for a running query. While the session is waiting for a new query or the query is waiting in the Workload Manager queue, the values are `NULL`.
+
+The `CpuTimeUs`, `ComputeMemoryBytes`, and `ReadIngressBytesRate` columns are filled from query execution statistics snapshots. Collection of these statistics is controlled by the [`enable_kqp_runtime_stats`](../reference/configuration/feature_flags.md) flag, which is enabled by default. If the flag is disabled, these three columns are `NULL` even for a running query. The flag does not affect `DurationUs`. To check the flag value on your cluster, follow [these instructions](../reference/configuration/feature_flags.md#check-availability).
+
+The values of these columns come from the latest published statistics snapshot. The first snapshot is published within about 30 seconds after the query starts executing. If part of the query runs on other cluster nodes, the first snapshot is usually published within a few seconds. Until the first snapshot, these columns are `NULL`. Subsequent snapshots are published every 30 seconds, so the values may lag behind the current state of the query.
+
+In the first snapshot, `ReadIngressBytesRate` is `NULL` because calculating a rate requires two measurements. In later snapshots, the value is also `NULL` if no fresh query execution statistics report has arrived since the previous publication. A value of `0` means that a fresh report was received, but the read bytes counter did not increase.
 
 Possible values of the `WmState` field:
 
@@ -351,6 +363,25 @@ LIMIT 20
 ```
 
 
+Top 20 running queries by data read rate:
+
+
+```yql
+SELECT
+    Query,
+    SessionId,
+    DurationUs,
+    CpuTimeUs,
+    ComputeMemoryBytes,
+    ReadIngressBytesRate
+FROM `.sys/query_sessions`
+WHERE State = 'EXECUTING'
+  AND ReadIngressBytesRate IS NOT NULL
+ORDER BY ReadIngressBytesRate DESC
+LIMIT 20
+```
+
+
 Search for application sessions filtered by Workload Manager pool:
 
 
@@ -367,6 +398,16 @@ WHERE ApplicationName = 'my_analytics_app'
 ```
 
 
+### Terminating a session {#terminate-session}
+
+To terminate a selected session and its running query, copy its `SessionId` and submit a separate [`KILL SESSION`](../yql/reference/syntax/kill-session.md) query:
+
+```yql
+KILL SESSION `ydb://session/3?node_id=52910&id=MWFmNGYwYTAtYzJkN2RhOWEtZmFkMDhlMTUtZjU0ZDE0OTA%3D`;
+```
+
+Replace the example ID with a value from the query results. See the [statement reference](../yql/reference/syntax/kill-session.md#permissions) for the required permissions and operation result.
+
 ## Query compilation cache {#compile-cache-queries}
 
 The following system view contains information about queries stored in the compilation cache on all cluster nodes:
@@ -379,9 +420,11 @@ The `compile_cache_queries` system view is not available in serverless mode.
 
 {% endnote %}
 
-Each cluster node has its own cache of compiled queries. This cache is used by all sessions running on that node: if during query execution its text is already in the cache, no additional compilation is required.
+Each cluster node has its own cache of compiled queries. All sessions on the node share this cache and can reuse a matching plan without recompiling the query.
 
 The system view `compile_cache_queries` provides data on the cache state on all or selected cluster nodes. When querying this view, requests are sent to each node unless a restriction on `NodeId` is specified in the `WHERE` condition. The response returns current information about the cache contents for each node, and the resulting table combines the received data.
+
+At startup, a node uses this view for [compilation cache warmup](../concepts/query_execution/compile-cache-warmup.md). It compiles selected queries before it starts serving clients.
 
 View structure:
 
@@ -390,13 +433,13 @@ View structure:
 | `NodeId` | Node ID where the query is stored in the cache.<br/>Type: `Uint32`.<br/>Key: `0`. |
 | `QueryId` | Unique query ID in the node cache.<br/>Type: `Utf8`.<br/>Key: `1`. |
 | `Query` | Query text. If the query exceeds 10 KB, it is truncated.<br/>Type: `Utf8`. |
-| `AccessCount` | Number of cache hits for the query text.<br/>Type: `Uint64`. |
+| `AccessCount` | Number of accesses to the compiled plan while it is in the cache, including the first access after compilation.<br/>Type: `Uint64`. |
 | `CompiledAt` | Query compilation time.<br/>Type: `Timestamp`. |
 | `UserSID` | Security ID of the user on whose behalf the query was compiled. May be empty for system queries.<br/>Type: `Utf8`. |
 | `LastAccessedAt` | Time of the last access to the query compilation result in the cache.<br/>Type: `Timestamp`. |
 | `CompilationDurationMs` | Query compilation duration in milliseconds.<br/>Type: `Uint64`. |
 | `Warnings` | Warnings that occurred during query compilation.<br/>Type: `Utf8`. |
-| `Metadata` | Query parameter types in JSON format. Contains the `parameters` key with parameter names and their types.<br/>Type: `Utf8`. |
+| `Metadata` | Compilation metadata in JSON format. The `parameters` key contains query parameter names and types. Parameter values are never stored. Only the metadata system user can see the `user_group_sids` key. It contains an array of the user's group IDs, or `null` if the number of groups or the total size of their IDs exceeds the limit. Older entries may omit this key.<br/>Type: `Utf8`. |
 | `IsTruncated` | Flag indicating whether the query text was truncated due to exceeding the 10 KB limit.<br/>Type: `Bool`. |
 | `QueryType` | Query type, one of:<br/>`QUERY_TYPE_SQL_DML` — Table Service<br/>`QUERY_TYPE_SQL_GENERIC_QUERY` — Query Service<br/>`QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY` — Query Service in concurrent mode<br/>May be empty for old entries.<br/>Type: `Utf8`. |
 | `Syntax` | Query syntax, one of:<br/>`SYNTAX_YQL_V1` — YQL<br/>`SYNTAX_UNSPECIFIED` — for old entries without syntax information<br/>`SYNTAX_PG` — deprecated value for entries compiled before the removal of experimental PostgreSQL compatibility; new queries with this syntax are not accepted<br/>Type: `Utf8`. |
@@ -613,7 +656,7 @@ WHERE Name = "default";
 
 ## Resource pool classifier information {#resource_pools_classifiers}
 
-The `resource_pools_classifiers` system view contains information about [settings](../yql/reference/syntax/create-resource-pool-classifier.md#parameters) of [resource pool classifiers](../concepts/glossary.md#resource-pool-classifier).
+The `resource_pools_classifiers` system view contains information about [settings](../yql/reference/syntax/create-resource-pool-classifier.md#common-parameters) of [resource pool classifiers](../concepts/glossary.md#resource-pool-classifier).
 
 System view structure:
 
@@ -655,7 +698,7 @@ Table structure:
 
 | Column | Description |
 | --- | --- |
-| `Sid` | User [SID](../concepts/glossary.md#sid).<br />Type: `Utf8`.<br />Key: `0`. |
+| `Sid` | User [SID](../concepts/glossary.md#access-sid).<br />Type: `Utf8`.<br />Key: `0`. |
 | `IsEnabled` | Indicates whether login is allowed for this user; used for explicit blocking by an administrator. Independent of `IsLockedOut`.<br />Type: `Bool`. |
 | `IsLockedOut` | Indicates that this user is automatically blocked due to exceeding the number of failed authentications. Does not depend on `IsEnabled`.<br />Type: `Bool`. |
 | `CreatedAt` | User creation time.<br />Type: `Timestamp`. |
@@ -674,7 +717,7 @@ Table structure:
 
 | Column | Description |
 | --- | --- |
-| `Sid` | Group [SID](../concepts/glossary.md#sid).<br />Type: `Utf8`.<br />Key: `0`. |
+| `Sid` | Group [SID](../concepts/glossary.md#access-sid).<br />Type: `Utf8`.<br />Key: `0`. |
 
 ### Information about group membership
 
@@ -689,7 +732,7 @@ Table structure:
 | `GroupSid` | Group SID.<br />Type: `Utf8`.<br />Key: `0`. |
 | `MemberSid` | Group member SID. Can be either a user SID or a group SID.<br />Type: `Utf8`.<br />Key: `1`. |
 
-### Information about access rights
+### Information about access rights {#information-about-access-rights}
 
 The views contain a list of granted [access rights](../concepts/glossary.md#access-right).
 

@@ -4,9 +4,7 @@ ADDINCL(
     yql/essentials/public/purecalc/io_specs/protobuf_raw
 )
 
-SRCDIR(
-    yql/essentials/public/purecalc/io_specs/protobuf_raw
-)
+SRCDIR(yql/essentials/public/purecalc/io_specs/protobuf_raw)
 
 SRCS(
     proto_holder.cpp
@@ -14,7 +12,7 @@ SRCS(
 )
 
 PEERDIR(
-    yql/essentials/public/purecalc/common/no_llvm
+    yql/essentials/public/purecalc/interface
     yql/essentials/public/purecalc/helpers/protobuf
 )
 

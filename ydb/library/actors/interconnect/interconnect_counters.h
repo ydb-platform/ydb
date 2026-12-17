@@ -23,7 +23,8 @@ public:
     virtual void SetClockSkewMicrosec(i64 value) = 0;
     virtual void IncSessionDeaths() = 0;
     virtual void IncHandshakeFails() = 0;
-    virtual void SetConnected(ui32 value) = 0;
+    // value is 0 or 1; version tells which session implementation carries the connection when value is 1
+    virtual void SetConnected(ui32 value, EInterconnectSessionVersion version) = 0;
     virtual void SetRdmaRetryWatchdogPending(ui32 value) = 0;
     virtual void IncSubscribersCount() = 0;
     virtual void SubSubscribersCount(ui32 value) = 0;

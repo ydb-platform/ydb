@@ -12,7 +12,7 @@
 #include <ydb/core/tx/tx_proxy/mon.h>
 
 #include <yql/essentials/minikql/aligned_page_pool.h>
-#include <ydb/library/yql/dq/actors/spilling/spilling_counters.h>
+#include <ydb/library/yql/dq/actors/spilling/counters/spilling_counters.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <util/system/spinlock.h>
@@ -344,6 +344,8 @@ public:
     void ReportCompileNewRBOFailed(TKqpDbCountersPtr dbCounters);
     void ReportRecompileRequestGet(TKqpDbCountersPtr dbCounters);
     void ReportCompileQueueWaitTime(const TDuration& duration);
+    void ReportColumnExpressionValidationQueueWaitTime(const TDuration& duration);
+    void ReportColumnExpressionValidationStatus(Ydb::StatusIds::StatusCode status);
 
     const ::NMonitoring::TDynamicCounters::TCounterPtr RecompileRequestGet() const;
     ::NMonitoring::TDynamicCounterPtr GetRootCounters() const;
@@ -383,6 +385,10 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheEvicted;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueueSize;
     ::NMonitoring::THistogramPtr CompileQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationQueueSize;
+    ::NMonitoring::THistogramPtr ColumnExpressionValidationQueueWaitTime;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationRejected;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ColumnExpressionValidationTimeout;
 
     // Warmup
     ::NMonitoring::TDynamicCounters::TCounterPtr WarmupQueriesFetched;

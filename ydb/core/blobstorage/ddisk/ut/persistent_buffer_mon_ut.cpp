@@ -327,14 +327,38 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
 
     Y_UNIT_TEST(TabletsApiTimeout) {
         TMonTest test;
+        test.Runtime.EnableScheduleForActor(test.Mon);
+        TVector<TString> responses;
+        TInstant responseAt;
+        auto observer = test.Runtime.AddObserver<NActors::NMon::TEvHttpInfoRes>(
+            [&](NActors::NMon::TEvHttpInfoRes::TPtr& event) {
+                if (event->Recipient == test.Edge) {
+                    TStringStream out;
+                    event->Get()->Output(out);
+                    responses.push_back(out.Str());
+                    responseAt = test.Runtime.GetCurrentTime();
+                    event.Reset();
+                }
+            });
+
         test.Request("action=tablets&" + test.PBParam());
         test.ListBuffers();
         auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
-        test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.Edge, new NActors::TEvents::TEvWakeup(1)));
-        UNIT_ASSERT_STRING_CONTAINS(test.Response(), "504 Gateway Timeout");
-        // Ignore a late buffer reply without recreating an inflight request.
+        const auto deadline = test.Runtime.GetCurrentTime() + TDuration::Seconds(5);
+
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(4999));
+        UNIT_ASSERT(responses.empty());
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(responseAt, deadline);
+        UNIT_ASSERT_STRING_CONTAINS(responses.front(), "504 Gateway Timeout");
+
         test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge,
             new NDDisk::TEvPersistentBufferInfo(), 0, request->Cookie));
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
+
+        observer.Remove();
         test.Request("action=tablets");
         UNIT_ASSERT_STRING_CONTAINS(test.Response(), "400 Bad Request");
     }

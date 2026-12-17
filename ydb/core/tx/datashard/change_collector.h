@@ -90,6 +90,19 @@ IDataShardChangeCollector* CreateChangeCollector(
         NTable::TDatabase& db,
         const TUserTable& table,
         EAsyncIndexKeySizePolicy indexKeySizePolicy = EAsyncIndexKeySizePolicy::Reject);
+IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
+        TDataShard& dataShard,
+        IDataShardUserDb& userDb,
+        IDataShardChangeGroupProvider& groupProvider,
+        NTable::TDatabase& db,
+        const TUserTable& table,
+        EAsyncIndexKeySizePolicy indexKeySizePolicy);
+IDataShardChangeCollector* CreateCdcStreamChangeCollector(
+        TDataShard& dataShard,
+        IDataShardUserDb& userDb,
+        IDataShardChangeGroupProvider& groupProvider,
+        NTable::TDatabase& db,
+        const TUserTable& table);
 IDataShardChangeCollector* CreateChangeCollector(
         TDataShard& dataShard,
         IDataShardUserDb& userDb,

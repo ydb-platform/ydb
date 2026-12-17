@@ -1,6 +1,5 @@
 #include "viewer_tenantinfo_access.h"
 
-#include <ydb/core/base/auth.h>
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/mon/audit/audit.h>
 #include <ydb/library/ycloud/api/access_service.h>
@@ -26,14 +25,16 @@ class TTenantInfoAccess : public TActorBootstrapped<TTenantInfoAccess> {
     static constexpr auto FolderType = "resource-manager.folder";
 
     NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr Event;
-    const bool HasViewerAccess;
+    NJson::TJsonValue PostData;
+    NWilson::TSpan Span;
     THashMap<std::pair<TString, TString>, size_t> DatabaseIndex;
     std::vector<TString> DatabaseIds;
 
 public:
-    TTenantInfoAccess(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev, const TVector<TString>& viewerAllowedSIDs)
+    TTenantInfoAccess(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev, NJson::TJsonValue&& postData, NWilson::TSpan&& span)
         : Event(std::move(ev))
-        , HasViewerAccess(!Event->Get()->UserToken.empty() && IsTokenAllowed(Event->Get()->UserToken, viewerAllowedSIDs))
+        , PostData(std::move(postData))
+        , Span(std::move(span))
     {}
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -43,21 +44,13 @@ public:
     void Bootstrap() {
         auto& http = *Event->Get()->Request;
         const NHttp::THeaders headers(http.Headers);
-        auto authorization = headers.Get("Authorization");
-        if (authorization.empty()) {
-            return Reply(http.CreateResponse("401", "Unauthorized"));
-        }
-        if (!HasViewerAccess || !authorization.SkipPrefix("Bearer ") || StripString(authorization).empty()) {
-            return Reply(http.CreateResponse("403", "Forbidden"));
-        }
-
         const auto subjectToken = StripString(headers.Get("X-YaCloud-SubjectToken"));
         if (subjectToken.empty() || subjectToken.find_first_of(" \t") != TStringBuf::npos) {
             return Reply(http.CreateResponseBadRequest("Expected X-YaCloud-SubjectToken without Bearer", "text/plain"));
         }
 
         auto request = MakeHolder<TEvAccessService::TEvBulkAuthorizeRequest>();
-        if (!AddDatabases(http.Body, request->Request)) {
+        if (!AddDatabases(request->Request)) {
             return Reply(http.CreateResponseBadRequest("Expected 1 to 1000 databases with database_id and folder_id", "text/plain"));
         }
         request->Request.set_iam_token(TString(subjectToken));
@@ -72,9 +65,10 @@ public:
     }
 
 private:
-    bool AddDatabases(TStringBuf body, NIam::BulkAuthorizeRequest& request) {
-        NJson::TJsonValue json;
-        if (!NJson::ReadJsonTree(body, &json)) {
+    bool AddDatabases(NIam::BulkAuthorizeRequest& request) {
+        // TViewerPipeClient parses the body only for application/json.
+        auto json = std::move(PostData);
+        if (!json.IsDefined() && !NJson::ReadJsonTree(Event->Get()->Request->Body, &json)) {
             return false;
         }
         const auto& databases = json["databases"].GetArray();
@@ -162,6 +156,13 @@ private:
     }
 
     void Reply(NHttp::THttpOutgoingResponsePtr response) {
+        if (Span) {
+            if (response->Status == "200") {
+                Span.EndOk();
+            } else {
+                Span.EndError(TString(response->Status));
+            }
+        }
         Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(response)));
         PassAway();
     }
@@ -170,8 +171,8 @@ private:
 } // namespace
 
 NActors::IActor* CreateTenantInfoAccessActor(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev,
-                                            const TVector<TString>& viewerAllowedSIDs) {
-    return new TTenantInfoAccess(ev, viewerAllowedSIDs);
+                                            NJson::TJsonValue&& postData, NWilson::TSpan&& span) {
+    return new TTenantInfoAccess(ev, std::move(postData), std::move(span));
 }
 
 YAML::Node GetTenantInfoAccessSwagger() {

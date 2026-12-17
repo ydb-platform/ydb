@@ -72,7 +72,7 @@ struct TSetup {
     TKeepAliveHttpClient Http{"localhost", MonPort};
     NJson::TJsonValue Result;
 
-    TSetup() {
+    explicit TSetup(bool enableExtraSidsControl = true, bool configureMonitoring = true) {
         const TString endpoint = "localhost:" + ToString(Ports.GetPort());
         grpc::ServerBuilder builder;
         builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
@@ -87,13 +87,15 @@ struct TSetup {
         settings.AuthConfig.SetAccessServiceType("Yandex_v2");
         settings.AuthConfig.SetAccessServiceEndpoint(endpoint);
         settings.AuthConfig.SetUseAccessServiceTLS(false);
-        settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(true);
+        settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(enableExtraSidsControl);
         auto* security = settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig();
         security->SetEnforceUserTokenCheckRequirement(true);
         security->ClearDefaultUserSIDs();
         security->AddAdministrationAllowedSIDs("root@builtin");
         security->AddAdministrationAllowedSIDs("admin@as");
-        security->AddMonitoringAllowedSIDs("monitoring@as");
+        if (configureMonitoring) {
+            security->AddMonitoringAllowedSIDs("monitoring@as");
+        }
         security->AddViewerAllowedSIDs("viewer@as");
         security->AddDatabaseAllowedSIDs("database@as");
 
@@ -134,14 +136,34 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database", "/viewer/tenantinfo?database=/Root"), HTTP_FORBIDDEN);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database", "/viewer/json/tenantinfo"), HTTP_FORBIDDEN);
-        TStringStream response;
-        UNIT_ASSERT_VALUES_EQUAL(setup.Http.DoGet("/viewer/tenantinfo", &response,
-            {{"Authorization", "Bearer database"}}), HTTP_BAD_REQUEST);
+        for (const auto* url : {"/viewer/tenantinfo", "/viewer/tenantinfo?database=", "/viewer/tenantinfo?tenant=/Root",
+                                "/viewer/json/tenantinfo?path=/Root"}) {
+            TStringStream response;
+            UNIT_ASSERT_VALUES_EQUAL_C(setup.Http.DoGet(url, &response, {{"Authorization", "Bearer database"}}), HTTP_BAD_REQUEST, url);
+        }
         with_lock (setup.AccessService.MetadataMutex) {
             UNIT_ASSERT(setup.AccessService.Batches.empty());
         }
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer monitoring"), HTTP_OK);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer admin"), HTTP_OK);
+    }
+
+    Y_UNIT_TEST(CallerAccessWithoutExtraSidsControl) {
+        TSetup setup(/* enableExtraSidsControl */ false);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT(setup.AccessService.Batches.empty());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer viewer", "/viewer/json/tenantinfo"), HTTP_OK);
+    }
+
+    Y_UNIT_TEST(EmptyMonitoringSIDsDoNotGrantViewerAccess) {
+        TSetup setup(/* enableExtraSidsControl */ true, /* configureMonitoring */ false);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT(setup.AccessService.Batches.empty());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(), HTTP_OK);
     }
 
     Y_UNIT_TEST(DatabasePermissions) {

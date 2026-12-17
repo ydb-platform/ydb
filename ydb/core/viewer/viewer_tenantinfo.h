@@ -6,11 +6,13 @@
 #include "viewer_bridge_storage.h"
 #include "viewer_request.h"
 #include "viewer_tabletinfo.h"
+#include "viewer_tenantinfo_access.h"
 #include "wb_aggregate.h"
 #include "wb_merge.h"
 #include <ydb/core/base/memory_stats.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h>
+#include <util/string/strip.h>
 
 namespace NKikimr::NViewer {
 
@@ -125,7 +127,35 @@ public:
         return TBase::MakeRequestSchemeShardDescribe(schemeShardId, path, options);
     }
 
+    void ReplyAccessDenied(TStringBuf status, TStringBuf reason) {
+        Error = reason;
+        auto response = HttpEvent->Get()->Request->CreateResponse(status, reason);
+        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(response)));
+        PassAway();
+    }
+
     void Bootstrap() override {
+        const auto& http = *HttpEvent->Get()->Request;
+        if (http.Method == "POST") {
+            const NHttp::THeaders headers(http.Headers);
+            auto authorization = headers.Get("Authorization");
+            if (authorization.empty()) {
+                return ReplyAccessDenied("401", "Unauthorized");
+            }
+            if (!authorization.SkipPrefix("Bearer ") || StripString(authorization).empty()
+                || HttpEvent->Get()->UserToken.empty() || !Viewer->CheckViewerAllowedSIDs(GetRequest())) {
+                return ReplyAccessDenied("403", "Forbidden");
+            }
+            // A batch can span several databases. Never redirect it to a single database.
+            Register(CreateTenantInfoAccessActor(HttpEvent, std::move(PostData), std::move(Span)));
+            return PassAway();
+        }
+        // Database also accepts tenant and path, but database-only callers must specify database explicitly.
+        if (AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer() && IsStrictDatabaseOnlyRequest()
+            && TCgiParameters(http.URL.After('?')).Get("database").empty()) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain",
+                TStringBuilder() << "`database` is required for " << http.GetURI()));
+        }
         if (NeedToRedirect()) {
             return;
         }

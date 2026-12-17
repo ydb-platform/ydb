@@ -19,19 +19,35 @@ namespace NKikimr {
 namespace NTabletFlatExecutor {
 
     struct TPrivateSeat final : public TSeat {
-    private:
-        struct TOffsetHash {
-            size_t operator()(TPageOffset offset) const noexcept {
-                return offset.IsPageIndex() ? offset.AsPageIndex() : THash<TPageOffset>{}(offset);
-            }
-        };
-
-        using TPinnedPages = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage, TOffsetHash>;
-
-    public:
         using TSeat::TSeat;
+        using TPinnedPageMap = THashMap<TPageOffset, TPrivatePageCache::TPinnedPage>;
 
-        THashMap<TLogoBlobID, TPinnedPages> Pinned;
+        TPinnedPageMap& GetPinnedCollection(const TLogoBlobID& id) {
+            if (!LastPinnedCollection || LastPinnedCollection->first != id) {
+                LastPinnedCollection = &*Pinned.try_emplace(id).first;
+            }
+            return LastPinnedCollection->second;
+        }
+
+        void ResetPinnedCollectionHint() noexcept {
+            LastPinnedCollection = nullptr;
+        }
+
+        void ClearPins() {
+            ResetPinnedCollectionHint();
+            Pinned.clear();
+        }
+
+        const auto& GetPinnedPages() const noexcept {
+            return Pinned;
+        }
+
+    private:
+        using TPinnedCollections = THashMap<TLogoBlobID, TPinnedPageMap>;
+
+        TPinnedCollections Pinned;
+        // THashMap keeps node addresses stable across rehashes
+        TPinnedCollections::value_type* LastPinnedCollection = nullptr;
     };
 
     struct TPrivatePageCacheAccess {
@@ -42,7 +58,9 @@ namespace NTabletFlatExecutor {
         TPrivatePageCacheAccess(TPrivatePageCache& cache, TSeat& seat)
             : Cache(cache)
             , Seat(seat)
-        {}
+        {
+            Seat.ResetPinnedCollectionHint();
+        }
 
         static TPageCollection* Locate(const NTable::TPartStore* partStore, NTable::ELargeObj lob, ui64 ref) {
             return CheckedCast<const NTable::TPrivatePartStore*>(partStore)->Locate(lob, ref);
@@ -62,29 +80,44 @@ namespace NTabletFlatExecutor {
         }
 
         template <class TEnv>
-        const TSharedData* TryGetPage(const NTable::TPageLocation& location, TPageCollection* pageCollection, TEnv& env)
+        const TSharedData* TryGetPage(
+            const NTable::TPageLocation& location, TPageCollection* pageCollection, TEnv& env)
         {
-            auto& pinnedCollection = Seat.Pinned[pageCollection->Id];
-            auto* pinnedPage = pinnedCollection.FindPtr(location.Offset);
-            if (pinnedPage) {
+            return TryGetPage(
+                location.Offset, pageCollection, env, [&]() -> const NTable::TPageLocation& {
+                    return location;
+                });
+        }
+
+        template <class TEnv, class TResolveLocation>
+        const TSharedData* TryGetPage(
+            NTable::TPageOffset offset,
+            TPageCollection* pageCollection,
+            TEnv& env,
+            TResolveLocation&& resolveLocation)
+        {
+            auto& pinnedCollection = Seat.GetPinnedCollection(pageCollection->Id);
+            TSeat::TPinnedPageMap::insert_ctx ctx;
+            auto pinnedPage = pinnedCollection.find(offset, ctx);
+            if (pinnedPage != pinnedCollection.end()) {
                 // pinned pages do not need to be counted again
-                return &pinnedPage->PinnedBody;
+                return &pinnedPage->second.PinnedBody;
             }
 
-            auto sharedBody = Cache.TryGetPage(location.Offset, pageCollection);
+            auto sharedBody = Cache.TryGetPage(offset, pageCollection);
 
             if (!sharedBody) {
-                env.ToLoadPage(location, pageCollection);
+                env.ToLoadPage(resolveLocation(), pageCollection);
                 return nullptr;
             }
 
             sharedBody.IncrementFrequency();
-            auto emplaced = pinnedCollection.emplace(location.Offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
-            Y_ENSURE(emplaced.second);
-            auto& pinnedBody = emplaced.first->second.PinnedBody;
+            pinnedPage = pinnedCollection.emplace_direct(
+                ctx, offset, TPrivatePageCache::TPinnedPage(std::move(sharedBody)));
+            auto& pinnedBody = pinnedPage->second.PinnedBody;
 
             env.Stats.NewlyPinnedPages++;
-            if (!pageCollection->IsStickyPage(location.Offset)) {
+            if (!pageCollection->IsStickyPage(offset)) {
                 env.Stats.NewlyPinnedBytes += pinnedBody.size();
             }
 
@@ -132,22 +165,36 @@ namespace NTabletFlatExecutor {
 
         const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override
         {
-            Y_ENSURE(!NTable::NPage::IsIndexPage(location.Type),
-                "Index page " << location << " is requested as a data page");
+            CheckPageKind(location, false);
 
             auto *partStore = CheckedCast<const NTable::TPartStore*>(part);
 
             return TryGetPage(location, Cache.GetPageCollection(partStore, part->DataSlot(groupId)));
         }
 
+        const TSharedData* TryGetPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            return TryGetPageById(
+                pageId, Cache.GetPageCollection(partStore, part->DataSlot(groupId)), false);
+        }
+
         const TSharedData* TryGetIndexPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override
         {
-            Y_ENSURE(location.Type == NTable::NPage::EPage::Undef || NTable::NPage::IsIndexPage(location.Type),
-                "Page " << location << " is requested as an index page");
+            CheckPageKind(location, true);
 
             auto *partStore = CheckedCast<const NTable::TPartStore*>(part);
 
             return TryGetPage(location, Cache.GetPageCollection(partStore, part->IndexSlot(groupId)));
+        }
+
+        const TSharedData* TryGetIndexPageById(
+            const TPart* part, TPageId pageId, TGroupId groupId) override
+        {
+            auto* partStore = CheckedCast<const NTable::TPartStore*>(part);
+            return TryGetPageById(
+                pageId, Cache.GetPageCollection(partStore, part->IndexSlot(groupId)), true);
         }
 
         void EnableReadMissingReferences() override {
@@ -167,6 +214,18 @@ namespace NTabletFlatExecutor {
     private:
         using THashSetOfLocation = THashSet<TPageLocation, NTable::NPage::TPageLocationByOffsetHash>;
 
+        static bool IsExpectedPageKind(NTable::NPage::EPage type, bool index) noexcept {
+            const bool isIndex = NTable::NPage::IsIndexPage(type);
+            return index ? isIndex || type == NTable::NPage::EPage::Undef : !isIndex;
+        }
+
+        static void CheckPageKind(const TPageLocation& location, bool index) {
+            Y_ENSURE(
+                IsExpectedPageKind(location.Type, index),
+                (index ? "Page " : "Index page ") << location
+                    << (index ? " is requested as an index page" : " is requested as a data page"));
+        }
+
         void ToLoadPage(const TPageLocation& location, TPageCollection *pageCollection) {
             auto res = ToLoad[Cache.GetCollectionId(pageCollection)].insert(location);
             if (res.second) {
@@ -181,6 +240,24 @@ namespace NTabletFlatExecutor {
         const TSharedData* TryGetPage(const TPageLocation& location, TPageCollection *pageCollection)
         {
             return Cache.TryGetPage(location, pageCollection, *this);
+        }
+
+        const TSharedData* TryGetPageById(
+            TPageId pageId, TPageCollection* pageCollection, bool index)
+        {
+            const auto [offset, type] =
+                pageCollection->PageCollection->GetPageOffsetAndType(pageId);
+            const auto* page = Cache.TryGetPage(offset, pageCollection, *this, [&] {
+                auto location =
+                    pageCollection->PageCollection->CompleteLocation(pageId, offset, type);
+                CheckPageKind(location, index);
+                return location;
+            });
+            Y_DEBUG_ABORT_UNLESS(
+                !page || IsExpectedPageKind(type, index),
+                "Page %u has type %u and was requested as %s page", pageId,
+                static_cast<unsigned>(type), index ? "an index" : "a data");
+            return page;
         }
 
     public:

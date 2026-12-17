@@ -5,6 +5,8 @@
 
 #include <util/generic/vector.h>
 
+#include <utility>
+
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -19,11 +21,6 @@ namespace NPageCollection {
         bool IndexCollectionSticky = false;
 
         bool operator==(const TBtreeSeed&) const = default;
-    };
-
-    enum class EPageAddressing : ui16 {
-        ByteOffset,
-        PageIndex,
     };
 
     class IPageCollection : public TAtomicRefCount<IPageCollection> {
@@ -51,9 +48,20 @@ namespace NPageCollection {
         }
         virtual NTable::NPage::TPageLocation GetLocation(ui32 pageId) const = 0;
 
-        virtual EPageAddressing GetPageAddressing() const noexcept {
-            return EPageAddressing::ByteOffset;
+        virtual std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const
+        {
+            const auto location = GetLocation(pageId);
+            return { location.Offset, location.Type };
         }
+
+        // Offset and type must come from GetPageOffsetAndType for this collection and pageId
+        virtual NTable::NPage::TPageLocation CompleteLocation(
+            ui32 pageId, NTable::NPage::TPageOffset, NTable::NPage::EPage) const
+        {
+            return GetLocation(pageId);
+        }
+
         /// Returns true when the collection carries both BTreeIndex and BTreeIndexV2 pages
         virtual bool SkipBTreeIndexV1Shadow() const noexcept { return false; }
         virtual void SetSkipBTreeIndexV1Shadow(bool) const noexcept { }

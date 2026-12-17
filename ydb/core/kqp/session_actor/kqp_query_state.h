@@ -178,6 +178,7 @@ public:
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
+    TQueryCacheEntryToken PublishedEntry;
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;

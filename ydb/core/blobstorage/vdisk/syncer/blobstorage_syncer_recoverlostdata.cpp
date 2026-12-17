@@ -4,7 +4,7 @@
 #include "blobstorage_syncer_data.h"
 #include "syncer_job_actor.h"
 #include "syncer_job_task.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_osiris.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
@@ -79,12 +79,6 @@ namespace NKikimr {
             Become(&TThis::FullSyncStateFunc);
         }
 
-        bool HasQuorum(const TBlobStorageGroupInfo::TGroupVDisks& disks) const {
-            return GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                ? TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(*GInfo, disks)
-                : GInfo->GetQuorumChecker().CheckQuorumForGroup(disks);
-        }
-
         void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {
             auto it = Proxies.find(ev->Sender);
             if (Phase == EPhase::Cancelling || it == Proxies.end()) {
@@ -95,7 +89,7 @@ namespace NKikimr {
                 return;
             }
             Baselines |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), it->second);
-            if (HasQuorum(Baselines)) {
+            if (GInfo->CheckQuorumForConfiguredGroup(Baselines)) {
                 // These baselines are already in Hull. Later peers can finish replay independently.
                 Phase = EPhase::Replaying;
                 for (const auto& [proxy, disk] : Proxies) {
@@ -145,7 +139,7 @@ namespace NKikimr {
             }
             peer.Tail = msg.Tail;
             Committed |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), msg.VDiskId);
-            if (HasQuorum(Committed)) {
+            if (GInfo->CheckQuorumForConfiguredGroup(Committed)) {
                 CancelOutstandingJobs(ctx);
             }
         }

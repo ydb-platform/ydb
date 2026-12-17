@@ -3,7 +3,6 @@
 #include "plain_read_data.h"
 #include "source.h"
 
-#include <ydb/core/formats/arrow/accessor/sub_columns/accessor.h>
 #include <ydb/core/tx/columnshard/blobs_reader/actor.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
@@ -365,67 +364,6 @@ TConclusion<NArrow::TColumnFilter> TPortionDataSource::DoCheckIndex(
 void TPortionDataSource::DoAbort() {
 }
 
-TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoStartFetchHeader(
-    const NArrow::NSSA::TProcessorContext& context, const TFetchHeaderContext& fetchContext) {
-    YDB_LOG_DEBUG("",
-        {"sourceIdx", GetSourceIdx()});
-    if (context.GetResources().GetAccessorOptional(fetchContext.GetColumnId())) {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-    std::shared_ptr<NCommon::IKernelFetchLogic> fetcher;
-    const ui32 columnId = fetchContext.GetColumnId();
-    auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
-    if (GetPortionAccessor().GetColumnChunksPointers(columnId).size() &&
-        GetSourceSchema()->GetColumnLoaderVerified(columnId)->GetAccessorConstructor()->GetType() ==
-            NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
-        return std::make_shared<NCommon::TSubColumnsFetchLogic>(columnId, source, std::vector<TString>());
-    } else {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-}
-
-TConclusion<NArrow::TColumnFilter> TPortionDataSource::DoCheckHeader(
-    const NArrow::NSSA::TProcessorContext& context, const TCheckHeaderContext& fetchContext) {
-    auto result = NArrow::TColumnFilter::BuildAllowFilter();
-    auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
-    {
-        if (auto fetcher = MutableStageData().ExtractFetcherOptional(fetchContext.GetColumnId())) {
-            NCommon::TFetchingResultContext fetchContext(context.MutableResources(), *GetStageData().GetIndexes(), source);
-            auto conclusion = fetcher->OnDataCollected(fetchContext);
-            if (conclusion.IsFail()) {
-                return conclusion;
-            }
-        } else {
-            NYDBTest::TControllers::GetColumnShardController()->OnHeaderSelectProcessed({});
-            return result;
-        }
-    }
-
-    auto acc = context.GetResources().GetAccessorVerified(fetchContext.GetColumnId());
-    NArrow::NAccessor::IChunkedArray::VisitDataOwners<bool>(acc, [&](const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& arrData) {
-        bool isAllowed = false;
-        if (arrData->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsPartialArray) {
-            const auto* data = static_cast<const NArrow::NAccessor::TSubColumnsPartialArray*>(arrData.get());
-            isAllowed = data->GetHeader().HasSubColumn(fetchContext.GetSubColumnName().GetValue());
-        } else if (arrData->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
-            const auto* data = static_cast<const NArrow::NAccessor::TSubColumnsArray*>(arrData.get());
-            isAllowed = data->HasSubColumn(fetchContext.GetSubColumnName().GetValue());
-        } else {
-            YDB_LOG_VERIFY(false);
-        }
-        result.Add(isAllowed, arrData->GetRecordsCount());
-        NYDBTest::TControllers::GetColumnShardController()->OnHeaderSelectProcessed(isAllowed);
-        if (isAllowed) {
-            GetContext()->GetCommonContext()->GetCounters().OnAcceptedByHeader(source.GetRecordsCount());
-        } else {
-            GetContext()->GetCommonContext()->GetCounters().OnDeniedByHeader(source.GetRecordsCount());
-        }
-
-        return false;
-    });
-    return result;
-}
-
 TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoStartFetchData(
     const NArrow::NSSA::TProcessorContext& context, const TDataAddress& addr) {
     YDB_LOG_DEBUG("",
@@ -541,7 +479,7 @@ TPortionDataSource::TPortionDataSource(const ui32 sourceIdx, const std::shared_p
 
 TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
     const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,
-    const THashMap<ui32, IDataSource::TFetchHeaderContext>& /*headers*/, const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
+    const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
     class TEntitySize {
     private:
         YDB_READONLY(ui64, BlobsSize, 0);

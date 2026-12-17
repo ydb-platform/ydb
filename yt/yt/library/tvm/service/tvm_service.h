@@ -48,10 +48,22 @@ DEFINE_REFCOUNTED_TYPE(IDynamicTvmService)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Creates a local service, or returns null if config is not provided.
+ITvmServicePtr TryCreateTvmService(
+    TTvmServiceConfigPtr config,
+    NProfiling::TProfiler profiler = {});
+
+//! Creates a local service; throws if config is not provided.
 ITvmServicePtr CreateTvmService(
     TTvmServiceConfigPtr config,
     NProfiling::TProfiler profiler = {});
 
+//! Creates a local dynamic service, or returns null if config is not provided.
+IDynamicTvmServicePtr TryCreateDynamicTvmService(
+    TTvmServiceConfigPtr config,
+    NProfiling::TProfiler profiler = {});
+
+//! Creates a local dynamic service; throws if config is not provided.
 IDynamicTvmServicePtr CreateDynamicTvmService(
     TTvmServiceConfigPtr config,
     NProfiling::TProfiler profiler = {});

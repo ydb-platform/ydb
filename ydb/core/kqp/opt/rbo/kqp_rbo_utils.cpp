@@ -1,10 +1,20 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
+#include "copy_logical_subtree.h"
 
 namespace NKikimr {
 namespace NKqp {
 
 using namespace NYql;
+
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props) {
+    root.PlanProps = std::move(props);
+    for (const auto& item : IterateSubtreeWithSubplans(&root, root.PlanProps)) {
+        item.Current->BindExpressionPlanProps(&root.PlanProps);
+    }
+    root.RecomputeOutputIUsSubtree();
+    root.ComputeParents();
+}
 
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props) {
     return expr.GetRawInputIUs().HasAny(props.Subplans.Bindings());
@@ -112,6 +122,11 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
 
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx) {
     return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
+}
+
+bool CanEvaluateRowReadLimit(const TExpression& limit) {
+    // The source evaluates the count independently of the final limit, before any rows are available.
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
 }
 
 bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {

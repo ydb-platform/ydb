@@ -82,7 +82,9 @@ class TController::TTxAlterReplication: public TTxBase {
     THolder<TEvController::TEvAlterReplicationResult> Result;
     TReplication::TPtr Replication;
     bool ResetFailedSchemaBarriers = false;
+    bool ChecksumsAborted = false;
     TVector<std::pair<ui64, ui64>> AlterersToStop;
+    TVector<std::pair<ui64, ui64>> FailedTargets;
     THashSet<TWorkerId> BarrierWorkersToRestart;
     bool RetriedRemovals = false;
 
@@ -243,6 +245,7 @@ class TController::TTxAlterReplication: public TTxBase {
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(*error);
             Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, target->GetId());
             db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
@@ -309,6 +312,9 @@ public:
         if (alter && Replication->GetState() == TReplication::EState::Error) {
             Replication->SetState(TReplication::EState::Ready);
             ResetFailedSchemaBarriers = true;
+            EraseNodesIf(Self->TargetsWithStoppedIndexedTable, [rid = Replication->GetId()](const auto& key) {
+                return key.first == rid;
+            });
             if (desiredState == TReplication::EState::Error) {
                 desiredState = TReplication::EState::Ready;
             }
@@ -337,6 +343,9 @@ public:
             Replication->SetLocation(record.GetLocation());
         }
 
+        if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {
+            ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
+        }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
         }
@@ -463,6 +472,10 @@ public:
             Self->StopSchemaChangeDstAlter(key, ctx);
         }
 
+        for (const auto& key : FailedTargets) {
+            Self->StopIndexedTableWorkers(key);
+        }
+
         if (Result) {
             ctx.Send(Ev->Sender, Result.Release(), 0, Ev->Cookie);
         }
@@ -471,6 +484,9 @@ public:
             Replication->Progress(ctx);
         }
 
+        if (ChecksumsAborted) {
+            Self->RunTxChecksum(ctx);
+        }
         Self->RunTxIndexBuild(ctx);
 
         for (const auto& id : BarrierWorkersToRestart) {

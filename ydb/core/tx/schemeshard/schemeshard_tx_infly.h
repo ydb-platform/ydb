@@ -10,6 +10,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/message_seqno.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include "schemeshard_identificators.h"  // for TStepId, TTxId, TShardIdx
 #include "schemeshard_path_db_ref.h"  // for TPathDbRef
@@ -47,14 +48,21 @@ struct TTxState {
         TString Error;
         ui64 BytesProcessed = 0;
         ui64 RowsProcessed = 0;
+        TString DataDigest;
 
         TShardStatus() = default;
 
-        explicit TShardStatus(bool success, const TString& error, ui64 bytes, ui64 rows)
+        explicit TShardStatus(
+                bool success,
+                TString error,
+                ui64 bytes,
+                ui64 rows,
+                TString dataDigest = {})
             : Success(success)
-            , Error(error)
+            , Error(std::move(error))
             , BytesProcessed(bytes)
             , RowsProcessed(rows)
+            , DataDigest(std::move(dataDigest))
         {
         }
 
@@ -62,6 +70,10 @@ struct TTxState {
             : TShardStatus(false, error, 0, 0)
         {
         }
+
+        NYql::NDigest::TState GetValidatedDataDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     using ETxType = NKikimr::NSchemeShard::ETxType;

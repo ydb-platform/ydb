@@ -3,12 +3,16 @@
 #include <ydb/core/protos/replication.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/charset/utf8.h>
+#include <util/generic/size_literals.h>
 
 namespace NKikimr::NReplication::NController {
 
 namespace {
 
 const TString CreateT = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));";
+const TString CreateIndexedT = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), "
+    "INDEX by_value GLOBAL SYNC ON (value));";
 const TString CreateLate = "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));";
 
 void SetState(TSchemaSyncEnv& env, const TString& state) {
@@ -111,6 +115,23 @@ ui64 TargetId(TSchemaSyncEnv& env, const TString& srcPath) {
     }
     UNIT_FAIL("no target for " << srcPath << ": " << desc.ShortDebugString());
     return 0;
+}
+
+TWorkerId WaitReplicatingIndexWorker(TSchemaSyncEnv& env) {
+    env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+    env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+    env.WaitFor([&] {
+        const auto rows = env.Read(env.Destination, "/Root/dst/t/by_value/indexImplTable");
+        return rows == R"([[["a"];[1u]]])" || rows == R"([[[1u];["a"]]])";
+    }, "index replicated");
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetDstPath() == "/Root/dst/t/by_value/indexImplTable") {
+            return TWorkerId(env.GetReplicationId(), target.GetId(), 0);
+        }
+    }
+    UNIT_FAIL("no index table target: " << desc.ShortDebugString());
+    return TWorkerId(0, 0, 0);
 }
 
 }
@@ -252,8 +273,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         StartBarrierOnT(env);
         // Only the hold requests a round now, and its recheck comes 5s later.
+        const auto since = TInstant::Now();
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
+        env.WaitRound(since);
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
@@ -266,8 +288,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     Y_UNIT_TEST(DoneFailsHeldTarget) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        const auto since = TInstant::Now();
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
+        env.WaitRound(since);
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
@@ -278,12 +301,29 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         WaitTargetError(env);
     }
 
+    Y_UNIT_TEST(ShouldStopIndexWorkerWhenRoundConfirmsHeldTableError) {
+        // given
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateIndexedT});
+        const auto index = WaitReplicatingIndexWorker(env);
+        const auto table = env.Source.GetDescription("/Root/src/t").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+
+        // when
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t` DROP CHANGEFEED `"
+            << table.GetCdcStreams(0).GetName() << "`;");
+
+        // then
+        env.WaitFor([&] { return env.WasWorkerStopped(index); }, "index worker stopped");
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetState().GetError().ShortDebugString(), "Error in target");
+    }
+
     // A hold survives a restart that comes before DONE; PAUSE keeps rounds from deciding it meanwhile.
     Y_UNIT_TEST(DoneFailsHeldTargetAcrossReboot) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        const auto since = TInstant::Now();
         env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
-        env.WaitRound();
+        env.WaitRound(since);
 
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
@@ -292,6 +332,53 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.RebootController();
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         WaitTargetError(env);
+    }
+
+    // A held worker error is shown on its target as a warning, also after a reboot reloads it.
+    Y_UNIT_TEST(DescribeShowsHeldWorkerError) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "target");
+        const auto since = TInstant::Now();
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
+        env.WaitRound(since);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
+        env.WaitFor([&] { return MissingCount(env) == 1; }, "worker error held and one round without t");
+        SetState(env, "STATE = 'PAUSED'"); // no round decides the hold meanwhile
+
+        const auto check = [&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+            const auto& target = desc.GetTargets(0);
+            UNIT_ASSERT_VALUES_EQUAL(target.GetSrcPath(), "/Root/src/t");
+            UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+            UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "Worker stopped, waiting for a schema sync round: ");
+            UNIT_ASSERT_GT(target.GetIssues(0).message().size(), TStringBuf("Worker stopped, waiting for a schema sync round: ").size());
+        };
+        check();
+        env.RebootController();
+        check();
+
+        // The warning is capped like any target issue, without splitting a multibyte character.
+        const TStringBuf prefix = "Worker stopped, waiting for a schema sync round: ";
+        const TString held = TString(2_KB - 4 - prefix.size(), 'x') + "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC";
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '1))))
+            (return (AsList (UpdateRow 'Targets key '('('HeldError (Utf8 '"%s"))))))
+        ))", env.GetReplicationId(), held.c_str()));
+        env.RebootController();
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetTargets(0).IssuesSize(), 1);
+        const TString message = desc.GetTargets(0).GetIssues(0).message();
+        UNIT_ASSERT_LE(message.size(), 2_KB);
+        UNIT_ASSERT_GT(message.size(), 2_KB - 4);
+        UNIT_ASSERT_C(IsUtf(message), message);
+        UNIT_ASSERT(message.StartsWith("Worker stopped, waiting for a schema sync round: x"));
+        UNIT_ASSERT(message.EndsWith("x..."));
     }
 
     // A worker error while DONE waits for another table's barrier is not overwritten when the barrier completes.

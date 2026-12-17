@@ -1100,13 +1100,9 @@ namespace NActors {
                 request.SetRequestXxhash(true);
                 request.SetRequestXdcShuffle(true);
                 request.SetRequestAllowDisablingPayloadChecksums(true);
-                // v2 session is incompatible with encryption and needs the io_uring data plane; only
-                // request it when encryption is disabled locally and the v2 engine is running here. The
-                // engine is absent when Settings.V2.Threads is zero or io_uring is unavailable, so testing
+                // The engine is absent when Settings.V2.Threads is zero or io_uring is unavailable, so testing
                 // it covers both; Enable is re-read on every handshake and may have changed since startup.
-                const bool requestSessionV2 = Common->Settings.V2.Enable &&
-                    Common->Settings.EncryptionMode == EEncryptionMode::DISABLED &&
-                    Common->UringEngineV2;
+                const bool requestSessionV2 = Common->Settings.V2.Enable && Common->UringEngineV2;
                 request.SetRequestSessionV2(requestSessionV2);
                 // compression is a v2-only feature; the reply is checked against exactly what is offered here
                 const bool offerCompressionZstd = requestSessionV2 && IsCompressionZstdEnabled(*Common) &&
@@ -1216,6 +1212,11 @@ namespace NActors {
                 Params.UseXdcShuffle = success.GetUseXdcShuffle();
                 Params.AllowDisablingPayloadChecksums = success.GetAllowDisablingPayloadChecksums();
                 Params.UseSessionV2 = success.GetUseSessionV2();
+                if (Params.UseSessionV2 && !requestSessionV2) {
+                    generateError("peer selected v2 session, which was not requested");
+                } else if (Params.UseSessionV2 && Params.AuthOnly) {
+                    generateError("peer selected v2 session with TLS auth-only mode");
+                }
                 // an absent selection (older or unconfigured peer) means a plain session
                 if (success.HasCompressionSelection()) {
                     const auto& selection = success.GetCompressionSelection();
@@ -1521,10 +1522,9 @@ namespace NActors {
                 Params.UseXdcShuffle = request.GetRequestXdcShuffle();
                 Params.UseKernelLiveness = MainChannel.IsKernelLivenessReady();
                 Params.AllowDisablingPayloadChecksums = request.GetRequestAllowDisablingPayloadChecksums();
-                // v2 session is used only when both peers enabled it, encryption is not in effect, and
-                // this side has the v2 engine running (see the outgoing side above)
+                // TLS auth-only sessions use the v1 data plane after the secure socket is detached.
                 Params.UseSessionV2 = request.GetRequestSessionV2() &&
-                    Common->Settings.V2.Enable && !Params.Encryption &&
+                    Common->Settings.V2.Enable && !Params.AuthOnly &&
                     Common->UringEngineV2;
                 // compression, too, needs both peers to opt in, and each of them applies its own location policy
                 if (Params.UseSessionV2 && request.HasCompressionOffer() && IsCompressionZstdEnabled(*Common)) {

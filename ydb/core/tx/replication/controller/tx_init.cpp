@@ -149,6 +149,13 @@ class TController::TTxInit: public TTxBase {
             object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
             StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
                 .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+            object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
+            object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();
+            object.RetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryAfter>());
+            object.RetryDelay = TDuration::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryDelay>());
+            object.RemovalRetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryAfter>());
+            object.RemovalRetryDelay = TDuration::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryDelay>());
+            object.RemovalAttemptDelayed = rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalAttemptDelayed>();
             replication->GetSchemaSync().Objects[object.Id] = std::move(object);
 
             if (!rowset.Next()) {
@@ -209,6 +216,10 @@ class TController::TTxInit: public TTxBase {
                 : dstState);
             target->SetDstPathId(dstPathId);
             target->SetIssue(issue);
+            TVector<TString> notReplicatedIndexes;
+            StringSplitter(rowset.GetValueOrDefault<Schema::Targets::NotReplicatedIndexes>(TString()))
+                .Split('/').SkipEmpty().Collect(&notReplicatedIndexes);
+            target->SetNotReplicatedIndexes(notReplicatedIndexes);
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);
@@ -241,6 +252,21 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        return true;
+    }
+
+    bool ApplySchemaObjectNotReplicatedIndexes() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
+                if (target && target->GetKind() == TReplication::ETargetKind::Table) {
+                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                }
+            }
+        }
         return true;
     }
 
@@ -449,6 +475,35 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool LoadChecksumResults(NIceDb::TNiceDb& db) {
+        using T = Schema::ChecksumResults;
+        auto rows = db.Table<T>().Select();
+        if (!rows.IsReady()) {
+            return false;
+        }
+
+        while (!rows.EndOfSet()) {
+            const auto key = std::make_pair(rows.GetValue<T::ReplicationId>(), rows.GetValue<T::TargetId>());
+            const TRowVersion version(rows.GetValue<T::SourceStep>(), rows.GetValue<T::SourceTxId>());
+            auto& checksums = Self->ChecksumStates[key];
+            if (rows.HaveValue<T::ReplicaChecksumTable>()) {
+                checksums.RestoreCheck(version, rows.GetValue<T::ReplicaChecksumTable>());
+            }
+            if (rows.HaveValue<T::Result>()) {
+                checksums.RestoreResult(version, rows.GetValue<T::Result>());
+            }
+            if (!rows.Next()) {
+                return false;
+            }
+        }
+
+        for (auto& [key, checksums] : Self->ChecksumStates) {
+            checksums.PruneResults(key, db);
+        }
+
+        return true;
+    }
+
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
         return LoadSysParams(db)
@@ -456,6 +511,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)
             && LoadTargets(db)
+            && ApplySchemaObjectNotReplicatedIndexes()
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)
@@ -463,6 +519,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)
+            && LoadChecksumResults(db)
             && ForgetTransitionsOfLoadedWorkers(db)
             && MarkCatalogTargetsLate();
     }
@@ -494,11 +551,6 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
-    inline bool Load(NTable::TDatabase& toughDb) {
-        NIceDb::TNiceDb db(toughDb);
-        return Load(db);
-    }
-
 public:
     explicit TTxInit(TSelf* self)
         : TTxBase("TxInit", self)
@@ -512,7 +564,9 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Execute");
-        return Load(txc.DB);
+
+        NIceDb::TNiceDb db(txc.DB);
+        return Load(db);
     }
 
     void Complete(const TActorContext& ctx) override {

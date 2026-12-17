@@ -41,6 +41,8 @@ struct TConvertToBridgeSettings: public TOperationRequestSettings<TConvertToBrid
     FLUENT_SETTING_DEFAULT(bool, SkipStoragePoolConversion, false);
 };
 
+struct TSetBackupCredentialsSettings : public TOperationRequestSettings<TSetBackupCredentialsSettings> {};
+
 struct TAddPileSettings: public TOperationRequestSettings<TAddPileSettings> {};
 
 struct TRemovePileSettings: public TOperationRequestSettings<TRemovePileSettings> {};
@@ -515,6 +517,9 @@ public:
     // Convert a running non-bridged cluster into a bridged one with a single pile. All nodes must already run with
     // a single-pile bridge config.
     TAsyncStatus ConvertToBridge(const TConvertToBridgeSettings& settings = {});
+
+    TAsyncStatus SetBackupCredentials(const std::string& pileName, const std::string& accessKey,
+        const std::string& secretKey, const TSetBackupCredentialsSettings& settings = {});
 
     // Add an INACTIVE pile, listed in the bridge config with its hosts, to the cluster. Completes when every storage
     // group has got its part in the pile; the pile is DISCONNECTED then and may be rejoined.

@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
+#include <ydb/core/kqp/runtime/kqp_write_actor_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/common_helper.h>
@@ -15,6 +16,8 @@
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/base/tablet_pipecache.h>
+
+#include <util/generic/scope.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -452,6 +455,102 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
         UNIT_ASSERT(tx);
         auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+    }
+
+    void CheckOverloadWithoutSubscriptionDuringFlush(bool writeSeqNum, bool exhaustRetries) {
+        const auto previousWriteSettings = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER { SetWriteActorSettings(previousWriteSettings); };
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        settings.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(writeSeqNum);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE Items (Key Uint32 NOT NULL, PRIMARY KEY (Key))",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        if (exhaustRetries) {
+            // Exercise a same-shard resolve and exhaust the budget on the very next write.
+            auto limits = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+            limits->MaxWriteAttempts = 1;
+            limits->MaxRetryResolvesPerShard = 1;
+            SetWriteActorSettings(limits);
+        }
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        using TEvWrite = NEvents::TDataEvents::TEvWrite;
+        // The waits also depend on the SDK thread delivering the request or completing its future.
+        runtime.SetFastSimulatedTime(false);
+        TBlockEvents<TEvPipeCache::TEvForward> writes(runtime, [](const auto& ev) {
+            const auto* write = dynamic_cast<const TEvWrite*>(ev->Get()->Ev.Get());
+            return write && write->Record.OperationsSize() > 0;
+        });
+        const auto reject = [&](const TEvPipeCache::TEvForward::TPtr& write, const TString& issue) {
+            const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
+            auto rejection = NEvents::TDataEvents::TEvWriteResult::BuildError(write->Get()->TabletId, record.GetTxId(),
+                NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, issue);
+            runtime.Send(new IEventHandle(write->Sender, write->GetRecipientRewrite(), rejection.release(), 0, write->Cookie));
+        };
+        auto future = kikimr.RunInThreadPool([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (7u)",
+                TTxControl::BeginTx(TTxSettings::ReadCommittedRW())).ExtractValueSync();
+        });
+        runtime.WaitFor("first uncommitted write", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1u);
+        auto first = std::move(writes.front());
+        writes.pop_front();
+        const auto& record = static_cast<const TEvWrite&>(*first->Get()->Ev).Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetOperations(0).HasWriteSeqNum(), writeSeqNum);
+        const TString firstIssue = "MaxTxInFly was exceeded";
+        const TString retryIssue = "MaxTxInFly was exceeded on retry";
+        reject(first, firstIssue);
+
+        runtime.WaitFor("retry or flush error", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(writes.size(), writeSeqNum ? 1u : 0u);
+        if (writeSeqNum) {
+            const auto& retry = writes.front();
+            UNIT_ASSERT_VALUES_EQUAL(retry->Get()->TabletId, first->Get()->TabletId);
+            const auto& retried = static_cast<const TEvWrite&>(*retry->Get()->Ev).Record;
+            UNIT_ASSERT_VALUES_EQUAL(retried.OperationsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(retried.GetOperations(0).GetWriteSeqNum().SerializeAsString(),
+                record.GetOperations(0).GetWriteSeqNum().SerializeAsString());
+            if (exhaustRetries) {
+                reject(retry, retryIssue);
+                writes.pop_front();
+                runtime.WaitFor("overload after retry budget exhaustion", [&] {
+                    return !writes.empty() || future.IsReady();
+                }, TDuration::Seconds(30));
+                UNIT_ASSERT(writes.empty());
+            }
+        }
+        writes.Stop().Unblock();
+        auto result = runtime.WaitFuture(future);
+        if (!writeSeqNum || exhaustRetries) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), exhaustRetries ? retryIssue : firstIssue);
+            return;
+        }
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        auto tx = result.GetTransaction();
+        UNIT_ASSERT(tx);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT Key FROM Items", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[7u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST_TWIN(OverloadWithoutSubscriptionDuringFlush, WriteSeqNum) {
+        CheckOverloadWithoutSubscriptionDuringFlush(WriteSeqNum, /*exhaustRetries=*/false);
+    }
+
+    Y_UNIT_TEST(OverloadWithoutSubscriptionExhaustsRetryBudgetDuringFlush) {
+        CheckOverloadWithoutSubscriptionDuringFlush(/*writeSeqNum=*/true, /*exhaustRetries=*/true);
     }
 
     Y_UNIT_TEST(CancelReadAfterWrite) {

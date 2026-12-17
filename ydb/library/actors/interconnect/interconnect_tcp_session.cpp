@@ -211,7 +211,7 @@ namespace NActors {
             OutOfBandStream = NInterconnect::TOutgoingStream(Proxy->Common->RdmaMemPool);
         }
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
-        Proxy->Metrics->SetConnected(0);
+        Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V1);
         DirectSession = std::make_shared<TDirectSessionV1>(TActivationContext::ActorSystem(), SelfId(), Proxy->PeerNodeId);
         ReceiveContext->DirectSession = DirectSession;
         auto destroyCallback = [as = TActivationContext::ActorSystem(), id = Proxy->Common->DestructorId](THolder<IEventBase> event) {
@@ -636,7 +636,7 @@ namespace NActors {
 
         LostConnectionWatchdog.Disarm();
         Proxy->Metrics->SetPeerScopeId(Params.PeerScopeId);
-        Proxy->Metrics->SetConnected(1);
+        Proxy->Metrics->SetConnected(1, EInterconnectSessionVersion::V1);
         YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NActorsServices::INTERCONNECT_STATUS, "Connected",
             {"logPrefix", LogPrefix},
             {"peerNodeId", Proxy->PeerNodeId});
@@ -945,7 +945,7 @@ namespace NActors {
             Proxy->Metrics->IncDisconnections();
             CloseOnIdleWatchdog.Disarm();
             LostConnectionWatchdog.Rearm(SelfId());
-            Proxy->Metrics->SetConnected(0);
+            Proxy->Metrics->SetConnected(0, EInterconnectSessionVersion::V1);
             Proxy->RegisterDisconnect();
             SetOutputStuckFlag(false);
             YDB_LOG_INFO_CTX_COMP(*TlsActivationContext, NActorsServices::INTERCONNECT_STATUS, "Disconnected",

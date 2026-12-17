@@ -14,6 +14,7 @@
 #include <ydb/core/testlib/tenant_runtime.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
@@ -1003,6 +1004,55 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         const auto readWrite = env.SetDataReadOnly(false);
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(readWrite.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 20);").IsSuccess());
+    }
+
+    Y_UNIT_TEST(WritesStayBlockedAfterFailedRemovalAndConsoleRestart) {
+        TEnv env;
+        env.CreateTable();
+        {
+            ui32 failedRemovals = 0;
+            auto failure = env.Runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+                const auto& scheme = ev->Get()->Record.GetTransaction().GetModifyScheme();
+                const auto type = scheme.GetOperationType();
+                if ((type != NKikimrSchemeOp::ESchemeOpForceDropSubDomain
+                     && type != NKikimrSchemeOp::ESchemeOpForceDropExtSubDomain)
+                    || scheme.GetWorkingDir() + "/" + scheme.GetDrop().GetName() != Database)
+                {
+                    return;
+                }
+                ++failedRemovals;
+                auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(NTxProxy::TResultStatus::ExecError);
+                response->Record.SetSchemeShardStatus(NKikimrScheme::StatusPreconditionFailed);
+                response->Record.SetSchemeShardReason("Injected subdomain removal failure");
+                env.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                ev.Reset();
+            });
+            auto request = MakeHolder<TEvConsole::TEvRemoveTenantRequest>();
+            request->Record.MutableRequest()->set_path(Database);
+            env.Runtime.SendToPipe(MakeConsoleID(), env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = env.Runtime.GrabEdgeEventRethrow<TEvConsole::TEvRemoveTenantResponse>(env.Sender, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            const auto& removal = response->Get()->Record.GetResponse().operation();
+            UNIT_ASSERT_C(!removal.id().empty(), removal.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(env.Wait(removal.id()).status(), Ydb::StatusIds::GENERIC_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(failedRemovals, 1);
+        }
+
+        const auto beforeFreeze = env.Write("UPSERT INTO `Table` (key, value) VALUES (2, 10);");
+        UNIT_ASSERT_C(beforeFreeze.IsSuccess(), beforeFreeze.GetIssues().ToString());
+        const auto readOnly = env.SetDataReadOnly(true, TOperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL_C(readOnly.status(), Ydb::StatusIds::SUCCESS, readOnly.ShortDebugString());
+        RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+        const auto recovered = env.Get(readOnly.id());
+        UNIT_ASSERT(recovered.ready());
+        UNIT_ASSERT_VALUES_EQUAL_C(recovered.status(), Ydb::StatusIds::SUCCESS, recovered.ShortDebugString());
+        const TString writeSql = "UPSERT INTO `Table` (key, value) VALUES (2, 20);";
+        UNIT_ASSERT(!env.Write(writeSql).IsSuccess());
+
+        const auto readWrite = env.SetDataReadOnly(false, TOperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL_C(readWrite.status(), Ydb::StatusIds::SUCCESS, readWrite.ShortDebugString());
+        const auto afterThaw = env.Write(writeSql);
+        UNIT_ASSERT_C(afterThaw.IsSuccess(), afterThaw.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(InitialScanFinalizationMustComplete) {

@@ -3,6 +3,7 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
 from library.python import resource
 import ydb
@@ -27,7 +28,7 @@ class StartFromOffsetsEventHandler(ydb.TopicReaderEvents.EventHandler):
 class YdbTopicWorkload(WorkloadBase):
     def __init__(self, endpoint, database, duration, consumers, producers, tables_prefix, *, limit_memory_usage=False, config=None,
                  chunk_index=None, chunk_size=None):
-        super().__init__(None, tables_prefix, 'topic', None)
+        super().__init__(None, tables_prefix, 'topic', threading.Event())
         self.topic_directory = tables_prefix
         self.endpoint = endpoint
         self.database = database
@@ -90,7 +91,7 @@ class YdbTopicWorkload(WorkloadBase):
         self.cmd_run([*self._get_cli_common_args(), 'scheme', 'mkdir', self.topic_directory])
 
     def remove_directory(self):
-        self.cmd_run([*self._get_cli_common_args(), 'scheme', 'rmdir', self.topic_directory])
+        self.cmd_run([*self._get_cli_common_args(), 'scheme', 'rmdir', '--recursive', '--force', self.topic_directory])
 
     def _create_test_topic(self, topic_name, consumers=None, partitions=None,
                            partitions_per_tablet=None,

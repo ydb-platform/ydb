@@ -2,22 +2,24 @@
 
 namespace NKikimr::NKqp {
 
-bool TAddKeylessLeftJoinKeysRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+bool TAddKeylessJoinKeysRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
     if (input->Kind != EOperator::Join) {
         return false;
     }
     const auto& join = CastOperator<TOpJoin>(*input);
-    return join.JoinKind == "Left" && join.JoinKeys.Items().empty();
+    return join.JoinKeys.Items().empty() &&
+        (join.JoinKind == "Left" || join.JoinKind == "LeftSemi" || join.JoinKind == "LeftOnly" || join.JoinKind == "Full");
 }
 
-bool TAddKeylessLeftJoinKeysRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
+bool TAddKeylessJoinKeysRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
     if (!QuickMatch(input)) {
         return false;
     }
     const auto join = CastOperator<TOpJoin>(input);
 
-    // FIXME: Physical LEFT JOINs need equality keys. Use matching non-null constants until
-    // they support keyless joins directly, preserving left rows when the RHS is empty.
+    // FIXME: Physical outer/semi/only joins need equality keys. Use matching non-null
+    // constants until they support keyless joins directly. LEFT ONLY needs matching
+    // constants too: any RHS row satisfying the residual filters must exclude the LHS row.
     const auto leftKey = props.InfoUnitRegistry.AddGenerated("left_join_key");
     const auto rightKey = props.InfoUnitRegistry.AddGenerated("right_join_key");
     TMapIUs leftColumns, rightColumns;

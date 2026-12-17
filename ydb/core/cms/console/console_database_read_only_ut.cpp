@@ -1189,8 +1189,15 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
 
         // An expired key can start a fresh operation when no generation is specified.
         expiredRetry.clear_generation();
+        const auto thawRequests = env.ThawRequests;
+        env.FreezeStatus.reset();
         const auto reused = env.Alter(expiredRetry);
         UNIT_ASSERT(reused.id() != operations.front().id());
+        UNIT_ASSERT(!reused.ready());
+        // The fixture only reports FreezeProgress for GetFreeze() == true in this epoch.
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitProgress(reused.id(), env.FreezeProgress), env.FreezeProgress);
+        UNIT_ASSERT_VALUES_EQUAL(env.ThawRequests, thawRequests);
+        env.FreezeStatus = TStatus::SUCCESS;
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(reused.id()).status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
         UNIT_ASSERT_VALUES_EQUAL(env.Get(operations[2].id()).status(), Ydb::StatusIds::NOT_FOUND);

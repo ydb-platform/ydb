@@ -759,6 +759,7 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         env.Runtime.WaitFor("thaw subscribed and waiting for DataShard", [&] {
             return !thawId.empty() && !open.empty();
         }, TDuration::Seconds(30));
+        subscriptions.Remove();
         const auto cancelled = env.Runtime.WaitFuture(freezeWaiter, TDuration::Seconds(30)).operation();
         UNIT_ASSERT(cancelled.ready());
         UNIT_ASSERT_VALUES_EQUAL(cancelled.id(), freeze.id());
@@ -782,13 +783,20 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         });
         ack.Stop().Unblock();
         env.Runtime.WaitFor("CDC sender processed the late acknowledgement", [&] { return ackProcessed; }, TDuration::Seconds(30));
-        const auto write = env.Write(writeSql);
-        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(env.Get(freeze.id()).status(), Ydb::StatusIds::CANCELLED);
-        const auto completedThaw = env.Get(thawId);
-        UNIT_ASSERT(completedThaw.ready());
-        UNIT_ASSERT_VALUES_EQUAL(completedThaw.status(), Ydb::StatusIds::SUCCESS);
-        UNIT_ASSERT(!completedThaw.has_metadata());
+        for (const bool reboot : {false, true}) {
+            if (reboot) {
+                RebootTablet(env.Runtime, MakeConsoleID(), env.Sender);
+                const auto write = env.Write(writeSql);
+                UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+            }
+            const auto completedFreeze = env.Get(freeze.id());
+            UNIT_ASSERT(completedFreeze.ready());
+            UNIT_ASSERT_VALUES_EQUAL(completedFreeze.status(), Ydb::StatusIds::CANCELLED);
+            const auto completedThaw = env.Get(thawId);
+            UNIT_ASSERT(completedThaw.ready());
+            UNIT_ASSERT_VALUES_EQUAL(completedThaw.status(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(!completedThaw.has_metadata());
+        }
     }
 
     Y_UNIT_TEST(DistributedWriteSucceedsAfterThawRetry) {

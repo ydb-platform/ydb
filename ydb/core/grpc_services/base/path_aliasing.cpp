@@ -27,7 +27,7 @@ namespace NKikimr::NGRpcService {
         PathNormalizer_ = std::move(normalizer);
     }
 
-    TString IRequestCtxBaseMtSafe::NormalizePath(TStringBuf path, TStringBuf base) const {
+    TString IRequestCtxBaseMtSafe::NormalizePath(TStringBuf path, TStringBuf base, TString* logicalPath) const {
         TString resolved(path);
         const auto* appData = HasAppData() ? AppData() : nullptr;
         if (appData && appData->FeatureFlags.GetEnableRelativePaths() && !path.empty() && !path.StartsWith('/')) {
@@ -46,6 +46,9 @@ namespace NKikimr::NGRpcService {
             if (std::erase(parts, TString("."))) {
                 resolved = (resolved.StartsWith('/') ? "/" : "") + JoinPath(parts);
             }
+        }
+        if (logicalPath) {
+            *logicalPath = resolved;
         }
         return PathNormalizer_ ? PathNormalizer_->NormalizePath(resolved) : resolved;
     }

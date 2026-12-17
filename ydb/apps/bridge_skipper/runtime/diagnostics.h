@@ -34,21 +34,44 @@ public:
     const TString& CaptureLevel() const;
 
 private:
+    struct TSearchText {
+        explicit TSearchText(TString text);
+        bool Contains(const TSearchText& pattern) const;
+
+        TString Bytes;
+        std::optional<TString> Unicode;
+    };
+
+    struct TLogRow {
+        NJson::TJsonValue Value;
+        TSearchText Search;
+        TSearchText Pile;
+    };
+
+    static const NJson::TJsonValue& RowValue(const NJson::TJsonValue& row) {
+        return row;
+    }
+
+    static const NJson::TJsonValue& RowValue(const TLogRow& row) {
+        return row.Value;
+    }
+
+    template <class TRow, class TMatches>
     NJson::TJsonValue Read(
-        const std::deque<NJson::TJsonValue>& rows,
+        const std::deque<TRow>& rows,
         ui64 produced,
         TStringBuf after,
-        TStringBuf level,
-        TStringBuf search,
-        TStringBuf pile,
-        std::optional<size_t> tailLimit) const;
+        std::optional<size_t> tailLimit,
+        TMatches matches) const;
     TString BootId;
     TString Level;
     mutable std::mutex Mutex;
     ui64 NextHistory = 0;
     ui64 NextLog = 0;
     std::deque<NJson::TJsonValue> HistoryRows;
-    std::deque<NJson::TJsonValue> LogRows;
+    // Serializes log writers while they prepare search text outside Mutex.
+    std::mutex LogWriteMutex;
+    std::deque<TLogRow> LogRows;
     // A canonical report is retained once, until its last operation is evicted.
     using TImpactUses = std::map<TString, size_t>;
     struct TOperation {

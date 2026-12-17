@@ -1,0 +1,1 @@
+Added `ydb scheme cp` to copy a row table or, with `--recursive`, a directory of row tables. With `--best-effort`, unsupported entries are skipped, but a failed copy still stops the command. An incomplete copy returns a nonzero exit code.

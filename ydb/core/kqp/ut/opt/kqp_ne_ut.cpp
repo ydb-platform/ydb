@@ -4256,8 +4256,12 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(IndexAutochooserAndLimitPushdown, AutoSelectIndex) {
+    Y_UNIT_TEST_QUAD(IndexAutochooserAndLimitPushdown, AutoSelectIndex, NewRbo) {
         TKikimrSettings settings;
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -4277,8 +4281,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        NYdb::NTable::TExecDataQuerySettings querySettings;
-        querySettings.CollectQueryStats(ECollectQueryStatsMode::Full);
+        // The index orders the eleven matches by b, in the opposite order to the primary key.
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO `/Root/my_table` (id, a, b) VALUES
+                (1, "123", "k"), (2, "123", "j"), (3, "123", "i"), (4, "123", "h"),
+                (5, "123", "g"), (6, "123", "f"), (7, "123", "e"), (8, "123", "d"),
+                (9, "123", "c"), (10, "123", "b"), (11, "123", "a"), (12, "111", "a");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
 
         TString query = Sprintf(R"(
             SELECT * FROM `/Root/my_table` %s
@@ -4290,15 +4299,26 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         auto explainResult = session.ExplainDataQuery(query).GetValueSync();
 
         UNIT_ASSERT_VALUES_EQUAL_C(explainResult.GetStatus(), EStatus::SUCCESS, explainResult.GetIssues().ToString());
-        Cerr << explainResult.GetPlan() << Endl;
-        Cerr << explainResult.GetAst() << Endl;
+        UNIT_ASSERT_C(explainResult.GetAst().contains("'\"ItemsLimit\""), explainResult.GetAst());
 
-        TItemsLimitsExtractor extractor;
         NJson::TJsonValue plan;
         UNIT_ASSERT(NJson::ReadJsonTree(explainResult.GetPlan(), &plan));
-        plan.Scan(extractor);
+        const TString indexTable = "/Root/my_table/idx_my_table_table_a_b/indexImplTable";
+        const auto read = FindPlanNodeByKv(plan, "Path", indexTable);
+        UNIT_ASSERT_C(read.IsDefined(), explainResult.GetPlan());
+        UNIT_ASSERT_VALUES_EQUAL_C(read[NewRbo ? "Limit" : "ReadLimit"].GetStringSafe(), "10", explainResult.GetPlan());
 
-        UNIT_ASSERT_VALUES_EQUAL(extractor.LimitsPerTable["/Root/my_table/idx_my_table_table_a_b/indexImplTable"], "10");
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync();
+        AssertSuccessResult(result);
+        AssertTableReads(result, indexTable, 10);
+        AssertTableReads(result, "/Root/my_table", 10);
+        TResultSetParser rows(result.GetResultSet(0));
+        for (ui64 id = 11; id > 1; --id) {
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetOptionalUint64().value(), id);
+        }
+        UNIT_ASSERT(!rows.TryNextRow());
     }
 
     Y_UNIT_TEST(AutoChooseIndex) {

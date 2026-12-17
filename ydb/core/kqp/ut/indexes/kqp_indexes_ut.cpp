@@ -2024,11 +2024,17 @@ Y_UNIT_TEST_SUITE(KqpIndexes) {
         }
     }
 
-    Y_UNIT_TEST(SecondaryIndexOrderBy) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
+    static TKikimrSettings IndexOrderSettings(bool newRbo) {
+        TKikimrSettings settings;
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(newRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        return settings;
+    }
 
-        TKikimrRunner kikimr(serverSettings);
+    Y_UNIT_TEST_TWIN(SecondaryIndexOrderBy, NewRbo) {
+        TKikimrRunner kikimr(IndexOrderSettings(NewRbo));
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
 
@@ -2402,10 +2408,8 @@ Y_UNIT_TEST_SUITE(KqpIndexes) {
         }
     }
 
-    Y_UNIT_TEST(SecondaryIndexOrderBy2) {
-        auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
-        TKikimrRunner kikimr(serverSettings);
+    Y_UNIT_TEST_TWIN(SecondaryIndexOrderBy2, NewRbo) {
+        TKikimrRunner kikimr(IndexOrderSettings(NewRbo));
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
 

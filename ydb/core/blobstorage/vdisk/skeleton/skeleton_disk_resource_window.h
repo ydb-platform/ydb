@@ -39,7 +39,6 @@ private:
     };
 
     const TDuration MaxSampleInterval;
-    std::optional<ui64> PreviousAvailableRate;
     std::deque<TInterval> Intervals;
 };
 

@@ -91,14 +91,28 @@ Y_UNIT_TEST_SUITE(TDiskResourcePublisherTest) {
         UNIT_ASSERT_VALUES_EQUAL(resumed->BurstDurationRatio, 0);
     }
 
-    Y_UNIT_TEST(WindowSkipsIntervalsWithUnknownAvailability) {
+    Y_UNIT_TEST(WindowExpiresMinimumAtFiveMinutes) {
+        constexpr TDuration interval = TDuration::Seconds(150);
+        TVDiskResourceWindow window(interval);
+        UNIT_ASSERT(!window.Observe({TMonotonic::Zero(), TDuration::Zero(), 200, 0, 0, 0}));
+        UNIT_ASSERT(window.Observe({TMonotonic::Seconds(150), interval, 100, 0, interval.NanoSeconds(), 0}));
+        UNIT_ASSERT(window.Observe({TMonotonic::Seconds(300), interval, 200, 0, interval.NanoSeconds(), 0}));
+        UNIT_ASSERT_VALUES_EQUAL(window.Summarize().value().DiskResourceAvailable, 100);
+
+        UNIT_ASSERT(window.Observe({TMonotonic::Seconds(450), interval, 300, 0, interval.NanoSeconds(), 0}));
+        UNIT_ASSERT_VALUES_EQUAL(window.Summarize().value().DiskResourceAvailable, 200);
+    }
+
+    Y_UNIT_TEST(WindowResumesAsSoonAsAvailabilityIsKnown) {
         TVDiskResourceWindow window(TDuration::Seconds(3));
         UNIT_ASSERT(!window.Observe({TMonotonic::Seconds(1), TDuration::Zero(), 50, 900, 0, 0}));
         UNIT_ASSERT(!window.Observe({TMonotonic::Seconds(2), TDuration::Seconds(1), std::nullopt, 1000, 1'000'000'000, 0}));
-        UNIT_ASSERT(!window.Observe({TMonotonic::Seconds(3), TDuration::Seconds(1), 60, 100, 1'000'000'000, 0}));
         UNIT_ASSERT(!window.Summarize());
-        UNIT_ASSERT(window.Observe({TMonotonic::Seconds(4), TDuration::Seconds(1), 60, 20, 1'000'000'000, 0}));
-        UNIT_ASSERT_VALUES_EQUAL(window.Summarize().value().DiskResourceConsumed, 20);
+        UNIT_ASSERT(window.Observe({TMonotonic::Seconds(3), TDuration::Seconds(1), 60, 100, 1'000'000'000, 0}));
+        const std::optional<TVDiskResourceValues> metrics = window.Summarize();
+        UNIT_ASSERT(metrics);
+        UNIT_ASSERT_VALUES_EQUAL(metrics->DiskResourceAvailable, 60);
+        UNIT_ASSERT_VALUES_EQUAL(metrics->DiskResourceConsumed, 100);
     }
 
     Y_UNIT_TEST(WindowHandlesOverflowWhenScalingRates) {

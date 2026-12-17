@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <utility>
 
 namespace NKikimr {
 
@@ -15,15 +14,14 @@ bool TVDiskResourceWindow::Observe(const TSample& sample) {
         Intervals.pop_front();
     }
 
-    const std::optional<ui64> previousAvailableRate = std::exchange(PreviousAvailableRate, sample.AvailableRate);
-    if (!previousAvailableRate || !sample.AvailableRate || !sample.Elapsed || sample.Elapsed > MaxSampleInterval) {
+    if (!sample.AvailableRate || !sample.Elapsed || sample.Elapsed > MaxSampleInterval) {
         return false;
     }
 
     const unsigned __int128 costRate = static_cast<unsigned __int128>(sample.CostNs) * 1'000'000 / sample.Elapsed.MicroSeconds();
     Intervals.push_back({
         .End = sample.Time,
-        .AvailableRate = std::min(*previousAvailableRate, *sample.AvailableRate),
+        .AvailableRate = *sample.AvailableRate,
         .CostRate = static_cast<ui64>(std::min<unsigned __int128>(costRate, std::numeric_limits<ui64>::max())),
         .GreenNs = sample.GreenNs,
         .RedNs = sample.RedNs,

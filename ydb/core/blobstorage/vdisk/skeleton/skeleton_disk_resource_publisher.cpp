@@ -10,6 +10,8 @@
 namespace NKikimr {
 
 class TDiskResourcePublisher final : public TActorBootstrapped<TDiskResourcePublisher> {
+    static constexpr TDuration ReportInterval = TDuration::Seconds(5);
+
     const TIntrusivePtr<TVDiskContext> VCtx;
     const TDuration Interval;
     const bool PublishResourceValues;
@@ -54,7 +56,7 @@ private:
         }
         if (const std::optional<TVDiskResourceValues> metrics = Window.Summarize()) {
             tracker.PublishDiskResourceValues(*metrics);
-            NextReport = now + TDuration::Seconds(5);
+            NextReport = now + ReportInterval;
         }
     }
 

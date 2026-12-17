@@ -296,15 +296,49 @@ namespace NYdbCliTests {
             YdbTopicCreate(topicName);
             YdbTopicConsumerAdd(topicName, consumerName);
 
-            try {
-                ExecResetOffset(topicName, "--consumer", consumerName, "not-a-position");
-                UNIT_ASSERT_C(false, "expected non-zero exit code");
-            } catch (const yexception& e) {
-                const TString text = TString(e.what());
-                UNIT_ASSERT_C(
-                    text.Contains("timestamp") || text.Contains("position") || text.Contains("failed to parse"),
-                    text);
-            }
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                ExecResetOffset(topicName, "--consumer", consumerName, "not-a-position"),
+                yexception,
+                "as a timestamp");
+        }
+
+        Y_UNIT_TEST_F(ResetOffsetTimestampMillisecondsRejected, TSupportedCodecsFixture) {
+            const TString topicName = GetTopicName();
+            const TString consumerName = GetConsumerName();
+
+            YdbTopicCreate(topicName);
+            YdbTopicConsumerAdd(topicName, consumerName);
+            WriteMessages(topicName, 2);
+
+            UNIT_ASSERT_STRING_CONTAINS(
+                ExecResetOffset(topicName, "--consumer", consumerName, "latest"), "OK");
+            UNIT_ASSERT_VALUES_EQUAL(GetCommittedOffset(topicName, consumerName), 2);
+
+            // 13-digit value is Unix milliseconds, not seconds — exceeds protobuf Timestamp max.
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                ExecResetOffset(topicName, "--consumer", consumerName, "1700000000000"),
+                yexception,
+                "out of range");
+            UNIT_ASSERT_VALUES_EQUAL(GetCommittedOffset(topicName, consumerName), 2);
+        }
+
+        Y_UNIT_TEST_F(ResetOffsetAmbiguousCompactIsoDateRejected, TSupportedCodecsFixture) {
+            const TString topicName = GetTopicName();
+            const TString consumerName = GetConsumerName();
+
+            YdbTopicCreate(topicName);
+            YdbTopicConsumerAdd(topicName, consumerName);
+            WriteMessages(topicName, 2);
+
+            UNIT_ASSERT_STRING_CONTAINS(
+                ExecResetOffset(topicName, "--consumer", consumerName, "latest"), "OK");
+            UNIT_ASSERT_VALUES_EQUAL(GetCommittedOffset(topicName, consumerName), 2);
+
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                ExecResetOffset(topicName, "--consumer", consumerName, "20261217"),
+                yexception,
+                "ambiguous timestamp");
+            UNIT_ASSERT_VALUES_EQUAL(GetCommittedOffset(topicName, consumerName), 2);
         }
 
     } // Y_UNIT_TEST_SUITE(YdbTopicResetOffset)

@@ -363,6 +363,7 @@ private:
             /*maxTime=*/ TDuration::Max()
         );
 
+        const auto owner = GetSecureTmpOwner(Session_->OperationOptions_);
         bool accessRequested = false;
         bool hasAccess = DoWithRetryOnRetCode<bool>([&]() {
             auto checkReadWrite = [&](const TString& user) {
@@ -372,16 +373,21 @@ private:
             };
 
             YQL_ENSURE(Session_->OperationOptions_.AuthenticatedUser);
-            bool actualUserHasReadWrite = checkReadWrite(*Session_->OperationOptions_.AuthenticatedUser);
-            bool effectiveUserHasReadWrite = *Session_->OperationOptions_.AuthenticatedUser != entry->EffectiveUser
+            const auto& actualUser = *Session_->OperationOptions_.AuthenticatedUser;
+
+            bool ownerHasReadWrite = checkReadWrite(owner);
+            bool actualUserHasReadWrite = owner != actualUser
+                ? checkReadWrite(actualUser)
+                : true;
+            bool effectiveUserHasReadWrite = (entry->EffectiveUser != owner && entry->EffectiveUser != actualUser)
                 ? checkReadWrite(entry->EffectiveUser)
                 : true;
-            if (actualUserHasReadWrite && effectiveUserHasReadWrite) {
+            if (ownerHasReadWrite && actualUserHasReadWrite && effectiveUserHasReadWrite) {
                 YQL_CLOG(INFO, ProviderYt) << "Using secure tmp folder " << secureTmpPath;
                 return true;
             }
 
-            // Actual or effective user doesn't have permissions on secure tmp
+            // Someone doesn't have permissions on secure tmp
             if (!accessRequested) {
                 if constexpr (NPrivate::THasPublicId<TOptions>::value) {
                     SetNodeExecProgress("Waiting for secure temporary folder");
@@ -389,10 +395,13 @@ private:
 
                 const auto accessPeriod = Options_.Config()->_SecureTmpAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_ACCESS_PERIOD);
                 TVector<NThreading::TFuture<void>> requests;
-                if (!actualUserHasReadWrite) {
+                if (!ownerHasReadWrite) {
                     // For a project's secure tmp, permanent access is never granted, even to the query owner
                     const auto ownerAccessPeriod = Session_->OperationOptions_.ProjectSlug ? MakeMaybe(accessPeriod) : Nothing();
-                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, *Session_->OperationOptions_.AuthenticatedUser, ownerAccessPeriod));
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, owner, ownerAccessPeriod));
+                }
+                if (!actualUserHasReadWrite) {
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, actualUser, accessPeriod));
                 }
                 if (!effectiveUserHasReadWrite) {
                     requests.push_back(RequestSecureTmpAccess(secureTmpPath, entry->EffectiveUser, accessPeriod));

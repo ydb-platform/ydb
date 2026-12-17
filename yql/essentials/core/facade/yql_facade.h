@@ -316,6 +316,16 @@ public:
         OperationOptions_.AuthenticatedUser = user;
     }
 
+    void SetIsAgent(bool isAgent) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.IsAgent = isAgent;
+    }
+
+    void SetAgentOwner(const TString& owner) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.AgentOwner = owner;
+    }
+
     void SetOperationId(const TString& id) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
         OperationOptions_.Id = id;

@@ -691,6 +691,15 @@ TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& clust
     return settings.TablesTmpFolder.Get(cluster).GetOrElse(settings.TmpFolder.Get(cluster).GetOrElse({}));
 }
 
+TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions) {
+    if (operationOptions.AgentOwner) {
+        return *operationOptions.AgentOwner;
+    }
+
+    YQL_ENSURE(operationOptions.AuthenticatedUser);
+    return *operationOptions.AuthenticatedUser;
+}
+
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions) {
     YQL_ENSURE(useSecureTmp);
 
@@ -703,8 +712,7 @@ TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, 
     if (operationOptions.ProjectSlug) {
         return TStringBuilder() << *secureTmpRoot << "/project/" << *operationOptions.ProjectSlug;
     } else {
-        YQL_ENSURE(operationOptions.AuthenticatedUser);
-        return TStringBuilder() << *secureTmpRoot << "/personal/" << *operationOptions.AuthenticatedUser;
+        return TStringBuilder() << *secureTmpRoot << "/personal/" << GetSecureTmpOwner(operationOptions);
     }
 }
 

@@ -216,6 +216,8 @@ struct TYqlOperationOptions {
     TMaybe<TString> AttrsYson;
     TMaybe<NYT::TNode> ParametersYson;
     TMaybe<TString> ProjectSlug;
+    bool IsAgent = false;
+    TMaybe<TString> AgentOwner;
 };
 
 class TColumnOrder {

@@ -418,6 +418,7 @@ EJoinCollectColumnarStatisticsMode GetJoinCollectColumnarStatisticsMode(const TY
 using TSecureTmpStatePtr = std::shared_ptr<const std::atomic<bool>>;
 
 TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& cluster);
+TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions);
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions);
 
 struct TYtConfiguration : public NCommon::TDispatcherAndSettings<TYtSettings> {

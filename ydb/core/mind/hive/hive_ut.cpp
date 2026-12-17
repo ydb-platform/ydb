@@ -11910,6 +11910,135 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         MakeSureTabletIsUp(runtime, tabletId, 0);
     }
 
+    void CheckSetDomainValidation(const TSubDomainKey& oldDomain) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 testerTablet = MakeTabletID(false, 1);
+        const TActorId hiveActor = CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        runtime.EnableScheduleForActor(hiveActor);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const TActorId sender = runtime.AllocateEdgeActor(0);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvSyncTablets);
+            runtime.DispatchEvents(options);
+        }
+
+        const TSubDomainKey allowedDomain(TTestTxConfig::SchemeShard, 1);
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 1, TTabletTypes::Dummy, BINDED_CHANNELS);
+        create->Record.MutableObjectDomain()->CopyFrom(oldDomain);
+        create->Record.AddAllowedDomains()->CopyFrom(allowedDomain);
+        const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, tablet, 0);
+
+        using TParams = TVector<std::pair<TString, TString>>;
+        auto send = [&](const TParams& params, bool error) {
+            NActorsProto::TRemoteHttpInfo pb;
+            pb.SetMethod(HTTP_METHOD_POST);
+            pb.SetPath("/app");
+            for (const auto& [key, value] : params) {
+                auto* param = pb.AddQueryParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            for (const auto& [key, value] : TParams{{"TabletID", ToString(hiveTablet)}, {"page", "SetDomain"}}) {
+                auto* param = pb.AddQueryParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(pb)), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            TString json;
+            if (error) {
+                auto* resp = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(handle);
+                UNIT_ASSERT_STRING_CONTAINS(resp->Blob, "400");
+                json = SplitString(resp->Blob, "\r\n").back();
+            } else {
+                json = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(handle)->Json;
+            }
+            NJson::TJsonValue value;
+            UNIT_ASSERT(ReadJsonTree(json, &value, false));
+            return value["status"].GetStringSafe();
+        };
+        auto checkDomain = [&](const TSubDomainKey& domain) {
+            auto ev = std::make_unique<TEvHive::TEvRequestHiveNodeStats>();
+            ev->Record.MutableFilterTabletsByObjectDomain()->CopyFrom(domain);
+            ev->Record.SetReturnExtendedTabletInfo(true);
+            runtime.SendToPipe(hiveTablet, sender, ev.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto* resp = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveNodeStats>(handle);
+            ui64 count = 0;
+            for (const auto& node : resp->Record.GetNodeStats()) {
+                for (const auto& state : node.GetStateStats()) {
+                    count += state.GetCount();
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(count, 1);
+        };
+        auto restart = [&] {
+            runtime.Register(CreateTabletKiller(hiveTablet));
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvSyncTablets);
+            runtime.DispatchEvents(options);
+            MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        };
+        const TParams valid{{"tablet", ToString(tablet)}, {"schemeshard", "1000000"}, {"pathid", "52"},
+            {"oldSchemeshard", ToString(oldDomain.GetSchemeShard())}, {"oldPathid", ToString(oldDomain.GetPathId())}};
+        checkDomain(oldDomain);
+
+        // Each rejected request must leave both the live and persisted object domain intact.
+        for (const TString& key : {"tablet", "schemeshard", "pathid", "oldSchemeshard", "oldPathid"}) {
+            for (const TString& bad : {"", "garbage", "1x", "-1", "+1", " 1", "18446744073709551616"}) {
+                auto params = valid;
+                for (auto& [name, value] : params) {
+                    if (name == key) {
+                        value = bad;
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(send(params, true), "ERROR");
+                checkDomain(oldDomain);
+            }
+            auto duplicate = valid;
+            duplicate.emplace_back(key, "1");
+            UNIT_ASSERT_VALUES_EQUAL(send(duplicate, true), "ERROR");
+            checkDomain(oldDomain);
+        }
+        for (const TParams& destination : TVector<TParams>{{}, {{"schemeshard", "1000000"}}, {{"pathid", "52"}},
+                {{"schemeshard", "0"}, {"pathid", "52"}}, {{"schemeshard", "1000000"}, {"pathid", "0"}}}) {
+            TParams params{{"tablet", ToString(tablet)}, {"oldSchemeshard", ToString(oldDomain.GetSchemeShard())},
+                {"oldPathid", ToString(oldDomain.GetPathId())}};
+            params.insert(params.end(), destination.begin(), destination.end());
+            UNIT_ASSERT_VALUES_EQUAL(send(params, true), "ERROR");
+            checkDomain(oldDomain);
+        }
+        restart();
+        checkDomain(oldDomain);
+        UNIT_ASSERT_VALUES_EQUAL(send(valid, false), "OK");
+        const TSubDomainKey newDomain(1000000, 52);
+        checkDomain(newDomain);
+        restart();
+        checkDomain(newDomain);
+        UNIT_ASSERT_VALUES_EQUAL(send({{"tablet", ToString(tablet)}, {"schemeshard", "0"}, {"pathid", "0"},
+            {"oldSchemeshard", "1000000"}, {"oldPathid", "52"}}, false), "OK");
+        checkDomain(allowedDomain);
+        restart();
+        checkDomain(allowedDomain);
+    }
+
+    Y_UNIT_TEST(TestSetDomainValidation) {
+        CheckSetDomainValidation(TSubDomainKey(1000000, 64));
+    }
+
+    Y_UNIT_TEST(TestSetDomainRepairMissingSchemeShard) {
+        CheckSetDomainValidation(TSubDomainKey(0, 64));
+    }
+
+    Y_UNIT_TEST(TestSetDomainRepairMissingPathId) {
+        CheckSetDomainValidation(TSubDomainKey(1000000, 0));
+    }
+
     Y_UNIT_TEST(TestSetDomain) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

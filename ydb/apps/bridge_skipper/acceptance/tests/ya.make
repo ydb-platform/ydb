@@ -21,6 +21,7 @@ DEPENDS(
 )
 
 PEERDIR(
+    library/python/filelock
     library/python/port_manager
     library/python/testing/yatest_common
     ydb/apps/bridge_skipper/acceptance/lib

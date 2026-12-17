@@ -151,10 +151,6 @@ bool THive::TryToDeleteNode(TNodeInfo* node) {
         YDB_LOG_INFO("TryToDeleteNode: deleting node",
             {"logPrefix", GetLogPrefix()},
             {"nodeId", node->Id});
-        if (BridgeInfo) {
-            auto& pileInfo = GetPile(node->BridgePileId);
-            pileInfo.Nodes.erase(node->Id);
-        }
         if (node->Down) {
             UpdateCounterNodesDown(-1);
         }
@@ -166,7 +162,11 @@ bool THive::TryToDeleteNode(TNodeInfo* node) {
             {"logPrefix", GetLogPrefix()},
             {"nodeId", node->Id},
             {"nodeDeletePeriod", GetNodeDeletePeriod()});
-        Schedule(GetNodeDeletePeriod(), new TEvPrivate::TEvDeleteNode(node->Id));
+        if (LoadSideEffects) {
+            LoadSideEffects->Schedule(GetNodeDeletePeriod(), new TEvPrivate::TEvDeleteNode(node->Id));
+        } else {
+            Schedule(GetNodeDeletePeriod(), new TEvPrivate::TEvDeleteNode(node->Id));
+        }
         node->DeletionScheduled = true;
     }
     return false;
@@ -499,6 +499,10 @@ void THive::PostponeProcessBootQueue(TDuration after) {
 }
 
 void THive::ProcessWaitQueue() {
+    if (LoadSideEffects) {
+        LoadSideEffects->WaitQueueRequested = true;
+        return;
+    }
     YDB_LOG_DEBUG("ProcessWaitQueue:",
         {"logPrefix", GetLogPrefix()},
         {"waitQueueSize", BootQueue.WaitQueue.size()});
@@ -667,15 +671,23 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
     RequestPoolsInformation();
     Schedule(TDuration::Minutes(5), new TEvPrivate::TEvLogHangingRequests);
     std::vector<TNodeInfo*> unimportantNodes; // ping nodes with tablets first
+    std::vector<std::pair<TNodeId, TActorId>> nodesToKill;
     unimportantNodes.reserve(Nodes.size());
     for (auto& [id, node] : Nodes) {
         if (node.IsUnknown() && node.Local) {
-            if (node.GetTabletsTotal() > 0) {
+            const auto* pile = BridgeInfo ? BridgeInfo->FindPile(node.BridgePileId) : nullptr;
+            if (pile && !NBridge::PileStateTraits(pile->State).AllowsConnection) {
+                nodesToKill.emplace_back(id, node.Local);
+            } else if (node.GetTabletsTotal() > 0) {
                 node.Ping();
             } else {
                 unimportantNodes.push_back(&node);
             }
         }
+    }
+    // KillNode may erase the node, so finish collecting nodes before calling it.
+    for (const auto& [nodeId, local] : nodesToKill) {
+        KillNode(nodeId, local);
     }
     for (auto* node : unimportantNodes) {
         node->Ping();
@@ -932,7 +944,11 @@ void THive::BuildCurrentConfig() {
     }
 
     if (broadcastLocalSettings) {
-        UpdateLocalSettings();
+        if (LoadSideEffects) {
+            LoadSideEffects->LocalSettingsChanged = true;
+        } else {
+            UpdateLocalSettings();
+        }
     }
 }
 
@@ -1091,10 +1107,6 @@ void THive::Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
 void THive::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev) {
     for (const TEvInterconnect::TNodeInfo& node : ev->Get()->Nodes) {
         NodesInfo[node.NodeId] = node;
-        auto dataCenterId = node.Location.GetDataCenterId();
-        if (dataCenterId) {
-            DataCenters[dataCenterId]; // just create entry in hash map
-        }
     }
     MaybeLoadEverything();
 }
@@ -1236,11 +1248,9 @@ void THive::Handle(TEvents::TEvUndelivered::TPtr &ev) {
         {"eventType", ev->Get()->SourceType});
     switch (ev->Get()->SourceType) {
     case TEvLocal::EvBootTablet: {
-        // restart boot of the tablet (on different node)
-        TTabletId tabletId = ev->Cookie;
-        TLeaderTabletInfo* tablet = FindTablet(tabletId);
-        if (tablet != nullptr && tablet->IsStarting()) {
-            Execute(CreateRestartTablet(tablet->GetFullTabletId()));
+        auto it = BootAttempts.find(ev->Cookie);
+        if (it != BootAttempts.end() && it->second.Local == ev->Sender) {
+            Execute(CreateRestartTabletAfterBootUndelivered(it->second.TabletId, ev->Cookie));
         }
         break;
     }
@@ -2783,6 +2793,9 @@ void THive::Handle(TEvHive::TEvRequestHiveNodeStats::TPtr& ev) {
         if (!node.Name.empty()) {
             nodeStats.SetNodeName(node.Name);
         }
+        if (node.BridgePileId) {
+            node.BridgePileId.CopyToProto(&nodeStats, &NKikimrHive::THiveNodeStats::SetBridgePileId);
+        }
         if (request.GetReturnExtendedTabletInfo()) {
             if (request.HasFilterTabletsByPathId()) {
                 auto itTabletsOfObject = node.TabletsOfObject.find({request.GetFilterTabletsBySchemeShardId(), request.GetFilterTabletsByPathId()});
@@ -2990,13 +3003,30 @@ void THive::Handle(TEvHive::TEvInitiateTabletExternalBoot::TPtr& ev) {
 
 void THive::Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
     const NKikimrConsole::TConfigNotificationRequest& record = ev->Get()->Record;
+    const auto previousBridgeTabletPlacement = CurrentConfig.GetBridgeTabletPlacement();
     ClusterConfig = record.GetConfig().GetHiveConfig();
     NodeBrokerEpoch = TDuration::MicroSeconds(record.GetConfig().GetNodeBrokerConfig().GetEpochDuration());
     BuildCurrentConfig();
     YDB_LOG_DEBUG("Handle TEvConsole::TEvConfigNotificationRequest: merged config",
         {"logPrefix", GetLogPrefix()},
         {"config", CurrentConfig});
+    OnBridgeTabletPlacementChanged(previousBridgeTabletPlacement);
     Send(ev->Sender, new NConsole::TEvConsole::TEvConfigNotificationResponse(record), 0, ev->Cookie);
+}
+
+void THive::OnBridgeTabletPlacementChanged(NKikimrConfig::THiveConfig::EBridgeTabletPlacement previous) {
+    if (!BridgeInfo || previous == GetBridgeTabletPlacement()) {
+        return;
+    }
+    // the tablets waiting for a node may fit in the piles that became allowed
+    ProcessWaitQueue();
+    // pending pile drains may now have targets to move tablets to, or nothing left to move
+    ProcessPileDrains();
+    // the tablets in the piles that are not allowed anymore are moved away by the pile drain;
+    // switching to a wider placement needs nothing more: running tablets spread out lazily
+    if (GetBridgeTabletPlacement() == NKikimrConfig::THiveConfig::PRIMARY_PILE_ONLY) {
+        UpdatePiles();
+    }
 }
 
 void THive::Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr&) {
@@ -3140,6 +3170,12 @@ void THive::EnqueueUpdateMetrics(TTabletInfo* tablet) {
 }
 
 void THive::ScheduleNamedResourceEstimatesCheck(TFullTabletId tabletId, TInstant deadline) {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this, tabletId, deadline] {
+            ScheduleNamedResourceEstimatesCheck(tabletId, deadline);
+        });
+        return;
+    }
     TInstant now = TActivationContext::Now();
     Schedule(deadline > now ? deadline - now : TDuration::Zero(), new TEvPrivate::TEvCheckNamedResourceEstimates(tabletId));
 }
@@ -3382,14 +3418,10 @@ void THive::UpdateTotalResourceValues(
         TResourceNormalizedValues deltaNormalized) {
     TotalRawResourceValues = TotalRawResourceValues + deltaRaw;
     TotalNormalizedResourceValues = TotalNormalizedResourceValues + deltaNormalized;
-    TInstant now = TInstant::Now();
-
-    if (LastResourceChangeReaction + GetResourceChangeReactionPeriod() < now) {
-        if (!BootQueue.Empty()) {
-            ProcessBootQueue();
-        }
-        ProcessTabletBalancer();
-        LastResourceChangeReaction = now;
+    if (LoadSideEffects) {
+        LoadSideEffects->ResourceReactionRequested = true;
+    } else {
+        ReactToResourceChange();
     }
 
     Y_UNUSED(node);
@@ -3406,6 +3438,17 @@ void THive::UpdateTotalResourceValues(
     TabletCounters->Simple()[NHive::COUNTER_METRICS_CPU].Set(std::get<NMetrics::EResource::CPU>(TotalRawResourceValues));
     TabletCounters->Simple()[NHive::COUNTER_METRICS_MEMORY].Set(std::get<NMetrics::EResource::Memory>(TotalRawResourceValues));
     TabletCounters->Simple()[NHive::COUNTER_METRICS_NETWORK].Set(std::get<NMetrics::EResource::Network>(TotalRawResourceValues));
+}
+
+void THive::ReactToResourceChange() {
+    const TInstant now = TInstant::Now();
+    if (LastResourceChangeReaction + GetResourceChangeReactionPeriod() < now) {
+        if (!BootQueue.Empty()) {
+            ProcessBootQueue();
+        }
+        ProcessTabletBalancer();
+        LastResourceChangeReaction = now;
+    }
 }
 
 void THive::ResetTotalResourceValues() {
@@ -3597,8 +3640,38 @@ THolder<TGroupFilter> THive::BuildGroupParametersForChannel(const TLeaderTabletI
     return filter;
 }
 
-void THive::ExecuteStartTablet(TFullTabletId tabletId, const TActorId& local, ui64 cookie, bool external) {
-    Execute(CreateStartTablet(tabletId, local, cookie, external));
+ui64 THive::TrackBootAttempt(TTabletInfo& tablet, const TActorId& local) {
+    ClearBootAttempt(tablet);
+    tablet.BootAttemptId = ++LastBootAttemptId;
+    BootAttempts.emplace(tablet.BootAttemptId, TBootAttempt{tablet.GetFullTabletId(), local});
+    return tablet.BootAttemptId;
+}
+
+void THive::ClearBootAttempt(TTabletInfo& tablet) {
+    if (tablet.BootAttemptId) {
+        BootAttempts.erase(tablet.BootAttemptId);
+        tablet.BootAttemptId = 0;
+    }
+}
+
+TTabletInfo* THive::FindStartingBootAttempt(ui64 bootAttemptId) {
+    auto it = BootAttempts.find(bootAttemptId);
+    if (it == BootAttempts.end()) {
+        return nullptr;
+    }
+    TTabletInfo* tablet = FindTablet(it->second.TabletId);
+    if (tablet
+            && tablet->BootAttemptId == bootAttemptId
+            && tablet->IsStarting()
+            && tablet->IsPresentOnLocal(it->second.Local))
+    {
+        return tablet;
+    }
+    return nullptr;
+}
+
+void THive::ExecuteStartTablet(TFullTabletId tabletId, const TActorId& local) {
+    Execute(CreateStartTablet(tabletId, local, 0));
 }
 
 void THive::QueuePing(TNodePing ping) {
@@ -3666,7 +3739,11 @@ void THive::AddRegisteredDataCentersNode(TDataCenterId dataCenterId, TNodeId nod
         dataCenter.RegisteredNodes.insert(nodeId);
         if (!wasRegistered && !dataCenter.UpdateScheduled) {
             dataCenter.UpdateScheduled = true;
-            Schedule(GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dataCenterId));
+            if (LoadSideEffects) {
+                LoadSideEffects->Schedule(GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dataCenterId));
+            } else {
+                Schedule(GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dataCenterId));
+            }
         }
     }
 }
@@ -4015,6 +4092,7 @@ void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
         hFunc(TEvInterconnect::TEvNodesInfo, Handle);
         hFunc(TEvents::TEvUndelivered, Handle);
         hFunc(TEvPrivate::TEvProcessBootQueue, Handle);
+        hFunc(TEvPrivate::TEvProcessPileDrains, Handle);
         hFunc(TEvPrivate::TEvPostponeProcessBootQueue, Handle);
         hFunc(TEvPrivate::TEvProcessPendingOperations, Handle);
         hFunc(TEvPrivate::TEvProcessDisconnectNode, Handle);
@@ -4099,6 +4177,7 @@ STFUNC(THive::StateInit) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvInterconnect::TEvNodesInfo, Handle);
         hFunc(TEvPrivate::TEvProcessBootQueue, HandleInit);
+        hFunc(TEvPrivate::TEvProcessPileDrains, HandleInit);
         hFunc(TEvPrivate::TEvProcessTabletBalancer, HandleInit);
         hFunc(TEvPrivate::TEvCheckNamedResourceEstimates, HandleInit);
         hFunc(TEvNodeWardenStorageConfig, HandleInit);
@@ -4138,6 +4217,7 @@ STFUNC(THive::StateWork) {
         fFunc(TEvInterconnect::TEvNodesInfo::EventType, EnqueueIncomingEvent);
         fFunc(TEvents::TEvUndelivered::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvProcessBootQueue::EventType, EnqueueIncomingEvent);
+        fFunc(TEvPrivate::TEvProcessPileDrains::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvPostponeProcessBootQueue::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvProcessPendingOperations::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvProcessDisconnectNode::EventType, EnqueueIncomingEvent);

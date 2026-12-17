@@ -1394,7 +1394,7 @@ public:
     using TThis = TDerived;
 
     TQueryBase(const TString& operationName, const TString& databaseId, const TString& queryPath)
-        : NKikimr::TQueryBase(NKikimrServices::KQP_PROXY)
+        : NKikimr::TQueryBase(NKikimrServices::KQP_PROXY, {}, {}, /* isSystemUser */ true)
         , DatabaseId(databaseId)
         , QueryPath(queryPath)
         , TablePath(TStreamingQueryConfig::GetBehaviour()->GetStorageTablePath())
@@ -2432,7 +2432,9 @@ public:
             {"saved", info.StateSaved},
             {"ready", info.Ready});
 
-        if (HandleResult(ev, "Query compilation / planing")) {
+        PreserveExecutionId = info.RequestStatus != Ydb::StatusIds::SUCCESS && info.ExecutionEntryExists;
+
+        if (HandleResult(ev, "Query compilation / planning")) {
             return;
         }
 
@@ -2474,7 +2476,7 @@ protected:
                 FinalStatus = status;
                 return true;
             }
-        } else if (State.GetCurrentExecutionId()) {
+        } else if (State.GetCurrentExecutionId() && !PreserveExecutionId) {
             if (RequestStarted) {
                 State.AddPreviousExecutionIds(State.GetCurrentExecutionId());
             }
@@ -2666,6 +2668,7 @@ private:
     // Query starting state
     bool StateLoaded = false;
     bool RequestStarted = false;
+    bool PreserveExecutionId = false;
     TRetryPolicy::IRetryState::TPtr GetOperationRetryState;
     Ydb::StatusIds::StatusCode FinalStatus = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
 };

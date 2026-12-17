@@ -48,6 +48,8 @@ TPipeline::~TPipeline()
 
 void TPipeline::Reset() {
     ImmediateOps.clear();
+    Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, 0);
+    Self->SetCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY, 0);
     ActiveOps.clear();
     ActivePlannedOps.clear();
     DataTxCache.clear();
@@ -113,13 +115,18 @@ void TPipeline::UpdateConfig(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TPipeli
 bool TPipeline::AddImmediateOp(TOperation::TPtr op)
 {
     auto p = ImmediateOps.emplace(op->GetTxId(), op);
+    if (p.second && !op->IsReadOnly()) {
+        Self->IncCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
     return p.second;
 }
 
 void TPipeline::RemoveImmediateOp(TOperation::TPtr op)
 {
-    ImmediateOps.erase(op->GetTxId());
+    if (ImmediateOps.erase(op->GetTxId()) && !op->IsReadOnly()) {
+        Self->DecCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
 }
 
@@ -1240,6 +1247,13 @@ ui64 TPipeline::OutdatedCleanupStep() const
     return LastPlannedTx.Step;
 }
 
+ui64 TPipeline::AllowedSchemaStep() const {
+    // Database freeze may advance the write edge beyond the mediator step for
+    // its final resolved record. Every planned write after thaw must respect
+    // the same floor as immediate writes, including after a reboot.
+    return Max(LastPlannedTx.Step + 1, Self->SnapshotManager.GetImmediateWriteEdge().Step + 1);
+}
+
 ui64 TPipeline::AllowedDataStep() const
 {
     ui64 latestStep = 0;
@@ -1249,7 +1263,7 @@ ui64 TPipeline::AllowedDataStep() const
     }
 
     return Max(
-        LastPlannedTx.Step + 1,
+        AllowedSchemaStep(),
         latestStep ? latestStep + 1 : TAppData::TimeProvider->Now().MilliSeconds());
 }
 
@@ -2679,4 +2693,3 @@ void TPipeline::ProvideGlobalTxId(const TOperation::TPtr& op, ui64 globalTxId) {
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

@@ -12,6 +12,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/pqtablet/common/event_helpers.h>
 #include <ydb/core/persqueue/public/pqdata_transaction_compat.h>
+#include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/pqtablet/common/tracing_support.h>
 #include <ydb/core/persqueue/pqtablet/partition/autopartitioning_manager.h>
@@ -134,6 +135,7 @@ static const ui32 MAX_WRITE_CYCLE_SIZE = 16_MB;
 
 TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
                                                      const NKikimrPQ::TPartitions& partitionsData,
+                                                     const NKikimrPQ::TPQTabletConfig& tabletConfig,
                                                      const TPartitionGraph& graph,
                                                      ui32 partitionId);
 
@@ -176,6 +178,16 @@ bool SeqnoViolation(TMaybe<i16> lastEpoch, ui64 lastSeqNo, TMaybe<i16> messageEp
     }
 
     return messageSeqNo <= lastSeqNo;
+}
+
+TDuration TPartition::GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const {
+    const auto& featureFlags = AppData(ctx)->FeatureFlags;
+    bool isTopicMutateDisabled = featureFlags.GetEnableSourceTopicMutateRestricted() ||
+        !featureFlags.GetEnableClientModifications();
+
+    return isTopicMutateDisabled ?
+        TDuration::Seconds(1) :
+        TDuration::Seconds(30);
 }
 
 bool TPartition::LastOffsetHasBeenCommited(const TUserInfoBase& userInfo) const {
@@ -385,6 +397,8 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
     , NumChannels(numChannels)
     , WriteBufferIsFullCounter(nullptr)
     , WriteLagMs(TDuration::Minutes(1), 100)
+    , WriteInitThrottledMs(TDuration::Minutes(1), 100)
+    , WriteInitSessions(TDuration::Seconds(1), 1000)
     , LastEmittedHeartbeat(TRowVersion::Min())
     , LastEmittedSchemaChange(TRowVersion::Min())
     , SamplingControl(samplingControl)
@@ -990,6 +1004,14 @@ void TPartition::DestroyActor(const TActorContext& ctx)
     Die(ctx);
 }
 
+void TPartition::PassAway() {
+    if (WriteSessionsQuoterNotified) {
+        Send(MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvRemove(
+            Config.GetYdbDatabasePath(), TopicName(), Partition.OriginalPartitionId, TabletGeneration));
+    }
+    TBaseTabletActor<TPartition>::PassAway();
+}
+
 void TPartition::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx)
 {
     DestroyActor(ctx);
@@ -1437,6 +1459,8 @@ void TPartition::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
             ScaleStatus = record.GetScaleStatus();
             PartitionScaleParticipants.ConstructInPlace();
             PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
+            // Periodic status reports must carry the same boundary as the initial notification.
+            SplitBoundary = record.HasSplitBoundary() ? MakeMaybe(record.GetSplitBoundary()) : Nothing();
             ctx.Send(TabletActorId, ev->Release());
         } else {
             LOG_W(
@@ -2201,6 +2225,9 @@ void TPartition::ReplyToProposeOrPredicate(TSimpleSharedPtr<TTransaction>& tx, b
                 auto* m = result->Data.AddMessageGroup();
                 m->SetId(id);
                 m->SetSeqNo(v.SeqNo);
+                if (Config.GetSplitByPartitionKey() && v.KeyRange) {
+                    v.KeyRange->Serialize(*m->MutableKeyRange());
+                }
             }
         }
         Send(TabletActorId, result.Release());
@@ -2608,6 +2635,11 @@ bool TPartition::UpdateCounters(const TActorContext& ctx, bool force) {
 
     SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_QUOTA_BYTES, TotalPartitionWriteSpeed);
     SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_QUOTA_MESSAGES, TotalPartitionWriteSpeedInMessages);
+    const ui64 initThrottledMs = WriteInitThrottledMs.Update(now);
+    SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_INIT_THROTTLED_MS, initThrottledMs);
+    const ui64 initSessions = WriteInitSessions.Update(now);
+    SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_INIT_SESSIONS_USAGE, initSessions);
+    SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_INIT_SESSIONS_LIMIT, AppData(ctx)->PQConfig.GetWriteSessionsInitRps());
 
     ui32 id = METRIC_TOTAL_WRITE_SPEED_1;
     for (ui32 i = 0; i < AvgWriteBytes.size(); ++i) {
@@ -3686,7 +3718,7 @@ void TPartition::AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry)
 
     const auto graph = MakePartitionGraph(*entry.TabletConfig);
     for (const auto& partition : entry.TabletConfig->GetPartitions()) {
-        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, graph, partition.GetPartitionId());
+        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, *entry.TabletConfig, graph, partition.GetPartitionId());
 
         TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
         for (const auto& [id, mg] : *explicitMessageGroups) {
@@ -4226,11 +4258,13 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
         }
     }
 
-    if (replicationSessionEstablished) {
-        SendOffsetsToReplicationConsumer(ctx);
+    if (replicationSessionEstablished || ctx.Now() - LastOffsetsSnapshotSentTime > GetOffsetsSnapshotSendInterval(ctx)) {
+        SendDataToReplicationConsumers(ctx);
+        LastOffsetsSnapshotSentTime = ctx.Now();
     } else if (!changedUsers.empty()) {
-        SendOffsetsToReplicationConsumer(ctx, changedUsers);
+        SendDataToReplicationConsumers(ctx, false, changedUsers);
     }
+
     ChangeConfigActs.clear();
     AnswerCurrentReplies(ctx);
 
@@ -4251,19 +4285,21 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
-
-    TVector<TString> consumersToResendOffsets;
-    for (const auto& consumer : config.GetConsumers()) {
-        const auto* previous = GetConsumer(Config, consumer.GetName());
-        if (previous && !previous->GetReplicateOffsets() && consumer.GetReplicateOffsets()) {
-            consumersToResendOffsets.push_back(consumer.GetName());
-        }
-    }
+    const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || MirroringEnabled(Config) != MirroringEnabled(config)
+        || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
     PartitionGraph = MakePartitionGraph(Config);
+
+    if (!IsActive()) {
+        for (const auto& w : PendingSchemaChangeResponses) {
+            ReplyError(ctx, w.GetCookie(), NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
+                TStringBuilder() << "Write to inactive partition " << Partition.OriginalPartitionId);
+        }
+        PendingSchemaChangeResponses.clear();
+    }
 
     for (const auto& consumer : Config.GetConsumers()) {
         if (auto* userInfo = UsersInfoStorage->GetIfExists(consumer.GetName())) {
@@ -4305,17 +4341,13 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     if (MirroringEnabled(Config)) {
         if (Mirrorer) {
             auto event = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, Config);
-            event->ConsumersToResendOffsets = std::move(consumersToResendOffsets);
             ctx.Send(Mirrorer->Actor, event.Release());
         } else {
             ScaleStatus = NKikimrPQ::EScaleStatus::NORMAL;
             CreateMirrorerActor();
         }
     } else {
-        if (Mirrorer) {
-            ctx.Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
-            Mirrorer.Reset();
-        }
+        DestroyMirrorer();
     }
 
     if (SendChangeConfigReply) {
@@ -4339,6 +4371,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     MonitoringProjectId = Config.GetMonitoringProjectId();
     SetupDetailedMetrics();
     UsersInfoStorage->SetupDetailedMetrics(ActorContext());
+
+    SendDataToReplicationConsumers(ctx);
 }
 
 
@@ -5272,6 +5306,13 @@ void TPartition::Handle(NQuoterEvents::TEvQuotaCountersUpdated::TPtr& ev, const 
     }
 }
 
+TActorId TPartition::GetActiveMirrorer() const {
+    if (Mirrorer && (!ChangeConfig || MirroringEnabled(ChangeConfig->Config))) {
+        return Mirrorer->Actor;
+    }
+    return {};
+}
+
 void TPartition::CreateMirrorerActor() {
     Mirrorer = MakeHolder<TMirrorerInfo>(
         RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config.GetPartitionConfig().GetMirrorFrom(), TabletCounters))
@@ -5280,6 +5321,8 @@ void TPartition::CreateMirrorerActor() {
 
 void TPartition::DestroyMirrorer() {
     if (Mirrorer) {
+        PendingReplicationData.reset();
+        ReplicationDataNeedsApply = false;
         Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
         Mirrorer.Reset();
     }
@@ -5288,6 +5331,12 @@ void TPartition::DestroyMirrorer() {
 void TPartition::NotifyMirrorerPersistDone() {
     if (Mirrorer) {
         Send(Mirrorer->Actor, new TEvPQ::TEvPersistDone(GetEndOffset()));
+    }
+}
+
+void TPartition::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
+    if (Mirrorer) {
+        ctx.Send(Mirrorer->Actor, new TEvPQ::TEvReadBalancerChanged());
     }
 }
 

@@ -253,6 +253,9 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvUnused, // Reserve the same event slot as main for wire compatibility.
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
         EvEnd,
     };
 
@@ -350,6 +353,7 @@ struct TEvPQ {
         bool IsDirectWrite;
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
+        TActorId MirrorerActor;
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {
@@ -682,6 +686,7 @@ struct TEvPQ {
         TActorId Sender;
         bool Force;
         bool RegisterIfNotExists;
+        TDuration WriteSessionQuotaWaitTime = TDuration::Zero();
     };
 
     struct TEvPipeDisconnected : public TEventLocal<TEvPipeDisconnected, EvPipeDisconnected> {
@@ -719,7 +724,6 @@ struct TEvPQ {
 
         NPersQueue::TTopicConverterPtr TopicConverter;
         NKikimrPQ::TPQTabletConfig Config;
-        TVector<TString> ConsumersToResendOffsets;
     };
 
     struct TEvPartitionConfigChanged : public TEventLocal<TEvPartitionConfigChanged, EvPartitionConfigChanged> {
@@ -1379,6 +1383,13 @@ struct TEvPQ {
     struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
         THashMap<TString, ui64> OffsetsByConsumers;
         TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {
@@ -2020,6 +2031,82 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+};
+
+struct TEvWriteSessionsQuoter {
+    enum EEv {
+        EvNotify = InternalEventSpaceBegin(NPQ::NEvents::EServices::WRITE_SESSIONS_QUOTER),
+        EvAcquireQuota,
+        EvQuotaAcquired,
+        EvRemove,
+        EvQuotaDeclined,
+        EvCancel,
+        EvEnd,
+    };
+
+    static_assert(EvEnd <= InternalEventSpaceBegin(NPQ::NEvents::EServices::END));
+
+    struct TEvNotify : TEventLocal<TEvNotify, EvNotify> {
+        TEvNotify(const TString& database, const TString& topic, ui32 partition, ui32 generation)
+            : Database(database)
+            , Topic(topic)
+            , Partition(partition)
+            , Generation(generation)
+        {
+        }
+
+        const TString Database;
+        const TString Topic;
+        const ui32 Partition;
+        const ui32 Generation;
+    };
+
+    struct TEvAcquireQuota : TEventLocal<TEvAcquireQuota, EvAcquireQuota> {
+        TEvAcquireQuota(const TString& database, const TString& topic, ui32 partition, ui32 generation)
+            : Database(database)
+            , Topic(topic)
+            , Partition(partition)
+            , Generation(generation)
+        {
+        }
+
+        const TString Database;
+        const TString Topic;
+        const ui32 Partition;
+        const ui32 Generation;
+    };
+
+    struct TEvQuotaAcquired : TEventLocal<TEvQuotaAcquired, EvQuotaAcquired> {
+        TEvQuotaAcquired(TDuration quotaWaitTime)
+            : QuotaWaitTime(quotaWaitTime)
+        {
+        }
+
+        const TDuration QuotaWaitTime;
+    };
+
+    struct TEvQuotaDeclined : TEventLocal<TEvQuotaDeclined, EvQuotaDeclined> {
+        TEvQuotaDeclined() = default;
+    };
+
+    struct TEvCancel : TEventLocal<TEvCancel, EvCancel> {
+        TEvCancel() = default;
+    };
+
+    struct TEvRemove : TEventLocal<TEvRemove, EvRemove> {
+        TEvRemove(const TString& database, const TString& topic, ui32 partition, ui32 generation)
+            : Database(database)
+            , Topic(topic)
+            , Partition(partition)
+            , Generation(generation)
+        {
+        }
+
+        const TString Database;
+        const TString Topic;
+        const ui32 Partition;
+        const ui32 Generation;
     };
 };
 

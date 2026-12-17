@@ -123,7 +123,9 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 replied = true;
                 ctx->Pass();
             });
-            runtime.Send(pending.Release());
+            // Leave scheduled actor work for the fixture to dispatch during gRPC shutdown.
+            runtime.Schedule(pending.Release(), TDuration::MilliSeconds(1));
+            UNIT_ASSERT_C(!replied, "DeleteSession replied before fixture teardown");
         }
         UNIT_ASSERT_C(replied, "Shutdown did not reply to the accepted DeleteSession request");
     }

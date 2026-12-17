@@ -410,10 +410,21 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
+        EvDatabaseFreeze,
+        EvDatabaseFreezeResult,
+        EvDeltaKMeansRequest = EvS3DirectWriteAbort + 3,
+        EvDeltaKMeansResponse = EvDeltaKMeansRequest + 1,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD)");
+    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
+        NKikimrTxDataShard::TEvDatabaseFreeze, EvDatabaseFreeze> {};
+
+    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
+        NKikimrTxDataShard::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
+
     struct TEvGetShardState : public TEventPB<TEvGetShardState, NKikimrTxDataShard::TEvGetShardState,
         TEvDataShard::EvGetShardState> {
         TEvGetShardState()
@@ -1785,6 +1796,18 @@ namespace TEvDataShard {
         : public TEventPB<TEvPrefixKMeansResponse,
                           NKikimrTxDataShard::TEvPrefixKMeansResponse,
                           TEvDataShard::EvPrefixKMeansResponse> {
+    };
+
+    struct TEvDeltaKMeansRequest
+        : public TEventPB<TEvDeltaKMeansRequest,
+                          NKikimrTxDataShard::TEvDeltaKMeansRequest,
+                          TEvDataShard::EvDeltaKMeansRequest> {
+    };
+
+    struct TEvDeltaKMeansResponse
+        : public TEventPB<TEvDeltaKMeansResponse,
+                          NKikimrTxDataShard::TEvDeltaKMeansResponse,
+                          TEvDataShard::EvDeltaKMeansResponse> {
     };
 
     struct TEvFilterKMeansRequest

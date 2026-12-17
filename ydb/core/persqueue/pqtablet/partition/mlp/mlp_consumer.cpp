@@ -43,10 +43,18 @@ void ReplyError(const TActorIdentity selfActorId, ui32 partitionId, const TActor
     selfActorId.Send(sender, new TEvPQ::TEvMLPErrorResponse(partitionId, Ydb::StatusIds::UNAVAILABLE, std::move(error)), 0, cookie);
 }
 
+const auto& GetEvPtr(const auto& request) {
+    if constexpr (requires { request.Ev; }) {
+        return request.Ev;
+    } else {
+        return request;
+    }
+}
+
 template<typename T>
 void ReplyErrorAll(const TActorIdentity selfActorId, ui32 partitionId, std::deque<T>& queue) {
     for (auto& ev : queue) {
-        ReplyError(selfActorId, partitionId, ev->Sender, ev->Cookie, "Actor destroyed");
+        ReplyError(selfActorId, partitionId, GetEvPtr(ev)->Sender, GetEvPtr(ev)->Cookie, "Actor destroyed");
     }
     queue.clear();
 }
@@ -232,7 +240,9 @@ void TConsumerActor::Queue(TEvPQ::TEvMLPReadRequest::TPtr& ev) {
         "Queue TEvPQ::TEvMLPReadRequest",
         {"ev", ev->Get()->Record.ShortDebugString()}
     );
-    ReadRequestsQueue.push_back(std::move(ev));
+    ReadRequestsQueue.push_back({
+        .Ev = std::move(ev),
+    });
 }
 
 void TConsumerActor::Queue(TEvPQ::TEvMLPCommitRequest::TPtr& ev) {
@@ -856,6 +866,8 @@ void TConsumerActor::ProcessEventQueue() {
     UpdateExternalLockedMessageGroupsIdRequestsQueue.clear();
 
     Storage->ProccessDeadlines();
+    // remove messages expired by retention so that a FIFO group whose first live message is delayed is not readable
+    Storage->Compact();
     LOG_T(
         "Dump NPQLOGPREFIX, afterDeadlinesDump",
         {"afterDeadlinesDump", Storage->DebugString()}
@@ -864,8 +876,9 @@ void TConsumerActor::ProcessEventQueue() {
     auto now = TAppData::TimeProvider->Now();
 
     TStorage::TPosition position;
-    std::deque<TEvPQ::TEvMLPReadRequest::TPtr> readRequestsQueue;
-    for (auto& ev : ReadRequestsQueue) {
+    std::deque<TReadRequest> readRequestsQueue;
+    for (auto& request : ReadRequestsQueue) {
+        auto& ev = request.Ev;
         // Use the same `now` reference for the whole batch so that a zero VisibilityTimeout yields
         // visibilityDeadline == now (i.e. the message is delivered but unlocked immediately).
         auto visibilityDeadline = now + ev->Get()->GetProcessingTimeout();
@@ -876,7 +889,7 @@ void TConsumerActor::ProcessEventQueue() {
             skipMessageGroups.insert(static_cast<ui32>(Hash(skipMessageGroup)) & 0x7FFFFFFF);
         }
 
-        auto messages = Storage->Read(
+        auto read = Storage->Read(
             now,
             visibilityDeadline,
             position,
@@ -884,7 +897,13 @@ void TConsumerActor::ProcessEventQueue() {
             ev->Get()->GetMaxNumberOfMessages(),
             ev->Get()->GetReceiveAttemptId()
         );
+        if (read.Rejected) {
+            Send(ev->Sender, new TEvPQ::TEvMLPErrorResponse(PartitionId, Ydb::StatusIds::BAD_REQUEST, "Receive attempt names a message behind the head of its ordered group"), 0, ev->Cookie);
+            continue;
+        }
+        auto messages = std::move(read.Messages);
 
+        const TDuration waitDuration = now - request.WaitForMessagesStartedAt;
         if (messages.empty() && ev->Get()->GetWaitDeadline() <= now) {
             // Optimization: do not need to upload the message body.
             LOG_D(
@@ -893,14 +912,17 @@ void TConsumerActor::ProcessEventQueue() {
                             {"cookie",
                 ev->Cookie}
             );
-            Send(ev->Sender, new TEvPQ::TEvMLPReadResponse(), 0, ev->Cookie);
+            auto response = std::make_unique<TEvPQ::TEvMLPReadResponse>();
+            response->Record.SetWaitDurationMs(waitDuration.MilliSeconds());
+            Send(ev->Sender, response.release(), 0, ev->Cookie);
             continue;
         } else if (messages.empty()) {
-            readRequestsQueue.push_back(std::move(ev));
+            request.WaitForMessagesStartedAt = Min(request.WaitForMessagesStartedAt, now);
+            readRequestsQueue.push_back(std::move(request));
             continue;
         }
 
-        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages));
+        PendingReadQueue.emplace_back(ev->Sender, ev->Cookie, std::move(messages), waitDuration);
     }
 
     ReadRequestsQueue = std::move(readRequestsQueue);
@@ -910,8 +932,6 @@ void TConsumerActor::ProcessEventQueue() {
 
 void TConsumerActor::Persist() {
     LOG_D("Persist");
-
-    Storage->Compact();
 
     auto batch = Storage->ExtractBatch();
     if (batch.Empty()) {

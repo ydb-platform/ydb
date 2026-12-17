@@ -176,7 +176,7 @@ void TNodeInfo::UpdateResourceValues(const TTabletInfo* tablet, const TMetrics& 
     Hive.UpdateTotalResourceValues(this, tablet, before, after, ResourceValues - oldResourceValues, normalizedValues - oldNormalizedValues);
 }
 
-bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debugState) const {
+bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debugState, bool checkPile) const {
     const auto& effectiveAllowedDomains = filter.GetEffectiveAllowedDomains();
     bool result = false;
 
@@ -218,7 +218,7 @@ bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debu
         return false;
     }
 
-    if (Hive.BridgeInfo) {
+    if (checkPile && Hive.BridgeInfo) {
         if (!filter.IsAllowedPile(BridgePileId)) {
             return false;
         }
@@ -443,6 +443,7 @@ void TNodeInfo::SendReconnect(const TActorId& local) {
 }
 
 void TNodeInfo::SetDown(bool down) {
+    const bool becameUp = Down && !down;
     Hive.UpdateCounterNodesDown(static_cast<i64>(down) - static_cast<i64>(Down));
     Down = down;
     if (Down) {
@@ -450,6 +451,14 @@ void TNodeInfo::SetDown(bool down) {
     } else {
         Hive.ObjectDistributions.AddNode(*this);
         Hive.ProcessWaitQueue();
+        if (becameUp && Hive.BridgeInfo) {
+            // a pile drain may have been waiting for a node in an allowed pile to move the tablets to; the nodes
+            // of a draining pile are left out, as a pile drain brings its own nodes back up when it ends
+            const auto* pile = Hive.FindPile(BridgePileId);
+            if (!(pile && pile->Drain) && TNodeFilter(Hive).IsAllowedPile(BridgePileId)) {
+                Hive.ProcessPileDrains();
+            }
+        }
     }
 }
 

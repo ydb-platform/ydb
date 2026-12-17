@@ -358,6 +358,7 @@ struct TUserTable : public TThrRefBase {
         using EMode = NKikimrSchemeOp::ECdcStreamMode;
         using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
         using EState = NKikimrSchemeOp::ECdcStreamState;
+        using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
 
         TString Name;
         EMode Mode;
@@ -369,6 +370,7 @@ struct TUserTable : public TThrRefBase {
         TMaybe<TString> AwsRegion;
         bool UserSIDs = false;
         bool TraceIds = false;
+        EPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
 
         TCdcStream() = default;
 
@@ -382,6 +384,7 @@ struct TUserTable : public TThrRefBase {
             , SchemaChanges(streamDesc.GetSchemaChanges())
             , UserSIDs(streamDesc.GetUserSIDs())
             , TraceIds(streamDesc.GetTraceIds())
+            , PartitioningMode(streamDesc.GetPartitioningMode())
         {
             if (const auto& awsRegion = streamDesc.GetAwsRegion()) {
                 AwsRegion = awsRegion;

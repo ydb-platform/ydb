@@ -102,7 +102,7 @@ namespace NKikimr::NBsController {
 
         GroupFailureModelChanged.insert(group->ID);
         group->CalculateGroupStatus();
-        group->CalculateLayoutStatus(&Self, group->Topology.get(), {});
+        group->CalculateLayoutStatus(&Self, {});
 
         NKikimrBlobDepot::TBlobDepotConfig config;
         config.SetVirtualGroupId(group->ID.GetRawId());
@@ -135,6 +135,14 @@ namespace NKikimr::NBsController {
                 continue;
             } else if (group->VirtualGroupState) {
                 throw TExError() << "group is already virtual" << TErrorParams::GroupId(groupId);
+            } else if (group->IsBridgePileOnly()) {
+                // bridged group is decommitted as a whole through its bridge proxy group, single piles are not
+                throw TExError() << "can't decommit a pile of bridged group, decommit its bridge proxy group instead"
+                    << TErrorParams::GroupId(groupId);
+            } else if (group->BridgeGroupInfo && Self.IsBeingRolledBack()) {
+                // the group has to stay the inline pile with all its data until it is made ordinary one
+                throw TExError() << "bridged group can't be decommitted while the cluster is being rolled back"
+                    << TErrorParams::GroupId(groupId);
             }
 
             group->DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::PENDING;
@@ -177,7 +185,8 @@ namespace NKikimr::NBsController {
                 for (auto it = storagePoolGroups.lower_bound({group->StoragePoolId, Min<TGroupId>()});
                         it != storagePoolGroups.end() && it->first == group->StoragePoolId; ++it) {
                     if (const TGroupInfo *poolGroup = Groups.Find(it->second)) {
-                        numPhysicalGroups += poolGroup->IsPhysicalGroup();
+                        // piles of bridged groups are not visible on their own, data goes to their proxy groups
+                        numPhysicalGroups += poolGroup->IsPhysicalGroup() && !poolGroup->IsBridgePileOnly();
                     } else {
                         throw TExGroupNotFound(it->second.GetRawId())
                             << TErrorParams::BoxId(std::get<0>(group->StoragePoolId))
@@ -305,6 +314,13 @@ namespace NKikimr::NBsController {
                 if (group->VirtualGroupState != NKikimrBlobStorage::EVirtualGroupState::WORKING) {
                     throw TExError() << "virtual group is not in WORKING state" << TErrorParams::GroupId(groupId);
                 }
+                // bridged group keeps its VDisks in its piles, and the one decommitted completely would get VDisks
+                // allocated outside of any pile
+                if (group->BridgeGroupInfo || (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE &&
+                        StoragePools.Get().at(group->StoragePoolId).BridgeMode)) {
+                    throw TExError() << "recommissioning of groups in bridge mode is not supported"
+                        << TErrorParams::GroupId(groupId);
+                }
 
                 switch (group->DecommitStatus) {
                     case NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS:
@@ -355,6 +371,9 @@ namespace NKikimr::NBsController {
         const TActorId ControllerId;
         const TGroupId GroupId;
         const std::optional<TBlobDepotDeleteQueueInfo> DeleteInfo;
+        std::optional<ui32> LocalLeasesFenced; // generation of the decommitted group fenced (see NBridge::MaxLocalLease)
+        ui32 PendingFences = 0;
+        bool FenceFailed = false;
 
     private:
         class TTxUpdateGroup : public TTransactionBase<TBlobStorageController> {
@@ -389,10 +408,11 @@ namespace NKikimr::NBsController {
                 Y_ABORT_UNLESS(group);
                 if (Callback(*group, *State)) {
                     group->CalculateGroupStatus();
-                    group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {
+                    group->CalculateLayoutStatus(Self, [&] {
                         const auto& pools = State->StoragePools.Get();
                         if (const auto it = pools.find(group->StoragePoolId); it != pools.end()) {
-                            return TGroupGeometryInfo(group->Topology->GType, it->second.GetGroupGeometry());
+                            return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
+                                State->GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
                         }
                         Y_DEBUG_ABORT();
                         return TGroupGeometryInfo();
@@ -507,6 +527,9 @@ namespace NKikimr::NBsController {
 
             switch (*group->VirtualGroupState) {
                 case NKikimrBlobStorage::EVirtualGroupState::NEW:
+                    if (NeedsLocalLeaseFence(*group)) {
+                        return FenceLocalLeases(*group);
+                    }
                     HiveCreate(group);
                     break;
 
@@ -526,6 +549,39 @@ namespace NKikimr::NBsController {
 
                 default:
                     Y_ABORT();
+            }
+        }
+
+        // parts of the decommitted bridged group stop getting tablet blocks, so local lease confirmations by them are
+        // retired first, while the group still takes writes
+        bool NeedsLocalLeaseFence(const TGroupInfo& group) const {
+            return group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING && group.BridgeGroupInfo &&
+                Self->StorageConfig && Self->StorageConfig->GetClusterStateDetails().HasLocalGetBlock() &&
+                LocalLeasesFenced != group.Generation;
+        }
+
+        void FenceLocalLeases(const TGroupInfo& group) {
+            if (PendingFences) {
+                return;
+            }
+            FenceFailed = false;
+            PendingFences = Self->SendLocalLeaseFence(SelfId(), group, group.Generation);
+            if (!PendingFences) {
+                LocalLeasesFenced = group.Generation;
+                Bootstrap();
+            }
+        }
+
+        void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
+            Y_ABORT_UNLESS(PendingFences);
+            FenceFailed |= ev->Get()->Status != NKikimrProto::OK;
+            if (--PendingFences) {
+                return;
+            } else if (FenceFailed) {
+                Schedule(TDuration::Seconds(1), new TEvents::TEvBootstrap);
+            } else {
+                LocalLeasesFenced = static_cast<ui32>(ev->Cookie);
+                Bootstrap();
             }
         }
 
@@ -909,7 +965,9 @@ namespace NKikimr::NBsController {
                 {"marker", "BSCVG15"},
                 {"groupId", group->ID.GetRawId()});
             Self->Execute(std::make_unique<TTxUpdateGroup>(this, [](TGroupInfo& group, TConfigState&) {
-                if (group.VDisksInGroup) {
+                // a group with data stays without its BlobDepot: an ordinary one keeps it on its VDisks, and a bridge
+                // proxy group, which has none, on its parts
+                if (group.VDisksInGroup || group.BridgeGroupInfo) {
                     group.VirtualGroupName = {};
                     group.VirtualGroupState = {};
                     group.HiveId = {};
@@ -992,6 +1050,7 @@ namespace NKikimr::NBsController {
                 hFunc(TEvHive::TEvReassignOnDecommitGroupReply, Handle);
                 hFunc(TEvHive::TEvDeleteTabletReply, Handle);
                 hFunc(TEvBlobDepot::TEvApplyConfigResult, Handle);
+                hFunc(TEvBlobStorage::TEvBlockResult, Handle);
 
                 default:
                     Y_DEBUG_ABORT("unexpected event Type# %08" PRIx32, type);
@@ -1108,6 +1167,23 @@ namespace NKikimr::NBsController {
                 } else if (group->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS) {
                     std::tie(Status, ErrorReason) = std::make_tuple(NKikimrProto::ERROR, "group is not being decommitted");
                 } else {
+                    if (group->BridgeGroupInfo) {
+                        // bridged group is decommitted as a whole: release piles along with their VDisks (except for
+                        // the inline one, which is the group itself) and turn this group into an ordinary virtual one
+                        const std::vector<TGroupId> pileGroupIds = TConfigState::GetBridgeParts(*group);
+                        group->BridgeGroupInfo.reset();
+                        group->BridgePileId = TBridgePileId();
+                        group->BridgeProxyGroupId.reset();
+
+                        // group entries are held by pointers, so deleting other groups keeps `group` valid
+                        for (const TGroupId pileGroupId : pileGroupIds) {
+                            if (const TGroupInfo *pileGroup = state.Groups.Find(pileGroupId)) {
+                                state.DeleteExistingGroupWithVSlots(*pileGroup);
+                            } else {
+                                Y_DEBUG_ABORT_S("pile group not found GroupId# " << groupId << " PileGroupId# " << pileGroupId);
+                            }
+                        }
+                    }
                     for (const TVSlotInfo *vslot : group->VDisksInGroup) {
                         state.DestroyVSlot(vslot->VSlotId);
                     }

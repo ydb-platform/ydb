@@ -64,6 +64,10 @@ private:
     TExprNode::TPtr BuildOlapAggregateRow(const TProgramFields& fields) const;
     // The intermediate AVG state built from the sum and count in the program row.
     TExprNode::TPtr BuildOlapAverageState(const TOlapAggregation& aggregation, const TProgramFields& fields) const;
+    // The program fields of the columns the program of the read computes, see TOpRead::GetComputedColumns, by the
+    // IDs which name them in the program. A column the read no longer outputs still has its field. `olapNames` maps
+    // the IDs of the stored columns to their names.
+    THashMap<TString, TString> GetOlapComputedFields(const THashMap<TString, TString>& olapNames) const;
     // Add the compute sharding keys to the read settings.
     TExprNode::TPtr AddOlapComputeSharding(TExprNode::TPtr settings) const;
 

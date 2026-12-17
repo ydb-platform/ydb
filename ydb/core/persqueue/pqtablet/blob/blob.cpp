@@ -8,6 +8,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/core/base/appdata.h>
 
+#include <algorithm>
+
 namespace NKikimr {
 namespace NPQ {
 
@@ -162,7 +164,16 @@ void TBatch::AddBlob(const TClientBlob &b) {
         offsetDelta += b.LogicalMessageCount;
     }
 
+    ui64 offsetFromBatchStart = 0;
+    if (!Blobs.empty()) {
+        const auto& previous = Blobs.back();
+        offsetFromBatchStart = previous.OffsetFromBatchStart;
+        if (previous.IsLastPart()) {
+            offsetFromBatchStart += previous.LogicalMessageCount;
+        }
+    }
     Blobs.push_back(b);
+    Blobs.back().OffsetFromBatchStart = offsetFromBatchStart;
     unpackedSize += b.GetSerializedSize();
     if (b.IsLastPart()) {
         count += b.LogicalMessageCount;
@@ -170,7 +181,7 @@ void TBatch::AddBlob(const TClientBlob &b) {
         InternalPartsPos.push_back(i);
     }
 
-    if (Header.HasOffsetDelta() || b.LogicalMessageCount > 1) {
+    if (CanWriteOffsetDeltaInKeys() || Header.HasOffsetDelta() || b.LogicalMessageCount > 1) {
         Header.SetOffsetDelta(offsetDelta);
     } else {
         Header.ClearOffsetDelta();
@@ -242,8 +253,9 @@ ui32 TBatch::GetPackedSize() const {
 
 TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
     AFL_ENSURE(!Packed);
+    const TPosition notFound{Max<ui32>(), 0, 0};
     if (offset < GetOffset() || (offset == GetOffset() && partNo < GetPartNo())) {
-        return TPosition{Max<ui32>(), 0, 0};
+        return notFound;
     }
 
     if (!HasOffsetDelta()) {
@@ -259,34 +271,49 @@ TPosition TBatch::FindPos(const ui64 offset, const ui16 partNo) const {
         }
 
         if (pos >= Blobs.size()) {
-            return TPosition{Max<ui32>(), 0, 0};
+            return notFound;
         }
 
         if (!Blobs[pos].PartData && partNo == 0) {
             return TPosition{pos, offset, partNo};
         } else if (!Blobs[pos].PartData) {
-            return TPosition{Max<ui32>(), 0, 0};
+            return notFound;
         }
 
         return partNo == Blobs[pos].GetPartNo() ?
             TPosition{pos, offset, partNo} :
-            TPosition{Max<ui32>(), 0, 0};
+            notFound;
     }
 
-    ui64 curOffset = GetOffset();
-    ui16 curPartNo = GetPartNo();
-    for (size_t i = 0; i < Blobs.size(); ++i) {
-        if (curOffset <= offset && curOffset + Blobs[i].LogicalMessageCount > offset && curPartNo == partNo) {
-            return TPosition{static_cast<ui32>(i), curOffset, curPartNo};
-        }
-        if (Blobs[i].IsLastPart()) {
-            curOffset += Blobs[i].LogicalMessageCount;
-            curPartNo = 0;
-        } else {
-            ++curPartNo;
-        }
+    const ui64 relativeOffset = offset - GetOffset();
+    if (GetPartNo() == 0 && InternalPartsPos.empty() && GetOffsetDelta() == Blobs.size()) {
+        return relativeOffset < Blobs.size() && partNo == 0
+            ? TPosition{static_cast<ui32>(relativeOffset), offset, partNo}
+            : notFound;
     }
-    return TPosition{Max<ui32>(), 0, 0};
+
+    const auto next = std::ranges::upper_bound(Blobs, relativeOffset, {}, &TClientBlob::OffsetFromBatchStart);
+    if (next == Blobs.begin()) {
+        return notFound;
+    }
+
+    // Parts of the same record share an offset and are stored in consecutive order.
+    const size_t lastPos = next - Blobs.begin() - 1;
+    const auto& last = Blobs[lastPos];
+    const ui16 lastPartNo = last.GetPartNo();
+    if (partNo > lastPartNo || static_cast<size_t>(lastPartNo - partNo) > lastPos) {
+        return notFound;
+    }
+
+    const size_t pos = lastPos - (lastPartNo - partNo);
+    const auto& blob = Blobs[pos];
+    const ui64 blobOffsetFromBatchStart = blob.OffsetFromBatchStart;
+    if (blobOffsetFromBatchStart != last.OffsetFromBatchStart || blob.GetPartNo() != partNo
+        || relativeOffset - blobOffsetFromBatchStart >= blob.LogicalMessageCount) {
+        return notFound;
+    }
+
+    return TPosition{static_cast<ui32>(pos), GetOffset() + blobOffsetFromBatchStart, partNo};
 }
 
 
@@ -313,12 +340,24 @@ ui32 THead::FindPos(const ui64 offset, const ui16 partNo) const {
         --i;
     }
 
-    if (i == 0) {
-        if (Batches[i].IsGreaterThan(offset, partNo)) {
-            return Max<ui32>();
-        } else {
-            return 0;
+    if (Batches[i].IsGreaterThan(offset, partNo)) {
+        return Max<ui32>();
+    }
+
+    // Parts of one client batch share its starting offset, even when the batch
+    // contains several logical messages. For example, a client batch covering
+    // offsets [100, 105) may have parts 0, 1 and 2 in separate storage batches:
+    //     B0: (100, 0)    B1: (100, 1)    B2: (100, 2)
+    // For a read at (103, 0), the search above stops at B2, but we need B0.
+    // Walk back while the current batch starts after the requested part and
+    // the previous batch still covers the requested offset. OffsetDelta in
+    // its header lets us check this without unpacking the batch.
+    while (i > 0 && Batches[i].GetPartNo() > partNo) {
+        const auto& previous = Batches[i - 1];
+        if (!previous.HasOffsetDelta() || previous.GetOffset() + previous.GetOffsetDelta() <= offset) {
+            break;
         }
+        --i;
     }
 
     return i;
@@ -327,11 +366,21 @@ ui32 THead::FindPos(const ui64 offset, const ui16 partNo) const {
 void THead::AddBatch(const TBatch& batch) {
     auto& b = Batches.emplace_back(batch);
     InternalPartsCount += b.GetInternalPartsCount();
+
+    if (batch.HasOffsetDelta()) {
+        TrailingOffsetDelta = batch.GetOffsetDelta() - batch.GetCount();
+    } else if (!batch.Packed && !batch.Blobs.empty()) {
+        const auto& lastBlob = batch.Blobs.back();
+        TrailingOffsetDelta = !lastBlob.IsLastPart() ? lastBlob.LogicalMessageCount : 0;
+    } else {
+        TrailingOffsetDelta = 0;
+    }
 }
 
 void THead::ClearBatches() {
     Batches.clear();
     InternalPartsCount = 0;
+    TrailingOffsetDelta = 0;
 }
 
 const std::deque<TBatch>& THead::GetBatches() const {
@@ -361,11 +410,12 @@ void THead::AddBlob(const TClientBlob& blob) {
     InternalPartsCount -= batch.GetInternalPartsCount();
     batch.AddBlob(blob);
     InternalPartsCount += batch.GetInternalPartsCount();
+    TrailingOffsetDelta = !blob.IsLastPart() ? blob.LogicalMessageCount : 0;
 }
 
 void THead::Clear()
 {
-    Offset = PartNo = PackedSize = 0;
+    Offset = PartNo = PackedSize = TrailingOffsetDelta = 0;
     ClearBatches();
 }
 
@@ -397,17 +447,7 @@ ui64 THead::GetOffsetDelta() const
     if (Batches.empty())
         return 0;
 
-    if (Batches.back().HasOffsetDelta()) {
-        return Batches.back().GetOffset() - Offset + Batches.back().GetOffsetDelta();
-    }
-
-    ui64 lastBatchOffsetDelta = 0;
-    if (!Batches.back().Blobs.empty()) {
-        const auto& lastBlob = Batches.back().Blobs.back();
-        lastBatchOffsetDelta = Batches.back().GetCount() + (!lastBlob.IsLastPart() ? 1 : 0);
-    }
-
-    return Batches.back().GetOffset() - Offset + lastBatchOffsetDelta;
+    return GetCount() + TrailingOffsetDelta;
 }
 
 
@@ -625,15 +665,18 @@ ui64 TPartitionedBlob::GetOffsetDelta() const {
     }
     if (newHeadIncluded) {
         offsetDelta += NewHead.GetOffsetDelta();
-    }
-
-    if (!Blobs.empty()) {
-        for (const auto& blob : Blobs) {
-            if (!blob.PartData || blob.PartData->PartNo == 0) {
-                offsetDelta += blob.LogicalMessageCount;
-            }
+        if (headIncluded) {
+            offsetDelta -= Head.TrailingOffsetDelta;
         }
     }
+
+    for (size_t i = 0; i < Blobs.size(); ++i) {
+        const auto& blob = Blobs[i];
+        if (!blob.PartData || blob.PartData->PartNo == 0 || (i == 0 && !headIncluded && !newHeadIncluded)) {
+            offsetDelta += blob.LogicalMessageCount;
+        }
+    }
+
     return offsetDelta;
 }
 
@@ -647,10 +690,9 @@ auto TPartitionedBlob::CreateFormedBlob(ui32 size, bool useRename) -> std::optio
     AFL_ENSURE(NewHead.GetNextOffset() >= (GlueHead ? Head.Offset : NewHead.Offset));
 
     const ui64 offsetDelta = CanWriteOffsetDeltaInKeys() ? GetOffsetDelta() : 0;
-    TMaybe<ui32> keyOffsetDelta;
+    TMaybe<ui64> keyOffsetDelta;
     if (offsetDelta > 0) {
-        AFL_ENSURE(offsetDelta <= Max<ui32>());
-        keyOffsetDelta = static_cast<ui32>(offsetDelta);
+        keyOffsetDelta = offsetDelta;
     }
 
     TKey tmpKey, dataKey;
@@ -736,7 +778,7 @@ auto TPartitionedBlob::Add(TClientBlob&& blob) -> std::optional<TFormedBlobInfo>
     }
     BlobsSize += size + GetMaxHeaderSize();
     ++NextPartNo;
-    Blobs.push_back(blob);
+    Blobs.push_back(std::move(blob));
     if (!IsComplete()) {
         ++InternalPartsCount;
     }

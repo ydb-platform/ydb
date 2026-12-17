@@ -18,6 +18,7 @@ class TestYdbWorkload(StressFixture):
             "enable_fulltext_index_prefix": True,
             "enable_fulltext_index_row_id": True,
             "enable_compact_fulltext_index": True,
+            "enable_fulltext_index_ttl": True,
             "enable_add_unique_index": True,
             "enable_json_index": True,
             "enable_json_index_auto_select": True,

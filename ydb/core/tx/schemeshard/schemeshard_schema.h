@@ -1928,6 +1928,7 @@ struct Schema : NIceDb::Schema {
         struct SchemaChanges: Column<10, NScheme::NTypeIds::Bool> {};
         struct UserSIDs: Column<11, NScheme::NTypeIds::Bool> {};
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
+        struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1942,7 +1943,8 @@ struct Schema : NIceDb::Schema {
             ResolvedTimestampsIntervalMs,
             SchemaChanges,
             UserSIDs,
-            TraceIds
+            TraceIds,
+            PartitioningMode
         >;
     };
 
@@ -1959,6 +1961,7 @@ struct Schema : NIceDb::Schema {
         struct SchemaChanges: Column<10, NScheme::NTypeIds::Bool> {};
         struct UserSIDs: Column<11, NScheme::NTypeIds::Bool> {};
         struct TraceIds: Column<12, NScheme::NTypeIds::Bool> {};
+        struct PartitioningMode: Column<15, NScheme::NTypeIds::Uint32> { using Type = NKikimrSchemeOp::ECdcStreamPartitioningMode; static constexpr Type Default = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect; };
 
         using TKey = TableKey<OwnerPathId, LocalPathId>;
         using TColumns = TableColumns<
@@ -1973,7 +1976,8 @@ struct Schema : NIceDb::Schema {
             ResolvedTimestampsIntervalMs,
             SchemaChanges,
             UserSIDs,
-            TraceIds
+            TraceIds,
+            PartitioningMode
         >;
     };
 
@@ -2734,7 +2738,15 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, AlterVersion, TestShards, CmdInitialize>;
     };
 
+    struct DatabaseFreezes : Table<141> {
+        struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct State : Column<2, NScheme::NTypeIds::String> {};
+        using TKey = TableKey<PathId>;
+        using TColumns = TableColumns<PathId, State>;
+    };
+
     using TTables = SchemaTables<
+        DatabaseFreezes,
         Paths,
         TxInFlight,
         TxDependencies,

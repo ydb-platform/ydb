@@ -3604,6 +3604,7 @@ struct TCdcStreamSettings {
     using EMode = NKikimrSchemeOp::ECdcStreamMode;
     using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
     using EState = NKikimrSchemeOp::ECdcStreamState;
+    using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
 
     #define OPTION(type, name) \
         TSelf&& With##name(type value) && { \
@@ -3621,6 +3622,7 @@ struct TCdcStreamSettings {
     OPTION(EState, State);
     OPTION(bool, UserSIDs);
     OPTION(bool, TraceIds);
+    OPTION(EPartitioningMode, PartitioningMode);
 
     #undef OPTION
 };
@@ -3670,6 +3672,7 @@ struct TCdcStreamInfo
             .WithAwsRegion(desc.GetAwsRegion())
             .WithUserSIDs(desc.GetUserSIDs())
             .WithTraceIds(desc.GetTraceIds())
+            .WithPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
         );
         TPtr alterData = result->CreateNextVersion();
         alterData->State = EState::ECdcStreamStateReady;
@@ -3696,6 +3699,7 @@ struct TCdcStreamInfo
         }
         desc.SetUserSIDs(UserSIDs);
         desc.SetTraceIds(TraceIds);
+        desc.SetPartitioningMode(PartitioningMode);
     }
 
     void FinishAlter() {

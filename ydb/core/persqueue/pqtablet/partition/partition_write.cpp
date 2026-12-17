@@ -161,6 +161,9 @@ THashMap<TString, NKikimr::NPQ::TOwnerInfo>::iterator TPartition::DropOwner(THas
 void TPartition::Handle(TEvPQ::TEvChangeOwner::TPtr& ev, const TActorContext& ctx) {
     LOG_T("TPartition::HandleOnWrite TEvChangeOwner");
 
+    WriteInitThrottledMs.Update(ev->Get()->WriteSessionQuotaWaitTime.MilliSeconds(), ctx.Now());
+    WriteInitSessions.Update(1, ctx.Now());
+
     bool res = OwnerPipes.insert(ev->Get()->PipeClient).second;
     PQ_ENSURE(res);
     WaitToChangeOwner.push_back(ev->Release());
@@ -763,6 +766,12 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         return;
     }
 
+    const auto& mirrorer = ev->Get()->MirrorerActor;
+    if (mirrorer && mirrorer != GetActiveMirrorer()) {
+        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return;
+    }
+
     const bool mirroredPartition = MirroringEnabled(Config);
 
     if (ShouldUseDeduplicationQueue() && ev->Get()->ExternalDeduplicationStatus == TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked) {
@@ -876,7 +885,9 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         size += msg.Data.size();
         TString sourceId = msg.SourceId;
         bool needToChangeOffset = msg.PartNo + 1 == msg.TotalParts;
-        EmplacePendingRequest(TWriteMsg{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo}, NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
+        TWriteMsg write{ev->Get()->Cookie, offset, std::move(msg), ev->Get()->InitialSeqNo};
+        write.MirrorerActor = mirrorer;
+        EmplacePendingRequest(std::move(write), NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(ev->TraceId), "Topic.Partition.WriteMessage"), ctx);
         PendingRequests.back().Span.Attribute("source_id", std::move(sourceId));
         if (KVWriteInProgress) { // We are currently writing previous blob
             PendingRequests.back().WaitPreviousWriteSpan = NWilson::TSpan(TWilsonTopic::TopicDetailed, NWilson::TTraceId(PendingRequests.back().Span.GetTraceId()), "Topic.Partition.WaitPreviousWrite");
@@ -905,7 +916,7 @@ void TPartition::HandleOnIdle(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const TA
 void TPartition::HandleOnWrite(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const TActorContext& ctx) {
     LOG_T("TPartition::HandleOnWrite TEvRegisterMessageGroup");
 
-    const auto& body = ev->Get()->Body;
+    auto& body = ev->Get()->Body;
 
     auto it = SourceIdStorage.GetInMemorySourceIds().find(body.SourceId);
     if (it != SourceIdStorage.GetInMemorySourceIds().end()) {
@@ -921,6 +932,16 @@ void TPartition::HandleOnWrite(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const T
             if (!body.AfterSplit) {
                 return ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
                     "AfterSplit must be set");
+            }
+            if (Config.GetSplitByPartitionKey() && it->second.KeyRange) {
+                NKikimrPQ::TPartitionKeyRange keyRange;
+                it->second.KeyRange->Serialize(keyRange);
+                if (body.KeyRange && (body.KeyRange->GetFromBound() != keyRange.GetFromBound()
+                        || body.KeyRange->GetToBound() != keyRange.GetToBound())) {
+                    return ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
+                        "Key range does not match the split registration");
+                }
+                body.KeyRange = std::move(keyRange);
             }
             break;
         default:
@@ -1142,6 +1163,12 @@ void TPartition::ExecRequest(TSplitMessageGroupMsg& msg, ProcessParameters& para
 TPartition::EProcessResult TPartition::PreProcessRequest(TWriteMsg& p,
                                                          TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers)
 {
+    if (p.MirrorerActor && p.MirrorerActor != GetActiveMirrorer()) {
+        WriteInflightSize -= p.Msg.Data.size();
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return EProcessResult::ContinueDrop;
+    }
+
     if (!CanWrite()) {
         WriteInflightSize -= p.Msg.Data.size();
         ScheduleReplyError(p.Cookie, false, InactivePartitionErrorCode,
@@ -1336,6 +1363,11 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     WriteInflightSize -= p.Msg.Data.size();
 
     const auto& ctx = ActorContext();
+
+    if (p.MirrorerActor && p.MirrorerActor != GetActiveMirrorer()) {
+        ScheduleReplyError(p.Cookie, false, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return false;
+    }
 
     ui64& curOffset = parameters.CurOffset;
     auto& sourceIdBatch = parameters.SourceIdBatch;
@@ -1666,6 +1698,26 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     }
 
     if (lastBlobPart) {
+        // One multipart message may span several KV write cycles. For example,
+        // A was persisted in a previous cycle; B and C are still pending writes:
+        //
+        //   KV:          tmp_A -> payload_A
+        //   request:     CmdWrite(tmp_B, payload_B), CmdWrite(tmp_C, payload_C)
+        //   formedBlobs: [A: tmp_A -> data_A] [B: tmp_B -> data_B] [C: tmp_C -> data_C]
+        //
+        // RenameTmpCmdWrites changes the keys INSIDE the pending CmdWrite commands
+        // to data_B and data_C and returns curWrites = 2. It does not rename A in KV.
+        // The last curWrites entries of formedBlobs correspond to these pending
+        // writes; only the earlier entries need an actual CmdRename in KV.
+        // Thus RenameFormedBlobs uses i + curWrites < formedBlobs.size():
+        // for three blobs and curWrites = 2, only A (i = 0) needs CmdRename.
+        //
+        //   Resulting request (command order omitted):
+        //     CmdRename(tmp_A -> data_A)
+        //     CmdWrite(data_B, payload_B)
+        //     CmdWrite(data_C, payload_C)
+        //
+        // Parts still in PartitionedBlob.Blobs are handled below via NewHead.
         PQ_ENSURE(BlobEncoder.PartitionedBlob.IsComplete());
         ui32 curWrites = RenameTmpCmdWrites(request);
         PQ_ENSURE(curWrites <= BlobEncoder.PartitionedBlob.GetFormedBlobs().size());
@@ -1730,8 +1782,18 @@ std::pair<TKey, ui32> TPartition::GetNewFastWriteKeyImpl(bool headCleared, ui32 
     BlobEncoder.DataKeysHead[TotalLevels - 1].AddKey(key, BlobEncoder.NewHead.PackedSize);
     PQ_ENSURE(headSize + BlobEncoder.NewHead.PackedSize <= 3 * MaxSizeCheck);
 
+    // Fast write does not retain Head batches or DataKeysHead entries between
+    // write cycles: SyncHeadFastWrite moves persisted keys to DataKeysBody and
+    // clears the levels. Thus the only key here describes the entire NewHead.
+    // Compact reuses the shared level machinery and may promote this single key
+    // through size thresholds; it does not merge it with previously written blobs.
+    // The resulting key still covers exactly NewHead, so SerializeForKey writes
+    // only NewHead batches here (Head is empty).
+    // TODO: Simplify fast write by removing the DataKeysHead insertion and this
+    // Compact call; return {key, NewHead.PackedSize} directly, keeping the relevant
+    // invariant checks. There are no previous head keys to merge in this path.
     auto res = BlobEncoder.Compact(key, headCleared);
-    PQ_ENSURE(res.first.HasSuffix());//may compact some KV blobs from head, but new KV blob is from head too
+    PQ_ENSURE(res.first.HasSuffix());
     PQ_ENSURE(res.second >= BlobEncoder.NewHead.PackedSize); //at least new data must be writed
     PQ_ENSURE(res.second <= MaxBlobSize);
 

@@ -123,6 +123,10 @@ public:
         if (!pool->GetKind()) {
             pool->SetKind(Pool->Kind);
         }
+        if (PoolId) {
+            // the mode of the existing pool is the one resolved at its creation, or set by BSC afterwards
+            pool->ClearBridgeMode();
+        }
 
         YDB_LOG_DEBUG("Send pool request",
             {"logPrefix", LogPrefix},
@@ -1891,6 +1895,7 @@ void TTenantsManager::ClearState()
     Tenants.clear();
     TenantIdToName.clear();
     RemovedTenants.clear();
+    ReadOnlyOperations.ClearState();
     SlotStats.Clear();
     DecommittedGroups.clear();
 }
@@ -1907,6 +1912,7 @@ void TTenantsManager::Bootstrap(const TActorContext &ctx)
 
 void TTenantsManager::Detach()
 {
+    ReadOnlyOperations.Detach();
     PassAway();
 }
 
@@ -2317,9 +2323,9 @@ void TTenantsManager::AllocateTenantPools(TTenant::TPtr tenant, const TActorCont
 {
     if (!tenant->HasPoolsToCreate()) {
         if (tenant->State == TTenant::CREATING_POOLS)
-            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::CREATING_SUBDOMAIN), ctx);
+            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::CREATING_SUBDOMAIN), ctx);
         else if (tenant->State == TTenant::REMOVING_GROUPS) {
-            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::RUNNING), ctx);
+            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::RUNNING), ctx);
         }
         return;
     }
@@ -2635,7 +2641,9 @@ void TTenantsManager::ProcessTenantActions(TTenant::TPtr tenant, const TActorCon
 }
 
 TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TString &id,
-                                                                    Ydb::Operations::Operation &operation)
+                                                                    const TString &token,
+                                                                    Ydb::Operations::Operation &operation,
+                                                                    const TActorContext &ctx)
 {
     operation.set_id(id);
 
@@ -2694,6 +2702,26 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
         } else {
             operation.set_ready(true);
             operation.set_status(Ydb::StatusIds::NOT_FOUND);
+        }
+    } else if (action == TTenant::SET_DATA_READ_ONLY) {
+        Ydb::StatusIds::StatusCode code;
+        TString error;
+        if (!CheckAccess(token, code, error, ctx)) {
+            operation.set_ready(true);
+            operation.set_status(code);
+            auto issue = operation.add_issues();
+            issue->set_severity(NYql::TSeverityIds::S_ERROR);
+            issue->set_message(error);
+            return nullptr;
+        }
+
+        const auto* saved = ReadOnlyOperations.Find(txId);
+        if (!saved || saved->GetPath() != path) {
+            operation.set_ready(true);
+            operation.set_status(Ydb::StatusIds::NOT_FOUND);
+        } else {
+            ReadOnlyOperations.FillOperation(txId, operation);
+            tenant = GetTenant(path);
         }
     } else if (action == TTenant::REMOVE) {
         tenant = GetTenant(path);
@@ -3211,7 +3239,7 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         SlotStats.AllocateSlots(pr.second->Slots);
     }
 
-    return true;
+    return ReadOnlyOperations.DbLoadState(txc);
 }
 
 void TTenantsManager::DbRemoveComputationalUnit(TTenant::TPtr tenant,
@@ -3590,7 +3618,11 @@ void TTenantsManager::DbUpdateScaleRecommenderPolicies(TTenant::TPtr tenant,
 void TTenantsManager::Handle(TEvConsole::TEvAlterTenantRequest::TPtr &ev, const TActorContext &ctx)
 {
     Counters.Inc(COUNTER_ALTER_REQUESTS);
-    ProcessOrDelayTx(CreateTxAlterTenant(ev), ctx);
+    if (ev->Get()->Record.GetRequest().has_data_read_only()) {
+        TxProcessor->ProcessTx(CreateTxSetTenantDataReadOnly(ev), ctx);
+    } else {
+        ProcessOrDelayTx(CreateTxAlterTenant(ev), ctx);
+    }
 }
 
 void TTenantsManager::Handle(TEvConsole::TEvCreateTenantRequest::TPtr &ev, const TActorContext &ctx)
@@ -3668,10 +3700,11 @@ void TTenantsManager::Handle(TEvConsole::TEvGetOperationRequest::TPtr &ev, const
 
     auto resp = MakeHolder<TEvConsole::TEvGetOperationResponse>();
     auto &operation = *resp->Record.MutableResponse()->mutable_operation();
-    FillOperationStatus(ev->Get()->Record.GetRequest().id(), operation);
+    const auto &rec = ev->Get()->Record;
+    FillOperationStatus(rec.GetRequest().id(), rec.GetUserToken(), operation, ctx);
 
     if (operation.status())
-        Counters.Inc(operation.status(), COUNTER_CREATE_RESPONSES);
+        Counters.Inc(operation.status(), COUNTER_GET_OPERATION_RESPONSES);
 
     YDB_LOG_TRACE_CTX(ctx, "Send TEvConsole::TEvGetOperationResponse",
         {"ev", resp->Record.ShortDebugString()});
@@ -3748,7 +3781,7 @@ void TTenantsManager::Handle(TEvConsole::TEvNotifyOperationCompletionRequest::TP
 {
     auto &rec = ev->Get()->Record;
     Ydb::Operations::Operation operation;
-    auto tenant = FillOperationStatus(rec.GetRequest().id(), operation);
+    auto tenant = FillOperationStatus(rec.GetRequest().id(), rec.GetUserToken(), operation, ctx);
 
     if (operation.ready() && operation.status() != Ydb::StatusIds::NOT_FOUND) {
         auto resp = MakeHolder<TEvConsole::TEvOperationCompletionNotification>();
@@ -3762,7 +3795,14 @@ void TTenantsManager::Handle(TEvConsole::TEvNotifyOperationCompletionRequest::TP
             YDB_LOG_DEBUG_CTX(ctx, "Add subscription",
                 {"tenantPath", tenant->Path},
                 {"sender", ev->Sender});
-            tenant->Subscribers.push_back(ev->Sender);
+            TOperationId operationId(rec.GetRequest().id());
+            const auto& actions = operationId.GetValue("action");
+            if (actions.size() == 1 && *actions[0] == ToString(ui32(TTenant::SET_DATA_READ_ONLY))) {
+                const auto& ids = operationId.GetValue("txid");
+                ReadOnlyOperations.Subscribe(FromString<ui64>(*ids[0]), ev->Sender);
+            } else {
+                tenant->Subscribers.push_back(ev->Sender);
+            }
         }
 
         auto resp = MakeHolder<TEvConsole::TEvNotifyOperationCompletionResponse>();
@@ -3811,7 +3851,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolShrinking::TPtr &ev, const TActo
         return;
     }
 
-    TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_GROUPS), ctx);
+    TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_GROUPS), ctx);
     TxProcessor->ProcessTx(CreateTxUpdatePoolState(tenant, pool, ev->Sender,
                                                    TStoragePool::SHRINKING),
                            ctx);
@@ -3847,7 +3887,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
         pool->Worker = TActorId();
         pool->GroupFitErrors = 0;
         tenant->Issue = issue;
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_POOLS), ctx);
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_POOLS), ctx);
     } else {
         YDB_LOG_CRIT_CTX(ctx, "Couldn't update storage pool",
             {"poolName", pool->Config.GetName()},
@@ -3895,6 +3935,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvStateLoaded::TPtr &/*ev*/, const TAc
 {
     for (auto &pr : Tenants)
         ProcessTenantActions(pr.second, ctx);
+    ReadOnlyOperations.Resume(ctx);
 }
 
 void TTenantsManager::Handle(TEvPrivate::TEvSubdomainFailed::TPtr &ev, const TActorContext &ctx)
@@ -3941,7 +3982,7 @@ void TTenantsManager::Handle(TEvPrivate::TEvSubdomainFailed::TPtr &ev, const TAc
             {"code", code},
             {"issue", issue});
 
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path,
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant,
                                                          TTenant::REMOVING_POOLS,
                                                          tenant->Worker),
                                ctx);
@@ -4030,11 +4071,22 @@ void TTenantsManager::Handle(TEvPrivate::TEvSubdomainReady::TPtr &ev, const TAct
 void TTenantsManager::Handle(TEvPrivate::TEvSubdomainRemoved::TPtr &ev, const TActorContext &ctx)
 {
     auto tenant = ev->Get()->Tenant;
-    Y_ABORT_UNLESS(tenant == GetTenant(tenant->Path));
-    Y_ABORT_UNLESS(tenant->State == TTenant::REMOVING_SUBDOMAIN);
-    Y_ABORT_UNLESS(tenant->Worker == ev->Sender);
+    auto currentTenant = GetTenant(tenant->Path);
+    if (tenant != currentTenant
+        || tenant->State != TTenant::REMOVING_SUBDOMAIN
+        || tenant->Worker != ev->Sender)
+    {
+        YDB_LOG_DEBUG_CTX(ctx, "Ignoring outdated subdomain removal",
+            {"tenantPath", tenant->Path},
+            {"state", tenant->State},
+            {"tenantRegistered", bool(currentTenant)},
+            {"tenantMatches", tenant == currentTenant},
+            {"expectedWorker", tenant->Worker},
+            {"sender", ev->Sender});
+        return;
+    }
 
-    TxProcessor->ProcessTx(CreateTxRemoveComputationalUnits(tenant), ctx);
+    TxProcessor->ProcessTx(CreateTxRemoveComputationalUnits(tenant, ev->Sender), ctx);
 }
 
 void TTenantsManager::Handle(TEvPrivate::TEvGroupsDecommitted::TPtr &ev, const TActorContext &ctx)
@@ -4117,7 +4169,7 @@ void TTenantsManager::Handle(TEvTenantSlotBroker::TEvTenantState::TPtr &ev, cons
     tenant->StatusRequests.clear();
 
     if (tenant->State == TTenant::REMOVING_UNITS)
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant->Path, TTenant::REMOVING_POOLS), ctx);
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_POOLS), ctx);
 }
 
 void TTenantsManager::Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr &ev, const TActorContext &ctx)

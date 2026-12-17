@@ -324,6 +324,7 @@ namespace NRuntimeEvents {
 enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
+    TRIGGER_REDISCOVERY,
 };
 
 } // NRuntimeEvents

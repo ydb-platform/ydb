@@ -7,12 +7,14 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
 
 #include <optional>
+#include <variant>
 
 namespace NKikimr::NReplication::NController {
 
@@ -48,6 +50,7 @@ struct TEvPrivate {
         EvCancelCreateStream,
         EvCancelDropStream,
         EvExpireWorkerLag,
+        EvRetryCommit,
 
         EvEnd,
     };
@@ -208,6 +211,22 @@ struct TEvPrivate {
 
     struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
 
+    struct TEvRetryCommit: public TEventLocal<TEvRetryCommit, EvRetryCommit> {
+        enum class EKind {
+            Index,
+            Global,
+        };
+
+        const EKind Kind;
+        TEvTxUserProxy::TEvProposeTransactionStatus::TPtr Status;
+
+        explicit TEvRetryCommit(EKind kind, TEvTxUserProxy::TEvProposeTransactionStatus::TPtr status)
+            : Kind(kind)
+            , Status(std::move(status))
+        {
+        }
+    };
+
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };
 
@@ -250,7 +269,7 @@ struct TEvPrivate {
         : public TGenericSchemeResult<TEvSchemaChangeDstAlterResult, EvSchemaChangeDstAlterResult>
     {
         const ui64 DstAlterTxId;
-        bool RequiresTargetFlush = false;
+        bool StoppedBeforeTableChange = false;
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -300,7 +319,10 @@ struct TEvPrivate {
     };
 
     struct TEvDescribeTargetsResult: public TEventLocal<TEvDescribeTargetsResult, EvDescribeTargetsResult> {
-        using TResult = THashMap<ui64, std::optional<NYdb::NTable::TDescribeTableResult>>;
+        using TTableResult = std::optional<NYdb::NTable::TDescribeTableResult>;
+        using TTopicLagMs = std::optional<ui64>;
+        using TTargetResult = std::variant<TTableResult, TTopicLagMs>;
+        using TResult = THashMap<ui64, TTargetResult>;
 
         const TActorId Sender;
         const ui64 ReplicationId;

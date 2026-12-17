@@ -5,17 +5,26 @@
 Вызов `CREATE TABLE AS` создает новую {% if concept_table %}[таблицу]({{ concept_table }}){% else %}таблицу{% endif %}, которая заполнена данными из результатов запроса.
 
 ```yql
-CREATE TABLE table_name (
-    PRIMARY KEY ( column, ... )
+CREATE TABLE <table_name> (
+  PRIMARY KEY ( <column>[, ...])
+  [, INDEX <index_name> LOCAL USING <index_type>
+      ON ( <index_columns> )
+      [WITH ( <parameter_name> = <parameter_value>[, ...])]
+    [, ...]]
 )
-WITH ( key = value, ... )
+[PARTITION BY HASH ( <column>[, ...])]
+WITH (STORE = COLUMN[, <setting_name> = <setting_value>[, ...]])
 AS SELECT ...
 ```
 
 Имена и типы колонок будут соответствовать результатам `SELECT`.
 Для колонок [неопционального типа](../../types/optional.md) также будет выставлен модификатор `NOT NULL`.
 
-Синтаксис `CREATE TABLE AS` позволяет задать только первичный ключ и параметры `WITH`, поэтому при создании таблицы не поддерживается указание имен колонок, [вторичных индексов](secondary_index.md), [векторных индексов](vector_index.md), [полнотекстовых индексов](fulltext_index.md), [локальных блум-индексов](bloom_skip_index.md), [локальных min_max-индексов](min_max_index.md), [групп колонок](family.md). Имена и типы данных для столбцов новой таблицы автоматически наследуются из результирующего набора запроса SELECT. Все вышеперечисленное можно изменять при помощи [`ALTER TABLE`](../alter_table/index.md) после создания таблицы. При этом поддерживаются [дополнительные параметры](with.md).
+В этой форме нельзя явно объявлять колонки (с типами или без них) и [группы колонок](family.md). Первичный ключ, ключи партиционирования и индексы ссылаются на имена колонок результата `SELECT`. Поддерживаются [дополнительные параметры таблицы](with.md).
+
+В колоночной таблице не поддерживаются [вторичные индексы](secondary_index.md), [векторные индексы](vector_index.md) и [полнотекстовые индексы](fulltext_index.md).
+
+В качестве `<index_type>` можно указать [`bloom_filter` или `bloom_ngram_filter`](bloom_skip_index.md), а также [`min_max`](min_max_index.md).
 
 
 ## Особенности

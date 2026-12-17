@@ -89,7 +89,8 @@ std::optional<TTieringActualizer::TFullActualizationInfo> TTieringActualizer::Bu
             d = -1 * tieringInfo.GetCurrentTierLag().GetValue();
             targetTierName = tieringInfo.GetCurrentTierName();
         } else if (tieringInfo.GetNextTierName()) {
-            d = tieringInfo.GetNextTierWaitingVerified().GetValue();
+            // A null TTL max is TInstant::Max(); that wait does not fit in i64 and would wrap negative.
+            d = Min<ui64>(tieringInfo.GetNextTierWaitingVerified().GetValue(), Max<i64>());
             targetTierName = tieringInfo.GetNextTierNameVerified();
         }
         if (d) {

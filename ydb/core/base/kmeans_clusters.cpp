@@ -353,13 +353,14 @@ public:
         return false;
     }
 
-    void FindClusters(const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+    void FindClustersImpl(ui32 clusterCount, std::function<TStringBuf(ui32)> getCentroid,
+        const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) {
         clusters.clear();
         if (!IsExpectedFormat(embedding)) {
             return;
         }
-        for (ui32 i = 0; const auto& cluster : Clusters) {
-            auto cl = std::make_pair(i, (double)TMetric::Distance(cluster, embedding));
+        for (ui32 i = 0; i < clusterCount; i++) {
+            auto cl = std::make_pair(i, (double)TMetric::Distance(getCentroid(i), embedding));
             // upper_bound, not lower_bound: on equal distances the cluster with the lower number wins,
             // the same way as in FindCluster(). Otherwise rows may be assigned to different clusters
             // during the K-means and the upload passes of the index build.
@@ -372,7 +373,6 @@ public:
                 clusters.insert(it, cl);
                 clusters.pop_back();
             }
-            ++i;
         }
         if (skipRatio > 0 && clusters.size() > 1) {
             double thresh = (clusters[0].second < 0 ? clusters[0].second/skipRatio : clusters[0].second*skipRatio);
@@ -383,6 +383,18 @@ public:
                 }
             }
         }
+    }
+
+    void FindClusters(const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+        FindClustersImpl((ui32)Clusters.size(), [&](ui32 n) -> TStringBuf { return Clusters.at(n); }, embedding, clusters, n, skipRatio);
+    }
+
+    void FindClusters(TConstArrayRef<TStringBuf> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+        FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n); }, embedding, clusters, n, skipRatio);
+    }
+
+    void FindClusters(TConstArrayRef<TCell> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
+        FindClustersImpl((ui32)centroids.size(), [&](ui32 n) { return centroids.at(n).AsBuf(); }, embedding, clusters, n, skipRatio);
     }
 
     std::optional<ui32> FindCluster(const TStringBuf embedding) override {
@@ -451,7 +463,8 @@ public:
         }
 
         if (IsBitQuantized()) {
-            return data.size() >= 2 && Dimensions == (data.size() - 2) * 8 - data[data.size() - 2];
+            size_t count = 0;
+            return NKnnVectorSerialization::TryGetBitElementCount({data.data(), data.size()}, count) && count == Dimensions;
         }
 
         return data.size() == 1 + sizeof(TCoord) * Dimensions;
@@ -465,11 +478,11 @@ public:
             return Sprintf("Invalid vector format byte, got %02x, expected %02x", static_cast<ui8>(data.back()), FormatByte);
         }
         if (IsBitQuantized()) {
-            auto actualDim = 0;
-            if (data.size() >= 2) {
-                actualDim = (data.size() - 2) * 8 - static_cast<ui8>(data[data.size() - 2]);
+            size_t count = 0;
+            if (!NKnnVectorSerialization::TryGetBitElementCount({data.data(), data.size()}, count)) {
+                return "Invalid bit vector payload or padding";
             }
-            return TStringBuilder() << "Vector dimension mismatch: got " << actualDim
+            return TStringBuilder() << "Vector dimension mismatch: got " << count
                 << " expected " << Dimensions;
         }
         auto actualDim = (data.size() - 1) / sizeof(TCoord);
@@ -484,7 +497,7 @@ public:
         str.resize(bufferSize);
         str[bufferSize - HeaderLen] = FormatByte;
         if (IsBitQuantized()) {
-            str[bufferSize - HeaderLen - 1] = 8 - Dimensions % 8;
+            str[bufferSize - HeaderLen - 1] = (bufferSize - HeaderLen - 1) * 8 - Dimensions;
         }
         return str;
     }
@@ -717,18 +730,13 @@ std::unique_ptr<IClusters> CreateClustersAutoDetect(Ydb::Table::VectorIndexSetti
             }
             break;
         case EFormat::BitVector: {
-            if (targetVector.size() < HeaderLen + 2) {
-                error = "Target vector too short for bit type";
-                return nullptr;
-            }
-            const ui8 paddingBits = static_cast<ui8>(targetVector[targetVector.size() - 2]);
-            const size_t payloadBits = (targetVector.size() - HeaderLen - 1) * 8;
-            if (payloadBits < paddingBits) {
-                error = "Invalid bit vector padding";
+            size_t count = 0;
+            if (!NKnnVectorSerialization::TryGetBitElementCount(targetVector, count) || count == 0 || count > MaxVectorDimension) {
+                error = "Invalid bit target vector payload, padding or dimension";
                 return nullptr;
             }
             settings.set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BIT);
-            settings.set_vector_dimension(payloadBits - paddingBits);
+            settings.set_vector_dimension(count);
             break;
         }
         default:
@@ -1012,19 +1020,15 @@ bool AutoSelectVectorSettings(Ydb::Table::VectorIndexSettings& vectorSettings, c
         }
         break;
     case EFormat::BitVector: {
+        size_t count = 0;
+        if (!NKnnVectorSerialization::TryGetBitElementCount(embedding, count) || count == 0 || count > MaxVectorDimension) {
+            return false;
+        }
         if (!hasVectorType) {
             vectorSettings.set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_BIT);
         }
         if (!hasVectorDimension) {
-            if (embedding.size() < HeaderLen + 2) {
-                return false;
-            }
-            const ui8 paddingBits = static_cast<ui8>(embedding[embedding.size() - 2]);
-            const size_t payloadBits = (embedding.size() - HeaderLen - 1) * 8;
-            if (payloadBits < paddingBits) {
-                return false;
-            }
-            vectorSettings.set_vector_dimension(payloadBits - paddingBits);
+            vectorSettings.set_vector_dimension(count);
         }
         break;
     }

@@ -162,13 +162,16 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     DESCRIBE_HANDLE(HandleGetMaxSeqNoRequest)
     DESCRIBE_HANDLE(HandleSetClientOffsetRequest)
     DESCRIBE_HANDLE(HandleGetClientOffsetRequest)
-    DESCRIBE_HANDLE(HandleWriteRequest)
     DESCRIBE_HANDLE(HandleUpdateWriteTimestampRequest)
     DESCRIBE_HANDLE(HandleRegisterMessageGroupRequest)
     DESCRIBE_HANDLE(HandleDeregisterMessageGroupRequest)
     DESCRIBE_HANDLE(HandleUpdateReadMetricsRequest)
     DESCRIBE_HANDLE(HandleSplitMessageGroupRequest)
 #undef DESCRIBE_HANDLE
+
+    void HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
+                            const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
+                            const TActorId& mirrorer = {});
 
 #define DESCRIBE_HANDLE_WITH_SENDER(A) void A(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor, \
                                   const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,\
@@ -203,6 +206,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void ProcessCheckMessageDeduplicationRequests(const TPartitionId& partitionId);
 
     void Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx);
 
     TStructuredMessage LogPrefix() const override;
@@ -491,11 +495,6 @@ private:
                                  const TActorContext& ctx);
     void EnsurePartitionsAreNotDeleted(const NKikimrPQ::TPQTabletConfig& config) const;
 
-    void AddCmdWriteConfig(TEvKeyValue::TEvRequest* request,
-                           const NKikimrPQ::TPQTabletConfig& cfg,
-                           const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
-                           const NKikimrPQ::TPartitions& partitionsData,
-                           const TActorContext& ctx);
 
     void SendToPipe(ui64 tabletId,
                     TDistributedTransaction& tx,

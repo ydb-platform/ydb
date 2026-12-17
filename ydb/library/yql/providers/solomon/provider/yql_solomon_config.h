@@ -28,11 +28,12 @@ public:
     NCommon::TConfSetting<ui64, Static> PoisonTimeoutSec;
     NCommon::TConfSetting<ui64, Static> RoundRobinStageTimeoutMs;
     NCommon::TConfSetting<ui64, Static> LabelsListingLimit;
+    NCommon::TConfSetting<ui64, Static> WriteMaxRequestsInflight;
+    NCommon::TConfSetting<ui64, Static> WriteMaxPointsPerRequest;
 };
 
 struct TSolomonConfiguration
-    : public TSolomonSettings
-    , public NCommon::TSettingDispatcher
+    : public NCommon::TDispatcherAndSettings<TSolomonSettings>
 {
     using TPtr = TIntrusivePtr<TSolomonConfiguration>;
 

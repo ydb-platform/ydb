@@ -18,22 +18,22 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
   [<column_name> <column_data_type>] [FAMILY <family_name>] [NULL | NOT NULL] [DEFAULT <default_value>]
   [COMPRESSION([algorithm=<algorithm_name>[, level=<value>]])]
   [ENCODING([OFF|DICT])]
-  [, ...],
-    INDEX <index_name>
-      [GLOBAL|LOCAL]
-      [UNIQUE]
-      [SYNC|ASYNC]
-      [USING <index_type>]
+  [, ...]
+  [, INDEX <index_name>
+      { GLOBAL [SYNC | ASYNC]
+      | GLOBAL UNIQUE [SYNC]
+      | GLOBAL [SYNC] USING <index_type>
+      | LOCAL USING <index_type> }
       ON ( <index_columns> )
       [COVER ( <cover_columns> )]
       [WITH ( <parameter_name> = <parameter_value>[, ...])]
-    [, ...],
-    STATISTICS <statistics_name>
+    [, ...]]
+  [, STATISTICS <statistics_name>
       ON ( <column_name> [, ...] )
       [WITH ( <statistics_type> [, ...] )]
-    [, ...],
-  PRIMARY KEY ( <column>[, ...]),
-  [FAMILY <column_family> ( family_options[, ...])]
+    [, ...]],
+  PRIMARY KEY ( <column>[, ...])
+  [, FAMILY <column_family> ([<family_option> [, ...]]) [, ...]]
 )
 [PARTITION BY HASH ( <column>[, ...])]
 [WITH (<setting_name> = <setting_value>[, ...])]
@@ -43,6 +43,8 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 
 {% if oss == true and backend_name == "YDB" %}
+
+The order of table definition elements inside the parentheses is not fixed. For example, a column group can be declared before or after the columns that belong to it.
 
 ## Query parameters {#request-parameters}
 
@@ -65,6 +67,17 @@ When choosing a column name, follow the general [column naming rules](../../../.
 ### column_data_type
 
 Data type of the column. The full list of data types supported by {{ ydb-short-name }} is available in the [{#T}](../../types/index.md) section.
+
+### Column options {#column-options}
+
+Column options can be listed separated by spaces or enclosed in parentheses and separated by commas:
+
+```yql
+<column_name> <column_data_type> [<column_option> ...]
+<column_name> <column_data_type> (<column_option> [, ...])
+```
+
+Replace `<column_option>` with one of the options described below. Their order is not fixed; each option can be specified at most once.
 
 {% include [column_option_list.md](../_includes/column_option_list.md) %}
 
@@ -97,7 +110,7 @@ For more details on partitioning column-oriented tables, see the [{#T}](../../..
 
 ### FAMILY <column_family> (column group settings)
 
-Defining a column group with specified parameters. For more details, see the [{#T}](family.md) section.
+Defines a column group with the specified parameters. You can declare several groups with different names. `<family_option>` is a parameter in the form `<parameter_name> = <parameter_value>`. The parameter list can be empty: `FAMILY <column_family> ()`. For more details, see [{#T}](family.md).
 
 ### WITH
 
@@ -114,7 +127,7 @@ The table type when created is specified by the `STORE` parameter in the `WITH` 
 
 
 ```yql
-CREATE <table_name> (
+CREATE TABLE <table_name> (
   columns
   ...
 )
@@ -137,7 +150,24 @@ When choosing a table name, follow the general [naming rules for schema objects]
 
 ### AS SELECT
 
-Creating and populating a table based on the results of the `SELECT` query. For more details, see the [{#T}](as_select.md) section.
+Use a separate form to create and populate a column-oriented table from the results of a `SELECT` query:
+
+```yql
+CREATE TABLE <table_name> (
+  PRIMARY KEY ( <column>[, ...])
+  [, INDEX <index_name> LOCAL USING <index_type>
+      ON ( <index_columns> )
+      [WITH ( <parameter_name> = <parameter_value>[, ...])]
+    [, ...]]
+)
+[PARTITION BY HASH ( <column>[, ...])]
+WITH (STORE = COLUMN[, <setting_name> = <setting_value>[, ...]])
+AS SELECT ...
+```
+
+Column names and types are determined by the `SELECT` result. Non-optional columns receive the `NOT NULL` constraint. Explicit column declarations and `FAMILY` are not allowed in this form.
+
+For `<index_type>`, you can specify [`bloom_filter` or `bloom_ngram_filter`](bloom_skip_index.md), or [`min_max`](min_max_index.md). For more details, see [{#T}](as_select.md).
 
 ## Table creation examples
 

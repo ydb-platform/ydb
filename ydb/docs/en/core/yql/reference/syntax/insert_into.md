@@ -6,27 +6,29 @@
 
 {% if feature_mapreduce %}The table is searched by name in the database specified by the [USE](use.md) operator.{% endif %}
 
+The examples below assume that `my_table` has columns `Column1: Int32`, `Column2: String`, `Column3: String?`, and `Column4: Int32?`. The `source_table` used in the `SELECT` example has columns `SourceTableColumn1: Int32` and `SourceTableColumn2: String`.
+
 `INSERT INTO` lets you perform the following operations:
 
 * Adding constant values using [`VALUES`](values.md).
 
   ```yql
-  INSERT INTO my_table (Key1, Key2, Value1, Value2)
+  INSERT INTO my_table (Column1, Column2, Column3, Column4)
   VALUES (345987,'ydb', 'Pied piper', 1414);
   COMMIT;
   ```
 
   ```yql
-  INSERT INTO my_table (key, value)
-  VALUES ("foo", 1), ("bar", 2);
+  INSERT INTO my_table (Column1, Column2)
+  VALUES (345988, "foo"), (345989, "bar");
   ```
 
 * Saving the `SELECT` result.
 
   ```yql
   INSERT INTO my_table
-  SELECT Key AS Key1, "Empty" AS Key2, Value AS Value1
-  FROM my_table1;
+  SELECT SourceTableColumn1 AS Column1, "Empty" AS Column2, SourceTableColumn2 AS Column3
+  FROM source_table;
   ```
 
 {% else %}
@@ -55,8 +57,11 @@ SELECT STREAM * FROM rtmr_cluster.`my_stream_source`;
 {% if feature_insert_with_truncate %}
 
 Inserts can be made with one or more modifiers. A modifier is specified after the `WITH` keyword following the table name: `INSERT INTO ... WITH SOME_HINT`.
-If a modifier has a value, it's indicated after the `=` sign: `INSERT INTO ... WITH SOME_HINT=value`.
-If necessary, specify multiple modifiers, they should be enclosed in parentheses: `INSERT INTO ... WITH (SOME_HINT1=value, SOME_HINT2, SOME_HINT3=value)`.
+
+The following rules apply when working with modifiers:
+
+- If a modifier has a value, it's indicated after the `=` sign: `INSERT INTO ... WITH SOME_HINT=value`.
+- If necessary, specify multiple modifiers, they should be enclosed in parentheses: `INSERT INTO ... WITH (SOME_HINT1=value, SOME_HINT2, SOME_HINT3=value)`.
 
 To clear the table of existing data before writing new data to it, add the modifier: `INSERT INTO ... WITH TRUNCATE`.
 

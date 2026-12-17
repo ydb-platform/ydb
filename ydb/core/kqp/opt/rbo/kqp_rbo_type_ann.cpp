@@ -75,9 +75,13 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
     YQL_ENSURE(table.second->Metadata, "Expected loaded metadata.");
     const auto meta = table.second->Metadata;
 
+    // The OLAP program adds the computed columns to the stored ones, see below.
+    auto storedColumns = read->GetColumns();
+    storedColumns.Subtract(read->GetComputedColumns());
+
     TVector<TCoAtom> columns;
     THashSet<TString> physicalColumns;
-    for (const auto id : read->GetColumns()) {
+    for (const auto id : storedColumns) {
         const auto column = props.InfoUnitRegistry.Get(id).GetColumnName();
         if (physicalColumns.insert(column).second) { // several IDs may fetch one storage column
             columns.push_back(Build<TCoAtom>(ctx.ExprCtx, read->Pos).Value(column).Done());
@@ -94,7 +98,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpRead> read, TRBOContext& ctx, TPlanProps& 
 
     const auto structType = rowType->Cast<TStructExprType>();
     TVector<const TItemExprType*> newItemTypes;
-    for (const auto id : read->GetColumns()) {
+    for (const auto id : storedColumns) {
         const auto* itemType = structType->FindItemType(props.InfoUnitRegistry.Get(id).GetColumnName());
         newItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(ctx.ExprCtx.GetIndexAsString(id), itemType));
     }

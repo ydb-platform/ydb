@@ -50,6 +50,7 @@ SRCS(
     ut_part.cpp
     ut_part_multi.cpp
     ut_proto.cpp
+    ut_page_read_env.cpp
     ut_pages.cpp
     ut_redo.cpp
     ut_rename_table_column.cpp
@@ -64,6 +65,7 @@ SRCS(
     ut_slice_loader.cpp
     ut_vacuum.cpp
     ut_versions.cpp
+    ut_scan_delta.cpp
     ut_backup.cpp
 )
 

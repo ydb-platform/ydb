@@ -218,8 +218,9 @@ public:
 
     // Streaming queries
 
-    // Allow the initial checkpoint, then hold checkpoint creation until the returned callback is called.
-    std::function<void()> BlockCheckpointCreation();
+    // Hold checkpoint creation past (generation, sequence) until the returned callback is called.
+    // By default allow the first checkpoint of each generation.
+    std::function<void()> BlockCheckpointCreation(std::optional<std::pair<ui64, ui64>> lastAllowed = std::nullopt);
 
     void WaitCheckpointUpdate(const TString& checkpointId, std::optional<std::pair<ui64, ui64>> initialBound = std::nullopt);
 
@@ -369,7 +370,7 @@ private:
 
 class TTabletKiller : public TActorBootstrapped<TTabletKiller> {
 public:
-    TTabletKiller(ui64 tabletId, TDuration killerInterval);
+    TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 restartCount);
 
     STRICT_STFUNC(StateFunc,
         sFunc(TEvents::TEvWakeup, KillTablet)
@@ -378,10 +379,11 @@ public:
     void Bootstrap();
 
 private:
-    void KillTablet() const;
+    void KillTablet();
 
     const ui64 TabletId;
     const TDuration KillerInterval;
+    ui32 RemainingRestarts;
 };
 
 } // namespace NKikimr::NKqp

@@ -4,6 +4,17 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
+
 class TController::TTxDropDstResult: public TTxBase {
     TEvPrivate::TEvDropDstResult::TPtr Ev;
     TReplication::TPtr Replication;
@@ -106,12 +117,18 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
     DeleteProcessedSourceOffsets(rid, targetId, db);
+    DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     db.Table<Schema::Targets>().Key(rid, targetId).Delete();
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
     }
-    IndexBuilds.erase({rid, targetId});
+    if (const auto build = IndexBuilds.find({rid, targetId}); build != IndexBuilds.end()) {
+        for (const auto& assigned : build->second.GetAssignments()) {
+            WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());
+        }
+        IndexBuilds.erase(build);
+    }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {
             db.Table<Schema::IndexBuildWorkers>().Key(rid, targetId, it->first.WorkerId()).Delete();

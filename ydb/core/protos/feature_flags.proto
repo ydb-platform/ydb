@@ -424,7 +424,7 @@ message TFeatureFlags {
     optional bool EnableBackgroundAnalyzeChangeRatio = 347 [default = true];
     optional bool EnableAnalyzeSampling = 348 [default = true];
     // Applies to new processes; existing processes keep their scheduling mode.
-    optional bool EnableCompositeConveyorScheduling = 349 [default = false];
+    optional bool EnableCompositeConveyorScheduling = 349 [default = true];
     optional bool EnableCsIndexReadMemoryTracking = 350 [default = false];
     // Creates asynchronous indexes on newly created asynchronous replication destinations.
     optional bool EnableAsyncIndexReplication = 351 [default = true];
@@ -560,4 +560,7 @@ message TFeatureFlags {
     // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
     optional bool EnableAsyncReplicationInteroperableJson = 431 [default = false];
     optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+    optional bool EnableKqpPeepholeCache = 433 [default = false];
+    // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
+    optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
 }

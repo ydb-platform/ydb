@@ -2140,10 +2140,22 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_C(ret.IsSuccess(), ret.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(ItemsLimit) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ItemsLimit, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
+
+        // Keep more rows in one shard than the largest LIMIT + OFFSET in the test.
+        auto fill = session.ExecuteDataQuery(R"(
+            REPLACE INTO `/Root/KeyValue` (Key) VALUES
+                (1ul), (2ul), (3ul), (4ul), (5ul), (6ul), (7ul), (8ul), (9ul), (10ul);
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
 
         enum EType {
             None, Literal, Parameter, Expression, /* QueryResult */
@@ -2190,17 +2202,26 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                     auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
                     UNIT_ASSERT(node.IsDefined());
 
-                    TStringBuilder readLimitValue;
-                    if (takeType == EType::Literal && skipType == EType::None) {
-                        readLimitValue << limitValue;
-                    } else if (takeType == EType::Literal && skipType == EType::Literal) {
-                        readLimitValue << limitValue + offsetValue;
-                    } else {
-                        readLimitValue << "%kqp%tx_result_binding_0_0";
+                    const ui64 count = limitValue + (takeType == EType::Expression);
+                    const ui64 offset = skipType == EType::None ? 0 : offsetValue + (skipType == EType::Expression);
+                    if (takeType == EType::Literal && (skipType == EType::None || skipType == EType::Literal)) {
+                        auto readLimit = FindPlanNodeByKv(node, NewRbo ? "Limit" : "ReadLimit", ToString(count + offset));
+                        UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
+                    } else if (!NewRbo) {
+                        auto readLimit = FindPlanNodeByKv(node, "ReadLimit", "%kqp%tx_result_binding_0_0");
+                        UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
                     }
 
-                    auto readLimit = FindPlanNodeByKv(node, "ReadLimit", readLimitValue);
-                    UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
+                    // New RBO can pass a parameter directly. Check the effective bound in both optimizers.
+                    auto params = db.GetParamsBuilder()
+                        .AddParam("$limit").Uint64(limitValue).Build()
+                        .AddParam("$offset").Uint64(offsetValue).Build()
+                        .Build();
+                    auto data = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                        TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+                    UNIT_ASSERT_C(data.IsSuccess(), query << ": " << data.GetIssues().ToString());
+                    UNIT_ASSERT_VALUES_EQUAL_C(data.GetResultSet(0).RowsCount(), count, query);
+                    AssertTableReads(data, "/Root/KeyValue", count + offset);
                 }
             }
         }
@@ -4604,8 +4625,11 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(SequentialReadsPragma, Enabled) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(SequentialReadsPragma, Enabled, NewRbo) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

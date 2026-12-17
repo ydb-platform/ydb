@@ -430,6 +430,10 @@ namespace NKikimr::NStorage {
 
         const THashSet<TString> paths(drives.begin(), drives.end());
         for (const TString& path : paths) {
+            // Quorum recovery can repair unread drives, but must leave another cluster's metadata intact.
+            if (ForeignConfigPaths.contains(path)) {
+                continue;
+            }
             if (const auto it = MetadataByPath.find(path); it != MetadataByPath.end()) {
                 auto& metadata = it->second;
                 if (cookie && HasConfigBallot(metadata)) {
@@ -602,6 +606,31 @@ namespace NKikimr::NStorage {
 
     void TDistributedConfigKeeper::Handle(TEvPrivate::TEvStorageConfigLoaded::TPtr ev) {
         auto& msg = *ev->Get();
+
+        for (const auto& [path, guid] : msg.NoMetadata) {
+            ForeignConfigPaths.erase(path);
+        }
+        const auto& clusterUUID = BaseConfig->GetClusterUUID();
+        std::erase_if(msg.MetadataPerPath, [&](const auto& item) {
+            const auto& [path, record, guid] = item;
+            const auto& committed = record.GetCommittedStorageConfig();
+            const auto& proposed = record.GetProposedStorageConfig();
+            if ((record.HasCommittedStorageConfig() && committed.GetClusterUUID() != clusterUUID)
+                    || (HasLegacyProposal(record) && proposed.GetClusterUUID() != clusterUUID)) {
+                if (ForeignConfigPaths.insert(path).second) {
+                    YDB_LOG_ERROR("Cluster UUID mismatch in storage config metadata",
+                        {"marker", "NWDC96"},
+                        {"path", path},
+                        {"expectedClusterUUID", clusterUUID},
+                        {"committedClusterUUID", committed.GetClusterUUID()},
+                        {"proposedClusterUUID", proposed.GetClusterUUID()});
+                }
+                msg.Errors.push_back(path);
+                return true;
+            }
+            ForeignConfigPaths.erase(path);
+            return false;
+        });
 
         YDB_LOG_DEBUG("TEvStorageConfigLoaded",
             {"marker", "NWDC32"},

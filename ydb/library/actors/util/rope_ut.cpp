@@ -127,6 +127,22 @@ Y_UNIT_TEST_SUITE(TRope) {
         UNIT_ASSERT_VALUES_EQUAL(RopeToString(rope), "payload");
     }
 
+    Y_UNIT_TEST(PostfixIncrement) {
+        auto rope = CreateRope("abcdef", 3);
+        auto check = [](auto it, auto end) {
+            auto first = it;
+            auto second = it + 3;
+            auto previous = it++;
+            UNIT_ASSERT(previous == first);
+            UNIT_ASSERT(it == second);
+            previous = it++;
+            UNIT_ASSERT(previous == second);
+            UNIT_ASSERT(it == end);
+        };
+        check(rope.Begin(), rope.End());
+        check(rope.begin(), rope.end()); // const iterators
+    }
+
     Y_UNIT_TEST(StringCompare) {
         TRope rope = CreateRope(Text, 10);
         UNIT_ASSERT_EQUAL(rope, Text);

@@ -49,14 +49,8 @@ namespace {
             Policy->Generations[3].TierId = ColdTier;
             Policy->Generations[4].TierId = ArchiveTier;
             Table.CompactionPolicy = Policy;
-            Table.Families[ColdTier].Room = ColdTier;
-            Table.Rooms[ColdTier].Main = 2;
-            Table.Rooms[ColdTier].Outer = 2;
-            Table.Rooms[ColdTier].Blobs = {2};
-            Table.Families[ArchiveTier].Room = ArchiveTier;
-            Table.Rooms[ArchiveTier].Main = 3;
-            Table.Rooms[ArchiveTier].Outer = 3;
-            Table.Rooms[ArchiveTier].Blobs = {3};
+            AddTier(ColdTier, 2);
+            AddTier(ArchiveTier, 3);
             Table.TieringPolicy = TTieringPolicy{
                 .ColumnTag = 1,
                 .Unit = NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS,
@@ -67,6 +61,15 @@ namespace {
                         .To = TTierRelativeBound{TDuration::Seconds(100)}, .ToInclusive = true}}},
                 },
             };
+        }
+
+        void AddTier(ui32 tierId, ui8 channel) {
+            auto& family = Table.Families[tierId] = TScheme::TFamily(true);
+            family.Room = tierId;
+            auto& room = Table.Rooms[tierId];
+            room.Main = channel;
+            room.Outer = channel;
+            room.Blobs = {channel};
         }
 
         TPartView MakePart(i64 epoch, ui32 key = 1) {
@@ -619,7 +622,7 @@ Y_UNIT_TEST_SUITE(TTieringCompactionPreparation) {
         subset.Flatten = {hot};
         f.Table.Families.erase(ArchiveTier);
         UNIT_ASSERT_EXCEPTION(f.Prepare(*params, subset, true), yexception);
-        f.Table.Families[ArchiveTier].Room = ArchiveTier;
+        f.AddTier(ArchiveTier, 3);
         f.Policy->Generations.back().TierId = ColdTier;
         UNIT_ASSERT_EXCEPTION(f.Prepare(*params, subset, true), yexception);
     }

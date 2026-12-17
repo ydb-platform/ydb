@@ -19,6 +19,9 @@ namespace NKikimr::NKqp {
 // Byte quota for full-text TEvReads when the full-text source runs with LIMIT. Exposed for tests.
 extern ui32 gFulltextPostingReadMaxBytesWithLimit;
 
+// Maximum candidates verified before resuming the full posting intersection.
+inline constexpr size_t FulltextProbeCandidateBudget = 1024;
+
 std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateKqpFullTextSearchSource(NKikimrKqp::TKqpFullTextSourceSettings&& settings,
     TIntrusivePtr<NActors::TProtoArenaHolder> arena, // Arena for settings
     const NActors::TActorId& computeActorId,

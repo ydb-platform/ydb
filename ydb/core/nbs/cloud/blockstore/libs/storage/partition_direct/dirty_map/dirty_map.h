@@ -81,7 +81,8 @@ public:
         const TVector<TPBufferKey>& eraseOk,
         const TVector<TPBufferKey>& eraseFailed);
 
-    // Completes outstanding writes or queues cleanup for an untracked record.
+    // Takes a write response that came after the client reply. If the record
+    // is already forgotten, its confirmed copy is queued for an erase by lsn.
     void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
 
     // Sets the readable prefix of one DDisk for tests.
@@ -246,10 +247,6 @@ private:
     void RemovePBuffer(TPBufferKey pBufferKey);
     // Raises the restore barrier target, keeping it below unflushed records.
     void MaybeAdvanceRestoreBarrier();
-    // Returns whether the persisted restore barrier covers the record.
-    [[nodiscard]] bool MaybeCoverByRestoreBarrier(
-        TPBufferKey pBufferKey,
-        TInflightInfo& inflight);
     // Removes the waiting records covered by the persisted restore barrier.
     void ForgetBelowRestoreBarrier();
 

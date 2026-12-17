@@ -296,9 +296,9 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         cache = MakeHolder<TPrivatePageCache>();
         cache->AddPageCollection(collection);
         pageCache.CaptureForRestart(captured.PageCollections);
-        TVector<NPageCollection::TLargeGlobId> ids(2);
-        ids[0].Lead = collection->Id;
-        ids[1].Lead = TLogoBlobID(collection->Id.TabletID() + 1, 0, 0, 0, 0, 0);
+        TVector<NPageCollection::TPageCollectionId> ids(2);
+        ids[0].LargeGlobId.Lead = collection->Id;
+        ids[1].LargeGlobId.Lead = TLogoBlobID(collection->Id.TabletID() + 1, 0, 0, 0, 0, 0);
         auto environment = pageCache.MakeLoaderEnvironment(ids, captured.PageCollections.Get());
         UNIT_ASSERT_VALUES_EQUAL(environment->GetCollectionCount(), 2);
         UNIT_ASSERT(environment->HasCollection(0));

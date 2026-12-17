@@ -161,6 +161,7 @@ struct TStreamLookupConnection: public TConnection {
     NYql::TExprNode::TPtr Columns;
     NYql::TExprNode::TPtr InputType;
     NYql::TExprNode::TPtr Settings;
+    bool MaterializeKeys = false;
 };
 
 // Pass producer rows through the sequencer for generated/default columns.

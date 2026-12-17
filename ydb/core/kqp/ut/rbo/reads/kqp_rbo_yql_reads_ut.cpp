@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 a Uint64,
                 b String,
                 PRIMARY KEY (a)
-            );
+            ) WITH (PARTITION_AT_KEYS = (2, 4));
         )").GetValueSync();
         UNIT_ASSERT_C(schemeRes.IsSuccess(), schemeRes.GetIssues().ToString());
 
@@ -531,6 +531,37 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 "Expected a read in the reverse key order, AST: " << ast);
             UNIT_ASSERT_C(!ast.Contains("WideTopSort"), "The reverse row read needs no sort, AST: " << ast);
             UNIT_ASSERT_C(ast.Contains("DqCnMerge"), "Expected a merge connection out of the read stage, AST: " << ast);
+        }
+
+        // The last shard has one row. OFFSET can skip it and continue on the previous shard.
+        {
+            const TString query = R"(
+                DECLARE $n AS Uint64;
+                DECLARE $skip AS Uint64;
+                SELECT a FROM `/Root/t1` ORDER BY a DESC LIMIT $n OFFSET $skip;
+            )";
+            const auto ast = explainAst(query);
+            UNIT_ASSERT_C(ast.Contains("'\"Reverse\"") && ast.Contains("'\"ItemsLimit\""), ast);
+            auto check = [&](ui64 n, ui64 skip, const TString& expected, ui64 reads) {
+                auto params = db.GetParamsBuilder()
+                    .AddParam("$n").Uint64(n).Build()
+                    .AddParam("$skip").Uint64(skip).Build()
+                    .Build();
+                auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                    TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+                AssertTableReads(result, "/Root/t1", reads);
+            };
+            check(2, 1, "[[[3u]];[[2u]]]", 3);
+            check(1, 0, "[[[4u]]]", 1);
+            check(Max<ui64>(), 2, "[[[2u]];[[1u]];[[0u]]]", 5);
+        }
+
+        // A residual predicate can reject the first rows, so it must run before the limit.
+        {
+            auto ast = explainAst("DECLARE $n AS Uint64; SELECT a FROM `/Root/t1` WHERE b != 'v0' ORDER BY a LIMIT $n;");
+            UNIT_ASSERT_C(ast.Contains("'\"Sorted\"") && !ast.Contains("'\"ItemsLimit\""), ast);
         }
 
         // Negative control: ORDER BY b (non-PK) LIMIT 3 -> no pushdown, WideTopSort stays,
@@ -1472,7 +1503,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         };
 
         const std::vector<TCase> cases = {
-            // A filter drops rows, so the read takes no limit, and the limit of the result stops the read.
+            // A filter drops rows, so the stage takes its limit after the filter.
             {"select a, b from `/Root/t` where c > 3 order by a, b limit 2", "[[1;1];[1;2]]", true, false},
             {"select a, b from `/Root/t` where c > 3 order by a, b", "[[1;1];[1;2];[2;2]]", true, false},
             {"select a, b, c * 10 as d from `/Root/t` where c > 3 order by a, b limit 2", "[[1;1;70];[1;2;50]]", true, false},
@@ -1515,6 +1546,17 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
             CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
         }
+
+        // The first shard has no match. Stop after the two matches on the next shard, including the skipped row.
+        auto sequential = querySession.ExecuteQuery(R"(
+            PRAGMA YqlSelect = 'force';
+            PRAGMA ydb.MaxSequentialReadsInFlight = "1";
+            SELECT a, b FROM `/Root/t` WHERE c > 3 ORDER BY a, b LIMIT 1 OFFSET 1;
+        )", NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+        UNIT_ASSERT_C(sequential.IsSuccess(), sequential.GetIssues().ToString());
+        CompareYson("[[1;2]]", FormatResultSetYson(sequential.GetResultSet(0)));
+        AssertTableStats(sequential, "/Root/t", {.ExpectedReads = 3});
     }
 
     // NULL is smaller than any value, both in the key order of a datashard table and in the sorts of YQL. So a read in
@@ -2030,13 +2072,22 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), std::min<ui64>(n, 5), n);
         }
 
-        // A system view source ignores the limit of the read, so the read takes none.
-        const TString sysViewQuery = "PRAGMA YqlSelect = 'force'; select Host from `/Root/.sys/nodes` limit 1;";
+        // The pragma overrides the default of one shard for an unsorted read with a limit.
+        const TString pragma = R"(PRAGMA YqlSelect = 'force'; PRAGMA ydb.MaxSequentialReadsInFlight = "2"; )";
+        auto overrideExplain = querySession.ExecuteQuery(pragma + "SELECT a FROM `/Root/t` LIMIT 1;", NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(overrideExplain.IsSuccess(), overrideExplain.GetIssues().ToString());
+        const TString overrideAst{*overrideExplain.GetStats()->GetAst()};
+        UNIT_ASSERT_C(overrideAst.Contains("'\"Sequential\" '\"2\"") || overrideAst.Contains("'\"Sequential\" '2)"), overrideAst);
+
+        // A system view has no datashard partitions and ignores the limit of the read.
+        const TString sysViewQuery = pragma + "select Host from `/Root/.sys/nodes` limit 1;";
         auto sysViewExplain = querySession.ExecuteQuery(sysViewQuery, NYdb::NQuery::TTxControl::NoTx(),
             NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
         UNIT_ASSERT_C(sysViewExplain.IsSuccess(), sysViewExplain.GetIssues().ToString());
         const TString sysViewAst{*sysViewExplain.GetStats()->GetAst()};
         UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(sysViewAst, "ItemsLimit"), 0, sysViewAst);
+        UNIT_ASSERT_C(!sysViewAst.Contains("'\"Sequential\""), sysViewAst);
         auto sysViewResult = querySession.ExecuteQuery(sysViewQuery, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(sysViewResult.IsSuccess(), sysViewResult.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(sysViewResult.GetResultSet(0).RowsCount(), 1);

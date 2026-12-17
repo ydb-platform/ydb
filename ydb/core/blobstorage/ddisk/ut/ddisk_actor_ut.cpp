@@ -6244,6 +6244,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(writeResult, TReplyStatus::OK);
     }
 
+    using TPersistentBufferRecipients = std::set<std::tuple<ui32, ui32, ui32>>;
+
+    void AssertTunnelWriteResults(const NDDisk::TEvWritePersistentBuffersResult& reply,
+            TReplyStatus::E status, TPersistentBufferRecipients& remaining) {
+        for (const auto& part : reply.Record.GetResult()) {
+            const auto& id = part.GetPersistentBufferId();
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(part.GetResult().GetStatus()), static_cast<int>(status));
+            UNIT_ASSERT_C(remaining.erase({id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId()}) == 1,
+                "Unexpected or repeated recipient: " << id.ShortDebugString());
+        }
+    }
+
     Y_UNIT_TEST(PersistentBufferWriteTunnel) {
         TTestContext ctx;
         const TDiskHandle disk1 = ctx.CreateDDisk(6, 1);
@@ -6270,11 +6282,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 3);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-
-        }
+        TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT(remaining.empty());
         for (auto disk : {disk1, disk2, disk3}) {
             creds = Connect(ctx, disk.PBServiceId, 40, 1);
             auto readResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
@@ -6345,19 +6355,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx.Edge, false);
         UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock(), replyDeadline);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 2);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-        }
+        TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT_C(remaining.size() == 1 && remaining.contains(pbs.back()),
+            "Only the delayed replica must remain after the first reply");
         ctx.SendPDiskResponse(*delayedWrite, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         // Waiting disk3 results
         writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 1);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-        }
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT(remaining.empty());
     }
 
     void DoTest(const std::array<TReplyStatus::E, 3>& expected) {
@@ -6770,10 +6778,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto writeResult1 = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
                 ctx.Edge, false);
             UNIT_ASSERT(writeResult1->Get()->Record.ResultSize() == 2);
-            for (ui32 i = 0; i < writeResult1->Get()->Record.ResultSize(); i++) {
-                auto& wr = writeResult1->Get()->Record.GetResult(i);
-                UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::MISSING_RECORD);
-            }
+            TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+            AssertTunnelWriteResults(*writeResult1->Get(), TReplyStatus::MISSING_RECORD, remaining);
+            UNIT_ASSERT(remaining.empty());
         }
 
         auto write = std::make_unique<NDDisk::TEvReadThenWritePersistentBuffers>(creds, lsn, 1, pbs, 1000);
@@ -6787,11 +6794,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto writeResult = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffersResult>(
             ctx.Edge, false);
         UNIT_ASSERT(writeResult->Get()->Record.ResultSize() == 2);
-        for (ui32 i = 0; i < writeResult->Get()->Record.ResultSize(); i++) {
-            auto& wr = writeResult->Get()->Record.GetResult(i);
-            UNIT_ASSERT(wr.GetResult().GetStatus() == TReplyStatus::OK);
-
-        }
+        TPersistentBufferRecipients remaining(pbs.begin(), pbs.end());
+        AssertTunnelWriteResults(*writeResult->Get(), TReplyStatus::OK, remaining);
+        UNIT_ASSERT(remaining.empty());
         for (auto disk : {disk1, disk2, disk3}) {
             creds = Connect(ctx, disk.PBServiceId, 40, 1);
             auto readResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(

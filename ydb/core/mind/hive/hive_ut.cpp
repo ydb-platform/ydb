@@ -11889,10 +11889,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return result["status"].GetString();
         };
         const TString dummy = ToString(static_cast<ui32>(TTabletTypes::Dummy));
-        UNIT_ASSERT_VALUES_EQUAL(update({{"changetype", dummy}, {"maxcount", "7"}}), "ok");
+        UNIT_ASSERT_VALUES_EQUAL(update({
+            {"changetype", dummy},
+            {"maxcount", "7"}}), "ok");
         const auto restrictions = hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions;
         const TVector<TString> invalidTypes = {
-            "9", "19", "34", "52", "0", "255", "-1", "4294967295", "4294967296", "", "Dummy", "8x"
+            "9",
+            "19",
+            "34",
+            "52",
+            "0",
+            "255",
+            "-1",
+            "4294967295",
+            "4294967296",
+            "",
+            "Dummy",
+            "8x",
         };
         for (bool postParams : {false, true}) {
             auto reject = [&](const TVector<std::pair<TString, TString>>& params) {
@@ -11901,23 +11914,38 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount, 7);
             };
             for (const auto& type : invalidTypes) {
-                reject({{"changetype", type}, {"maxcount", "0"}});
+                reject({
+                    {"changetype", type},
+                    {"maxcount", "0"}});
                 reject({{"resettype", type}});
                 // A malformed half must not apply the other, valid half.
-                reject({{"changetype", type}, {"maxcount", "0"}, {"resettype", dummy}});
-                reject({{"changetype", dummy}, {"maxcount", "0"}, {"resettype", type}});
+                reject({
+                    {"changetype", type},
+                    {"maxcount", "0"},
+                    {"resettype", dummy}});
+                reject({
+                    {"changetype", dummy},
+                    {"maxcount", "0"},
+                    {"resettype", type}});
             }
             for (const TString& count : TVector<TString>{"", "-1", "bad", "18446744073709551616"}) {
-                reject({{"changetype", dummy}, {"maxcount", count}, {"resettype", dummy}});
+                reject({
+                    {"changetype", dummy},
+                    {"maxcount", count},
+                    {"resettype", dummy}});
             }
             reject({{"changetype", dummy}});
-            reject({{"maxcount", "0"}, {"resettype", dummy}});
+            reject({
+                {"maxcount", "0"},
+                {"resettype", dummy}});
         }
         RebootTablet(runtime, hiveTablet, sender);
         UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
         UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}, true), "ok");
         UNIT_ASSERT(!hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions.contains(TTabletTypes::Dummy));
-        UNIT_ASSERT_VALUES_EQUAL(update({{"changetype", dummy}, {"maxcount", "0"}}, true), "ok");
+        UNIT_ASSERT_VALUES_EQUAL(update({
+            {"changetype", dummy},
+            {"maxcount", "0"}}, true), "ok");
         UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount, 0);
         UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}), "ok");
         UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount,

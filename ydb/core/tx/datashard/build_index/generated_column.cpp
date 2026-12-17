@@ -4,7 +4,6 @@
 
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/generated_columns/row_program.h>
 
@@ -49,16 +48,11 @@ bool TryCalculateGeneratedColumnReservation(ui64 bytecode, ui64 program, ui64 in
 
 namespace {
 
-using NResourceBroker::MakeResourceBrokerID;
-using NResourceBroker::TEvResourceBroker;
-
 NGeneratedColumns::TRowColumn MakeColumnSchema(const TUserTable::TUserColumn& column) {
     return {column.Name, column.Type, column.NotNull, column.TypeMod};
 }
 
 class TGeneratedColumnWorker final : public TActorBootstrapped<TGeneratedColumnWorker> {
-    static constexpr ui64 ReservationTaskId = 1;
-
     struct TInputColumn {
         size_t Position;
         bool Key;
@@ -66,10 +60,9 @@ class TGeneratedColumnWorker final : public TActorBootstrapped<TGeneratedColumnW
 
 public:
     TGeneratedColumnWorker(const TUserTable& table, const NKikimrIndexBuilder::TColumnBuildSetting& setting,
-        const NKikimrConfig::TGeneratedColumnBuildConfig& config, ui64 tabletId, ui64 uploadBatchBytes,
+        const NKikimrConfig::TGeneratedColumnBuildConfig& config, ui64 uploadBatchBytes,
         const TColumnsTags& tags, TVector<ui32>& scanTags)
         : Config(config)
-        , TabletId(tabletId)
         , UploadBatchBytes(uploadBatchBytes)
     {
         const auto& expression = setting.default_from_expression();
@@ -104,20 +97,13 @@ public:
             return FailReady("Generated column program exceeds the configured byte limit");
         }
 
-        ui64 memory;
         if (!TryCalculateGeneratedColumnReservation(Bytecode.size(), Config.GetProgramMemoryLimitBytes(),
-            Config.GetMaxEvaluationBatchBytes(), Config.GetMaxResultBatchBytes(), UploadBatchBytes, memory))
+            Config.GetMaxEvaluationBatchBytes(), Config.GetMaxResultBatchBytes(), UploadBatchBytes, WorkingMemory))
         {
             return FailReady("Generated column memory reservation overflows");
         }
 
-        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(ReservationTaskId,
-            "generated_column_backfill", NResourceBroker::TResourceValues{{1, memory}}, "build_index", 10, nullptr);
-        submit->SetOwner(TabletId, 0);
-        const auto broker = MakeResourceBrokerID();
-        Reservation = submit->MakeReservation(*TActivationContext::ActorSystem(), SelfId(), broker);
-        Become(&TThis::StateWaitingForResources);
-        Send(broker, submit.Release());
+        TryAcquireMemory();
     }
 
 private:
@@ -128,23 +114,25 @@ private:
         PassAway();
     }
 
-    STFUNC(StateWaitingForResources) {
+    STFUNC(StateWaitingForMemory) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvResourceBroker::TEvResourceAllocated, Handle);
-            hFunc(TEvResourceBroker::TEvTaskOperationError, Handle);
+            cFunc(TEvents::TSystem::Wakeup, TryAcquireMemory);
             cFunc(TEvents::TSystem::PoisonPill, PassAway);
         }
     }
 
-    void Handle(TEvResourceBroker::TEvTaskOperationError::TPtr& ev) {
-        if (ev->Get()->TaskId == ReservationTaskId) {
-            Reservation.Disarm();
-            FailReady(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << ev->Get()->Status.Message);
+    void TryAcquireMemory() {
+        const auto quota = AppData()->GetGeneratedBackfillMemoryQuota();
+        if (WorkingMemory > quota->GetQuota()) {
+            return FailReady(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << WorkingMemory
+                << " bytes exceeds the node limit of " << quota->GetQuota() << " bytes");
         }
-    }
 
-    void Handle(TEvResourceBroker::TEvResourceAllocated::TPtr& ev) {
-        if (ev->Get()->TaskId != ReservationTaskId) {
+        MemoryLease = TSharedQuotaLease::TryAcquire(quota, WorkingMemory);
+        if (!MemoryLease) {
+            // The scan's CPU slot bounds the number of waiting workers on the node.
+            Become(&TThis::StateWaitingForMemory);
+            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
             return;
         }
 
@@ -158,7 +146,7 @@ private:
         ready->Success = bool(Program);
         ready->Issues = std::move(result.Issues);
         if (Program) {
-            ready->Reservation = Reservation;
+            ready->MemoryLease = MemoryLease;
         }
         Send(Owner, ready.Release());
         if (Program) {
@@ -203,7 +191,7 @@ private:
 
     void StartResult() {
         Result = MakeHolder<TEvGeneratedColumn::TEvResultBatch>();
-        Result->Reservation = Reservation;
+        Result->MemoryLease = MemoryLease;
         EvaluateRows();
     }
 
@@ -272,9 +260,9 @@ private:
     }
 
     const NKikimrConfig::TGeneratedColumnBuildConfig Config;
-    const ui64 TabletId;
     const ui64 UploadBatchBytes;
-    NResourceBroker::TResourceReservation Reservation;
+    ui64 WorkingMemory = 0;
+    TIntrusivePtr<TSharedQuotaLease> MemoryLease;
     THolder<TEvGeneratedColumn::TEvEvaluateBatch> Batch;
     THolder<TEvGeneratedColumn::TEvResultBatch> Result;
     size_t NextRow = 0;
@@ -294,9 +282,9 @@ private:
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    ui64 tabletId, ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags)
+    ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags)
 {
-    return new TGeneratedColumnWorker(table, column, config, tabletId, uploadBatchBytes, tags, scanTags);
+    return new TGeneratedColumnWorker(table, column, config, uploadBatchBytes, tags, scanTags);
 }
 
 }

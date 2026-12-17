@@ -21,6 +21,7 @@ namespace NActors {
 }
 
 namespace NKikimr {
+    class TSharedQuota;
     class TScanAdmissionControl;
     namespace NPathAliasing {
         class TPathNormalizer;
@@ -397,6 +398,8 @@ struct TAppData {
             TProgramShouldContinue *kikimrShouldContinue);
 
     ~TAppData();
+
+    TIntrusivePtr<TSharedQuota> GetGeneratedBackfillMemoryQuota() const;
 
     void InitFeatureFlags(const NKikimrConfig::TFeatureFlags& flags);
     void UpdateRuntimeFlags(const NKikimrConfig::TFeatureFlags& flags);

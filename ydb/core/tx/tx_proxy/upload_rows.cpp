@@ -24,7 +24,7 @@ public:
         TBackoff backoff,
         const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence,
         std::optional<TColumnBuildTarget> columnBuild = std::nullopt,
-        NResourceBroker::TResourceReservation memoryReservation = {})
+        TIntrusivePtr<TSharedQuotaLease> memoryReservation = {})
         : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(memoryReservation))
         , Sender(sender)
         , Database(database)
@@ -144,7 +144,7 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
     TColumnBuildTarget target,
     ui64 cookie,
     TBackoff backoff,
-    NResourceBroker::TResourceReservation memoryReservation)
+    TIntrusivePtr<TSharedQuotaLease> memoryReservation)
 {
     return new TUploadRowsInternal(sender,
         database,

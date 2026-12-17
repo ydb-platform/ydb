@@ -1,4 +1,5 @@
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/protos/services_common.pb.h>
@@ -397,6 +398,32 @@ namespace NKikimr {
     };
 
 Y_UNIT_TEST_SUITE(TTabletPipeTest) {
+    Y_UNIT_TEST(PreserializedPushRetainsPayloadCharge) {
+        for (const bool dataInPayload : {false, true}) {
+            const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+            constexpr ui64 bytes = 16 * 1024;
+            const auto quota = MakeIntrusive<TSharedQuota>(counters->GetCounter("used"), counters->GetCounter("limit"), bytes);
+            auto lease = TSharedQuotaLease::TryAcquire(quota, bytes);
+            UNIT_ASSERT(lease);
+            const auto buffer = MakeIntrusive<TEventSerializedData>(TString(16 * 1024, 'p'), TEventSerializationInfo{});
+            TRope wire;
+            {
+                auto push = MakeHolder<NTabletPipe::TPushWithPayloadOwner>(ui64{1}, ui32{2}, TActorId(), buffer, ui64{0},
+                    dataInPayload, std::move(lease));
+                IEventHandle handle(TActorId(), TActorId(), push.Release());
+                handle.Preserialize(dataInPayload);
+                UNIT_ASSERT(!handle.HasEvent());
+                wire = handle.ReleaseChainBuffer()->GetRope();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
+            auto copy = wire;
+            wire = {};
+            UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
+            copy = {};
+            UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), bytes);
+        }
+    }
+
     Y_UNIT_TEST(TestOpen) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);

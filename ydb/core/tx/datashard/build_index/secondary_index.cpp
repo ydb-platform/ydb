@@ -136,7 +136,7 @@ protected:
 
     // Retained before the buffers so their payloads are destroyed before the reservation.
     // Upload events may retain their own copy after the scan has stopped.
-    NResourceBroker::TResourceReservation UploadReservation;
+    TIntrusivePtr<TSharedQuotaLease> MemoryLease;
     TBufferData ReadBuf;
     TBufferData WriteBuf;
     TSerializedCellVec LastUploadedKey;
@@ -288,7 +288,6 @@ public:
         }
 
         if (progress->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
-            UploadReservation.MarkSuccessful();
             YDB_LOG_NOTICE("Scan completed successfully",
                 {"debug", Debug()},
                 {"progressRecord", progress->Record.ShortDebugString()});
@@ -474,7 +473,7 @@ protected:
         IActor* actor;
         if (const auto* columnBuild = GetColumnBuildTarget()) {
             actor = NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
-                UploadColumnsTypes, WriteBuf.GetRowsData(), *columnBuild, 0, TBackoff(0), UploadReservation);
+                UploadColumnsTypes, WriteBuf.GetRowsData(), *columnBuild, 0, TBackoff(0), MemoryLease);
         } else {
             actor = NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
                 UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,
@@ -553,7 +552,7 @@ public:
         const auto& firstColumn = columnBuildSettings.column(0);
         GeneratedConfig = AppData()->DataShardConfig.GetGeneratedColumnBuild();
         GeneratedWorker.Reset(CreateGeneratedColumnWorker(
-            tableInfo, firstColumn, GeneratedConfig, dataShardId, ScanSettings.GetMaxBatchBytes(), tags, ScanTags));
+            tableInfo, firstColumn, GeneratedConfig, ScanSettings.GetMaxBatchBytes(), tags, ScanTags));
     }
 
     ~TGeneratedColumnScan() override {
@@ -607,7 +606,7 @@ public:
         // The iterator has already advanced, including when this row starts the next batch.
         if (!GeneratedInput) {
             GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
-            GeneratedInput->Reservation = UploadReservation;
+            GeneratedInput->MemoryLease = MemoryLease;
         }
         GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec::Serialize(cells), bytes});
         GeneratedInputBytes += bytes;
@@ -673,7 +672,7 @@ private:
             FailGeneratedBuild(result.Issues);
             return;
         }
-        UploadReservation = result.Reservation;
+        MemoryLease = result.MemoryLease;
         GeneratedWorkerReady = true;
         Driver->Touch(EScan::Feed);
     }
@@ -1256,9 +1255,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             tags,
             request.GetScanSettings());
 
-        // The generated worker reserves CPU and memory before Ready; other scans use the normal scan broker.
-        const bool useScanBroker = !generated;
-        StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid, useScanBroker);
+        StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
     } catch (const std::exception& exc) {
         FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(buildIndexId, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
     }

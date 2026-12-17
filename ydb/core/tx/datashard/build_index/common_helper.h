@@ -468,7 +468,7 @@ private:
 };
 
 inline void StartScan(TDataShard* dataShard, TAutoPtr<NTable::IScan>&& scan, ui64 id,
-    TScanRecord::TSeqNo seqNo, std::optional<TRowVersion> rowVersion, ui32 tableId, bool useScanBroker = true)
+    TScanRecord::TSeqNo seqNo, std::optional<TRowVersion> rowVersion, ui32 tableId)
 {
     auto& scanManager = dataShard->GetScanManager();
 
@@ -488,11 +488,7 @@ inline void StartScan(TDataShard* dataShard, TAutoPtr<NTable::IScan>&& scan, ui6
     if (rowVersion) {
         scanOpts.SetSnapshotRowVersion(*rowVersion);
     }
-    if (useScanBroker) {
-        scanOpts.SetResourceBroker("build_index", 10);
-    } else {
-        scanOpts.DisableResourceBroker();
-    }
+    scanOpts.SetResourceBroker("build_index", 10);
     const auto scanId = dataShard->QueueScan(tableId, std::move(scan), 0, scanOpts);
     scanManager.Set(id, seqNo).push_back(scanId);
 }

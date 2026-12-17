@@ -6,7 +6,7 @@
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
-#include <ydb/core/tablet/resource_broker_reservation.h>
+#include <ydb/core/base/shared_quota.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <yql/essentials/public/issue/yql_issue.h>
@@ -29,7 +29,7 @@ struct TEvGeneratedColumn {
     };
 
     struct TEvReady : TEventLocal<TEvReady, EvReady> {
-        NResourceBroker::TResourceReservation Reservation;
+        TIntrusivePtr<TSharedQuotaLease> MemoryLease;
         bool Success = false;
         NYql::TIssues Issues;
     };
@@ -48,12 +48,12 @@ struct TEvGeneratedColumn {
     };
 
     struct TEvEvaluateBatch : TEventLocal<TEvEvaluateBatch, EvEvaluateBatch> {
-        NResourceBroker::TResourceReservation Reservation;
+        TIntrusivePtr<TSharedQuotaLease> MemoryLease;
         TVector<TInputRow> Rows;
     };
 
     struct TEvResultBatch : TEventLocal<TEvResultBatch, EvResultBatch> {
-        NResourceBroker::TResourceReservation Reservation;
+        TIntrusivePtr<TSharedQuotaLease> MemoryLease;
         TVector<TOutputRow> Rows;
         ui64 ResultBytes = 0;
         NYql::TIssues Issues;
@@ -66,6 +66,6 @@ struct TEvGeneratedColumn {
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    ui64 tabletId, ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags);
+    ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags);
 
 }

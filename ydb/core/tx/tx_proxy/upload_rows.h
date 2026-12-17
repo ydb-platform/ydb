@@ -1,7 +1,7 @@
 #pragma once
 #include "defs.h"
 
-#include <ydb/core/tablet/resource_broker_reservation.h>
+#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/util/backoff.h>
 
 namespace Ydb {
@@ -55,6 +55,6 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
                                TColumnBuildTarget target,
                                ui64 cookie = 0,
                                TBackoff backoff = TBackoff(0),
-                               NResourceBroker::TResourceReservation memoryReservation = {});
+                               TIntrusivePtr<TSharedQuotaLease> memoryReservation = {});
 } // namespace NTxProxy
 } // namespace NKikimr

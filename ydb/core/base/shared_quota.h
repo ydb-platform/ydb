@@ -74,4 +74,37 @@ private:
 
 using TSharedQuotaPtr = TIntrusivePtr<TSharedQuota>;
 
+// A charge can outlive the caller and the component that owns the quota.
+class TSharedQuotaLease final : public TThrRefBase {
+public:
+    TSharedQuotaLease(const TSharedQuotaLease&) = delete;
+    TSharedQuotaLease& operator=(const TSharedQuotaLease&) = delete;
+
+    static TIntrusivePtr<TSharedQuotaLease> TryAcquire(const TSharedQuotaPtr& quota, ui64 bytes) {
+        if (bytes > Max<i64>()) {
+            return {};
+        }
+        TIntrusivePtr<TSharedQuotaLease> lease(new TSharedQuotaLease(quota));
+        if (!quota->TryCaptureQuota(bytes)) {
+            return {};
+        }
+        lease->Bytes = bytes;
+        return lease;
+    }
+
+    ~TSharedQuotaLease() override {
+        if (Bytes) {
+            Quota->ReleaseQuota(Bytes);
+        }
+    }
+
+private:
+    explicit TSharedQuotaLease(const TSharedQuotaPtr& quota)
+        : Quota(quota)
+    {}
+
+    const TSharedQuotaPtr Quota;
+    ui64 Bytes = 0;
+};
+
 } // namespace NKikimr

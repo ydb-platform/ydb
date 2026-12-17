@@ -115,17 +115,13 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
     TInstant deadline = TInstant::Max(), TDuration operationTimeout = TDuration::Seconds(5 * 60),
     const TWorkloadManagerContext& workloadManagerContext = {});
 
-struct TUploadRowsMemoryLease {
-    NResourceBroker::TResourceReservation Reservation;
-};
-
-// Keep the local reservation alive until after the protobuf payload is destroyed.
+// The pipe transfers the owner to the serialized payload when sending remotely.
 struct TReservedUploadRowsRequest final
-    : private TUploadRowsMemoryLease
+    : public NTabletPipe::TEventPayloadOwner
     , public TEvDataShard::TEvUploadRowsRequest
 {
-    explicit TReservedUploadRowsRequest(const NResourceBroker::TResourceReservation& reservation)
-        : TUploadRowsMemoryLease{reservation}
+    explicit TReservedUploadRowsRequest(const TIntrusivePtr<TSharedQuotaLease>& reservation)
+        : TEventPayloadOwner{reservation}
     {}
 };
 
@@ -152,7 +148,7 @@ private:
         ui64 SentOverloadSeqNo = 0;
     };
 
-    const NResourceBroker::TResourceReservation MemoryReservation;
+    const TIntrusivePtr<TSharedQuotaLease> MemoryReservation;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
     TUploadWorkloadManager WorkloadManager;
     TActorId SchemeCache;
@@ -243,7 +239,7 @@ public:
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
                              NWilson::TSpan span = {},
-                             NResourceBroker::TResourceReservation memoryReservation = {})
+                             TIntrusivePtr<TSharedQuotaLease> memoryReservation = {})
         : TBase()
         , MemoryReservation(std::move(memoryReservation))
         , UserCtx(userCtx)

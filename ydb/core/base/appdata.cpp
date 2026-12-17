@@ -1,5 +1,7 @@
 #include "appdata.h"
+#include "counters.h"
 #include "scan_admission.h"
+#include "shared_quota.h"
 #include "tablet_types.h"
 
 #include "defs.h"
@@ -44,6 +46,9 @@
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <util/generic/size_literals.h>
+#include <util/system/guard.h>
+#include <util/system/spinlock.h>
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 
 namespace NKikimr {
@@ -93,6 +98,9 @@ struct TAppData::TImpl {
     NKikimrConfig::TClusterDiagnosticsConfig ClusterDiagnosticsConfig;
     NKikimrConfig::TLongTxServiceConfig LongTxServiceConfig;
     NKikimrConfig::TUdfStoreConfig UdfStoreConfig;
+
+    TSpinLock GeneratedBackfillMemoryLock;
+    TSharedQuotaPtr GeneratedBackfillMemoryQuota;
 };
 
 TAppData::TAppData(
@@ -173,6 +181,20 @@ TAppData::TAppData(
 
 TAppData::~TAppData()
 {}
+
+TSharedQuotaPtr TAppData::GetGeneratedBackfillMemoryQuota() const {
+    with_lock(Impl->GeneratedBackfillMemoryLock) {
+        if (!Impl->GeneratedBackfillMemoryQuota) {
+            constexpr ui64 limit = 448_MB;
+            auto counters = GetServiceCounters(Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
+            auto limitCounter = counters->GetCounter("MemoryLimitBytes");
+            limitCounter->Set(limit);
+            Impl->GeneratedBackfillMemoryQuota = MakeIntrusive<TSharedQuota>(
+                counters->GetCounter("ReservedBytes"), std::move(limitCounter), limit);
+        }
+        return Impl->GeneratedBackfillMemoryQuota;
+    }
+}
 
 void TAppData::InitFeatureFlags(const NKikimrConfig::TFeatureFlags& flags) {
     Impl->FeatureFlags = flags;

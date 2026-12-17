@@ -4,6 +4,7 @@
 #include "events.h"
 
 #include <ydb/core/base/memory_controller_iface.h>
+#include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/limiter/grouped_memory/service/actor.h>
 
 #include <ydb/library/actors/core/actor.h>
@@ -97,7 +98,7 @@ class TScanMemoryLimiterPolicy {
 public:
     static const inline TString Name = "Scan";
     static const inline NMemory::EMemoryConsumerKind ConsumerKind = NMemory::EMemoryConsumerKind::ColumnTablesScanGroupedMemory;
-    static constexpr ui64 HardLimitMultiplier = 1;
+    static constexpr ui64 HardLimitMultiplier = TGlobalLimits::ScanGroupedMemoryHardLimitMultiplier;
     static constexpr bool HasBackgroundBucket = false;
 };
 
@@ -107,7 +108,7 @@ class TCompMemoryLimiterPolicy {
 public:
     static const inline TString Name = "Comp";
     static const inline NMemory::EMemoryConsumerKind ConsumerKind = NMemory::EMemoryConsumerKind::ColumnTablesCompGroupedMemory;
-    static constexpr ui64 HardLimitMultiplier = 4;
+    static constexpr ui64 HardLimitMultiplier = TGlobalLimits::CompGroupedMemoryHardLimitMultiplier;
     static constexpr bool HasBackgroundBucket = false;
 };
 
@@ -117,8 +118,8 @@ class TDeduplicationMemoryLimiterPolicy {
 public:
     static const inline TString Name = "Dedu";
     static const inline NMemory::EMemoryConsumerKind ConsumerKind = NMemory::EMemoryConsumerKind::ColumnTablesDeduplicationGroupedMemory;
-    static constexpr ui64 HardLimitMultiplier = 1;
-    // Export scans share the pool with the duplicate filters. Their own bucket has the limit of a regular one, which overcommits the pool.
+    static constexpr ui64 HardLimitMultiplier = TGlobalLimits::DeduplicationGroupedMemoryHardLimitMultiplier;
+    // Export scans share the pool with the duplicate filters. Their bucket receives the same share as a regular bucket.
     static constexpr bool HasBackgroundBucket = true;
 };
 

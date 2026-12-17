@@ -208,6 +208,8 @@ public:
 };
 
 class TOperationsManager {
+    static constexpr ui64 FirstDistributedTxId = ui64{ 1 } << 48;
+
     NOlap::NTxInteractions::TInteractionsContext InteractionsContext;
 
     THashMap<ui64, ui64> Tx2Lock;
@@ -215,6 +217,7 @@ class TOperationsManager {
     THashMap<ui64, TLockFeatures> LockFeatures;
     THashMap<TOperationWriteId, TWriteOperation::TPtr> Operations;
     TOperationWriteId LastWriteId = TOperationWriteId(0);
+    ui64 LastNoTxLockId = ui64{ 1 } << 47;
 
 public:
     void StopWriting(const TString& errorMessage) {
@@ -306,6 +309,8 @@ public:
         const std::optional<ui32> granuleShardingVersionId, const NEvWrite::EModificationType mType, const bool isBulk);
     void PrepareAndPersistOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner,
         const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
+
+    ui64 AllocateNoTxLockId();
 
     TLockFeatures& GetOrCreateLock(const ui64 lockId, const ui64 generationId) {
         return LockFeatures.try_emplace(lockId, lockId, generationId).first->second;

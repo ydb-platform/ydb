@@ -433,12 +433,6 @@ public:
         return *Counters.GetTabletCounters();
     }
 
-    ui64 BuildEphemeralTxId() {
-        static TAtomicCounter Counter = 0;
-        static constexpr ui64 shift = (ui64)1 << 47;
-        return shift | Counter.Inc();
-    }
-
     using EOverloadStatus = EOverloadStatus;
     using TOverloadStatus = TOverloadStatus;
 

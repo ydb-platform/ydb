@@ -617,7 +617,7 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     ui64 lockId = 0;
     std::optional<ui32> lockNodeId;
     if (behaviour == EOperationBehaviour::NoTxWrite) {
-        lockId = BuildEphemeralTxId();
+        lockId = OperationsManager->AllocateNoTxLockId();
     } else {
         lockId = record.GetLockTxId();
         lockNodeId = record.GetLockNodeId();

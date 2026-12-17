@@ -72,6 +72,10 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
             // all the operations are finished at the moment of transaction proposal (or later)
             lock.OnWriteOperationFinished();
             LastWriteId = std::max(LastWriteId, operation->GetWriteId());
+            // New NoTx writes can arrive while startup is still aborting queued writes.
+            if (lockId < FirstDistributedTxId) {
+                LastNoTxLockId = std::max(LastNoTxLockId, lockId);
+            }
             if (!rowset.Next()) {
                 return false;
             }
@@ -310,6 +314,11 @@ void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& 
         {"event", "remove_operation"},
         {"operationId", op->GetWriteId()});
     Operations.erase(op->GetWriteId());
+}
+
+ui64 TOperationsManager::AllocateNoTxLockId() {
+    YDB_LOG_ENSURE(LastNoTxLockId < FirstDistributedTxId - 1, {"lastNoTxLockId", LastNoTxLockId});
+    return ++LastNoTxLockId;
 }
 
 TOperationWriteId TOperationsManager::BuildNextOperationWriteId() {

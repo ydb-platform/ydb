@@ -352,6 +352,24 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT(!shard.ReadPersistedOperation(owner->GetWriteId()));
     }
 
+    Y_UNIT_TEST(NoTxLockIdIsNotReusedAfterRestart) {
+        TTestShard shard;
+        const auto snapshot = shard.QueueNoTxWriteAfterScan();
+        shard.Runtime.WaitFor("queued NoTx portion installed", [&] {
+            return !shard.InsertedPortions().empty();
+        }, Timeout);
+        const auto insertId = shard.InsertedPortions().begin()->first;
+        const ui64 lockId = shard.Tablet().GetOperationsManager().GetOperationByInsertWriteIdVerified(insertId)->GetLockId();
+
+        RebootTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender);
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, snapshot.GetPlanStep());
+        auto& operations = shard.Tablet().GetOperationsManager();
+        shard.Runtime.WaitFor("restored lock released", [&] {
+            return !operations.GetLockOptional(lockId);
+        }, Timeout);
+        UNIT_ASSERT_GT(operations.AllocateNoTxLockId(), lockId);
+    }
+
     Y_UNIT_TEST(TwoRequestsShareOneQueuedNoTxOperation) {
         TTestShard shard(/*enableWriteBatching=*/true);
         shard.Runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestsCountLimit(2);

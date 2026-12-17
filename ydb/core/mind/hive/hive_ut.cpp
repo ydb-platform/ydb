@@ -11720,6 +11720,128 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestMonDiagnosticsMixedTabletStates) {
+        // No local actor can turn Starting into Running while the pages are requested.
+        TMonDiagnosticsTest test(false);
+        test.Runtime.RunCall([&] {
+            test.Hive->MakeNodes(1);
+            test.Hive->GetBootQueue() = {};
+            auto& node = test.Hive->Node(1);
+            auto& unknown = *test.Hive->FindTablet(test.Tablets[0]);
+            auto& starting = *test.Hive->FindTablet(test.Tablets[1]);
+            auto& running = *test.Hive->FindTablet(test.Tablets[2]);
+            unknown.NodeId = node.Id;
+            unknown.BecomeUnknown(&node);
+            starting.BecomeStarting(node.Id, NHive::EHiveEventReason::BootQueue);
+            running.BecomeRunning(node.Id, NHive::EHiveEventReason::StatusOk);
+            auto& group = running.AddFollowerGroup();
+            running.AddFollower(group).BecomeStarting(node.Id, NHive::EHiveEventReason::BootQueue);
+            running.AddFollower(group).BecomeRunning(node.Id, NHive::EHiveEventReason::StatusOk);
+            UNIT_ASSERT_VALUES_EQUAL(node.GetTabletsTotal(), 5);
+            UNIT_ASSERT_VALUES_EQUAL(node.GetTabletsScheduled(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(node.GetTabletsRunning(), 2);
+            return 0;
+        });
+
+        const auto landing = test.Json("page=LandingData&nodes=1");
+        const auto& nodes = landing["Nodes"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(nodes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nodes.front()["Unknown"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nodes.front()["Starting"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(nodes.front()["Running"].GetUInteger(), 2);
+
+        const TString memState = test.Html("page=MemStateNodes");
+        UNIT_ASSERT_STRING_CONTAINS(memState, "<td>2</td><td>2</td>");
+        const auto memJson = test.Json("page=MemStateNodes&format=json");
+        UNIT_ASSERT_VALUES_EQUAL(memJson["Nodes"].GetArraySafe().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(memJson["Nodes"][0]["Id"].GetUInteger(), 1);
+
+        const auto node = test.Json("page=NodeInfo&node=1&format=json");
+        UNIT_ASSERT_VALUES_EQUAL(node["Node"]["TabletsUnknown"].GetString(), "1");
+        UNIT_ASSERT_VALUES_EQUAL(node["Node"]["TabletsStarting"].GetString(), "2");
+        UNIT_ASSERT_VALUES_EQUAL(node["Node"]["TabletsRunning"].GetString(), "2");
+        const auto& type = node["Tablets"]["Dummy"];
+        UNIT_ASSERT_VALUES_EQUAL(type["Count"].GetUInteger(), 4);
+        THashMap<std::pair<ui64, ui32>, TString> states;
+        for (const auto& tablet : type["Tablets"].GetArraySafe()) {
+            states[{tablet["TabletId"].GetUInteger(), tablet["FollowerId"].GetUInteger()}] = tablet["State"].GetString();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(states.size(), 4);
+        UNIT_ASSERT(!states.contains({test.Tablets[0], 0}));
+        UNIT_ASSERT_VALUES_EQUAL(states.at(std::make_pair(test.Tablets[1], 0u)), "Starting");
+        UNIT_ASSERT_VALUES_EQUAL(states.at(std::make_pair(test.Tablets[2], 0u)), "Running");
+        UNIT_ASSERT_VALUES_EQUAL(states.at(std::make_pair(test.Tablets[2], 1u)), "Starting");
+        UNIT_ASSERT_VALUES_EQUAL(states.at(std::make_pair(test.Tablets[2], 2u)), "Running");
+
+        const TString html = test.Html("page=NodeInfo&node=1");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Starting and running tablets of this node by type");
+        UNIT_ASSERT_STRING_CONTAINS(html, "<td>Dummy</td><td>4</td>");
+        for (const auto& [id, state] : states) {
+            TStringBuilder label;
+            label << id.first;
+            if (id.second != 0) {
+                label << "." << id.second;
+            }
+            UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << ">" << label << "</a> (" << state << ")");
+        }
+        UNIT_ASSERT(!html.Contains(TStringBuilder() << ">" << test.Tablets[0] << "</a>"));
+    }
+
+    Y_UNIT_TEST(TestMonFollowerLinks) {
+        TMonDiagnosticsTest test;
+        const ui32 nodeId = test.Runtime.GetNodeId(0);
+        // Deliberately create followers out of ID order on multiple tablets.
+        test.Runtime.RunCall([&] {
+            for (ui64 id : test.Tablets) {
+                auto* leader = test.Hive->FindTablet(id);
+                auto& group = leader->AddFollowerGroup();
+                for (ui32 followerId : {10, 2}) {
+                    auto& follower = leader->AddFollower(group, followerId);
+                    follower.BecomeRunning(nodeId, NHive::EHiveEventReason::BootQueue);
+                }
+                test.Hive->RecordTabletEvent(*leader, NHive::EHiveEventType::Running,
+                    NHive::EHiveEventReason::BootQueue);
+            }
+            return 0;
+        });
+        const TString node = test.Html(TStringBuilder() << "page=NodeInfo&node=" << nodeId);
+        const TString events = test.Html("page=Events&kind=tablet");
+        const TString tablets = test.Html("page=MemStateTablets");
+        for (ui64 id : test.Tablets) {
+            UNIT_ASSERT(id > (1ULL << 53));
+            const TString url = TStringBuilder() << "?TabletID=" << test.HiveTablet
+                << "&page=TabletInfo&tablet=" << id << "&format=html";
+            const TString info = test.Html(TStringBuilder() << "page=TabletInfo&tablet=" << id << "&format=html");
+            const auto json = test.Json(TStringBuilder() << "page=TabletInfo&tablet=" << id);
+            THashSet<ui64> followerIds;
+            for (const auto& follower : json["Followers"].GetArraySafe()) {
+                followerIds.insert(follower["FollowerId"].GetUIntegerSafe());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(followerIds.size(), 2);
+            UNIT_ASSERT(followerIds.contains(2) && followerIds.contains(10));
+            const TString leaderLink = TStringBuilder() << "<a href='" << url << "'>" << id << "</a>";
+            UNIT_ASSERT_STRING_CONTAINS(node, leaderLink);
+            UNIT_ASSERT_STRING_CONTAINS(events, leaderLink);
+            UNIT_ASSERT_STRING_CONTAINS(tablets, TStringBuilder() << "<a href='" << url << "'>" << id << ".0</a>");
+            for (ui32 followerId : {2, 10}) {
+                const TString fragment = TStringBuilder() << "follower-" << followerId;
+                const TString link = TStringBuilder() << "<a href='" << url << '#' << fragment << "'>"
+                    << id << '.' << followerId << "</a>";
+                UNIT_ASSERT_STRING_CONTAINS(node, link);
+                UNIT_ASSERT_STRING_CONTAINS(events, link);
+                UNIT_ASSERT_STRING_CONTAINS(tablets, link);
+                const TString target = TStringBuilder() << "<h4 id='" << fragment << "'>Follower ("
+                    << id << ',' << followerId << ")</h4>";
+                const auto position = info.find(target);
+                UNIT_ASSERT(position != TString::npos);
+                const TString anchor = TStringBuilder() << "id='" << fragment << "'";
+                const auto anchorPosition = info.find(anchor);
+                UNIT_ASSERT_VALUES_EQUAL(info.find(anchor, anchorPosition + anchor.size()), TString::npos);
+                UNIT_ASSERT_STRING_CONTAINS(info, "<h4>Leader</h4>");
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestMonDiagnosticsExactJsonIds) {
         TMonDiagnosticsTest test;
         test.Runtime.RunCall([&] {
@@ -13246,6 +13368,93 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(started["tablets"].GetUInteger(), 1);
         runtime.WaitFor("MoveData reaches the selected tablet", [&] { return !moves.empty(); });
         UNIT_ASSERT_VALUES_EQUAL(moves.size(), 1);
+    }
+
+    Y_UNIT_TEST(TestMonResourcesIncludesFollowers) {
+        class TResourcesHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+
+            NHive::TLeaderTabletInfo& AddTablet(ui64 id) {
+                return Tablets.emplace(std::piecewise_construct, std::tuple(id), std::tuple(id, std::ref(*this))).first->second;
+            }
+        };
+
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, false, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const TActorId sender = runtime.AllocateEdgeActor();
+        TResourcesHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new TResourcesHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+
+        // Adjacent ids above JS's exact integer range must retain all their digits.
+        const ui64 tabletId = 9007199254740993ULL;
+        auto& leader = hive->AddTablet(tabletId);
+        auto& group = leader.AddFollowerGroup();
+        auto& follower = leader.AddFollower(group, 12);
+        auto& secondFollower = leader.AddFollower(group, 2);
+        auto& withoutFollowers = hive->AddTablet(tabletId + 1);
+        const auto setMetrics = [](NHive::TTabletInfo& tablet, ui64 value, double impact) {
+            auto& metrics = tablet.GetMutableResourceValues();
+            metrics.Counter = value;
+            metrics.CPU = value + 1;
+            metrics.Memory = value + 2;
+            metrics.Network = value + 3;
+            metrics.Storage = value + 4;
+            metrics.ReadThroughput = value + 5;
+            metrics.WriteThroughput = value + 6;
+            metrics.NamedResources.Set("resource<&>", value, true);
+            tablet.SetUsageImpact(impact);
+        };
+        setMetrics(leader, 100, 0.1);
+        setMetrics(follower, 200, 0.2);
+        setMetrics(secondFollower, 300, 0.3);
+        setMetrics(withoutFollowers, 400, 0.4);
+        hive->UpdateConfig([](auto& config) {
+            config.SetUseTabletUsageEstimate(true);
+            config.SetTabletImpactToPin(0.25);
+        });
+
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?page=Resources"),
+            0, GetPipeConfigWithRetries());
+        const TString html = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(sender)->Get()->Html;
+        const auto bodyStart = html.find("<tbody>");
+        UNIT_ASSERT(bodyStart != TString::npos);
+        const TString rows = html.substr(bodyStart, html.find("</tbody>", bodyStart) - bodyStart);
+        const auto count = [](const TString& text, const TString& needle) {
+            size_t result = 0;
+            for (size_t pos = text.find(needle); pos != TString::npos; pos = text.find(needle, pos + needle.size())) {
+                ++result;
+            }
+            return result;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(count(rows, "<tr>"), 4);
+        for (const NHive::TTabletInfo* tablet : TVector<const NHive::TTabletInfo*>{
+                &leader, &follower, &secondFollower, &withoutFollowers}) {
+            const auto [id, followerId] = tablet->GetFullTabletId();
+            const TString fullId = ToString(id) + (followerId ? "." + ToString(followerId) : TString());
+            const TString rowStart = "<tr><td data-text='" + fullId + "'>";
+            UNIT_ASSERT_VALUES_EQUAL(count(rows, rowStart), 1);
+            const size_t start = rows.find(rowStart);
+            const TString row = rows.substr(start, rows.find("</tr>", start) - start);
+            UNIT_ASSERT_VALUES_EQUAL(count(row, "<td"), 11);
+            UNIT_ASSERT_STRING_CONTAINS(row, NHive::GetResourceValuesHtml(tablet->GetResourceValues()));
+            UNIT_ASSERT_STRING_CONTAINS(row, TStringBuilder() << "<td>" << tablet->GetUsageImpact() << "</td>");
+            UNIT_ASSERT_STRING_CONTAINS(row, tablet->IsHighImpact() ? "<td>high-impact</td>" : "<td></td>");
+            UNIT_ASSERT_STRING_CONTAINS(row, "resource&lt;&amp;&gt;");
+            if (followerId) {
+                UNIT_ASSERT_STRING_CONTAINS(row, TStringBuilder() << "&page=TabletInfo&tablet=" << id << "&format=html#follower-" << followerId << "'>" << fullId << "</a>");
+                UNIT_ASSERT(!row.Contains("tablets?TabletID="));
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(row, TStringBuilder() << "tablets?TabletID=" << id << "'>" << fullId << "</a>");
+            }
+        }
+        UNIT_ASSERT_STRING_CONTAINS(html, "<th class='sorter-hive-tablet-id'>TabletID</th>");
     }
 
     Y_UNIT_TEST(TestMonSettingsUint64Validation) {
@@ -17624,6 +17833,81 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(json["RunningTablets"].GetUIntegerSafe(), 0);
         UNIT_ASSERT(json["Nodes"].IsArray());
         UNIT_ASSERT(json["Nodes"].GetArraySafe().empty());
+
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?page=MemStateNodes&format=json"),
+            0, GetPipeConfigWithRetries());
+        const auto nodesResponse = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+        UNIT_ASSERT(NJson::ReadJsonTree(nodesResponse->Get()->Json, &json));
+        UNIT_ASSERT(json["Nodes"].IsArray());
+        UNIT_ASSERT(json["Nodes"].GetArraySafe().empty());
+
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?page=LandingData"),
+            0, GetPipeConfigWithRetries());
+        const auto summaryResponse = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+        UNIT_ASSERT(NJson::ReadJsonTree(summaryResponse->Get()->Json, &json));
+        UNIT_ASSERT(!json.Has("Nodes"));
+    }
+
+    Y_UNIT_TEST(TestMonNodeCollectionTypes) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& actor, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, actor);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui32 nodeId = runtime.GetNodeId(0);
+        runtime.WaitFor("empty node is registered", [&] {
+            const auto* node = hive->FindNode(nodeId);
+            return node && node->IsAlive();
+        });
+
+        const auto request = [&](const TString& query) {
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo("/app?" + query),
+                0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &json));
+            return json;
+        };
+        const TString nodeQuery = TStringBuilder() << "page=NodeInfo&format=json&node=" << nodeId;
+        const auto empty = request(nodeQuery);
+        UNIT_ASSERT(!empty.Has("error"));
+        UNIT_ASSERT(empty["Node"].IsMap());
+        UNIT_ASSERT(empty["Tablets"].IsMap());
+        UNIT_ASSERT(empty["Tablets"].GetMapSafe().empty());
+
+        const auto unknown = request("page=NodeInfo&format=json&node=0");
+        UNIT_ASSERT_VALUES_EQUAL(unknown["error"].GetStringSafe(), "Node 0 not found");
+        UNIT_ASSERT(!unknown.Has("Node"));
+        UNIT_ASSERT(!unknown.Has("Tablets"));
+
+        auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
+        const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+        const auto populated = request(nodeQuery);
+        UNIT_ASSERT(populated["Tablets"].IsMap());
+        UNIT_ASSERT_VALUES_EQUAL(populated["Tablets"].GetMapSafe().size(), 1);
+        const auto& dummy = populated["Tablets"]["Dummy"];
+        UNIT_ASSERT_VALUES_EQUAL(dummy["Count"].GetUIntegerSafe(), 1);
+        UNIT_ASSERT(dummy["Tablets"].IsArray());
+        UNIT_ASSERT_VALUES_EQUAL(dummy["Tablets"].GetArraySafe().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dummy["Tablets"][0]["TabletId"].GetUIntegerSafe(), tabletId);
+        UNIT_ASSERT_VALUES_EQUAL(dummy["Tablets"][0]["TabletIdString"].GetStringSafe(), ToString(tabletId));
+        UNIT_ASSERT_VALUES_EQUAL(dummy["Tablets"][0]["FollowerId"].GetUIntegerSafe(), 0);
+
+        for (const TString& query : {"page=MemStateNodes&format=json", "page=LandingData&nodes=1"}) {
+            const auto json = request(query);
+            UNIT_ASSERT(json["Nodes"].IsArray());
+            UNIT_ASSERT_VALUES_EQUAL(json["Nodes"].GetArraySafe().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(json["Nodes"][0]["Id"].GetUIntegerSafe(), nodeId);
+        }
+        UNIT_ASSERT(!request("page=LandingData").Has("Nodes"));
     }
 
     Y_UNIT_TEST(TestMonLandingCountsLockedTablet) {

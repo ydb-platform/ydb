@@ -1,4 +1,3 @@
-ydb/apps/bridge_skipper/acceptance/tests test_e2e.py.ExecutableTest.test_e17_black_holed_pile_with_slow_selfcheck
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
 ydb/core/blobstorage/ddisk/ut_large unittest.[*/*] chunk
 ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4

@@ -3760,16 +3760,11 @@ void RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TTableDescription& out,
     }
     std::erase_if(prefixes, [](const auto& item) { return !item.second; });
 
-    // Keep the destination profile when the snapshot has no physical prefixes.
     if (prefixes.empty()) {
         return;
     }
 
     auto& config = *out.MutablePartitionConfig();
-    // Describe already includes the source profile's effective full-key setting.
-    if (in.key_bloom_filter() == Ydb::FeatureFlag::STATUS_UNSPECIFIED && !in.has_profile()) {
-        config.ClearEnableFilterByKey();
-    }
     config.ClearByKeyFilterPrefixes();
     for (const auto& [length, fpp] : prefixes) {
         auto* prefix = config.AddByKeyFilterPrefixes();

@@ -6060,7 +6060,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         EnableDataShardDirectPartImport);
     }
 
-    Y_UNIT_TEST_TWIN(ImportWithoutBloomSettingsWithDefaultKeyBloomFilter, IntoReplica) {
+    Y_UNIT_TEST_QUAD(ImportWithDefaultKeyBloomFilter, IntoReplica, WithPrefix) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
@@ -6078,14 +6078,29 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         if (IntoReplica) {
             CreateReplicaPlaceholder(runtime, env, 10);
         }
-        const auto backup = GenerateTestData(Utf8KeyValueScheme(), {{"a", 1}});
+        TStringBuilder scheme;
+        scheme << Utf8KeyValueScheme() << R"(primary_key: "value")";
+        if (WithPrefix) {
+            scheme << R"(
+                indexes { name: "idx_bloom_1" index_columns: "key" local_bloom_filter_index { false_positive_probability: 0.05 } }
+            )";
+        }
+        const auto backup = GenerateTestData(scheme, {{"a", 1}});
         Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
 
         const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
         UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
         Ydb::Table::DescribeTableResult publicDesc;
-        FillKeyBloomFilter(publicDesc, desc.GetPathDescription().GetTable());
+        const auto& table = desc.GetPathDescription().GetTable();
+        FillKeyBloomFilter(publicDesc, table);
         UNIT_ASSERT_C(publicDesc.key_bloom_filter() == Ydb::FeatureFlag::ENABLED, publicDesc.ShortDebugString());
+
+        const auto& prefixes = table.GetPartitionConfig().GetByKeyFilterPrefixes();
+        UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), WithPrefix ? 1 : 0);
+        if (WithPrefix) {
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetFalsePositiveProbability(), 0.05);
+        }
     }
 
     TString BloomImportRequest(bool autoMode) {

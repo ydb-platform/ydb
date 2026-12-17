@@ -53,6 +53,12 @@ bool CanMirrorChangefeed(const Ydb::Table::ChangefeedDescription& source) {
     return !source.schema_changes() && !source.virtual_timestamps() && !source.has_resolved_timestamps_interval();
 }
 
+void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& pathId, ui64 version) {
+    auto& condition = *tx.AddApplyIf();
+    condition.SetPathId(pathId.LocalPathId);
+    condition.SetPathVersion(version);
+}
+
 } // anonymous namespace
 
 bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
@@ -311,12 +317,8 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
         CopyTopicSetup(Topic, config);
     }
 
-    auto& topic = *tx.AddApplyIf();
-    topic.SetPathId(Settings.TopicPathId.LocalPathId);
-    topic.SetPathVersion(record.GetPathDescription().GetSelf().GetPathVersion());
-    auto& table = *tx.AddApplyIf();
-    table.SetPathId(Settings.TablePathId.LocalPathId);
-    table.SetPathVersion(TableVersion);
+    AddPathVersionCondition(tx, Settings.TopicPathId, record.GetPathDescription().GetSelf().GetPathVersion());
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const {
@@ -328,9 +330,7 @@ void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const {
     alter.SetStreamName(Definition.GetStreamDescription().GetName());
     alter.MutableDisable();
 
-    auto& condition = *tx.AddApplyIf();
-    condition.SetPathId(Settings.TablePathId.LocalPathId);
-    condition.SetPathVersion(TableVersion);
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
@@ -341,9 +341,8 @@ void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
     stream = Definition;
     // Inherit the table's split boundaries, including for non-numeric keys.
     stream.ClearTopicPartitions();
-    auto& condition = *tx.AddApplyIf();
-    condition.SetPathId(Settings.TablePathId.LocalPathId);
-    condition.SetPathVersion(TableVersion);
+
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 }

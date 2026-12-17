@@ -460,7 +460,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
         alter.SetManagesChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
         alter.SetChangefeedDiscoveryRevision(DiscoveryRevision);
 
-        ExecuteSchemeTx(tx);
+        ExecuteSchemeTx(std::move(tx));
     }
 
     void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
@@ -686,7 +686,6 @@ private:
     const TPathId CdcOwner;
     const ui64 SchemeShardId;
     const ui64 DiscoveryRevision;
-    const TString Owner;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 

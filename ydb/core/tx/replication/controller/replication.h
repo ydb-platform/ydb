@@ -166,9 +166,10 @@ public:
     };
 
 public:
-    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database);
-    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database);
-    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database);
+    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
+        TString database, ui32 controllerGeneration = 0);
+    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config,
+        const TString& database, ui32 controllerGeneration = 0);
 
     ui64 AddTarget(ETargetKind kind, const ITarget::IConfig::TPtr& config);
     ITarget* AddTarget(ui64 id, ETargetKind kind, const ITarget::IConfig::TPtr& config);
@@ -207,7 +208,6 @@ public:
     void SetLagChangedCallback(std::function<void()> callback);
     const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
 
-    void InitDiscoveryRevision(ui32 controllerGeneration);
     void SetNextTargetId(ui64 value);
     ui64 GetNextTargetId() const;
 

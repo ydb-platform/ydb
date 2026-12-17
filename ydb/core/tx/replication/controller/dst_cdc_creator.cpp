@@ -289,7 +289,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         if (TxBody.HasCreateCdcStream() && Cdc.InitialCreateTxId) {
             TxId = Cdc.InitialCreateTxId;
         }
-        ExecuteSchemeTx(TxBody);
+        ExecuteSchemeTx(TxBody, Owner);
     }
 
     void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {

@@ -21,6 +21,8 @@ default:
 #  feature_logbroker: true
   feature_resource_pool: true
   feature_resource_pool_classifier: true
+  feature_flags:
+    enable_resource_pools: false
   feature_view: true
   feature_async_replication: true
   feature_transfer: true

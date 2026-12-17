@@ -7091,6 +7091,48 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
     }
 
+    Y_UNIT_TEST(ShouldStartColumnBarrierWhenIndexBuildIsCancelling) {
+        // given
+        constexpr ui32 VerifyingPhase = 5;
+        TIndexCancellationInFlightEnv env;
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base), VerifyingPhase);
+        auto schema = MakeSchemaChange(400, 20, 3);
+        schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
+
+        // when
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base) != VerifyingPhase;
+        }), "A column change that keeps the index waited for the index build cancellation");
+        env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
+    }
+
+    Y_UNIT_TEST(ShouldNotCancelIndexBuildOnDoneWhenDropIndexIsInFlight) {
+        // given
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto gate = runtime.Register(new TIndexRemovalGate(runtime.GetLocalServiceId(pipeService), env.GetSender()));
+        runtime.RegisterService(pipeService, gate);
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, MakeDropIndexSchemaChange()));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30)),
+            "DROP INDEX was not proposed");
+
+        // when
+        env.AlterReplication(MakeDoneRequest(env.Info, 1109));
+
+        // then
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(3)),
+            "DONE proposed the index build cancellation while DROP INDEX was in flight");
+        UNIT_ASSERT(ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+            != NKikimrReplication::TIndexBuildState::CANCELLING);
+    }
+
     Y_UNIT_TEST(ShouldFinishDoneWhenCancellationRemovesIndexBeforeDropIndex) {
         // given
         TIndexCancellationInFlightEnv env;

@@ -89,14 +89,17 @@ public:
                 InsertOptionsBuildIndexesMinBlobBytes = optionsProto.GetBuildIndexesMinBlobBytes();
             }
         }
-        for (const auto& option : alterRequest.GetOptions().GetResetOptions()) {
-            ResetOptions.emplace(option);
-        }
         return true;
     }
 
     bool Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest, IErrorCollector& errors) {
-        return ParseOptions(alterRequest.GetOptions(), errors);
+        if (!ParseOptions(alterRequest.GetOptions(), errors)) {
+            return false;
+        }
+        for (const auto& option : alterRequest.GetOptions().GetResetOptions()) {
+            ResetOptions.emplace(option);
+        }
+        return true;
     }
     void SerializeToProto(NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest) const {
         alterRequest.MutableOptions()->SetSchemeNeedActualization(SchemeNeedActualization);

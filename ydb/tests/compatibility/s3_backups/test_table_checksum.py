@@ -221,7 +221,12 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
         cluster.start()
         try:
             if not source_build:
-                supported = self._supported_checksum_flags(cluster.nodes[1])
+                node = cluster.nodes[1]
+                version_lines = {line.strip() for line in node.get_node_binary_version().splitlines()}
+                # This archived build exposes the flag before checksum export was implemented in #62140.
+                if "Commit: 32d5cfd3a6296839d33eb39e453ece79d7998a50" in version_lines:
+                    pytest.skip(f"Configured target {current_binary_version} predates table checksum export")
+                supported = self._supported_checksum_flags(node)
                 missing = CHECKSUM_FLAGS.keys() - supported.keys()
                 if missing:
                     pytest.skip(
@@ -237,10 +242,6 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
             cluster.stop()
         self.current_metadata = self._metadata("current")
         self.current_checksum = self._checksum("current")
-        if not source_build and self.current_checksum is None:
-            pytest.skip(
-                f"Configured target {current_binary_version} did not publish table_checksum.json with checksum flags enabled"
-            )
         assert "table_checksum" not in json.loads(self.current_metadata)
         assert self.current_checksum is not None, "The target backup must publish a table checksum"
         assert self.current_checksum["version"] == 1

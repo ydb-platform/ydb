@@ -102,6 +102,108 @@ static bool FillDefaultValues(
     return true;
 }
 
+<<<<<<< HEAD
+=======
+namespace {
+
+// Returns true if the materialized impl tables of `indexDesc` from the backup can be restored into
+// the index as it would be created in this database. Returns false (and fills `error`) when they
+// cannot - for example when a backup of a compact fulltext index is restored with
+// EnableCompactFulltextIndex off. Such an index must not be materialized.
+bool CheckIndexMaterializationCompatible(
+    const NKikimrSchemeOp::TTableDescription& baseTable,
+    const NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
+    const TImportInfo::TItem& item,
+    TString& error
+) {
+    THashMap<TString, NKikimrSchemeOp::TTableDescription> expected;
+    for (auto& tbl: NTableIndex::CalcIndexImplTables(baseTable, indexDesc)) {
+        expected[tbl.GetName()] = std::move(tbl);
+    }
+
+    const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
+    for (const auto& [metadata, scheme, tableMetadata] : item.MaterializedIndexes) {
+        if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
+            continue;
+        }
+
+        const TString implTableName = metadata.ImplTablePrefix.substr(indexPrefix.size());
+        auto expectedIt = expected.find(implTableName);
+        if (expectedIt == expected.end()) {
+            error = TStringBuilder() << "materialized index '" << indexDesc.GetName()
+                << "' has an impl table '" << implTableName << "' unexpected in this database";
+            return false;
+        }
+
+        NKikimrSchemeOp::TTableDescription backupDesc;
+        Ydb::StatusIds::StatusCode status;
+        TString parseError;
+        if (!FillColumnDescription(backupDesc, scheme.columns(), status, error)) {
+            error = TStringBuilder() << "cannot parse the materialized scheme of '" << metadata.ImplTablePrefix
+                << "': " << parseError;
+            return false;
+        }
+        backupDesc.MutableKeyColumnNames()->CopyFrom(scheme.primary_key());
+
+        google::protobuf::util::MessageDifferencer diff;
+        // TypeId is redundant with Type, and the backup scheme is parsed without it.
+        diff.IgnoreField(NKikimrSchemeOp::TColumnDescription::descriptor()->FindFieldByName("TypeId"));
+        if (!std::equal(backupDesc.GetColumns().begin(), backupDesc.GetColumns().end(),
+                expectedIt->second.GetColumns().begin(), [&](const auto& a, const auto& b) { return diff.Compare(a, b); }) ||
+            !std::equal(backupDesc.GetKeyColumnNames().begin(), backupDesc.GetKeyColumnNames().end(),
+                expectedIt->second.GetKeyColumnNames().begin())) {
+            error = TStringBuilder() << "materialized index '" << indexDesc.GetName()
+                << "' has a scheme incompatible with this database";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+static void StampAsyncReplicationFeeds(NKikimrSchemeOp::TTableReplicationConfig& config,
+        const NBackup::TAsyncReplicationFeeds& feeds)
+{
+    if (!feeds) {
+        return;
+    }
+    config.SetSnapshotFeedsKnown(true);
+    for (const auto& feed : *feeds) {
+        auto& out = *config.AddSnapshotReplicationFeeds();
+        out.SetName(feed.Name);
+        out.SetCreateStep(feed.CreateStep);
+        out.SetCreateTxId(feed.CreateTxId);
+    }
+}
+
+// Index implementation tables are created with their base table's replication config, so one stamp
+// serves all of them: the table's own feeds plus every exported index's. Each feed name belongs to
+// exactly one target, so a sibling's feed can never satisfy another target's check.
+static void StampSnapshotProvenance(NKikimrSchemeOp::TTableReplicationConfig& config,
+        const NBackup::TMetadata& metadata)
+{
+    config.ClearSnapshotSourceDatabase();
+    config.ClearSnapshotReplicationFeeds();
+    config.ClearSnapshotFeedsKnown();
+
+    if (const auto& database = metadata.GetSourceDatabase()) {
+        config.SetSnapshotSourceDatabase(database);
+    }
+
+    NBackup::TAsyncReplicationFeeds feeds = metadata.GetAsyncReplicationFeeds();
+    if (feeds && metadata.GetIndexes()) {
+        for (const auto& index : *metadata.GetIndexes()) {
+            if (index.AsyncReplicationFeeds) {
+                feeds->insert(feeds->end(), index.AsyncReplicationFeeds->begin(), index.AsyncReplicationFeeds->end());
+            }
+        }
+    }
+    StampAsyncReplicationFeeds(config, feeds);
+}
+
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -164,7 +266,40 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             if (indexes->Get(i).GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
                 indexes->DeleteSubrange(i, 1);
             } else {
+<<<<<<< HEAD
                 ++i;
+=======
+                for (const auto& [metadata, scheme, tableMetadata] : item.MaterializedIndexes) {
+                    auto pos = metadata.ImplTablePrefix.find('/');
+                    materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
+                }
+            }
+
+            std::vector<NKikimrSchemeOp::TIndexCreationConfig> compatible;
+            compatible.reserve(indexedTable.IndexDescriptionSize());
+            for (const auto& indexDesc : indexedTable.GetIndexDescription()) {
+                TString indexError;
+                bool ok = materializedIndexes.contains(indexDesc.GetName());
+                if (ok && !item.MaterializedIndexes.empty()) {
+                    ok = CheckIndexMaterializationCompatible(baseTable, indexDesc, item, indexError);
+                }
+                if (ok) {
+                    compatible.push_back(indexDesc);
+                } else {
+                    indexesToBuild.push_back(indexDesc.GetName());
+                    YDB_LOG_WARN("TImport: will build an index instead of restoring it",
+                        {"index", indexDesc.GetName()},
+                        {"reason", indexError},
+                    );
+                }
+            }
+            if (compatible.size() != static_cast<size_t>(indexedTable.IndexDescriptionSize())) {
+                auto* descs = indexedTable.MutableIndexDescription();
+                descs->Clear();
+                for (auto& desc : compatible) {
+                    *descs->Add() = desc;
+                }
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
             }
         }
 
@@ -396,12 +531,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
         metadata = &importInfo.Items[item.ParentIdx].Metadata;
     }
 
-    if (!metadata->HasVersion() || metadata->GetVersion() > 0) {
-        task.SetValidateChecksums(!importInfo.GetSkipChecksumValidation());
+    if (importInfo.ShouldValidateFileChecksum(*metadata)) {
+        task.SetValidateChecksums(true);
     }
 
-    if (item.ParentIdx == Max<ui32>() && importInfo.ShouldValidateTableChecksum()) {
-        if (const auto& checksum = metadata->GetTableChecksum(); checksum && !checksum->Error) {
+    if (importInfo.ShouldValidateTableChecksum()) {
+        if (const auto& checksum = item.Metadata.GetTableChecksum(); checksum && !checksum->Error) {
             task.SetTableChecksumAlgorithm(checksum->Algorithm);
         }
     }

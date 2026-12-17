@@ -324,6 +324,8 @@ enum ESimpleCounters {
     COUNTER_PREPARE_COPY_PENDING_METADATA = 248 [(CounterOpts) = {Name: "PrepareCopyTable/PendingMetadata"}];
     COUNTER_BACKUP_CREATE_BATCHES_IN_FLIGHT = 249 [(CounterOpts) = {Name: "BackupCreate/RequestsInFlight"}];
     COUNTER_PREPARE_COPY_WAITING_BOOT = 250 [(CounterOpts) = {Name: "PrepareCopyTable/WaitingForBoot"}];
+    COUNTER_BACKUP_DELETE_IN_FLIGHT = 251 [(CounterOpts) = {Name: "BackupDelete/RequestsInFlight"}];
+    COUNTER_BACKUP_DELETE_QUEUED = 252 [(CounterOpts) = {Name: "BackupDelete/QueuedItems"}];
 }
 
 enum ECumulativeCounters {
@@ -558,6 +560,9 @@ enum ECumulativeCounters {
     COUNTER_COPY_PREPARED_REUSED = 163 [(CounterOpts) = {Name: "CopyTable/PreparedReused"}];
     COUNTER_COPY_UNUSED_RELEASED = 164 [(CounterOpts) = {Name: "CopyTable/UnusedReleased"}];
     COUNTER_COPY_ADDITIONAL_CREATED = 165 [(CounterOpts) = {Name: "CopyTable/AdditionalCreated"}];
+    COUNTER_BACKUP_DELETE_REQUESTS = 166 [(CounterOpts) = {Name: "BackupDelete/RequestsSent"}];
+    COUNTER_BACKUP_DELETE_ITEMS = 167 [(CounterOpts) = {Name: "BackupDelete/ItemsSent"}];
+    COUNTER_BACKUP_DELETE_FALLBACK = 168 [(CounterOpts) = {Name: "BackupDelete/SingleFallbacks"}];
 }
 
 enum EPercentileCounters {

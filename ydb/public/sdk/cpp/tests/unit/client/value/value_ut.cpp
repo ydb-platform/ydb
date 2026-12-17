@@ -542,6 +542,84 @@ TEST(YdbValue, ParseOptionalVariant) {
     emptyItem.CloseOptional();
 }
 
+TEST(YdbValue, ParseOptionalVariantWithNullPayload) {
+    Ydb::Type type;
+    auto* items = type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_tuple_items();
+    items->add_elements()->set_type_id(Ydb::Type::UINT32);
+    items->add_elements()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+
+    for (bool wrapped : {false, true}) {
+        Ydb::Value value;
+        auto* variant = wrapped ? value.mutable_nested_value() : &value;
+        variant->set_variant_index(1);
+        variant->mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+
+        TValueParser parser(TValue(type, value));
+        parser.OpenOptional();
+        ASSERT_FALSE(parser.IsNull());
+        ASSERT_EQ(parser.GetVariantIndex(), 1u);
+        parser.OpenVariant();
+        ASSERT_FALSE(parser.GetOptionalUtf8().has_value());
+        parser.CloseVariant();
+        parser.CloseOptional();
+    }
+}
+
+TEST(YdbValue, RejectOptionalVariantWithoutAlternatives) {
+    Ydb::Type type;
+    type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_tuple_items();
+    Ydb::Value value;
+    value.mutable_nested_value()->mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+    TValueParser parser(TValue(type, value));
+    parser.OpenOptional();
+    ASSERT_THROW(parser.OpenVariant(), TExpectedErrorException);
+}
+
+TEST(YdbValue, ParseOptionalVariantWithNestedOptional) {
+    Ydb::Type type;
+    auto* items = type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_tuple_items();
+    auto* item = items->add_elements()->mutable_optional_type()->mutable_item();
+    item->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+
+    // The first alternative contains a present optional with an empty inner optional.
+    Ydb::Value value;
+    value.mutable_nested_value()->mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+    TValueParser parser(TValue(type, value));
+    parser.OpenOptional();
+    parser.OpenVariant();
+    parser.OpenOptional();
+    ASSERT_FALSE(parser.IsNull());
+    ASSERT_FALSE(parser.GetOptionalUtf8().has_value());
+    parser.CloseOptional();
+    parser.CloseVariant();
+    parser.CloseOptional();
+}
+
+TEST(YdbValue, ParseOptionalNestedVariantWithNullPayload) {
+    Ydb::Type type;
+    auto* outer = type.mutable_optional_type()->mutable_item()->mutable_variant_type()->mutable_struct_items();
+    auto* member = outer->add_members();
+    member->set_name("choice");
+    auto* inner = member->mutable_type()->mutable_variant_type()->mutable_tuple_items();
+    inner->add_elements()->set_type_id(Ydb::Type::UINT32);
+    inner->add_elements()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+
+    Ydb::Value value;
+    value.set_variant_index(0);
+    value.mutable_nested_value()->set_variant_index(1);
+    value.mutable_nested_value()->mutable_nested_value()->set_null_flag_value(google::protobuf::NULL_VALUE);
+    TValueParser parser(TValue(type, value));
+    parser.OpenOptional();
+    ASSERT_EQ(parser.GetVariantIndex(), 0u);
+    parser.OpenVariant();
+    ASSERT_EQ(parser.GetVariantIndex(), 1u);
+    parser.OpenVariant();
+    ASSERT_FALSE(parser.GetOptionalUtf8().has_value());
+    parser.CloseVariant();
+    parser.CloseVariant();
+    parser.CloseOptional();
+}
+
 TEST(YdbValue, ParseVariantInsideNestedOptionals) {
     Ydb::Type type;
     auto* item = type.mutable_optional_type()->mutable_item()->mutable_optional_type()->mutable_item();

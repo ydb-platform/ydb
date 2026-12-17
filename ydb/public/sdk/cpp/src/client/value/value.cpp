@@ -1460,25 +1460,49 @@ public:
     }
 
 private:
-    // Present optionals and tags are transparent on the wire. Leave the discriminant
-    // and nested_value together for OpenVariant, except for a nested optional null.
-    bool IsVariantPayload() const {
-        const auto* type = &TypeParser_.Impl_->GetProto();
-        const auto* value = &GetProto();
+    static const Ydb::Type* SkipPresentOptionals(const Ydb::Type* type, const Ydb::Value*& value) {
         while (type->has_optional_type() || type->has_tagged_type()) {
             if (type->has_tagged_type()) {
                 type = &type->tagged_type().type();
                 continue;
             }
+            if (value->value_case() == Ydb::Value::kNullFlagValue) {
+                break;
+            }
             type = &type->optional_type().item();
             if (value->variant_index() == 0 && value->has_nested_value()) {
                 value = &value->nested_value();
-                if (value->value_case() == Ydb::Value::kNullFlagValue) {
-                    return false;
-                }
             }
         }
-        return type->has_variant_type();
+        return type;
+    }
+
+    // A compact variant owns both variant_index and nested_value. MiniKQL can
+    // also wrap it in an explicit optional when the selected payload is null.
+    bool IsVariantPayload() const {
+        const auto* value = &GetProto();
+        const auto* type = SkipPresentOptionals(&TypeParser_.Impl_->GetProto(), value);
+        if (!type->has_variant_type() || value->value_case() == Ydb::Value::kNullFlagValue) {
+            return false;
+        }
+        if (value->variant_index() != 0 || !value->nested_value().has_nested_value()) {
+            return true;
+        }
+
+        // Index zero is indistinguishable from an absent index in proto3.
+        // Prefer the compact form if the first alternative can account for
+        // the extra nesting (another variant or a nested optional null).
+        const auto& variant = type->variant_type();
+        if (variant.tuple_items().elements_size()) {
+            type = &variant.tuple_items().elements(0);
+        } else if (variant.struct_items().members_size()) {
+            type = &variant.struct_items().members(0).type();
+        } else {
+            return false;
+        }
+        const auto* payload = &GetProto().nested_value();
+        type = SkipPresentOptionals(type, payload);
+        return type->has_variant_type() || type->has_optional_type();
     }
 
     const TProtoPosition& GetPathBack() const {

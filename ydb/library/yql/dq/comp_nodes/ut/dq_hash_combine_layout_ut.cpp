@@ -9,6 +9,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
+#include <util/generic/size_literals.h>
+
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -204,6 +207,112 @@ void TestNativeSlot(typename NUdf::TDataType<T>::TLayout low, typename NUdf::TDa
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineLayoutTest) {
+    Y_UNIT_TEST(NativeStringOwnershipAndEquality) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types = {env.Optional(env.Data<char*>()), env.Data<ui32>(), env.Data<NUdf::TUtf8>()};
+        TDqHashCombineTupleLayout layout(types, {true, false, true});
+        TStorage first(layout.GetSize()), second(layout.GetSize());
+        for (size_t length : {0, 1, 12, 14, 15, 16, 24, 64, 100000}) {
+            TString bytes(length, 'x');
+            if (length > 1) bytes[length / 2] = '\0';
+            std::vector<TDqHashCombineString> strings = {
+                TDqHashCombineString::Borrow(NUdf::TStringRef(bytes)), {},
+                TDqHashCombineString::Borrow(NUdf::TStringRef("utf8-key-with-external-storage"))};
+            std::vector<TUnboxedValuePod> values = {{}, TUnboxedValuePod(ui32{42}), {}};
+            layout.PackWithRefs(values, first.Data(), strings);
+            UNIT_ASSERT(layout.EqualsLogical(first.Data(), values, strings));
+            layout.CopyWithRefs(first.Data(), second.Data());
+            UNIT_ASSERT(layout.Equals(first.Data(), second.Data()));
+            if (length > TDqHashCombineString::InlineSize) {
+                UNIT_ASSERT(layout.GetString(first.Data(), 0).AsStringRef().Data() != bytes.data());
+                UNIT_ASSERT(layout.GetString(first.Data(), 0).AsStringRef().Data() !=
+                    layout.GetString(second.Data(), 0).AsStringRef().Data());
+            }
+            layout.Destroy(first.Data());
+            std::vector<TUnboxedValue> unpacked(types.size());
+            layout.UnpackMove(second.Data(), unpacked);
+            UNIT_ASSERT_VALUES_EQUAL(TString(unpacked[0].AsStringRef()), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(unpacked[1].Get<ui32>(), 42);
+            UNIT_ASSERT_VALUES_EQUAL(TString(unpacked[2].AsStringRef()), "utf8-key-with-external-storage");
+            layout.Destroy(second.Data());
+            layout.PackMove(unpacked, first.Data());
+            UNIT_ASSERT(!unpacked[0] && !unpacked[2]);
+            UNIT_ASSERT(layout.EqualsLogical(first.Data(), values, strings));
+            strings[0] = {};
+            UNIT_ASSERT(!layout.EqualsLogical(first.Data(), values, strings));
+            layout.Destroy(first.Data());
+            layout.PackWithRefs(values, first.Data(), strings);
+            layout.UnpackMove(first.Data(), unpacked);
+            UNIT_ASSERT(!unpacked[0]);
+            layout.Destroy(first.Data());
+        }
+    }
+
+    Y_UNIT_TEST(NativeStringSecondCopyFailure) {
+        TLayoutTestEnv env;
+        auto* string = env.Data<char*>();
+        std::vector<TType*> keys(3, string);
+        std::vector<TType*> states = {string};
+        TDqHashCombineLayout layout(keys, states, {false, true, true});
+        TStorage storage(layout.GetRecordSize());
+        const TString bytes(128_KB, 'x');
+        const TUnboxedValue owner = MakeString(NUdf::TStringRef(bytes));
+        auto& alloc = *TlsAllocState;
+        const auto allocated = alloc.GetAllocated();
+        const auto limit = alloc.GetLimit();
+        Y_DEFER { alloc.SetLimit(limit); };
+        alloc.SetLimit(allocated + 192_KB);
+
+        const auto& keyLayout = layout.GetKeyLayout();
+        const auto copies = alloc.GetOffloadedAllocCount();
+        std::vector<TUnboxedValuePod> borrowed(3, owner);
+        UNIT_ASSERT_EXCEPTION(keyLayout.PackWithRefs(borrowed, storage.Data()), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 1);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
+
+        std::vector<TUnboxedValue> values(4, owner);
+        UNIT_ASSERT_EXCEPTION(layout.PackAndInsert(values, storage.Data(), [] {}), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 2);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
+        UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 1).HasValue());
+        UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 2).HasValue());
+        UNIT_ASSERT(values.back());
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
+    }
+
+    Y_UNIT_TEST(DiscardRestoredRecordOnInsertFailure) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types = {env.Data<char*>()};
+        TDqHashCombineLayout layout(types, types, {true});
+        TStorage storage(layout.GetRecordSize());
+        const TUnboxedValue owner = MakeString("a long string used for both key and state");
+        std::vector<TUnboxedValue> values(2, owner);
+        auto insert = [&] {
+            UNIT_ASSERT(layout.GetKeyLayout().GetString(storage.Data(), 0).IsExternal());
+            UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
+            throw std::runtime_error("insert failure");
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(layout.PackAndInsert(values, storage.Data(), insert), std::runtime_error, "insert failure");
+        UNIT_ASSERT(!layout.GetKeyLayout().GetString(storage.Data(), 0).HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
+    }
+
+    Y_UNIT_TEST(NativeStringPartialMove) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types(3, env.Data<char*>());
+        TDqHashCombineTupleLayout layout(types, {true, false, true});
+        TStorage storage(layout.GetSize());
+        layout.Clear(storage.Data());
+        const TString bytes("long string retained after a later expression throws");
+        UNIT_ASSERT_EXCEPTION(layout.PackMoveFrom(storage.Data(), [&](size_t i) -> TUnboxedValue {
+            if (i == 2) throw std::runtime_error("test failure");
+            return MakeString(NUdf::TStringRef(bytes));
+        }), std::runtime_error);
+        UNIT_ASSERT_VALUES_EQUAL(TString(layout.GetString(storage.Data(), 0).AsStringRef()), bytes);
+        layout.Destroy(storage.Data());
+    }
+
     Y_UNIT_TEST(PackedMemoryEstimation) {
         TestPackedMemoryEstimation<8>();
         TestPackedMemoryEstimation<16>();

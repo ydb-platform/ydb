@@ -514,6 +514,18 @@ class ExecutableTest(ExecutableCase):
         await e.controller.stop()
         self.assertEqual(e.controller.process.returncode, 0, e.controller.log_path.read_text())
 
+    async def test_sigterm_between_listener_and_controller_starts_no_polls(self):
+        e = await self.make(start=False)
+        e.controller.binary = yatest.common.binary_path(
+            "ydb/apps/bridge_skipper/acceptance/tests/sigterm_at_startup/sigterm_at_startup")
+        await e.controller.start(ready=False)
+        code = await asyncio.to_thread(e.controller.process.wait, 10)
+        log = e.controller.log_path.read_text()
+        self.assertEqual(code, 0, log)
+        polls = [event for event in e.events() if event["kind"] == "rpc.start"
+                 and event["method"].rsplit("/", 1)[-1] in {"GetClusterState", "SelfCheck"}]
+        self.assertEqual(polls, [], log)
+
     async def test_startup_reports_state_directory_error(self):
         e = await self.make(start=False)
         e.controller.state_dir.mkdir()

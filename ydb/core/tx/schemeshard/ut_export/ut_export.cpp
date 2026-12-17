@@ -404,7 +404,7 @@ namespace {
                     }
                     UNIT_ASSERT_C(HasS3File(prefix + "data_complete.json"), prefix);
                 }
-                TString prefix = "/" + NKikimr::NSchemeShard::GetExportCompletionPrefix(request.GetExportToS3Settings());
+                TString prefix = "/" + NKikimr::NBackup::GetExportCompletionPrefix(request.GetExportToS3Settings());
                 if (!prefix.EndsWith('/')) {
                     prefix += '/';
                 }
@@ -1756,7 +1756,8 @@ namespace {
 
         void TestReplication(const TString& scheme, const TString& expected) {
             auto options = TTestEnvOptions()
-                .InitYdbDriver(true);
+                .InitYdbDriver(true)
+                .EnableCdcKeyRangePartitioning(true);
             TTestEnv env(Runtime(), options);
             ui64 txId = 100;
 
@@ -2523,7 +2524,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             for (const auto& prefix : test.Items) {
                 settings.add_items()->set_destination_prefix(prefix);
             }
-            UNIT_ASSERT_VALUES_EQUAL(NKikimr::NSchemeShard::GetExportCompletionPrefix(settings), test.Expected);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::NBackup::GetExportCompletionPrefix(settings), test.Expected);
         }
     }
 

@@ -452,6 +452,16 @@ class TPushSimpleJoinFilterRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+// FIXME: Remove synthetic keys once physical joins support keyless outer/semi/only joins directly.
+class TAddKeylessJoinKeysRule final : public IRule {
+public:
+    TAddKeylessJoinKeysRule()
+        : IRule("Add keys to keyless join", ERuleProperties::RequireOutputIUs) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Peephole predicate.
  */
@@ -603,6 +613,14 @@ class TInlineCBOTreeRule : public ISimplifiedRule {
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
+};
+
+class TMaterializeJoinKeyCastsStage final : public IRBOStage {
+public:
+    TMaterializeJoinKeyCastsStage() : IRBOStage("Materialize join key casts") {
+        Props = ERuleProperties::RequireTypes;
+    }
+    void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };
 
 /**

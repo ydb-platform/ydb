@@ -4,7 +4,6 @@
 #include "filter.h"
 #include "deduplication.h"
 #include "graph_optimization.h"
-#include "header.h"
 #include "index.h"
 #include "original.h"
 #include "reserve.h"
@@ -243,7 +242,6 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
     auto nodes = GetBranch(baseNode, true);
     std::vector<TGraphNode*> dataAddresses;
     std::vector<TGraphNode*> indexes;
-    std::vector<TGraphNode*> headers;
     for (auto&& i : nodes) {
         if (!i.second->Is(EProcessorType::FetchOriginalData)) {
             continue;
@@ -252,8 +250,7 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
             continue;
         }
         if (i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetDataAddresses().size() +
-                i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext().size() +
-                i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetHeaderContext().size() >
+                i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext().size() >
             1) {
             continue;
         }
@@ -262,9 +259,6 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
         }
         if (i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext().size()) {
             indexes.emplace_back(i.second);
-        }
-        if (i.second->GetProcessorAs<TOriginalColumnDataProcessor>()->GetHeaderContext().size()) {
-            headers.emplace_back(i.second);
         }
     }
     bool changed = false;
@@ -311,22 +305,14 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
         attachReserveMemory(nodeFetch);
     }
 
-    if (indexes.size() + headers.size() > 1) {
+    if (indexes.size() > 1) {
         THashSet<ui32> columnIds;
         for (auto&& i : indexes) {
-            columnIds.emplace(i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetOutputColumnIdOnce());
-        }
-        for (auto&& i : headers) {
             columnIds.emplace(i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetOutputColumnIdOnce());
         }
         auto proc = std::make_shared<TOriginalColumnDataProcessor>(std::vector<ui32>(columnIds.begin(), columnIds.end()));
         for (auto&& i : indexes) {
             for (auto&& addr : i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetIndexContext()) {
-                proc->Add(addr.second);
-            }
-        }
-        for (auto&& i : headers) {
-            for (auto&& addr : i->GetProcessorAs<TOriginalColumnDataProcessor>()->GetHeaderContext()) {
                 proc->Add(addr.second);
             }
         }
@@ -337,17 +323,11 @@ TConclusion<bool> TGraph::OptimizeMergeFetching(TGraphNode* baseNode) {
             }
             RemoveNode(i->GetIdentifier());
         }
-        for (auto&& i : headers) {
-            for (auto&& to : i->GetOutputEdges()) {
-                AddEdge(nodeFetch.get(), to.second, to.first.GetResourceId());
-            }
-            RemoveNode(i->GetIdentifier());
-        }
-        if (ReserveIndexMemory && !indexes.empty()) {
+        if (ReserveIndexMemory) {
             attachReserveMemory(nodeFetch.get());
         }
         changed = true;
-    } else if (ReserveIndexMemory && indexes.size() == 1 && headers.empty()) {
+    } else if (ReserveIndexMemory && indexes.size() == 1) {
         attachReserveMemory(indexes.front());
     }
     return changed;
@@ -493,37 +473,6 @@ TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const
     }
 
     return SetDictionaryOnlyOnFetch(columnId);
-}
-
-TConclusion<bool> TGraph::OptimizeIndexesToApply(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::CheckIndexData) {
-        return false;
-    }
-    if (condNode->GetProcessorAs<TIndexCheckerProcessor>()->GetApplyToFilter()) {
-        return false;
-    }
-    if (condNode->GetProcessor()->GetOutput().size() != 1) {
-        return false;
-    }
-    if (condNode->GetOutputEdges().size() != 1) {
-        return false;
-    }
-    const auto* dest = condNode->GetOutputEdges().begin()->second;
-    if (dest->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
-        return false;
-    }
-    if (dest->GetProcessorAs<TShortCircuitLogicProcessor>()->GetOperation() != NKernels::EOperation::And) {
-        return false;
-    }
-    if (dest->GetOutputEdges().size() != 1) {
-        return false;
-    }
-    const auto* destDest = dest->GetOutputEdges().begin()->second;
-    if (destDest->GetProcessor()->GetProcessorType() == EProcessorType::Filter) {
-        condNode->GetProcessorAs<TIndexCheckerProcessor>()->SetApplyToFilter();
-        return true;
-    }
-    return false;
 }
 
 std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode) const {
@@ -717,64 +666,6 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     RegisterProducer(resourceIdIndexToAnd, indexProcNode.get());
     AddEdge(indexFetchNode.get(), indexProcNode.get(), resourceIdxFetch);
     AddEdge(constNode, indexProcNode.get(), constNode->GetProcessor()->GetOutputColumnIdOnce());
-
-    const ui32 resourceIdEqToAnd = BuildNextResourceId();
-    RegisterProducer(resourceIdEqToAnd, condNode);
-    calc->SetOutputResourceIdOnce(resourceIdEqToAnd);
-
-    auto andProcessor = std::make_shared<TShortCircuitLogicProcessor>(
-        TColumnChainInfo::BuildVector({ resourceIdEqToAnd, resourceIdIndexToAnd }), TColumnChainInfo(destResourceId), NKernels::EOperation::And);
-    auto andNode = AddNode(andProcessor);
-    AddEdge(andNode.get(), dest, destResourceId);
-
-    AddEdge(indexProcNode.get(), andNode.get(), resourceIdIndexToAnd);
-    AddEdge(condNode, andNode.get(), resourceIdEqToAnd);
-    ResetProducer(destResourceId, andNode.get());
-    return true;
-}
-
-TConclusion<bool> TGraph::OptimizeConditionsForHeadersCheck(TGraphNode* condNode) {
-    if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
-        return false;
-    }
-    if (condNode->GetProcessor()->GetInput().empty()) {
-        return false;
-    }
-    auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
-    if (condNode->GetOutputEdges().size() != 1) {
-        return false;
-    }
-    auto* dest = condNode->GetOutputEdges().begin()->second;
-    const ui32 destResourceId = condNode->GetOutputEdges().begin()->first.GetResourceId();
-    if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->IsBoolInResult()) {
-        return false;
-    }
-    auto* node = GetProducerVerified(condNode->GetProcessor()->GetInput()[0].GetColumnId());
-    std::optional<TResourceAddress> dataAddr = GetOriginalAddress(node);
-    if (!dataAddr) {
-        return false;
-    }
-    if (!dataAddr->GetSubColumnName()) {
-        return false;
-    }
-
-    if (!HeaderCheckConstructed.emplace(condNode->GetIdentifier()).second) {
-        return false;
-    }
-    RemoveEdge(condNode, dest, destResourceId);
-
-    const ui32 resourceIdxFetch = BuildNextResourceId();
-    IDataSource::TFetchHeaderContext headerContext(dataAddr->GetColumnId(), { dataAddr->GetSubColumnName() });
-    auto indexFetchProc = std::make_shared<TOriginalColumnDataProcessor>(resourceIdxFetch, headerContext);
-    auto indexFetchNode = AddNode(indexFetchProc);
-    RegisterProducer(resourceIdxFetch, indexFetchNode.get());
-
-    const ui32 resourceIdIndexToAnd = BuildNextResourceId();
-    IDataSource::TCheckHeaderContext checkHeaderContext(dataAddr->GetColumnId(), dataAddr->GetSubColumnName());
-    auto indexCheckProc = std::make_shared<THeaderCheckerProcessor>(resourceIdxFetch, checkHeaderContext, resourceIdIndexToAnd);
-    auto indexProcNode = AddNode(indexCheckProc);
-    RegisterProducer(resourceIdIndexToAnd, indexProcNode.get());
-    AddEdge(indexFetchNode.get(), indexProcNode.get(), resourceIdxFetch);
 
     const ui32 resourceIdEqToAnd = BuildNextResourceId();
     RegisterProducer(resourceIdEqToAnd, condNode);

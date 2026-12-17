@@ -130,7 +130,8 @@ TReplicationTestInfo StartReplication(
         TMaybe<bool> initialScan,
         std::shared_ptr<std::atomic<ui32>> workerStarts,
         TMaybe<ui32> sourcePartitions,
-        TDuration commitInterval)
+        TDuration commitInterval,
+        bool twinDestinations)
 {
     auto client = CreateTableClient(env);
     auto session = env.RunCall([&] {
@@ -166,6 +167,9 @@ TReplicationTestInfo StartReplication(
     TVector<TString> targets(::Reserve(targetCount));
     for (int i = 1; i <= targetCount; ++i) {
         targets.push_back(Sprintf("`/Root/table%i` AS `/Root/replica%i`", i, i));
+        if (twinDestinations) {
+            targets.push_back(Sprintf("`/Root/table%i` AS `/Root/twin%i`", i, i));
+        }
     }
 
     TVector<TString> params = {Sprintf(R"(CONNECTION_STRING = "grpc://%s/?database=/Root")", env.GetEndpoint().c_str())};
@@ -204,8 +208,9 @@ TReplicationTestInfo StartReplication(
     return info;
 }
 
-void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers) {
+void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers, bool rowIndexHeartbeats) {
     auto status = MakeHolder<TEvService::TEvStatus>();
+    status->Record.SetSupportsRowIndexHeartbeats(rowIndexHeartbeats);
     for (const auto& id : workers) {
         id.Serialize(*status->Record.AddWorkers());
     }

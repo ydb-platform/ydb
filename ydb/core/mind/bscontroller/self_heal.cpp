@@ -1259,7 +1259,7 @@ namespace NKikimr::NBsController {
         Send(SelfHealId, sh.release());
     }
 
-    void TBlobStorageController::ProcessVDiskStatus(
+    void TBlobStorageController::ProcessVDiskStatus(TNodeId nodeId,
             const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s) {
         THashSet<TGroupInfo*> groups;
         const TInstant now = TActivationContext::Now();
@@ -1270,7 +1270,10 @@ namespace NKikimr::NBsController {
 
         std::vector<TEvControllerUpdateSelfHealInfo::TVDiskStatusUpdate> updates;
         for (const auto& m : s) {
-            const TVSlotId vslotId(m.GetNodeId(), m.GetPDiskId(), m.GetVSlotId());
+            if (m.GetNodeId() != nodeId) {
+                continue;
+            }
+            const TVSlotId vslotId(nodeId, m.GetPDiskId(), m.GetVSlotId());
             const auto vdiskId = VDiskIDFromVDiskID(m.GetVDiskId());
             const bool onlyPhantomsRemain = m.GetStatus() == NKikimrBlobStorage::EVDiskStatus::REPLICATING &&
                 m.GetOnlyPhantomsRemain();

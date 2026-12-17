@@ -16,6 +16,8 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 
 #include <util/generic/size_literals.h>
@@ -1192,6 +1194,13 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Hold();
         const auto compiled = f.Held->Get<TEvKqp::TEvCompileResponse>()->CompileResult->PreparedQuery;
         UNIT_ASSERT(compiled);
+        // The payload may mention the old UID elsewhere, as a column named after it would.
+        auto& message = *f.Held->Get<TEvKqp::TEvCompileResponse>()->ReplayMessage;
+        NJson::TJsonValue held;
+        UNIT_ASSERT(NJson::ReadJsonTree(message, &held));
+        const TString text = held["query_text"].GetString() + " -- " + oldUid;
+        held["query_text"] = text;
+        message = NJson::WriteJson(held, /*formatOutput=*/false);
         f.Send("root@builtin", nullptr, "SELECT 43 AS evict_graph;");
         f.Receive(false);
         f.Release();
@@ -1206,6 +1215,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         NJson::TJsonValue replay;
         UNIT_ASSERT(NJson::ReadJsonTree(collected->back(), &replay));
         UNIT_ASSERT_VALUES_EQUAL(replay["query_id"].GetString(), prepared->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(replay["query_text"].GetString(), text);
         f.SendByUid(oldUid);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
     }

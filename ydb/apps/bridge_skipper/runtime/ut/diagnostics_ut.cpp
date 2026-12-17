@@ -144,6 +144,15 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "узел СЕВЕР готов");
     }
 
+    Y_UNIT_TEST(FiltersLogsWithIncompleteUtf8) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "PILEA: \xD0", TInstant::Seconds(1));
+        store.Log("info", "PILEB: \xD0", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, {}, "pilea");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "PILEA: \xD0");
+    }
+
     Y_UNIT_TEST(TailReadsPreserveMatchingOrderCursorsAndWholeStreamMetadata) {
         TDiagnosticStore store("boot", "debug");
         for (ui64 n = 1; n <= 6; ++n) {

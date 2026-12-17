@@ -4,6 +4,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/logger/record.h>
+#include <util/charset/utf8.h>
 #include <util/string/cast.h>
 
 #include <algorithm>
@@ -77,11 +78,13 @@ int Rank(TStringBuf level) {
     return 2;
 }
 
-bool ContainsFolded(TString haystack, TStringBuf needle) {
-    TString pattern(needle);
-    haystack.to_lower();
-    pattern.to_lower();
-    return haystack.Contains(pattern);
+TString LowerLogText(TString text) {
+    if (UTF8Detect(TStringBuf(text)) == UTF8) {
+        return ToLowerUTF8(text);
+    }
+    // Captured messages and query parameters can contain incomplete UTF-8.
+    text.to_lower();
+    return text;
 }
 
 TString LogSummary(const TString& message) {
@@ -287,11 +290,13 @@ NJson::TJsonValue TDiagnosticStore::Read(
     selected.reserve(std::min(limit, rows.size()));
     // Select pointers before copying: state excerpts never materialize the full
     // captured ring. One additional match detects omitted cursor coverage.
+    const auto searchPattern = search.empty() ? TString() : LowerLogText(TString(search));
+    const auto pilePattern = pile.empty() ? TString() : LowerLogText(TString(pile));
     for (size_t i = rows.size(); i > first; --i) {
         const auto& row = rows[i - 1];
         if ((level.empty() || Rank(row["level"].GetString()) >= Rank(level))
-            && (search.empty() || ContainsFolded(NJson::WriteJson(row, false, true), search))
-            && (pile.empty() || ContainsFolded(row["message"].GetString(), pile)))
+            && (search.empty() || LowerLogText(NJson::WriteJson(row, false, true)).Contains(searchPattern))
+            && (pile.empty() || LowerLogText(row["message"].GetString()).Contains(pilePattern)))
         {
             if (selected.size() == limit) {
                 tailClipped = true;

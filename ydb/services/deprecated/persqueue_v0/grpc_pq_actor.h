@@ -834,6 +834,7 @@ private:
 
     TVector<ui32> Groups;
     bool ReadOnlyLocal;
+    bool SkipTopicsWithRestrictedWriteMode = false;
 
     struct TPartitionInfo {
         NPersQueue::TTopicConverterPtr Topic;

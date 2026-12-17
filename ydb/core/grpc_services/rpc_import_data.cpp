@@ -168,6 +168,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         }
 
         for (const auto& [_, column] : entry.Columns) {
+            if (column.IsBuildInProgress) {
+                return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
+                    TStringBuilder() << "ImportData is unavailable while column " << column.Name << " is being built");
+            }
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
 

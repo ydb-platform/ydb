@@ -443,6 +443,28 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         if constexpr (DuringDefaultBackfill) {
             // Hold the completion event after the scan has passed key 2 and before the schema is finalized.
             runtime.WaitFor("backfill scan completion", [&] { return !backfillDone.empty(); });
+
+            // Refresh the cache so these imports resolve the building schema, unlike the stale upload above.
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            auto navigate = MakeHolder<TNavigate>();
+            auto& entry = navigate->ResultSet.emplace_back();
+            entry.Path = SplitPath(tablePath);
+            entry.Operation = TNavigate::OpTable;
+            entry.SyncVersion = true;
+            const auto sender = runtime.AllocateEdgeActor();
+            runtime.Send(MakeSchemeCacheID(), sender, new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()));
+            const auto response = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ResultSet.front().Status, TNavigate::EStatus::Ok);
+
+            const auto missingColumn = runtime.WaitFuture(import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings));
+            UNIT_ASSERT_VALUES_EQUAL_C(missingColumn.GetStatus(), NYdb::EStatus::SCHEME_ERROR, missingColumn.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(missingColumn.GetIssues().ToString(), "column DefaultValue is being built");
+
+            auto withBuildingColumn = importSettings;
+            withBuildingColumn.AppendColumns("DefaultValue");
+            const auto overwrite = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\",999\n"), withBuildingColumn));
+            UNIT_ASSERT_VALUES_EQUAL_C(overwrite.GetStatus(), NYdb::EStatus::SCHEME_ERROR, overwrite.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(overwrite.GetIssues().ToString(), "column DefaultValue is being built");
         } else {
             runtime.WaitFor("ALTER TABLE completion", [&] { return alter.HasValue() || alter.HasException(); });
         }

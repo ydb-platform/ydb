@@ -50,7 +50,7 @@ class BaseTestTableService(BaseCliTestWithDatabase):
     def assert_cli_error(cls, args, message):
         result = super().execute_ydb_cli_command(args, check_exit_code=False)
         assert result.exit_code != 0
-        assert message in result.stderr
+        assert message in result.stderr, result.stderr
 
     @staticmethod
     def canonical_result(output_result, tmp_path):
@@ -108,10 +108,12 @@ class TestExecuteQueryWithParams(BaseTestTableService):
 
         update = execute + [
             "--query", f"DECLARE $last AS Uint32; UPDATE `{self.table_path}` SET reviewed = true WHERE key <= $last;",
-            "--param", "$last=2", "--tx-mode", "no-tx",
+            "--param", "$last=2",
         ]
-        self.assert_cli_error(update + ["--type", "data"], "only supported for generic queries")
-        self.execute_ydb_cli_command(update + ["--type", "generic"])
+        self.assert_cli_error(update + ["--type", "data", "--tx-mode", "no-tx"], "only supported for generic queries")
+        update += ["--type", "generic"]
+        self.assert_cli_error(update + ["--tx-mode", "snapshot-ro"], "read only transaction")
+        self.execute_ydb_cli_command(update + ["--tx-mode", "no-tx"])
 
         # Check both the backfilled rows and the untouched rows in a single snapshot.
         result = self.execute_ydb_cli_command(execute + [

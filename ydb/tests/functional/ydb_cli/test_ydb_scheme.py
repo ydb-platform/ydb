@@ -212,10 +212,16 @@ class TestSchemeDescribe:
             restore = ["tools", "restore", "--path", "recovered", "--input", backup]
             execute_ydb_cli_command(node, ydb_database, restore)
             retry_assertions(lambda: check_discovered_target("recovered"), timeout_seconds=60)
+
+            def order_ids():
+                result, = session.transaction().execute("SELECT id FROM `recovered/orders`;", commit_tx=True)
+                return [row.id for row in result.rows]
+
+            session.transaction().execute("UPSERT INTO `recovered/orders` (id) VALUES (42);", commit_tx=True)
             execute_ydb_cli_command(node, ydb_database, restore + ["--replace", "--dry-run"])
+            assert order_ids() == [42]
 
             # Rolling back just the source table would orphan the newer replication.
-            session.transaction().execute("UPSERT INTO `recovered/orders` (id) VALUES (42);", commit_tx=True)
             rejected = yatest.common.execute([
                 ydb_bin(), "--endpoint", f"grpc://{endpoint}", "--database", ydb_database,
                 "tools", "restore", "--path", "recovered", "--input", before_mirror, "--replace",
@@ -223,8 +229,7 @@ class TestSchemeDescribe:
             assert rejected.exit_code != 0
             error = rejected.std_err.decode()
             assert f"{ydb_database}/recovered/orders" in error and f"{ydb_database}/recovered/mirror" in error, error
-            result, = session.transaction().execute("SELECT id FROM `recovered/orders`;", commit_tx=True)
-            assert [row.id for row in result.rows] == [42]
+            assert order_ids() == [42]
 
             output = execute_ydb_cli_command(node, ydb_database, ["scheme", "describe", "recovered/mirror", "--stats"])
             assert f"Endpoint: {endpoint}" in output
@@ -255,7 +260,20 @@ class TestSchemeDescribe:
             """)
             backup = self.tmp_path / "backup"
             execute_ydb_cli_command(node, ydb_database, ["tools", "dump", "--path", "pipeline", "--output", str(backup)])
-            execute_ydb_cli_command(node, ydb_database, ["tools", "restore", "--path", "restored", "--input", str(backup)])
+            restore = ["tools", "restore", "--path", "restored", "--input", str(backup)]
+            execute_ydb_cli_command(node, ydb_database, restore)
+
+            # A preview must preserve new events. Replacing the whole pipeline rolls them back
+            # and reconnects the transfer to the recreated topic and table.
+            def event_ids():
+                result, = session.transaction().execute("SELECT id FROM `restored/events`;", commit_tx=True)
+                return [row.id for row in result.rows]
+
+            session.transaction().execute("UPSERT INTO `restored/events` (id) VALUES (42);", commit_tx=True)
+            execute_ydb_cli_command(node, ydb_database, restore + ["--replace", "--dry-run"])
+            assert event_ids() == [42]
+            execute_ydb_cli_command(node, ydb_database, restore + ["--replace"])
+            assert event_ids() == []
             listing = execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "-l", "restored"])
             rows = [line.split("│")[1:-1] for line in listing.splitlines() if line.startswith("│")]
             assert {row[-1].strip(): row[0].strip() for row in rows[1:]} == {

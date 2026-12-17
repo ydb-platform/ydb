@@ -1,6 +1,7 @@
 import json
 
 from hamcrest import assert_that, contains_inanyorder, only_contains
+import pexpect
 import pytest
 
 import yatest
@@ -239,6 +240,26 @@ class TestRecursiveRemove:
             )
             for directory in system_directories:
                 session.describe_table(f"{database_path}/{directory}/table")
+
+    def test_cleanup_progress_in_terminal(self, ydb_cluster, ydb_database, ydb_client_session):
+        node = ydb_cluster.nodes[1]
+        with ydb_client_session(ydb_database).checkout() as session:
+            for path in ("old/events", "old/totals", "current/events"):
+                create_table(session, path)
+
+        # The final count includes both tables and the directory itself.
+        args = [
+            "-e", f"grpc://{node.host}:{node.grpc_port}", "-d", ydb_database,
+            "scheme", "rmdir", "--force", "--recursive", "--in-flight", "2", "old",
+        ]
+        with pexpect.spawn(ydb_bin(), args, encoding="utf-8", dimensions=(24, 120), timeout=60) as cli:
+            cli.expect_exact("100%")
+            cli.expect_exact("3 / 3")
+            cli.expect(pexpect.EOF)
+        assert cli.exitstatus == 0
+        remaining = json.loads(execute_ydb_cli_command(node, ydb_database, ["scheme", "ls", "-R", "--format", "json", "."]))
+        paths = {entry["path"] for entry in remaining}
+        assert "current/events" in paths and "old" not in paths, paths
 
     def test_confirm_archive_removal(self, ydb_cluster, ydb_database, ydb_client_session):
         node = ydb_cluster.nodes[1]

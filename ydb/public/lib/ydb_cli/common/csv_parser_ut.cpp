@@ -219,6 +219,8 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         CommonTestParams("name", "строка", {{"$name", TValueBuilder().OptionalUtf8("строка").Build()}});
         CommonTestParams("name", "\"\"", {{"$name", TValueBuilder().OptionalUtf8({}).Build()}});
         CommonTestParams("name", "данные", {{"$name", TValueBuilder().Pg(TPgValue(TPgValue::VK_TEXT, "данные", TPgType("some_type"))).Build()}});
+        CommonTestParams("name", "\"\"", {{"$name", TValueBuilder().Pg(TPgValue(TPgValue::VK_NULL, {}, TPgType("text"))).Build()}});
+        CommonTestParams("tags", "[red;green;]", {{"$tags", TValueBuilder().Yson("[red;green;]").Build()}});
     }
 
     Y_UNIT_TEST(OtherPrimitiveTypesTestValue) {
@@ -333,6 +335,37 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
             .EndStruct()
             .Build()
         );
+    }
+
+    Y_UNIT_TEST(CsvQueryParameterErrors) {
+        // The same input can bind separate named parameters or a single struct.
+        const std::map<TString, TValue> params = {
+            {"$sku", TValueBuilder().Utf8("A-17").Build()},
+            {"$enabled", TValueBuilder().Bool(true).Build()},
+        };
+        const auto item = TValueBuilder().BeginStruct()
+            .AddMember("sku").Utf8("A-17")
+            .AddMember("enabled").Bool(true)
+            .EndStruct().Build();
+
+        for (const char* row : {"A-17", "A-17,true,unexpected"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(CommonTestParams("sku,enabled", row, params), TCsvParseException, row);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(CommonTestValue("sku,enabled", row, item), TCsvParseException, row);
+        }
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            CommonTestValue("sku,status", "A-17,true", item), TCsvParseException, "No member \"enabled\"");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            CommonTestParams("sku,enabled", "A-17,yes", params), TCsvParseException, "Expected bool value");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            CommonTestParams("sku,enabled", "A\"17,true", params), TCsvParseException, "in column `sku`");
+
+        const std::map<std::string, TType> types = {{"$enabled", params.at("$enabled").GetType()}};
+        const std::map<TString, TString> sources = {{"$enabled", "param file defaults.json"}};
+        TCsvParser parser("sku,enabled", ',', "", &types, &sources);
+        TParamsBuilder builder;
+        TString row = "A-17,true";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(parser.BuildParams(row, builder, {}), TCsvParseException,
+            "Parameter $enabled value found in more than one source: stdin, param file defaults.json");
     }
 
     Y_UNIT_TEST(RepeatedEscaping) {

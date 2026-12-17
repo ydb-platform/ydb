@@ -98,7 +98,8 @@ Y_UNIT_TEST_SUITE(PgDumpParserTests) {
             "ALTER TABLE ONLY public.pgbench_accounts\n"
             "    ADD CONSTRAINT pgbench_accounts_pkey PRIMARY KEY (aid);\n"
             "ALTER TABLE ONLY public.pgbench_branches\n"
-            "    ADD CONSTRAINT pgbench_branches_pkey PRIMARY KEY (bid);\n"
+            "    ADD CONSTRAINT pgbench_branches_pkey PRIMARY KEY (bid);\n";
+        const TString foreignKey =
             "ALTER TABLE ONLY public.pgbench_accounts\n"
             "    ADD CONSTRAINT c_widget_field_6 FOREIGN KEY (value_sysmapid) REFERENCES public.sysmaps(sysmapid) ON DELETE CASCADE;\n";
         TString result = 
@@ -132,7 +133,8 @@ Y_UNIT_TEST_SUITE(PgDumpParserTests) {
             "-- ALTER TABLE ONLY public.pgbench_accounts\n"
             "--     ADD CONSTRAINT c_widget_field_6 FOREIGN KEY (value_sysmapid) REFERENCES public.sysmaps(sysmapid) ON DELETE CASCADE;\n";
         // A non-primary constraint must not be silently discarded in strict mode.
-        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseDump(data, false), yexception, "--ignore-unsupported");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseDump(foreignKey, false), yexception, "--ignore-unsupported");
+        data += foreignKey;
         UNIT_ASSERT_EQUAL(ParseDump(data), result);
         UNIT_ASSERT_EQUAL(ParseDumpFixedString(data), result);
     }

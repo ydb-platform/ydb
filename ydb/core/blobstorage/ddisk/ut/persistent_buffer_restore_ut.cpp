@@ -3,7 +3,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <algorithm>
-#include <numeric>
 
 namespace NKikimr::NDDisk {
 
@@ -56,12 +55,26 @@ namespace {
         return result;
     }
 
-    // Restore reads chunks in any order, so the choice must not depend on the scan order.
+    ui32 HeaderSector(const TLabeledCandidate& labeled) {
+        return labeled.Candidate.Record.Sectors[0].SectorIdx;
+    }
+
+    // Restore reads chunks in any order, so the choice must not depend on the scan order. The records of
+    // one header are always read together.
     void CheckEveryScanOrder(const std::vector<TLabeledCandidate>& labeled, std::vector<TString> expected) {
         std::sort(expected.begin(), expected.end());
-        std::vector<size_t> order(labeled.size());
-        std::iota(order.begin(), order.end(), 0);
+        std::vector<std::vector<size_t>> headers;
+        for (size_t i = 0; i < labeled.size(); ++i) {
+            if (!i || HeaderSector(labeled[i]) != HeaderSector(labeled[i - 1])) {
+                headers.emplace_back();
+            }
+            headers.back().push_back(i);
+        }
         do {
+            std::vector<size_t> order;
+            for (const auto& records : headers) {
+                order.insert(order.end(), records.begin(), records.end());
+            }
             const auto kept = Select(labeled, order);
             UNIT_ASSERT_VALUES_EQUAL_C(Join(kept), Join(expected), "scan order " << Join([&] {
                 std::vector<TString> names;
@@ -70,13 +83,13 @@ namespace {
                 }
                 return names;
             }()));
-        } while (std::next_permutation(order.begin(), order.end()));
+        } while (std::next_permutation(headers.begin(), headers.end()));
     }
 
 } // anonymous
 
 Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
-    // S1: the header of a torn attempt must not hide the acknowledged retry.
+    // The header of a torn attempt must not hide the acknowledged retry.
     Y_UNIT_TEST(TornAttemptDoesNotHideRetry) {
         CheckEveryScanOrder({
             Candidate("torn", 1, 1, 10, {11}, false),
@@ -84,7 +97,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"retry"});
     }
 
-    // S2: a failed attempt whose data reached the disk must not resurrect an erased retry.
+    // A failed attempt whose data reached the disk must not resurrect an erased retry.
     Y_UNIT_TEST(CompleteFailedAttemptDoesNotResurrectErasedRetry) {
         CheckEveryScanOrder({
             Candidate("failed", 1, 1, 10, {11}, true),
@@ -92,7 +105,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {});
     }
 
-    // S3: a newer record reused a data sector of a failed attempt with identical bytes.
+    // A newer record reused a data sector of a failed attempt with identical bytes.
     Y_UNIT_TEST(ReusedDataSectorBelongsToNewerRecord) {
         CheckEveryScanOrder({
             Candidate("failed", 1, 1, 10, {11}, true),
@@ -101,7 +114,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"reuser", "retry"});
     }
 
-    // S5: the same without a retry: the failed attempt stays dead.
+    // The same without a retry: the failed attempt stays dead.
     Y_UNIT_TEST(NeverRetriedAttemptLosesReusedSector) {
         CheckEveryScanOrder({
             Candidate("failed", 1, 1, 10, {11}, true),
@@ -109,7 +122,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"reuser"});
     }
 
-    // S4: a record erased from a shared batch header and written again.
+    // A record erased from a shared batch header and written again.
     Y_UNIT_TEST(RewriteOfErasedBatchRecord) {
         CheckEveryScanOrder({
             Candidate("erased", 1, 1, 10, {11}, false),
@@ -118,7 +131,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"rewrite", "sibling"});
     }
 
-    // S6: a record erased from a shared batch header validates again because a newer record wrote
+    // A record erased from a shared batch header validates again because a newer record wrote
     // identical bytes into its freed data sector.
     Y_UNIT_TEST(ErasedBatchRecordLosesReusedSector) {
         CheckEveryScanOrder({
@@ -129,7 +142,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"live", "reuser"});
     }
 
-    // S6 after the newer record was erased too: the old record stays dead.
+    // The same after the newer record was erased too: the old record stays dead.
     Y_UNIT_TEST(ErasedBatchRecordStaysDeadAfterReuserErase) {
         CheckEveryScanOrder({
             Candidate("live", 1, 1, 10, {11}, true),
@@ -207,6 +220,50 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
             Candidate("erased-retry", 1, 5, 20, {21}, false),
             Candidate("legacy", 2, 0, 30, {11}, true),
         }, {"legacy"});
+    }
+
+    // Headers without a sequence: a batch record was erased, and a later record took its sectors, so that
+    // the header of the later record sits in a data sector of the batch. That proves which header is older,
+    // although both records are intact because they have identical bytes.
+    Y_UNIT_TEST(LegacyReuserOwnsSectorOfErasedBatchRecord) {
+        CheckEveryScanOrder({
+            Candidate("overwritten", 1, 0, 10, {11}, false),
+            Candidate("revalidated", 2, 0, 10, {12}, true),
+            Candidate("sibling", 3, 0, 10, {13}, true),
+            Candidate("reuser", 4, 0, 11, {12}, true),
+        }, {"reuser", "sibling"});
+    }
+
+    // The same when the erased record was written again: the rewrite is kept, not the old copy.
+    Y_UNIT_TEST(LegacyRewriteWinsOverRevalidatedCopy) {
+        CheckEveryScanOrder({
+            Candidate("overwritten", 1, 0, 10, {11}, false),
+            Candidate("revalidated", 2, 0, 10, {12}, true),
+            Candidate("sibling", 3, 0, 10, {13}, true),
+            Candidate("reuser", 4, 0, 11, {12}, true),
+            Candidate("rewrite", 2, 0, 14, {15}, true),
+        }, {"reuser", "rewrite", "sibling"});
+    }
+
+    // The same after a rollback: the older header has a sequence, and the newer one does not.
+    Y_UNIT_TEST(LegacyReuserOwnsSectorOfErasedSequencedRecord) {
+        CheckEveryScanOrder({
+            Candidate("overwritten", 1, 5, 10, {11}, false),
+            Candidate("revalidated", 2, 5, 10, {12}, true),
+            Candidate("sibling", 3, 5, 10, {13}, true),
+            Candidate("reuser", 4, 0, 11, {12}, true),
+        }, {"reuser", "sibling"});
+    }
+
+    // Nothing orders two intact headers without a sequence that share a data sector. Only one of the
+    // records may own it.
+    Y_UNIT_TEST(UnorderedRecordsNeverShareDataSector) {
+        const std::vector<TLabeledCandidate> sharing{
+            Candidate("first", 1, 0, 10, {11}, true),
+            Candidate("second", 2, 0, 20, {11}, true),
+        };
+        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {0, 1})), "first ");
+        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {1, 0})), "second ");
     }
 
     // Headers written before the sequence existed keep the first valid candidate for a key.

@@ -425,7 +425,7 @@ constexpr TStringBuf Javascript = R"js(
         refreshFailoverAction();
         if(review?.plan&&review.expiresMs!=null&&performance.now()>=review.expiresMs){
             $('#review-execute').disabled=true;
-            text($('#review-status'),'This review expired. Refresh the plan before executing.')
+            text($('#review-status'),review.failure||'This review expired. Refresh the plan before executing.')
         }
     }
     function renderHistory(data){
@@ -984,9 +984,13 @@ constexpr TStringBuf Javascript = R"js(
                     plan_id:executing.plan.plan_id,request_id:requestId(),
                     acknowledge_database_risk:!!$('#acknowledge-database-risk')?.checked
                 });
-                status('Submitted request '+data.operation_id+'.');
+                const operationId=data?.operation_id;
+                if(typeof operationId!=='string'||!operationId.trim()){
+                    throw Error('Command outcome is unknown. Check the current operation state before trying again.');
+                }
+                status('Submitted request '+operationId+'.');
                 if(stillCurrent()){
-                    text($('#review-status'),'Handed off as '+data.operation_id+'. This is not RPC success or observed completion.');
+                    text($('#review-status'),'Handed off as '+operationId+'. This is not RPC success or observed completion.');
                     ++reviewGeneration;
                     $('#review-dialog').close();
                     review=null;

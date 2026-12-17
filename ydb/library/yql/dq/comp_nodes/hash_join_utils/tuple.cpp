@@ -880,6 +880,7 @@ void TTupleLayout::TupleDeepCopy(
             auto overflowOffset = ReadUnaligned<ui32>(inTuple + col.Offset + 1 + 0 * sizeof(ui32));
             auto overflowSize   = ReadUnaligned<ui32>(inTuple + col.Offset + 1 + 1 * sizeof(ui32));
             std::memcpy(outOverflow, inOverflow + overflowOffset, overflowSize);
+            outOverflow += overflowSize;
             MKQL_ENSURE(outOverflowSize <= std::numeric_limits<ui32>::max(),
                         "overflow offset exceeds ui32 range");
             WriteUnaligned<ui32>(outTuple + col.Offset + 1 + 0 * sizeof(ui32), outOverflowSize);
@@ -913,33 +914,6 @@ void TTupleLayout::TupleDeepCopy(
             WriteUnaligned<ui32>(outTuple.data() + initSize + col.Offset + 1 + 0 * sizeof(ui32), outOverflowOffset);
         }
     }
-}
-
-TSingleTuple TTupleLayout::CopyKey(TSingleTuple tuple, TPagedArena& arena) const {
-    const size_t keySize = BitmaskOffset + (KeyColumnsNum + 7) / 8;
-    size_t overflowSize = 0;
-    for (ui32 i = KeyColumnsFixedNum; i < KeyColumnsNum; ++i) {
-        const auto* field = tuple.PackedData + KeyColumns[i].Offset;
-        if (*field == 255) {
-            overflowSize += ReadUnaligned<ui32>(field + 1 + sizeof(ui32));
-        }
-    }
-
-    auto* key = static_cast<ui8*>(arena.Alloc(keySize + overflowSize, EMemorySubPool::Temporary));
-    std::memcpy(key, tuple.PackedData, keySize);
-    auto* overflow = key + keySize;
-    ui32 offset = 0;
-    for (ui32 i = KeyColumnsFixedNum; i < KeyColumnsNum; ++i) {
-        auto* field = key + KeyColumns[i].Offset;
-        if (*field == 255) {
-            const ui32 source = ReadUnaligned<ui32>(field + 1);
-            const ui32 size = ReadUnaligned<ui32>(field + 1 + sizeof(ui32));
-            std::memcpy(overflow + offset, tuple.OverflowBegin + source, size);
-            WriteUnaligned<ui32>(field + 1, offset);
-            offset += size;
-        }
-    }
-    return {key, overflow};
 }
 
 /// TODO: write unit tests
@@ -1027,12 +1001,13 @@ TPackResult TTupleLayout::Flatten(TArrayRef<TPackResult> tuples) const {
 ui32 TTupleLayout::GetTupleVarSize(const ui8* inTuple) const {
     ui32 result = 0;
     for (const auto& col: VariableColumns) {
-        ui32 size = ReadUnaligned<ui8>(inTuple + col.Offset);
+        size_t size = ReadUnaligned<ui8>(inTuple + col.Offset);
         if (size == 255) { // overflow buffer used
             const auto prefixSize = col.DataSize - 1 - 2 * sizeof(ui32);
             const auto overflowSize = ReadUnaligned<ui32>(inTuple + col.Offset + 1 + 1 * sizeof(ui32));
             size = prefixSize + overflowSize;
         }
+        MKQL_ENSURE(size <= std::numeric_limits<ui32>::max() - result, "tuple variable data exceeds ui32 range");
         result += size;
     }
     return result;

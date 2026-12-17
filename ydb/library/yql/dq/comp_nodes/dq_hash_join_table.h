@@ -86,10 +86,10 @@ class TStdJoinTable {
 
 class TAnyJoinKeys {
   public:
-    explicit TAnyJoinKeys(const NPackedTuple::TTupleLayout* layout);
+    TAnyJoinKeys(const NPackedTuple::TTupleLayout* layout, bool copyKeys);
 
     static TPackResult Flatten(const NPackedTuple::TTupleLayout* layout, TArrayRef<TPackResult> pages);
-    bool Insert(TSingleTuple row, bool copyKey);
+    bool Insert(TSingleTuple row);
 
   private:
     struct TEqual {
@@ -100,6 +100,7 @@ class TAnyJoinKeys {
     };
 
     const NPackedTuple::TTupleLayout* Layout_;
+    const THolder<NPackedTuple::TTupleLayout> KeyLayout_;
     TPagedArena Arena_{TlsAllocState};
     TDqRobinHoodHashSet<TSingleTuple, TEqual, TMKQLAllocator<char, EMemorySubPool::Temporary>> Keys_;
 };

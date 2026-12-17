@@ -684,9 +684,9 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             return false;
         }
         if (!ProbeKeys_) {
-            ProbeKeys_ = std::make_unique<NJoinTable::TAnyJoinKeys>(Layouts_.Probe);
+            ProbeKeys_ = std::make_unique<NJoinTable::TAnyJoinKeys>(Layouts_.Probe, /*copyKeys=*/true);
         }
-        return !ProbeKeys_->Insert(row, /*copyKey=*/true);
+        return !ProbeKeys_->Insert(row);
     }
 
     EFetchResult WaitWhileSpilling() {

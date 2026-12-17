@@ -1,13 +1,12 @@
 #pragma once
 
+#include "topic_identity.h"
+
 #include <ydb/core/persqueue/events/events.h>
 #include <ydb/core/persqueue/public/describer/describer.h>
-#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
-
-#include <util/string/builder.h>
 
 namespace NACLib {
 
@@ -36,30 +35,6 @@ enum class EEv : ui32 {
 struct TMessageId {
     ui32 PartitionId;
     ui64 Offset;
-};
-
-// Topic part of an SQS MessageId. Fields and the id algorithm are private so callers only pass the value.
-class TTopicIdentity {
-public:
-    TTopicIdentity() = default;
-
-    static TTopicIdentity FromDirEntry(const NKikimrSchemeOp::TDirEntry& entry) {
-        return TTopicIdentity(entry.GetSchemeshardId(), entry.GetPathId());
-    }
-
-    TString UniqueId() const {
-        return TStringBuilder() << SchemeshardId << "-" << PathId;
-    }
-
-private:
-    TTopicIdentity(ui64 schemeshardId, ui64 pathId)
-        : SchemeshardId(schemeshardId)
-        , PathId(pathId)
-    {
-    }
-
-    ui64 SchemeshardId = 0; // scheme owner of the topic
-    ui64 PathId = 0; // LocalPathId of the topic
 };
 
 struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_cast<ui32>(EEv::EvWriteResponse)> {

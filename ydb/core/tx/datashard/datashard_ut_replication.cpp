@@ -1654,13 +1654,16 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             RebootTablet(runtime, shard, sender);
             CommitWrites(server, {"/Root/table-1"}, 234);
         }
+        auto* dataShard = dynamic_cast<TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shard)));
+        UNIT_ASSERT(dataShard);
+        UNIT_ASSERT_VALUES_EQUAL(dataShard->HasLockChangeRecords(234), !CommitLastWrite && !UpdatePayload);
 
         // when
         WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
-        RebootTablet(runtime, shard, sender);
         ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (2, 33);");
 
         // then
+        UNIT_ASSERT(!dataShard->HasLockChangeRecords(234));
         const ui32 expectedValue = CommitLastWrite && !UpdatePayload ? 22 : 11;
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), TStringBuilder()
             << "key = 1, value = " << expectedValue << ", payload = "

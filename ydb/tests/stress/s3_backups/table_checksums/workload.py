@@ -292,7 +292,23 @@ class WorkloadRunner:
             if directory.exists():
                 shutil.rmtree(directory)
             return
-        pages = backup.s3.get_paginator("list_objects_v2").paginate(Bucket=backup.bucket, Prefix=f"{prefix}/")
+        object_prefix = f"{prefix}/"
+        if self.s3_options["s3_bucket"] is not None:
+            versioning = backup.s3.get_bucket_versioning(Bucket=backup.bucket)
+            if versioning.get("Status") in ("Enabled", "Suspended"):
+                pages = backup.s3.get_paginator("list_object_versions").paginate(
+                    Bucket=backup.bucket, Prefix=object_prefix
+                )
+                versions = [
+                    item
+                    for page in pages
+                    for kind in ("Versions", "DeleteMarkers")
+                    for item in page.get(kind, [])
+                ]
+                for item in versions:
+                    backup.s3.delete_object(Bucket=backup.bucket, Key=item["Key"], VersionId=item["VersionId"])
+                return
+        pages = backup.s3.get_paginator("list_objects_v2").paginate(Bucket=backup.bucket, Prefix=object_prefix)
         keys = [item["Key"] for page in pages for item in page.get("Contents", [])]
         for key in keys:
             backup.s3.delete_object(Bucket=backup.bucket, Key=key)

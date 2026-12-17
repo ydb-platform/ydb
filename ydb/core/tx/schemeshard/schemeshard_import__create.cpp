@@ -1670,7 +1670,7 @@ private:
         TTxId restoreTxId) const
     {
         const auto& expected = item.Metadata.GetTableChecksum();
-        if (!importInfo.ShouldValidateTableChecksum() || item.ParentIdx != Max<ui32>() || !expected) {
+        if (!importInfo.ShouldValidateTableChecksum() || !expected) {
             return {};
         }
         const auto* result = FindRestoreResult(item, restoreTxId);
@@ -2066,6 +2066,32 @@ private:
             if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
             }
+<<<<<<< HEAD
+=======
+
+            if (!indexesToBuild.empty()) {
+                THashSet<TString> warned;
+                THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
+                for (auto it = item.MaterializedIndexes.begin(); it != item.MaterializedIndexes.end(); ) {
+                    const auto& prefix = it->Index.ImplTablePrefix;
+                    const auto pos = prefix.find('/');
+                    const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
+                    if (toBuild.contains(indexName)) {
+                        if (!warned.contains(indexName)) {
+                            if (item.Issue) {
+                                item.Issue += "\n";
+                            }
+                            item.Issue += TStringBuilder() << "index '" << indexName
+                                << "' scheme is incompatible with the backup, so it will be built from the table data";
+                            warned.insert(indexName);
+                        }
+                        it = item.MaterializedIndexes.erase(it);
+                    } else {
+                        it++;
+                    }
+                }
+            }
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
         }
 
         if (!IsCreatedByQuery(item)) {
@@ -2097,7 +2123,7 @@ private:
         item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
         importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
 
-        for (auto& [indexMetadata, scheme] : materializedIndexes) {
+        for (auto& [indexMetadata, scheme, metadata] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
             auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
 
@@ -2110,6 +2136,11 @@ private:
             childItem.State = EState::Waiting;
             childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
+<<<<<<< HEAD
+=======
+            childItem.ExportItemIV = indexMetadata.IV;
+            childItem.Metadata = std::move(metadata);
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 
             Self->PersistNewImportItem(db, *importInfo, childIdx);
             Self->PersistImportItemScheme(db, *importInfo, childIdx);

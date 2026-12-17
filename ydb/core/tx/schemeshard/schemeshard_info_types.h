@@ -3697,8 +3697,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool ShouldComputeTableChecksum(ui32 itemIdx) const {
         return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
-            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
-            && Items[itemIdx].ParentIdx == Max<ui32>();
+            && (Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+                || Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTableIndex);
     }
 
     bool IsDropping() const {
@@ -3773,6 +3773,12 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
             CreateConsumers,
         };
 
+        struct TMaterializedIndex {
+            NBackup::TIndexMetadata Index;
+            Ydb::Table::CreateTableRequest Scheme;
+            NBackup::TMetadata Metadata;
+        };
+
         TString DstPathName;
         TPathId DstPathId;
         TString SrcPrefix;
@@ -3785,7 +3791,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TMaybe<NKikimrSchemeOp::TModifyScheme> PreparedCreationQuery;
         TMaybeFail<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
         NBackup::TMetadata Metadata;
-        TVector<std::pair<NBackup::TIndexMetadata, Ydb::Table::CreateTableRequest>> MaterializedIndexes;
+        TVector<TMaterializedIndex> MaterializedIndexes;
         NKikimrSchemeOp::TImportTableChangefeeds Changefeeds;
         TMaybe<NKikimrSchemeOp::TTableReplicationConfig> ReplicationConfig;
 
@@ -3925,6 +3931,11 @@ public:
 
     bool ShouldValidateTableChecksum() const {
         return EnableBackupTableChecksum && !GetSkipChecksumValidation();
+    }
+
+    bool ShouldValidateFileChecksum(const NBackup::TMetadata& metadata) const {
+        return !GetSkipChecksumValidation()
+            && (!metadata.HasVersion() || metadata.GetVersion() > 0);
     }
 
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {

@@ -147,19 +147,23 @@ static TString ComputeIndexItemSuffix(
 }
 
 template <typename TSettings>
+<<<<<<< HEAD
 TString ComputeIndexItemPath(
+=======
+TConclusion<TString> ExportItemDestinationPrefix(
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
     TSchemeShard* ss,
-    const TExportInfo::TItem& item,
-    ui32 itemIdx, const TExportInfo& exportInfo,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
     const TSettings& exportSettings)
 {
-    TString itemPath;
-    if (item.ParentIdx == Max<ui32>()) {
-        Y_ABORT_UNLESS(itemIdx < (ui32)exportSettings.items().size());
-        itemPath = NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(itemIdx));
-    } else {
-        Y_ABORT_UNLESS(item.ParentIdx < (ui32)exportSettings.items().size());
-        itemPath = NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(item.ParentIdx));
+    const auto& item = exportInfo.Items.at(itemIdx);
+    const bool isIndex = item.ParentIdx != Max<ui32>();
+    const ui32 settingsItemIdx = isIndex ? item.ParentIdx : itemIdx;
+    Y_ABORT_UNLESS(settingsItemIdx < (ui32)exportSettings.items().size());
+    TString itemPath =
+        NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(settingsItemIdx));
+    if (isIndex) {
         if (!itemPath.empty() && itemPath.back() != '/') {
             itemPath += '/';
         }
@@ -169,11 +173,25 @@ TString ComputeIndexItemPath(
     return itemPath;
 }
 
+<<<<<<< HEAD
 TString ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
     Ydb::Export::ExportToS3Settings settings;
     Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
     return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
 }
+=======
+template TConclusion<TString> ExportItemDestinationPrefix<Ydb::Export::ExportToS3Settings>(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const Ydb::Export::ExportToS3Settings& exportSettings);
+
+template TConclusion<TString> ExportItemDestinationPrefix<Ydb::Export::ExportToFsSettings>(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const Ydb::Export::ExportToFsSettings& exportSettings);
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 
 TTableInfo* FindExportBackupPublication(
     TSchemeShard* ss,
@@ -192,6 +210,73 @@ TTableInfo* FindExportBackupPublication(
     return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
 }
 
+<<<<<<< HEAD
+=======
+NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx) {
+    // Index impl-table items are appended after the user items, so their item
+    // numbers continue the numbering of SchemaMapping items
+    return NBackup::TEncryptionIV::Combine(exportIV, NBackup::EBackupFileType::Metadata, itemIdx + 1, 0);
+}
+
+TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
+    const auto& item = exportInfo.Items.at(itemIdx);
+    const ui32 mappingIdx = item.ParentIdx == Max<ui32>() ? itemIdx : item.ParentIdx;
+    if (mappingIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+        return {};
+    }
+    const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(mappingIdx);
+    if (item.ParentIdx == Max<ui32>()) {
+        return mapping.GetIV();
+    }
+
+    // Index impl tables have no separate SchemaMapping entry. Their IVs are
+    // stored on the parent table, both for the initial proposal and on restart.
+    const auto& indexIVs = mapping.GetIndexIVs().GetIVs();
+    if (const auto it = indexIVs.find(item.SourcePathName); it != indexIVs.end()) {
+        return it->second;
+    }
+
+    // Exports created by older versions have no index IVs in the metadata.
+    // Reconstruct the same IV on every retry, including after an upgrade.
+    if (exportInfo.ExportMetadata.GetIV().size() != NBackup::TEncryptionIV::SIZE) {
+        return {};
+    }
+    return MakeExportIndexItemIV(
+        NBackup::TEncryptionIV::FromBinaryString(exportInfo.ExportMetadata.GetIV()), itemIdx).GetBinaryString();
+}
+
+template <typename TSettings>
+TString FillEncryptionSettings(
+    NKikimrSchemeOp::TBackupTask& task,
+    const TSettings& settings,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx)
+{
+    if (!settings.has_encryption_settings()) {
+        return {};
+    }
+    if (!settings.encryption_settings().has_symmetric_key()) {
+        return "missing symmetric encryption key in saved export settings";
+    }
+    const auto iv = GetExportItemIV(exportInfo, itemIdx);
+    if (iv.empty()) {
+        return "missing per-item encryption mapping in saved export metadata";
+    }
+    auto& encryption = *task.MutableEncryptionSettings();
+    encryption.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
+    encryption.SetIV(iv);
+    *encryption.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
+
+    if (exportInfo.Items.at(itemIdx).ParentIdx == Max<ui32>()) {
+        const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
+        if (mapping.HasIndexExportPrefixes()) {
+            *task.MutableIndexExportPrefixes() = mapping.GetIndexExportPrefixes();
+        }
+    }
+    return {};
+}
+
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 template <typename TSettings>
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
@@ -398,7 +483,16 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             backupSettings.SetStorageClass(exportSettings.storage_class());
             backupSettings.SetUseVirtualAddressing(!exportSettings.disable_virtual_addressing());
 
+<<<<<<< HEAD
             backupSettings.SetObjectKeyPattern(ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings));
+=======
+            auto prefix = ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings);
+            if (!prefix) {
+                error = prefix.GetErrorMessage();
+                return nullptr;
+            }
+            backupSettings.SetObjectKeyPattern(prefix.GetResult());
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
 
             switch (exportSettings.scheme()) {
             case Ydb::Export::ExportToS3Settings::HTTP:
@@ -449,7 +543,16 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetNumberOfRetries(exportSettings.number_of_retries());
             auto& backupSettings = *task.MutableFSSettings();
             backupSettings.SetBasePath(exportSettings.base_path());
+<<<<<<< HEAD
             backupSettings.SetPath(ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings));
+=======
+            auto prefix = ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings);
+            if (!prefix) {
+                error = prefix.GetErrorMessage();
+                return nullptr;
+            }
+            backupSettings.SetPath(prefix.GetResult());
+>>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
             
             // TODO: Parquet format support for FS will be added after public API approval
 

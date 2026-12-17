@@ -28,14 +28,10 @@ bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
     return true;
 }
 
-TVector<const TReplication::ITarget*> CollectHeartbeatTargets(const TReplication& replication) {
-    TVector<const TReplication::ITarget*> targets;
-    for (const auto* target : replication.GetTargets()) {
-        if (target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild()) {
-            targets.push_back(target);
-        }
-    }
-    return targets;
+size_t CountHeartbeatTargets(const TReplication& replication) {
+    return CountIf(replication.GetTargets(), [](const auto* target) {
+        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
+    });
 }
 
 } // anonymous namespace
@@ -70,7 +66,7 @@ bool TController::IsBeforeFirstInitialScanCommit(const TReplication& replication
 }
 
 bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const {
-    if (!IsBeforeFirstInitialScanCommit(replication) || CollectHeartbeatTargets(replication).size() < 2) {
+    if (!ShouldJoinFirstWriteTx(replication)) {
         return false;
     }
 
@@ -80,7 +76,7 @@ bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const
 }
 
 bool TController::ShouldJoinFirstWriteTx(const TReplication& replication) const {
-    return IsBeforeFirstInitialScanCommit(replication) && CollectHeartbeatTargets(replication).size() >= 2;
+    return IsBeforeFirstInitialScanCommit(replication) && CountHeartbeatTargets(replication) >= 2;
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {

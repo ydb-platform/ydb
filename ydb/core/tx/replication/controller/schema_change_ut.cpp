@@ -6592,12 +6592,8 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
-    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingWorkerWhenEveryTargetHasHeartbeat) {
-        CheckLaggingWorkerSharesFirstWriteTx(false);
-    }
-
-    Y_UNIT_TEST(ShouldShareWriteTxWithLaggingWorkerAfterRestartWhenEveryTargetHasHeartbeat) {
-        CheckLaggingWorkerSharesFirstWriteTx(true);
+    Y_UNIT_TEST_TWIN(ShouldShareWriteTxWithLaggingWorkerWhenEveryTargetHasHeartbeat, Restart) {
+        CheckLaggingWorkerSharesFirstWriteTx(Restart);
     }
 
     Y_UNIT_TEST(ShouldJoinFirstWriteTxWhenLowerVersionArrivesAfterHeartbeatQuorum) {

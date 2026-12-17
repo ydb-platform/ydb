@@ -118,13 +118,14 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
     /// Resolve path
 
-    void ResolvePath() {
+    void ResolvePath(bool syncVersion = false) {
+        SchemaSyncRequested = syncVersion;
         auto request = MakeHolder<TNavigate>();
         request->DatabaseName = GetDatabaseName();
 
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = TNavigate::OpTable;
-        entry.SyncVersion = true;
+        entry.SyncVersion = syncVersion;
         entry.Path = NKikimr::SplitPath(Request->NormalizePath(GetProtoRequest()->path()));
 
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()));
@@ -170,14 +171,75 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         for (const auto& [_, column] : entry.Columns) {
             if (column.IsBuildInProgress) {
+                if (!SchemaSyncRequested) {
+                    return ResolvePath(true);
+                }
                 return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
                     TStringBuilder() << "ImportData is unavailable while column " << column.Name << " is being built");
             }
+        }
+
+        if (SchemaMismatch && !HasCompatibleSchema(entry)) {
+            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, *SchemaMismatch);
+        }
+
+        Columns.clear();
+        for (const auto& [_, column] : entry.Columns) {
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
 
         KeyDesc = MakeKeyDesc(entry);
         ResolveKeys();
+    }
+
+    static bool HasSameDefault(const TSysTables::TTableColumnInfo& oldColumn, const TSysTables::TTableColumnInfo& newColumn) {
+        using TColumn = TSysTables::TTableColumnInfo;
+        if (oldColumn.DefaultKind != newColumn.DefaultKind) {
+            return false;
+        }
+        switch (oldColumn.DefaultKind) {
+        case TColumn::DEFAULT_UNDEFINED:
+            return true;
+        case TColumn::DEFAULT_SEQUENCE:
+            return oldColumn.DefaultFromSequence == newColumn.DefaultFromSequence;
+        case TColumn::DEFAULT_LITERAL:
+            return oldColumn.DefaultFromLiteral.SerializeAsString() == newColumn.DefaultFromLiteral.SerializeAsString();
+        case TColumn::DEFAULT_EXPRESSION: {
+            const auto& oldExpr = *oldColumn.DefaultExpression;
+            const auto& newExpr = *newColumn.DefaultExpression;
+            return oldExpr.ExprText == newExpr.ExprText && oldExpr.ExprTextVersion == newExpr.ExprTextVersion
+                && oldExpr.Dependencies == newExpr.Dependencies && oldExpr.Stored == newExpr.Stored
+                && oldExpr.Writable == newExpr.Writable;
+        }
+        }
+        return false;
+    }
+
+    bool HasCompatibleSchema(const TNavigate::TEntry& entry) const {
+        if (!entry.TableId.HasSamePath(KeyDesc->TableId) || entry.TableId.SchemaVersion <= KeyDesc->TableId.SchemaVersion) {
+            return false;
+        }
+
+        for (const auto& [name, oldColumn] : Columns) {
+            const auto* column = entry.Columns.FindPtr(oldColumn.Id);
+            if (!column || column->Name != name || column->KeyOrder != oldColumn.KeyOrder ||
+                column->PType != oldColumn.PType || column->PTypeMod != oldColumn.PTypeMod ||
+                column->IsNotNullColumn != oldColumn.IsNotNullColumn || column->SetNotNullInProgress ||
+                oldColumn.SetNotNullInProgress || !HasSameDefault(oldColumn, *column))
+            {
+                return false;
+            }
+        }
+
+        // A replay can leave newly added columns unset only if they allow NULL and have no default.
+        for (const auto& [_, column] : entry.Columns) {
+            if (!Columns.contains(column.Name) && (column.KeyOrder >= 0 || column.IsNotNullColumn ||
+                column.SetNotNullInProgress || column.DefaultKind != TSysTables::TTableColumnInfo::DEFAULT_UNDEFINED))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// Resolve keys
@@ -233,6 +295,9 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     void ProcessData() {
         const auto& request = *GetProtoRequest();
 
+        if (AppData()->TimeProvider->Now() >= Deadline) {
+            return Reply(StatusIds::TIMEOUT, TIssuesIds::DEFAULT_ERROR, "Deadline exceeded");
+        }
         if (request.data().empty()) {
             return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Empty data");
         }
@@ -240,14 +305,11 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         auto ev = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
         ev->Record.SetTableId(KeyDesc->TableId.PathId.LocalPathId);
         ev->Record.SetSchemaVersion(KeyDesc->TableId.SchemaVersion);
+        ev->Record.SetRejectIfColumnBuildInProgress(true);
+        ev->Record.SetCancelDeadlineMs(Deadline.MilliSeconds());
         if (Request != nullptr && Request->GetInternalToken() != nullptr) {
             ev->Record.SetUserSID(Request->GetInternalToken()->GetUserSID());
         }
-
-        const auto timeout = request.operation_params().has_operation_timeout()
-            ? Min(GetDuration(request.operation_params().operation_timeout()), MAX_TIMEOUT)
-            : MAX_TIMEOUT;
-        ev->Record.SetCancelDeadlineMs((AppData()->TimeProvider->Now() + timeout).MilliSeconds());
 
         TMaybe<ui64> shardId;
         switch (request.format_case()) {
@@ -416,8 +478,13 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         switch (record.GetStatus()) {
         case NKikimrTxDataShard::TError::OK:
             return Reply(MakeOperation(StatusIds::SUCCESS));
-        case NKikimrTxDataShard::TError::SCHEME_ERROR:
         case NKikimrTxDataShard::TError::SCHEME_CHANGED:
+            if (!SchemaSyncRequested) {
+                SchemaMismatch = record.GetErrorDescription();
+                return ResolvePath(true);
+            }
+            [[fallthrough]];
+        case NKikimrTxDataShard::TError::SCHEME_ERROR:
             return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         case NKikimrTxDataShard::TError::BAD_ARGUMENT:
             return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
@@ -454,6 +521,9 @@ public:
             return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Unknown format");
         }
 
+        const auto& params = GetProtoRequest()->operation_params();
+        const auto timeout = params.has_operation_timeout() ? Min(GetDuration(params.operation_timeout()), MAX_TIMEOUT) : MAX_TIMEOUT;
+        Deadline = AppData()->TimeProvider->Now() + timeout;
         GetProxyServices();
     }
 
@@ -461,6 +531,9 @@ private:
     TActorId LeaderPipeCache;
     THashMap<TString, TSysTables::TTableColumnInfo> Columns;
     THolder<TKeyDesc> KeyDesc;
+    TInstant Deadline;
+    bool SchemaSyncRequested = false;
+    TMaybe<TString> SchemaMismatch;
 
 }; // TImportDataRPC
 

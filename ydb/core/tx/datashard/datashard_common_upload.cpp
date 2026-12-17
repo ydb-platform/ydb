@@ -76,6 +76,16 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         return true;
     }
 
+    if (record.GetRejectIfColumnBuildInProgress()) {
+        for (const auto& [_, column] : tableInfo.Columns) {
+            if (column.IsBuildInProgress) {
+                SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
+                    TStringBuilder() << "ImportData is unavailable while column " << column.Name << " is being built");
+                return true;
+            }
+        }
+    }
+
     if (record.GetSchemaVersion() && tableInfo.GetTableSchemaVersion() &&
         record.GetSchemaVersion() != tableInfo.GetTableSchemaVersion())
     {

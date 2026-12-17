@@ -416,7 +416,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_VALUES_EQUAL_C(*uploadSchemaVersion, expectedVersion, "ImportData must send the resolved table schema version");
     }
 
-    Y_UNIT_TEST(ImportDataRefreshesSchemaAfterAlter) {
+    Y_UNIT_TEST_TWIN(ImportDataRetriesCompatibleSchema, StaleCache) {
         TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto client = kikimr.GetTableClient();
@@ -432,18 +432,34 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
 
         const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
         NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, [&](const auto& ev) {
-            return ev->GetRecipientRewrite() == schemeCache && ev->Get()->Path == tablePath;
+            return StaleCache && ev->GetRecipientRewrite() == schemeCache && ev->Get()->Path == tablePath;
         });
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> upload(runtime, [](const auto&) {
+            return !StaleCache;
+        });
+        NYdb::NImport::TAsyncImportDataResult pending;
+        if constexpr (!StaleCache) {
+            pending = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+            runtime.WaitFor("ImportData upload before ALTER", [&] { return !upload.empty(); });
+            upload.Stop();
+        }
+
         auto query = kikimr.GetQueryClient();
         const auto alter = runtime.WaitFuture(query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD COLUMN Extra Int32",
             NYdb::NQuery::TTxControl::NoTx()));
         UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
-        runtime.WaitFor("delayed table schema update", [&] { return !updates.empty(); });
+        if constexpr (StaleCache) {
+            runtime.WaitFor("delayed table schema update", [&] { return !updates.empty(); });
+        }
 
         NActors::TBlockEvents<NSchemeBoard::NInternalEvents::TEvSyncResponse> sync(runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == schemeCache && ev->Get()->Path == tablePath;
         });
-        auto pending = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        if constexpr (StaleCache) {
+            pending = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        } else {
+            upload.Unblock();
+        }
         runtime.WaitFor("ImportData schema synchronization or response", [&] {
             return !sync.empty() || pending.HasValue() || pending.HasException();
         });
@@ -488,9 +504,32 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             UNIT_ASSERT_VALUES_EQUAL_C(missingColumn.GetStatus(), NYdb::EStatus::SCHEME_ERROR, missingColumn.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(missingColumn.GetIssues().ToString(), "column DefaultValue is being built");
 
+            // Exercise the DataShard check with a building column omitted from the RPC's checks.
+            auto syncLookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+                for (auto& entry : ev->Get()->Request->ResultSet) {
+                    if (entry.Path == SplitPath(tablePath)) {
+                        entry.SyncVersion = true;
+                    }
+                }
+            });
+            auto hideBuild = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([](const auto& ev) {
+                for (auto& entry : ev->Get()->Request->ResultSet) {
+                    for (auto& [_, column] : entry.Columns) {
+                        column.IsBuildInProgress = false;
+                    }
+                }
+            });
+            bool sentUpload = false;
+            auto unversionedUpload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+                auto& record = ev->Get()->Record;
+                UNIT_ASSERT(record.GetRejectIfColumnBuildInProgress());
+                record.ClearSchemaVersion();
+                sentUpload = true;
+            });
             auto withBuildingColumn = importSettings;
             withBuildingColumn.AppendColumns("DefaultValue");
             const auto overwrite = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\",999\n"), withBuildingColumn));
+            UNIT_ASSERT(sentUpload);
             UNIT_ASSERT_VALUES_EQUAL_C(overwrite.GetStatus(), NYdb::EStatus::SCHEME_ERROR, overwrite.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(overwrite.GetIssues().ToString(), "column DefaultValue is being built");
         } else {
@@ -504,7 +543,11 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
 
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Schema version mismatch");
+        if constexpr (DuringDefaultBackfill) {
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "column DefaultValue is being built");
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Schema version mismatch");
+        }
         const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key, DefaultValue FROM `/Root/Test` ORDER BY Key",
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());

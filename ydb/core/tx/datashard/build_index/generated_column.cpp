@@ -60,10 +60,8 @@ class TGeneratedColumnWorker final : public TActorBootstrapped<TGeneratedColumnW
 
 public:
     TGeneratedColumnWorker(const TUserTable& table, const NKikimrIndexBuilder::TColumnBuildSetting& setting,
-        const NKikimrConfig::TGeneratedColumnBuildConfig& config, ui64 uploadBatchBytes,
-        const TColumnsTags& tags, TVector<ui32>& scanTags)
+        const NKikimrConfig::TGeneratedColumnBuildConfig& config, const TColumnsTags& tags, TVector<ui32>& scanTags)
         : Config(config)
-        , UploadBatchBytes(uploadBatchBytes)
     {
         const auto& expression = setting.default_from_expression();
         for (const auto& name : expression.GetDependencyColumnNames()) {
@@ -86,55 +84,14 @@ public:
         Bytecode = setting.GetGeneratedProgram();
     }
 
+    void SetMemoryLease(TIntrusivePtr<TSharedQuotaLease> memoryLease) {
+        Y_ENSURE(memoryLease && !MemoryLease);
+        MemoryLease = std::move(memoryLease);
+    }
+
     void Bootstrap(const TActorId& owner) {
+        Y_ENSURE(MemoryLease);
         Owner = owner;
-        if (!Config.GetMaxEvaluationBatchRows() || !Config.GetMaxEvaluationBatchBytes()
-            || !Config.GetMaxResultBatchBytes() || !Config.GetProgramMemoryLimitBytes())
-        {
-            return FailReady("Generated column build limits must be positive");
-        }
-        if (Bytecode.size() > Config.GetMaxProgramBytes()) {
-            return FailReady("Generated column program exceeds the configured byte limit");
-        }
-
-        if (!TryCalculateGeneratedColumnReservation(Bytecode.size(), Config.GetProgramMemoryLimitBytes(),
-            Config.GetMaxEvaluationBatchBytes(), Config.GetMaxResultBatchBytes(), UploadBatchBytes, WorkingMemory))
-        {
-            return FailReady("Generated column memory reservation overflows");
-        }
-
-        TryAcquireMemory();
-    }
-
-private:
-    void FailReady(const TString& issue) {
-        auto ready = MakeHolder<TEvGeneratedColumn::TEvReady>();
-        ready->Issues.AddIssue(issue);
-        Send(Owner, ready.Release());
-        PassAway();
-    }
-
-    STFUNC(StateWaitingForMemory) {
-        switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::Wakeup, TryAcquireMemory);
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
-        }
-    }
-
-    void TryAcquireMemory() {
-        const auto quota = AppData()->GetGeneratedBackfillMemoryQuota();
-        if (WorkingMemory > quota->GetQuota()) {
-            return FailReady(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << WorkingMemory
-                << " bytes exceeds the node limit of " << quota->GetQuota() << " bytes");
-        }
-
-        MemoryLease = TSharedQuotaLease::TryAcquire(quota, WorkingMemory);
-        if (!MemoryLease) {
-            // The scan's CPU slot bounds the number of waiting workers on the node.
-            Become(&TThis::StateWaitingForMemory);
-            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
-            return;
-        }
 
         const TAlignedPagePoolCounters counters(AppData()->Counters, "generated_column_backfill");
         auto result = NGeneratedColumns::PrepareRowProgram(
@@ -145,9 +102,6 @@ private:
         auto ready = MakeHolder<TEvGeneratedColumn::TEvReady>();
         ready->Success = bool(Program);
         ready->Issues = std::move(result.Issues);
-        if (Program) {
-            ready->MemoryLease = MemoryLease;
-        }
         Send(Owner, ready.Release());
         if (Program) {
             Become(&TThis::StateWork);
@@ -156,6 +110,7 @@ private:
         }
     }
 
+private:
     // Ready allows one EvaluateBatch in flight. Each ResultBatch with HasMore waits for the owner's Ack;
     // the final result allows the next batch. Only self-sent continuations resume evaluation within a result.
     STFUNC(StateWork) {
@@ -260,8 +215,6 @@ private:
     }
 
     const NKikimrConfig::TGeneratedColumnBuildConfig Config;
-    const ui64 UploadBatchBytes;
-    ui64 WorkingMemory = 0;
     TIntrusivePtr<TSharedQuotaLease> MemoryLease;
     THolder<TEvGeneratedColumn::TEvEvaluateBatch> Batch;
     THolder<TEvGeneratedColumn::TEvResultBatch> Result;
@@ -282,9 +235,13 @@ private:
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags)
+    const TColumnsTags& tags, TVector<ui32>& scanTags)
 {
-    return new TGeneratedColumnWorker(table, column, config, uploadBatchBytes, tags, scanTags);
+    return new TGeneratedColumnWorker(table, column, config, tags, scanTags);
+}
+
+void SetGeneratedColumnWorkerMemoryLease(IActor& worker, TIntrusivePtr<TSharedQuotaLease> memoryLease) {
+    static_cast<TGeneratedColumnWorker&>(worker).SetMemoryLease(std::move(memoryLease));
 }
 
 }

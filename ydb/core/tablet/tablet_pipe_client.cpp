@@ -40,6 +40,15 @@ namespace NTabletPipe {
             const TIntrusivePtr<TThrRefBase> PayloadOwner;
             TRcBuf Buffer;
         };
+
+        TRope RetainPayloadOwner(const TRope& serialized, const TIntrusivePtr<TThrRefBase>& owner) {
+            TRope retained;
+            for (auto it = serialized.Begin(); it.Valid(); it.AdvanceToNextContiguousBlock()) {
+                TRcBuf chunk(TRcBuf::Piece, it.ContiguousData(), it.ContiguousSize(), it.GetChunk());
+                retained.Insert(retained.End(), TRope(MakeIntrusive<TPipeChunkWithPayloadOwner>(std::move(chunk), owner)));
+            }
+            return retained;
+        }
     }
 
     bool TPushWithPayloadOwner::SerializeToArcadiaStream(NActors::TChunkSerializer* serializer) const {
@@ -51,14 +60,16 @@ namespace NTabletPipe {
         if (!TEvPush::SerializeToArcadiaStream(&buffer)) {
             return false;
         }
-        const auto serialized = buffer.Release({})->GetRope();
         // Interconnect can destroy TEvPush immediately after preserializing it.
-        TRope retained;
-        for (auto it = serialized.Begin(); it.Valid(); it.AdvanceToNextContiguousBlock()) {
-            TRcBuf chunk(TRcBuf::Piece, it.ContiguousData(), it.ContiguousSize(), it.GetChunk());
-            retained.Insert(retained.End(), TRope(MakeIntrusive<TPipeChunkWithPayloadOwner>(std::move(chunk), PayloadOwner)));
-        }
+        const auto retained = RetainPayloadOwner(buffer.Release({})->GetRope(), PayloadOwner);
         return serializer->WriteRope(&retained);
+    }
+
+    std::optional<TRope> TPushWithPayloadOwner::SerializeToRope(IRcBufAllocator* allocator) const {
+        if (auto serialized = TEvPush::SerializeToRope(allocator)) {
+            return RetainPayloadOwner(*serialized, PayloadOwner);
+        }
+        return std::nullopt;
     }
 
     class TClient : public TActorBootstrapped<TClient> {

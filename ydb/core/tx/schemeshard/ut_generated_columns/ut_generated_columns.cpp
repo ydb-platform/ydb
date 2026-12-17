@@ -7,10 +7,12 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/tablet_flat/flat_exec_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/build_index/generated_column.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -34,6 +36,7 @@
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include <util/generic/size_literals.h>
 #include <util/string/printf.h>
 
 using namespace NKikimr;
@@ -48,9 +51,34 @@ void EnableGeneratedColumns(TTestActorRuntime& runtime) {
     runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedVirtual(true);
 }
 
+class TGeneratedTestMemoryInfo final : public NKikimr::NMemory::IProcessMemoryInfoProvider {
+public:
+    NKikimr::NMemory::TProcessMemoryInfo Get() const override {
+        return {0, 0, {}, 8_GB, {}, {}};
+    }
+};
+
+void StartGeneratedMemoryController(TTestActorRuntime& runtime) {
+    const auto service = NKikimr::NMemory::MakeMemoryControllerId();
+    for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+        if (runtime.GetLocalServiceId(service, node)) {
+            continue;
+        }
+        NKikimrConfig::TMemoryControllerConfig config;
+        config.SetHardLimitBytes(8_GB);
+        NKikimr::NMemory::TResourceBrokerConfig resourceBrokerConfig;
+        resourceBrokerConfig.LimitBytes = 1_GB;
+        const auto controller = runtime.Register(NKikimr::NMemory::CreateMemoryController(TDuration::Seconds(1),
+            MakeIntrusive<TGeneratedTestMemoryInfo>(), config, resourceBrokerConfig, runtime.GetAppData(node).Counters), node);
+        runtime.RegisterService(service, controller, node);
+        runtime.EnableScheduleForActor(controller);
+    }
+}
+
 void EnableStoredGeneratedBackfill(TTestActorRuntime& runtime) {
     EnableGeneratedColumns(runtime);
     runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
+    StartGeneratedMemoryController(runtime);
 }
 
 auto GeneratedCounter(TTestActorRuntime& runtime, const TString& name) {
@@ -755,6 +783,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(!FindDataShardColumn(GetDataShardTableDescription(runtime, "/MyRoot/Table"), "g"));
 
         runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
+        StartGeneratedMemoryController(runtime);
         const auto buildId = ++txId;
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alter(runtime, [](const auto& event) {
             const auto& transactions = event->Get()->Record.GetTransaction();
@@ -1794,6 +1823,93 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
     }
 
+    Y_UNIT_TEST(GeneratedWaitingForMemoryLetsOrdinaryIndexBuildAndCancels) {
+        using NResourceBroker::TEvResourceBroker;
+        using NTabletFlatExecutor::EWakeTag;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Other"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto other = DescribePath(runtime, "/MyRoot/Other", true);
+        UploadRow(runtime, other, 0, {FindColumn(other, "key")->GetId()}, {FindColumn(other, "a")->GetId()},
+            {TCell::Make<ui32>(1)}, {TCell::Make<i32>(41)});
+
+        const auto sender = runtime.AllocateEdgeActor();
+        auto configure = MakeHolder<TEvResourceBroker::TEvConfigure>();
+        configure->Merge = true;
+        auto* queue = configure->Record.AddQueues();
+        queue->SetName("queue_build_index");
+        queue->MutableLimit()->SetCpu(1);
+        runtime.Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), sender, configure.Release()));
+        UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvConfigureResult>(sender)->Get()->Record.GetSuccess());
+
+        const auto demand = runtime.GetAppData().BeginGeneratedBackfillMemoryRequest();
+        const auto quota = runtime.GetAppData().GetGeneratedBackfillMemoryQuota();
+        runtime.WaitFor("generated memory quota initialized", [&] { return quota->GetQuota() > 0; }, TDuration::Seconds(30));
+        auto held = runtime.GetAppData().TryAcquireGeneratedBackfillMemory(quota->GetQuota());
+        UNIT_ASSERT(held);
+
+        size_t submissions = 0;
+        auto submit = runtime.AddObserver<TEvResourceBroker::TEvSubmitTask>([&](const auto& event) {
+            const auto& task = event->Get()->Task;
+            submissions += task.Type == "build_index" && task.TabletId == shard;
+        });
+        const auto* dataShard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shard)));
+        UNIT_ASSERT(dataShard);
+        const auto executorId = dataShard->ExecutorID();
+        TBlockEvents<TEvents::TEvWakeup> memoryRetries(runtime, [executorId](const auto& event) {
+            return event->GetRecipientRewrite() == executorId && event->Get()->Tag == ui64(EWakeTag::ScanAdmission);
+        });
+        const auto buildId = ++txId;
+        NKikimrTxDataShard::TEvBuildIndexCreateRequest scanRequest;
+        auto observeRequest = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
+            if (event->Get()->Record.GetId() == buildId) {
+                scanRequest = event->Get()->Record;
+            }
+        });
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("generated scan waiting for memory", [&] { return !memoryRetries.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(scanRequest.GetId(), buildId);
+        auto duplicate = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
+        duplicate->Record = scanRequest;
+        runtime.SendToPipe(shard, sender, duplicate.Release(), 0, GetPipeConfigWithRetries());
+
+        const auto ordinaryId = ++txId;
+        TestBuildIndex(runtime, ordinaryId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Other", "by_a", {"a"});
+        env.TestWaitNotification(runtime, ordinaryId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", ordinaryId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT_VALUES_EQUAL(submissions, 0u);
+
+        TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
+        held.Reset();
+        memoryRetries.Stop().Unblock();
+        runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(submissions, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(GeneratedCounter(runtime, "ReservedBytes")->Val(), 0u);
+
+        const auto followingId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, followingId));
+        env.TestWaitNotification(runtime, followingId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", followingId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT_VALUES_EQUAL(submissions, 1u);
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedBuildsShareNodeMemoryQuota, CancelFirst) {
         using NResourceBroker::TEvResourceBroker;
         TTestBasicRuntime runtime;
@@ -1834,6 +1950,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return record.HasFillIfUnset() && record.GetFillIfUnset().GetBuildIndexId() == firstId;
         });
         size_t secondUploads = 0;
+        bool secondScanRequested = false;
+        auto scanRequests = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
+            secondScanRequested |= event->Get()->Record.GetId() == secondId;
+        });
         auto secondUpload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& event) {
             const auto& record = event->Get()->Record;
             secondUploads += record.HasFillIfUnset() && record.GetFillIfUnset().GetBuildIndexId() == secondId;
@@ -1861,9 +1981,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         auto request = MakeStoredGeneratedIncrementRequest(runtime, secondId);
         request->Record.MutableSettings()->set_source_path("/MyRoot/Other");
         SendStoredGeneratedBuildRequest(runtime, sender, std::move(request));
-        runtime.WaitFor("second CPU request", [&] { return cpuRequests.contains(secondShard); }, TDuration::Seconds(30));
+        runtime.WaitFor("second scan request", [&] { return secondScanRequested; }, TDuration::Seconds(30));
         runtime.SimulateSleep(TDuration::Seconds(1));
-        CheckGeneratedBrokerUsage(runtime, {secondShard}, 1, 0);
+        UNIT_ASSERT(!cpuRequests.contains(secondShard));
+        CheckGeneratedBrokerUsage(runtime, {secondShard}, 0, 0);
         UNIT_ASSERT_VALUES_EQUAL(reserved->Val(), firstCharge);
         UNIT_ASSERT_VALUES_EQUAL(secondUploads, 0);
 
@@ -1876,8 +1997,89 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, secondId);
         UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", secondId)
             .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(cpuRequests.contains(secondShard));
         UNIT_ASSERT_VALUES_EQUAL(secondUploads, 1);
         runtime.WaitFor("returned memory quota", [&] { return reserved->Val() == 0; }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedUploadRetryWaitsForRetainedRequest, Cancel) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        SeedGeneratedInt32Rows(runtime, shard, 1);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto buildId = ++txId;
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("first generated upload", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        const auto oldUploader = uploads.front()->Sender;
+        const auto reserved = GeneratedCounter(runtime, "ReservedBytes");
+        const auto originalCharge = reserved->Val();
+        UNIT_ASSERT_GT(originalCharge, 0);
+
+        const auto quota = runtime.GetAppData().GetGeneratedBackfillMemoryQuota();
+        const auto freeBytes = quota->GetFreeQuota();
+        auto saturation = runtime.GetAppData().TryAcquireGeneratedBackfillMemory(freeBytes);
+        UNIT_ASSERT(saturation);
+        UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0u);
+        const auto saturatedCharge = originalCharge + freeBytes;
+
+        const auto shardActor = uploads.front()->GetRecipientRewrite();
+        const auto overloadSeqNo = uploads.front()->Get()->Record.GetOverloadSubscribe();
+        UNIT_ASSERT(overloadSeqNo);
+        auto overloaded = MakeHolder<TEvDataShard::TEvUploadRowsResponse>(shard, NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
+        overloaded->Record.SetOverloadSubscribed(overloadSeqNo);
+        runtime.Send(new IEventHandle(oldUploader, shardActor, overloaded.Release()));
+        runtime.Send(new IEventHandle(oldUploader, shardActor, new TEvDataShard::TEvOverloadReady(shard, overloadSeqNo)));
+        runtime.SimulateSleep(TDuration::MilliSeconds(500));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+
+        TActorId replacement;
+        auto observeResolve = runtime.AddObserver<TEvTxProxySchemeCache::TEvResolveKeySetResult>([&](const auto& event) {
+            const auto& results = event->Get()->Request->ResultSet;
+            if (!replacement && event->GetRecipientRewrite() != oldUploader && results.size() == 1
+                && results.front().KeyDescription->TableId.PathId.LocalPathId == table.GetPathId())
+            {
+                replacement = event->GetRecipientRewrite();
+            }
+        });
+        runtime.Send(new IEventHandle(oldUploader, sender, new TEvPipeCache::TEvDeliveryProblem(shard, false)));
+        runtime.WaitFor("replacement uploader resolved destination", [&] { return bool(replacement); }, TDuration::Seconds(30));
+        runtime.SimulateSleep(TDuration::MilliSeconds(500));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(reserved->Val(), saturatedCharge);
+
+        if (Cancel) {
+            TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+            env.TestWaitNotification(runtime, buildId);
+            UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
+                .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(reserved->Val(), saturatedCharge);
+            uploads.clear();
+            saturation.Reset();
+            runtime.WaitFor("cancelled retry released its reservation", [&] { return reserved->Val() == 0; }, TDuration::Seconds(30));
+            runtime.SimulateSleep(TDuration::MilliSeconds(500));
+            UNIT_ASSERT(uploads.empty());
+            return;
+        }
+
+        uploads.clear();
+        runtime.WaitFor("replacement upload after request release", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(uploads.front()->Sender, replacement);
+        UNIT_ASSERT_VALUES_EQUAL(reserved->Val(), saturatedCharge);
+        uploads.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        saturation.Reset();
+        runtime.WaitFor("successful retry released its reservation", [&] { return reserved->Val() == 0; }, TDuration::Seconds(30));
     }
 
     Y_UNIT_TEST_TWIN(GeneratedRetainedShardResultsOwnReservation, Shutdown) {
@@ -2471,7 +2673,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         });
         TActorId billingSender;
         TBlockEvents<TEvPrivate::TEvIndexBuildingMakeABill> periodicBills(runtime, [&](const auto& event) {
-            return event->Sender != billingSender;
+            return event->Sender != billingSender && event->HasEvent()
+                && dynamic_cast<const TEvPrivate::TEvIndexBuildingMakeABill*>(event->GetBase());
         });
         TActorId replayUploader;
         bool replayedUpload = false;
@@ -3563,7 +3766,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         });
         const auto sender = runtime.AllocateEdgeActor();
         TBlockEvents<TEvPrivate::TEvIndexBuildingMakeABill> periodicBills(runtime, [&](const auto& event) {
-            return event->Get()->BuildId == buildId && event->Sender != sender;
+            const auto* bill = event->HasEvent()
+                ? dynamic_cast<const TEvPrivate::TEvIndexBuildingMakeABill*>(event->GetBase())
+                : nullptr;
+            return bill && bill->BuildId == buildId && event->Sender != sender;
         });
         request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(0);
         TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> delayed(runtime, [&](const auto& event) {

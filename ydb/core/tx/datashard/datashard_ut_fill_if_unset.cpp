@@ -129,7 +129,9 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
-    void FillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
+    TActorId StartFillWithUploadActor(std::initializer_list<ui32> keys, ui32 value,
+            TIntrusivePtr<NTxProxy::TUploadRowsRequestLimiter> limiter = {})
+    {
         Ydb::Type type;
         type.set_type_id(Ydb::Type::UINT32);
         auto types = std::make_shared<NTxProxy::TUploadTypes>(NTxProxy::TUploadTypes{{"key", type}, {"value", type}});
@@ -139,6 +141,11 @@ public:
             rows->emplace_back(TSerializedCellVec({TCell::Make(key)}), cells);
         }
 
+        return Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
+            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}, 0, TBackoff(0), std::move(limiter)));
+    }
+
+    void FillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
         bool sentFill = false;
         auto inspectUpload = Runtime.AddObserver<TUpload>([&](const auto& event) {
             const auto& record = event->Get()->Record;
@@ -151,11 +158,50 @@ public:
             sentFill = true;
         });
 
-        Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
-            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}));
+        StartFillWithUploadActor(keys, value);
         const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
         UNIT_ASSERT(sentFill);
+    }
+
+    void CheckOverloadRetriesShareAttempt() {
+        const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        constexpr ui64 bytes = 4096;
+        const auto quota = MakeIntrusive<TSharedQuota>(counters->GetCounter("used"), counters->GetCounter("limit"), bytes);
+        auto limiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(TSharedQuotaLease::TryAcquire(quota, bytes));
+        TBlockEvents<TUpload> uploads(Runtime);
+        constexpr ui32 secondKey = 1u << 31;
+        const auto uploader = StartFillWithUploadActor({1, secondKey}, 100, std::move(limiter));
+        Runtime.EnableScheduleForActor(uploader);
+        Runtime.WaitFor("two initial requests", [&] { return uploads.size() == 2; }, TDuration::Seconds(10));
+
+        for (const auto& upload : uploads) {
+            const auto& record = upload->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), 1);
+            const TSerializedCellVec key(record.GetRows(0).GetKeyColumns());
+            const auto tablet = Shards.at(key.GetCells()[0].AsValue<ui32>() == secondKey ? 1 : 0);
+            const auto seqNo = record.GetOverloadSubscribe();
+            UNIT_ASSERT_VALUES_EQUAL(seqNo, 1u);
+            const auto shardActor = upload->GetRecipientRewrite();
+            auto overloaded = MakeHolder<TEvDataShard::TEvUploadRowsResponse>(tablet, NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
+            overloaded->Record.SetOverloadSubscribed(seqNo);
+            Runtime.Send(new IEventHandle(uploader, shardActor, overloaded.Release()));
+            Runtime.Send(new IEventHandle(uploader, shardActor, new TEvDataShard::TEvOverloadReady(tablet, seqNo)));
+        }
+        Runtime.SimulateSleep(TDuration::MilliSeconds(500));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 2u);
+
+        // Keep both replacement requests blocked. Each shard must make progress
+        // while the other still owns its share of the replacement attempt.
+        uploads.clear();
+        Runtime.WaitFor("both overload retries", [&] { return uploads.size() == 2; }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_UNEQUAL(uploads[0]->GetRecipientRewrite(), uploads[1]->GetRecipientRewrite());
+        for (const auto& upload : uploads) {
+            UNIT_ASSERT_VALUES_EQUAL(upload->Get()->Record.GetOverloadSubscribe(), 2u);
+        }
+        uploads.Stop().Unblock();
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
     void StartVolatileWrite(ui64 txId, const TRows& values) {
@@ -479,6 +525,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         test.FillWithUploadActor({1, 2, 3, 4, 5}, 100);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(UploadActorRetriesAllOverloadedShardsTogether) {
+        TFillIfUnsetTest test(2);
+        test.CheckOverloadRetriesShareAttempt();
     }
 
     Y_UNIT_TEST(ReplayPreservesLaterWrites) {

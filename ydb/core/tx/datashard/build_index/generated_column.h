@@ -29,7 +29,6 @@ struct TEvGeneratedColumn {
     };
 
     struct TEvReady : TEventLocal<TEvReady, EvReady> {
-        TIntrusivePtr<TSharedQuotaLease> MemoryLease;
         bool Success = false;
         NYql::TIssues Issues;
     };
@@ -66,6 +65,9 @@ struct TEvGeneratedColumn {
 
 IActor* CreateGeneratedColumnWorker(const TUserTable& table,
     const NKikimrIndexBuilder::TColumnBuildSetting& column, const NKikimrConfig::TGeneratedColumnBuildConfig& config,
-    ui64 uploadBatchBytes, const TColumnsTags& tags, TVector<ui32>& scanTags);
+    const TColumnsTags& tags, TVector<ui32>& scanTags);
+
+// The worker must be returned by CreateGeneratedColumnWorker and still unregistered.
+void SetGeneratedColumnWorkerMemoryLease(IActor& worker, TIntrusivePtr<TSharedQuotaLease> memoryLease);
 
 }

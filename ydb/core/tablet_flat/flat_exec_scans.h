@@ -8,6 +8,8 @@
 #include "flat_util_misc.h"
 #include "tablet_flat_executor.h"
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr {
 namespace NTabletFlatExecutor {
 
@@ -26,11 +28,12 @@ namespace NTabletFlatExecutor {
 
         enum class EState {
             None    = 0,
-            Task    = 1,    /* Waiting for resource     */
-            Ready   = 2,    /* Waiting for Start(..)    */
-            Scan    = 3,    /* Scan is in progress      */
-            Forget  = 4,    /* Explicit cancellation     */
-            Gone    = 5,    /* Internal termination     */
+            Admission,      /* Waiting to submit to the resource broker */
+            Task,           /* Waiting for resource     */
+            Ready,          /* Waiting for Start(..)    */
+            Scan,           /* Scan is in progress      */
+            Forget,         /* Explicit cancellation     */
+            Gone,           /* Internal termination     */
         };
 
         enum class EType {
@@ -169,24 +172,30 @@ namespace NTabletFlatExecutor {
                 // A call to Start is expected now
                 one.State = EState::Ready;
                 one.TaskId = 0;
+            } else if (!TryAdmit(one)) {
+                one.State = EState::Admission;
+                PendingAdmission.insert(one.Serial);
+                ScheduleAdmission();
             } else {
-                // A call to Acquired is expected later
-                one.State = EState::Task;
-                one.TaskId = Emitter->Do();
-
-                const auto* overrides = std::get_if<TScanOptions::TResourceBrokerOptions>(&options.ResourceBroker);
-
-                auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
-                            one.TaskId, MakeLabelFor(one),
-                            NResourceBroker::TResourceValues{{ 1, 0 }},
-                            overrides ? overrides->Type : Tables[table].Type,
-                            overrides ? overrides->Prio : Tables[table].Prio,
-                            new TCookie(one.Serial));
-                submit->SetOwner(Tablet, FollowerId);
-                ToBroker(submit.Release());
+                SubmitTask(one);
             }
 
             return one.Serial;
+        }
+
+        void RetryAdmission()
+        {
+            AdmissionScheduled = false;
+            for (auto it = PendingAdmission.begin(); it != PendingAdmission.end();) {
+                auto& one = *Lookup(*it, true);
+                if (TryAdmit(one)) {
+                    PendingAdmission.erase(it++);
+                    SubmitTask(one);
+                } else {
+                    ++it;
+                }
+            }
+            ScheduleAdmission();
         }
 
         TAcquired Acquired(ui64 task, TResource *cookie)
@@ -301,6 +310,37 @@ namespace NTabletFlatExecutor {
         }
 
     private:
+        static bool TryAdmit(TOne& one)
+        {
+            auto* admission = dynamic_cast<NTable::IScanResourceBrokerAdmission*>(one.Scan.Get());
+            return !admission || admission->TryAdmitToResourceBroker();
+        }
+
+        void ScheduleAdmission()
+        {
+            if (!AdmissionScheduled && !PendingAdmission.empty()) {
+                AdmissionScheduled = true;
+                Ops->Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(ui64(EWakeTag::ScanAdmission)));
+            }
+        }
+
+        void SubmitTask(TOne& one)
+        {
+            one.State = EState::Task;
+            one.TaskId = Emitter->Do();
+
+            const auto* overrides = std::get_if<TScanOptions::TResourceBrokerOptions>(&one.Options.ResourceBroker);
+            const auto& table = Tables.at(one.Table);
+            auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
+                one.TaskId, MakeLabelFor(one),
+                NResourceBroker::TResourceValues{{ 1, 0 }},
+                overrides ? overrides->Type : table.Type,
+                overrides ? overrides->Prio : table.Prio,
+                new TCookie(one.Serial));
+            submit->SetOwner(Tablet, FollowerId);
+            ToBroker(submit.Release());
+        }
+
         TOne& Make(ui32 table, TAutoPtr<IScan> scan, EType type, const TScanOptions& options, THolder<TScanSnapshot> snapshot)
         {
             /* odd NOps used to mark compactions (system scans) */
@@ -370,7 +410,10 @@ namespace NTabletFlatExecutor {
 
         bool Cancel(TOne &one, EState state)
         {
-            if (one.State == EState::Task || one.State == EState::Ready) {
+            if (one.State == EState::Admission) {
+                PendingAdmission.erase(one.Serial);
+            }
+            if (one.State >= EState::Admission && one.State <= EState::Ready) {
                 TAutoPtr<IDestructable> result;
                 Throw(one, state, EStatus::Term, result);
                 return true;
@@ -457,6 +500,8 @@ namespace NTabletFlatExecutor {
 
         const TIntrusivePtr<TIdEmitter> Emitter;
         ui32 CounterAlive = 0;
+        bool AdmissionScheduled = false;
+        THashSet<ui64> PendingAdmission;
         THashMap<ui64, TOne> Scans;
         THashMap<ui32, TTable> Tables;  /* only alive scans */
     };

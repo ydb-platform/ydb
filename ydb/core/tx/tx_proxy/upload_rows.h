@@ -4,6 +4,8 @@
 #include <ydb/core/base/shared_quota.h>
 #include <ydb/core/util/backoff.h>
 
+#include <atomic>
+
 namespace Ydb {
     class Type;
 }
@@ -32,6 +34,21 @@ struct TColumnBuildTarget {
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;
 using TUploadRows = TVector<std::pair<TSerializedCellVec, TString>>;
 
+// A scan's reservation covers one round of shard request payloads. An attempt
+// keeps that reservation and the slot until its last payload is destroyed.
+class TUploadRowsRequestLimiter final : public TThrRefBase {
+public:
+    explicit TUploadRowsRequestLimiter(TIntrusivePtr<TSharedQuotaLease> memoryReservation);
+
+    TIntrusivePtr<TThrRefBase> TryAcquire();
+
+private:
+    class TAttempt;
+
+    const TIntrusivePtr<TSharedQuotaLease> MemoryReservation;
+    std::atomic<bool> Busy{false};
+};
+
 IActor* CreateUploadRowsInternal(const TActorId& sender,
                                  const TString& database,
                                  const TString& table,
@@ -55,6 +72,6 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
                                TColumnBuildTarget target,
                                ui64 cookie = 0,
                                TBackoff backoff = TBackoff(0),
-                               TIntrusivePtr<TSharedQuotaLease> memoryReservation = {});
+                               TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter = {});
 } // namespace NTxProxy
 } // namespace NKikimr

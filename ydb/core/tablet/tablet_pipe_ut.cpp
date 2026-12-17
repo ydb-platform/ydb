@@ -398,7 +398,7 @@ namespace NKikimr {
     };
 
 Y_UNIT_TEST_SUITE(TTabletPipeTest) {
-    Y_UNIT_TEST(PreserializedPushRetainsPayloadCharge) {
+    void CheckPreserializedPushRetainsPayloadCharge(bool serializeToRope) {
         for (const bool dataInPayload : {false, true}) {
             const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             constexpr ui64 bytes = 16 * 1024;
@@ -410,10 +410,16 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             {
                 auto push = MakeHolder<NTabletPipe::TPushWithPayloadOwner>(ui64{1}, ui32{2}, TActorId(), buffer, ui64{0},
                     dataInPayload, std::move(lease));
-                IEventHandle handle(TActorId(), TActorId(), push.Release());
-                handle.Preserialize(dataInPayload);
-                UNIT_ASSERT(!handle.HasEvent());
-                wire = handle.ReleaseChainBuffer()->GetRope();
+                if (serializeToRope) {
+                    auto serialized = push->SerializeToRope(GetDefaultRcBufAllocator());
+                    UNIT_ASSERT(serialized);
+                    wire = std::move(*serialized);
+                } else {
+                    IEventHandle handle(TActorId(), TActorId(), push.Release());
+                    handle.Preserialize(dataInPayload);
+                    UNIT_ASSERT(!handle.HasEvent());
+                    wire = handle.ReleaseChainBuffer()->GetRope();
+                }
             }
             UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
             auto copy = wire;
@@ -422,6 +428,14 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             copy = {};
             UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), bytes);
         }
+    }
+
+    Y_UNIT_TEST(PreserializedPushRetainsPayloadCharge) {
+        CheckPreserializedPushRetainsPayloadCharge(false);
+    }
+
+    Y_UNIT_TEST(SerializedRopeRetainsPayloadCharge) {
+        CheckPreserializedPushRetainsPayloadCharge(true);
     }
 
     Y_UNIT_TEST(TestOpen) {

@@ -7,6 +7,34 @@
 namespace NKikimr {
 namespace NTxProxy {
 
+class TUploadRowsRequestLimiter::TAttempt final : public TThrRefBase {
+public:
+    explicit TAttempt(TUploadRowsRequestLimiter* limiter)
+        : Limiter(limiter)
+    {}
+
+    ~TAttempt() override {
+        Limiter->Busy.store(false, std::memory_order_release);
+    }
+
+private:
+    const TIntrusivePtr<TUploadRowsRequestLimiter> Limiter;
+};
+
+TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(TIntrusivePtr<TSharedQuotaLease> memoryReservation)
+    : MemoryReservation(std::move(memoryReservation))
+{
+    Y_ABORT_UNLESS(MemoryReservation);
+}
+
+TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire() {
+    bool expected = false;
+    if (!Busy.compare_exchange_strong(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+        return {};
+    }
+    return MakeIntrusive<TAttempt>(this);
+}
+
 class TUploadRowsInternal : public TUploadRowsBase<NKikimrServices::TActivity::UPLOAD_ROWS_INTERNAL> {
 public:
     TUploadRowsInternal(
@@ -24,8 +52,8 @@ public:
         TBackoff backoff,
         const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence,
         std::optional<TColumnBuildTarget> columnBuild = std::nullopt,
-        TIntrusivePtr<TSharedQuotaLease> memoryReservation = {})
-        : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(memoryReservation))
+        TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter = {})
+        : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(requestLimiter))
         , Sender(sender)
         , Database(database)
         , Table(table)
@@ -144,7 +172,7 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
     TColumnBuildTarget target,
     ui64 cookie,
     TBackoff backoff,
-    TIntrusivePtr<TSharedQuotaLease> memoryReservation)
+    TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter)
 {
     return new TUploadRowsInternal(sender,
         database,
@@ -160,7 +188,7 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
         backoff,
         nullptr,
         target,
-        std::move(memoryReservation));
+        std::move(requestLimiter));
 }
 
 } // namespace NTxProxy

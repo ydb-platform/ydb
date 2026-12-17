@@ -691,19 +691,25 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
         pending.erase(pending.begin());
 
         auto task = queue->FrontTask();
+        const ui64 requiredMemory = task->RequiredResources[MEMORY];
+        const bool blockedByBackfill = requiredMemory > ResourceLimit->Limit[MEMORY]
+            && GeneratedBackfillMemory.Quota && GeneratedBackfillMemory.Quota->GetUsedQuota();
         bool blocked = task->GetRequiredResourcesMask() & blockedResources;
-        if (queue->StrictMemoryLimit && task->RequiredResources[NKikimrResourceBroker::MEMORY]) {
-            const TResourceValues memory{{0, task->RequiredResources[NKikimrResourceBroker::MEMORY]}};
-            if (!queue->QueueLimit.HasResources(memory)) {
+        if (blockedByBackfill || (queue->StrictMemoryLimit && requiredMemory)) {
+            const TResourceValues memory{{0, requiredMemory}};
+            if (blockedByBackfill) {
+                // A backfill lease may still be waiting for CPU. Defer the
+                // oversized task without blocking work in other queues.
+                blocked = true;
+            } else if (!queue->QueueLimit.HasResources(memory)) {
                 blocked = true;
             } else if (!ResourceLimit->HasResources(memory)) {
                 // Let global memory accumulate for this reservation before later queues use it.
-                blockedResources |= ui64(1) << NKikimrResourceBroker::MEMORY;
+                blockedResources |= ui64(1) << MEMORY;
                 blocked = true;
             }
             if (blocked) {
-                // Legacy scans declare no memory. Keep their own priority
-                // ordering without letting a vector task monopolize the queue.
+                // Preserve priority among memoryless tasks in this queue.
                 task = queue->FrontMemorylessTask();
                 if (!task) {
                     continue;
@@ -717,9 +723,8 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
             continue;
         }
 
-        // If task is out of total limits then we have to wait until
-        // resources are released.
-        // Allow resource over-usage if no tasks are running.
+        // The memory check above already deferred tasks that would overlap
+        // backfill. Keep the first-task overcommit exception for other tasks.
         if (!ResourceLimit->HasResources(task->RequiredResources)
             && *TotalCounters->InFlyTasks) {
             YDB_LOG_DEBUG_CTX(as, "Not enough resources to start task",
@@ -753,6 +758,39 @@ void TScheduler::ScheduleTasks(const TActorSystem &as,
         if (!queue->Empty())
             pending.insert(queue);
     }
+}
+
+TIntrusivePtr<TSharedQuotaLease> TScheduler::TryAcquireGeneratedBackfillMemory(ui64 bytes) const
+{
+    const auto& [quota, budgetBytes] = GeneratedBackfillMemory;
+    if (!quota || HasPendingMemoryOvercommit()) {
+        return {};
+    }
+
+    const ui64 brokerBytes = Max(ResourceLimit->Limit[MEMORY], GetMemoryConsumption());
+    const ui64 backfillBudgetBytes = budgetBytes - Min(budgetBytes, brokerBytes);
+    const ui64 reservedBytes = quota->GetUsedQuota();
+    if (reservedBytes > backfillBudgetBytes || bytes > backfillBudgetBytes - reservedBytes) {
+        return {};
+    }
+    return TSharedQuotaLease::TryAcquire(quota, bytes);
+}
+
+bool TScheduler::CanScheduleWaitingMemoryOvercommit() const
+{
+    return GeneratedBackfillMemory.Quota && !GeneratedBackfillMemory.Quota->GetUsedQuota()
+        && HasPendingMemoryOvercommit();
+}
+
+bool TScheduler::HasPendingMemoryOvercommit() const
+{
+    for (const auto& [_, queue] : Queues) {
+        if (!queue->Empty() && !queue->StrictMemoryLimit
+            && queue->FrontTask()->RequiredResources[MEMORY] > ResourceLimit->Limit[MEMORY]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void TScheduler::UpdateResourceUsage(const TActorSystem &as)
@@ -967,10 +1005,50 @@ static TResourceBroker::TOpError MakeMemoryLimitError(ui64 taskId, const TIntrus
     return error;
 }
 
-void TResourceBroker::Configure(const TResourceBrokerConfig &config)
+ui64 TResourceBroker::GetMemoryConsumption() const
+{
+    with_lock(Lock) {
+        return Scheduler.GetMemoryConsumption();
+    }
+}
+
+void TResourceBroker::UpdateGeneratedBackfillQuota(const TSharedQuotaPtr& quota, ui64 limitBytes)
+{
+    with_lock(Lock) {
+        const auto previousLimitBytes = quota->GetQuota();
+        if (previousLimitBytes != limitBytes) {
+            quota->ChangeQuota(static_cast<i64>(limitBytes) - static_cast<i64>(previousLimitBytes));
+        }
+        ScheduleWaitingMemoryOvercommit();
+    }
+}
+
+TIntrusivePtr<TSharedQuotaLease> TResourceBroker::TryAcquireGeneratedBackfillMemory(ui64 bytes)
+{
+    with_lock(Lock) {
+        ScheduleWaitingMemoryOvercommit();
+        return Scheduler.TryAcquireGeneratedBackfillMemory(bytes);
+    }
+}
+
+void TResourceBroker::ScheduleWaitingMemoryOvercommit()
+{
+    if (Scheduler.CanScheduleWaitingMemoryOvercommit()) {
+        Scheduler.UpdateTime(ActorSystem->Timestamp());
+        Scheduler.ScheduleTasks(*ActorSystem, [this](const TTask &task) {
+            ActorSystem->Send(task.Client, new TEvResourceBroker::TEvResourceAllocated(task.TaskId, task.Cookie));
+        });
+    }
+}
+
+void TResourceBroker::Configure(const TResourceBrokerConfig &config,
+                                std::optional<TGeneratedBackfillMemory> generatedBackfillMemory)
 {
     with_lock(Lock) {
         Config = config;
+        if (generatedBackfillMemory) {
+            Scheduler.SetGeneratedBackfillMemory(std::move(*generatedBackfillMemory));
+        }
 
         Scheduler.UpdateTime(ActorSystem->Timestamp());
         for (const auto &task : Scheduler.Configure(Config, *ActorSystem)) {
@@ -1028,8 +1106,8 @@ bool TResourceBroker::SubmitTaskInstant(const TEvResourceBroker::TEvSubmitTask& 
             return false;
         }
         if (Scheduler.SubmitTask(ev.Task, sender, *ActorSystem)) {
-            Scheduler.ScheduleTasks(*ActorSystem, [this, taskId = ev.Task.TaskId, &success](const TTask &task) {
-                if (task.TaskId == taskId) {
+            Scheduler.ScheduleTasks(*ActorSystem, [this, taskId = ev.Task.TaskId, sender, &success](const TTask &task) {
+                if (task.TaskId == taskId && task.Client == sender) {
                     success = true;
                 } else {
                     ActorSystem->Send(task.Client, new TEvResourceBroker::TEvResourceAllocated(task.TaskId, task.Cookie));
@@ -1053,7 +1131,8 @@ TResourceBroker::TOpError TResourceBroker::UpdateTask(const TEvResourceBroker::T
         Scheduler.UpdateTime(ActorSystem->Timestamp());
         const auto* task = Scheduler.FindTask(ev.TaskId, sender);
         // Validate new admissions, including readmission after a zero-resource
-        // wait. Running tasks must still charge payloads they already own.
+        // wait. Running tasks still report payloads they already own, and their
+        // updated usage is included in subsequent backfill admissions.
         if (task && (ev.Resubmit || !task->InFly) && !Scheduler.FitsMemoryLimit(ev.Type, ev.RequiredResources)) {
             return MakeMemoryLimitError(ev.TaskId, task->Cookie, Scheduler.GetMemoryLimit(ev.Type));
         }
@@ -1407,7 +1486,8 @@ void TResourceBrokerActor::Handle(TEvResourceBroker::TEvConfigure::TPtr &ev,
     } else {
         response->Record.SetSuccess(true);
 
-        ResourceBroker->Configure(std::move(config));
+        ResourceBroker->Configure(std::move(config), std::move(ev->Get()->LocalGeneratedBackfillMemory));
+        response->LocalResourceBroker = ResourceBroker;
     }
 
     YDB_LOG_CTX(ctx, success ? NActors::NLog::PRI_INFO : NActors::NLog::PRI_ERROR, "TResourceBrokerActor::Handle TEvConfigure: configuration result",

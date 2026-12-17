@@ -13,6 +13,12 @@ message TMemoryControllerConfig {
     optional float ActivitiesLimitPercent = 6 [default = 30];
     optional uint64 ActivitiesLimitBytes = 7;
 
+    // Maximum memory available to pending generated-column backfills. They
+    // share at most half of the Resource Broker's memory budget, bounded by
+    // half of the node hard limit. Existing reservations survive reductions.
+    // Zero disables new reservations.
+    optional uint64 GeneratedBackfillLimitBytes = 8 [default = 469762048]; // 448 MiB
+
     optional float SharedCacheMinPercent = 100 [default = 20];
     optional uint64 SharedCacheMinBytes = 101;
     optional float SharedCacheMaxPercent = 102 [default = 50];

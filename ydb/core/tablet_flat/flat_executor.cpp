@@ -3484,6 +3484,8 @@ void TExecutor::Handle(TEvPrivate::TEvBrokenTransaction::TPtr &ev, const TActorC
 void TExecutor::Wakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext&) {
     if (ev->Get()->Tag == ui64(EWakeTag::Memory)) {
         Memory->RunMemoryGC();
+    } else if (ev->Get()->Tag == ui64(EWakeTag::ScanAdmission)) {
+        Scans->RetryAdmission();
     } else {
         Y_TABLET_ERROR("Unknown TExecutor module wakeup tag " << ev->Get()->Tag);
     }

@@ -338,6 +338,17 @@ public:
             ResourceLimit->Limit[NKikimrResourceBroker::MEMORY]);
     }
 
+    ui64 GetMemoryConsumption() const {
+        return ResourceLimit->Used[NKikimrResourceBroker::MEMORY];
+    }
+
+    void SetGeneratedBackfillMemory(TGeneratedBackfillMemory memory) {
+        GeneratedBackfillMemory = std::move(memory);
+    }
+
+    TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) const;
+    bool CanScheduleWaitingMemoryOvercommit() const;
+
     /**
      * Create and queue a task. Return false if the client already has a task with the same ID.
      */
@@ -400,6 +411,8 @@ public:
     void OutputState(IOutputStream &os) const;
 
 private:
+    bool HasPendingMemoryOvercommit() const;
+
     // Erase task from all structure.
     void EraseTask(TTaskPtr task, bool finished, const TActorSystem &as);
     void EraseTaskFromIndexes(const TTask &task);
@@ -424,6 +437,7 @@ private:
     THashMap<TString, TTaskQueuePtr> Queues;
     THashMap<TString, TTaskConfig> TaskConfigs;
     TResourceLimitPtr ResourceLimit;
+    TGeneratedBackfillMemory GeneratedBackfillMemory;
     THashMap<std::pair<TActorId, ui64>, TTaskPtr> Tasks;
     // Contains exactly the task IDs in Tasks for each client; empty clients are removed.
     THashMap<TActorId, THashSet<ui64>> TasksByClient;
@@ -442,6 +456,9 @@ public:
                     const ::NMonitoring::TDynamicCounterPtr &counters,
                     TActorSystem *actorSystem);
 
+    ui64 GetMemoryConsumption() const override;
+    void UpdateGeneratedBackfillQuota(const TSharedQuotaPtr& quota, ui64 limitBytes) override;
+    TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) override;
     bool SubmitTaskInstant(const TEvResourceBroker::TEvSubmitTask &ev, const TActorId &sender) override;
     bool FinishTaskInstant(const TEvResourceBroker::TEvFinishTask &ev, const TActorId &sender) override;
     bool MergeTasksInstant(ui64 recipientTaskId, ui64 donorTaskId, const TActorId &sender) override;
@@ -449,7 +466,8 @@ public:
 
     NKikimrResourceBroker::TResourceBrokerConfig GetConfig() const;
     TVector<TEvResourceBroker::TQueueUsage> GetQueueUsage() const;
-    void Configure(const NKikimrResourceBroker::TResourceBrokerConfig &config);
+    void Configure(const NKikimrResourceBroker::TResourceBrokerConfig &config,
+                   std::optional<TGeneratedBackfillMemory> generatedBackfillMemory);
 
     using TOpError = THolder<TEvResourceBroker::TEvTaskOperationError>;
 
@@ -464,6 +482,8 @@ public:
     void OutputState(TStringStream &str);
 
 private:
+    void ScheduleWaitingMemoryOvercommit();
+
     NKikimrResourceBroker::TResourceBrokerConfig Config;
     TScheduler Scheduler;
     mutable TMutex Lock;

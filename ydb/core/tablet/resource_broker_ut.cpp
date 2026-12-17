@@ -1315,6 +1315,32 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
 
 Y_UNIT_TEST_SUITE(TResourceBrokerScheduler) {
 
+    Y_UNIT_TEST(BackfillOversizeKeepsOtherQueuesRunnable) {
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        const auto& actorSystem = *runtime.GetActorSystem(0);
+        const auto client = runtime.AllocateEdgeActor();
+
+        auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TScheduler scheduler(counters);
+        scheduler.UpdateTime(Now());
+        scheduler.Configure(MakeTestConfig(), actorSystem);
+        auto quota = MakeIntrusive<TSharedQuota>(
+            counters->GetCounter("BackfillUsed"), counters->GetCounter("BackfillLimit"), ui64{100});
+        scheduler.SetGeneratedBackfillMemory({quota, 600});
+        auto lease = scheduler.TryAcquireGeneratedBackfillMemory(100);
+        UNIT_ASSERT(lease);
+
+        // Compaction1 has a higher weight, so its oversized task is examined
+        // before the small memory task at the head of the non-strict compaction0 queue.
+        UNIT_ASSERT(scheduler.SubmitTask({1, "oversized", {1, 550}, "compaction1", 0, nullptr}, client, actorSystem));
+        UNIT_ASSERT(scheduler.SubmitTask({2, "small memory", {1, 10}, "compaction0", 0, nullptr}, client, actorSystem));
+        UNIT_ASSERT(scheduler.SubmitTask({3, "backfill CPU", {1, 0}, "compaction0", 0, nullptr}, client, actorSystem));
+        TVector<ui64> allocated;
+        scheduler.ScheduleTasks(actorSystem, [&](const TTask& task) { allocated.push_back(task.TaskId); });
+        UNIT_ASSERT_VALUES_EQUAL(allocated, (TVector<ui64>{2, 3}));
+    }
+
     Y_UNIT_TEST(TestRemoveTasksIsolation) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);

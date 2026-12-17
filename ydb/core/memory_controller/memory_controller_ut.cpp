@@ -3,6 +3,7 @@
 #include <memory_controller.h>
 #include <memory_controller_config.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -664,6 +665,147 @@ Y_UNIT_TEST_TWIN(ResourceBroker_ConfigLimit, EnableComputeSchedulerMemory) {
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetCpu(), 3);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetMemory(), 13_MB);
+}
+
+Y_UNIT_TEST_TWIN(GeneratedBackfillSharesBrokerMemory, ExplicitBrokerLimit) {
+    using namespace NResourceBroker;
+
+    TTestBasicRuntime runtime;
+    runtime.Initialize(TAppPrepare().Unwrap());
+    const auto sender = runtime.AllocateEdgeActor();
+    auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    auto controllerCounters = GetServiceCounters(counters, "utils")->GetSubgroup("component", "memory_controller");
+    const auto brokerId = MakeResourceBrokerID();
+    auto brokerConfig = MakeDefaultConfig();
+    brokerConfig.MutableResourceLimit()->SetMemory(600_MB);
+    runtime.RegisterService(brokerId, runtime.Register(CreateResourceBrokerActor(brokerConfig, counters)));
+
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetActivitiesLimitBytes(ExplicitBrokerLimit ? 500_MB : 600_MB);
+    config.SetGeneratedBackfillLimitBytes(200_MB);
+    auto provider = MakeIntrusive<TFixedProcessMemoryInfoProvider>();
+    provider->ProcessMemoryInfo.CGroupLimit = 1000_MB;
+    const auto controller = runtime.Register(CreateMemoryController(TDuration::Seconds(1), provider,
+        config, TResourceBrokerConfig{.LimitBytes = ExplicitBrokerLimit ? 600_MB : 0}, counters));
+    runtime.EnableScheduleForActor(controller);
+    const auto brokerLimit = controllerCounters->GetCounter("Stats/ResourceBrokerLimitBytes");
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 600_MB);
+
+    constexpr ui64 taskId = 1;
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvSubmitTask(
+        taskId, "existing work", {1, 550_MB}, NLocalDb::UnknownTaskName, 0, nullptr)));
+    runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceAllocated>(sender);
+
+    const auto& appData = runtime.GetAppData();
+    const auto quota = appData.GetGeneratedBackfillMemoryQuota();
+    UNIT_ASSERT(!appData.GetGeneratedBackfillMemoryLimitBytes());
+    auto memoryRequest = appData.BeginGeneratedBackfillMemoryRequest();
+    UNIT_ASSERT(!appData.TryAcquireGeneratedBackfillMemory(1));
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(appData.GetGeneratedBackfillMemoryLimitBytes().value(), 200_MB);
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 400_MB);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetQuota(), 50_MB);
+    UNIT_ASSERT(!appData.TryAcquireGeneratedBackfillMemory(51_MB));
+
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvFinishTask(taskId)));
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetQuota(), 200_MB);
+    auto lease = appData.TryAcquireGeneratedBackfillMemory(180_MB);
+    UNIT_ASSERT(lease);
+
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvResourceBrokerRequest()));
+    const auto broker = runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceBrokerResponse>(sender)->Get()->ResourceBroker;
+    auto oversized = MakeHolder<TEvResourceBroker::TEvSubmitTask>(taskId, "oversized work", TResourceValues{1, 550_MB},
+        NLocalDb::UnknownTaskName, 0, nullptr);
+    UNIT_ASSERT(!broker->SubmitTaskInstant(*oversized, sender));
+    runtime.Send(new IEventHandle(brokerId, sender, oversized.Release()));
+    runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(broker->GetMemoryConsumption(), 0);
+    UNIT_ASSERT(!appData.TryAcquireGeneratedBackfillMemory(1));
+
+    // The scan's CPU task can share a queue with the oversized task waiting
+    // for its backfill lease to be released.
+    constexpr ui64 cpuTaskId = 2;
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvSubmitTask(
+        cpuTaskId, "backfill CPU", {1, 0}, NLocalDb::UnknownTaskName, 0, nullptr)));
+    const auto cpuAllocation = runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceAllocated>(sender, TDuration::Seconds(1));
+    UNIT_ASSERT(cpuAllocation);
+    UNIT_ASSERT_VALUES_EQUAL(cpuAllocation->Get()->TaskId, cpuTaskId);
+
+    config.SetGeneratedBackfillLimitBytes(60_MB);
+    auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+    request->Record.MutableConfig()->MutableMemoryControllerConfig()->CopyFrom(config);
+    runtime.Send(new IEventHandle(controller, sender, request.Release()));
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetQuota(), 60_MB);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetUsedQuota(), 180_MB);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
+    UNIT_ASSERT(!appData.TryAcquireGeneratedBackfillMemory(1));
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 420_MB);
+
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvFinishTask(cpuTaskId)));
+    runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(broker->GetMemoryConsumption(), 0);
+    lease.Reset();
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceAllocated>(sender, TDuration::Seconds(1)));
+    UNIT_ASSERT_VALUES_EQUAL(broker->GetMemoryConsumption(), 550_MB);
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 540_MB);
+
+    lease = appData.TryAcquireGeneratedBackfillMemory(40_MB);
+    UNIT_ASSERT(lease);
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvUpdateTask(
+        taskId, {1, 575_MB}, NLocalDb::UnknownTaskName, 0, false)));
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(broker->GetMemoryConsumption(), 575_MB);
+    UNIT_ASSERT(!appData.TryAcquireGeneratedBackfillMemory(1));
+    lease.Reset();
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvFinishTask(taskId)));
+
+    provider->ProcessMemoryInfo.CGroupLimit = 100_MB;
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(appData.GetGeneratedBackfillMemoryLimitBytes().value(), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 550_MB);
+
+    lease = appData.TryAcquireGeneratedBackfillMemory(30_MB);
+    UNIT_ASSERT(lease);
+    memoryRequest.Reset();
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT(!appData.GetGeneratedBackfillMemoryLimitBytes());
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetFreeQuota(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetUsedQuota(), 30_MB);
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 570_MB);
+
+    lease.Reset();
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 600_MB);
+
+    memoryRequest = appData.BeginGeneratedBackfillMemoryRequest();
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 550_MB);
+    lease = appData.TryAcquireGeneratedBackfillMemory(30_MB);
+    UNIT_ASSERT(lease);
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvSubmitTask(
+        taskId, "waiting oversized work", {1, 575_MB}, NLocalDb::UnknownTaskName, 0, nullptr)));
+    runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(broker->GetMemoryConsumption(), 0);
+
+    lease.Reset();
+    const auto anotherSender = runtime.AllocateEdgeActor();
+    const TEvResourceBroker::TEvSubmitTask instantaneous(taskId, "instantaneous work", {1, 100_MB},
+        NLocalDb::UnknownTaskName, 0, nullptr);
+    UNIT_ASSERT(!broker->SubmitTaskInstant(instantaneous, anotherSender));
+    const auto allocation = runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvResourceAllocated>(sender, TDuration::Seconds(1));
+    UNIT_ASSERT(allocation);
+    UNIT_ASSERT_VALUES_EQUAL(allocation->Get()->TaskId, taskId);
+    runtime.Send(new IEventHandle(brokerId, sender, new TEvResourceBroker::TEvFinishTask(taskId)));
+
+    // Cancelling the ungranted request gives the rest of the budget back.
+    memoryRequest.Reset();
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(brokerLimit->Val(), 600_MB);
 }
 
 Y_UNIT_TEST(ResourceBroker_ConfigCS) {

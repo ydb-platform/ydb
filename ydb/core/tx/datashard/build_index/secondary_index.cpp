@@ -137,6 +137,7 @@ protected:
     // Retained before the buffers so their payloads are destroyed before the reservation.
     // Upload events may retain their own copy after the scan has stopped.
     TIntrusivePtr<TSharedQuotaLease> MemoryLease;
+    TIntrusivePtr<NTxProxy::TUploadRowsRequestLimiter> UploadRequestLimiter;
     TBufferData ReadBuf;
     TBufferData WriteBuf;
     TSerializedCellVec LastUploadedKey;
@@ -473,7 +474,7 @@ protected:
         IActor* actor;
         if (const auto* columnBuild = GetColumnBuildTarget()) {
             actor = NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
-                UploadColumnsTypes, WriteBuf.GetRowsData(), *columnBuild, 0, TBackoff(0), MemoryLease);
+                UploadColumnsTypes, WriteBuf.GetRowsData(), *columnBuild, 0, TBackoff(0), UploadRequestLimiter);
         } else {
             actor = NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
                 UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,
@@ -514,7 +515,10 @@ public:
     }
 };
 
-class TGeneratedColumnScan final: public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR> {
+class TGeneratedColumnScan final
+    : public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR>
+    , public NTable::IScanResourceBrokerAdmission
+{
     THolder<IActor> GeneratedWorker;
     TActorId GeneratedWorkerId;
     NKikimrConfig::TGeneratedColumnBuildConfig GeneratedConfig;
@@ -523,6 +527,8 @@ class TGeneratedColumnScan final: public TBuildScanUpload<NKikimrServices::TActi
 
     NMonitoring::TDynamicCounters::TCounterPtr GeneratedWorkerMessages;
     NMonitoring::TDynamicCounters::TCounterPtr QueuedResultBytesCounter;
+    ui64 WorkingMemory = 0;
+    TIntrusivePtr<TSharedQuotaRequest> MemoryRequest;
     ui64 GeneratedInputBytes = 0;
     ui64 QueuedResultBytes = 0;
 
@@ -551,8 +557,46 @@ public:
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
         const auto& firstColumn = columnBuildSettings.column(0);
         GeneratedConfig = AppData()->DataShardConfig.GetGeneratedColumnBuild();
-        GeneratedWorker.Reset(CreateGeneratedColumnWorker(
-            tableInfo, firstColumn, GeneratedConfig, ScanSettings.GetMaxBatchBytes(), tags, ScanTags));
+        if (!GeneratedConfig.GetMaxEvaluationBatchRows() || !GeneratedConfig.GetMaxEvaluationBatchBytes()
+            || !GeneratedConfig.GetMaxResultBatchBytes() || !GeneratedConfig.GetProgramMemoryLimitBytes())
+        {
+            SetAdmissionError("Generated column build limits must be positive");
+        } else if (firstColumn.GetGeneratedProgram().size() > GeneratedConfig.GetMaxProgramBytes()) {
+            SetAdmissionError("Generated column program exceeds the configured byte limit");
+        } else if (!TryCalculateGeneratedColumnReservation(firstColumn.GetGeneratedProgram().size(),
+            GeneratedConfig.GetProgramMemoryLimitBytes(), GeneratedConfig.GetMaxEvaluationBatchBytes(),
+            GeneratedConfig.GetMaxResultBatchBytes(), ScanSettings.GetMaxBatchBytes(), WorkingMemory))
+        {
+            SetAdmissionError("Generated column memory reservation overflows");
+        } else {
+            GeneratedWorker.Reset(CreateGeneratedColumnWorker(tableInfo, firstColumn, GeneratedConfig, tags, ScanTags));
+        }
+    }
+
+    bool TryAdmitToResourceBroker() override {
+        if (MemoryLease || !UploadStatus.IsNone()) {
+            return true;
+        }
+
+        if (!MemoryRequest) {
+            MemoryRequest = AppData()->BeginGeneratedBackfillMemoryRequest();
+        }
+        const auto limit = AppData()->GetGeneratedBackfillMemoryLimitBytes();
+        if (!limit) {
+            return false;
+        }
+        if (WorkingMemory > *limit) {
+            MemoryRequest.Reset();
+            SetAdmissionError(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << WorkingMemory
+                << " bytes exceeds the node limit of " << *limit << " bytes");
+            return true;
+        }
+
+        MemoryLease = AppData()->TryAcquireGeneratedBackfillMemory(WorkingMemory);
+        if (MemoryLease) {
+            MemoryRequest.Reset();
+        }
+        return bool(MemoryLease);
     }
 
     ~TGeneratedColumnScan() override {
@@ -562,7 +606,14 @@ public:
     }
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
-        TBuildScanUpload::Prepare(driver, scheme);
+        auto initial = TBuildScanUpload::Prepare(driver, scheme);
+        if (!UploadStatus.IsNone()) {
+            initial.Scan = EScan::Final;
+            return initial;
+        }
+
+        Y_ENSURE(MemoryLease);
+        UploadRequestLimiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(MemoryLease);
         auto counters = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
         const auto bufferBytes = counters->GetCounter("UploadBufferBytes");
         ReadBuf.TrackBufferBytes(bufferBytes);
@@ -574,6 +625,7 @@ public:
         // UploadBufferBytes covers ReadBuf/WriteBuf payloads, excluding uploader/protobuf copies.
         GeneratedWorkerMessages = counters->GetCounter("WorkerMessages", true);
         this->Become(&TGeneratedColumnScan::StateGenerated);
+        SetGeneratedColumnWorkerMemoryLease(*GeneratedWorker, MemoryLease);
         GeneratedWorkerId = this->Register(GeneratedWorker.Release(), TMailboxType::HTSwap, AppData()->BatchPoolId);
         return {EScan::Sleep, {}};
     }
@@ -656,6 +708,11 @@ private:
         }
     }
 
+    void SetAdmissionError(const TString& issue) {
+        UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+        UploadStatus.Issues.AddIssue(issue);
+    }
+
     void FailGeneratedBuild(const NYql::TIssues& issues) {
         UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
         UploadStatus.Issues.AddIssues(issues);
@@ -672,7 +729,6 @@ private:
             FailGeneratedBuild(result.Issues);
             return;
         }
-        MemoryLease = result.MemoryLease;
         GeneratedWorkerReady = true;
         Driver->Touch(EScan::Feed);
     }

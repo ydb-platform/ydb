@@ -11,6 +11,7 @@
 #include <ydb/core/tx/datashard/ut_common/database_freeze.h>
 
 #include <ydb/core/base/hive.h>
+#include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
@@ -7835,19 +7836,31 @@ Y_UNIT_TEST_SUITE(Cdc) {
     private:
         TPortManager PortManager;
 
+        static TServerSettings MakeSettings(ui16 port, ui16 grpcPort, bool enableMemoryController) {
+            TServerSettings settings(port, {}, DefaultPQConfig());
+            settings.SetUseRealThreads(false).SetDomainName("Root").SetGrpcPort(grpcPort)
+                .SetNeedStatsCollectors(enableMemoryController);
+            if (enableMemoryController) {
+                settings.AppConfig->MutableMemoryControllerConfig()->SetHardLimitBytes(4_GB);
+                settings.AppConfig->MutableResourceBrokerConfig()->MutableResourceLimit()->SetMemory(1_GB);
+            }
+            return settings;
+        }
+
     public:
         const ui16 GrpcPort = PortManager.GetPort(2135);
 
-        explicit TColumnBuildCdcFixture(const TShardedTableOptions& options = SimpleTable(), bool enableGrpc = false)
-            : Server(new TServer(TServerSettings(PortManager.GetPort(2134), {}, DefaultPQConfig())
-                .SetUseRealThreads(false)
-                .SetDomainName("Root")
-                .SetGrpcPort(GrpcPort)))
+        explicit TColumnBuildCdcFixture(const TShardedTableOptions& options = SimpleTable(),
+                bool enableGrpc = false, bool enableMemoryController = false)
+            : Server(new TServer(MakeSettings(PortManager.GetPort(2134), GrpcPort, enableMemoryController)))
             , Runtime(*Server->GetRuntime())
             , Sender(Runtime.AllocateEdgeActor())
         {
             if (enableGrpc) {
                 Server->EnableGRpc(GrpcPort);
+            }
+            if (enableMemoryController) {
+                Runtime.EnableScheduleForActor(Runtime.GetLocalServiceId(NMemory::MakeMemoryControllerId()));
             }
             Runtime.GetAppData().FeatureFlags.SetEnableAddColumsWithDefaults(true);
             SetupLogging(Runtime);
@@ -7913,7 +7926,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         TColumnBuildCdcFixture fixture(SimpleTable().Families({
             {.Name = "default"},
             {.Name = "archive", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4},
-        }), true);
+        }), /* enableGrpc */ true, /* enableMemoryController */ true);
         auto& runtime = fixture.Runtime;
         runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
         runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);

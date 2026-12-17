@@ -2,6 +2,7 @@
 
 #include "defs.h"
 
+#include <ydb/core/base/shared_quota.h>
 #include <ydb/core/protos/resource_broker.pb.h>
 
 #include <ydb/library/actors/core/defs.h>
@@ -35,6 +36,13 @@ inline TString MakeQueueResourceName(const TString &queue) {
 }
 
 class IResourceBroker;
+
+struct TGeneratedBackfillMemory {
+    TSharedQuotaPtr Quota;
+    ui64 BudgetBytes = 0;
+
+    bool operator==(const TGeneratedBackfillMemory&) const = default;
+};
 
 struct TEvResourceBroker {
     enum EEv {
@@ -222,11 +230,14 @@ struct TEvResourceBroker {
                                           NKikimrResourceBroker::TResourceBrokerConfig,
                                           EvConfigure> {
         bool Merge = false;
+        std::optional<TGeneratedBackfillMemory> LocalGeneratedBackfillMemory;
     };
 
     struct TEvConfigureResult : public TEventPB<TEvConfigureResult,
                                                 NKikimrResourceBroker::TResourceBrokerConfigResult,
                                                 EvConfigureResult> {
+        // Available after the local broker applies the configuration.
+        TIntrusivePtr<IResourceBroker> LocalResourceBroker;
     };
 
     struct TEvConfigRequest : public TEventLocal<TEvConfigRequest, EvConfigRequest> {
@@ -286,6 +297,9 @@ public:
      */
     virtual bool MergeTasksInstant(ui64 recipientTaskId, ui64 donorTaskId, const TActorId &sender) = 0;
     virtual bool ReduceTaskResourcesInstant(ui64 taskId, const TResourceValues& reduceBy, const TActorId& sender) = 0;
+    virtual ui64 GetMemoryConsumption() const = 0;
+    virtual void UpdateGeneratedBackfillQuota(const TSharedQuotaPtr& quota, ui64 limitBytes) = 0;
+    virtual TIntrusivePtr<TSharedQuotaLease> TryAcquireGeneratedBackfillMemory(ui64 bytes) = 0;
 };
 
 NKikimrResourceBroker::TResourceBrokerConfig MakeDefaultConfig();

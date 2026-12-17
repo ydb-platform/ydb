@@ -86,6 +86,13 @@ namespace NTable {
     };
 
 
+    // Optional admission for scans that need to reserve another resource before CPU.
+    // Called in the executor mailbox while the scan is queued and can be cancelled.
+    struct IScanResourceBrokerAdmission {
+        virtual ~IScanResourceBrokerAdmission() = default;
+        virtual bool TryAdmitToResourceBroker() = 0;
+    };
+
     class IScan : public IDestructable {
     public:
         using TRow = NTable::TRowState;

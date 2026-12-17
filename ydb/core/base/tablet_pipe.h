@@ -355,6 +355,7 @@ namespace NKikimr {
             {}
 
             bool SerializeToArcadiaStream(NActors::TChunkSerializer* serializer) const override;
+            std::optional<TRope> SerializeToRope(IRcBufAllocator* allocator) const override;
         };
         class IConnectAcceptor {
         public:

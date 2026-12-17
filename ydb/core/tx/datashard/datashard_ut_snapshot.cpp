@@ -5,6 +5,7 @@
 #include "datashard_active_transaction.h"
 #include "datashard_user_table.h"
 
+#include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/formats/factory.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
@@ -21,6 +22,7 @@
 #include <yql/essentials/minikql/mkql_program_builder.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 
 namespace NKikimr {
 
@@ -181,7 +183,9 @@ namespace {
     private:
         static TServer::TPtr MakeServer(TPortManager& ports) {
             TServerSettings settings(ports.GetPort(2134));
-            settings.SetDomainName("Root").SetUseRealThreads(false);
+            settings.SetDomainName("Root").SetUseRealThreads(false).SetNeedStatsCollectors(true);
+            settings.AppConfig->MutableMemoryControllerConfig()->SetHardLimitBytes(4_GB);
+            settings.AppConfig->MutableResourceBrokerConfig()->MutableResourceLimit()->SetMemory(1_GB);
             settings.FeatureFlags.SetEnableGeneratedStored(true);
             settings.FeatureFlags.SetEnableAddColumnGeneratedStored(true);
             RegisterFormats(settings);
@@ -205,6 +209,7 @@ namespace {
             , Runtime(*Server->GetRuntime())
             , Sender(Runtime.AllocateEdgeActor())
         {
+            Runtime.EnableScheduleForActor(Runtime.GetLocalServiceId(NMemory::MakeMemoryControllerId()));
             InitRoot(Server, Sender);
             const auto [shards, tableId] = CreateShardedTable(Server, Sender, "/Root", "table-1", TShardedTableOptions());
             UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);

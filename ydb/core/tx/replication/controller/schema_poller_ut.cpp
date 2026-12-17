@@ -819,6 +819,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         const auto& topic = FindTable(*result, "/Root/app/topic");
         UNIT_ASSERT(topic.Targets.empty());
         UNIT_ASSERT(!topic.Issue);
+        UNIT_ASSERT(topic.Undescribed);
         UNIT_ASSERT(!result->VersionCoversScope);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 6);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 6);

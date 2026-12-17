@@ -552,6 +552,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (!Result->Error) {
             Result->Error = TStringBuilder() << "Cannot describe " << req.SrcPath << ": " << StatusString(status);
         }
+        Result->Objects[req.ObjectIdx].Undescribed = true;
         if (const auto& seen = Result->Objects[req.ObjectIdx];
             KnownKinds.contains(seen.SrcPath) && !Known.contains(std::make_pair(seen.SrcPath, seen.Identity)))
         {

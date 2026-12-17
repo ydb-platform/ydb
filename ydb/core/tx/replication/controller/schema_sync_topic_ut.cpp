@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/core/protos/replication.pb.h>
@@ -16,6 +17,62 @@ namespace {
 
 const TString SrcTopic = "/Root/src/topic";
 const TString DstTopic = "/Root/dst/topic";
+
+// Makes the topic's entry in each round result look like a describe that exhausted its retries.
+class TUndescribedTopicGate: public TDecorator {
+public:
+    explicit TUndescribedTopicGate(THolder<IActor> actor)
+        : TDecorator(std::move(actor))
+    {
+    }
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvSchemaRoundResult::EventType) {
+            for (auto& object : ev->Get<TEvPrivate::TEvSchemaRoundResult>()->Objects) {
+                if (object.SrcPath == SrcTopic) {
+                    object.Issue.clear();
+                    object.Undescribed = true;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+class TGateInstaller: public TActorRunnableItem::TImpl<TGateInstaller> {
+public:
+    explicit TGateInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {
+    }
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TGateInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
+void InstallUndescribedTopicGate(TSchemaSyncEnv& env) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId controller = ResolveTablet(runtime, env.ControllerId);
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TUndescribedTopicGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), gate.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TGateInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
+}
 
 // Forwards everything to the pipe cache; while armed, answers a topic alter that clears MirrorFrom with an error.
 class TDetachRejectGate: public TActor<TDetachRejectGate> {
@@ -590,6 +647,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT(env.DstExists(DstTopic));
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1), (TVector<TString>{"a"}));
+    }
+
+    // A describe that fails for the round keeps the last confirmed issue.
+    Y_UNIT_TEST(UndescribedTopicKeepsItsIssue) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, WithoutSplitReplay());
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        env.SplitSourcePartition(SrcTopic, 0);
+        env.WaitFor([&] { return env.HasTopicIssue("split replay is disabled"); }, "split issue");
+
+        InstallUndescribedTopicGate(env);
+        // Only a walk describes the topic: a new table makes one.
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2; }, "table joined");
+        env.WaitRound();
+        UNIT_ASSERT(env.HasTopicIssue("split replay is disabled"));
     }
 
     // A split during the mirror create waits for the create: failing it earlier would orphan the mirror.

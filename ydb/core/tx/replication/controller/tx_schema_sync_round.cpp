@@ -547,7 +547,7 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
+                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished && !seen->Undescribed) {
                     // A table's issue only explains a deferred join.
                     UpdateTopicIssue(db, object, seen->Issue, ctx);
                     if (!seen->Issue) {

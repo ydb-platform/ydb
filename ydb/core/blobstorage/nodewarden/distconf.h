@@ -1317,10 +1317,12 @@ namespace NKikimr::NStorage {
     // pile registry in this configuration, along with the states of the piles (new ones are INACTIVE, and only INACTIVE
     // ones may be dropped); localBridgeConfig is the one this node runs with, currentBridgeConfig is the one of the
     // config being replaced (if known). pileListChanged is set when piles are added, dropped or moved to other
-    // positions in BridgeConfig, which is allowed only when every node supports it.
+    // positions in BridgeConfig, which is allowed only when every node supports it. levelBeforeLocalLeases includes
+    // the requirements of all other features enabled by the same update.
     std::optional<TString> UpdatePileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig,
         NKikimrBlobStorage::TStorageConfig *config, const NKikimrConfig::TBridgeConfig *localBridgeConfig,
-        const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged);
+        const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged,
+        ui32 *levelBeforeLocalLeases = nullptr);
 
     // Turn the config of ordinary (not bridged) cluster into the config of the single-pile bridged one: add ClusterState
     // and make every static group an inline pile of itself. BSC converts existing pools and their groups afterwards

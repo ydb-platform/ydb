@@ -137,7 +137,10 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--prefix", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}"
+                "--path", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}",
+                "--cleanup-prefix",
+                "--streamlookup",
+                "--mon-endpoint", "http://{node_host}:8765",
             ] + (['--row-only-joins'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },

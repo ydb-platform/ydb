@@ -789,7 +789,7 @@ namespace NKikimr::NStorage {
 
         // Returns whether local syncers changed and their gauges need to be refreshed after the batch.
         [[nodiscard]] bool ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
-            bool fromController, bool fromResolver);
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts = nullptr);
 
         // issue GetGroup request to BSC/GroupResolver actor
         void RequestGroupConfig(ui32 groupId, TGroupRecord& group);

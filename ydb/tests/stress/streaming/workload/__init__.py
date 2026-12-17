@@ -1,18 +1,37 @@
 # -*- coding: utf-8 -*-
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
+
 import ydb
 from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
 import time
 import random
 import logging
+from typing import Iterable
+
+from .streamlookup import StreamLookupWorkload
 
 logger = logging.getLogger(__name__)
 
 
 class Workload:
     def __init__(
-        self, endpoint: str, database: str, duration: int, partitions_count: int, prefix: str, *, row_only_joins=False
+        self,
+        endpoint: str,
+        database: str,
+        duration: int,
+        partitions_count: int,
+        prefix: str,
+        monitoring_endpoints: Iterable[str] = (),
+        seed: int = 0,
+        streamlookup: bool = False,
+        row_only_joins: bool = False,
+        cleanup_prefix: bool = False,
     ):
         self.drop_statements = []
+        self.cleanup_prefix = cleanup_prefix
+        # Reserve time for pool and driver shutdown within the runner's 180s grace period.
+        self.cleanup_deadline = time.monotonic() + duration + 150
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -27,6 +46,7 @@ class Workload:
         self.consumer_name = 'consumer_name'
         self.partitions_count = partitions_count
         self.receive_message_timeout_sec = 1
+        self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed) if streamlookup else None
         logger.info("Workload::init")
 
     def create_topics(self):
@@ -50,7 +70,7 @@ class Workload:
                     AUTH_METHOD="NONE");
             """)
 
-        self.drop_statements.append(f"DROP EXTERNAL DATA SOURCE `{self.prefix}/source_name`;")
+        self.drop_statements.append(f"DROP EXTERNAL DATA SOURCE IF EXISTS `{self.prefix}/source_name`;")
 
     def create_table(self):
         logger.info("Workload::create_table")
@@ -109,9 +129,15 @@ class Workload:
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")
         source = f"`{self.prefix}/source_name`." if external else ""
-        output_table = f"{self.prefix}/output_table_{'ext' if external else 'loc'}"
+        suffix = 'ext' if external else 'loc'
+        output_table = f"{self.prefix}/output_table_{suffix}"
+        query_name = f"{self.prefix}/query_name_{suffix}"
+        drop_query = f"DROP STREAMING QUERY IF EXISTS `{query_name}`;"
+        # A failed CREATE can still persist the query. Only pre-register a drop in our own directory.
+        if self.cleanup_prefix:
+            self.drop_statements.append(drop_query)
         self.pool.execute_with_retries(f"""
-                CREATE STREAMING QUERY `{self.prefix}/query_name_{'ext' if external else 'loc'}` AS DO BEGIN
+                CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
                 $precompute_data = SELECT value FROM `{self.prefix}/table_name` LIMIT 1;
 
                 $input = (
@@ -147,12 +173,12 @@ class Workload:
                 SELECT * FROM $json;
 
                 UPSERT INTO `{output_table}`
-                SELECT Unwrap(CAST(ts || "{'ext' if external else 'loc'}" AS Utf8)) AS ts, error_count FROM $number_errors;
+                SELECT Unwrap(CAST(ts || "{suffix}" AS Utf8)) AS ts, error_count FROM $number_errors;
                 END DO;
             """)
 
-        suffix = 'ext' if external else 'loc'
-        self.drop_statements.append(f"DROP STREAMING QUERY IF EXISTS `{self.prefix}/query_name_{suffix}`;")
+        if not self.cleanup_prefix:
+            self.drop_statements.append(drop_query)
 
     def check_status(self):
         result_sets = self.pool.execute_with_retries(
@@ -166,44 +192,68 @@ class Workload:
             if status != 'RUNNING':
                 raise Exception(f"Unexpected query status: expected 'RUNNING', got '{status}'")
 
-    def write_to_input_topic(self):
+    def write_to_input_topic(self) -> None:
+        deadline = time.monotonic() + self.duration
+        if self.slj is None:
+            self.produce_input(deadline)
+            return
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            lookup = executor.submit(self.slj.run, stop, deadline)
+            try:
+                self.produce_input(deadline, lookup)
+            except BaseException:
+                stop.set()
+                try:
+                    lookup.result()
+                except Exception:
+                    logger.exception("SLJ worker also failed")
+                raise
+            finally:
+                stop.set()
+            lookup.result()
+
+    def produce_input(self, deadline: float, lookup: Future[None] | None = None) -> None:
         logger.info("Workload::write_to_input_topic")
 
         writers = []
         for i in range(self.partitions_count):
             writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
 
-        finished_at = time.time() + self.duration
-        while time.time() < finished_at:
-            for writer in writers:
-                messages = []
-                for i in range(100):
-                    level = "error" if random.choice([True, False]) else "warn"
-                    messages.append(f'{{"time": {int(time.time() * 1000000)}, "level": "{level}"}}')
+        try:
+            while time.monotonic() < deadline:
+                if lookup is not None and lookup.done():
+                    lookup.result()
+                for writer in writers:
+                    messages = []
+                    for i in range(100):
+                        level = "error" if random.choice([True, False]) else "warn"
+                        messages.append(f'{{"time": {int(time.time() * 1000000)}, "level": "{level}"}}')
+                    try:
+                        writer.write(messages, timeout=0.5)
+                        writer.flush()
+                    except Exception:
+                        pass
+
+                direct_level = "error" if random.choice([True, False]) else "warn"
+                direct_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{direct_level}"}}'
                 try:
-                    writer.write(messages, timeout=0.5)
-                    writer.flush()
-                except Exception:
-                    pass
+                    self.pool.execute_with_retries(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
+                except Exception as e:
+                    logger.error(f"Failed to write into local topic: {e}")
 
-            direct_level = "error" if random.choice([True, False]) else "warn"
-            direct_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{direct_level}"}}'
-            try:
-                self.pool.execute_with_retries(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
-            except Exception as e:
-                logger.error(f"Failed to write into local topic: {e}")
+                external_level = "error" if random.choice([True, False]) else "warn"
+                external_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{external_level}"}}'
+                try:
+                    self.pool.execute_with_retries(
+                        f"INSERT INTO `{self.prefix}/source_name`.`{self.input_topic}` SELECT @@{external_message}@@;"
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to write into external topic: {e}")
 
-            external_level = "error" if random.choice([True, False]) else "warn"
-            external_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{external_level}"}}'
-            try:
-                self.pool.execute_with_retries(
-                    f"INSERT INTO `{self.prefix}/source_name`.`{self.input_topic}` SELECT @@{external_message}@@;"
-                )
-            except Exception as e:
-                logger.error(f"Failed to write into external topic: {e}")
-
-        for writer in writers:
-            writer.close(flush=False)
+        finally:
+            for writer in writers:
+                writer.close(flush=False)
 
         logger.info("Workload::write_to_input_topic end")
 
@@ -241,9 +291,30 @@ class Workload:
         self.create_streaming_query(external=True)
         self.create_streaming_query(external=False)
         self.check_status()
+        if self.slj is not None:
+            self.slj.setup()
         self.write_to_input_topic()
+        if self.slj is not None:
+            self.slj.check_lookup_error()
+            self.slj.finish()
+            self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()
+
+    def cleanup_timeout(self, limit):
+        remaining = self.cleanup_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Streaming cleanup deadline exceeded")
+        return min(limit, remaining)
+
+    def execute_drop(self, statement):
+        # A slow drop must leave time for the rest, even with extended stress retries enabled.
+        timeout = self.cleanup_timeout(6) / 2
+        self.pool.execute_with_retries(
+            statement,
+            retry_settings=ydb.RetrySettings(max_retries=1, max_session_acquire_timeout=min(1, timeout)),
+            settings=ydb.BaseRequestSettings().with_timeout(timeout),
+        )
 
     def __enter__(self):
         return self
@@ -251,13 +322,27 @@ class Workload:
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
             first_error = None
+            if self.slj is not None:
+                try:
+                    self.slj.close()
+                except Exception as error:
+                    first_error = error
             for statement in reversed(self.drop_statements):
                 try:
-                    self.pool.execute_with_retries(statement)
+                    self.execute_drop(statement)
                 except Exception as error:
                     logger.exception("Cleanup failed for %s", statement)
                     if first_error is None:
                         first_error = error
+            if self.cleanup_prefix:
+                try:
+                    self.driver.scheme_client.remove_directory(
+                        f"{self.database.rstrip('/')}/{self.prefix}",
+                        settings=ydb.BaseRequestSettings().with_timeout(self.cleanup_timeout(5)),
+                    )
+                except Exception as error:
+                    logger.exception("Failed to remove attempt directory %s", self.prefix)
+                    first_error = first_error or error
             if exc_type is None and first_error is not None:
                 raise first_error
         finally:

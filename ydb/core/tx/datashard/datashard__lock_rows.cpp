@@ -4,6 +4,8 @@
 
 #include <ydb/library/actors/async/continuation.h>
 
+#include <util/generic/size_literals.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr::NDataShard {
@@ -634,6 +636,18 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         Y_ENSURE(false, "unreachable");
             }
 
+            auto fillTypedKey = [&](TConstArrayRef<TCell> cells) {
+                typedKey.clear();
+                for (size_t i = 0; i < cells.size(); ++i) {
+                    if (cells[i].IsNull()) {
+                        typedKey.emplace_back();
+                    } else {
+                        auto typeId = tableInfo.Columns.at(columnIds[i]).PType.GetTypeId();
+                        typedKey.emplace_back(cells[i].Data(), cells[i].Size(), typeId);
+                    }
+                }
+            };
+
             bool advanced = false;
 
             while (processedKeys < matrix.GetRowCount()) {
@@ -665,6 +679,29 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                         return ETxLockRows::CommitAsync;
                     }
 
+                    // Match the default KQP read quotas. A cold index may report zero
+                    // precharged bytes, so bound the number of probes independently.
+                    constexpr size_t MaxPrechargeKeys = 32767;
+                    constexpr ui64 MaxPrechargeBytes = 5_MB;
+                    const size_t prechargeEnd = Min<size_t>(matrix.GetRowCount(), processedKeys + MaxPrechargeKeys);
+                    ui64 bytesLeft = MaxPrechargeBytes;
+                    TVector<TRawTypeValue> minKey;
+                    for (size_t i = processedKeys; i < prechargeEnd; ++i) {
+                        fillTypedKey(GetUniqueIndexKey(matrix.GetRow(i), uniqueColumnCount));
+                        NTable::TRawVals from = typedKey;
+                        if (typedKey.size() < columnIds.size()) {
+                            // A unique prefix covers all PK suffixes, from NULL to +inf.
+                            minKey = typedKey;
+                            minKey.resize(columnIds.size());
+                            from = minKey;
+                        }
+                        const auto result = txc.DB.Precharge(localTid, from, typedKey, {}, 0, Max<ui64>(), bytesLeft);
+                        // Precharge works in whole pages and may exceed the remaining budget.
+                        if (result.BytesPrecharged >= bytesLeft) {
+                            break;
+                        }
+                        bytesLeft -= result.BytesPrecharged;
+                    }
                     return ETxLockRows::Restart;
                 }
 
@@ -674,15 +711,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                 const bool modified = row.RowVersion > snapshot || observer->VolatileVersion > snapshot;
 
                 auto setLockMode = [&](NTable::ELockMode newLockMode, ui64 txId) {
-                    typedKey.clear();
-                    for (size_t i = 0; i < columnIds.size(); ++i) {
-                        if (key[i].IsNull()) {
-                            typedKey.emplace_back();
-                        } else {
-                            auto typeId = tableInfo.Columns.at(columnIds[i]).PType.GetTypeId();
-                            typedKey.emplace_back(key[i].Data(), key[i].Size(), typeId);
-                        }
-                    }
+                    fillTypedKey(key);
                     GetConflictsCache().GetTableCache(localTid).AddUncommittedWrite(key, txId, txc.DB);
                     txc.DB.LockRowTx(localTid, newLockMode, typedKey, txId);
                     SysLocksTable().SetWriteLock(tableId, uniqueKey);

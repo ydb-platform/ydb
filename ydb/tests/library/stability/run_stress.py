@@ -28,7 +28,8 @@ from ydb.tests.library.stability.utils.workload_logs import (
 
 
 _FAILED_RUN_RETRY_DELAY_SECONDS = 10
-_WORKLOAD_TIMEOUT_GRACE_SECONDS = 60
+# Allow CLI startup and shutdown, including the ~101s TPC-C terminal warmup.
+_WORKLOAD_TIMEOUT_GRACE_SECONDS = 180
 _PRE_POST_COMMAND_TIMEOUT_SECONDS = 3600
 
 
@@ -154,6 +155,9 @@ class StressRunExecutor:
         with allure.step("Phase 2: Execute workload runs in parallel"):
             deployed_nodes = preparation_result["deployed_nodes"]
             execution_result = StressUtilTestResults()
+            preparation_failures = preparation_result.get("preparation_failures", {})
+            for reason in preparation_failures.values():
+                execution_result.add_error(reason)
 
             execution_result.start_time = time_module.time()
             if not deployed_nodes:
@@ -198,6 +202,10 @@ class StressRunExecutor:
                     start_time = time_module.time()
                     node_result.start_time = time_module.time()
                     node_result.total_execution_time = 0
+
+                    if (stress_name, node_host) in preparation_failures:
+                        node_result.end_time = node_result.start_time
+                        return node_result
 
                     logging.info(f"Starting execution on node {node_host}")
 
@@ -350,12 +358,11 @@ class StressRunExecutor:
         self,
         workload_params: dict,
         deployed_nodes: dict,
-    ) -> None:
+    ) -> dict[tuple[str, str], str]:
         """Run pre-nemesis commands (e.g. data import) synchronously on all nodes.
 
         Collects workloads that have 'pre_nemesis_args', runs them in parallel,
-        and waits for all to complete before returning.  Failures are logged but
-        do not abort the test.
+        and waits for all to complete before returning.  Returns preparation failures keyed by workload and host.
         """
         tasks = []
         for name, workload_config in workload_params.items():
@@ -367,7 +374,7 @@ class StressRunExecutor:
                 tasks.append((name, workload_config, node))
 
         if not tasks:
-            return
+            return {}
 
         unique_hosts = set(node['node'].host for _, _, node in tasks)
         logging.info(f"Running pre-nemesis commands for {len(tasks)} node(s)")
@@ -409,14 +416,19 @@ class StressRunExecutor:
 
         with allure.step(f"Execute pre-nemesis commands on {len(unique_hosts)} nodes"):
             with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
-                futures = [executor.submit(run_one, name, wc, node) for name, wc, node in tasks]
+                futures = {
+                    executor.submit(run_one, name, wc, node): (name, node['node'].host)
+                    for name, wc, node in tasks
+                }
+                failures = {}
                 for future in as_completed(futures):
                     try:
                         future.result()
                     except Exception as e:
-                        logging.warning(f"Pre-nemesis command raised exception: {e}")
-
-        logging.info("Pre-nemesis commands completed")
+                        name, host = futures[future]
+                        failures[name, host] = f"Preparation failed for {name} on {host}: {e}"
+                        logging.error(failures[name, host])
+        return failures
 
     def run_post_nemesis_commands(
         self,
@@ -554,11 +566,9 @@ class StressRunExecutor:
             cmd = f"{env_prefix}stdbuf -o0 -e0 {deployed_binary_path} {command_args}"
             run_config['run_command'] = cmd
             wrapped, stdout_path, stderr_path = build_redirected_workload_command(
-                cmd, make_log_id(run_name)
+                cmd, make_log_id(run_name), include_failure_tail=run_config.get("iteration_num") == 0
             )
-            run_timeout = (
-                run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
-            )  # Add buffer for completion
+            run_timeout = run_config["duration"] + _WORKLOAD_TIMEOUT_GRACE_SECONDS
 
             execution_result = execute_command(
                 target_node.host,
@@ -591,6 +601,8 @@ class StressRunExecutor:
             if success:
                 logging.info("%s completed in %.1fs", run_name, execution_time)
             else:
+                if run_config.get("iteration_num") == 0 and execution_result.stderr:
+                    allure.attach(execution_result.stderr, f"{run_name} failure output", allure.attachment_type.TEXT)
                 logging.warning(
                     "%s failed in %.1fs timeout=%s stdout=%s stderr=%s",
                     run_name, execution_time, is_timeout, stdout_path, stderr_path,

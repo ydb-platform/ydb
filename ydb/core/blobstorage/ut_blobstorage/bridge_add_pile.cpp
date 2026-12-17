@@ -114,8 +114,16 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         UNIT_ASSERT_VALUES_EQUAL(original.PileSize(), 3);
         UNIT_ASSERT(original.GetPile(1).GetAbsent());
 
-        const auto response = DropPileFromConfig(env, "trailing");
-        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TResult::OK, response.GetErrorReason());
+        // Bootstrap can finish before all surviving static nodes report their bridge capabilities.
+        TResult response;
+        WaitUntil(env, [&] {
+            response = DropPileFromConfig(env, "trailing");
+            UNIT_ASSERT_C(response.GetStatus() == TResult::OK || (response.GetStatus() == TResult::ERROR &&
+                response.GetErrorReason().StartsWith("Some static nodes did not report their BridgeConfig, "
+                    "they must be running and connected NodeIds#")), response.ShortDebugString());
+            return response.GetStatus() == TResult::OK;
+        }, "pile removed from main config", TDuration::Seconds(1), 30,
+            [&] { return response.ShortDebugString(); });
         const auto updated = QueryStorageConfig(env);
         UNIT_ASSERT_VALUES_EQUAL(GetPileStates(updated), "pile_1:SYNCHRONIZED interior:INACTIVE pile_2:SYNCHRONIZED");
         const auto& group = updated.GetBlobStorageConfig().GetServiceSet().GetGroups(0).GetBridgeGroupState();

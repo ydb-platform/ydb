@@ -790,7 +790,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
     Y_UNIT_TEST(BatchWriteHeaderWriteFailureReturnsError) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(47, 1);
-        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 84, 1);
+        const ui32 generation = 1;
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 84, generation);
+        const ui64 lsnA = 1;
 
         const TString payloadA = MakeData('A', BlockSize);
         const TString payloadB = MakeData('B', BlockSize);
@@ -800,7 +802,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         // ── Send write A — keep PDisk write pending ───────────────────────────
         {
             auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
-                creds, selectorA, 1, NDDisk::TWriteInstruction(0));
+                creds, selectorA, lsnA, NDDisk::TWriteInstruction(0));
             write->AddPayloadThenChecksum(TRope(payloadA));
             SendToDDisk(ctx, disk.PBServiceId, write.release());
         }
@@ -866,12 +868,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             static_cast<TReplyStatus::E>(writeResultB->Get()->Record.GetStatus()) != TReplyStatus::OK,
             "Batch write must fail when the combined write fails");
 
-        // B must NOT appear in the list.
+        // The failed batch must leave the successful write A as the only record.
         auto listResult = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
             ctx, disk.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds));
         AssertStatus(listResult, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL_C(listResult->Get()->Record.RecordsSize(), 1,
             "Only record A must remain after B's combined write failed");
+        const auto& record = listResult->Get()->Record.GetRecords(0);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLsn(), lsnA);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), generation);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), selectorA.VChunkIndex);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), selectorA.OffsetInBytes);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), selectorA.Size);
 
         // All sectors pre-allocated for the batch (MaxLsnsPerPack * MaxSectorsPerPackBufferRecord + 1)
         // must be freed after failure, restoring the pool to its state before B was sent.

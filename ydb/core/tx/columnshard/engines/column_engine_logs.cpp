@@ -810,7 +810,7 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
             {"tabletId", TabletId});
         return false;
     } else {
-        Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        Y_ABORT_UNLESS(spg.ErasePortionOnComplete(portion));
         return true;
     }
 }

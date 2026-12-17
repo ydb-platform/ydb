@@ -71,6 +71,28 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(output->Reopens, 1);
     }
 
+    Y_UNIT_TEST(CaptureBackendRetainsWholeUtf8CharactersWithinByteLimit) {
+        auto store = std::make_shared<TDiagnosticStore>("capture");
+        auto* output = new TRecordingBackend;
+        const auto tokens = std::make_shared<TTokenSource>(Nothing(), TString());
+        const auto backend = CreateCaptureBackend(store, tokens, TAutoPtr<TLogBackend>(output));
+        constexpr size_t Limit = 4096;
+        const TStringBuf jsonPrefix = R"({"message":")";
+        const TStringBuf rune = "😀";
+
+        const TString splitPrefix = TString(jsonPrefix) + TString(Limit - jsonPrefix.size() - 1, 'x');
+        const TString splitRecord = splitPrefix + rune + R"("})";
+        backend->WriteData(TLogRecord(TLOG_INFO, splitRecord.data(), splitRecord.size()));
+        UNIT_ASSERT_VALUES_EQUAL(output->Text, splitRecord);
+        UNIT_ASSERT_VALUES_EQUAL(store->ReadLogs()["rows"][0]["message"].GetString(), splitPrefix);
+
+        const TString fittingPrefix = TString(jsonPrefix) + TString(Limit - jsonPrefix.size() - rune.size(), 'x') + rune;
+        const TString fittingRecord = fittingPrefix + R"("})";
+        backend->WriteData(TLogRecord(TLOG_INFO, fittingRecord.data(), fittingRecord.size()));
+        UNIT_ASSERT_VALUES_EQUAL(output->Text, fittingRecord);
+        UNIT_ASSERT_VALUES_EQUAL(store->ReadLogs()["rows"][1]["message"].GetString(), fittingPrefix);
+    }
+
     Y_UNIT_TEST(MutationErrorSummaryIncludesStatusAndIssue) {
         TDiagnosticStore store("boot");
         store.Log("error", R"({"event":"mutation_outcome","message":"Mutation completed","status":"INTERNAL_ERROR","issues":"No quorum"})", TInstant::Seconds(1));

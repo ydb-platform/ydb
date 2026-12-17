@@ -972,7 +972,7 @@ private:
                 .Equalities = ReadNamedIds(prefix.GetEqualities()),
             };
         }
-        lookup->Strategy = ReadEnum(proto.GetStrategy(), ELookupStrategy::LookupJoinRows);
+        lookup->Strategy = ReadEnum(proto.GetStrategy(), ELookupStrategy::LookupRowsWithMaterializedKeys);
         lookup->ResidualJoinKeys = ReadJoinKeys(proto.GetResidualJoinKeys());
         lookup->AllowNullKeys = proto.GetAllowNullKeys();
         lookup->KeysFromInputLookup = proto.GetKeysFromInputLookup();

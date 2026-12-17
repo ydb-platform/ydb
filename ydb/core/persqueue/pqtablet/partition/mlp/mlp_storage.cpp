@@ -770,21 +770,24 @@ size_t TStorage::Compact() {
             ++Metrics.TotalDeletedByRetentionMessageCount;
         }
 
-        while (!Messages.empty() && canRemove(Messages.front())) {
-            auto& message = Messages.front();
+        // A later fast offset stays while any slow offset remains. Its group head may still be there.
+        if (SlowMessages.empty()) {
+            while (!Messages.empty() && canRemove(Messages.front())) {
+                auto& message = Messages.front();
 
-            switch (message.GetStatus()) {
-                case EMessageStatus::Unprocessed:
-                case EMessageStatus::Locked:
-                case EMessageStatus::Delayed:
-                    ++Metrics.TotalDeletedByRetentionMessageCount;
-                    break;
-                case EMessageStatus::Committed:
-                case EMessageStatus::DLQ:
-                    break;
+                switch (message.GetStatus()) {
+                    case EMessageStatus::Unprocessed:
+                    case EMessageStatus::Locked:
+                    case EMessageStatus::Delayed:
+                        ++Metrics.TotalDeletedByRetentionMessageCount;
+                        break;
+                    case EMessageStatus::Committed:
+                    case EMessageStatus::DLQ:
+                        break;
+                }
+                RemoveFirstMessageFromFastZone();
+                ++removed;
             }
-            RemoveFirstMessageFromFastZone();
-            ++removed;
         }
     }
 

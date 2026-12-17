@@ -176,6 +176,7 @@ ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_
 ydb/tests/fq/yds test_recovery.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yds test_recovery_mz.py.TestRecovery.test_recovery[ydb_cluster0]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
+ydb/tests/functional/cms test_cms_restart.py.TestCmsStateStorageRestartsMirrorKeep.test_restart_as_much_as_can
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk

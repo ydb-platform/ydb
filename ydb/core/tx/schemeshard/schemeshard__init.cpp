@@ -3,6 +3,7 @@
 #include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
+#include "tx_completion_log_repository.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -1637,6 +1638,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 if (!rows.Next()) {
                     return false;
                 }
+            }
+        }
+        {
+            if (!TTxCompletionLogRepository::LoadCompletions(db, Self->TxCompletionLog)) {
+                return false;
             }
         }
         {

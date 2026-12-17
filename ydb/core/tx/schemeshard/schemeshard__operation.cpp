@@ -162,6 +162,7 @@ bool TSchemeShard::ProcessOperationParts(
         } else if (response->IsConditionalAccepted()) {
             //happens on retries, we answer like AlreadyExist or StatusSuccess with error message and do nothing in operation
             operation->AddPart(part); //at ApplyOnExecute parts is erased
+            operation->ConditionalAcceptedParts.insert(part->GetId().GetSubTxId());
             context.OnComplete.DoneOperation(part->GetId()); //mark it here by self for sure
         } else if (response->IsAccepted()) {
             operation->AddPart(part);
@@ -867,6 +868,14 @@ struct TSchemeShard::TTxOperationPlanStep: public NTabletFlatExecutor::TTransact
                             context.SS->SelfId(), context.SS->SelfId(), msg.Release());
 
                 operation->Parts.at(partIdx)->HandleReply(personalEv, context);
+
+                if (AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxCompletionLog()) {
+                    if (auto* txState = Self->FindTx(opId); txState && txState->PlanStep == InvalidStepId) {
+                        txState->PlanStep = step;
+                        NIceDb::TNiceDb db(txc.DB);
+                        Self->PersistTxPlanStep(db, opId, step);
+                    }
+                }
             }
 
             OnComplete.CoordinatorAck(coordinator, step, txId);

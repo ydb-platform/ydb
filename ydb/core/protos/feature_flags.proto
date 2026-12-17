@@ -566,4 +566,5 @@ message TFeatureFlags {
     // When a NORMAL group loses one DC, expand MinLatency writes from 2+2 to 3+3
     // where possible. This leaves the initial 2+2+2 plan and the 2+2 quorum unchanged.
     optional bool Enable3Plus3RequestsForMirror3DCMinLatencyPut = 435 [default = false];
+    optional bool EnableSchemeShardTxCompletionLog = 436 [default = false];
 }

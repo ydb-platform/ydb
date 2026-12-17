@@ -251,6 +251,7 @@ void TSideEffects::ApplyOnComplete(TSchemeShard* ss, const TActorContext& ctx) {
     DoTriggerDeleteSystemShards(ss, ctx);
 
     DoFireFullBackupItemDone(ss, ctx);
+    DoNotifyTxCompletionSubscriber(ss, ctx);
 
     ResumeLongOps(ss, ctx);
 }
@@ -1080,6 +1081,14 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
     PendingFullBackupItemDone.clear();
 }
 
+void TSideEffects::DoNotifyTxCompletionSubscriber(TSchemeShard* ss, const TActorContext& ctx) {
+    if (PendingTxCompletions.empty()) {
+        return;
+    }
+    ss->NotifyTxCompletionSubscriber(PendingTxCompletions, ctx);
+    PendingTxCompletions.clear();
+}
+
 void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) {
     for (auto& txId: DoneTransactions) {
 
@@ -1144,6 +1153,7 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
             YDB_LOG_NOTICE_CTX(ctx, "Operation and all the parts is done",
                 {"operationId", TOperationId(txId, partId)},
             );
+            ss->StageTxCompletion(db, txId, partId, *operation, ctx, PendingTxCompletions);
             ss->RemoveTx(ctx, db, TOperationId(txId, partId), nullptr);
         }
 

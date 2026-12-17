@@ -91,6 +91,7 @@ RECURSE_FOR_TESTS(
     ut_truncate_table_reboots
     ut_truncate_table_simple
     ut_ttl
+    ut_tx_completion_log
     ut_user_attributes
     ut_user_attributes_reboots
     ut_vector_index_build_reboots
@@ -345,6 +346,13 @@ SRCS(
     schemeshard_subop_types.h
     schemeshard_svp_migration.cpp
     schemeshard_svp_migration.h
+    schemeshard_tx_completion_log.cpp
+    tx_completion_log.cpp
+    tx_completion_log.h
+    tx_completion_log_proto.cpp
+    tx_completion_log_proto.h
+    tx_completion_log_repository.cpp
+    tx_completion_log_repository.h
     schemeshard_system_names.cpp
     schemeshard_system_names.h
     schemeshard_sysviews_update.cpp

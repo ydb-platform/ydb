@@ -813,6 +813,8 @@ void TSchemeShard::Clear() {
 
     ShardsWithBorrowed.clear();
     ShardsWithLoaned.clear();
+    TxCompletionLog.Clear();
+    TxCompletionSubscriber.reset();
 
     for(ui32 idx = 0; idx < TabletCounters->Simple().Size(); ++idx) {
         TabletCounters->Simple()[idx].Set(0);
@@ -6097,6 +6099,7 @@ void TSchemeShard::Cleanup(const TActorContext &ctx) {
     }
     DatabaseFreezeWorkers.clear();
     DatabaseFreezeProgress.clear();
+    TxCompletionSubscriber.reset();
 }
 
 void TSchemeShard::Enqueue(STFUNC_SIG) {
@@ -6260,6 +6263,8 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
+        HFuncTraced(TEvSchemeShard::TEvSubscribeTxCompletions, Handle);
+        HFuncTraced(TEvSchemeShard::TEvAckTxCompletions, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -7275,6 +7280,12 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const 
         {"tablet", ev->Get()->TabletId},
         {"schemeshard", TabletID()},
     );
+    if (TxCompletionSubscriber
+        && TxCompletionSubscriber->PipeServerId
+        && TxCompletionSubscriber->PipeServerId == ev->Get()->ServerId)
+    {
+        TxCompletionSubscriber.reset();
+    }
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {

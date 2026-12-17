@@ -2790,6 +2790,16 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
     };
 
+    struct TxCompletionLog : Table<143> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Record : Column<2, NScheme::NTypeIds::String> {};
+        struct LastSeqNo : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct TruncatedUpToSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<SeqNo, Record, LastSeqNo, TruncatedUpToSeqNo>;
+    };
+
     using TTables = SchemaTables<
         DatabaseFreezes,
         Paths,
@@ -2930,7 +2940,8 @@ struct Schema : NIceDb::Schema {
         FullBackupItems,
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
-        TestShardSet
+        TestShardSet,
+        TxCompletionLog
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

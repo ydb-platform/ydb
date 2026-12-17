@@ -46,7 +46,8 @@ namespace NTable {
         ui64 Sieved = 0;
         ui64 Weeded = 0;
         ui64 NoKey = 0;
-        // An exact seek found the key, even if all versions were invisible or lock-only.
+        // Unlike the counters above, this describes only the last Select.
+        // An exact seek counts even if all versions were invisible or lock-only.
         bool KeyFound = false;
     };
 

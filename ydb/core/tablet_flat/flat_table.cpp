@@ -1379,6 +1379,11 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
     Y_ENSURE(ColdParts.empty(), "Cannot select with cold parts");
     Y_ENSURE(key_.size() == Scheme->Keys->Types.size());
 
+    stats.KeyFound = false;
+    if (TableObserver) [[unlikely]] {
+        TableObserver->OnPointLookup();
+    }
+
     const TCelled key(key_, *Scheme->Keys, false);
 
     const TRemap remap(*Scheme, tags);
@@ -1510,6 +1515,10 @@ TSelectRowVersionResult TTable::SelectRowVersion(
         const ITransactionObserverPtr& observer) const
 {
     Y_ENSURE(ColdParts.empty(), "Cannot select with cold parts");
+
+    if (TableObserver) [[unlikely]] {
+        TableObserver->OnPointLookup();
+    }
 
     const TRemap remap(*Scheme, { });
 

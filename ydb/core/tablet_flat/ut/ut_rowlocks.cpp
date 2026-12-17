@@ -56,10 +56,11 @@ Y_UNIT_TEST_SUITE(DBRowLocks) {
 
         auto check = [&] {
             me.ToLine().Begin();
+            // Reuse stats so the lock on key 1 must not mask the miss on key 2.
+            TSelectStats stats;
             for (ui64 key = 1; key <= 5; ++key) {
                 const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint64);
                 TRowState row;
-                TSelectStats stats;
                 UNIT_ASSERT_VALUES_EQUAL(me->Select(table, {&cell, 1}, {}, row, stats, 0, {1, 2}), EReady::Gone);
                 // Only key 2 has no physical record.
                 UNIT_ASSERT_VALUES_EQUAL(stats.KeyFound, key != 2);

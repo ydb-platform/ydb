@@ -399,11 +399,17 @@ bool HasNoResidualPredicate(const TExprNode::TPtr& prunedLambda) {
     return body.Maybe<TCoArgument>().IsValid();
 }
 
-TVector<TString> FindConsumingTopSortColumns(const IOperator* op, TExprContext& ctx, const TOpSort** consumer = nullptr) {
-    TSubstitutions copies;
-    const IOperator* current = op;
+// The physical columns of a top sort, in ORDER BY order after resolving projection aliases.
+struct TReadTopSort {
+    const TOpSort* Sort = nullptr;
+    TVector<TString> Columns;
+};
 
-    while (current && current->Parents.size() == 1) {
+TReadTopSort FindConsumingTopSort(IOperator& input, const TInfoUnitRegistry& registry) {
+    TSubstitutions copies;
+    const IOperator* current = &input;
+
+    while (current->Parents.size() == 1) {
         IOperator* parent = current->Parents.front().first;
         if (!parent) {
             return {};
@@ -429,22 +435,17 @@ TVector<TString> FindConsumingTopSortColumns(const IOperator* op, TExprContext& 
             return {};
         }
 
-        // A read in the key order or in the reverse one can return the rows of the sort.
-        if (!GetKeyReadDirection(sort->GetSortElements())) {
-            return {};
+        TVector<TString> columns;
+        columns.reserve(sort->GetSortElements().Items().size());
+        for (const auto& [id, order] : sort->GetSortElements().Items()) {
+            const auto key = Substitute(id, copies);
+            // A computed expression in a map cannot be evaluated by reading its alias from the index.
+            if (!input.GetOutputIUs().Contains(key)) {
+                return {};
+            }
+            columns.push_back(registry.Get(key).GetColumnName());
         }
-
-        TVector<TString> sortColumns;
-        const auto& sortElements = sort->GetSortElements().Items();
-        sortColumns.reserve(sortElements.size());
-        for (const auto& [id, order] : sortElements) {
-            sortColumns.push_back(TString(ctx.GetIndexAsString(Substitute(id, copies))));
-        }
-
-        if (consumer) {
-            *consumer = &*sort;
-        }
-        return sortColumns;
+        return {sort, std::move(columns)};
     }
 
     return {};
@@ -475,6 +476,30 @@ bool IsCovering(const TOpRead& read, const TKikimrTableMetadata& indexMeta, cons
 
 bool HoldsColumns(const TKikimrTableMetadata& meta, const TVector<TString>& columns) {
     return std::all_of(columns.begin(), columns.end(), [&](const TString& column) { return meta.Columns.contains(column); });
+}
+
+// As in KqpRewriteTopSortOverIndexRead, rank the index rows only when the index supplies every sort key.
+bool CanPushIndexTopSort(const TReadTopSort& top, const TKikimrTableMetadata& index) {
+    return top.Sort && CanEvaluateRowReadLimit(*top.Sort->LimitCond) && HoldsColumns(index, top.Columns);
+}
+
+TIntrusivePtr<IOperator> ApplyIndexTopSort(TIntrusivePtr<IOperator> keys, const TReadTopSort& top,
+                                          const THashMap<TString, TInfoUnitId>& indexIds) {
+    if (!top.Sort) {
+        return keys;
+    }
+    if (top.Columns.empty()) {
+        // All sort columns are fixed by a single range.
+        return MakeIntrusive<TOpLimit>(std::move(keys), top.Sort->Pos, *top.Sort->LimitCond, EOpPhase::Undefined);
+    }
+
+    // Stage propagation merges the per-task winners before lookup. Keep the outer sort since lookup can reorder rows.
+    TSortIUs order;
+    const auto& items = top.Sort->GetSortElements().Items();
+    for (size_t i = 0; i < top.Columns.size(); ++i) {
+        order.Append(indexIds.at(top.Columns[i]), items[i].second);
+    }
+    return MakeIntrusive<TOpSort>(std::move(keys), top.Sort->Pos, std::move(order), top.Sort->LimitCond);
 }
 
 // As in the old optimizer, a read of the index named by VIEW without ranges warns that it reads the whole index.
@@ -612,8 +637,8 @@ TKikimrTableMetadataPtr FindIndexInSortOrder(const TKikimrTableMetadata& mainMet
     return nonCovering;
 }
 
-TIntrusivePtr<IOperator> BuildIndexLookup(const TOpRead& read, const TKikimrTableMetadata& mainMeta, const TKikimrTableMetadata& indexMeta,
-                                         const TExprNode::TPtr& indexTable, TInfoUnitRegistry& registry, const TOpSort* top = nullptr) {
+TIntrusivePtr<IOperator> BuildIndexLookup(const TOpRead& read, const TKikimrTableMetadata& mainMeta, const TExprNode::TPtr& indexTable,
+                                         TInfoUnitRegistry& registry, const TReadTopSort& top) {
     TUnorderedIUs indexColumns;
     THashMap<TString, TInfoUnitId> ids;
     auto indexColumn = [&](const TString& name) {
@@ -630,22 +655,13 @@ TIntrusivePtr<IOperator> BuildIndexLookup(const TOpRead& read, const TKikimrTabl
         lookupKeys.Append(indexColumn(column), column);
     }
 
-    TSortIUs indexOrder;
-    if (top) {
-        // The sort matches the index key prefix. Columns after the full unique key cannot break any ties.
-        const auto& order = top->GetSortElements().Items();
-        const auto prefix = std::min(order.size(), indexMeta.KeyColumnNames.size());
-        for (size_t i = 0; i < prefix; ++i) {
-            indexOrder.Append(indexColumn(indexMeta.KeyColumnNames[i]), order[i].second);
-        }
+    for (const auto& column : top.Columns) {
+        indexColumn(column);
     }
 
     TIntrusivePtr<IOperator> keys = MakeIntrusive<TOpRead>(read.Alias, std::move(indexColumns), NYql::EStorageType::RowStorage, indexTable,
                                                            nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read.Props, read.Pos);
-    if (top) {
-        // This is a global top-N. The sorted-read rules also bound each shard and merge their outputs.
-        keys = MakeIntrusive<TOpSort>(std::move(keys), top->Pos, std::move(indexOrder), top->LimitCond);
-    }
+    keys = ApplyIndexTopSort(std::move(keys), top, ids);
     return MakeIntrusive<TOpTableLookup>(std::move(keys), read.Pos, read.GetTable(), read.GetColumns(), std::move(lookupKeys));
 }
 
@@ -712,9 +728,11 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         Y_ENSURE(forcedIndexMeta && FindTable(kqpCtx, forcedIndexMeta->Name), "No metadata of the index " << read->ForceIndex);
     }
     const auto mainKeyColumns = ResolveExposedKeyColumns(extractorNames, mainMeta.KeyColumnNames);
-    const TOpSort* consumingTopSort = nullptr;
-    const auto sortColumns = read->GetTableStorageType() == NYql::EStorageType::RowStorage
-        ? FindConsumingTopSortColumns(input.get(), ctx, &consumingTopSort) : TVector<TString>();
+    auto top = read->GetTableStorageType() == NYql::EStorageType::RowStorage
+        ? FindConsumingTopSort(*input, props.InfoUnitRegistry) : TReadTopSort{};
+    // Only a uniform direction can benefit from reading the index in key order.
+    const auto sortColumns = top.Sort && GetKeyReadDirection(top.Sort->GetSortElements())
+        ? ResolveExposedKeyColumns(extractorNames, top.Columns) : TVector<TString>();
 
     // Cost-based selection matches the candidates on the normalized predicate and builds the ranges of the chosen one only.
     // Rule-based selection scores the ranges the extractor builds for every candidate.
@@ -974,17 +992,19 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             }
         }
 
-        // Match the index order after the fixed prefix. For WHERE a = 1 ORDER BY a, b only b is needed for the merge.
-        std::optional<TConstArrayRef<TString>> indexSort;
-        if (consumingTopSort && rangeInfo && rangeInfo->ExpectedMaxRanges && *rangeInfo->ExpectedMaxRanges == 1
-            && lookupConjuncts.empty() && CanEvaluateRowReadLimit(*consumingTopSort->LimitCond)) {
-            const size_t prefix = rangeInfo->PointPrefixLen;
-            if (const auto count = MatchSortToKey(sortColumns, winner.KeyColumns, prefix)) {
-                indexSort = MakeConstArrayRef(lookupIndexMeta->KeyColumnNames).Slice(prefix, *count);
-                extraIndexColumns.insert(extraIndexColumns.end(), indexSort->begin(), indexSort->end());
-                YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Bounding the read of index " << lookupIndexMeta->Name
-                                             << " by the top sort before the lookup";
+        if (!lookupConjuncts.empty() || !CanPushIndexTopSort(top, *lookupIndexMeta)) {
+            top = {};
+        } else {
+            // A single range can fix leading keys. In that case the varying suffix suffices for the merge.
+            // For other orders, sort all qualifying index entries before fetching the payload.
+            if (rangeInfo && rangeInfo->ExpectedMaxRanges && *rangeInfo->ExpectedMaxRanges == 1) {
+                const size_t prefix = rangeInfo->PointPrefixLen;
+                if (const auto count = MatchSortToKey(sortColumns, winner.KeyColumns, prefix)) {
+                    const auto& keys = lookupIndexMeta->KeyColumnNames;
+                    top.Columns.assign(keys.begin() + prefix, keys.begin() + prefix + *count);
+                }
             }
+            extraIndexColumns.insert(extraIndexColumns.end(), top.Columns.begin(), top.Columns.end());
         }
 
         auto lookupReadColumns = BuildIndexReadColumns(mainMeta.KeyColumnNames, extraIndexColumns);
@@ -1012,20 +1032,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             indexFilter = MakeIntrusive<TOpFilter>(std::move(indexFilter), filter->Pos, filter->Props, indexPredicate, partiallyPushedDown);
         }
 
-        if (indexSort && indexSort->empty()) {
-            // All sort columns are fixed. Any qualifying rows satisfy the requested order.
-            indexFilter = MakeIntrusive<TOpLimit>(std::move(indexFilter), consumingTopSort->Pos, *consumingTopSort->LimitCond,
-                                                  EOpPhase::Undefined);
-        } else if (indexSort) {
-            // FindConsumingTopSortColumns requires a single direction. Keep the outer sort since the lookup can reorder rows.
-            const auto& order = consumingTopSort->GetSortElements().Items().front().second;
-            TSortIUs indexOrder;
-            for (const auto& column : *indexSort) {
-                indexOrder.Append(indexIds.at(column), order);
-            }
-            indexFilter = MakeIntrusive<TOpSort>(std::move(indexFilter), consumingTopSort->Pos, std::move(indexOrder),
-                                                 consumingTopSort->LimitCond);
-        }
+        indexFilter = ApplyIndexTopSort(std::move(indexFilter), top, indexIds);
 
         TOpTableLookup::TLookupKeys lookupKeys;
         for (const auto& pk : mainMeta.KeyColumnNames) {
@@ -1216,10 +1223,13 @@ TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const T
         source = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), NYql::EStorageType::RowStorage, indexTable,
                                         nullptr, nullptr, std::nullopt, std::nullopt, ESortDir::None, read->Props, read->Pos);
     } else {
-        if (!sort->LimitCond->GetInputIUs(true, true).Empty()) {
+        TReadTopSort top{sort.Get(), std::move(sortColumns)};
+        if (!CanPushIndexTopSort(top, *index)) {
             return input;
         }
-        source = BuildIndexLookup(*read, *mainMeta, *index, indexTable, props.InfoUnitRegistry, sort.Get());
+        // Columns after the full unique key cannot break any ties.
+        top.Columns.resize(std::min(top.Columns.size(), index->KeyColumnNames.size()));
+        source = BuildIndexLookup(*read, *mainMeta, indexTable, props.InfoUnitRegistry, top);
         // The lookup can reorder the winners. Keep the outer ordering. The inner top already applied the count.
         outerLimit.reset();
     }
@@ -1261,7 +1271,11 @@ TIntrusivePtr<IOperator> TExpandViewIndexReadRule::SimpleMatchAndApply(const TIn
                                       read->RequireSortedRead);
     }
 
-    return BuildIndexLookup(*read, *mainMeta, *indexMeta, indexTable, props.InfoUnitRegistry);
+    auto top = FindConsumingTopSort(*read, props.InfoUnitRegistry);
+    if (!CanPushIndexTopSort(top, *indexMeta)) {
+        top = {};
+    }
+    return BuildIndexLookup(*read, *mainMeta, indexTable, props.InfoUnitRegistry, top);
 }
 
 bool TPushLimitThroughIndexLookupRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {

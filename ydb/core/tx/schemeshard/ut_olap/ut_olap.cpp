@@ -5293,6 +5293,48 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_max"), {NLs::PathNotExist});
     }
 
+    Y_UNIT_TEST_TWIN(DropLocalIndexWithoutSchemeObject, IsMinMax) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "key" Type: "Uint64" NotNull: true }
+                Columns { Name: "value" Type: "Int64" }
+                KeyColumnNames: "key"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto addIndexRequest = IsMinMax
+            ? AlterUpsertMinMaxIndex("Table", "value_idx", "value")
+            : AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.01);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", addIndexRequest);
+        env.TestWaitNotification(runtime, txId);
+
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table"), {NLs::ChildrenCount(0), NLs::ColumnTableIndexesCount(1)});
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { DropIndexes: "value_idx" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { DropColumns { Name: "value" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto description = DescribePrivatePath(runtime, "/MyRoot/Table");
+        TestDescribeResult(description, {NLs::ChildrenCount(0), NLs::ColumnTableIndexesCount(0)});
+        UNIT_ASSERT(!ColumnTableHasColumn(description, "value"));
+    }
+
     Y_UNIT_TEST(AlterOwnerAfterReadOnlyCopy) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

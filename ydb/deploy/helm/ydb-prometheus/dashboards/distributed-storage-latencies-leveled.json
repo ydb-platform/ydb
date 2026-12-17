@@ -3066,14 +3066,14 @@
           "type": "prometheus",
           "uid": "${ds}"
         },
-        "definition": "label_values({__name__=~\"vdisks_(VDiskCount|LatencyMs_bucket)\", le=~\"([+]Inf)?\"}, job)",
+        "definition": "label_values(vdisks_VDiskCount, job)",
         "description": "Regular VDisk scrape job for the storage cluster",
         "includeAll": false,
         "label": "VDisk job",
         "name": "vdiskJob",
         "options": [],
         "query": {
-          "query": "label_values({__name__=~\"vdisks_(VDiskCount|LatencyMs_bucket)\", le=~\"([+]Inf)?\"}, job)",
+          "query": "label_values(vdisks_VDiskCount, job)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
@@ -3086,14 +3086,14 @@
           "type": "prometheus",
           "uid": "${ds}"
         },
-        "definition": "label_values({job=\"$vdiskJob\", __name__=~\"vdisks_(VDiskCount|LatencyMs_bucket)\", le=~\"([+]Inf)?\"}, storagePool)",
+        "definition": "label_values(vdisks_VDiskCount{job=\"$vdiskJob\"}, storagePool)",
         "description": "Storage pool for the selected VDisk job",
         "includeAll": false,
         "label": "VDisk pool",
         "name": "storagePool",
         "options": [],
         "query": {
-          "query": "label_values({job=\"$vdiskJob\", __name__=~\"vdisks_(VDiskCount|LatencyMs_bucket)\", le=~\"([+]Inf)?\"}, storagePool)",
+          "query": "label_values(vdisks_VDiskCount{job=\"$vdiskJob\"}, storagePool)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,

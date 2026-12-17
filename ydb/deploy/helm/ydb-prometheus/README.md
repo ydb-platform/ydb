@@ -21,12 +21,6 @@ pool. Update saved links that used
 `var-storagePool=pool-b` for both sets of panels to include
 `var-storagePool=pool-b&var-dsProxyPool=pool-b`.
 
-The bundled Grafana 9.3.1 data source uses the Prometheus series API for
-filtered dropdowns. On large clusters this can transfer many series per
-refresh. If you manage the data source separately, set `jsonData.prometheusType`
-and `jsonData.prometheusVersion` to match your backend. For Prometheus 2.24
-or later, Grafana can then request distinct label values instead.
-
 The default `vdisks` scrape covers foreground latency. On upgraded nodes,
 `vdisks_extended` supplies PutAsyncBlob, GetDiscover and GetAsync latency
 regardless of `ExtendedVDiskCounters`. Detailed counters such as

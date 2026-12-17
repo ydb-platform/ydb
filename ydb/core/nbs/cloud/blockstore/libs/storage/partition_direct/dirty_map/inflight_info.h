@@ -119,13 +119,9 @@ public:
         // Read from any confirmed PBuffer.
         PBufferFlushing,
 
-        // Data flushed to DDisk.
+        // Data flushed to DDisk. Erase progress is in the erase masks.
         // Read from DDisk.
         PBufferFlushed,
-
-        // The data is now being erasing from the PBuffers.
-        // Read from DDisk.
-        PBufferErasing,
 
         // Erased from the PBuffers or covered by the restore barrier.
         // Read from DDisk.
@@ -151,7 +147,8 @@ public:
     // written state once a quorum of PBuffers confirmed it.
     void OnWritten(TWriteHostsState hosts);
 
-    // Records the answers that came after the client reply.
+    // Takes write responses that came after the client reply. A host with a
+    // belated success becomes confirmed and is erased by lsn.
     void OnBelatedWrite(TWriteHostsState hosts);
 
     [[nodiscard]] EState GetState() const;
@@ -174,12 +171,19 @@ public:
     void RequestErase(THostIndex host);
     void ConfirmErase(THostIndex host);
     void EraseFailed(THostIndex host);
-    // Enabled hosts with all writes answered and no erase in flight or done.
+    // Hosts to send an erase by lsn to: the write is confirmed, the host is
+    // enabled, no erase is sent or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
+    // Enabled hosts whose copy is erased by lsn: it is there and no write
+    // failed.
+    [[nodiscard]] THostMask GetHostsErasedByLsn() const;
+    // The other requested hosts: they are left to the restore barrier.
+    [[nodiscard]] THostMask GetHostsErasedByBarrier() const;
     [[nodiscard]] bool IsDataOnlyInPBuffers() const;
     [[nodiscard]] bool CanBeCoveredByRestoreBarrier() const;
-    // Marks the record erased once the persisted restore barrier covers it.
-    void MarkCoveredByRestoreBarrier();
+    // Marks the record erased if the persisted restore barrier covers it.
+    // Returns whether it did.
+    [[nodiscard]] bool TryCoverByRestoreBarrier(TPBufferKey restoreBarrier);
 
     // Update state according to the changed configuration.
     void UpdateHosts(THostMask added, THostMask removed, THostMask disabled);
@@ -213,11 +217,14 @@ private:
     void MaybeAdvanceToFlushed();
     void MaybeAdvanceToErased();
     void MaybeQueryErase();
-    [[nodiscard]] bool AllPBuffersErased() const;
+    // Copies are not needed and not all erased yet. Checks only the state.
+    [[nodiscard]] bool IsErasePhase() const;
+    // Every requested host confirmed an erase by lsn.
+    [[nodiscard]] bool AllPBuffersErasedByLsn() const;
 
     [[nodiscard]] TPBufferKey GetPBufferKey() const;
 
-    // EState has 7 values, so 3 bits are enough to store it. The rest of the
+    // EState has 6 values, so 3 bits are enough to store it. The rest of the
     // ui32 word is given to PBuffersLockCount to maximize its capacity.
     static constexpr ui32 StateBits = 3;
     static_assert(

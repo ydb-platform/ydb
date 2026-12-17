@@ -56,6 +56,7 @@ namespace NKikimr {
         std::vector<TDiskPart> DeletedHugeBlobs;
         NMatrix::TVectorType PartsMask; // mask of all present parts
         std::vector<TDiskPart> SavedHugeBlobs; // after Finish(), a location for each part of a huge output, none otherwise
+        bool HasSstHugeBlobs = false;
         bool Finished = false;
         std::vector<ui32> SlotsToAllocate;
         TCollectTask CollectTask;
@@ -81,6 +82,7 @@ namespace NKikimr {
             DeletedHugeBlobs.clear();
             PartsMask.Clear();
             SavedHugeBlobs.clear();
+            HasSstHugeBlobs = false;
             Finished = false;
             SlotsToAllocate.clear();
             CollectTask.Clear();
@@ -138,6 +140,7 @@ namespace NKikimr {
                         PartsMask.Set(partIdx);
                     }
                 } else {
+                    HasSstHugeBlobs |= std::holds_alternative<const TDiskPart*>(dataOrOutbound);
                     AddHugeBlob(extr.Begin, extr.End, parts, circaLsn);
                 }
             }
@@ -379,7 +382,10 @@ namespace NKikimr {
         }
 
         void CheckExternalData(const TMemRecLogoBlob& memRec, const TDiskPart *outbound, ui64 lsn) {
-            if (memRec.GetType() != TBlobType::HugeBlob && memRec.GetType() != TBlobType::ManyHugeBlobs) {
+            // Only a level compaction can rely on another SST surviving the job. A Fresh flush
+            // can run concurrently with a level compaction replacing that SST.
+            const bool inplaced = memRec.GetType() == TBlobType::DiskBlob;
+            if (memRec.GetType() == TBlobType::MemBlob || (inplaced && (!HasSstHugeBlobs || !memRec.DataSize()))) {
                 return;
             }
 
@@ -387,25 +393,30 @@ namespace NKikimr {
             memRec.GetDiskData(&extr, outbound);
 
             const NMatrix::TVectorType parts = memRec.GetLocalParts(GType);
-            Y_DEBUG_ABORT_UNLESS(parts.CountBits() == extr.End - extr.Begin);
+            Y_DEBUG_ABORT_UNLESS((inplaced ? 1 : parts.CountBits()) == extr.End - extr.Begin);
 
             const TDiskPart *location = extr.Begin;
             for (ui8 partIdx : parts) {
                 Y_DEBUG_ABORT_UNLESS(partIdx < Parts.size());
-                const TDiskPart& extPart = *location++;
+                const TDiskPart& extPart = inplaced ? extr.SwearOne() : *location++;
                 if (!PartsMask.Get(partIdx)) {
                     continue; // we don't have such part in current slice
                 } else if (extPart.Empty()) {
                     continue; // metadata part
                 }
                 TPart& part = Parts[partIdx];
+                // The whole-index pass includes our inputs. If one supplies this part inline,
+                // Finish must keep a copy in the output.
+                if (inplaced && !part.SmallBlobPart.Empty()) {
+                    continue;
+                }
                 if (!part.HugeBlob.Empty() && part.HugeBlobCircaLsn < lsn) {
                     DeletedHugeBlobs.push_back(part.HugeBlob);
                     part = {};
                     PartsMask.Clear(partIdx);
                 }
             }
-            Y_DEBUG_ABORT_UNLESS(location == extr.End);
+            Y_DEBUG_ABORT_UNLESS(inplaced || location == extr.End);
         }
 
     };

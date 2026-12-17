@@ -6,6 +6,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
+
 #include <memory>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
@@ -158,6 +160,57 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
             fixture.Complete(TStatus::INCORRECT_REQUEST, status);
             UNIT_ASSERT(fixture.Future.GetValue().GetStatus() == status);
         }
+    }
+
+    Y_UNIT_TEST(FailsConnectWhenNodeDisconnects)
+    {
+        TRegistrationFixture fixture;
+        fixture.Runtime.Send(
+            new IEventHandle(
+                fixture.Transport,
+                fixture.Peer,
+                new TEvInterconnect::TEvNodeDisconnected(1)),
+            1);
+        fixture.Runtime.Sim([&] { return !fixture.Future.HasValue(); });
+        UNIT_ASSERT(fixture.Future.GetValue().GetStatus() == TStatus::ERROR);
+        UNIT_ASSERT(!fixture.DisconnectFuture.HasValue());
+    }
+
+    Y_UNIT_TEST(FailsDDiskConnectWhenNodeDisconnects)
+    {
+        TTestActorSystem runtime{1};
+        runtime.Start();
+        Y_DEFER
+        {
+            runtime.Stop();
+        };
+        const auto peer = runtime.AllocateEdgeActor(1, __FILE__, __LINE__);
+        const auto service = MakeBlobStorageDDiskId(1, 1, 1);
+        runtime.RegisterService(service, peer);
+        const auto transport =
+            runtime.Register(new TICStorageTransportActor({}, 7, true), 1);
+
+        auto request = std::make_unique<TEvTransportPrivate::TEvConnect>(
+            service,
+            NDDisk::TQueryCredentials::ToDDisk(42, 3, 1, std::nullopt, 7));
+        auto connectFuture = request->ConnectPromise.GetFuture();
+        auto disconnectFuture = request->DisconnectPromise.GetFuture();
+        runtime.Send(new IEventHandle(transport, peer, request.release()), 1);
+
+        // The DDisk gets the connect and does not answer it.
+        auto connect =
+            runtime.WaitForEdgeActorEvent<NDDisk::TEvConnect>(peer, false);
+        Y_UNUSED(connect);
+
+        runtime.Send(
+            new IEventHandle(
+                transport,
+                peer,
+                new TEvInterconnect::TEvNodeDisconnected(1)),
+            1);
+        runtime.Sim([&] { return !connectFuture.HasValue(); });
+        UNIT_ASSERT(connectFuture.GetValue().GetStatus() == TStatus::ERROR);
+        UNIT_ASSERT(!disconnectFuture.HasValue());
     }
 
     Y_UNIT_TEST(PropagatesRegistrationFailure)

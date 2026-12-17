@@ -50,15 +50,18 @@ namespace NWriter {
             const auto none = NTable::NPage::ECache::None;
             const auto regular = NTable::NPage::ECacheMode::Regular;
 
-            bool V2OnlyMode = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
+            const bool v2Only = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
             Blocks.resize(Groups.size() + 1);
             for (size_t group : xrange(Groups.size())) {
-                Blocks[group].Reset(new TBlocks(this, Groups[group].Channel, Groups[group].Cache,
-                                                Groups[group].CacheMode, Groups[group].MaxBlobSize,
-                                                conf.StickyFlatIndex, false, V2OnlyMode));
+                const auto channel = Groups[group].Channel;
+                Blocks[group].Reset(new TBlocks(
+                    this, channel, conf.PageTableChannel.value_or(channel), Groups[group].Cache, Groups[group].CacheMode,
+                    Groups[group].MaxBlobSize, conf.StickyFlatIndex, /* isOuter */ false, v2Only));
             }
             // Outer Blob Collection is still page-index addressing in V2
-            Blocks[Groups.size()].Reset(new TBlocks(this, conf.OuterChannel, none, regular, Groups[0].MaxBlobSize, conf.StickyFlatIndex, true));
+            Blocks[Groups.size()].Reset(new TBlocks(
+                this, conf.OuterChannel, conf.PageTableChannel.value_or(conf.OuterChannel), none, regular,
+                Groups[0].MaxBlobSize, conf.StickyFlatIndex, /* isOuter */ true, v2Only));
 
             Growth = new NTable::TScreen::TCook;
         }
@@ -81,7 +84,7 @@ namespace NWriter {
 
         NPageCollection::TLargeGlobId WriteExtra(TArrayRef<const char> body)
         {
-            return Put(/* data cookieRange */ 1, ExtraChannel, body, Groups[0].MaxBlobSize);
+            return Put(RawCookieRange, ExtraChannel, body, Groups[0].MaxBlobSize);
         }
 
     private:
@@ -140,9 +143,9 @@ namespace NWriter {
 
         NPageCollection::TCookieAllocator& CookieRange(ui32 cookieRange) override
         {
-            Y_ENSURE(cookieRange == 0 || cookieRange == 1, "Invalid cookieRange requested");
+            Y_ENSURE(cookieRange == PackCookieRange || cookieRange == RawCookieRange, "Invalid cookieRange requested");
 
-            return cookieRange == 0 ? BanksPtr->Meta : BanksPtr->Data;
+            return cookieRange == PackCookieRange ? BanksPtr->Meta : BanksPtr->Data;
         }
 
         void Put(NPageCollection::TGlob&& glob) override

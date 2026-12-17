@@ -1572,14 +1572,14 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, NTable::TPar
     const auto& tableScheme = dbScheme.Tables.at(tableId);
 
     if (tableScheme.ColdBorrow && !partSwitch.FollowerUpdateStep) {
-        const auto label = pc.PageCollectionComponents.at(0).LargeGlobId.Lead;
+        const auto label = pc.PageCollectionComponents.at(0).Id.Label();
         if (label.TabletID() != TabletId()) {
-            TVector<NPageCollection::TLargeGlobId> largeGlobIds(Reserve(pc.PageCollectionComponents.size()));
+            TVector<NPageCollection::TPageCollectionId> pageCollections(Reserve(pc.PageCollectionComponents.size()));
             for (const auto& c : pc.PageCollectionComponents) {
-                largeGlobIds.push_back(c.LargeGlobId);
+                pageCollections.push_back(c.Id);
             }
             TIntrusiveConstPtr<NTable::TColdPart> part = new NTable::TColdPartStore(
-                std::move(largeGlobIds),
+                std::move(pageCollections),
                 std::move(pc.Legacy),
                 std::move(pc.Opaque),
                 pc.GetEpoch());
@@ -2098,7 +2098,8 @@ TExecutor::TLeaseCommit* TExecutor::AddLeaseConfirm() {
     TLeaseCommit* lease = &LeaseCommits.emplace_back(0, ts, ts + LeaseDuration, ++LeaseCommitsCounter);
     lease->ByEndIterator = LeaseCommitsByEnd.emplace(lease->LeaseEnd, lease);
 
-    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation()), 0, lease->Cookie);
+    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation(), LeaseDuration), 0,
+        lease->Cookie);
 
     return lease;
 }
@@ -3038,7 +3039,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
             Y_ENSURE(loaned->PartComponents.PageCollectionComponents, "Loaned PartComponents without any page collections");
 
             BorrowLogic->LoanBundle(
-                loaned->PartComponents.PageCollectionComponents.front().LargeGlobId.Lead, *loaned, commit);
+                loaned->PartComponents.PageCollectionComponents.front().Id.Label(), *loaned, commit);
 
             {
                 NKikimrExecutorFlat::TTablePartSwitch proto;

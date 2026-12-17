@@ -129,6 +129,7 @@ private:
     std::vector<TString> RedactionTokens(const std::shared_ptr<TTokenVersion>& first) const;
     TMaybe<TString> File;
     mutable std::mutex Mutex;
+    ui64 ReloadGeneration = 0;
     std::shared_ptr<TTokenVersion> Current;
     mutable std::map<const TTokenVersion*, std::weak_ptr<TTokenVersion>> Active;
     TTokenLoader Loader;

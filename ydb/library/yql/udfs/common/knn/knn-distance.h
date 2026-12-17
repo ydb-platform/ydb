@@ -33,20 +33,6 @@ namespace {
         return {reinterpret_cast<const TTo*>(buf), count};
     }
 
-    struct TBitArray {
-        const ui64* data = nullptr;
-        ui64 bitLen = 0;
-    };
-
-    inline TBitArray GetBitArray(const TStringBuf& str) {
-        if (Y_UNLIKELY(str.Size() < 2)) {
-            return {};
-        }
-        const char* buf = str.Data();
-        const ui64 len = 8 * (str.Size() - HeaderLen - 1) - static_cast<ui8>(buf[str.Size() - HeaderLen - 1]);
-        return {reinterpret_cast<const ui64*>(buf), len};
-    }
-
 } // namespace
 
 template <typename TRes = float>
@@ -128,10 +114,14 @@ private:
     }
 
     template <typename Func>
-    static auto BitVectorFunc(const TStringBuf& str1, const TStringBuf& str2, Func&& func) {
-        auto [v1, bitLen1] = GetBitArray(str1);
-        auto [v2, bitLen2] = GetBitArray(str2);
-        return VectorFuncImpl(v1, v2, bitLen1, bitLen2, std::forward<Func>(func));
+    static TDistanceResult BitVectorFunc(const TStringBuf& str1, const TStringBuf& str2, Func&& func) {
+        size_t count1 = 0, count2 = 0;
+        if (!NKnnVectorSerialization::TryGetBitElementCount(str1, count1)
+                || !NKnnVectorSerialization::TryGetBitElementCount(str2, count2)) {
+            return {};
+        }
+        return VectorFuncImpl(reinterpret_cast<const ui64*>(str1.data()), reinterpret_cast<const ui64*>(str2.data()),
+            count1, count2, std::forward<Func>(func));
     }
 
 public:

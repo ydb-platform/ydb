@@ -194,7 +194,7 @@ public:
     TKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
         const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
         const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry,
-        TActorSystem* actorSystem, bool usePessimisticLocks = false)
+        TActorSystem* actorSystem, bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {})
         : Gateway(gateway)
         , Cluster(cluster)
         , TypesCtx(*typesCtx)
@@ -211,6 +211,7 @@ public:
             Config))
         , ActorSystem(actorSystem)
     {
+        OptimizeCtx->OptimizerInput = std::move(optimizerInput);
         if (!Config->GetEnableCompilerOptimizations()) {
             CreateGraphTransformer(typesCtx, sessionCtx, funcRegistry);
             return;
@@ -228,7 +229,7 @@ public:
         YQL_ENSURE(TransformCtx->QueryCtx->Type == EKikimrQueryType::Dml);
         YQL_ENSURE(TMaybeNode<TKiDataQueryBlocks>(query));
 
-        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx);
+        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
 
         return PrepareQueryInternal(cluster, TKiDataQueryBlocks(query), ctx, settings);
     }
@@ -269,7 +270,7 @@ public:
         YQL_ENSURE(IsIn({EKikimrQueryType::Query, EKikimrQueryType::Script}, TransformCtx->QueryCtx->Type));
         YQL_ENSURE(TMaybeNode<TKiDataQueryBlocks>(query));
 
-        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx);
+        YQL_CLOG(DEBUG, CoreDq) << "Before any rewrites: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
 
         const auto dataQueryBlocks = TKiDataQueryBlocks(query);
 
@@ -393,8 +394,8 @@ private:
         }
 
         TExprNode::TPtr query = kqlQueryBlocks->Ptr();
-        YQL_CLOG(DEBUG, ProviderKqp) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx);
-        YQL_CLOG(DEBUG, CoreDq) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx);
+        YQL_CLOG(DEBUG, ProviderKqp) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
+        YQL_CLOG(DEBUG, CoreDq) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx, Config->GetEnableCompilerOptimizations());
 
 
         TransformCtx->Reset();
@@ -493,7 +494,9 @@ private:
                 .AddTypeAnnotationTransformer()
                 .AddPostTypeAnnotation()
                 .Add(CreateKqpBuildPhysicalQueryTransformer(OptimizeCtx, BuildQueryCtx), "BuildPhysicalQuery")
-                .Add(CreateKqpTxsHashFuncPropagateTransformer(*typesCtx, Config), "HashFuncPropagate")
+                .Add(CreateKqpTxsHashFuncPropagateTransformer(Config), "HashFuncPropagate")
+                .AddTypeAnnotationTransformer()
+                .AddPostTypeAnnotation()
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
                 .Build(false);
 
@@ -668,9 +671,9 @@ private:
 TIntrusivePtr<IKqpRunner> CreateKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
     const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
     const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry, TActorSystem* actorSystem,
-    bool usePessimisticLocks)
+    bool usePessimisticLocks, TOptimizerInput optimizerInput)
 {
-    return new TKqpRunner(gateway, cluster, typesCtx, sessionCtx, transformCtx, funcRegistry, actorSystem, usePessimisticLocks);
+    return new TKqpRunner(gateway, cluster, typesCtx, sessionCtx, transformCtx, funcRegistry, actorSystem, usePessimisticLocks, std::move(optimizerInput));
 }
 
 } // namespace NKikimr::NKqp

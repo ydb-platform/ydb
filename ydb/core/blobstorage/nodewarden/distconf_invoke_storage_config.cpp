@@ -403,6 +403,9 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
+        if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
+            throw TExRace() << "Configuration changed while confirming the repeated Replace";
+        }
 
         IsDryRun = request.GetDryRun();
 
@@ -422,6 +425,13 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Switching dedicated storage section mode without providing any new config";
             } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
+                if (Self->UsesConfigBallot(*Self->StorageConfig)) {
+                    if (CommitQuorumConfirmed) {
+                        return FinishConfigChange();
+                    }
+                    ConfigAwaitingCommit = Self->StorageConfig;
+                    return PrepareConfigBallot();
+                }
                 return StartCommitConfirmation();
             } else { // finish this request prematurely: no configs are actually changed
                 return Finish(TResult::OK, std::nullopt);
@@ -432,6 +442,7 @@ namespace NKikimr::NStorage {
         TString state;
         NKikimrBlobStorage::TStorageConfig config(*Self->StorageConfig);
         bool pileListChanged = false;
+        ui32 levelBeforeLocalLeases = 0;
 
         try {
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
@@ -526,7 +537,7 @@ namespace NKikimr::NStorage {
                 const auto currentBridgeConfig = GetMergedBridgeConfig(currentMain,
                     Self->StorageConfigYaml ? &currentStorage : nullptr, true);
                 if (auto error = UpdatePileRegistry(bridgeConfig, &config, Self->Cfg->BridgeConfig.get(),
-                        Self->MainConfigYaml ? &currentBridgeConfig : nullptr, &pileListChanged)) {
+                        Self->MainConfigYaml ? &currentBridgeConfig : nullptr, &pileListChanged, &levelBeforeLocalLeases)) {
                     throw TExError() << *error;
                 }
             }
@@ -561,8 +572,9 @@ namespace NKikimr::NStorage {
             }
         };
 
+        const ui32 currentFeatureLevel = GetRequiredBridgeFeatureLevel(*Self->StorageConfig);
         const ui32 requiredFeatureLevel = GetRequiredBridgeFeatureLevel(ProposedStorageConfig);
-        if (pileListChanged || requiredFeatureLevel > GetRequiredBridgeFeatureLevel(*Self->StorageConfig)) {
+        if (pileListChanged || levelBeforeLocalLeases > currentFeatureLevel) {
             // every node connected to the cluster must take pile ids from pile registry; static nodes being removed
             // from the config, as well as the nodes of piles not allowing connections (INACTIVE and DISCONNECTED ones),
             // don't take part in the cluster; the ones of lower feature level are refused when their pile is back
@@ -590,6 +602,10 @@ namespace NKikimr::NStorage {
             RequireBridgeCapability(Max<ui32>(BridgeFeatureLevelPileOps, requiredFeatureLevel),
                 std::move(requiredNodeIds), std::move(ignoredNodeIds),
                 std::move(proceed));
+        } else if (requiredFeatureLevel > currentFeatureLevel) {
+            // Only local leases raised the required level. As in ConvertToBridge, check all connected nodes.
+            // Returning nodes catch up through config exchange or are refused until upgraded.
+            RequireBridgeCapability(requiredFeatureLevel, {}, {}, std::move(proceed));
         } else {
             proceed();
         }
@@ -899,15 +915,19 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
-    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
-        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
+    void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
+        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+            // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
+            throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
+        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
+                ControllerOp == EControllerOp::OTHER) {
             throw TExRace() << "Config validation interrupted by bridge failover";
         }
     }
 
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
-        YieldIfValidatingReplace();
+        HandleFailoverQueued();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),

@@ -2847,7 +2847,8 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
-                runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
+                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return true;
             } else if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvRead::EventType) {
                 if (captureEvRead) {

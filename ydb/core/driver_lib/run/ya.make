@@ -20,7 +20,6 @@ SRCS(
     main.h
     run.cpp
     run.h
-    service_initializer.cpp
     service_initializer.h
 )
 
@@ -61,9 +60,13 @@ PEERDIR(
     ydb/core/driver_lib/cli_utils
     ydb/core/driver_lib/federated_query
     ydb/core/driver_lib/federated_query/grpc
+    ydb/core/driver_lib/federated_query/init
+    ydb/core/driver_lib/kqp/init
+    ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
+    ydb/core/driver_lib/workload_manager/init
     ydb/core/formats
-    ydb/core/fq/libs/init
+    ydb/core/fq/libs/config/protos
     ydb/core/fq/libs/logs
     ydb/core/graph/service
     ydb/core/graph/shard
@@ -76,14 +79,11 @@ PEERDIR(
     ydb/core/kesus/proxy
     ydb/core/kesus/tablet
     ydb/core/keyvalue
-    ydb/core/kqp
     ydb/core/kqp/common/dynamic_function_registry
     ydb/core/kqp/common/shutdown
+    ydb/core/kqp/common/simple
     ydb/core/kqp/common/warmup
-    ydb/core/kqp/federated_query/actors
-    ydb/core/kqp/rm_service
     ydb/core/kqp/runtime
-    ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/script_executions/finalization
     ydb/core/load_test
     ydb/core/log_backend
@@ -102,7 +102,6 @@ PEERDIR(
     ydb/core/persqueue/deferred_publish
     ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
-    ydb/core/public_http
     ydb/core/quoter
     ydb/core/retro_tracing_impl/distributed_collector
     ydb/core/retro_tracing_impl/spans
@@ -172,7 +171,6 @@ PEERDIR(
     ydb/library/slide_limiter/service
     ydb/library/slide_limiter/usage
     ydb/library/yql/providers/pq/cm_client
-    ydb/library/yql/providers/s3/actors
     ydb/public/lib/base
     ydb/public/lib/deprecated/client
     ydb/public/sdk/cpp/src/library/grpc/client
@@ -198,18 +196,14 @@ PEERDIR(
     ydb/services/persqueue_v1
     ydb/services/rate_limiter
     ydb/services/replication
-    ydb/services/scheme_secret
     ydb/services/tablet
     ydb/services/test_shard
     ydb/services/udf_store
     ydb/services/udf_store/compile_controller
     ydb/services/view
-    ydb/services/workload_manager/service
     ydb/services/ydb
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
-    yt/yql/providers/yt/comp_nodes/dq/llvm16
-    yt/yql/providers/yt/comp_nodes/llvm16
 )
 
 DEFAULT(YDB_EMBEDDED_NBS_ENABLED yes)

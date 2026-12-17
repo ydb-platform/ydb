@@ -205,11 +205,11 @@ struct TTypeTag {
 struct TTypeMember;
 // This recursive syntax also represents types not yet accepted by scalar
 // lowering. OptionalDepth preserves repeated suffixes; Parameters retain
-// Decimal arguments as text until the existing YQL type rules validate them.
+// Decimal arguments as expressions until binding and YQL type validation.
 struct TTypeSyntax {
     TIdentifier Name;
     TVector<TTypeSyntax> Arguments;
-    TVector<TString> Parameters; // For example, Decimal precision and scale.
+    TVector<TExpressionPtr> Parameters; // Decimal integer literals or lexical references.
     ui32 OptionalDepth = 0;
     bool Binding = false; // Name contains a '$'-prefixed type reference.
     TVector<TTypeMember> Members; // Struct and Variant fields.

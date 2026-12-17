@@ -28,6 +28,20 @@ void InitTable(NYql::TKikimrTableDescription& table, NYql::TExprContext& ctx, NY
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlNativeMetadata) {
+    Y_UNIT_TEST(SequenceDefaultsAreDistinctFromLiteralDefaults) {
+        NYql::TExprContext ctx;
+        NYql::TKikimrTableDescription table;
+        InitTable(table, ctx, NYql::EKikimrTableKind::Datashard, true);
+        table.Metadata->Columns.at("k").SetDefaultFromSequence();
+        table.Metadata->Columns.at("k").DefaultFromSequence = "k_seq";
+        table.Metadata->Columns.at("v").SetDefaultFromLiteral();
+        const auto snapshot = MakeNativeTableMetadata(table, true);
+        UNIT_ASSERT(snapshot->Columns[0].HasDefault);
+        UNIT_ASSERT(!snapshot->Columns[0].HasSequenceDefault);
+        UNIT_ASSERT(snapshot->Columns[1].HasDefault && snapshot->Columns[1].HasSequenceDefault);
+        UNIT_ASSERT(!snapshot->Columns.back().HasSequenceDefault);
+    }
+
     Y_UNIT_TEST(CatalogObjectKindsAndIdentity) {
         for (const auto& [provider, native] : {
                 std::pair{NYql::EKikimrTableKind::Datashard, NNewYql::ETableKind::Row},

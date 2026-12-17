@@ -297,13 +297,13 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
     Y_UNIT_TEST(ColumnExpressionRejectsUnsupportedTextVersion) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
-        const TString query = AssembleDefaultQuery(TString("42"));
+        const TString expression = "42";
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+            EKikimrQueryType::Query, "/Root", AssembleDefaultQuery(expression), config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        UNIT_ASSERT(!CompileDefaultExpr(query, 2, "value", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}}));
+        UNIT_ASSERT(!CompileDefaultExpr(expression, 2, "value", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}}));
         UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "unsupported expression text version 2");
     }
 
@@ -345,13 +345,13 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
     Y_UNIT_TEST(ScalarDefaultExpressionUsesAnsiIn) {
         const auto config = MakeIntrusive<TKikimrConfiguration>();
-        const TString query = AssembleDefaultQuery(TString("2 NOT IN (1, NULL)"));
+        const TString expression = "2 NOT IN (1, NULL)";
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+            EKikimrQueryType::Ddl, "/Root", AssembleDefaultQuery(expression), config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        const auto lambda = CompileDefaultExpr(query, 1, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
+        const auto lambda = CompileDefaultExpr(expression, 1, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
         UNIT_ASSERT_C(lambda, ctx.IssueManager.GetIssues().ToString());
         const auto& negate = lambda->Tail();
         UNIT_ASSERT(negate.IsCallable("Not"));
@@ -457,6 +457,96 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             UNIT_ASSERT_VALUES_EQUAL(generated->Dependencies.front(), "k");
             session.Reset();
             metadata.Reset();
+        }
+    }
+
+    TKikimrTableMetadataPtr AnnotateTierDdl(TExprContext& ctx, const TExprNode::TPtr& ddl, EKikimrTableKind kind) {
+        auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        config->FeatureFlags.SetEnableDataTiering(true);
+        auto session = MakeIntrusive<TKikimrSessionContext>(registry.Get(), config,
+            CreateDefaultTimeProvider(), CreateDeterministicRandomProvider(1), nullptr);
+        session->Query().Type = EKikimrQueryType::Ddl;
+        auto& table = session->Tables().GetOrAddTable("kikimr", "/Root", "/Root/T");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>("kikimr", "/Root/T");
+        table.Metadata->DoesExist = ddl->IsCallable("KiAlterTable!");
+        table.Metadata->Kind = kind;
+
+        auto types = MakeIntrusive<TTypeAnnotationContext>();
+        auto transformer = CreateKiSinkTypeAnnotationTransformer(nullptr, session, *types);
+        TExprNode::TPtr output;
+        const auto status = transformer->Transform(ddl, output, ctx);
+        if (status == IGraphTransformer::TStatus::Error) {
+            return {};
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(status, IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
+        return table.Metadata;
+    }
+
+    Y_UNIT_TEST(CreateTablePreservesTiersAlongsideColumnFamilies) {
+        TExprContext ctx;
+        const TPositionHandle pos;
+        const auto atom = [&](TStringBuf value) { return ctx.NewAtom(pos, value); };
+        const auto list = [&](TExprNode::TListType items) { return ctx.NewList(pos, std::move(items)); };
+        auto type = ctx.NewCallable(pos, "OptionalType", {ctx.NewCallable(pos, "DataType", {atom("Int32")})});
+        type->SetTypeAnn(ctx.MakeType<TTypeExprType>(ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Int32))));
+        auto family = list({list({atom("name"), atom("default")})});
+        auto tier = list({
+            list({atom("name"), atom("cold")}),
+            list({atom("data"), ctx.NewCallable(pos, "String", {atom("rot")})}),
+            list({atom("compression"), ctx.NewCallable(pos, "String", {atom("zstd")})}),
+            list({atom("compression_level"), ctx.NewCallable(pos, "Int32", {atom("0")})}),
+            list({atom("cache_mode"), ctx.NewCallable(pos, "String", {atom("regular")})}),
+            list({atom("key_index_in_descriptor"), ctx.NewCallable(pos, "Bool", {atom("false")})}),
+            list({atom("group_indexes_in_descriptor"), ctx.NewCallable(pos, "Bool", {atom("true")})})});
+        auto options = list({
+            list({atom("columnFamilies"), list({family})}),
+            list({atom("tiers"), list({tier})})});
+        const auto settings = NCommon::ParseWriteTableSettings(NNodes::TExprList(options), ctx);
+        auto world = ctx.NewWorld(pos);
+        world->SetTypeAnn(ctx.MakeType<TWorldExprType>());
+        auto create = ctx.NewCallable(pos, "KiCreateTable!", {
+            world, ctx.NewCallable(pos, "DataSink", {atom("kikimr"), atom("kikimr")}),
+            atom("/Root/T"), list({list({atom("k"), type})}), list({atom("k")}),
+            settings.Other.Ptr(), list({}), list({}), settings.ColumnFamilies.Cast().Ptr(), list({}), list({}),
+            atom("table"), atom("false"), atom("0"), atom("0"), list({})});
+
+        const auto metadata = AnnotateTierDdl(ctx, create, EKikimrTableKind::Datashard);
+        UNIT_ASSERT_C(metadata, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(metadata->ColumnFamilies.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(metadata->ColumnFamilies.front().Name, "default");
+        UNIT_ASSERT_VALUES_EQUAL(metadata->Tiers.size(), 1u);
+        const auto& cold = metadata->Tiers.front();
+        UNIT_ASSERT_VALUES_EQUAL(cold.Name, "cold");
+        UNIT_ASSERT_VALUES_EQUAL(cold.Data.GetRef(), "rot");
+        UNIT_ASSERT_VALUES_EQUAL(cold.Compression.GetRef(), "zstd");
+        UNIT_ASSERT_VALUES_EQUAL(cold.CompressionLevel.GetRef(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cold.CacheMode.GetRef(), "regular");
+        UNIT_ASSERT(!cold.KeyIndexInDescriptor.GetRef());
+        UNIT_ASSERT(cold.GroupIndexesInDescriptor.GetRef());
+    }
+
+    Y_UNIT_TEST_QUAD(AlterTableTierActionsRequireRowTable, Add, Olap) {
+        TExprContext ctx;
+        const TPositionHandle pos;
+        const auto atom = [&](TStringBuf value) { return ctx.NewAtom(pos, value); };
+        const auto list = [&](TExprNode::TListType items) { return ctx.NewList(pos, std::move(items)); };
+        auto world = ctx.NewWorld(pos);
+        world->SetTypeAnn(ctx.MakeType<TWorldExprType>());
+        auto compression = ctx.NewCallable(pos, "String", {atom("lz4")});
+        auto tier = list({list({atom("name"), atom("cold")}), list({atom("compression"), compression})});
+        auto action = list({atom(Add ? "addTiers" : "alterTiers"), list({tier})});
+        auto alter = ctx.NewCallable(pos, "KiAlterTable!", {
+            world, ctx.NewCallable(pos, "DataSink", {atom("kikimr"), atom("kikimr")}),
+            atom("/Root/T"), list({action}), atom("table")});
+
+        const auto metadata = AnnotateTierDdl(ctx, alter, Olap ? EKikimrTableKind::Olap : EKikimrTableKind::Datashard);
+        const auto issues = ctx.IssueManager.GetIssues().ToString();
+        if (Olap) {
+            UNIT_ASSERT(!metadata);
+            UNIT_ASSERT_STRING_CONTAINS(issues, "TIER is not supported for column tables");
+        } else {
+            UNIT_ASSERT_C(metadata, issues);
         }
     }
 

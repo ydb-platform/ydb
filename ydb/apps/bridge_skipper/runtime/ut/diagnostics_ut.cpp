@@ -153,6 +153,28 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "PILEA: \xD0");
     }
 
+    Y_UNIT_TEST(MalformedUtf8UsesByteMatchingForBothOperands) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "ОШИБКА \xD0", TInstant::Seconds(1));
+        store.Log("info", "ОШИБКА \xED\xA0\x80", TInstant::Seconds(2));
+        store.Log("info", "ОШИБКА", TInstant::Seconds(3));
+
+        for (const TStringBuf malformed : {"ОШИБКА \xD0", "ОШИБКА \xED\xA0\x80"}) {
+            UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, malformed)["rows"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, malformed)["rows"].GetArray().size(), 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "ОШИБКА")["rows"].GetArray().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, "ОШИБКА")["rows"].GetArray().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "ошибка")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, "ошибка")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "BOOT:2")["rows"].GetArray().size(), 1);
+
+        TDiagnosticStore valid("boot");
+        valid.Log("info", "ОШИБКА Я", TInstant::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(valid.ReadLogs({}, {}, "ОШИБКА \xD0")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT(valid.ReadLogs({}, {}, "ошибка \xD0")["rows"].GetArray().empty());
+    }
+
     Y_UNIT_TEST(TailReadsPreserveMatchingOrderCursorsAndWholeStreamMetadata) {
         TDiagnosticStore store("boot", "debug");
         for (ui64 n = 1; n <= 6; ++n) {

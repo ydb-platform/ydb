@@ -326,13 +326,19 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             && barrier.AreAllWorkersCompleted();
     }
 
-    bool HasCancellingIndexBuild(const std::pair<ui64, ui64>& key) const {
+    bool DropsCancellingIndex(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema) const {
         const auto replication = Self->Find(key.first);
-        const auto* table = replication ? replication->FindTarget(key.second) : nullptr;
+        const auto* table = replication->FindTarget(key.second);
+        THashSet<TString> retained;
+        for (const auto& index : schema.GetIndexes().GetItems()) {
+            retained.insert(CanonizePath(ChildPath(SplitPath(table->GetSrcPath()), index.GetName())));
+        }
+
         for (const auto& [buildKey, build] : Self->IndexBuilds) {
-            const auto* index = table && buildKey.first == key.first ? replication->FindTarget(buildKey.second) : nullptr;
+            const auto* index = buildKey.first == key.first ? replication->FindTarget(buildKey.second) : nullptr;
             if (index && build.GetPhase() == NKikimrReplication::TIndexBuildState::CANCELLING
-                && replication->FindBaseTableTarget(*index) == table)
+                && replication->FindBaseTableTarget(*index) == table
+                && (!schema.HasIndexes() || !retained.contains(index->GetSrcIndexPath())))
             {
                 return true;
             }
@@ -365,12 +371,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return nullptr;
         }
         auto it = Self->SchemaBarriers.find(key);
-        const bool hasCancellingIndexBuild = HasCancellingIndexBuild(key);
+        if (DropsCancellingIndex(key, schema)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
+                {"worker", id});
+            return it != Self->SchemaBarriers.end() ? &it->second : nullptr;
+        }
 
         // Keep the last completed data-plane barrier for idempotent retries;
         // replace it only when every worker has finished and a newer schema
         // record is reported.
-        if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema) && !hasCancellingIndexBuild) {
+        if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema)) {
             for (const auto& workerId : it->second.ExpectedWorkers) {
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
@@ -385,12 +395,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         if (it == Self->SchemaBarriers.end()) {
-            if (hasCancellingIndexBuild) {
-                YDB_LOG_NOTICE_CTX(ctx, "Defer schema report until index build cancellation completes",
-                    {"worker", id});
-                return nullptr;
-            }
-
             if (!Self->IsReadingWorker(id)) {
                 YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
                     {"worker", id});
@@ -771,6 +775,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             const bool pastCollection = phase != ESchemaBarrierPhase::Collecting && phase != ESchemaBarrierPhase::Error;
             const bool missingIndexes = !barrier.Schema.HasIndexes() && schema.HasIndexes();
             if (pastCollection && missingIndexes) {
+                if (DropsCancellingIndex(key, schema)) {
+                    YDB_LOG_NOTICE_CTX(ctx, "Defer index reconciliation that drops an index until its build cancellation completes",
+                        {"worker", id});
+                    return;
+                }
+
                 // A barrier written by an older controller may already have
                 // left collection without the index snapshot. Reconcile it
                 // before accepting another report or releasing its workers.

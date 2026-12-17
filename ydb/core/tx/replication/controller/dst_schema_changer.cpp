@@ -642,11 +642,6 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 }
                 return Error(record.GetStatus(), reason);
             }
-            if ((Alter.HasDropIndex() || Alter.HasCancelIndexBuild())
-                && record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist)
-            {
-                return DescribeDst();
-            }
             return Error(record.GetStatus(), record.GetReason());
         }
     }

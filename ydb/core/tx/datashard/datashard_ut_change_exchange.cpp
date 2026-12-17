@@ -7894,6 +7894,30 @@ Y_UNIT_TEST_SUITE(Cdc) {
         ui64 Shard;
     };
 
+    Y_UNIT_TEST(BuildSequenceAndPgLiteral) {
+        TColumnBuildCdcFixture fixture;
+        auto& flags = fixture.Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableTablePgTypes(true);
+        flags.SetDisablePgCompatibility(false);
+        fixture.Write("UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+
+        const TString text(80, 'x');
+        Ydb::TypedValue literal;
+        literal.mutable_type()->mutable_pg_type()->set_type_name("pgtext");
+        literal.mutable_value()->set_bytes_value(text);
+
+        NKikimrIndexBuilder::TColumnBuildSettings columns;
+        AddColumnToBuild(columns, "label", literal);
+        auto* sequence = columns.add_column();
+        sequence->SetColumnName("id");
+        sequence->set_default_from_sequence("seq");
+        sequence->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+        const auto buildId = fixture.BuildColumns(columns);
+        WaitTxNotification(fixture.Server, fixture.Sender, buildId);
+        fixture.CheckRows(TStringBuilder() << "key = 1, value = 10, label = " << text.Quote() << ", id = 1\n");
+    }
+
     struct TColumnBuildStreamExpectation {
         TCdcStream Stream;
         TVector<TString> Records;

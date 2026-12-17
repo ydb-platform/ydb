@@ -1307,6 +1307,32 @@ Y_UNIT_TEST_SUITE(CellsFromTupleTest) {
         return errStr;
     }
 
+    Y_UNIT_TEST(CellFromProtoValPgBinaryLifetime) {
+        const TString expected(80, 'x');
+        auto check = [&](const NPg::ITypeDesc* pgType, i32 typmod) {
+            TMemoryPool valueDataPool(256);
+            TCell cell;
+            {
+                const auto parsed = NPg::PgNativeBinaryFromNativeText(expected, pgType);
+                UNIT_ASSERT(!parsed.Error);
+                Ydb::Value protoValue;
+                protoValue.set_bytes_value(parsed.Str);
+
+                TString err;
+                const NScheme::TTypeInfo typeInfo(pgType);
+                UNIT_ASSERT_C(CellFromProtoVal(typeInfo, typmod, &protoValue, false, cell, err, valueDataPool), err);
+                UNIT_ASSERT(valueDataPool.MemoryAllocated() >= parsed.Str.size());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(expected, cell.AsBuf());
+        };
+
+        check(NPg::TypeDescFromPgTypeName("pgtext"), -1);
+        const auto* varchar = NPg::TypeDescFromPgTypeName("pgvarchar");
+        const auto limit = NPg::BinaryTypeModFromTextTypeMod("100", varchar);
+        UNIT_ASSERT(!limit.Error && limit.Typmod != -1);
+        check(varchar, limit.Typmod);
+    }
+
     Y_UNIT_TEST(CellsFromTupleSuccess) {
         UNIT_ASSERT_VALUES_EQUAL("", DoTestCellsFromTuple(
             {

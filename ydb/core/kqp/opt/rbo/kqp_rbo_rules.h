@@ -615,6 +615,14 @@ class TInlineCBOTreeRule : public ISimplifiedRule {
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
+class TMaterializeJoinKeyCastsStage final : public IRBOStage {
+public:
+    TMaterializeJoinKeyCastsStage() : IRBOStage("Materialize join key casts") {
+        Props = ERuleProperties::RequireTypes;
+    }
+    void RunStage(TOpRoot& root, TRBOContext& ctx) override;
+};
+
 /**
  * Generate a stage graph for the plan and assign stage ids to operators
  */

@@ -1004,6 +1004,8 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         };
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM src) ORDER BY v",
               "[[[10u]];[[20u]]]", "/Root/dst", 2);
+        // The lookup must still emit one row per match when no fetched columns are used.
+        check("SELECT COUNT(*) FROM dst WHERE k IN (SELECT a FROM src)", "[[2u]]", "/Root/dst", 2);
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM src WHERE b = 2u)", "[[[10u]]]", "/Root/dst", 1);
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM empty_keys)", "[]", "/Root/dst", 0);
         check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s WHERE p.b = s.b AND p.a = s.a) ORDER BY p.v",

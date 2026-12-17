@@ -294,13 +294,13 @@ namespace NKikimr::NGroupSyncer {
                         // we have target blob and it misses the Keep flag -- go recover it
                         keepToIssue.push_back(blobId);
                     }
-                    if (missingData) {
+                    if (missingData && sourceItem->HasData) {
                         CountToCopy(blobId); // an estimate for the data stage
                     }
                     break;
 
                 case NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP:
-                    if (missingData) {
+                    if (missingData && sourceItem->HasData) {
                         CountToCopy(blobId); // an estimate for the data stage
                     }
                     if (sourceItem && sourceItem->DoNotKeep && (!targetItem || !targetItem->DoNotKeep)) {

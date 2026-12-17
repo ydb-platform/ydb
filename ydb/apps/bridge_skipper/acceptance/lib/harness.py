@@ -39,9 +39,12 @@ async def wait(predicate, message, timeout=40):
         last = predicate()
         if asyncio.iscoroutine(last):
             last = await last
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         if last:
             return last
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(min(0.05, remaining))
     raise AssertionError("timed out waiting for %s; last=%r" % (message, last))
 
 

@@ -11,6 +11,7 @@ SPLIT_FACTOR(32)
 
 TEST_SRCS(
     test_e2e.py
+    test_harness.py
     test_ports.py
     test_standalone.py
 )

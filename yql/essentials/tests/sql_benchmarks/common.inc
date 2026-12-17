@@ -1,20 +1,15 @@
-YQL_CURRENT_ABI_VERSION()
-
 SRCS(
-    benchmark.cpp
+    yql/essentials/tests/sql_benchmarks/launcher.cpp
 )
+
+CFLAGS(-DYQL_SQL_BENCHMARK_SUITE=${REALPRJNAME})
 
 PEERDIR(
-    yql/essentials/tools/purebench/gbenchmark
+    library/cpp/testing/common
 )
 
-IF (SANITIZER_TYPE)
-    SIZE(LARGE)
-    TIMEOUT(3000)
-    TAG(ya:fat)
-ELSE()
-    SIZE(MEDIUM)
-    TIMEOUT(600)
-ENDIF()
+DEPENDS(
+    yql/essentials/tests/sql_benchmarks/runner
+)
 
-INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/tests/sql_benchmarks/settings.inc)

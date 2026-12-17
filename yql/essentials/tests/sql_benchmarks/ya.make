@@ -16,6 +16,7 @@ RECURSE_FOR_TESTS(
     maps
     number_operations
     range_algebra
+    runner
     sequences
     smoke
     sorting_top

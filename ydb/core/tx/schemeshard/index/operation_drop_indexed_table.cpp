@@ -433,7 +433,8 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
             }
             if (context.SS->CdcStreams.at(childId)->ResolvedTimestamps) {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                    << "Cannot drop table '" << table.PathString() << "' while it is a source for GLOBAL replication")};
+                    << "Cannot drop table '" << table.PathString() << "': changefeed '" << child->Name
+                    << "' feeds a GLOBAL replication; drop the replication or this changefeed first")};
             }
         }
     }

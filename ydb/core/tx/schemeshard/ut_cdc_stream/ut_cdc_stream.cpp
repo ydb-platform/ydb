@@ -1833,7 +1833,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST_FLAG(ShouldRejectDropTableUntilGlobalReplicationStreamIsRemoved, KeyRange) {
+    Y_UNIT_TEST_FLAG(ShouldRejectDropTableWhenGlobalReplicationStreamExists, KeyRange) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -1846,17 +1846,34 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // when
         TestDropTable(runtime, ++txId, "/MyRoot", "Table",
-            {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL replication"}});
+            {{NKikimrScheme::StatusPreconditionFailed, "changefeed 'Stream' feeds a GLOBAL replication"}});
 
         // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl"), {NLs::PathExist});
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldDropTableWhenGlobalReplicationStreamIsRemoved, KeyRange) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(KeyRange));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, KeyRange).DebugString());
+        env.TestWaitNotification(runtime, txId);
         TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
             TableName: "Table"
             StreamName: "Stream"
         )");
         env.TestWaitNotification(runtime, txId);
+
+        // when
         TestDropTable(runtime, ++txId, "/MyRoot", "Table");
         env.TestWaitNotification(runtime, txId);
+
+        // then
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
     }
 

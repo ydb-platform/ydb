@@ -1175,6 +1175,10 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TFuseFiltersRule>());
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TPushSimpleJoinFilterRule>());
+    // Late filter inlining creates shared inputs after the early expansion stage.
+    if (!allowChannelSpilling) {
+        inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TExpandReplicateRule>());
+    }
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Inline join filters after CBO", std::move(inlineJoinFiltersAfterCBORules)));
 
     RBO.AddStage(std::make_unique<TGlobalPruningStage>("Pruning II"));

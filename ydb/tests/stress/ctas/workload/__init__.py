@@ -82,13 +82,17 @@ class WorkloadCtas(WorkloadBase):
         )
         self.tables_count += 1
 
+    def _drop_table(self, index):
+        path = self.get_table_path(self.table_name + str(index))
+        self.client.query(f"DROP TABLE IF EXISTS `{path}`", True)
+
     def _loop(self):
         self.prepare()
 
         while not self.is_stop_requested():
             if self.max_table_rows is not None and sum(self.prev_rows) > self.max_table_rows:
                 for index in (self.tables_count - 2, self.tables_count - 1):
-                    self.client.drop_table(self.get_table_path(self.table_name + str(index)))
+                    self._drop_table(index)
                 self.tables_count = 0
                 self.prev_rows = (1, 0)
                 self.prepare()
@@ -111,7 +115,7 @@ class WorkloadCtas(WorkloadBase):
                 raise Exception(f"Incorrect result: expected:{expected}, actual:{actual}")
 
             if self.max_table_rows is not None:
-                self.client.drop_table(self.get_table_path(self.table_name + str(self.tables_count - 2)))
+                self._drop_table(self.tables_count - 2)
             self.prev_rows = (actual, self.prev_rows[0])
             self.total_rows += actual
             self.tables_count += 1

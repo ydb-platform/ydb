@@ -2216,7 +2216,7 @@ public:
                "<tbody id='named_resource_rows'></tbody></table></details>";
 
         out << "<div id='global-setting-status' role='status' aria-live='polite'></div>";
-        out << "<table id='node_table' class='table simple-table2 table-hover table-condensed'>";
+        out << "<table id='node_table' tabindex='-1' aria-label='Nodes' class='table simple-table2 table-hover table-condensed'>";
         out << "<thead><tr>"
                "<th rowspan='2' style='min-width:70px'>Node</th>"
                "<th rowspan='2' style='min-width:280px'>Name</th>"
@@ -3529,6 +3529,53 @@ function updateMoveHistory(result) {
     }
 }
 
+// Capture immediately before a refresh, so a delayed response cannot reclaim focus.
+function captureNodeTableFocus() {
+    var table = document.getElementById('node_table');
+    var element = document.activeElement;
+    if (!table.contains(element)) {
+        return null;
+    }
+    var cell = element.closest('td, th');
+    var row = cell && cell.parentElement;
+    var controls = cell ? Array.from(cell.querySelectorAll('a[href], button, [tabindex="0"]')) : [];
+    return {
+        element: element,
+        rowId: row && row.id,
+        rowIndex: row && row.sectionRowIndex,
+        cellIndex: cell && cell.cellIndex,
+        globalType: !!element.closest('#types'),
+        type: element.getAttribute('data-tablet-type'),
+        controlIndex: controls.indexOf(element)
+    };
+}
+
+function restoreNodeTableFocus(focus) {
+    if (!focus || document.activeElement === focus.element) {
+        return;
+    }
+    // Leave focus alone if another control acquired it during the update.
+    if (document.activeElement !== document.body) {
+        return;
+    }
+    var table = document.getElementById('node_table');
+    var row = focus.rowId && document.getElementById(focus.rowId);
+    if (!row && !focus.globalType) {
+        var rows = table.tBodies[0].rows;
+        row = rows[Math.min(focus.rowIndex, rows.length - 1)];
+    }
+    var cell = focus.globalType ? document.getElementById('types') : row && row.cells[focus.cellIndex];
+    var target = focus.element.isConnected ? focus.element : null;
+    if (!target && cell) {
+        var controls = Array.from(cell.querySelectorAll('a[href], button, [tabindex="0"]'));
+        target = controls.find(function(control) {
+            return focus.type !== null && control.getAttribute('data-tablet-type') === focus.type;
+        }) || controls[Math.min(Math.max(focus.controlIndex, 0), controls.length - 1)];
+    }
+    target = target || (row && row.querySelector('a[href], button, [tabindex="0"]')) || table;
+    target.focus({preventScroll: true});
+}
+
 function fillDataShort(result) {
     if (!result || typeof result !== 'object' || !("TotalTablets" in result)) {
         toggleAlert();
@@ -3552,7 +3599,10 @@ function fillDataShort(result) {
             $('#objectImbalance').html(result.ObjectImbalance);
             $('#storageScatter').html(result.StorageScatter);
             if (lastTypesHtml !== result.Types) {
+                var typeFocus = captureNodeTableFocus();
                 $('#types').html(result.Types);
+                $('#types .box').attr({role: 'button', tabindex: '0'});
+                restoreNodeTableFocus(typeFocus);
                 lastTypesHtml = result.Types;
             }
 
@@ -3614,6 +3664,7 @@ function onFreshDataShort(result) {
 }
 
 function onFreshDataLong(result, pollStateVersion) {
+    var focus = captureNodeTableFocus();
     var i, nlen;
     try {
         updatingNodes = true;
@@ -3740,6 +3791,7 @@ function onFreshDataLong(result, pollStateVersion) {
         updatingNodes = false;
         toggleAlert();
     }
+    restoreNodeTableFocus(focus);
     setTimeout(function(){updateDataLong();}, 500 + (nlen || 0) * 10);
 }
 

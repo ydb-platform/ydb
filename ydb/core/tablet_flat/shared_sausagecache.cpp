@@ -196,7 +196,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     ui64 StatPassiveBytes = 0;
     ui64 StatLoadInFlyBytes = 0;
     ui64 StatMetadataBytes = 0;
-    ui64 StatAttachedMetadataBytes = 0;
 
     ui64 MemLimitBytes = 0;
     ui64 TargetInMemoryBytes = 0;
@@ -371,17 +370,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     }
 
     bool CanEvictRegularForPreload(ui64 usageLimit, ui64 configActiveReservedBytes) const {
-        // Passive pages and in-flight reads may keep detached descriptors alive
-        const ui64 protectedMetadataBytes =
-            StatPassiveBytes || StatLoadInFlyBytes ? StatMetadataBytes : StatAttachedMetadataBytes;
-        const ui64 protectedActiveBytes =
-            Max(configActiveReservedBytes, ActiveInMemoryBytes + protectedMetadataBytes);
+        // Plan preload eviction with all live metadata charged. Ordinary collection expiry
+        // may release descriptors and make a later preload possible.
+        const ui64 retainedBytes =
+            Max(configActiveReservedBytes, ActiveInMemoryBytes + StatMetadataBytes);
         if (!Cache.GetTierSize(static_cast<ui32>(ECacheMode::Regular))
-            || usageLimit < protectedActiveBytes)
+            || usageLimit < retainedBytes)
         {
             return false;
         }
-        const ui64 roomAboveReservation = usageLimit - protectedActiveBytes;
+        const ui64 roomAboveReservation = usageLimit - retainedBytes;
         return StatPassiveBytes <= roomAboveReservation
             && StatLoadInFlyBytes <= roomAboveReservation - StatPassiveBytes;
     }
@@ -509,10 +507,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         if (collection.Owners.empty()) {
             Counters.DetachedPageCollections->Add(delta);
             Counters.DetachedCollectionMetadataBytes->Add(delta * bytes);
-        } else if (add) {
-            StatAttachedMetadataBytes += bytes;
-        } else {
-            StatAttachedMetadataBytes -= bytes;
         }
     }
 

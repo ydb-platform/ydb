@@ -3056,6 +3056,13 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
         if (!ReservationBlocksPreload) {
             sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection2);
+            sharedCache.CheckFetches({});
+            UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), initialUsage);
+            UNIT_ASSERT_VALUES_EQUAL(counters.EvictedPages->Val(), 0);
+
+            sharedCache.SetLimit(0).Wakeup();
+            UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
+            sharedCache.SetLimit(4 * PAGE_TOTAL_SIZE);
             const auto location = sharedCache.Collection1->GetLocation(0);
             sharedCache.CheckFetches(
                 { TFetch{ location.Size, sharedCache.Collection1, { location } } });

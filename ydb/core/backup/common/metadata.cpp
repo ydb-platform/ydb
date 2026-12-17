@@ -602,11 +602,12 @@ bool TryNormalizeObjectPrefix(const TString& prefix, TString& normalized, TStrin
             return false;
         }
     }
-    normalized = NormalizeItemPrefix(NormalizeItemPath(prefix));
-    if (prefix && !normalized) {
+    TString result = NormalizeItemPrefix(NormalizeItemPath(prefix));
+    if (prefix && !result) {
         error = "has no path segments";
         return false;
     }
+    normalized = std::move(result);
     return true;
 }
 

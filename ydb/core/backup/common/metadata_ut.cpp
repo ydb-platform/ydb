@@ -567,6 +567,10 @@ Y_UNIT_TEST_SUITE(ObjectPrefixTest) {
         rejects(TString("a\0b", 3), "control character");
         rejects(TString(600, 'a'), "longer than");
         rejects("///", "no path segments");
+
+        TString inPlace = "///", error;
+        UNIT_ASSERT(!TryNormalizeObjectPrefix(inPlace, inPlace, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "no path segments");
     }
 }
 

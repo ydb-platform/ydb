@@ -24,6 +24,17 @@ namespace NKikimr::NUdfStore {
 
 namespace {
 
+// Native UDFs without host exports still use the MiniKQL plugin ABI.
+bool IsNativeHost(TStringBuf manifest) {
+    NJson::TJsonValue root;
+    return !manifest.empty() && NJson::ReadJsonTree(manifest, &root, false) && root.Has("host_exports");
+}
+
+bool MatchesNativeUpload(const TPendingUdf& pending, const TUdfModule* current) {
+    return current && current->GetType() == EUdfType::NATIVE_UNSAFE && current->GetUid() == pending.Uid && current->GetMd5() == pending.Md5 &&
+           current->GetSize() == pending.ExpectedSize && current->GetManifest() == pending.Manifest;
+}
+
 bool ManifestLooksValid(TStringBuf manifest) {
     if (manifest.empty()) {
         return false;
@@ -136,9 +147,11 @@ void TUdfStoreService::EnqueueNativeUdfIfNeeded(const TUdfModule& udf) {
     }
     PendingNativeUdfs.push_back(TPendingUdf{
         .Name = name,
+        .Uid = udf.GetUid(),
         .Md5 = udf.GetMd5(),
         .ExpectedSize = udf.GetSize(),
         .Type = EUdfType::NATIVE_UNSAFE,
+        .Manifest = udf.GetManifest(),
     });
 }
 
@@ -357,8 +370,8 @@ void TUdfStoreService::Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TP
                 {"type", udf.GetType()},
                 {"size", udf.GetSize()});
         } else if (existing->GetUid() != udf.GetUid() || existing->GetMd5() != udf.GetMd5() || existing->GetSize() != udf.GetSize() ||
-                   existing->GetVersion() != udf.GetVersion() ||
-                   (udf.GetType() == EUdfType::WASM && existing->GetManifest() != udf.GetManifest()))
+                   existing->GetVersion() != udf.GetVersion() || existing->GetType() != udf.GetType() ||
+                   existing->GetManifest() != udf.GetManifest())
         {
             YDB_LOG_INFO("TUdfStoreService: UDF changed",
                 {"name", name},
@@ -368,8 +381,10 @@ void TUdfStoreService::Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TP
                 {"newSize", udf.GetSize()});
             LoadedUdfs.erase(name);
             FetchRetryCounts.erase(name);
-            if (udf.GetType() == EUdfType::WASM) {
+            if (existing->GetType() == EUdfType::WASM) {
                 UnloadWasmUdf(name);
+            } else if (IsNativeHost(existing->GetManifest())) {
+                NWasm::GetWasmModuleCatalog().UnregisterNative(name);
             }
         }
         switch (udf.GetType()) {
@@ -421,6 +436,8 @@ void TUdfStoreService::Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TP
                 FetchRetryCounts.erase(name);
                 if (udf.GetType() == EUdfType::WASM) {
                     UnloadWasmUdf(name);
+                } else if (IsNativeHost(udf.GetManifest())) {
+                    NWasm::GetWasmModuleCatalog().UnregisterNative(name);
                 } else if (!UnsafeNativeUdfDir.empty() && IsSafeUdfFileName(name)) {
                     const TFsPath path = TFsPath(UnsafeNativeUdfDir) / name;
                     if (NFs::Exists(path.GetPath())) {
@@ -461,6 +478,18 @@ void TUdfStoreService::UnloadWasmUdf(const TString& name) {
 }
 
 void TUdfStoreService::FetchNextNativeBody() {
+    // Metadata can change while a different library is being downloaded.
+    while (!PendingNativeUdfs.empty() && CurrentSnapshot) {
+        const auto& pending = PendingNativeUdfs.front();
+        const auto* current = CurrentSnapshot->GetUdfByName(pending.Name);
+        if (MatchesNativeUpload(pending, current)) {
+            break;
+        }
+        PendingNativeUdfs.pop_front();
+        if (current && current->GetType() == EUdfType::NATIVE_UNSAFE) {
+            EnqueueNativeUdfIfNeeded(*current);
+        }
+    }
     if (PendingNativeUdfs.empty()) {
         NativeFetchInProgress = false;
         return;
@@ -469,8 +498,8 @@ void TUdfStoreService::FetchNextNativeBody() {
     NativeFetchInProgress = true;
     const auto& pending = PendingNativeUdfs.front();
 
-    Register(
-        new TKvBodyReadActor(SelfId(), pending.Name, pending.Md5, KvVolumePath, UnsafeNativeUdfDir, FunctionRegistry, pending.ExpectedSize));
+    Register(new TKvBodyReadActor(SelfId(), pending.Name, pending.Md5, KvVolumePath, UnsafeNativeUdfDir, FunctionRegistry, pending.ExpectedSize,
+        IsNativeHost(pending.Manifest) ? pending.Manifest : TString{}));
 }
 
 void TUdfStoreService::FetchNextLibraryCompile() {
@@ -626,7 +655,22 @@ void TUdfStoreService::Handle(TEvReadBodyResponse::TPtr& ev) {
         WasmLoadInProgress = false;
     }
 
+    if (fromNative && CurrentSnapshot) {
+        // A delete or replacement may have overtaken the KV read. Only the
+        // service actor can publish a provider, after checking the snapshot.
+        const auto* current = CurrentSnapshot->GetUdfByName(pending.Name);
+        if (!MatchesNativeUpload(pending, current)) {
+            if (current && current->GetType() == EUdfType::NATIVE_UNSAFE) {
+                EnqueueNativeUdfIfNeeded(*current);
+            }
+            FetchNextNativeBody();
+            return;
+        }
+    }
     if (ev->Get()->Success) {
+        if (fromNative && ev->Get()->NativeHost) {
+            NWasm::GetWasmModuleCatalog().RegisterNative(std::move(ev->Get()->NativeHost));
+        }
         LoadedUdfs.insert(pending.Name);
         FetchRetryCounts.erase(pending.Name);
         if (pending.Type == EUdfType::WASM) {

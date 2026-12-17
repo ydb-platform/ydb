@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 import hashlib
+import http.server
 import json
 import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 import zipfile
 
@@ -388,6 +390,120 @@ def test_using_native_unsafe_udf():
             result_value,
         )
 
+    finally:
+        cluster.remove_database(database)
+        cluster.unregister_and_stop_slots(db_nodes)
+        cluster.stop()
+
+
+@pytest.fixture
+def native_http_response(monkeypatch):
+    payload = b"hello from loopback\x00with binary data"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setenv("YDB_TEST_NATIVE_HTTP_PORT", str(server.server_port))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield payload
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_using_wasm_native_host(native_http_response):
+    database = "/Root/test"
+    native_dir = yatest.common.output_path("native_hosts")
+    cluster = _make_cluster(
+        enable_udf_store=True,
+        enable_native_udf=True,
+        native_udf_dir=native_dir,
+        enable_wasm_udf=True,
+        kv_storage_media="hdd",
+    )
+    db_nodes = _create_database(cluster, database)
+    try:
+        node = db_nodes[0]
+        config = ydb.DriverConfig(endpoint=f"{node.host}:{node.port}", database=database)
+        endpoint = f"grpc://{node.host}:{node.port}"
+        assert _wait_for_condition(
+            lambda: _table_exists(config, database, UDF_TABLE_MODULE_CHUNKS_PATH)
+            and _kv_volume_exists(endpoint, database),
+            description="UDF Store tables and KV volume",
+        )
+
+        def upload_provider(name, manifest=None):
+            base = f"ydb/tests/functional/udf_store/examples/{name}"
+            return _run_upload_udf(
+                endpoint,
+                database,
+                yatest.common.binary_path(f"{base}/lib{name}_host.so"),
+                manifest_path=manifest or yatest.common.source_path(f"{base}/manifest.json"),
+            )
+
+        def upload_guest(name):
+            base = f"ydb/tests/functional/udf_store/data/wasm/{name}"
+            return _run_upload_udf(
+                endpoint,
+                database,
+                yatest.common.source_path(f"{base}.wat"),
+                udf_type="WASM",
+                manifest_path=yatest.common.source_path(f"{base}_manifest.json"),
+            )
+
+        def wait_result(query, expected):
+            def ready():
+                try:
+                    row = _run_query(config, query)[0].rows[0]
+                    return row["value"] == expected
+                except ydb.Error as exc:
+                    logger.info("Query pending: %s", exc)
+                    return False
+
+            assert _wait_for_condition(ready, timeout_seconds=120, description=f"{query} => {expected}")
+
+        query = "SELECT WithNativeHost::udf_add(20l, 10l) AS value;"
+        upload_provider("native_math")
+        upload_guest("with_native_host")
+        wait_result(query, 30)
+        first_files = set(os.listdir(native_dir))
+        assert first_files
+
+        upload_provider("native_http")
+        upload_guest("with_native_http")
+        wait_result('SELECT WithNativeHttp::http_get("mock://ok") AS value;', b"hello-from-native-http")
+        wait_result('SELECT WithNativeHttp::http_get("http://localhost/") AS value;', native_http_response)
+
+        # Keep the same binary and guest. Only the provider manifest changes.
+        replacement = _write_manifest(
+            "native_math",
+            module_kind="native",
+            host_exports=[dict(name="host_add", symbol="native_sub", params=["i64", "i64"], results=["i64"])],
+        )
+        upload_provider("native_math", replacement)
+        wait_result(query, 10)
+        assert _wait_for_condition(
+            lambda: first_files.isdisjoint(os.listdir(native_dir)), description="retired native files removed"
+        )
+        _run_delete_udf(endpoint, database, "native_math", udf_type="NATIVE_UNSAFE")
+
+        def missing_provider():
+            try:
+                _run_query(config, query)
+            except ydb.Error as exc:
+                return "requires native host module" in str(exc) and "native_math" in str(exc)
+            return False
+
+        assert _wait_for_condition(missing_provider, description="native_math removed")
+        upload_provider("native_math")
+        wait_result(query, 30)
     finally:
         cluster.remove_database(database)
         cluster.unregister_and_stop_slots(db_nodes)

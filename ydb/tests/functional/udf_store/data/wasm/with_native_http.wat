@@ -1,0 +1,12 @@
+(module
+    (import "env" "memory" (memory i64 8 2097152))
+    (import "env" "BridgeEnsureString" (func $pin (param i64) (result i64)))
+    (import "env" "BridgeGetStringLen" (func $len (param i64) (result i64)))
+    (import "env" "BridgeMakeString" (func $make (param i64 i64) (result i64)))
+    (import "native_http" "host_http_get" (func $get (param i64 i32 i64 i32) (result i64)))
+    (func (export "http_get") (param i64) (param $r i64) (param $url i64)
+        (local $status i64)
+        (local.set $status (call $get (call $pin (local.get $url)) (i32.wrap_i64 (call $len (local.get $url)))
+            (i64.const 1024) (i32.const 4096)))
+        (if (i64.ne (i64.shr_u (local.get $status) (i64.const 32)) (i64.const 200)) (then unreachable))
+        (i64.store (local.get $r) (call $make (i64.const 1024) (i64.and (local.get $status) (i64.const 4294967295))))))

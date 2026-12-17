@@ -6,6 +6,7 @@ PEERDIR(
     library/cpp/digest/md5
     library/cpp/json
     library/cpp/resource
+    library/cpp/testing/common
     library/cpp/testing/unittest
     ydb/core/protos
     ydb/library/wasm/api
@@ -21,10 +22,15 @@ PEERDIR(
     yql/essentials/sql/pg_dummy
 )
 
+IF (OS_LINUX)
+    DEPENDS(ydb/tests/functional/udf_store/examples/native_math)
+ENDIF()
+
 SRCS(
     async_runtime_ut.cpp
     exact_bridge_runtime_ut.cpp
     manifest_ut.cpp
+    native_host_ut.cpp
     blob_chunks_ut.cpp
     bridge_abi_ut.cpp
     bridge_dict_ut.cpp

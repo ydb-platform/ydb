@@ -1,11 +1,16 @@
 #include "kv_body_store.h"
 
+#include "wasm/native_host.h"
+
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <util/folder/dirut.h>
 #include <util/folder/path.h>
+#include <util/generic/guid.h>
 #include <util/system/fs.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::METADATA_PROVIDER
 
@@ -80,11 +85,16 @@ void TKvBodyReadActor::CreatePipeAndSendRead() {
         NFs::MakeDirectoryRecursive(OutputDir);
     }
 
-    TFsPath finalPath = TFsPath(OutputDir) / Name;
-    TmpFilePath = finalPath.GetPath() + UdfTmpFileSuffix;
+    // A native host generation needs a unique path even for a re-upload of
+    // the same name. Otherwise dlopen can return a still-live old handle.
+    if (!Manifest.empty()) {
+        TmpFilePath = TFsPath(OutputDir) / ("host+" + CreateGuidAsString() + ".so");
+    } else {
+        TmpFilePath = (TFsPath(OutputDir) / Name).GetPath() + UdfTmpFileSuffix;
+    }
 
     try {
-        TmpFile = MakeHolder<TFile>(TmpFilePath, CreateAlways | WrOnly | Seq);
+        TmpFile = MakeHolder<TFile>(TmpFilePath, (Manifest.empty() ? CreateAlways : CreateNew) | WrOnly | Seq);
     } catch (const yexception& e) {
         ReplyError(TStringBuilder() << "Failed to open tmp file '" << TmpFilePath << "': " << e.what());
         return;
@@ -191,7 +201,7 @@ void TKvBodyReadActor::FinalizeAndSave() {
     char md5Buf[33];
     TString computedMd5 = Md5Ctx.End(md5Buf);
 
-    if (!Md5.empty() && computedMd5 != Md5) {
+    if ((!Manifest.empty() || !Md5.empty()) && computedMd5 != Md5) {
         YDB_LOG_ERROR("TKvBodyReadActor: MD5 mismatch for UDF",
             {"name", Name},
             {"stored", Md5},
@@ -200,6 +210,18 @@ void TKvBodyReadActor::FinalizeAndSave() {
         Send(ReplyTo, new TEvReadBodyResponse(false, Name, EUdfType::NATIVE_UNSAFE,
                           TStringBuilder() << "MD5 mismatch: stored=" << Md5 << ", computed=" << computedMd5));
         PassAway();
+        return;
+    }
+
+    if (!Manifest.empty()) {
+        try {
+            auto result = std::make_unique<TEvReadBodyResponse>(true, Name, EUdfType::NATIVE_UNSAFE);
+            result->NativeHost = NWasm::LoadNativeHostModule(std::exchange(TmpFilePath, {}), Name, Manifest);
+            Send(ReplyTo, result.release());
+            PassAway();
+        } catch (const std::exception& e) {
+            ReplyError(TStringBuilder() << "Failed to load native host '" << Name << "': " << e.what());
+        }
         return;
     }
 

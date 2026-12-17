@@ -115,8 +115,7 @@ export function createMetricChart(chart,options={}){
   if(!prepared.hasValues){chart.append(text('div',data.series.length&&!active.length?'No visible series. Select rows in the legend.':emptyText||'No retained numeric samples in this interval','ymc-empty'));renderLegend();return;}
   const extent=prepared.extent;
   let lo=settings.min??extent[0],hi=settings.max??extent[1];if(lo>=hi){if(settings.max!==null&&settings.min===null)lo=hi-1;else hi=lo+1;}
-  const axisSettings={...settings,precision:settings.precision===null?null:Math.min(3,settings.precision)};
-  const labels=Array.from({length:5},(_,i)=>formatMetricValue(hi-(hi-lo)*i/4,axisSettings));
+  const labels=Array.from({length:5},(_,i)=>format(hi-(hi-lo)*i/4));
   const H=innerWidth<=650?Math.min(settings.height,260):settings.height;
   const axisWidth=Math.max(options.plotLeft||55,...labels.map(label=>label.length*7+14));
   const host=text('div','','ymc-canvas');host.style.height=H+'px';host.setAttribute('role','img');host.setAttribute('aria-label',title+' comparison chart');chart.append(host);
@@ -127,7 +126,7 @@ export function createMetricChart(chart,options={}){
     libraryConfig:{
      chart:{size:{height:H,padding:[20,20,0,0]},timeMultiplier:1,select:{zoom:false}},
      scales:{x:{range:()=>[begin,end]},y:{range:()=>[lo,hi]}},
-     axes:{x:{font:'12px Arial',size:45,values:(_,ticks)=>ticks.map(t=>new Date(t).toLocaleTimeString())},y:{font:'12px Arial',size:axisWidth,values:(_,ticks)=>ticks.map(v=>formatMetricValue(v,axisSettings))}},
+     axes:{x:{font:'12px Arial',size:45,values:(_,ticks)=>ticks.map(t=>new Date(t).toLocaleTimeString())},y:{font:'12px Arial',size:axisWidth,values:(_,ticks)=>ticks.map(format)}},
      bands:prepared.bands,legend:{show:false},tooltip:{show:false},markers:{show:false},cursor:{x:{visible:false},y:{visible:false},maxMarkers:0},
     },
    },widget=>{

@@ -1,3 +1,4 @@
+#include <util/system/dynlib.h>
 #include <algorithm>
 #include <deque>
 #include <math.h>
@@ -56,6 +57,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include "ut_common.h"
+#include <ydb/core/tablet_flat/flat_executor_counters.h>
 
 #ifdef NDEBUG
 #define Ctest Cnull
@@ -17974,13 +17976,31 @@ Y_UNIT_TEST_SUITE(THeavyPerfTest) {
         class TReplayHive : public NHive::TTestHive {
         public:
             using TTestHive::TTestHive;
+            ui64 ExecutorCounter(NTabletFlatExecutor::TExecutorCounters::ECumulativeCounter which) const {
+                return Executor()->GetCounters()->Cumulative()[which].Get();
+            }
+            ui64 CompletedBalancers() const {
+                ui64 n = 0;
+                for (const auto& stats : BalancerStats) {
+                    n += stats.TotalRuns;
+                }
+                return n;
+            }
+            const auto& ManualBalancer() const {
+                return BalancerStats[static_cast<size_t>(NHive::EBalancerType::Manual)];
+            }
             bool IsDrained() const {
                 return UpdateTabletMetricsInProgress == 0 && ProcessTabletMetricsQueue.empty() && !ProcessTabletMetricsScheduled;
             }
         };
         const ui64 hiveTablet = MakeDefaultHiveID();
         TTestBasicRuntime runtime(nodeIndexes.size(), false);
-        Setup(runtime, true, 1, [](TAppPrepare& app) {
+        const bool fixedControls = GetEnv("HIVE_REPLAY_FIXED_CONTROLS") == "1";
+        Setup(runtime, true, 1, [fixedControls](TAppPrepare& app) {
+            if (fixedControls) {
+                // In this scenario placement is offered on the replay timeline.
+                app.HiveConfig.SetResourceChangeReactionPeriod(3600);
+            }
             app.HiveConfig.SetMetricsWindowSize(600000);
         });
         TReplayHive* hive = nullptr;
@@ -17990,32 +18010,93 @@ Y_UNIT_TEST_SUITE(THeavyPerfTest) {
             });
         NTestSuiteTHiveTest::MakeSureTabletIsUp(runtime, hiveTablet, 0);
         const auto recipient = ResolveTablet(runtime, hiveTablet);
+        auto automaticBalancer = runtime.AddObserver<NHive::TEvPrivate::TEvProcessTabletBalancer>(
+            [&](auto& ev) {
+                // In the fixed series, only the explicitly scheduled manual scan is offered.
+                if (fixedControls && ev->Recipient == recipient) {
+                    ev.Reset();
+                }
+            });
         TMap<ui32, TActorId> senders;
         for (const auto& [node, index] : nodeIndexes) {
             senders.emplace(node, runtime.AllocateEdgeActor(index));
         }
         TMap<ui64, ui64> tablets;
         const auto owner = MakeTabletID(false, 1);
-        for (const auto& [alias, node] : owners) {
-            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, tablets.size(), TTabletTypes::Dummy, BINDED_CHANNELS);
+        const ui64 population = FromString<ui64>(GetEnv("HIVE_REPLAY_POPULATION", "0"));
+        auto createLeader = [&](ui32 node, ui64 index) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, index, TTabletTypes::Dummy, BINDED_CHANNELS);
             create->Record.AddAllowedNodeIDs(runtime.GetNodeId(nodeIndexes.at(node)));
-            tablets.emplace(alias, NTestSuiteTHiveTest::SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true));
+            return NTestSuiteTHiveTest::SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+        };
+        if (population) {
+            // Populate the real Hive leader and node indexes. One Local per transport
+            // node participates in the replay without booting a dummy actor per alias.
+            TVector<ui64> representatives;
+            for (ui32 node = 0; node < nodeIndexes.size(); ++node) {
+                representatives.push_back(createLeader(node, node));
+            }
+            constexpr ui64 firstId = 1ULL << 42;
+            const ui64 seeded = runtime.RunCall([&] {
+                ui64 count = 0;
+                for (ui64 alias = 1; alias <= population; ++alias) {
+                    const ui32 node = (alias - 1) % representatives.size();
+                    const auto* representative = hive->FindTablet(representatives[node]);
+                    UNIT_ASSERT(representative && representative->Node);
+                    const ui64 id = firstId + alias;
+                    UNIT_ASSERT(!hive->FindTablet(id));
+                    auto& leader = hive->GetTablet(id);
+                    leader.Type = representative->Type;
+                    leader.State = representative->State;
+                    leader.ObjectDomain = representative->ObjectDomain;
+                    leader.ObjectId = representative->ObjectId;
+                    leader.ChangeVolatileState(NKikimrHive::TABLET_VOLATILE_STATE_STOPPED);
+                    leader.BecomeRunning(representative->Node->Id, NHive::EHiveEventReason::BootQueue);
+                    ++count;
+                }
+                return count;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(seeded, population);
+            for (const auto& [alias, node] : owners) {
+                UNIT_ASSERT(alias && alias <= population);
+                UNIT_ASSERT_VALUES_EQUAL((alias - 1) % representatives.size(), node);
+                tablets.emplace(alias, firstId + alias);
+            }
+        } else {
+            for (const auto& [alias, node] : owners) {
+                tablets.emplace(alias, createLeader(node, tablets.size()));
+            }
         }
         TMap<ui64, ui64> expectedStorage;
+        THashMap<ui64, size_t> lastStorageReport;
+        size_t reportIndex = 0;
         for (auto& report : reports) {
             for (auto& metric : *report.Record.MutableTabletMetrics()) {
                 metric.SetTabletID(tablets.at(metric.GetTabletID()));
                 if (metric.GetResourceUsage().HasStorage()) {
                     expectedStorage[metric.GetTabletID()] = metric.GetResourceUsage().GetStorage();
+                    lastStorageReport[metric.GetTabletID()] = reportIndex;
                 }
             }
+            ++reportIndex;
         }
+        UNIT_ASSERT(!fixedControls || population);
+        const auto controlClient = runtime.AllocateEdgeActor();
         const auto fence = runtime.AllocateEdgeActor();
         THashSet<TActorId> replaySenders;
         for (const auto& entry : senders) {
             replaySenders.insert(entry.second);
         }
+        const auto profilePath = GetEnv("HIVE_REPLAY_CPU_PROFILE");
+        TDynamicLibrary profiler;
+        if (!profilePath.empty()) {
+            profiler.Open("libprofiler.so.0");
+            profiler.SetUnloadable(false);
+        }
         for (unsigned pass = 0; pass < 2; ++pass) {
+            // The measured pass changes storage after warm-up on the same offered timeline.
+            auto storageForPass = [&](ui64 value) { return population && pass == 0 ? value / 2 : value; };
+            size_t visibleStorage = 0;
             TVector<bool> seen(reports.size(), false);
             TVector<ui64> latencies;
             size_t backgroundReports = 0;
@@ -18030,7 +18111,60 @@ Y_UNIT_TEST_SUITE(THeavyPerfTest) {
                     ++drains;
                 }
             });
+            TActorId statsClient;
+            if (population) {
+                statsClient = runtime.AllocateEdgeActor();
+            }
             TInstant start = runtime.GetCurrentTime();
+            using TExecutorCounters = NTabletFlatExecutor::TExecutorCounters;
+            const auto redoBefore = hive->ExecutorCounter(TExecutorCounters::DB_REDO_WRITTEN_BYTES);
+            const auto transactionsBefore = hive->ExecutorCounter(TExecutorCounters::TX_RW_COMPLETED);
+            const auto manualBefore = hive->ManualBalancer().TotalRuns;
+            const auto allBefore = hive->CompletedBalancers();
+            const auto queryOffset = TDuration::MicroSeconds(reports.back().OffsetUs / 2);
+            TInstant queryDelivered;
+            TDuration queryLatency, queryWall;
+            size_t replies = 0;
+            size_t managementReplies = 0;
+            TDuration managementLatency;
+            auto managementResponse = runtime.AddObserver<NMon::TEvRemoteBinaryInfoRes>([&](auto& ev) {
+                if (ev->Recipient == controlClient) {
+                    const TStringBuf raw(ev->Get()->Blob);
+                    UNIT_ASSERT_C(raw.StartsWith("HTTP/1.1 200 ") && raw.EndsWith(R"({"status":"STARTED"})"), raw);
+                    UNIT_ASSERT_VALUES_EQUAL(++managementReplies, 1);
+                    managementLatency = runtime.GetCurrentTime() - (start + TDuration::MicroSeconds(reports.back().OffsetUs / 4));
+                    ev.Reset();
+                }
+            });
+            size_t offered = 0, acknowledged = 0, peakOutstanding = 0;
+            auto offeredReport = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+                if (ev->GetRecipientRewrite() == recipient && replaySenders.contains(ev->Sender)) {
+                    ++offered;
+                    peakOutstanding = std::max(peakOutstanding, offered - acknowledged);
+                }
+            });
+            auto domainRequest = runtime.AddObserver<TEvHive::TEvRequestHiveDomainStats>([&](auto& ev) {
+                if (ev->Sender == statsClient) {
+                    queryDelivered = TInstant::Now();
+                }
+            });
+            auto domainResponse = runtime.AddObserver<TEvHive::TEvResponseHiveDomainStats>([&](auto& ev) {
+                if (ev->Recipient == statsClient) {
+                    UNIT_ASSERT_VALUES_EQUAL(++replies, 1);
+                    queryLatency = runtime.GetCurrentTime() - (start + queryOffset);
+                    queryWall = TInstant::Now() - queryDelivered;
+                    ui64 running = 0;
+                    for (const auto& domain : ev->Get()->Record.GetDomainStats()) {
+                        for (const auto& state : domain.GetStateStats()) {
+                            if (state.GetVolatileState() == NKikimrHive::TABLET_VOLATILE_STATE_RUNNING) {
+                                running += state.GetCount();
+                            }
+                        }
+                    }
+                    UNIT_ASSERT_GE(running, population);
+                    ev.Reset();
+                }
+            });
             auto ack = runtime.AddObserver<TEvLocal::TEvTabletMetricsAck>([&](auto& ev) {
                 if (ev->Cookie == 0 || ev->Cookie > reports.size()) {
                     return;
@@ -18042,11 +18176,20 @@ Y_UNIT_TEST_SUITE(THeavyPerfTest) {
                 }
                 const auto& reply = ev->Get()->Record;
                 UNIT_ASSERT(!seen[index]);
+                ++acknowledged;
+                UNIT_ASSERT(acknowledged <= offered);
                 UNIT_ASSERT_VALUES_EQUAL(reply.TabletIdSize(), report.Record.TabletMetricsSize());
                 UNIT_ASSERT_VALUES_EQUAL(reply.FollowerIdSize(), report.Record.TabletMetricsSize());
                 for (size_t j = 0; j < reply.TabletIdSize(); ++j) {
                     UNIT_ASSERT_VALUES_EQUAL(reply.GetTabletId(j), report.Record.GetTabletMetrics(j).GetTabletID());
                     UNIT_ASSERT_VALUES_EQUAL(reply.GetFollowerId(j), 0);
+                    const auto& metric = report.Record.GetTabletMetrics(j);
+                    if (population && metric.GetResourceUsage().HasStorage() && lastStorageReport.at(metric.GetTabletID()) == index) {
+                        const auto* leader = hive->FindTablet(metric.GetTabletID());
+                        UNIT_ASSERT(leader);
+                        UNIT_ASSERT_VALUES_EQUAL(leader->GetResourceValues().Storage, storageForPass(expectedStorage.at(metric.GetTabletID())));
+                        ++visibleStorage;
+                    }
                 }
                 seen[index] = true;
                 const auto elapsed = (runtime.GetCurrentTime() - start).MicroSeconds();
@@ -18054,36 +18197,136 @@ Y_UNIT_TEST_SUITE(THeavyPerfTest) {
                 latencies.push_back(elapsed - report.OffsetUs);
                 ev.Reset();
             });
+            TVector<size_t> wireSizes;
+            ui64 wireBytes = 0;
             TVector<TAutoPtr<IEventHandle>> events;
             for (size_t i = 0; i < reports.size(); ++i) {
-                const auto bytes = reports[i].Record.SerializeAsString();
+                auto frame = reports[i].Record;
+                if (population && pass == 0) {
+                    for (auto& metric : *frame.MutableTabletMetrics()) {
+                        if (metric.GetResourceUsage().HasStorage()) {
+                            metric.MutableResourceUsage()->SetStorage(storageForPass(metric.GetResourceUsage().GetStorage()));
+                        }
+                    }
+                }
+                const auto bytes = frame.SerializeAsString();
+                wireBytes += bytes.size();
+                wireSizes.push_back(bytes.size());
                 auto wire = MakeIntrusive<NActors::TEventSerializedData>(TRope(TString(bytes)), NActors::TEventSerializationInfo{});
                 events.emplace_back(new IEventHandle(TEvHive::TEvTabletMetrics::EventType, 0,
                     recipient, senders.at(reports[i].Node), std::move(wire), i + 1));
             }
+            Sort(wireSizes);
+            const auto feeder = runtime.AllocateEdgeActor();
+            size_t nextReport = 0;
+            auto feed = [&] {
+                const TInstant now = runtime.GetCurrentTime();
+                // Request the following window as soon as this one begins.
+                // Delivering a timer to an edge mailbox may take virtual time.
+                const size_t begin = nextReport;
+                const size_t end = Min(begin + 256, reports.size());
+                while (nextReport < end) {
+                    const TInstant due = start + TDuration::MicroSeconds(reports[nextReport].OffsetUs);
+                    UNIT_ASSERT_C(now <= due, "report " << nextReport << " late by " << (now - due));
+                    runtime.Schedule(events[nextReport++], due - now);
+                }
+                if (nextReport < reports.size()) {
+                    const TInstant refill = start + TDuration::MicroSeconds(reports[begin].OffsetUs);
+                    runtime.Schedule(new IEventHandle(feeder, feeder, new TEvents::TEvWakeup()), refill - now);
+                }
+            };
+            auto feedWakeup = runtime.AddObserver<TEvents::TEvWakeup>([&](auto& ev) {
+                if (ev->Recipient == feeder) {
+                    ev.Reset();
+                    feed();
+                }
+            });
+            Cerr << "HIVE_REPLAY_BEGIN pass=" << pass << Endl;
+            if (pass && profiler.IsLoaded()) {
+                auto startProfile = reinterpret_cast<int (*)(const char*)>(profiler.Sym("ProfilerStart"));
+                UNIT_ASSERT(startProfile(profilePath.c_str()));
+            }
             const auto before = TRusage::Get();
             const auto wallStart = TInstant::Now();
-            for (size_t i = 0; i < reports.size(); ++i) {
-                runtime.Schedule(events[i], TDuration::MicroSeconds(reports[i].OffsetUs));
+            if (population) {
+                auto query = MakeHolder<TEvHive::TEvRequestHiveDomainStats>();
+                query->Record.SetReturnMetrics(true);
+                runtime.Schedule(new IEventHandle(recipient, statsClient, query.Release()),
+                    TDuration::MicroSeconds(reports.back().OffsetUs / 2));
             }
+            if (fixedControls) {
+                NActorsProto::TRemoteHttpInfo request;
+                request.SetMethod(HTTP_METHOD_POST);
+                request.SetPath("/app");
+                auto* page = request.AddQueryParams();
+                page->SetKey("page");
+                page->SetValue("Rebalance");
+                auto* movements = request.AddQueryParams();
+                movements->SetKey("movements");
+                movements->SetValue("1");
+                runtime.Schedule(new IEventHandle(recipient, controlClient, new NMon::TEvRemoteHttpInfo(std::move(request))),
+                    TDuration::MicroSeconds(reports.back().OffsetUs / 4));
+            }
+            feed();
             runtime.WaitFor("replay acknowledgements and metric queue", [&] {
                 return latencies.size() == reports.size() && hive->IsDrained();
             }, TDuration::MicroSeconds(reports.back().OffsetUs) + TDuration::Minutes(5));
             // An acknowledged final node heartbeat fences earlier executor commits.
             runtime.Send(new IEventHandle(recipient, fence, new TEvHive::TEvTabletMetrics));
             runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(fence);
+            if (population) {
+                runtime.WaitFor("domain statistics response", [&]{ return replies == 1; }, TDuration::Minutes(5));
+            }
+            if (fixedControls) {
+                runtime.WaitFor("management response", [&]{ return managementReplies == 1; }, TDuration::Minutes(5));
+                UNIT_ASSERT_VALUES_EQUAL(replies, 1);
+                UNIT_ASSERT_VALUES_EQUAL(acknowledged, reports.size());
+                UNIT_ASSERT_VALUES_EQUAL(offered, reports.size());
+                runtime.WaitFor("manual balancer finished", [&] {
+                    return hive->ManualBalancer().TotalRuns == manualBefore + 1;
+                }, TDuration::Minutes(5));
+                UNIT_ASSERT_VALUES_EQUAL(hive->CompletedBalancers(), allBefore + 1);
+                UNIT_ASSERT(hive->ManualBalancer().LastRun.Raw.TabletsOnNodes > 0);
+            }
             const auto wall = TInstant::Now() - wallStart;
             const auto after = TRusage::Get();
+            if (pass && profiler.IsLoaded()) {
+                auto stopProfile = reinterpret_cast<void (*)()>(profiler.Sym("ProfilerStop"));
+                stopProfile();
+            }
+            Cerr << "HIVE_REPLAY_END pass=" << pass << Endl;
             for (const auto& [id, storage] : expectedStorage) {
                 const auto* tablet = hive->FindTablet(id, 0);
                 UNIT_ASSERT(tablet);
-                UNIT_ASSERT_VALUES_EQUAL(tablet->GetResourceValues().Storage, storage);
+                UNIT_ASSERT_VALUES_EQUAL(tablet->GetResourceValues().Storage, storageForPass(storage));
+            }
+            if (population) {
+                UNIT_ASSERT_GE(visibleStorage, expectedStorage.size());
             }
             const auto cpu = (after.Utime - before.Utime) + (after.Stime - before.Stime);
             Sort(latencies);
             Cerr << "HIVE_REPLAY pass=" << pass << " events=" << reports.size() << " records=" << records
+                 << " visible_storage_at_ack=" << visibleStorage << " model_population=" << population << " active_tablets=" << owners.size()
                  << " process_cpu_us=" << cpu.MicroSeconds() << " wall_us=" << wall.MicroSeconds()
                  << " ack_virtual_p99_us=" << latencies[(latencies.size() * 99 + 99) / 100 - 1]
+                 << " wire_bytes=" << wireBytes << " wire_p50_bytes=" << wireSizes[wireSizes.size() / 2]
+                 << " wire_p99_bytes=" << wireSizes[(wireSizes.size() * 99 + 99) / 100 - 1]
+                 << " redo_bytes=" << hive->ExecutorCounter(TExecutorCounters::DB_REDO_WRITTEN_BYTES) - redoBefore
+                 << " executor_rw_tx=" << hive->ExecutorCounter(TExecutorCounters::TX_RW_COMPLETED) - transactionsBefore
+                 << " max_outstanding_reports=" << peakOutstanding
+                 << " management_virtual_us=" << managementLatency.MicroSeconds()
+                 << " domain_virtual_us=" << queryLatency.MicroSeconds() << " domain_wall_us=" << queryWall.MicroSeconds()
+                 << " manual_balancers=" << hive->ManualBalancer().TotalRuns - manualBefore
+                 << " all_balancers=" << hive->CompletedBalancers() - allBefore
+                 << " placement_visited=" << hive->ManualBalancer().LastRun.Raw.TabletsOnNodes
+                 << " placement_eligible=" << hive->ManualBalancer().LastRun.Raw.TabletsEligible
+                 << " placement_SkippedPolicy=" << hive->ManualBalancer().LastRun.Raw.SkippedPolicy
+                 << " placement_SkippedCooldown=" << hive->ManualBalancer().LastRun.Raw.SkippedCooldown
+                 << " placement_SkippedNoMetric=" << hive->ManualBalancer().LastRun.Raw.SkippedNoMetric
+                 << " placement_SkippedDataCenterBalance=" << hive->ManualBalancer().LastRun.Raw.SkippedDataCenterBalance
+                 << " placement_SkippedPinned=" << hive->ManualBalancer().LastRun.Raw.SkippedPinned
+                 << " placement_SkippedObjectFilter=" << hive->ManualBalancer().LastRun.Raw.SkippedObjectFilter
+                 << " placement_movements=" << hive->ManualBalancer().LastRunMovements
                  << " background_reports=" << backgroundReports << " deferred_drains=" << drains
                  << " ack_virtual_max_us=" << latencies.back() << " peak_rss_bytes=" << after.MaxRss << Endl;
         }

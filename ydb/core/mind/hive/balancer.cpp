@@ -314,48 +314,64 @@ protected:
     // map of tablets is needed.
     void CountTablet(TTabletInfo* tablet, ui64 TTabletCounters::* counter, ETabletCounter bit) {
         ++(RunStats.Raw.*counter);
-        if (tablet->MarkCountedByBalancerRun(RunId, static_cast<ui8>(bit))) {
+        if (tablet->MarkCountedByBalancerRun(RunId, ui16{1} << static_cast<ui8>(bit))) {
             ++(RunStats.Unique.*counter);
         }
     }
 
+    // Every visit records both membership and one classification. Mark both
+    // bits together, even when only one is new on a subsequent pass.
+    void CountVisitedTablet(TTabletInfo::TPlacementState& state, ui64 TTabletCounters::* counter, ETabletCounter bit) {
+        constexpr ui16 visited = ui16{1} << static_cast<ui8>(ETabletCounter::TabletsOnNodes);
+        const ui16 outcome = ui16{1} << static_cast<ui8>(bit);
+        const ui16 added = state.MarkCounted(RunId, visited | outcome);
+        ++RunStats.Raw.TabletsOnNodes;
+        ++(RunStats.Raw.*counter);
+        RunStats.Unique.TabletsOnNodes += (added & visited) != 0;
+        RunStats.Unique.*counter += (added & outcome) != 0;
+    }
+
     // counts the reason a tablet is not suitable in RunStats
-    bool IsTabletSuitableForBalancing(TTabletInfo* tablet, TInstant now) {
-        if (!tablet->IsAllowedByBalancerPolicy()) {
-            CountTablet(tablet, &TTabletCounters::SkippedPolicy, ETabletCounter::SkippedPolicy);
+    bool IsTabletSuitableForBalancing(TTabletInfo::TPlacementState& state, TInstant now,
+                                      TDuration cooldown, bool filterTypes) {
+        auto* tablet = state.Tablet;
+        if (state.Policy != TTabletInfo::EBalancerPolicy::POLICY_BALANCE
+                || (filterTypes && Hive->IsInBalancerIgnoreList(tablet->GetTabletType()))) {
+            CountVisitedTablet(state, &TTabletCounters::SkippedPolicy, ETabletCounter::SkippedPolicy);
             return false;
         }
-        if (tablet->IsInBalancerCooldown(now)) {
-            CountTablet(tablet, &TTabletCounters::SkippedCooldown, ETabletCounter::SkippedCooldown);
+        if (now - state.LastDecision <= cooldown) {
+            CountVisitedTablet(state, &TTabletCounters::SkippedCooldown, ETabletCounter::SkippedCooldown);
             return false;
         }
         if (Settings.FilterObjectId && tablet->GetObjectId() != *Settings.FilterObjectId) {
-            CountTablet(tablet, &TTabletCounters::SkippedObjectFilter, ETabletCounter::SkippedObjectFilter);
+            CountVisitedTablet(state, &TTabletCounters::SkippedObjectFilter, ETabletCounter::SkippedObjectFilter);
             return false;
         }
         if (IsDataCenterBalancer()) {
             // only the tablets which are counted in data centers' balance, regardless of their metrics
             if (!tablet->CountedForDataCenterBalance) {
-                CountTablet(tablet, &TTabletCounters::SkippedDataCenterBalance, ETabletCounter::SkippedDataCenterBalance);
+                CountVisitedTablet(state, &TTabletCounters::SkippedDataCenterBalance, ETabletCounter::SkippedDataCenterBalance);
                 return false;
             }
         } else if (IsNamedResourceBalancer()) {
             // only the tablets which a move would not interrupt
             const auto* value = tablet->GetResourceValues().NamedResources.Find(Settings.NamedResource);
             if (value == nullptr || !value->IsTransferable()) {
-                CountTablet(tablet, &TTabletCounters::SkippedNoMetric, ETabletCounter::SkippedNoMetric);
+                CountVisitedTablet(state, &TTabletCounters::SkippedNoMetric, ETabletCounter::SkippedNoMetric);
                 return false;
             }
         } else if (!tablet->HasMetric(Settings.ResourceToBalance)) {
-            CountTablet(tablet, &TTabletCounters::SkippedNoMetric, ETabletCounter::SkippedNoMetric);
+            CountVisitedTablet(state, &TTabletCounters::SkippedNoMetric, ETabletCounter::SkippedNoMetric);
             return false;
         }
         if (tablet->IsPinnedToNode()) {
             // The tablet accounts for most of its node's usage, so moving it would only relocate the
             // load. Leave it where it is and let the balancer drain the rest of the node instead.
-            CountTablet(tablet, &TTabletCounters::SkippedPinned, ETabletCounter::SkippedPinned);
+            CountVisitedTablet(state, &TTabletCounters::SkippedPinned, ETabletCounter::SkippedPinned);
             return false;
         }
+        CountVisitedTablet(state, &TTabletCounters::TabletsEligible, ETabletCounter::TabletsEligible);
         return true;
     }
 
@@ -421,15 +437,26 @@ protected:
                 continue;
             }
             const std::unordered_set<TTabletInfo*>& nodeTablets = itTablets->second;
-            std::vector<TTabletInfo*> tablets;
-            tablets.reserve(nodeTablets.size());
             ++RunStats.NodesConsidered;
-            for (TTabletInfo* tablet : nodeTablets) {
-                CountTablet(tablet, &TTabletCounters::TabletsOnNodes, ETabletCounter::TabletsOnNodes);
-                if (IsTabletSuitableForBalancing(tablet, now)) {
-                    CountTablet(tablet, &TTabletCounters::TabletsEligible, ETabletCounter::TabletsEligible);
-                    tablet->UpdateWeight();
-                    tablets.emplace_back(tablet);
+            size_t eligible = 0;
+            const auto cooldown = Hive->GetTabletKickCooldownPeriod();
+            const bool filterTypes = !Hive->BalancerIgnoreTabletTypes.empty();
+            Y_DEBUG_ABORT_UNLESS(nodeTablets.size() == node->RunningPlacement.size());
+            for (auto& state : node->RunningPlacement) {
+                state.Eligible = IsTabletSuitableForBalancing(state, now, cooldown, filterTypes);
+                eligible += state.Eligible;
+            }
+
+            std::vector<TTabletInfo*> tablets;
+            if (eligible) {
+                // Keep the original iteration order, including ties and the
+                // input order seen by randomized placement strategies.
+                tablets.reserve(eligible);
+                for (auto* tablet : nodeTablets) {
+                    if (tablet->GetPlacementState().Eligible) {
+                        tablet->UpdateWeight();
+                        tablets.emplace_back(tablet);
+                    }
                 }
             }
             YDB_LOG_TRACE("Balancer found tablets suitable for balancing on node",

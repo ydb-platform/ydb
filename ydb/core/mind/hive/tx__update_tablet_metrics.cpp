@@ -7,8 +7,12 @@ namespace NKikimr {
 namespace NHive {
 
 class TTxUpdateTabletMetrics : public TTransactionBase<THive> {
-    TEvHive::TEvTabletMetrics::TPtr Event;
-    TAutoPtr<TEvLocal::TEvTabletMetricsAck> Reply;
+    struct TReport {
+        std::unique_ptr<IEventHandle> Event;
+        THolder<TEvLocal::TEvTabletMetricsAck> Reply;
+    };
+
+    TVector<TReport> Reports;
     TVector<THive::TPersistedTabletMetrics> PersistedMetrics;
 
     static bool HasOnlyNamedResources(const NKikimrTabletBase::TMetrics& metrics,
@@ -28,17 +32,37 @@ class TTxUpdateTabletMetrics : public TTransactionBase<THive> {
 public:
     TTxUpdateTabletMetrics(TEvHive::TEvTabletMetrics::TPtr& ev, THive* hive)
         : TBase(hive)
-        , Event(ev)
-    {}
+    {
+        size_t records = ev->Get()->Record.TabletMetricsSize();
+        Reports.emplace_back(TReport{std::unique_ptr<IEventHandle>(ev.Release()), {}});
+        while (Reports.size() < Self->MaxTabletMetricReports && records < Self->MaxTabletMetricsBatch &&
+                Self->UpdateTabletMetricsInProgress < Self->MAX_UPDATE_TABLET_METRICS_IN_PROGRESS) {
+            auto next = Self->EventQueue.TryPopIf([&](IEventHandle& handle) {
+                if (handle.GetTypeRewrite() != TEvHive::TEvTabletMetrics::EventType) {
+                    return false;
+                }
+                const size_t count = handle.Get<TEvHive::TEvTabletMetrics>()->Record.TabletMetricsSize();
+                return count <= Self->MaxTabletMetricsBatch - records;
+            });
+            if (!next) {
+                break;
+            }
+            records += next->Get<TEvHive::TEvTabletMetrics>()->Record.TabletMetricsSize();
+            Reports.emplace_back(TReport{std::move(next), {}});
+            ++Self->UpdateTabletMetricsInProgress;
+            Self->UpdateCounterEventQueueSize(-1);
+        }
+    }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_UPDATE_TABLET_METRIC; }
 
-    bool Execute(TTransactionContext &txc, const TActorContext&) override {
+    using THeartbeatRows = TVector<std::pair<TFullTabletId, TTabletInfo*>>;
+
+    void ApplyReport(TReport& report, NIceDb::TNiceDb& db, THeartbeatRows& tablets, TVector<TNodeInfo*>& nodes) {
         TInstant now = TInstant::Now();
-        Reply = new TEvLocal::TEvTabletMetricsAck;
-        auto& record = Event->Get()->Record;
-        TNodeId nodeId = Event->Sender.NodeId();
-        NIceDb::TNiceDb db(txc.DB);
+        report.Reply = MakeHolder<TEvLocal::TEvTabletMetricsAck>();
+        auto& record = report.Event->Get<TEvHive::TEvTabletMetrics>()->Record;
+        TNodeId nodeId = report.Event->Sender.NodeId();
         TNodeInfo* node = Self->FindNode(nodeId);
         if (node != nullptr) {
             // Validate tablet metrics against the limits advertised in this batch.
@@ -73,19 +97,11 @@ public:
                     tablet->ActualizeTabletStatistics(now);
                     Self->QueueTabletMetrics(tablet);
 
-                    if (tablet->IsLeader()) {
-                        db.Table<Schema::Tablet>()
-                            .Key(tabletId)
-                            .Update<Schema::Tablet::Statistics>(tablet->Statistics);
-                    } else {
-                        db.Table<Schema::TabletFollowerTablet>()
-                            .Key(tabletId, followerId)
-                            .Update<Schema::TabletFollowerTablet::Statistics>(tablet->Statistics);
-                    }
+                    tablets.emplace_back(TFullTabletId{tabletId, followerId}, tablet);
                 }
             }
-            Reply->Record.AddTabletId(tabletId);
-            Reply->Record.AddFollowerId(followerId);
+            report.Reply->Record.AddTabletId(tabletId);
+            report.Reply->Record.AddFollowerId(followerId);
         }
         if (node != nullptr) {
             node->UpdateResourceTotalUsage(record, db);
@@ -101,7 +117,52 @@ public:
                 Self->NotEnoughResources = false;
                 Self->ProcessWaitQueue();
             }
-            db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::Statistics>(node->Statistics);
+            if (Find(nodes, node) == nodes.end()) {
+                nodes.push_back(node);
+            }
+        }
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        THeartbeatRows tablets;
+        TVector<TNodeInfo*> nodes;
+        for (auto& report : Reports) {
+            ApplyReport(report, db, tablets, nodes);
+        }
+        // The entire batch commits atomically. Persist only the final value
+        // for each key, in primary-key order, after processing reports in order.
+        std::sort(tablets.begin(), tablets.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        NKikimrHive::TTabletStatistics heartbeat;
+        std::optional<NIceDb::TUpdate<Schema::Tablet::Statistics>> encoded;
+        size_t heartbeatSize = 0;
+        for (size_t i = 0; i < tablets.size(); ++i) {
+            const auto& [id, tablet] = tablets[i];
+            if (i && tablets[i - 1].first == id) {
+                continue;
+            }
+            const auto& stats = tablet->Statistics;
+            if (tablet->IsLeader()) {
+                if (!encoded || heartbeat.GetLastAliveTimestamp() != stats.GetLastAliveTimestamp()) {
+                    heartbeat.SetLastAliveTimestamp(stats.GetLastAliveTimestamp());
+                    heartbeatSize = heartbeat.ByteSizeLong();
+                    encoded.emplace(heartbeat);
+                }
+                auto row = db.Table<Schema::Tablet>().Key(id.first);
+                if (stats.ByteSizeLong() == heartbeatSize) {
+                    row.Update(*encoded);
+                } else {
+                    row.Update<Schema::Tablet::Statistics>(stats);
+                }
+            } else {
+                db.Table<Schema::TabletFollowerTablet>().Key(id.first, id.second)
+                    .Update<Schema::TabletFollowerTablet::Statistics>(stats);
+            }
+        }
+        for (const auto* node : nodes) {
+            db.Table<Schema::Node>().Key(node->Id).Update<Schema::Node::Statistics>(node->Statistics);
         }
         // A small pending batch can share the heartbeat commit and its executor work.
         // Leave larger backlogs to the bounded background drain.
@@ -115,8 +176,10 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         Self->ConfirmPersistedTabletMetrics(PersistedMetrics);
-        ctx.Send(Event->Sender, Reply.Release(), 0, Event->Cookie);
-        Self->UpdateTabletMetricsInProgress--;
+        for (auto& report : Reports) {
+            ctx.Send(report.Event->Sender, report.Reply.Release(), 0, report.Event->Cookie);
+        }
+        Self->UpdateTabletMetricsInProgress -= Reports.size();
     }
 };
 

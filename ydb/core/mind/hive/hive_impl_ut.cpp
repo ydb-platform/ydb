@@ -496,6 +496,70 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
         check(161, std::nullopt);
     }
 
+    Y_UNIT_TEST(RunningPlacementCarriesPolicyCooldownAndVisitAcrossNodes) {
+        TTabletStateTest test(2);
+        auto& first = test.Hive.Node(1);
+        auto& second = test.Hive.Node(2);
+        auto& a = test.CreateStoppedTablet(100);
+        auto& b = test.CreateStoppedTablet(200);
+        const TInstant decision = TInstant::Seconds(17);
+        a.MakeBalancerDecision(decision);
+        UNIT_ASSERT(a.BecomeRunning(first.Id, EHiveEventReason::StatusOk));
+        UNIT_ASSERT(b.BecomeRunning(first.Id, EHiveEventReason::StatusOk));
+        b.GetPlacementState().Policy = NKikimrHive::EBalancerPolicy::POLICY_IGNORE;
+        UNIT_ASSERT_VALUES_EQUAL(b.MarkCountedByBalancerRun(8, 3), 3);
+        UNIT_ASSERT(a.BecomeStopped(EHiveEventReason::StopRequest));
+        UNIT_ASSERT_VALUES_EQUAL(first.RunningPlacement.size(), 1);
+        UNIT_ASSERT(first.RunningPlacement.front().Tablet == &b);
+        UNIT_ASSERT(!b.IsAllowedByBalancerPolicy());
+        UNIT_ASSERT_VALUES_EQUAL(b.MarkCountedByBalancerRun(8, 3), 0);
+        UNIT_ASSERT(b.BecomeStopped(EHiveEventReason::StopRequest));
+        UNIT_ASSERT(first.RunningPlacement.empty());
+        UNIT_ASSERT(b.BecomeRunning(second.Id, EHiveEventReason::StatusOk));
+        UNIT_ASSERT_VALUES_EQUAL(b.MarkCountedByBalancerRun(8, 3), 0);
+        UNIT_ASSERT(!b.IsAllowedByBalancerPolicy());
+        UNIT_ASSERT(a.BecomeRunning(second.Id, EHiveEventReason::StatusOk));
+        UNIT_ASSERT_VALUES_EQUAL(a.GetPlacementState().LastDecision, decision);
+        UNIT_ASSERT_VALUES_EQUAL(second.RunningPlacement.size(), 2);
+    }
+
+    Y_UNIT_TEST(BalancerVisitCountsNewOutcomesOncePerRun) {
+        TProtoMetricsCheckpointTest test;
+        auto& tablet = test.Tablet();
+        constexpr ui16 visited = 1;
+        constexpr ui16 skipped = 2;
+        constexpr ui16 eligible = 4;
+        UNIT_ASSERT_VALUES_EQUAL(tablet.MarkCountedByBalancerRun(8, visited | skipped), visited | skipped);
+        UNIT_ASSERT_VALUES_EQUAL(tablet.MarkCountedByBalancerRun(8, visited | eligible), eligible);
+        UNIT_ASSERT_VALUES_EQUAL(tablet.MarkCountedByBalancerRun(8, visited | eligible), 0);
+        UNIT_ASSERT_VALUES_EQUAL(tablet.MarkCountedByBalancerRun(9, visited | eligible), visited | eligible);
+    }
+
+    Y_UNIT_TEST(AggregateColumnsSurviveAnEarlierCommit) {
+        TProtoMetricsCheckpointTest test;
+        auto& tablet = test.Tablet();
+        auto sample = test.Sample();
+        tablet.UpdateResourceUsage(sample);
+        tablet.UpdateResourceUsage(sample);
+        const auto initial = tablet.GetUnsubmittedAggregatesRevision();
+        UNIT_ASSERT(initial);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(tablet.GetPendingAggregateColumns()), ui32(TTabletInfo::AllAggregateColumns));
+        tablet.MarkMetricsSubmitted(tablet.GetUnsubmittedProtoMetricsRevision(), initial);
+
+        sample.SetCPU(110);
+        tablet.UpdateResourceUsage(sample);
+        const auto cpu = tablet.GetUnsubmittedAggregatesRevision();
+        UNIT_ASSERT(cpu > initial);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(tablet.GetPendingAggregateColumns()), ui32(TTabletInfo::CpuColumn));
+        tablet.MarkMetricsSubmitted(tablet.GetUnsubmittedProtoMetricsRevision(), cpu);
+
+        sample.SetMemory(1100);
+        tablet.UpdateResourceUsage(sample);
+        tablet.ConfirmAggregatesPersistence(cpu);
+        UNIT_ASSERT(tablet.GetUnsubmittedAggregatesRevision() > cpu);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(tablet.GetPendingAggregateColumns()), ui32(TTabletInfo::MemoryColumn));
+    }
+
     Y_UNIT_TEST(AggregateCheckpointRejectsStaleCommits) {
         TProtoMetricsCheckpointTest test;
         auto& tablet = test.Tablet();

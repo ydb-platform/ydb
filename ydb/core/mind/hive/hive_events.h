@@ -46,6 +46,7 @@ struct TEvPrivate {
         EvCheckNamedResourceEstimates,
         EvProcessPileDrains,
         EvApplyForcedReassign,
+        EvFlushTabletMetricReports,
         EvEnd
     };
 
@@ -111,6 +112,8 @@ struct TEvPrivate {
     struct TEvProcessPendingOperations : TEventLocal<TEvProcessPendingOperations, EvProcessPendingOperations> {};
 
     struct TEvBalancerOut : TEventLocal<TEvBalancerOut, EvBalancerOut> {};
+
+    struct TEvFlushTabletMetricReports : TEventLocal<TEvFlushTabletMetricReports, EvFlushTabletMetricReports> {};
 
     struct TEvProcessIncomingEvent : TEventLocal<TEvProcessIncomingEvent, EvProcessIncomingEvent> {};
 

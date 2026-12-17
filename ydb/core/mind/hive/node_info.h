@@ -7,6 +7,7 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/intrlist.h>
 
+#include <deque>
 #include <memory>
 
 namespace NKikimr {
@@ -81,6 +82,7 @@ public:
     TVector<TActorId> DrainInitiators;
     TDrainSettings DrainSettings;
     std::unordered_map<TTabletInfo::EVolatileState, std::unordered_set<TTabletInfo*>> Tablets;
+    std::deque<TTabletInfo::TPlacementState> RunningPlacement;
     std::unordered_map<TTabletTypes::EType, std::unordered_set<TTabletInfo*>> TabletsRunningByType;
     std::unordered_map<TFullObjectId, std::unordered_set<TTabletInfo*>> TabletsOfObject;
     // Number of alive tablets counted when balancing tablets between data centers, see THive::CheckDataCenterBalance

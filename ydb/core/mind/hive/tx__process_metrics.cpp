@@ -9,9 +9,16 @@ namespace NHive {
 void THive::PersistQueuedTabletMetrics(NIceDb::TNiceDb& db, TVector<TPersistedTabletMetrics>& persisted) {
     persisted.clear();
     const size_t count = std::min(ProcessTabletMetricsQueue.size(), MaxTabletMetricsBatch);
+    NKikimrTabletBase::TMetrics protoMetrics;
+    // Keep the FIFO boundary for this commit and visit its DB keys in order.
+    TVector<TFullTabletId> keys;
+    keys.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        auto tabletId = ProcessTabletMetricsQueue.front();
+        keys.push_back(ProcessTabletMetricsQueue.front());
         ProcessTabletMetricsQueue.pop();
+    }
+    std::sort(keys.begin(), keys.end());
+    for (const auto& tabletId : keys) {
         auto* tablet = FindTablet(tabletId);
         if (tablet == nullptr) {
             continue;
@@ -26,13 +33,43 @@ void THive::PersistQueuedTabletMetrics(NIceDb::TNiceDb& db, TVector<TPersistedTa
         auto row = db.Table<Schema::Metrics>().Key(tabletId);
         const auto& aggregates = tablet->GetResourceMetricsAggregates();
         auto updateAggregates = [&](const auto&... extraColumns) {
-            row.Update(extraColumns...,
-                NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU),
-                NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory),
-                NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
+            // Keep one row update. Use the pending column mask to avoid
+            // serializing unchanged window histories and adding them to redo.
+            switch (tablet->GetPendingAggregateColumns()) {
+                case TTabletInfo::CpuColumn:
+                    row.Update(extraColumns..., NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU));
+                    break;
+                case TTabletInfo::MemoryColumn:
+                    row.Update(extraColumns..., NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory));
+                    break;
+                case TTabletInfo::NetworkColumn:
+                    row.Update(extraColumns..., NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
+                    break;
+                case TTabletInfo::CpuColumn | TTabletInfo::MemoryColumn:
+                    row.Update(extraColumns...,
+                        NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU),
+                        NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory));
+                    break;
+                case TTabletInfo::CpuColumn | TTabletInfo::NetworkColumn:
+                    row.Update(extraColumns...,
+                        NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU),
+                        NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
+                    break;
+                case TTabletInfo::MemoryColumn | TTabletInfo::NetworkColumn:
+                    row.Update(extraColumns...,
+                        NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory),
+                        NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
+                    break;
+                default:
+                    row.Update(extraColumns...,
+                        NIceDb::TUpdate<Schema::Metrics::MaximumCPU>(aggregates.MaximumCPU),
+                        NIceDb::TUpdate<Schema::Metrics::MaximumMemory>(aggregates.MaximumMemory),
+                        NIceDb::TUpdate<Schema::Metrics::MaximumNetwork>(aggregates.MaximumNetwork));
+                    break;
+            }
         };
         if (protoRevision) {
-            NKikimrTabletBase::TMetrics protoMetrics;
+            protoMetrics.Clear();
             tablet->GetResourceValues().ToProto(&protoMetrics);
             NIceDb::TUpdate<Schema::Metrics::ProtoMetrics> update(protoMetrics);
             if (aggregatesRevision) {

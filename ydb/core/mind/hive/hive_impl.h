@@ -576,6 +576,9 @@ protected:
     TSequenceGenerator Sequencer;
     TOwnershipKeeper Keeper;
     TEventPriorityQueue<THive> EventQueue{*this};
+    static constexpr size_t MaxTabletMetricReports = 16;
+    TVector<IEventHandle::TPtr> BufferedTabletMetricReports;
+    bool TabletMetricFlushScheduled = false;
     ui64 OperationsLogIndex = 0;
     std::vector<TActorId> ActorsWaitingToMoveTablets;
     std::queue<TNodePing> NodePingQueue;
@@ -1433,6 +1436,9 @@ protected:
     void RequestPoolsInformation(bool onlyWaiting = false);
     void RequestFreeSequence();
     void EnqueueIncomingEvent(STATEFN_SIG);
+    void EnqueueTabletMetrics(STATEFN_SIG);
+    void FlushTabletMetricReports();
+    void Handle(TEvPrivate::TEvFlushTabletMetricReports::TPtr&);
     void EnqueueStoragePoolResult(STATEFN_SIG);
 
     bool SeenDomain(TSubDomainKey domain);

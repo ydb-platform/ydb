@@ -311,7 +311,7 @@ public:
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::ObjectID>(ObjectId);
                     tablet->BootMode = BootMode;
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::BootMode>(BootMode);
-                    tablet->BalancerPolicy = BalancerPolicy;
+                    tablet->GetPlacementState().Policy = BalancerPolicy;
                     db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::BalancerPolicy>(BalancerPolicy);
                     if (RequestData.HasIsBackup()) {
                         tablet->IsBackup = IsBackup;
@@ -434,7 +434,7 @@ public:
         tablet.ObjectId = {OwnerId, ObjectId};
         tablet.AssignDomains(ObjectDomain, AllowedDomains);
         tablet.Statistics.SetLastAliveTimestamp(now.MilliSeconds());
-        tablet.BalancerPolicy = BalancerPolicy;
+        tablet.GetPlacementState().Policy = BalancerPolicy;
         tablet.IsBackup = IsBackup;
         Self->RecordTabletEvent(tablet, EHiveEventType::Created, EHiveEventReason::OwnerRequest,
             TStringBuilder() << "type=" << TTabletTypes::TypeToStr(tablet.Type) << " channels=" << BoundChannels.size());
@@ -462,7 +462,7 @@ public:
                                                         NIceDb::TUpdate<Schema::Tablet::ObjectID>(tablet.ObjectId.second),
                                                         NIceDb::TUpdate<Schema::Tablet::ObjectDomain>(ObjectDomain),
                                                         NIceDb::TUpdate<Schema::Tablet::Statistics>(tablet.Statistics),
-                                                        NIceDb::TUpdate<Schema::Tablet::BalancerPolicy>(tablet.BalancerPolicy),
+                                                        NIceDb::TUpdate<Schema::Tablet::BalancerPolicy>(tablet.GetPlacementState().Policy),
                                                         NIceDb::TUpdate<Schema::Tablet::StoppedByTenant>(tablet.StoppedByTenant),
                                                         NIceDb::TUpdate<Schema::Tablet::IsBackup>(tablet.IsBackup),
                                                         NIceDb::TUpdate<Schema::Tablet::ConfirmedStorageVersion>(tablet.ConfirmedStorageVersion));

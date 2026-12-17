@@ -30,6 +30,10 @@ private:
             return Queue_.empty();
         }
 
+        NActors::IEventHandle* Front() const {
+            return Queue_.begin()->second.front().get();
+        }
+
         void Push(ui32 priority, std::unique_ptr<NActors::IEventHandle> ev) {
             Queue_[priority].push(std::move(ev));
         }
@@ -60,6 +64,16 @@ public:
             Actor_.PushProcessIncomingEvent();
         }
         EventQueue_.Push(priority, std::unique_ptr<NActors::IEventHandle>(ev.Release()));
+    }
+
+    // During ProcessEvent the consumer can drain adjacent eligible events.
+    // The outer dispatch schedules the next wakeup for whatever remains.
+    template <class TPredicate>
+    std::unique_ptr<NActors::IEventHandle> TryPopIf(TPredicate&& accept) {
+        if (EventQueue_.Empty() || !accept(*EventQueue_.Front())) {
+            return {};
+        }
+        return EventQueue_.Pop();
     }
 
     void ProcessIncomingEvent() {

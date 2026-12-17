@@ -16,6 +16,7 @@
 #include <util/datetime/base.h>
 #include <util/system/mutex.h>
 
+#include <memory>
 #include <type_traits>
 
 namespace NInterconnect::NRdma {
@@ -162,9 +163,23 @@ namespace NActors {
 
     class TActorSystem : TNonCopyable {
         struct TServiceMap;
+        class TSafeSenderSubSystem;
 
     public:
         const ui32 NodeId;
+
+        // May outlive the actor system. Sends are disabled before its pools stop.
+        class TSafeSender {
+        public:
+            bool Send(std::unique_ptr<IEventHandle> event) const;
+
+        private:
+            friend class TSafeSenderSubSystem;
+            mutable TMutex Lock;
+            TActorSystem* System = nullptr;
+        };
+
+        std::shared_ptr<const TSafeSender> GetSafeSender() const;
 
     private:
         THolder<TCpuManager> CpuManager;

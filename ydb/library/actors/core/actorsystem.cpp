@@ -162,6 +162,30 @@ namespace NActors {
         return buf;
     }
 
+    class TActorSystem::TSafeSenderSubSystem final : public ISubSystem {
+    public:
+        const std::shared_ptr<TSafeSender> Sender = std::make_shared<TSafeSender>();
+
+        void OnBeforeStart(TActorSystem& system) override {
+            TGuard guard(Sender->Lock);
+            Sender->System = &system;
+        }
+
+        void OnBeforeStop(TActorSystem&) override {
+            TGuard guard(Sender->Lock);
+            Sender->System = nullptr;
+        }
+    };
+
+    bool TActorSystem::TSafeSender::Send(std::unique_ptr<IEventHandle> event) const {
+        TGuard guard(Lock);
+        return System && System->Send(std::move(event));
+    }
+
+    std::shared_ptr<const TActorSystem::TSafeSender> TActorSystem::GetSafeSender() const {
+        return GetSubSystem<TSafeSenderSubSystem>()->Sender;
+    }
+
     TActorSystem::TActorSystem(THolder<TActorSystemSetup>& setup, void* appData,
                                TIntrusivePtr<NLog::TSettings> loggerSettings)
         : NodeId(setup->NodeId)
@@ -180,6 +204,7 @@ namespace NActors {
     {
         ServiceMap.Reset(new TServiceMap());
         SubSystems = std::move(SystemSetup->SubSystems);
+        RegisterSubSystem(std::make_unique<TSafeSenderSubSystem>());
         if (!GetSubSystem<TAllocationCacheSubSystem>()) {
             RegisterSubSystem(std::unique_ptr<TAllocationCacheSubSystem>(new TAllocationCacheSubSystem));
         }

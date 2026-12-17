@@ -50,6 +50,7 @@ struct TEvResourceBroker {
         EvTaskRemoved,
         EvResourceBrokerRequest,
         EvQueueUsageRequest,
+        EvReleaseReservation,
 
         EvTaskOperationError = EvSubmitTask + 512,
         EvResourceAllocated,
@@ -59,7 +60,7 @@ struct TEvResourceBroker {
         EvQueueUsageResponse,
     };
 
-    static_assert(EvQueueUsageRequest < EvTaskOperationError);
+    static_assert(EvReleaseReservation < EvTaskOperationError);
 
     struct TTask {
         /**
@@ -82,6 +83,7 @@ struct TEvResourceBroker {
         // A shared allocation lease will finish this task after the submitting
         // actor dies. Used for buffers still owned by asynchronous children.
         bool KeepOnClientDeath = false;
+        bool ManagedReservation = false;
         std::optional<std::weak_ptr<void>> OwnerLease = std::nullopt;
     };
 
@@ -120,8 +122,10 @@ struct TEvResourceBroker {
             return *this;
         }
 
-        // Submit this event from client to the local resource broker.
+        // Submit this event from client to the same broker recipient.
+        // A managed task must not carry a broker-owned cookie.
         TResourceReservation MakeReservation(TActorSystem& actorSystem, const TActorId& client);
+        TResourceReservation MakeReservation(TActorSystem& actorSystem, const TActorId& client, const TActorId& broker);
     };
 
     struct TStatus {
@@ -134,7 +138,8 @@ struct TEvResourceBroker {
             TASK_IN_FLY,
             // Cannot finish task which is still in queue.
             TASK_IN_QUEUE,
-            MEMORY_LIMIT_EXCEEDED
+            MEMORY_LIMIT_EXCEEDED,
+            INVALID_COOKIE
         };
 
         ECode Code;
@@ -206,6 +211,19 @@ struct TEvResourceBroker {
         {
             Y_ABORT_UNLESS(taskId);
         }
+    };
+
+    struct TEvReleaseReservation : public TEventLocal<TEvReleaseReservation, EvReleaseReservation> {
+        const ui64 TaskId;
+        const bool Cancel;
+        // The control block identifies the submission even after it expires.
+        const std::weak_ptr<void> OwnerLease;
+
+        TEvReleaseReservation(ui64 taskId, bool cancel, std::weak_ptr<void> ownerLease)
+            : TaskId(taskId)
+            , Cancel(cancel)
+            , OwnerLease(std::move(ownerLease))
+        {}
     };
 
     struct TEvNotifyActorDied : public TEventLocal<TEvNotifyActorDied, EvNotifyActorDied> {

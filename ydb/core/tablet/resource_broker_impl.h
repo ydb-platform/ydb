@@ -368,7 +368,8 @@ public:
     /**
      * Finish/cancel task and release its resources. Return <true, task> on success, and <false, task> otherwise.
      */
-    TTerminateTaskResult FinishTask(ui64 taskId, const TActorId &client, bool cancel, const TActorSystem &as);
+    TTerminateTaskResult FinishTask(ui64 taskId, const TActorId &client, bool cancel, const TActorSystem &as,
+                                    const std::optional<std::weak_ptr<void>>& ownerLease = std::nullopt);
 
     /**
      * Remove queued tasks and finish in-fly tasks submitted by specified client.
@@ -457,7 +458,8 @@ public:
     TOpError UpdateTask(const TEvResourceBroker::TEvUpdateTask &ev, const TActorId &sender);
     TOpError UpdateTaskCookie(const TEvResourceBroker::TEvUpdateTaskCookie &ev, const TActorId &sender);
     TOpError RemoveTask(const TEvResourceBroker::TEvRemoveTask &ev, const TActorId &sender);
-    TOpError FinishTask(const TEvResourceBroker::TEvFinishTask &ev, const TActorId &sender);
+    TOpError FinishTask(ui64 taskId, bool cancel, const TActorId &sender,
+                        const std::optional<std::weak_ptr<void>>& ownerLease = std::nullopt);
 
     void NotifyActorDied(const TEvResourceBroker::TEvNotifyActorDied &ev, const TActorId &sender);
 
@@ -489,6 +491,7 @@ public:
             HFunc(TEvResourceBroker::TEvUpdateTaskCookie, Handle);
             HFunc(TEvResourceBroker::TEvRemoveTask, Handle);
             HFunc(TEvResourceBroker::TEvFinishTask, Handle);
+            HFunc(TEvResourceBroker::TEvReleaseReservation, Handle);
             HFunc(TEvResourceBroker::TEvNotifyActorDied, Handle);
             HFunc(TEvResourceBroker::TEvConfigure, Handle);
             HFunc(TEvResourceBroker::TEvConfigRequest, Handle);
@@ -508,6 +511,7 @@ private:
     void Handle(TEvResourceBroker::TEvUpdateTaskCookie::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvRemoveTask::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvFinishTask::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvResourceBroker::TEvReleaseReservation::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvNotifyActorDied::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvConfigure::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvResourceBroker::TEvConfigRequest::TPtr &ev, const TActorContext &ctx);

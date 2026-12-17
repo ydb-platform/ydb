@@ -839,6 +839,101 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
                            {NLs::PartitionKeys({""})});
     }
 
+    // The same scenario as MergeBySizeDisabledByIcbControl, but the knob is
+    // disabled by the database-level override while the node-level control
+    // stays on; clearing the override restores the node-level behavior.
+    Y_UNIT_TEST(MergeBySizeDisabledByDatabaseSetting) {
+        NDataShard::gDbStatsDataSizeResolution = 1;
+        NDataShard::gDbStatsRowCountResolution = 1;
+
+        TTestBasicRuntime runtime;
+
+        TTestEnvOptions opts;
+        opts.EnableBackgroundCompaction(false);
+        opts.DataShardStatsReportIntervalSeconds(0);
+        TTestEnv env(runtime, opts);
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseLevelSettings(true);
+
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                        Name: "Table"
+                        Columns { Name: "key"       Type: "Utf8"}
+                        KeyColumnNames: ["key"]
+                        SplitBoundary { KeyPrefix { Tuple { Optional { Text: "A" } }}}
+                        PartitionConfig {
+                            PartitioningPolicy {
+                                MinPartitionsCount: 1
+                                SizeToSplit: 100500
+                            }
+                        }
+                        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({"A", ""})});
+
+        // Disable merge-by-size for the database via the DevUI action (the
+        // ICB control stays on).
+        const auto post = [&] {
+            return SendSchemeShardMonRequest(
+                       runtime, TTestTxConfig::SchemeShard,
+                       "/app?TabletID=" + ToString(TTestTxConfig::SchemeShard)
+                           + "&Page=DatabaseSettings&Action=ChangeDatabaseSettings&MergeBySizeEnabled=0",
+                       HTTP_METHOD_POST).Body;
+        };
+        UNIT_ASSERT_C(post().Contains("DatabaseSettings"), "expected redirect");
+
+        {
+            TBlockEvents<TEvDataShard::TEvPeriodicTableStats> statsBlocker(runtime);
+            THashSet<ui64> seenShards;
+            runtime.WaitFor("stats from both shards", [&]{
+                for (const auto& ev : statsBlocker) {
+                    seenShards.insert(ev->Get()->Record.GetDatashardId());
+                }
+                return seenShards.size() >= 2;
+            });
+            statsBlocker.Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+
+        // No merge must have happened while the database override is off.
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({"A", ""})});
+
+        // Clear the override (no field in the POST = inherit the node value);
+        // the next stats wave must merge both shards into one.
+        const auto clear = SendSchemeShardMonRequest(
+            runtime, TTestTxConfig::SchemeShard,
+            "/app?TabletID=" + ToString(TTestTxConfig::SchemeShard)
+                + "&Page=DatabaseSettings&Action=ChangeDatabaseSettings",
+            HTTP_METHOD_POST).Body;
+        UNIT_ASSERT_C(clear.Contains("DatabaseSettings"), "expected redirect");
+
+        TVector<ui64> shards;
+        auto shardCollector = [&shards](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusSuccess);
+            const auto& partitions = record.GetPathDescription().GetTablePartitions();
+            shards.clear();
+            shards.reserve(partitions.size());
+            for (const auto& partition : partitions) {
+                shards.emplace_back(partition.GetDatashardId());
+            }
+        };
+
+        while (true) {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true), {shardCollector});
+            if (shards.size() > 1) {
+                env.TestWaitTabletDeletion(runtime, shards);
+            } else {
+                break;
+            }
+        }
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({""})});
+    }
+
     void TryMergeWithInflyLimit(TTestActorRuntime &runtime, TTestEnv &env, const ui64 mergeNum, const ui64 remainMergeNum, const ui64 acceptedMergeNum, ui64 &txId) {
         const ui64 shardsNum = mergeNum * 2;
         const ui64 startMergePart = mergeNum - remainMergeNum;
@@ -2331,6 +2426,90 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
         Cerr << "TEST table final state:" << Endl << tableInfo.DebugString() << Endl;
         TestDescribeResult(tableInfo, {NLs::PartitionCount(expectedPartitionCount)});
     }
+
+    // The same table setup as TableSplitsUpToMaxPartitionsCount, but the
+    // split-by-load gate is disabled by the database-level override while the
+    // node-level control stays on; clearing the override restores splitting.
+    Y_UNIT_TEST(SplitByLoadDisabledByDatabaseSetting) {
+        TTestEnvOptions opts;
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime, opts);
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseLevelSettings(true);
+
+        const ui32 expectedPartitionCount = 5;
+        const ui32 cpuLoadThreshold = 1;    // percents
+        const ui64 cpuLoadSimulated = 100;  // percents
+
+        const auto tableScheme = Sprintf(
+            R"(
+                Name: "Table"
+                Columns { Name: "key"       Type: "Uint64"}
+                Columns { Name: "value"     Type: "Uint64"}
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 1
+                PartitionConfig {
+                    PartitioningPolicy {
+
+                        MaxPartitionsCount: %d  # replacement field for required number of partitions
+
+                        SplitByLoadSettings: {
+                            Enabled: true
+
+                            CpuPercentageThreshold: %d  # replacement field for cpu load split threshold, percents
+
+                        }
+                    }
+                }
+            )",
+            expectedPartitionCount,
+            cpuLoadThreshold
+        );
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", tableScheme);
+        env.TestWaitNotification(runtime, txId);
+
+        const auto postSettings = [&](const TString& params) {
+            TString query = "/app?TabletID=" + ToString(TTestTxConfig::SchemeShard)
+                + "&Page=DatabaseSettings&Action=ChangeDatabaseSettings";
+            if (params) {
+                query += "&" + params;
+            }
+            return SendSchemeShardMonRequest(runtime, TTestTxConfig::SchemeShard, query, HTTP_METHOD_POST).Body;
+        };
+
+        // The database override turns the gate off; the load simulation must
+        // not split the table.
+        UNIT_ASSERT_C(postSettings("SplitByLoadEnabled=0").Contains("DatabaseSettings"), "expected redirect");
+
+        SplitByLoad(
+            runtime,
+            "/MyRoot/Table",
+            {{0, cpuLoadSimulated}},
+            {{0, cpuLoadSimulated}},
+            false,                                                    // shouldSendReadRequests
+            ESendDuplicateTableStatsStrategy::None,
+            false                                                     // expectTableToBeSplitted
+        );
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table", true, true),
+                           {NLs::PartitionCount(1)});
+
+        // Clear the override; the same load must now split the table up to
+        // MaxPartitionsCount.
+        UNIT_ASSERT_C(postSettings(TString()).Contains("DatabaseSettings"), "expected redirect");
+
+        SplitByLoad(
+            runtime,
+            "/MyRoot/Table",
+            {{0, cpuLoadSimulated}},
+            {{0, cpuLoadSimulated}}
+        );
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table", true, true),
+                           {NLs::PartitionCount(expectedPartitionCount)});
+    }
+
     struct TTestRegistrationTableSplitsUpToMaxPartitionsCount {
         TTestRegistrationTableSplitsUpToMaxPartitionsCount() {
             static std::vector<TString> TestNames;

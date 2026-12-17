@@ -590,4 +590,6 @@ message TFeatureFlags {
     optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
     // Persist the accepted 3x3 mirror-3-dc configuration and the metadata sync checkpoint.
     optional bool EnableVDiskGroupConfigPersistence = 448 [default = false, (RequireRestart) = true];
+    // Enables per-database settings stored in schemeshard.
+    optional bool EnableDatabaseLevelSettings = 449 [default = false];
 }

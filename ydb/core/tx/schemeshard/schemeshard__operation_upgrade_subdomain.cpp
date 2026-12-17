@@ -573,7 +573,12 @@ public:
         auto alterData = subDomain->GetAlter();
         Y_ABORT_UNLESS(alterData);
         alterData->Initialize(context.SS->ShardInfos);
-        subDomain->ActualizeAlterData(context.SS->ShardInfos, context.Ctx.Now(), /* isExternal */ false, context.SS);
+        subDomain->ActualizeAlterData(
+            context.SS->ShardInfos,
+            context.Ctx.Now(),
+            /* isExternal */ false,
+            context.SS
+        );
 
         context.SS->RevertedMigrations[pathId].push_back(subDomain->GetTenantSchemeShardID());
         context.SS->PersistRevertedMigration(db, pathId, subDomain->GetTenantSchemeShardID());
@@ -628,7 +633,12 @@ public:
         Y_ABORT_UNLESS(subDomain->GetVersion() < alterData->GetVersion());
 
         alterData->Initialize(context.SS->ShardInfos);
-        subDomain->ActualizeAlterData(context.SS->ShardInfos, context.Ctx.Now(), /* isExternal */ true, context.SS);
+        subDomain->ActualizeAlterData(
+            context.SS->ShardInfos,
+            context.Ctx.Now(),
+            /* isExternal */ true,
+            context.SS
+        );
 
         alterData->SetAlterPrivate(subDomain);
         subDomain->SetAlterPrivate(nullptr);

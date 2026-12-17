@@ -867,6 +867,9 @@ struct Schema : NIceDb::Schema {
         struct StorageSpaceExhausted : Column<35, NScheme::NTypeIds::Bool> {};
         struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
         struct SeparateStorageSpaceErrors : Column<37, NScheme::NTypeIds::Bool> {};
+        // Serialized NKikimrDatabaseSettings::TDatabaseSettings (empty = NULL);
+        // this table only — never rides the alter row, written only by the DevUI settings editor.
+        struct DatabaseSettings : Column<38, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -906,7 +909,8 @@ struct Schema : NIceDb::Schema {
             TablesMetricsLevel,
             StorageSpaceExhausted,
             TiersLimit,
-            SeparateStorageSpaceErrors
+            SeparateStorageSpaceErrors,
+            DatabaseSettings
         >;
     };
 

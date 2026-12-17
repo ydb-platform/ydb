@@ -153,6 +153,7 @@ SRCS(
     scheme_type_metadata.proto
     scheme_type_operation.proto
     schemeshard_config.proto
+    schemeshard_database_settings.proto
     serverless_proxy_config.proto
     set_column_constraint.proto
     shared_cache.proto

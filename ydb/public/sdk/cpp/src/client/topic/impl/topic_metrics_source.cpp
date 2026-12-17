@@ -19,6 +19,7 @@ TTopicMetricsSource::TTopicMetricsSource(std::shared_ptr<NObs::TMetricExporter> 
     : TSource(std::move(exporter))
     , Labels(std::move(labels))
     , Registry(std::move(registry))
+    , GaugeRegistry(dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get()))
     , ErrorName(errorName)
     , ErrorDescription(errorDescription)
 {

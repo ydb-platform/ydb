@@ -7,6 +7,7 @@
 #include <util/generic/scope.h>
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -147,14 +149,50 @@ public:
         TCounter CommitQueued{*this};
         TCounter CommitAcknowledged{*this};
 
+        // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
+        // `replacedId` names the stream this one replaces when the server starts a partition session it
+        // has not stopped; that removal and this start are one step for the gauges.
+        void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
+            std::optional<std::uint64_t> replacedId = std::nullopt) noexcept;
+        void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
+        void UpdateCommitOffsetLagMaxRequestedEnd(std::uint64_t incarnationId, std::uint64_t requestedEnd) noexcept;
+        void UpdateCommitOffsetLagMaxAcknowledged(std::uint64_t incarnationId, std::int64_t committedOffset) noexcept;
+
     private:
         friend TReaderMetrics;
+
+        struct TPartitionOffsets {
+            std::uint64_t RequestedEnd = 0;
+            std::optional<std::uint64_t> Acknowledged;
+
+            std::uint64_t Lag() const noexcept;
+        };
+
+        // The only state the gauge callbacks capture. Written under AssignmentLock, read during collection.
+        struct TAssignmentSnapshot {
+            std::atomic<std::uint64_t> Count = 0;
+            std::atomic<std::uint64_t> Lag = 0;
+        };
 
         TTopic(TReaderMetrics& owner, NMetrics::TLabels labels);
         bool Export(size_t& budget, bool final) override;
         void Release() noexcept override;
+        void ClearPartitionAssignments() noexcept;
+        // True when the topic became active or inactive: the next pass registers or releases the gauges.
+        bool PublishLocked() noexcept;
+        void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
+        void UpdatePartitionOffsets(std::uint64_t incarnationId, std::optional<std::uint64_t> requested,
+            std::optional<std::uint64_t> acknowledged) noexcept;
 
         const NMetrics::TLabels Labels;
+
+        std::mutex AssignmentLock; // hooks only: never taken by a pass or a collection
+        std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
+        std::multiset<std::uint64_t> PartitionLags;
+        const std::shared_ptr<TAssignmentSnapshot> Snapshot = std::make_shared<TAssignmentSnapshot>();
+
+        std::shared_ptr<NMetrics::IObservableGauge> CountGauge; // export thread only
+        std::shared_ptr<NMetrics::IObservableGauge> LagGauge; // export thread only
 
     public:
         TDurations Durations{Owner, Labels}; // after Labels, which it refers to
@@ -177,6 +215,13 @@ public:
     // Reader threads, under the session lock. The result keeps the whole state alive.
     // Returns nullptr when out of memory.
     std::shared_ptr<TTopic> GetTopic(const std::string& path) noexcept;
+
+    // Reader threads, under the session lock: a partition stream of `path` starts. Returns its topic, as GetTopic.
+    std::shared_ptr<TTopic> StartPartitionAssignment(const std::string& path, std::uint64_t incarnationId,
+        std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept;
+
+    // Reader threads, under the session lock.
+    void ResetPartitionAssignments() noexcept;
 
     // Session lock. Direct Read: the control session hands over the time the subsession stamped.
     void SetDirectReceivedAt(std::chrono::steady_clock::time_point receivedAt) noexcept {
@@ -212,7 +257,7 @@ private:
     TReaderMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
         std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
 
-    std::mutex TopicsLock; // GetTopic only
+    std::mutex TopicsLock; // GetTopic and ResetPartitionAssignments only
     std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;
 
     std::chrono::steady_clock::time_point DirectReceivedAt; // session lock

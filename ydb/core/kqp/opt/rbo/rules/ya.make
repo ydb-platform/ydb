@@ -6,6 +6,7 @@ SRCS(
     expand_insert_revert.cpp
     expand_replicate.cpp
     inline_join_filters.cpp
+    materialize_join_key_casts.cpp
     kqp_rbo_index_selection.cpp
     propagate_topsort_through_stage.cpp
     pull_up_map_over_cbo.cpp

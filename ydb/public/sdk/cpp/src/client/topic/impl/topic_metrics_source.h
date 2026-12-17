@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -17,7 +18,7 @@ namespace NYdb::inline Dev::NTopic {
 
 enum class ESessionErrorRetryDecision { Retry, Stop };
 
-// Counter export core of the Topic reader and writer metrics.
+// Export core of the Topic reader and writer metrics.
 //
 // SDK and user threads only record into this state and mark what changed. The export thread
 // of the driver publishes it, so registry code never runs under an SDK lock, on a gRPC or
@@ -72,6 +73,13 @@ public:
         // Export thread. Drops the counter's instrument handle.
         void ReleaseCounter(TCounter& counter) noexcept;
 
+        // Export thread. Registers the gauge with `callback` while `active` and releases it when not. False while
+        // that is not done; a registration that threw marks the node for the next cycle.
+        template <class TCallback>
+        bool ExportGauge(std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool active, const NMetrics::TLabels& labels,
+            std::string_view name, std::string_view description, std::string_view unit, size_t& budget,
+            TCallback callback);
+
         TTopicMetricsSource& Owner;
 
     private:
@@ -122,6 +130,11 @@ public:
     // Any thread, any lock.
     void MarkSessionErrorsTerminal() noexcept;
     void RecordSessionError(ESessionErrorRetryDecision decision, EStatus status) noexcept;
+
+    // Any thread, any lock. False when the registry cannot observe gauges: no gauge state needs to be kept.
+    bool ObservesGauges() const noexcept {
+        return GaugeRegistry && !GaugesRefused.load(std::memory_order_relaxed);
+    }
 
 protected:
     // `errorName` and `errorDescription` name the session.errors instrument; they have static lifetime.
@@ -180,6 +193,9 @@ private:
     NMetrics::TLabels SessionErrorLabels(ESessionErrorRetryDecision decision, EStatus status) const;
 
     std::shared_ptr<NMetrics::IMetricRegistry> Registry; // export thread only; Detach() resets it
+    NMetrics::IObservableGaugeRegistry* const GaugeRegistry; // owned by Registry; null without observable gauges
+    // Set by the export thread when ObservableGauge() returned null: it is never asked again, and hooks stop tracking.
+    std::atomic<bool> GaugesRefused = false;
     const std::string_view ErrorName;
     const std::string_view ErrorDescription;
 
@@ -191,5 +207,32 @@ private:
     std::mutex SessionErrorsLock; // RecordSessionError only; the export thread never takes it
     std::map<std::pair<ESessionErrorRetryDecision, EStatus>, std::unique_ptr<TSessionError>> SessionErrors;
 };
+
+template <class TCallback>
+bool TTopicMetricsSource::TNode::ExportGauge(std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool active,
+    const NMetrics::TLabels& labels, std::string_view name, std::string_view description, std::string_view unit,
+    size_t& budget, TCallback callback)
+{
+    if (active == static_cast<bool>(gauge) || (active && !Owner.ObservesGauges())) {
+        return true;
+    }
+    if (!budget) {
+        return false;
+    }
+    --budget;
+    if (!active) {
+        gauge.reset();
+        return true;
+    }
+    try {
+        gauge = Owner.GaugeRegistry->ObservableGauge(std::string(name), std::move(callback), labels,
+            std::string(description), std::string(unit));
+    } catch (...) {
+        MarkDirty(); // transient: the node is visited next cycle
+        return false;
+    }
+    Owner.GaugesRefused.store(!gauge, std::memory_order_relaxed); // null: the registry cannot observe gauges
+    return true;
+}
 
 } // namespace NYdb::NTopic

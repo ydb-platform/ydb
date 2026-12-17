@@ -6430,6 +6430,40 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), DefaultExpr);
     }
 
+    Y_UNIT_TEST(CreateExpressionTableWithDeepPathWithoutDatabaseHeader) {
+        TTableRpcFixture fixture;
+        auto& runtime = fixture.Runtime();
+        TString directory = "DeepCreate";
+        for (size_t i = 0; i < 17; ++i) {
+            directory += "/missing";
+        }
+        const auto parentPath = SplitPath("/Root/" + directory);
+        auto request = MakeRpcCreateTable(directory + "/NewTable");
+        AddRpcDefaultColumn(request, "v", DefaultExpr);
+        const auto tablePath = request.path();
+
+        using TEntry = NSchemeCache::TSchemeCacheNavigate::TEntry;
+        TActorId preparation;
+        TVector<size_t> batchSizes;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+            const auto& entries = ev->Get()->Request->ResultSet;
+            if (!preparation && AnyOf(entries, [&](const auto& entry) { return entry.Path == parentPath; })) {
+                preparation = ev->Sender;
+            }
+            if (preparation && ev->Sender == preparation && !entries.empty()
+                && entries.front().RequestType == TEntry::ERequestType::ByPath) {
+                batchSizes.push_back(entries.size());
+            }
+        });
+
+        auto future = NRpcService::DoLocalRpc<TCreateTableRpc>(std::move(request), {}, Nothing(), runtime.GetActorSystem(0));
+        const auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
+
+        CheckRpcStatus(operation, StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(batchSizes, (TVector<size_t>{8, 8, 3}));
+        AssertFromExpression(fixture.ColumnDesc(tablePath, "v"), DefaultExpr);
+    }
+
     using TTableServiceStub = Ydb::Table::V1::TableService::Stub;
 
     class TTenantTableRpcFixture {

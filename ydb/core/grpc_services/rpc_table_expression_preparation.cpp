@@ -91,7 +91,7 @@ public:
             return RequestAlterTableSchema();
         }
         if (Database.empty()) {
-            return RequestCreateDirectory();
+            return StartCreateDirectoryLookup();
         }
         StartValidation();
     }
@@ -163,20 +163,35 @@ private:
         SendSchemaLookup(std::move(navigate), ESchemaLookup::AlterTable);
     }
 
-    void RequestCreateDirectory() {
+    void StartCreateDirectoryLookup() {
         const auto& scheme = ModifyScheme();
         // Without a database header, the table name holds the full path relative to the scheme root.
-        const auto parts = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
+        CreateDirectoryPath = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
+        if (!CreateDirectoryPath.empty()) {
+            CreateDirectoryPath.pop_back();
+        }
+        RequestCreateDirectoryBatch();
+    }
 
+    void RequestCreateDirectoryBatch() {
+        if (TActivationContext::Now() >= Deadline) {
+            return HandleTimeout();
+        }
+        if (CreateDirectoryPath.empty()) {
+            return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
+        }
+
+        constexpr size_t BatchSize = 8;
+        const size_t count = Min(BatchSize, CreateDirectoryPath.size());
         auto navigate = MakeHolder<TNavigate>();
-        TVector<TString> path;
-        for (size_t i = 0; i + 1 < parts.size(); ++i) {
-            path.push_back(parts[i]);
+        navigate->ResultSet.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
             auto& entry = navigate->ResultSet.emplace_back();
-            entry.Path = path;
+            entry.Path = CreateDirectoryPath;
             entry.Operation = TNavigate::OpPath;
             entry.RedirectRequired = false;
             entry.SyncVersion = true;
+            CreateDirectoryPath.pop_back();
         }
 
         SendSchemaLookup(std::move(navigate), ESchemaLookup::CreateDirectory);
@@ -212,10 +227,10 @@ private:
 
     void HandleCreateDirectory(const TVector<TNavigate::TEntry>& entries) {
         // TxProxy can create missing directories along the requested table path.
-        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-            switch (it->Status) {
+        for (const auto& entry : entries) {
+            switch (entry.Status) {
                 case TNavigate::EStatus::Ok:
-                    return RequestValidationDatabase(*it);
+                    return RequestValidationDatabase(entry);
                 case TNavigate::EStatus::PathErrorUnknown:
                     continue;
                 case TNavigate::EStatus::LookupError:
@@ -225,7 +240,7 @@ private:
                     return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
             }
         }
-        Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
+        RequestCreateDirectoryBatch();
     }
 
     void HandleValidationDatabase(const TNavigate::TEntry& entry) {
@@ -489,6 +504,7 @@ private:
     const TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
     const TInstant Deadline;
     TString Database;
+    TVector<TString> CreateDirectoryPath;
     TActorId Discoverer;
     ui64 ValidationCookie = 0;
     bool ValidationInFlight = false;

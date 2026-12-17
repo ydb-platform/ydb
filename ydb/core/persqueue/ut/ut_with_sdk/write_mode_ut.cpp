@@ -413,7 +413,7 @@ Y_UNIT_TEST_SUITE(TTopicWriteMode) {
         NPersQueue::ReadResponse response;
         UNIT_ASSERT(stream->Read(&response));
         UNIT_ASSERT_C(response.has_error(), response.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), NPersQueue::NErrorCode::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), static_cast<int>(NPersQueue::NErrorCode::BAD_REQUEST));
     }
 
     Y_UNIT_TEST(PqV0RejectsSessionWithRestrictedTopicByDefault) {
@@ -426,7 +426,7 @@ Y_UNIT_TEST_SUITE(TTopicWriteMode) {
         NPersQueue::ReadResponse response;
         UNIT_ASSERT(stream->Read(&response));
         UNIT_ASSERT_C(response.has_error(), response.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), NPersQueue::NErrorCode::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), static_cast<int>(NPersQueue::NErrorCode::BAD_REQUEST));
     }
 
     Y_UNIT_TEST(ReadRestrictionsCloseSession) {

@@ -15,6 +15,7 @@
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/json_utils.h>
 
 #include <fmt/format.h>
+#include <util/system/sanitizers.h>
 
 #include <random>
 
@@ -4139,19 +4140,22 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         }
     }
 
+    void CheckTableRows(TStreamingTestFixture& self, const TResultSet& result, const std::map<std::string, std::string>& rows) {
+        auto it = rows.begin();
+        self.CheckScriptResult(result, 2, rows.size(), [&](TResultSetParser& parser) {
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Key").GetString(), it->first);
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Value").GetString(), it->second);
+            ++it;
+        });
+    }
+
     void CheckTable(TStreamingTestFixture& self, const std::string& tableName, const std::map<std::string, std::string>& rows) {
         const auto results = self.ExecQuery(fmt::format(
             "SELECT * FROM `{table}` ORDER BY Key",
             "table"_a = tableName
         ));
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
-
-        auto it = rows.begin();
-        self.CheckScriptResult(results[0], 2, rows.size(), [&](TResultSetParser& parser) {
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Key").GetString(), it->first);
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Value").GetString(), it->second);
-            ++it;
-        });
+        CheckTableRows(self, results[0], rows);
     }
 
     Y_UNIT_TEST_F(WritingInLocalYdbTablesWithCheckpoints, TStreamingTestFixture) {
@@ -4413,9 +4417,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(CreateStreamingQueryUnderTimeout, TStreamingWithSchemaSecretsTestFixture) {
+        // CREATE uses the ordinary query timeout. Give it time to start the stream under sanitizers,
+        // then check that the stream outlives both defaults.
+        constexpr ui32 timeoutSeconds = NSan::PlainOrUnderSanitizer(3u, 15u);
+        constexpr auto observationPeriod = TDuration::Seconds(timeoutSeconds + 2);
         auto& config = *SetupAppConfig().MutableQueryServiceConfig();
-        config.SetQueryTimeoutDefaultSeconds(3);
-        config.SetScriptOperationTimeoutDefaultSeconds(3);
+        config.SetQueryTimeoutDefaultSeconds(timeoutSeconds);
+        config.SetScriptOperationTimeoutDefaultSeconds(timeoutSeconds);
 
         constexpr char inputTopicName[] = "createStreamingQueryUnderTimeoutInputTopic";
         constexpr char outputTopicName[] = "createStreamingQueryUnderTimeoutOutputTopic";
@@ -4438,11 +4446,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             "output_topic"_a = outputTopicName
         ));
         CheckScriptExecutionsCount(1, 1);
-        Sleep(TDuration::Seconds(5));
+        Sleep(observationPeriod);
 
         WriteTopicMessage(inputTopicName, "data1");
         ReadTopicMessage(outputTopicName, "data1");
-        Sleep(TDuration::Seconds(5));
+        Sleep(observationPeriod);
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
         const auto& result = ExecQuery("SELECT RetryCount FROM `.sys/streaming_queries`");
@@ -5316,26 +5324,43 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         constexpr char queryName[] = "streamingQuery";
         CreateMultiOutputQuery(*this, queryName, pqSource, inputTopic, outputTopic1, outputTopic2, rowTable, columnTable);
         CheckScriptExecutionsCount(1, 1);
-        Sleep(TDuration::Seconds(1));
+
+        using TRows = std::map<std::string, std::string>;
+        const auto checkOutputs = [&](const TString& firstMessage, const TString& secondMessage, const TRows& rowData, const TRows& columnData) {
+            const auto firstWriter = pqGateway->WaitWriteSession(outputTopic1);
+            const auto secondWriter = pqGateway->WaitWriteSession(outputTopic2);
+            firstWriter->ExpectMessage(firstMessage);
+            secondWriter->ExpectMessage(secondMessage);
+
+            // Topic writes can arrive before the checkpoint makes both table writes visible.
+            WaitFor(TDuration::Seconds(30), "streaming query table writes", [&](TString& error) {
+                const auto results = ExecQuery(fmt::format(R"(
+                    SELECT * FROM `{row_table}` ORDER BY Key;
+                    SELECT * FROM `{column_table}` ORDER BY Key;)", "row_table"_a = rowTable, "column_table"_a = columnTable));
+                UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
+                if (results[0].RowsCount() < rowData.size() || results[1].RowsCount() < columnData.size()) {
+                    error = TStringBuilder() << rowTable << " rows " << results[0].RowsCount() << "/" << rowData.size() << ", " << columnTable
+                                             << " rows " << results[1].RowsCount() << "/" << columnData.size();
+                    return false;
+                }
+                CheckTableRows(*this, results[0], rowData);
+                CheckTableRows(*this, results[1], columnData);
+                return true;
+            });
+            firstWriter->EnsureEmpty();
+            secondWriter->EnsureEmpty();
+        };
 
         const auto readSession = pqGateway->WaitReadSession(inputTopic);
         readSession->AddDataReceivedEvent(0, R"({"Key": "k1", "Value": "m1"})");
-        pqGateway->WaitWriteSession(outputTopic1)->ExpectMessage("m1-t1");
-        pqGateway->WaitWriteSession(outputTopic2)->ExpectMessage("m1-t2");
-        Sleep(TDuration::Seconds(1)); // wait for checkpoint commit
-        CheckTable(*this, rowTable, {{"k1", "m1-r"}});
-        CheckTable(*this, columnTable, {{"k1", "m1-c"}});
+        checkOutputs("m1-t1", "m1-t2", {{"k1", "m1-r"}}, {{"k1", "m1-c"}});
 
         // Automatic restart via read session failure
         readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, {NIssue::TIssue("Test pq session failure")});
         pqGateway->WaitReadSession(inputTopic)->AddDataReceivedEvent(1, R"({"Key": "k2", "Value": "m2"})");
 
         // All outputs stay consistent after restart: exactly the second message, no re-delivery of the first
-        pqGateway->WaitWriteSession(outputTopic1)->ExpectMessage("m2-t1");
-        pqGateway->WaitWriteSession(outputTopic2)->ExpectMessage("m2-t2");
-        Sleep(TDuration::Seconds(1));
-        CheckTable(*this, rowTable, {{"k1", "m1-r"}, {"k2", "m2-r"}});
-        CheckTable(*this, columnTable, {{"k1", "m1-c"}, {"k2", "m2-c"}});
+        checkOutputs("m2-t1", "m2-t2", {{"k1", "m1-r"}, {"k2", "m2-r"}}, {{"k1", "m1-c"}, {"k2", "m2-c"}});
     }
 
     Y_UNIT_TEST_F(StreamingQueryMultiOutputInvalidConfigurations, TStreamingTestFixture) {
@@ -5536,34 +5561,20 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         CreateScopedTopic(outputTopicName);
         CreatePqSource(pqSourceName);
 
-        GetRuntime().Register(new TTabletKiller(Tests::SchemeRoot, TDuration::MilliSeconds(500)));
+        // Stop fault injection so outstanding retries have a stable recovery window.
+        GetRuntime().Register(new TTabletKiller(Tests::SchemeRoot, TDuration::MilliSeconds(500), 20));
 
         constexpr ui64 queriesCount = 1000;
         constexpr ui64 inflightLimit = 250;
 
-        std::vector<TAsyncStatus> results;
-        std::vector<NThreading::TFuture<void>> futures;
-        for (ui64 i = 0; i < queriesCount; ++i) {
-            // The SDK may replay a batch after a committed scheme transaction loses its reply.
-            const auto query = fmt::format(R"(
-                CREATE STREAMING QUERY IF NOT EXISTS `query_{i}` WITH (RUN = FALSE) AS
-                DO BEGIN
-                    INSERT INTO `{source}`.`{output_topic}` SELECT * FROM `{source}`.`{input_topic}`;
-                END DO;
-
-                ALTER STREAMING QUERY IF EXISTS `query_{i}` SET (RUN = FALSE);
-
-                DROP STREAMING QUERY IF EXISTS `query_{i}`;)",
-                "i"_a = i,
-                "source"_a = pqSourceName,
-                "output_topic"_a = outputTopicName,
-                "input_topic"_a = inputTopicName
-            );
-            results.emplace_back(GetQueryClient()->RetryQuery([query](TQueryClient& client) {
-                return client.ExecuteQuery(query, TTxControl::NoTx(), TExecuteQuerySettings().RetrySettings(TRetryOperationSettings().MaxRetries(0)))
+        const auto executeQuery = [queryClient = GetQueryClient()](const std::string& query) {
+            // Retry each DDL separately if a committed scheme transaction loses its reply.
+            return queryClient->RetryQuery([query](TQueryClient& client) {
+                return client.ExecuteQuery(query, TTxControl::NoTx(), TExecuteQuerySettings().RetrySettings(TRetryOperationSettings().MaxRetries(/* value */ 0)))
                     .Apply([](const TAsyncExecuteQueryResult& future) -> TStatus {
                         const auto& result = future.GetValue();
                         const TString issues(result.GetIssues().ToOneLineString());
+
                         if (result.GetStatus() == EStatus::PRECONDITION_FAILED) {
                             if (issues.Contains("Streaming query already under operation")
                                 || issues.Contains("path version mistmach")
@@ -5577,10 +5588,43 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                                 return TStatus(EStatus::UNAVAILABLE, NYdb::NIssue::TIssues(result.GetIssues()));
                             }
                         }
+
                         return result;
                     });
-            }, TRetryOperationSettings().Idempotent(true).MaxRetries(100).MaxTimeout(TDuration::Minutes(2))));
+            }, TRetryOperationSettings().Idempotent(/* value */ true).MaxRetries(/* value */ 100).MaxTimeout(TDuration::Minutes(/* m */ 2)));
+        };
 
+        std::vector<TAsyncStatus> results;
+        results.reserve(queriesCount);
+        std::vector<NThreading::TFuture<void>> futures;
+        futures.reserve(inflightLimit);
+        for (ui64 i = 0; i < queriesCount; ++i) {
+            const auto createQuery = fmt::format(R"(
+                CREATE STREAMING QUERY IF NOT EXISTS `query_{i}` WITH (RUN = FALSE) AS
+                DO BEGIN
+                    INSERT INTO `{source}`.`{output_topic}` SELECT * FROM `{source}`.`{input_topic}`;
+                END DO;)",
+                "i"_a = i,
+                "source"_a = pqSourceName,
+                "output_topic"_a = outputTopicName,
+                "input_topic"_a = inputTopicName
+            );
+            const auto alterQuery = fmt::format("ALTER STREAMING QUERY IF EXISTS `query_{i}` SET (RUN = FALSE);", "i"_a = i);
+            const auto dropQuery = fmt::format("DROP STREAMING QUERY IF EXISTS `query_{i}`;", "i"_a = i);
+
+            auto result = executeQuery(createQuery);
+
+            for (const auto& query : {alterQuery, dropQuery}) {
+                result = result.Apply([executeQuery, query](const TAsyncStatus& future) -> TAsyncStatus {
+                    if (!future.GetValue().IsSuccess()) {
+                        return future;
+                    }
+
+                    return executeQuery(query);
+                });
+            }
+
+            results.emplace_back(std::move(result));
             futures.emplace_back(results.back().IgnoreResult());
 
             if (futures.size() >= inflightLimit) {
@@ -5594,6 +5638,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                         newFutures.emplace_back(future);
                     }
                 }
+
                 futures = std::move(newFutures);
             }
         }
@@ -6061,6 +6106,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryWithProcess, EnableKqpConstraintsTransformer, TStreamingTestFixture) {
         SetupAppConfig().MutableFeatureFlags()->SetEnableKqpConstraintsTransformer(EnableKqpConstraintsTransformer);
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
 
         const auto inputTopicName = MakeExternalName("streamingQueryWithProcessInputTopic");
         const auto outputTopicName = MakeExternalName("streamingQueryWithProcessOutputTopic");
@@ -6101,7 +6147,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         WriteTopicMessage(inputTopicName, "X");
         ReadTopicMessage(outputTopicName, "{\"D1\":\"X-1\",\"D2\":\"X-2\"}\n");
 
-        Sleep(TDuration::Seconds(1));
+        WaitStreamingQueryStatus(queryName, "COMPLETED");
         CheckScriptExecutionsCount(1, 0);
     }
 

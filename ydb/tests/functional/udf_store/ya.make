@@ -26,6 +26,7 @@ DEPENDS(
 
 PEERDIR(
     contrib/python/PyYAML
+    ydb/library/ydb_issue/proto
     ydb/public/api/grpc
     ydb/public/api/protos
     contrib/python/grpcio

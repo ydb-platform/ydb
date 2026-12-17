@@ -103,6 +103,8 @@ namespace NKikimr {
     XX(BridgeProxyRestorePut, 1035) \
     /* VDisk Skeleton VMovedPatch fallback writes fully patched blobs through regular Put. */ \
     XX(SkeletonVMovedPatch, 1036) \
+    /* Retirement of local lease confirmations in bridged storage. */ \
+    XX(BridgeLocalLeaseFence, 1038) \
     \
     /* PDisk: */ \
     \

@@ -77,6 +77,8 @@
 /ydb/tests/functional/postgresql @ydb-platform/qp
 /ydb/tests/functional/kqp @ydb-platform/qp
 /ydb/tests/functional/query_cache @ydb-platform/qp
+/ydb/tools/query_replay @ydb-platform/qp
+/ydb/tools/query_replay_yt @ydb-platform/qp
 
 #YDB Application Team @asmyasnikov TEAM:@ydb-platform/appteam
 /ydb/public/sdk @ydb-platform/appteam

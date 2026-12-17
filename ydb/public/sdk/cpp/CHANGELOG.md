@@ -1,3 +1,5 @@
+* Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
+
 * Added draft replication item checksum status and retained comparison history.
 
 * Fixed node-startup config fetches omitting their seed-node marker when no requestor hosts are supplied.

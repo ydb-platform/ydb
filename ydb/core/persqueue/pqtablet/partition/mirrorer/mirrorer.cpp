@@ -169,7 +169,8 @@ bool AppendToWriteRequest(
     NKikimrClient::TPersQueuePartitionRequest& request,
     TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage& message,
     bool& incorrectRequest,
-    ui64& nextOffset
+    ui64& nextOffset,
+    bool mirrorProducerId
 ) {
     if (!request.HasCmdWriteOffset()) {
         if (request.CmdWriteSize() > 0) {
@@ -185,14 +186,16 @@ bool AppendToWriteRequest(
 
     auto write = request.AddCmdWrite();
     write->SetData(GetSerializedData(message));
-    TString producerId{message.GetProducerId()};
-    for (const auto& item : message.GetMeta()->Fields) {
-        if (item.first == "_encoded_producer_id") {
-            producerId = Base64Decode(item.second);
-            break;
+    if (mirrorProducerId) {
+        TString producerId{message.GetProducerId()};
+        for (const auto& item : message.GetMeta()->Fields) {
+            if (item.first == "_encoded_producer_id") {
+                producerId = Base64Decode(item.second);
+                break;
+            }
         }
+        write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     }
-    write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     write->SetSeqNo(message.GetSeqNo());
     write->SetCreateTimeMS(message.GetCreateTime().MilliSeconds());
     // SyncWriteTime removed; mirrored topics always preserve source write time
@@ -482,6 +485,7 @@ void TMirrorer::TryToWrite(const TActorContext& ctx) {
     }
 
     THolder<TEvPersQueue::TEvRequest> request = MakeHolder<TEvPersQueue::TEvRequest>();
+    request->FromMirrorer = true;
     auto req = request->Record.MutablePartitionRequest();
     req->SetTopic(TopicConverter->GetClientsideName());
     req->SetPartition(Partition);
@@ -490,7 +494,7 @@ void TMirrorer::TryToWrite(const TActorContext& ctx) {
 
     bool incorrectRequest = false;
     ui64 nextOffset = 0;
-    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset)) {
+    while (!Queue.empty() && AppendToWriteRequest(*req, Queue.front(), incorrectRequest, nextOffset, Config.GetMirrorProducerId())) {
         WriteInFlight.emplace_back(std::move(Queue.front()));
         Queue.pop_front();
     }
@@ -532,6 +536,20 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     auto* relation = request->Record.MutableParticipatingPartitions();
     for (const auto& p : EndPartitionSessionEvent->GetChildPartitionIds()) {
         relation->AddChildPartitionIds(p);
+    }
+    const auto& ranges = EndPartitionSessionEvent->GetChildPartitionKeyRanges();
+    if (relation->ChildPartitionIdsSize() == 2 && ranges.size() == 2) {
+        // SchemeShard assigns the first child ID to the lower range.
+        for (size_t left : {0u, 1u}) {
+            const auto& boundary = ranges[left].ToBound;
+            if (boundary && !boundary->empty() && boundary == ranges[1 - left].FromBound) {
+                request->Record.SetSplitBoundary(TString{*boundary});
+                if (left == 1) {
+                    relation->MutableChildPartitionIds()->SwapElements(0, 1);
+                }
+                break;
+            }
+        }
     }
     Send(PartitionActor, std::move(request));
     EndPartitionSessionEvent = std::nullopt;
@@ -659,6 +677,7 @@ void TMirrorer::RetryWrite(const TActorContext& ctx) {
     PQ_ENSURE(WriteRequestInFlight);
 
     THolder<TEvPersQueue::TEvRequest> request = MakeHolder<TEvPersQueue::TEvRequest>();
+    request->FromMirrorer = true;
     auto req = request->Record.MutablePartitionRequest();
     req->CopyFrom(WriteRequestInFlight.value());
 
@@ -816,6 +835,18 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                 }
                 if (replicationData.HasConfig()) {
                     NewTabletConfig = std::move(*replicationData.MutableConfig());
+
+                    // A later config change replays cached offsets. Do not replay a dropped
+                    // consumer's progress if the source reuses its name.
+                    y_absl::flat_hash_set<TStringBuf> consumers;
+                    for (const auto& consumer : NewTabletConfig->GetConsumers()) {
+                        consumers.insert(consumer.GetName());
+                    }
+                    const auto dropped = [&](const auto& entry) {
+                        return !consumers.contains(entry.first);
+                    };
+                    y_absl::erase_if(OffsetsByConsumers, dropped);
+                    y_absl::erase_if(ReplicatedOffsetsByConsumers, dropped);
                 }
             } else {
                 LOG_E("Failed to parse replication service message", {"payloadSize", msg.GetData().size()});

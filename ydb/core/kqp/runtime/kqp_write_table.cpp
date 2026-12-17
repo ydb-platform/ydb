@@ -1970,6 +1970,11 @@ public:
             return {};
         }
         AFL_ENSURE(Partitioning);
+        // A shard can still be tracked after its last batch was acknowledged.
+        if (ShardsInfo.GetShards().empty()) {
+            return {};
+        }
+
         THashSet<ui64> resolvedShards;
         resolvedShards.reserve(Partitioning->Size());
         for (const auto& partition : Partitioning->GetTablePartitioning()) {

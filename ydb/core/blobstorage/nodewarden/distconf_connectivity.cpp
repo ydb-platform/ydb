@@ -34,13 +34,15 @@ namespace NKikimr::NStorage {
         // the payload is sent with the key of the bridge feature level the config requires; older versions don't know the
         // keys of the levels they don't support, so they treat such peer as not bridge-capable one and neither connect,
         // nor take its configuration
-        static constexpr std::array<TStringBuf, 6> DistconfKeys{
+        static constexpr std::array<TStringBuf, 9> DistconfKeys{
             "distconf",
             "distconf-pile-list-changed", // BridgeFeatureLevelPileList
             "distconf-pile-ops", // BridgeFeatureLevelPileOps
             "distconf-non-uniform-storage", // BridgeFeatureLevelNonUniformStorage
             "distconf-pile-overrides", // BridgeFeatureLevelPileOverrides
             "distconf-rollback", // BridgeFeatureLevelRollback
+            {}, {}, // 6 and 7 are not supported in this release
+            "distconf-local-leases", // BridgeFeatureLevelLocalLeases
         };
         static_assert(DistconfKeys.size() == BridgeFeatureLevel + 1);
 
@@ -149,6 +151,9 @@ namespace NKikimr::NStorage {
             if (outgoing.ByteSizeLong()) {
                 const ui32 required = GetRequiredFeatureLevel();
                 const TStringBuf key = DistconfKeys[Min<ui32>(required, BridgeFeatureLevel)];
+                if (key.empty()) {
+                    return res; // no handshake for features absent from this release
+                }
                 const bool success = outgoing.SerializeToString(&res[key]);
                 Y_ABORT_UNLESS(success);
             }
@@ -159,6 +164,9 @@ namespace NKikimr::NStorage {
         static bool ParsePayload(const THashMap<TString, TString>& params,
                 NKikimrBlobStorage::TConnectivityPayload *incoming) {
             for (auto it = DistconfKeys.rbegin(); it != DistconfKeys.rend(); ++it) {
+                if (it->empty()) {
+                    continue;
+                }
                 if (const auto jt = params.find(*it); jt != params.end()) {
                     return incoming->ParseFromString(jt->second);
                 }

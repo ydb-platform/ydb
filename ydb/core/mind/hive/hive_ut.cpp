@@ -11943,7 +11943,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 param->SetKey(key);
                 param->SetValue(value);
             }
-            for (const auto& [key, value] : TParams{{"TabletID", ToString(hiveTablet)}, {"page", "SetDomain"}}) {
+            for (const auto& [key, value] : TParams{
+                    {"TabletID", ToString(hiveTablet)},
+                    {"page", "SetDomain"},
+            }) {
                 auto* param = pb.AddQueryParams();
                 param->SetKey(key);
                 param->SetValue(value);
@@ -11984,8 +11987,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.DispatchEvents(options);
             MakeSureTabletIsUp(runtime, hiveTablet, 0);
         };
-        const TParams valid{{"tablet", ToString(tablet)}, {"schemeshard", "1000000"}, {"pathid", "52"},
-            {"oldSchemeshard", ToString(oldDomain.GetSchemeShard())}, {"oldPathid", ToString(oldDomain.GetPathId())}};
+        const TParams valid{
+            {"tablet", ToString(tablet)},
+            {"schemeshard", "1000000"},
+            {"pathid", "52"},
+            {"oldSchemeshard", ToString(oldDomain.GetSchemeShard())},
+            {"oldPathid", ToString(oldDomain.GetPathId())},
+        };
         checkDomain(oldDomain);
 
         // Each rejected request must leave both the live and persisted object domain intact.
@@ -12005,10 +12013,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             UNIT_ASSERT_VALUES_EQUAL(send(duplicate, true), "ERROR");
             checkDomain(oldDomain);
         }
-        for (const TParams& destination : TVector<TParams>{{}, {{"schemeshard", "1000000"}}, {{"pathid", "52"}},
-                {{"schemeshard", "0"}, {"pathid", "52"}}, {{"schemeshard", "1000000"}, {"pathid", "0"}}}) {
-            TParams params{{"tablet", ToString(tablet)}, {"oldSchemeshard", ToString(oldDomain.GetSchemeShard())},
-                {"oldPathid", ToString(oldDomain.GetPathId())}};
+        for (const TParams& destination : TVector<TParams>{
+                {},
+                {{"schemeshard", "1000000"}},
+                {{"pathid", "52"}},
+                {{"schemeshard", "0"},
+                {"pathid", "52"}},
+                {{"schemeshard", "1000000"},
+                {"pathid", "0"}},
+        }) {
+            TParams params{
+                {"tablet", ToString(tablet)},
+                {"oldSchemeshard", ToString(oldDomain.GetSchemeShard())},
+                {"oldPathid", ToString(oldDomain.GetPathId())},
+            };
             params.insert(params.end(), destination.begin(), destination.end());
             UNIT_ASSERT_VALUES_EQUAL(send(params, true), "ERROR");
             checkDomain(oldDomain);
@@ -12020,8 +12038,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         checkDomain(newDomain);
         restart();
         checkDomain(newDomain);
-        UNIT_ASSERT_VALUES_EQUAL(send({{"tablet", ToString(tablet)}, {"schemeshard", "0"}, {"pathid", "0"},
-            {"oldSchemeshard", "1000000"}, {"oldPathid", "52"}}, false), "OK");
+        UNIT_ASSERT_VALUES_EQUAL(send({
+            {"tablet", ToString(tablet)},
+            {"schemeshard", "0"},
+            {"pathid", "0"},
+            {"oldSchemeshard", "1000000"},
+            {"oldPathid", "52"}}, false), "OK");
         checkDomain(allowedDomain);
         restart();
         checkDomain(allowedDomain);

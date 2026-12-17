@@ -3,7 +3,6 @@ import ydb
 import os
 import threading
 import multiprocessing
-import queue
 import time
 import logging
 from typing import Optional
@@ -136,7 +135,7 @@ class WorkloadBase:
             logger.exception(f"FATAL: {e}")
             if self._thread_errors is None:
                 os._exit(1)
-            self._thread_errors.put(e)
+            self._thread_errors.append(e)
             self.stop.set()
 
     def join(self, timeout: Optional[float] = None):
@@ -162,7 +161,7 @@ class WorkloadBase:
 
 def run_thread_workloads(workloads, stop, duration):
     """Stop peers on the first worker error and let the owner clean its schema after they exit."""
-    errors = queue.SimpleQueue()
+    errors = []
     try:
         for workload in workloads:
             if stop.is_set():
@@ -181,7 +180,7 @@ def run_thread_workloads(workloads, stop, duration):
         for workload in workloads:
             for thread in workload.workload_entities:
                 thread.join(max(0, shutdown_deadline - time.monotonic()))
-    if not errors.empty():
-        raise errors.get()
+    if errors:
+        raise errors[0]
     if any(workload.is_alive() for workload in workloads):
         raise TimeoutError("Stress workers did not stop before the cleanup deadline")

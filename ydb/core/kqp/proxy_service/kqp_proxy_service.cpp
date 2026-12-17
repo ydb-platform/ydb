@@ -805,14 +805,6 @@ public:
             return;
         }
 
-        // A warming node takes no new client sessions, so the client creates one on another node. Only network
-        // clients (gRPC, viewer) set the client address; internal callers keep creating sessions here.
-        if (!WarmupGateOpen && !event.GetClientAddress().empty()) {
-            ReplyProcessError(Ydb::StatusIds::UNAVAILABLE,
-                "Node is warming up the compile cache, retry shortly", requestId);
-            return;
-        }
-
         auto responseEv = MakeHolder<TEvKqp::TEvCreateSessionResponse>();
         // If we create many sessions per second, it might be ok to check and close
         // several idle sessions

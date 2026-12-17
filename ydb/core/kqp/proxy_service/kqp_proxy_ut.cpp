@@ -733,14 +733,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         // No session: the query would run here, so it is held.
         UNIT_ASSERT_VALUES_EQUAL(executeOnWarmingNode(""), Ydb::StatusIds::UNAVAILABLE);
 
-        // A network client gets no new session here.
-        auto createSession = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
-        createSession->Record.SetClientAddress("ipv6:[::1]:12345");
-        runtime->Send(new IEventHandle(warmingProxy, sender, createSession.Release()));
-        auto createReply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(createReply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::UNAVAILABLE);
-
-        // An internal caller still gets a local session, but a client query on it is held.
+        // A live session of this node: held as well.
         const TString localSessionId = CreateSession(runtime, warmingProxy, sender);
         UNIT_ASSERT_VALUES_EQUAL(executeOnWarmingNode(localSessionId), Ydb::StatusIds::UNAVAILABLE);
     }

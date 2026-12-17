@@ -2545,6 +2545,7 @@ void TReadSessionActor<UseMigrationProtocol>::LogSession(const TActorContext& ct
         {"ipaddress", PeerName},
         {"nodeId", ctx.SelfID.NodeId()},
         {"authority", Authority},
+        {"topics", FormatReadSessionTopics(Topics)},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

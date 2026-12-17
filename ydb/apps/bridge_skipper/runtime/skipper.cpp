@@ -1652,7 +1652,9 @@ private:
             } else {
                 const auto review = Reviews.find(command.PlanId);
                 if (review == Reviews.end()) {
-                    result = Error(409, command.PlanId.StartsWith(BootId + ":plan:") ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
+                    // A retained ID without a review was consumed. Eviction forgets the ID as well.
+                    const bool consumed = std::find(ReviewOrder.begin(), ReviewOrder.end(), command.PlanId) != ReviewOrder.end();
+                    result = Error(409, consumed ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
                 } else if (const auto error = ReviewError(review->second, now)) {
                     result = *error;
                 } else if (!rechecked && review->second.Command.Action != EOperationKind::Rejoin) {

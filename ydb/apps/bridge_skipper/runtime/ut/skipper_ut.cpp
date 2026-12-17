@@ -2480,6 +2480,30 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Review().Body["error"].GetString(), "REJECTED_AT_GENERATION");
     }
 
+    Y_UNIT_TEST(EvictedReviewIsUnknownAndCannotDispatch) {
+        THarness f(EMode::Manual);
+        f.Run(22);
+        const auto first = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(first.Status, 200);
+        const auto evicted = first.Body["plan_id"].GetString();
+
+        TString newest;
+        for (ui64 n = 0; n < 256; ++n) {
+            const auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            newest = review.Body["plan_id"].GetString();
+        }
+
+        const auto refused = f.Execute(evicted, "evicted");
+        UNIT_ASSERT_VALUES_EQUAL(refused.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "PLAN_UNKNOWN");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(newest, "retained").Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(newest, "retained-again").Body["error"].GetString(), "PLAN_CONSUMED");
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+    }
+
     Y_UNIT_TEST(ReceiptEvictionCannotReviveConsumedPlanAndConflictingPayloadIsRejected) {
         THarness f(EMode::Manual);
         f.Run(22);

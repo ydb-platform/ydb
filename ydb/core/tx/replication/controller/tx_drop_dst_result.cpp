@@ -117,6 +117,31 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
+<<<<<<< HEAD
+=======
+    auto* removed = replication.FindTarget(targetId);
+    // Members are rows of this target only; nothing else erases them once it is gone.
+    EraseSchemaBarrier(db, {rid, targetId});
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
+    const auto* removedObject = FindSchemaObject(replication, *removed);
+    if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
+        && HasIndexTargets(replication, *removed))
+    {
+        // Index targets find their object through this target: park it until they are gone.
+        removed->SetDstPathId({});
+        removed->SetDstState(TReplication::EDstState::Done);
+        removed->SetStreamState(TReplication::EStreamState::Removed);
+        db.Table<Schema::Targets>().Key(rid, targetId).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(removed->GetDstState()),
+            NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+            NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId));
+        db.Table<Schema::SrcStreams>().Key(rid, targetId).Update<Schema::SrcStreams::State>(removed->GetStreamState());
+        return;
+    }
+    const auto* base = removedObject ? replication.FindBaseTableTarget(*removed) : nullptr;
+    const ui64 parkedBaseId = base && IsParkedTable(*base) ? base->GetId() : 0;
+
+>>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
     DeleteProcessedSourceOffsets(rid, targetId, db);
     DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     EraseSchemaBarrier(db, {rid, targetId});
@@ -138,6 +163,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());
         }
         IndexBuilds.erase(build);
+    }
+    if (const auto actor = IndexReadyActors.find(key); actor != IndexReadyActors.end()) {
+        Send(actor->second, new TEvents::TEvPoison());
+        IndexReadyActors.erase(actor);
     }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {

@@ -372,6 +372,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
+            if (CancelledIndexes.contains(name)) {
+                NotReplicatedIndexes.push_back(name);
+                continue;
+            }
+
             if (index->GetType() == "GlobalSync") {
                 if (added || dropped || HasTableChanges()) {
                     error = "combined ADD INDEX and other schema changes are not supported";
@@ -700,6 +705,7 @@ public:
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
+        , CancelledIndexes(settings.CancelledIndexes)
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -736,6 +742,7 @@ private:
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;
+    const THashSet<TString> CancelledIndexes;
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;

@@ -126,6 +126,24 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT(filtered["debug_available"].GetBoolean());
     }
 
+    Y_UNIT_TEST(FiltersLogsByUnicodeSearchWithoutCase) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "ОШИБКА запуска", TInstant::Seconds(1));
+        store.Log("info", "сервис запущен", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, "ошибка");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "ОШИБКА запуска");
+    }
+
+    Y_UNIT_TEST(FiltersLogsByUnicodePileWithoutCase) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "узел СЕВЕР готов", TInstant::Seconds(1));
+        store.Log("info", "узел ЮГ готов", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, {}, "север");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "узел СЕВЕР готов");
+    }
+
     Y_UNIT_TEST(TailReadsPreserveMatchingOrderCursorsAndWholeStreamMetadata) {
         TDiagnosticStore store("boot", "debug");
         for (ui64 n = 1; n <= 6; ++n) {

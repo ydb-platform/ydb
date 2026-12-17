@@ -1985,8 +1985,27 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         // Sanity: the on-disk sector's colliding byte was actually zeroed (header sector + 2 data
         // sectors are written contiguously, so the second data sector starts at offset 2*BlockSize).
         const TString writtenData = pbWriteRaw->Get()->Data.ConvertToString();
+        UNIT_ASSERT_VALUES_EQUAL(writtenData.size(), 3 * BlockSize);
         UNIT_ASSERT_VALUES_EQUAL_C(writtenData[2 * BlockSize], '\0',
             "Signature-correction must zero the colliding byte on disk");
+
+        // The read below can use cached checksums, so also check the sender checksums in the raw write.
+        const auto* header = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(writtenData.data());
+        UNIT_ASSERT_VALUES_EQUAL(header->BatchSize, 1u);
+        const auto* record = reinterpret_cast<const NDDisk::TPersistentBufferLsnRecordHeader*>(
+            writtenData.data() + sizeof(*header));
+        UNIT_ASSERT_VALUES_EQUAL(record->Size, 2 * BlockSize);
+        UNIT_ASSERT(record->Flags & NDDisk::TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS);
+        UNIT_ASSERT_VALUES_EQUAL(expectedChecksums.size(), 2u);
+        constexpr size_t checksumsOffset = sizeof(NDDisk::TPersistentBufferHeader)
+            + sizeof(NDDisk::TPersistentBufferLsnRecordHeader) + 2 * sizeof(NDDisk::TPersistentBufferSectorInfo);
+        UNIT_ASSERT_VALUES_EQUAL(header->HeaderDataSize, checksumsOffset + 2 * sizeof(ui64));
+        for (size_t i = 0; i < expectedChecksums.size(); ++i) {
+            ui64 storedChecksum;
+            memcpy(&storedChecksum, writtenData.data() + checksumsOffset + i * sizeof(storedChecksum), sizeof(storedChecksum));
+            UNIT_ASSERT_VALUES_EQUAL_C(storedChecksum, expectedChecksums[i], "On-disk sender checksum for sector " << i);
+        }
+
         ctx.SendPDiskResponse(disk, *pbWriteRaw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
 
         auto writeResult = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
@@ -2000,7 +2019,7 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(readResult->Get()->Record.ChecksumsSize()), expectedChecksums.size());
         for (ui32 i = 0; i < expectedChecksums.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL_C(readResult->Get()->Record.GetChecksums(i), expectedChecksums[i],
-                "Persisted checksum must be the pre-correction (original) value, never recomputed from on-disk bytes");
+                "Read must return the sender's original checksum");
         }
     }
 

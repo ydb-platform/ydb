@@ -126,7 +126,7 @@ private:
         if (const size_t common = std::min(x.size(), y.size())) {
             res = std::memcmp(x.data(), y.data(), common);
         }
-        return res ? res : x.size() - y.size();
+        return res ? res : (x.size() > y.size()) - (x.size() < y.size());
     }
 };
 

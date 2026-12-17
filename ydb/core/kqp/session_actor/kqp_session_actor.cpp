@@ -66,6 +66,8 @@
 #include <ydb/library/actors/wilson/wilson_span.h>
 #include <ydb/library/actors/wilson/wilson_trace.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_SESSION
 
 LWTRACE_USING(KQP_PROVIDER);
@@ -238,6 +240,7 @@ public:
             TIntrusivePtr<NACLib::TUserContext> userCtx)
         : Owner(owner)
         , QueryCache(std::move(queryCache))
+        , CountPlanUsageInSession(!QueryCache->CountsAccesses())
         , SessionId(sessionId)
         , ResourceManager_(std::move(resourceManager))
         , CaFactory_(std::move(caFactory))
@@ -645,6 +648,10 @@ public:
         auto classifier = QueryClassifier;
 
         if (!classifier) {
+            // A local internal query can inherit its parent's resolved pool and admission.
+            if (QueryState->RequestEv->IsInternalCall() && QueryState->UserRequestContext->PoolConfig) {
+                return false;
+            }
             QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
             return false;
         }
@@ -933,10 +940,12 @@ public:
         if (QueryState->TryGetFromCache(*QueryCache, query, Counters, SelfId(), QuickPathWarmupAttribution()) && !QueryState->CompileResult->NeedToSplit) {
             LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
 
+            if (CountPlanUsageInSession) {
+                QueryState->CompileResult->IncUsage();
+            }
             // even if we have successfully compilation result, it doesn't mean anything
             // in terms of current schema version of the table if response of compilation is from the cache.
             // because of that, we are forcing to run schema version check
-            QueryState->CompileResult->IncUsage();
             if (QueryState->NeedCheckTableVersions()) {
                 auto ev = QueryState->BuildNavigateKeySet();
                 Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
@@ -1040,12 +1049,11 @@ public:
             return;
         }
 
-        QueryState->CompileResult->IncUsage();
+        if (CountPlanUsageInSession) {
+            QueryState->CompileResult->IncUsage();
+        }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        // even if we have successfully compilation result, it doesn't mean anything
-        // in terms of current schema version of the table if response of compilation is from the cache.
-        // because of that, we are forcing to run schema version check
-        if (QueryState->NeedCheckTableVersions()) {
+        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()) {
             auto ev = QueryState->BuildNavigateKeySet();
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
@@ -1260,6 +1268,26 @@ public:
         QueryState->TxCtx->OnBeginQuery(QueryState->GetQuerySpanId(), QueryState->ExtractQueryText());
 
         if (!CheckScriptExecutionState()) {
+            co_return;
+        }
+
+        // Publication acquires its own checkpoint, including for scan queries.
+        if (auto tx = QueryState->PreparedQuery->GetPhyTxOrEmpty(0); tx && tx->GetSchemeOperation().HasPublishChecksum()) {
+            if ((QueryState->HasTxControl() && (!QueryState->Commit || QueryState->GetTxControl().has_tx_id())) ||
+                QueryState->SplittedExprs.size() > 1 || QueryState->PreparedQuery->GetPhysicalQuery().TransactionsSize() != 1) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Checksum publication requires a standalone statement");
+                co_return;
+            }
+            if (QueryState->TxCtx->Readonly) {
+                ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication cannot be executed in a read-only transaction");
+                co_return;
+            }
+            // The proxy delivers CancelAfter via TEvAbortExecution. Only an operation timeout should expire the scan.
+            ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
+                QueryState->QueryDeadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
+            ++QueryState->CurrentTx;
+            QueryState->Commited = QueryState->Commit;
             co_return;
         }
 
@@ -1678,6 +1706,23 @@ public:
         SetBackupReadHint();
         const NKqpProto::TKqpPhyQuery& phyQuery = QueryState->PreparedQuery->GetPhysicalQuery();
 
+        const bool collectAffectedRows = QueryState->GetCollectAffectedRows();
+        if (collectAffectedRows) {
+            // Reject CTAS before its first statement creates a temporary table.
+            if (QueryState->IsCreateTableAs()) {
+                ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                    "CREATE TABLE AS SELECT does not support affected rows statistics (CollectAffectedRows).");
+                return false;
+            }
+            for (const auto& tx : phyQuery.GetTransactions()) {
+                if (tx.GetSchemeOperation().HasTruncateTable() || FindTableTruncateSink(tx)) {
+                    ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                        "TRUNCATE TABLE does not support affected rows statistics (CollectAffectedRows).");
+                    return false;
+                }
+            }
+        }
+
         const bool allowModifications = QueryState->IsInternalCall() || QueryState->IsCreateTableAs()
             || AppData()->FeatureFlags.GetEnableClientModifications();
         if (!allowModifications) {
@@ -1691,9 +1736,9 @@ public:
                 }
             }
 
-            // Unsafe truncate is represented by a sink and has no entry in TableOps.
+            // These writes are represented by physical operations outside TableOps.
             for (const auto& tx : phyQuery.GetTransactions()) {
-                if (FindTableTruncateSink(tx)) {
+                if (tx.GetSchemeOperation().HasPublishChecksum() || FindTableTruncateSink(tx)) {
                     ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Client data writes are disabled");
                     return false;
                 }
@@ -1775,6 +1820,20 @@ public:
         }
 
         const auto& access = QueryState->PreparedQuery->GetTableAccess();
+        if (collectAffectedRows) {
+            // Check every table in the plan, including tables accessed alongside row tables in a stage.
+            const bool hasColumnShard = access.HasOlapRead || access.HasOlapWrite
+                || std::ranges::any_of(phyQuery.GetTransactions(), [](const auto& tx) {
+                    return std::ranges::any_of(tx.GetTables(), [](const auto& table) {
+                        return table.GetKind() == NKqpProto::TABLE_KIND_OLAP;
+                    });
+                });
+            if (hasColumnShard) {
+                ReplyQueryError(Ydb::StatusIds::UNSUPPORTED,
+                    "ColumnShard does not support affected rows statistics (CollectAffectedRows).");
+                return false;
+            }
+        }
         QueryState->TxCtx->HasOlapTable |= access.HasOlapWrite || access.HasOlapRead;
         QueryState->TxCtx->HasOltpTable |= access.HasOltpWrite || access.HasOltpRead;
         QueryState->TxCtx->HasTableWrite |= access.HasOlapWrite || access.HasOltpWrite;
@@ -2704,7 +2763,7 @@ public:
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
             auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult, Settings.DbCounters);
+                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
         }
@@ -2793,7 +2852,7 @@ public:
                 executionStats.Swap(&stats);
                 stats = QueryState->QueryStats.ToProto();
                 stats.MutableExecutions()->MergeFrom(executionStats.GetExecutions());
-                ev->Get()->Record.SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UserRequestContext->PoolId));
+                ev->Get()->Record.SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UserRequestContext->PoolId, Config->GetEnableCompilerOptimizations()));
                 stats.SetDurationUs((TInstant::Now() - QueryState->StartTime).MicroSeconds());
 
                 if (QueryState->GetStatsMode() >= Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL) {
@@ -3074,6 +3133,18 @@ public:
             QueryState->QueryStats.Executions.emplace_back();
             QueryState->QueryStats.Executions.back().Swap(executerResults.MutableStats());
         }
+        if (auto& subquery = ev->SubqueryStats) {
+            for (auto& execution : *subquery->MutableExecutions()) {
+                QueryState->QueryStats.Executions.emplace_back().Swap(&execution);
+            }
+            QueryState->CpuTime += TDuration::MicroSeconds(subquery->GetWorkerCpuTimeUs());
+            if (subquery->HasCompilation()) {
+                const auto& compilation = subquery->GetCompilation();
+                QueryState->CompileStats.FromCache &= compilation.GetFromCache();
+                QueryState->CompileStats.DurationUs += compilation.GetDurationUs();
+                QueryState->CompileStats.CpuTimeUs += compilation.GetCpuTimeUs();
+            }
+        }
 
         QueryState->QueryStats.LocksBrokenAsBreaker += ev->LocksBrokenAsBreaker;
         QueryState->QueryStats.LocksBrokenAsVictim += ev->LocksBrokenAsVictim;
@@ -3352,9 +3423,9 @@ public:
                 record->SetConsumedRu(ru);
             }
 
-            auto now = TInstant::Now();
-            auto queryDuration = now - QueryState->StartTime;
-            CollectSystemViewQueryStats(stats, queryDuration, QueryState->GetDatabase(), ru);
+            if (!QueryState->RequestEv->ParentReportsSysViewStats) {
+                CollectSystemViewQueryStats(stats, TInstant::Now() - QueryState->StartTime, QueryState->GetDatabase(), ru);
+            }
         }
     }
 
@@ -3380,7 +3451,7 @@ public:
         if (QueryState->ReportStats()) {
             auto stats = QueryState->QueryStats.ToProto();
             if (QueryState->GetStatsMode() >= Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL) {
-                response->SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UserRequestContext->PoolId));
+                response->SetQueryPlan(SerializeAnalyzePlan(stats, QueryState->UserRequestContext->PoolId, Config->GetEnableCompilerOptimizations()));
                 if (const auto compileResult = QueryState->CompileResult) {
                     if (const auto preparedQuery = compileResult->PreparedQuery) {
                         if (const auto& queryAst = preparedQuery->GetPhysicalQuery().GetQueryAst()) {
@@ -4608,6 +4679,7 @@ private:
 private:
     TActorId Owner;
     TKqpQueryCachePtr QueryCache;
+    const bool CountPlanUsageInSession;
     TString SessionId;
 
     std::shared_ptr<NKikimr::NKqp::NRm::IKqpResourceManager> ResourceManager_;

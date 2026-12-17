@@ -12,8 +12,10 @@
 
 #include "cbo_interesting_orderings.h"
 
-// TExprContext lives in yql/essentials/core — forward-declare it.
-namespace NYql { struct TExprContext; }
+namespace NYql {
+struct TExprContext;
+class TTypeAnnotationNode;
+}
 
 namespace NKikimr::NKqp {
 
@@ -340,6 +342,8 @@ struct TBaseProviderContext: public IProviderContext {
  */
 struct TRelOptimizerNode: public IBaseOptimizerNode {
     TString Label;
+    // Model-only relations have no input expression. A supplied null annotation means its type is unknown.
+    std::optional<const NYql::TTypeAnnotationNode*> InputType;
 
     TRelOptimizerNode(TString label, TOptimizerStatistics stats)
         : IBaseOptimizerNode(RelNodeType, std::move(stats))

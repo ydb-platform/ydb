@@ -147,7 +147,6 @@ public:
         GranulesStorage->FetchDataAccessors(request);
     }
 
-    bool TestingLoadColumns(IDbWrapper& db);
     bool LoadCounters(IDbWrapper& db);
 
 public:
@@ -277,8 +276,6 @@ public:
     void AddShardingInfo(const TGranuleShardingInfo& shardingInfo) {
         VersionedSchemas.MutableDefaultVersionedIndex().AddShardingInfo(shardingInfo);
     }
-
-    bool TestingLoad(IDbWrapper& db);
 
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {

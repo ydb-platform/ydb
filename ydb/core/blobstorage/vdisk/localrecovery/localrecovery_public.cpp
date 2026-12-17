@@ -638,7 +638,7 @@ namespace NKikimr {
                     if (trueMediaType != NPDisk::DEVICE_TYPE_UNKNOWN) {
                         LocRecCtx->HullCtx->VCtx->CostTracker.reset(new TBsCostTracker(
                                 LocRecCtx->HullCtx->VCtx->Top->GType, trueMediaType,
-                                LocRecCtx->HullCtx->VCtx->VDiskCounters,
+                                LocRecCtx->HullCtx->VCtx->VDiskCounters.Regular,
                                 Config->CostMetricsParametersByMedia[trueMediaType]
                         ));
                     }

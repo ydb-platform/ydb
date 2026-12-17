@@ -184,6 +184,7 @@ namespace NKikimr {
             TSstRatioPtr CalculateSstRatio(TLevelSegmentPtr sst, TInstant now) {
                 TSstRatioPtr r = MakeIntrusive<TSstRatio>(now);
                 TSstRatio *ratio = r.Get();
+                ratio->InlinableHugeDataKeep = 0;
 
                 // the subset we processing
                 TMemIterator subsIt(sst.Get());
@@ -202,8 +203,38 @@ namespace NKikimr {
                     }
                 };
 
+                // The data of every SST holding the key, this one included; Fresh, which no compaction of SSTs
+                // merges, is left out.
+                struct TDbRecordMerger : TIndexRecordMerger {
+                    using TIndexRecordMerger::TIndexRecordMerger;
+                    using TRecordMergerBase<TKey, TMemRec>::GType;
+                    NMatrix::TVectorType HugeParts{0, static_cast<ui8>(GType.TotalPartCount())};
+                    NMatrix::TVectorType CommonInlineParts = ~HugeParts;
+                    ui64 HugeDataSize = 0;
+
+                    void Clear() {
+                        TIndexRecordMerger::Clear();
+                        HugeParts.Clear();
+                        CommonInlineParts = ~HugeParts;
+                        HugeDataSize = 0;
+                    }
+
+                    void AddFromSegment(const TMemRec& memRec, const TDiskPart* outbound, const TKey& key,
+                            ui64 circaLsn, const void* segment) {
+                        TIndexRecordMerger::AddFromSegment(memRec, outbound, key, circaLsn, segment);
+                        TDiskDataExtractor diskData;
+                        memRec.GetDiskData(&diskData, outbound);
+                        if (diskData.GetInplacedDataSize()) {
+                            CommonInlineParts &= memRec.GetLocalParts(GType);
+                        } else if (const ui32 size = diskData.GetHugeDataSize()) {
+                            HugeParts |= memRec.GetLocalParts(GType);
+                            HugeDataSize += size;
+                        }
+                    }
+                };
+
                 auto doMerge = [this, ratio](const TKey& key, const TSstRecordMerger& subsMerger,
-                        const TIndexRecordMerger& dbMerger) {
+                        const TDbRecordMerger& dbMerger) {
                     CheckCompactionYield(Yield);
                     // calculate item's parameters
                     const ui64 indexItemByteSize = sizeof(TKey) + sizeof(TMemRec);
@@ -228,6 +259,11 @@ namespace NKikimr {
                         // calculate data overhead
                         ratio->InplacedDataKeep += inplacedDataSize;
                         ratio->HugeDataKeep += hugeDataSize;
+                        // Any inline SST can be the only one in a merge with the huge parts. If every
+                        // such SST already holds them all, the merge writes no extra inline data.
+                        if (!dbMerger.CommonInlineParts.IsSupersetOf(dbMerger.HugeParts)) {
+                            *ratio->InlinableHugeDataKeep += inplacedDataSize ? dbMerger.HugeDataSize : hugeDataSize;
+                        }
                     }
                 };
 
@@ -239,7 +275,7 @@ namespace NKikimr {
                     return str.Str();
                 };
 
-                MergeIteratorWithWholeDb<TIndexRecordMerger, TSstRecordMerger>(
+                MergeIteratorWithWholeDb<TDbRecordMerger, TSstRecordMerger>(
                             HullCtx->VCtx->Top->GType, subsIt, dbIt, doMerge, crash);
                 return r;
             }

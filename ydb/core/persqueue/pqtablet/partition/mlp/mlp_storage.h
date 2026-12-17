@@ -288,9 +288,14 @@ public:
     // When no inflight message belongs to a group, the oldest available offset is returned.
     // Otherwise a group that has waited longest is chosen
     std::optional<TReadMessage> Next(TInstant deadline, TPosition& position, const absl::flat_hash_set<ui32>& skipMessageGroups = {});
+    struct TReadResult {
+        std::deque<TReadMessage> Messages;
+        // A receive-attempt replay named a message behind the head of its ordered group.
+        bool Rejected = false;
+    };
     // Read up to maxCount messages. When receiveAttemptId is set, repeated reads with the same
     // attempt id within ReceiveAttemptIdPeriod replay the same message set (SQS FIFO semantics).
-    std::deque<TReadMessage> Read(
+    TReadResult Read(
         TInstant now,
         TInstant visibilityDeadline,
         TPosition& position,
@@ -380,6 +385,7 @@ private:
 
     TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
     bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
+    bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);

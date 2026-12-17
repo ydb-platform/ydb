@@ -574,8 +574,14 @@ private:
         } else if (name == "decimal") {
             args.push_back(Atom(pos, "Decimal"));
             for (const auto& parameter : type.Parameters) {
-                const auto integer = Integer(parameter, type.Name.Range);
-                args.push_back(integer->HeadPtr());
+                if (const auto* literal = std::get_if<TLiteral>(&parameter->Value)) {
+                    args.push_back(Integer(literal->Spelling, parameter->Range)->HeadPtr());
+                } else {
+                    if (!Bindings.Names) { Unsupported(parameter->Range, "bound Decimal parameters outside scalar expressions"); }
+                    // Lambda application must substitute the bound value before
+                    // Decimal's shared type rules validate precision and scale.
+                    args.push_back(Call(Pos(parameter->Range), "EvaluateAtom", {Expression(*parameter)}));
+                }
             }
             result = Call(pos, "DataType", std::move(args));
         } else if (name == "set") {
@@ -612,6 +618,25 @@ private:
         if (call.Over || call.Filter || call.StarArgument || call.Quantifier != ESetQuantifier::Default
             || call.NullTreatment != ENullTreatment::Default) {
             Unsupported(range, "aggregate and window call modifiers");
+        }
+        TString normalizedName;
+        if (const auto* name = std::get_if<TName>(&call.Callable->Value); name && !name->Module) {
+            normalizedName = Identifier(name->Name);
+            const auto* explicitBinding = Bindings.Callables.FindPtr(normalizedName);
+            if ((explicitBinding && *explicitBinding) || NormalizeName(Ctx.GetPosition(pos), normalizedName)) {
+                // Preserve explicit callable bindings and the generic path's
+                // diagnostics before recognizing a named-argument constructor.
+                normalizedName.clear();
+            }
+        }
+        if (normalizedName == "asstruct") {
+            TExprNode::TListType members;
+            for (const auto& arg : call.Arguments) {
+                if (!arg.Alias) { Error(range, "AsStruct requires all arguments to be named"); }
+                members.push_back(Ctx.NewList(Pos(arg.Alias->Range),
+                    {Atom(Pos(arg.Alias->Range), Identifier(*arg.Alias)), Expression(*arg.Expression)}));
+            }
+            return Call(pos, "AsStruct", std::move(members));
         }
         TExprNode::TListType args;
         for (const auto& arg : call.Arguments) {
@@ -738,6 +763,7 @@ private:
         }
         static const THashMap<TString, TString> builtins = {
             {"nothing", "Nothing"}, {"listfromrange", "ListFromRange"}, {"listconcat", "ListConcat"},
+            {"listmap", "ListMap"},
             {"optionaltype", "OptionalType"}, {"listtype", "ListType"}, {"dicttype", "DictType"},
             {"tupletype", "TupleType"}, {"structtype", "StructType"}, {"varianttype", "VariantType"},
             {"callabletype", "CallableType"}, {"taggedtype", "TaggedType"}, {"streamtype", "StreamType"},

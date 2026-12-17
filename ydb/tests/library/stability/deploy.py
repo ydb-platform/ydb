@@ -16,12 +16,14 @@ from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
 from ydb.tests.library.stability.utils.collect_errors import create_cluster_issue
 from ydb.tests.library.stability.utils.remote_execution import patch_max_suffix, copy_file, execute_command, deploy_binaries_to_hosts
 from ydb.tests.library.stability.utils.upload_results import test_event_report
+from ydb.tests.library.stability.utils.utils import nemesis_orchestrator_url
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 from ydb.tests.library.stability.utils.results_models import StressUtilDeployResult
 
 
-# Default orchestrator port from nemesis Settings.app_port
-_NEMESIS_ORCHESTRATOR_PORT = 31434
+# Allow a full 60-second bridge partition plus one scheduler stop request.
+_NEMESIS_STOP_TIMEOUT = 90
+_NEMESIS_STOP_RETRY_INTERVAL = 5
 
 # Boundary-scheduler profile for a bridge (2dc) cluster, posted as
 # POST /api/scheduler/start {"enabled": ...}. Pile faults and tablet kills are
@@ -121,6 +123,7 @@ class StressUtilDeployer:
             # This makes the warden API available for diagnostics even when
             # nemesis chaos is not enabled.  Chaos schedules are disabled here;
             # they will be enabled later only if nemesis_enabled=True.
+            stop_confirmed = False
             try:
                 logging.info("Ensuring nemesis services are installed and stopping chaos schedules")
 
@@ -129,12 +132,8 @@ class StressUtilDeployer:
                 nemesis_log = [f"Workload preparation started at {prep_time}"]
 
                 # Install services (idempotent) and wait for orchestrator health
-                self.ensure_nemesis_installed(nemesis_log)
-
-                # Disable chaos schedules for a clean start
-                self._disable_nemesis(nemesis_log)
-
-                logging.info("Nemesis services ready, chaos schedules disabled")
+                if self.ensure_nemesis_installed(nemesis_log):
+                    stop_confirmed = self._disable_nemesis(nemesis_log)
 
                 allure.attach(
                     "\n".join(nemesis_log),
@@ -153,6 +152,9 @@ class StressUtilDeployer:
                     )
                 except Exception:
                     pass
+
+            if self.nemesis_installed and not stop_confirmed:
+                raise RuntimeError("Cannot start workloads without confirming Nemesis scheduler stop")
 
             # Get unique cluster hosts
             with allure.step("Get all unique cluster hosts"):
@@ -403,15 +405,7 @@ class StressUtilDeployer:
         if self._orchestrator_endpoint is not None:
             return self._orchestrator_endpoint
 
-        if not self.hosts:
-            raise RuntimeError(
-                "Cannot determine orchestrator host: self.hosts is empty"
-            )
-
-        orchestrator_host = sorted(self.hosts)[0]
-        self._orchestrator_endpoint = (
-            f"http://{orchestrator_host}:{_NEMESIS_ORCHESTRATOR_PORT}"
-        )
+        self._orchestrator_endpoint = nemesis_orchestrator_url(self.hosts)
         logging.info(f"Nemesis orchestrator endpoint: {self._orchestrator_endpoint}")
         return self._orchestrator_endpoint
 
@@ -477,7 +471,7 @@ class StressUtilDeployer:
         return {}
 
     def _set_schedules_enabled(
-        self, enabled: bool, nemesis_log: list[str]
+        self, enabled: bool, nemesis_log: list[str], *, timeout: float = 30
     ) -> bool:
         """Start or stop the nemesis scheduler via the orchestrator API.
 
@@ -503,9 +497,10 @@ class StressUtilDeployer:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode())
-                if body.get("status") == "ok":
+                # stop() can return while the scheduler thread is still inside a tick.
+                if body.get("status") == "ok" and body.get("scheduler", {}).get("running") is enabled:
                     nemesis_log.append(
                         f"Schedules {'enabled' if enabled else 'disabled'} successfully: {body}"
                     )
@@ -695,8 +690,8 @@ class StressUtilDeployer:
         Updates ``self.nemesis_started`` based on the outcome.
         """
         # Step 1: install services
+        self.nemesis_started = False
         if not self._install_nemesis_services(nemesis_log):
-            self.nemesis_started = False
             cluster_issue = create_cluster_issue(
                 "nemesis_startup_failed",
                 nemesis_log[-1],
@@ -714,7 +709,6 @@ class StressUtilDeployer:
 
         # Step 2: poll /health until orchestrator is ready
         if not self._poll_health(nemesis_log):
-            self.nemesis_started = False
             error_msg = "Nemesis orchestrator did not become healthy in time"
             nemesis_log.append(error_msg)
             cluster_issue = create_cluster_issue(
@@ -740,23 +734,31 @@ class StressUtilDeployer:
             self.nemesis_started = False
             nemesis_log.append("Failed to enable nemesis chaos schedules")
 
-    def _disable_nemesis(self, nemesis_log: list[str]) -> None:
-        """Disable chaos schedules.  Services keep running for fast re-enable.
+    def _disable_nemesis(self, nemesis_log: list[str]) -> bool:
+        """Retry the idempotent stop until the orchestrator confirms the thread exited."""
+        if not self.nemesis_installed and not self.nemesis_started:
+            nemesis_log.append("Nemesis services not installed, nothing to disable")
+            return True
 
-        Updates ``self.nemesis_started`` to ``False``.
-        """
-        if self.nemesis_installed:
-            if self._set_schedules_enabled(False, nemesis_log):
-                nemesis_log.append("Nemesis chaos disabled successfully")
-            else:
-                nemesis_log.append("Failed to disable nemesis chaos schedules")
-            # After the scheduler stopped: report what misbehaved.
-            self._report_nemesis_problems(nemesis_log)
+        deadline = time_module.monotonic() + _NEMESIS_STOP_TIMEOUT
+        stopped = False
+        while (remaining := deadline - time_module.monotonic()) > 0:
+            stopped = self._set_schedules_enabled(False, nemesis_log, timeout=min(30, remaining))
+            if stopped:
+                break
+            remaining = deadline - time_module.monotonic()
+            if remaining > 0:
+                time_module.sleep(min(_NEMESIS_STOP_RETRY_INTERVAL, remaining))
+
+        if stopped:
+            self.nemesis_started = False
+            nemesis_log.append("Nemesis chaos disabled successfully")
         else:
-            nemesis_log.append(
-                "Nemesis services not installed, nothing to disable"
-            )
-        self.nemesis_started = False
+            message = f"Nemesis scheduler stop unconfirmed after {_NEMESIS_STOP_TIMEOUT}s"
+            logging.error(message)
+            nemesis_log.append(message)
+        self._report_nemesis_problems(nemesis_log)
+        return stopped
 
     def _stop_nemesis_services(self, nemesis_log: list[str]) -> bool:
         """Stop ``nemesis-agent`` systemd services on all cluster hosts.
@@ -822,6 +824,7 @@ class StressUtilDeployer:
 
             nemesis_log.append("Nemesis services stopped successfully")
             self.nemesis_installed = False
+            self.nemesis_started = False
             return True
 
         except Exception as exc:
@@ -884,7 +887,8 @@ class StressUtilDeployer:
             error_msg = "Nemesis install command timed out after 300s"
             nemesis_log.append(error_msg)
             logging.error(error_msg)
-            self.nemesis_started = False
+            if enable_nemesis:
+                self.nemesis_started = False
             allure.attach(
                 "\n".join(nemesis_log),
                 f"Nemesis {action_name} Timeout",
@@ -972,9 +976,11 @@ class StressUtilDeployer:
                     attachment_type=allure.attachment_type.TEXT,
                 )
                 logging.info("Calling _manage_nemesis(True) to start nemesis service")
-                self._manage_nemesis(
+                nemesis_log = self._manage_nemesis(
                     True, stress_util_names, f"Delayed start after {delay_seconds}s", nemesis_log
                 )
+                if not self.nemesis_started:
+                    raise RuntimeError(nemesis_log[-1])
 
             logging.info("Nemesis started successfully after delay")
 

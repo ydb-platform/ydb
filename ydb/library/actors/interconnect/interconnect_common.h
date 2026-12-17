@@ -121,9 +121,9 @@ namespace NActors {
         TDuration SubscriberLivenessCheckInterval = TDuration::Hours(1);
 
         struct TV2 {
-            // Enables negotiation and usage of TInterconnectSessionTCPv2 (no session continuation, no encryption).
-            // v2 is used only when both peers have this enabled, encryption is not in effect, and the v2
-            // engine is running on this node (see Threads).
+            // Enables negotiation and usage of TInterconnectSessionTCPv2 (no session continuation or TLS auth-only).
+            // v2 is used only when both peers have this enabled and the v2 engine is running on this node
+            // (see Threads). Full TLS encryption is supported.
             //
             // This is the only v2 setting that can be changed at runtime: a cluster config update flips it
             // (see TInterconnectConfigurator in ydb/core/cms/console) while handshake actors read it. It

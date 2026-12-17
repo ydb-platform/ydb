@@ -486,7 +486,7 @@ namespace NTable {
             Y_ENSURE(pc.PageCollectionComponents[0].RawMeta, "PartComponents should have raw meta data");
 
             const auto &comp = pc.PageCollectionComponents[0];
-            NPageCollection::TMeta meta(TSharedData(comp.RawMeta), comp.LargeGlobId.Group);
+            NPageCollection::TMeta meta(TSharedData(comp.RawMeta), comp.Id.DataGroup);
 
             for (ui32 page = meta.TotalPages(); page--;) {
                 if (meta.GetPageType(page) == ui32(EPage::Schem2)

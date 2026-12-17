@@ -84,6 +84,20 @@ class TestRecursiveRemove:
         self.tmp_path = tmp_path
 
     @pytest.mark.parametrize(
+        "create_object", [create_view, create_external_data_source], ids=["view", "external_data_source"],
+    )
+    def test_backtick_in_name(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session, create_object):
+        scheme = ydb_client(ydb_database).scheme_client
+        with ydb_client_session(ydb_database).checkout() as session:
+            create_object(session, "objects/quoted``name")
+        assert [child.name for child in scheme.list_directory(f"{ydb_database}/objects").children] == ["quoted`name"]
+
+        execute_ydb_cli_command(
+            ydb_cluster.nodes[1], ydb_database, ["scheme", "rmdir", "--recursive", "--force", "objects"]
+        )
+        assert "objects" not in [child.name for child in scheme.list_directory(ydb_database).children]
+
+    @pytest.mark.parametrize(
         "path,volume", [(".", "volume"), ("volumes", "volumes/nested/volume")],
         ids=["database_root", "nested_directory"],
     )

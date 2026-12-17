@@ -11,11 +11,15 @@ import build_java_with_error_prone2 as java_error_prone  # noqa: E402
 import setup_java_tmpdir as java_tmpdir  # noqa: E402
 import javac_daemon_client as jdc  # noqa: E402
 
+COLD_C1_FLAG = '-J-XX:TieredStopAtLevel=1'
+
 
 def parse_args(args=None):
     parser = optparse.OptionParser()
     parser.disable_interspersed_args()
     parser.add_option('--sources-list')
+    parser.add_option('--cold-c1-max-files', type='int')
+    parser.add_option('--cold-c1-force', default=False, action='store_true')
     parser.add_option('--error-prone')
     parser.add_option('--error-prone-plugin-cplst', action='append', default=[])
     parser.add_option('--verbose', default=False, action='store_true')
@@ -83,6 +87,17 @@ def read_cplst_files(paths):
     return classpaths
 
 
+def cold_jvm_args(cmd, source_count, max_files, force=False):
+    if (
+        source_count > 0
+        and (force or (max_files is not None and source_count <= max_files))
+        and os.path.basename(cmd[0]) in ('javac', 'javac.exe')
+        and not any(a.startswith('-J-XX:TieredStopAtLevel=') or a == '-J-XX:-TieredCompilation' for a in cmd[1:])
+    ):
+        return [COLD_C1_FLAG]
+    return []
+
+
 def main():
     opts, cmd = parse_args()
 
@@ -124,6 +139,11 @@ def main():
             sys.stderr.write('No files to compile, javac is not launched.\n')
 
     else:
+        fallback_jvm_args = (
+            []
+            if opts.kotlin
+            else cold_jvm_args(cmd, len(input_files), opts.cold_c1_max_files, force=opts.cold_c1_force)
+        )
         # cmd[0] is either the javac binary (plain javac) or the java binary (kotlin).
         if jdc.is_enabled() and not opts.error_prone:
             if opts.kotlin:
@@ -160,10 +180,14 @@ def main():
                 # force a subprocess fallback so they are never silently dropped.
                 # (Previously all -J flags were stripped here, which silently lost
                 # required settings — Issue B.)
-                rc, err_bytes = jdc.compile_raw(cmd[0], cmd[1:])
+                rc, err_bytes = jdc.compile_raw(cmd[0], cmd[1:], fallback_jvm_args=fallback_jvm_args)
             err = err_bytes.decode('utf-8', errors='replace')
         else:
-            subprocess_cmd = _insert_kotlin_subprocess_jvm_opts(cmd, opts.subprocess_jvm_opts) if opts.kotlin else cmd
+            subprocess_cmd = (
+                _insert_kotlin_subprocess_jvm_opts(cmd, opts.subprocess_jvm_opts)
+                if opts.kotlin
+                else [cmd[0], *fallback_jvm_args, *cmd[1:]]
+            )
             p = subprocess.Popen(subprocess_cmd, stderr=subprocess.PIPE)
             _, err_bytes = p.communicate()
             rc = p.wait()

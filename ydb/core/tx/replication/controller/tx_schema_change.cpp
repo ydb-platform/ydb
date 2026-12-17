@@ -339,6 +339,22 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             && barrier.IsDestinationSchemaReady();
     }
 
+    static bool CanAcknowledgeWorkerOutsideBarrier(const TSchemaBarrier& barrier, const TWorkerId& id, ESchemaChangeRelation relation) {
+        return !barrier.ExpectedWorkers.contains(id)
+            && relation == ESchemaChangeRelation::Same
+            && barrier.IsDestinationSchemaReady();
+    }
+
+    static bool CanReleaseWorkerAtPreviousSchema(
+            const TSchemaBarrier& barrier,
+            const NKikimrReplication::TSchemaChange& schema,
+            ESchemaChangeRelation relation)
+    {
+        return relation == ESchemaChangeRelation::Older
+            && barrier.PreviousSchema
+            && IsSameSchemaChange(schema, *barrier.PreviousSchema);
+    }
+
     TSchemaBarrier* FindOrCreateBarrier(
             const TWorkerId& id,
             const NKikimrReplication::TSchemaChange& schema,
@@ -352,11 +368,13 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return nullptr;
         }
         auto it = Self->SchemaBarriers.find(key);
+        std::optional<NKikimrReplication::TSchemaChange> previousSchema;
 
         // Keep the last completed data-plane barrier for idempotent retries;
         // replace it only when every worker has finished and a newer schema
         // record is reported.
         if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema)) {
+            previousSchema = std::move(it->second.Schema);
             for (const auto& workerId : it->second.ExpectedWorkers) {
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
@@ -379,6 +397,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
 
             TSchemaBarrier barrier;
             barrier.Schema.CopyFrom(schema);
+            barrier.PreviousSchema = std::move(previousSchema);
 
             // Snapshot the complete current target membership before recording
             // the first report. It is persisted in this same transaction, so
@@ -449,7 +468,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     {
         // A delayed completion for an older, fully retired barrier is safe to
         // acknowledge because a newer barrier can only replace a completed one.
-        if (relation == ESchemaChangeRelation::Older) {
+        if (relation == ESchemaChangeRelation::Older || CanAcknowledgeWorkerOutsideBarrier(barrier, id, relation)) {
             ReporterReply = EReporterReply::Completed;
             return;
         }
@@ -491,6 +510,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     {
         if (relation == ESchemaChangeRelation::Older) {
             ReporterReply = EReporterReply::Completed;
+            return;
+        }
+
+        if (CanAcknowledgeWorkerOutsideBarrier(barrier, id, relation)) {
+            ReporterReply = EReporterReply::Applied;
             return;
         }
 
@@ -677,6 +701,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         if (relation == ESchemaChangeRelation::Newer) {
             YDB_LOG_NOTICE_CTX(ctx, "Defer newer schema report until active barrier completes",
                 {"worker", id});
+            return;
+        }
+
+        if (CanReleaseWorkerAtPreviousSchema(barrier, record.GetSchema(), relation)) {
+            ReporterReply = EReporterReply::Release;
             return;
         }
 

@@ -666,7 +666,7 @@ void TKqpScanComputeContext::TScanData::AddCsScanStats(NColumnShard::TScanStats&
         return;
     }
     // Scan compute actors in a stage must cover disjoint sets of CS scan actors.
-    // Each CS scan actor contributes its final report exactly once.
+    // Each accepted scan batch contributes a disjoint delta, including after a cursor retry.
     auto& cumulative = ProfileStats->CsScanStats;
     if (cumulative) {
         NKqp::MergeScanStats(*cumulative, stats);

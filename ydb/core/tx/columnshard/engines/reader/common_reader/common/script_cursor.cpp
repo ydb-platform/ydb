@@ -10,18 +10,6 @@
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
-void TFetchingScriptCursor::FinishStepWait(const NColumnShard::TConcreteScanCounters& counters) {
-    if (PendingStepWait) {
-        const auto waitDuration = TMonotonic::Now() - PendingStepWait->StartedAt;
-        const auto& pendingStep = Script->GetStep(PendingStepWait->StepIndex);
-        PendingStepWait.reset();
-        counters.CountersForStep(pendingStep->GetName()).WaitDurationMicroSeconds->Add(waitDuration.MicroSeconds());
-        if (pendingStep->GetMetastepKind() != NColumnShard::UNSPECIFIED && counters.HasStepStats()) {
-            counters.AddStepWait(pendingStep->GetMetastepKind(), pendingStep->GetName(), waitDuration);
-        }
-    }
-}
-
 TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source) {
     YDB_LOG_CREATE_CONTEXT(
         {"sourceIdx", source.GetSourceIdx()},
@@ -29,7 +17,8 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
     NMiniKQL::TThrowingBindTerminator bind;
     const auto& context = *source.GetContext();
     const auto& counters = context.GetCommonContext()->GetCounters();
-    FinishStepWait(counters);
+    const auto& stepCounters = source.GetStepCounters();
+    source.FinishStepWait();
     if (StepStartInstant == TMonotonic::Zero()) {
         StepStartInstant = TMonotonic::Now();
     }
@@ -58,7 +47,7 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             {"scanStepIdx", CurrentStepIdx});
 
         const auto kind = step->GetMetastepKind();
-        const bool collectStats = kind != NColumnShard::UNSPECIFIED && counters.HasStepStats();
+        const bool collectStats = kind != NColumnShard::UNSPECIFIED && stepCounters;
         const TMonotonic startInstant = TMonotonic::Now();
         auto resultStep = step->ExecuteInplace(source, *this);
         const auto executionTime = TMonotonic::Now() - startInstant;
@@ -72,7 +61,7 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             if (resultStep.IsSuccess() && !resultStep->IsPending()) {
                 step->BuildStatisticsDetails(description, &context);
             }
-            counters.AddStepExecution(kind, description, executionTime);
+            stepCounters->AddStepExecution(kind, description, executionTime);
         }
 
         if (resultStep.IsFail()) {

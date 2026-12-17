@@ -7,7 +7,7 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TPortionAccessorFetchingSubscriber::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    Step.StartStepWait();
+    sourceLease->GetSource().StartStepWait(Step.GetCurrentStep());
     Request->RegisterSubscriber(std::make_shared<TPortionAccessorFetchingSubscriber>(std::move(Step), std::move(sourceLease)));
     Manager->AskData(Request);
 }

@@ -16,17 +16,12 @@
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
-#include <array>
 #include <memory>
 #include <optional>
 #include <vector>
 
 namespace NKikimr::NArrow::NSSA::NGraph::NExecution {
 class TCompiledGraph;
-}
-
-namespace NKikimr::NOlap::NReader {
-enum class EReaderClass;
 }
 
 namespace NKikimr::NColumnShard {
@@ -305,18 +300,19 @@ public:
     }
 };
 
-class TConcreteScanCounters: public TScanCounters {
+class TMetastepCounters {
+    TScanStats Stats;
+
+    TStep& GetStep(EMetastepKind kind, TStringBuf name);
+
 public:
-    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) const;
-    void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) const;
-    void AddStepDetails(EMetastepKind kind, const TStep& description) const;
+    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime);
+    void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime);
+    void AddStepDetails(EMetastepKind kind, const TStep& description);
+    std::optional<TScanStats> TakeStepStats(std::optional<TScanStats> pending = std::nullopt);
+};
 
-    bool HasStepStats() const {
-        return FetchingStepCounters.has_value();
-    }
-
-    std::optional<TScanStats> GetStepStats() const;
-
+class TConcreteScanCounters: public TScanCounters {
 public:
     struct TPerStepAtomicCounters {
         std::shared_ptr<TAtomicCounter> ExecutionDurationMicroSeconds =
@@ -351,16 +347,6 @@ private:
     THashMap<ui32, std::shared_ptr<TAtomicCounter>> SkipNodesCount;
     THashMap<ui32, std::shared_ptr<TAtomicCounter>> ExecuteNodesCount;
     NColumnShard::TThreadSafeValue<THashMap<TString, TPerStepAtomicCounters>> AtomicStepCounters;
-
-    struct TMetastepCounters {
-        std::array<TMetastep, EMetastepKind_ARRAYSIZE> Metasteps;
-
-        TMetastepCounters();
-        static std::optional<TThreadSafeValue<TMetastepCounters>> ForReader(NOlap::NReader::EReaderClass readerClass);
-        TStep& GetStep(EMetastepKind kind, TStringBuf name);
-    };
-
-    std::optional<TThreadSafeValue<TMetastepCounters>> FetchingStepCounters;
 
 public:
     void OnSkipGraphNode(const ui32 nodeId) const {
@@ -473,9 +459,7 @@ public:
         return ExecuteNodesCount;
     }
 
-    // std::nullopt means CS step statistics are turned off.
-    TConcreteScanCounters(const TScanCounters& counters, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program,
-        std::optional<NOlap::NReader::EReaderClass> statsReader = std::nullopt);
+    TConcreteScanCounters(const TScanCounters& counters, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program);
 };
 
 }   // namespace NKikimr::NColumnShard

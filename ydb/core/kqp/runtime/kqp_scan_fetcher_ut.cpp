@@ -80,7 +80,7 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         UNIT_ASSERT_VALUES_EQUAL(resolve->Get()->Request->DatabaseName, "/Root/database-path");
     }
 
-    Y_UNIT_TEST(ColumnShardScanStatsAreDeliveredOnce) {
+    Y_UNIT_TEST(ColumnShardScanStatsAreForwardedOncePerDelta) {
         constexpr ui32 columnId = 7;
         using namespace NKikimr;
         using namespace NKikimr::NKqp;
@@ -114,36 +114,84 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
         runtime.Send(fetcher, secondCompute, new TEvScanExchange::TEvAckData(1024));
 
         const TSet<NActors::TActorId> computes{firstCompute, secondCompute};
-        TSet<ui64> tablets;
-        for (size_t i = 0; i < 2; ++i) {
-            const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
-            const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(request->Get()->Ev.get());
-            UNIT_ASSERT(scan);
-            UNIT_ASSERT(scan->Record.GetStatsMode() == NYql::NDqProto::DQ_STATS_MODE_PROFILE);
-            const auto scanActor = runtime.AllocateEdgeActor();
-            const auto tabletId = request->Get()->TabletId;
-            const auto scanId = scan->Record.GetScanId();
-            const auto generation = scan->Record.GetGeneration();
-            runtime.Send(fetcher, scanActor, new TEvKqpCompute::TEvScanInitActor(scanId, scanActor, generation, tabletId, true));
-
-            auto data = std::make_unique<TEvKqpCompute::TEvScanData>(scanId, generation);
-            data->Finished = true;
-            auto* metastep = data->CsScanStats.emplace().AddMetasteps();
-            metastep->SetKind(NColumnShard::FETCH_PROJECTION_COLUMNS);
-            auto* step = metastep->AddSteps();
-            step->SetName("FETCHING_COLUMNS");
-            (*step->MutableFetchColumns()->MutableReadBytesPerColumn())[columnId] = tabletId;
-            runtime.Send(fetcher, scanActor, data.release());
-
+        const auto checkDelta = [&](ui64 expectedBytes) {
             const auto report = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendScanStats>(computes, TDuration::Seconds(5));
             UNIT_ASSERT(report);
             UNIT_ASSERT(report->Recipient == firstCompute);
             const auto& stats = report->Get()->Stats;
             UNIT_ASSERT_VALUES_EQUAL(stats.MetastepsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMetasteps(0).StepsSize(), 1);
-            const auto& reportedStep = stats.GetMetasteps(0).GetSteps(0);
-            UNIT_ASSERT_VALUES_EQUAL(reportedStep.GetName(), "FETCHING_COLUMNS");
-            UNIT_ASSERT_VALUES_EQUAL(reportedStep.GetFetchColumns().GetReadBytesPerColumn().at(columnId), tabletId);
+            const auto& step = stats.GetMetasteps(0).GetSteps(0);
+            UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "FETCHING_COLUMNS");
+            UNIT_ASSERT_VALUES_EQUAL(step.GetFetchColumns().GetReadBytesPerColumn().at(columnId), expectedBytes);
+        };
+        TSet<ui64> tablets;
+        for (size_t i = 0; i < 2; ++i) {
+            const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
+            const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(request->Get()->Ev.get());
+            UNIT_ASSERT(scan);
+            UNIT_ASSERT(scan->Record.GetStatsMode() == NYql::NDqProto::DQ_STATS_MODE_PROFILE);
+            auto scanActor = runtime.AllocateEdgeActor();
+            const auto tabletId = request->Get()->TabletId;
+            auto scanId = scan->Record.GetScanId();
+            auto generation = scan->Record.GetGeneration();
+            const auto startScan = [&] {
+                runtime.Send(fetcher, scanActor, new TEvKqpCompute::TEvScanInitActor(scanId, scanActor, generation, tabletId, true));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanDataAck>(scanActor, TDuration::Seconds(5)));
+            };
+            const auto makeDelta = [&](ui64 readBytes) {
+                auto data = std::make_unique<TEvKqpCompute::TEvScanData>(scanId, generation);
+                auto* metastep = data->CsScanStats.emplace().AddMetasteps();
+                metastep->SetKind(NColumnShard::FETCH_PROJECTION_COLUMNS);
+                auto* step = metastep->AddSteps();
+                step->SetName("FETCHING_COLUMNS");
+                (*step->MutableFetchColumns()->MutableReadBytesPerColumn())[columnId] = readBytes;
+                return data;
+            };
+            startScan();
+            ui32 row = 0;
+            for (const ui64 readBytes : {tabletId, ui64{1}}) {
+                auto data = makeDelta(readBytes);
+                data->Rows.emplace_back();
+                data->LastCursorProto.SetTabletId(tabletId);
+                auto* cursor = data->LastCursorProto.MutableColumnShardSimple();
+                cursor->SetSourceIdx(1);
+                cursor->SetStartRecordIndex(++row);
+                runtime.Send(fetcher, scanActor, data.release());
+                checkDelta(readBytes);
+
+                const auto pack = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendData>(computes, TDuration::Seconds(5));
+                UNIT_ASSERT(pack);
+                runtime.Send(fetcher, pack->Recipient, new TEvScanExchange::TEvAckData(1024));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanDataAck>(scanActor, TDuration::Seconds(5)));
+                if (i == 1) {
+                    runtime.Send(fetcher, pipeCache, new TEvPipeCache::TEvDeliveryProblem(tabletId, false));
+                    const auto retry = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(5));
+                    UNIT_ASSERT(retry);
+                    const auto* restarted = dynamic_cast<TEvDataShard::TEvKqpScan*>(retry->Get()->Ev.get());
+                    UNIT_ASSERT(restarted);
+                    UNIT_ASSERT_VALUES_EQUAL(retry->Get()->TabletId, tabletId);
+                    UNIT_ASSERT_VALUES_EQUAL(restarted->Record.GetScanCursor().GetColumnShardSimple().GetStartRecordIndex(), row);
+                    UNIT_ASSERT(restarted->Record.GetGeneration() > generation);
+                    auto late = makeDelta(100);
+                    late->Finished = true;
+                    runtime.Send(fetcher, scanActor, late.release());
+                    scanActor = runtime.AllocateEdgeActor();
+                    scanId = restarted->Record.GetScanId();
+                    generation = restarted->Record.GetGeneration();
+                    startScan();
+                }
+            }
+            auto finished = i == 0 ? makeDelta(5) : std::make_unique<TEvKqpCompute::TEvScanData>(scanId, generation);
+            finished->Finished = true;
+            runtime.Send(fetcher, scanActor, finished.release());
+
+            if (i == 0) {
+                checkDelta(5);
+            }
+            const auto finalPack = runtime.GrabEdgeEvent<TEvScanExchange::TEvSendData>(computes, TDuration::Seconds(5));
+            UNIT_ASSERT(finalPack);
+            runtime.Send(fetcher, finalPack->Recipient, new TEvScanExchange::TEvAckData(1024));
             tablets.insert(tabletId);
         }
 

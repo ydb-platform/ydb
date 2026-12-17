@@ -110,6 +110,12 @@ public:
     };
 
 private:
+    struct TPendingStepWait {
+        TMonotonic StartedAt;
+        TString Name;
+        NColumnShard::EMetastepKind Kind;
+    };
+
     TAtomic SyncSectionFlag = 1;
     YDB_READONLY(EType, Type, EType::Undefined);
     ui32 SourceIdx = 0;
@@ -119,6 +125,8 @@ private:
     YDB_READONLY(TSnapshot, RecordSnapshotMin, TSnapshot::Zero());
     YDB_READONLY(TSnapshot, RecordSnapshotMax, TSnapshot::Zero());
     YDB_READONLY_DEF(std::shared_ptr<TSpecialReadContext>, Context);
+    YDB_READONLY_DEF(std::unique_ptr<NColumnShard::TMetastepCounters>, StepCounters);
+    std::optional<TPendingStepWait> PendingStepWait;
     std::optional<ui32> RecordsCountImpl;
     YDB_READONLY_DEF(std::optional<ui64>, ShardingVersionOptional);
     YDB_READONLY(bool, HasDeletions, false);
@@ -176,6 +184,11 @@ protected:
     virtual ui32 GetRecordsCountVirtual() const;
 
 public:
+    void StartStepWait(const IFetchingStep& step);
+    void FinishStepWait();
+    void FlushStepStats();
+    std::optional<NColumnShard::TScanStats> TakeResultStats();
+
     ui64 GetReservedMemory() const;
 
     TDuration GetAndResetWaitDuration() {

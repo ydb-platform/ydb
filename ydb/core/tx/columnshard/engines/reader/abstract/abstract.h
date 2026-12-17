@@ -20,6 +20,10 @@ public:
 
     virtual const TReadStats& GetStats() const;
 
+    virtual std::optional<NColumnShard::TScanStats> ExtractPendingStats() {
+        return std::nullopt;
+    }
+
     void OnSentDataFromInterval(const std::optional<TPartialSourceAddress>& intervalAddress) {
         if (intervalAddress) {
             DoOnSentDataFromInterval(*intervalAddress);

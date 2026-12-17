@@ -1,5 +1,6 @@
 #include "read_metadata.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
@@ -19,8 +20,14 @@ std::unique_ptr<TDataSourceLease> ISourcesConstructor::TryExtractNext(
     return DoTryExtractNext(context, inFlightCurrentLimit);
 }
 
+void TReadMetadata::InitStats(NYql::NDqProto::EDqStatsMode mode, EReaderClass readerClass, bool enableColumnShardStats) {
+    StatsMode = mode;
+    CollectStepStats = enableColumnShardStats && mode >= NYql::NDqProto::DQ_STATS_MODE_PROFILE &&
+                       (readerClass == EReaderClass::Simple || readerClass == EReaderClass::Trivial);
+}
+
 TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, const TReadDescription& read, const EReaderClass readerClass) {
-    StatsMode = read.StatsMode;
+    InitStats(read.StatsMode, readerClass, HasAppData() && AppDataVerified().FeatureFlags.GetEnableColumnShardStats());
     SetPKRangesFilter(read.PKRangesFilter);
     InitShardingInfo(read.GetTableMetadataAccessor());
     TxId = read.TxId;

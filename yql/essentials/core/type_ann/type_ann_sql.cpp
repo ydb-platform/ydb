@@ -903,8 +903,9 @@ TMaybe<bool> ScanExprForMatchedGroup(
         if (!testRowLambda.IsCallable("Void")) {
             hashVisited[testRowLambda.Head().Child(0)] = MakeArgumentHash(0, 0); // original row
             hashVisited[testRowLambda.Head().Child(1)] = MakeArgumentHash(0, 1); // sublink value
+            // The sublink test uses input columns, not the outer SELECT projection.
             ScanExprForMatchedGroup(testRowLambda.Head().ChildPtr(0), testRowLambda.Tail(),
-                exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, projectionType);
+                exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, nullptr);
         }
 
         nodeVisited[&root] = false;
@@ -1046,6 +1047,20 @@ TExprNode::TPtr ReplaceGroupByExpr(
     TNodeOnNodeOwnedMap replaces;
     TNodeMap<ui64> hashVisited;
     TNodeMap<TMaybe<bool>> nodeVisited;
+    if (projectionType) {
+        // ORDER BY output columns have priority over input grouping expressions.
+        // Preserve them so projection rebinding cannot cycle back to GroupRef.
+        VisitExpr(root->TailPtr(), [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable({"YqlAgg", "PgAgg", "YqlGrouping", "PgGrouping", "YqlSubLink", "PgSubLink"})) {
+                return false;
+            }
+            if (node->IsCallable("Member") && node->Child(0) == root->Head().Child(0) &&
+                projectionType->FindItem(node->Tail().Content())) {
+                nodeVisited[node.Get()] = false;
+            }
+            return true;
+        });
+    }
     hashVisited[&root->Head().Head()] = MakeArgumentHash(0, 0);
     RegisterArgumentHashes(root->Tail(), hashVisited);
     auto scanStatus = ScanExprForMatchedGroup(root->Head().HeadPtr(), root->Tail(), exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, projectionType);
@@ -2197,8 +2212,7 @@ bool ValidateSort(
                     projectionType = item.Type;
                 }
             }
-            auto ret = ReplaceGroupByExpr(newLambda, groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql,
-                yqlUsing ? projectionType : nullptr);
+            auto ret = ReplaceGroupByExpr(newLambda, groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql, projectionType);
             if (!ret) {
                 return false;
             }
@@ -6083,6 +6097,19 @@ IGraphTransformer::TStatus SqlSelectWrapper(const TExprNode::TPtr& input, TExprN
                 if (!EnsureTupleSize(*option, 1, ctx.Expr)) {
                     return IGraphTransformer::TStatus::Error;
                 }
+            } else if (isYql && optionName == "union_by_name") {
+                if (!EnsureTupleSize(*option, 2, ctx.Expr) || !EnsureTuple(option->Tail(), ctx.Expr)) {
+                    return IGraphTransformer::TStatus::Error;
+                }
+                for (const auto& flag : option->Tail().Children()) {
+                    if (!EnsureTupleSize(*flag, 1, ctx.Expr) || !EnsureAtom(flag->Head(), ctx.Expr)) {
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                    if (flag->Head().Content() != "allow_missing_columns") {
+                        ctx.Expr.AddError(TIssue(flag->Pos(ctx.Expr), "Unexpected UNION BY NAME option"));
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
             } else if (optionName == "set_ops") {
                 if (!EnsureTupleSize(*option, 2, ctx.Expr)) {
                     return IGraphTransformer::TStatus::Error;
@@ -6233,6 +6260,14 @@ IGraphTransformer::TStatus SqlSelectWrapper(const TExprNode::TPtr& input, TExprN
         return IGraphTransformer::TStatus::Error;
     }
 
+    const bool unionByName = isYql && HasSetting(options, "union_by_name");
+    if (unionByName && AnyOf(setOps->Children(), [](const auto& op) {
+            return op->Content() != "push" && op->Content() != "union_all" && op->Content() != "union";
+        })) {
+        ctx.Expr.AddError(TIssue(input->Pos(ctx.Expr), "UNION BY NAME only supports union operations"));
+        return IGraphTransformer::TStatus::Error;
+    }
+
     const bool hasRecursive = AnyOf(setItems->Children(), [](const auto& n) {
         return n->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit;
     });
@@ -6380,7 +6415,9 @@ IGraphTransformer::TStatus SqlSelectWrapper(const TExprNode::TPtr& input, TExprN
     IGraphTransformer::TStatus status = IGraphTransformer::TStatus::Error;
     bool areColumnsOrdered = true;
     bool isUniversal = false;
-    if (isYql && !ctx.Types.PositionalUnionAll && (1 != setItems->ChildrenSize())) {
+    if (unionByName) {
+        status = InferYqlUnionByNameType(options, setItems->ChildrenList(), resultColumnOrder, resultStructType, ctx, isUniversal);
+    } else if (isYql && !ctx.Types.PositionalUnionAll && (1 != setItems->ChildrenSize())) {
         status = InferYqlInferUnionType(
             input->Pos(), setItems->ChildrenList(),
             resultColumnOrder, resultStructType,

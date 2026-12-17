@@ -122,7 +122,7 @@ bool IsOptionalAggregation(const TExprNode::TPtr& options) {
 
 bool IsYqlRank(const TExprNode& node) {
     return node.IsCallable("YqlWin") &&
-        IsIn({"rank", "denserank", "percentrank"}, node.Head().Content());
+           IsIn({"rank", "denserank", "percentrank"}, node.Head().Content());
 }
 
 TStringBuf YqlRankDisplayName(TStringBuf name) {
@@ -761,6 +761,31 @@ IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     return IGraphTransformer::TStatus::Ok;
 }
 
+IGraphTransformer::TStatus InferYqlUnionByNameType(
+    const TExprNode& settings, const TExprNode::TListType& children,
+    TColumnOrder& order, const TStructExprType*& type, TExtContext& ctx, bool& isUniversal)
+{
+    isUniversal = AnyOf(children, [](const auto& child) {
+        return child->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal;
+    });
+    if (isUniversal) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+    auto normalization = BuildYqlUnionByName(settings, children, ctx.Expr, ctx.Types);
+    if (!normalization) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    TExprNode::TListType typedInputs;
+    for (size_t index = 0; index < children.size(); ++index) {
+        // Temporary type carriers; these nodes are never inserted into the query graph.
+        auto input = ctx.Expr.NewArgument(children[index]->Pos(), "union_input");
+        input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(normalization->Types[index]));
+        typedInputs.push_back(std::move(input));
+    }
+    order = std::move(normalization->Order);
+    return InferUnionType(settings.Pos(), typedInputs, type, ctx, false, isUniversal);
+}
+
 IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx)
 {
@@ -802,7 +827,7 @@ IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
     }
     const auto& arms = GetSetting(select.Head(), "set_items")->Tail();
     const bool singleArm = arms.ChildrenSize() == 1;
-    if (!singleArm && ctx.Types.PositionalUnionAll) {
+    if (!singleArm && (ctx.Types.PositionalUnionAll || HasSetting(select.Head(), "union_by_name"))) {
         // Positional set operations inherit the first arm's resolved column order.
         const auto order = ctx.Types.LookupColumnOrder(select);
         if (order && !std::ranges::is_sorted(*order, {}, &TColumnOrder::TOrderedItem::PhysicalName)) {
@@ -987,8 +1012,8 @@ IGraphTransformer::TStatus ValidateYqlWarnShadow(
         }
 
         if (!AnyOf(inputs, [&](const TInput& input) {
-            return input.Type->FindItemType(alias);
-        })) {
+                return input.Type->FindItemType(alias);
+            })) {
             continue;
         }
 
@@ -1237,8 +1262,8 @@ IGraphTransformer::TStatus ValidateYqlSublinkInCollectionItemsNullable(
     }
 
     auto issue = TIssue(ctx.Expr.GetPosition(input->Pos()),
-        "IN may produce unexpected result when used with nullable arguments. "
-        "Consider adding 'PRAGMA AnsiInForEmptyOrNullableItemsCollections;'");
+                        "IN may produce unexpected result when used with nullable arguments. "
+                        "Consider adding 'PRAGMA AnsiInForEmptyOrNullableItemsCollections;'");
     SetIssueCode(EYqlIssueCode::TIssuesIds_EIssueCode_CORE_LEGACY_IN_FOR_EMPTY_OR_NULLABLE, issue);
     if (!ctx.Expr.AddWarning(issue)) {
         return IGraphTransformer::TStatus::Error;
@@ -1595,10 +1620,10 @@ IGraphTransformer::TStatus YqlWinWrapper(
     if (isRank) {
         const auto windowExpr = GetSetting(*input->Child(2), "window_expr");
         const TExprNode::TPtr& key = input->ChildrenSize() > 4
-            ? input->ChildPtr(4)
-            : windowExpr
-                ? windowExpr->TailPtr()
-                : input->ChildPtr(3);
+                                         ? input->ChildPtr(4)
+                                     : windowExpr
+                                         ? windowExpr->TailPtr()
+                                         : input->ChildPtr(3);
 
         // clang-format off
         keyExtractor = ctx.Expr.Builder(keyExtractor->Pos())

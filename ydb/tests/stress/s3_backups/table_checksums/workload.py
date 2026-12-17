@@ -166,7 +166,7 @@ class WorkloadRunner:
                 self._measure(lambda: self._compare_checksum(destination, expected), "compare_checksum")
             except Exception as error:
                 self._best_effort(
-                    lambda: self._write_diagnostics(diagnostics_dir, attempt, prefix, expected, error),
+                    lambda error=error: self._write_diagnostics(diagnostics_dir, attempt, prefix, expected, error),
                     f"write diagnostics in {diagnostics_dir}",
                 )
                 raise

@@ -1,3 +1,6 @@
+#include "hive_impl.h"
+#include "ut_common.h"
+
 #include <algorithm>
 #include <deque>
 #include <math.h>
@@ -53,9 +56,6 @@
 
 #include <google/protobuf/text_format.h>
 #include <library/cpp/testing/unittest/registar.h>
-
-#include "ut_common.h"
-#include "hive_impl.h"
 
 #ifdef NDEBUG
 #define Ctest Cnull

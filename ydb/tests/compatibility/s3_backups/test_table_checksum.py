@@ -2,6 +2,7 @@
 import json
 import os
 import time
+import uuid
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -17,19 +18,22 @@ from ydb.tests.library.clients.kikimr_http_client import DEFAULT_HIVE_ID, Swagge
 from ydb.tests.library.common.types import Erasure, TabletStates, TabletTypes
 from ydb.tests.library.common.protobuf_ss import SchemeDescribeRequest
 from ydb.tests.library.compatibility.fixtures import (
+    CompatibilityReadinessMixin,
     MixedClusterFixture,
-    RollingUpgradeAndDowngradeFixture,
+    RestartToAnotherVersionFixture,
+    all_binary_combinations_ids_restart,
+    all_binary_combinations_restart,
+    all_binary_combinations_rolling,
+    current_binary_path,
+    current_binary_version,
     init_stable_binary_path,
     init_stable_name,
-    init_stable_version,
     inter_stable_binary_path,
     inter_stable_name,
-    inter_stable_version,
     prepare_feature_flags,
 )
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
-from ydb.tests.library.harness.param_constants import kikimr_driver_path
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -42,33 +46,20 @@ CHECKSUM_FLAGS = {
 EXPECTED_ROWS = [(1, "one"), (9223372036854775808, None), (18446744073709551615, "three")]
 RPC_TIMEOUT_SECONDS = 60
 OPERATION_TIMEOUT_SECONDS = 300
-OLD_BINARIES = [
-    pytest.param((inter_stable_binary_path, inter_stable_version), id=inter_stable_name),
-    pytest.param((init_stable_binary_path, init_stable_version), id=init_stable_name),
+LEGACY_BINARY_PATHS = [inter_stable_binary_path, init_stable_binary_path]
+LEGACY_NAMES = [inter_stable_name, init_stable_name]
+FORWARD_RESTART_IDS = [
+    all_binary_combinations_ids_restart[all_binary_combinations_restart.index(pair)]
+    for pair in all_binary_combinations_rolling
 ]
 
 
-class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowngradeFixture):
-    mixed = False
-    scheme_shard_node = 1
-
-    @pytest.fixture(autouse=True, params=OLD_BINARIES)
-    def base_setup(self, request):
-        old_binary, old_version = request.param
-        if old_version[0] == float("inf"):
-            pytest.skip("An older released binary is required")
-        if old_version < (25, 1):
+class TableChecksumCompatibilityBase:
+    @pytest.fixture
+    def s3_bucket(self, base_setup):
+        if min(self.versions) < (25, 1):
             pytest.skip("S3 backup compatibility requires version 25-1 or newer")
-        # harness_dep supplies the source build even when the compatibility target is an archived release.
-        self.source_binary = kikimr_driver_path()
-        self.all_binary_paths = [old_binary]
-        self.versions = [old_version]
-        if self.mixed:
-            self.all_binary_paths.insert(0, self.source_binary)
-            self.versions.insert(0, (float("inf"),))
 
-    @pytest.fixture(autouse=True)
-    def setup(self, base_setup):
         self.s3 = boto3.client(
             "s3",
             endpoint_url=os.environ["S3_ENDPOINT"],
@@ -76,25 +67,8 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
             aws_secret_access_key="minio123",
             region_name="us-east-1",
         )
-        self.bucket = "table-checksum-compatibility"
+        self.bucket = f"table-checksum-compatibility-{uuid.uuid4().hex}"
         self.s3.create_bucket(Bucket=self.bucket)
-        self._prepare_current_backup()
-        yield from self.setup_cluster(
-            output_path=os.path.join(yatest.common.test_output_path(), "checksum_importer"),
-            separate_node_configs=True,
-            use_in_memory_pdisks=False,
-            system_tablets={
-                "default_node": [1],
-                "flat_tx_coordinator": [{"node": [1]}],
-                "tx_allocator": [{"node": [1]}],
-                "tx_mediator": [{"node": [1]}],
-                "flat_schemeshard": [{
-                    "node": [self.scheme_shard_node],
-                    "info": {"tablet_id": TabletTypes.FLAT_SCHEMESHARD.tablet_id_for(0)},
-                }],
-            },
-            extra_feature_flags=["enable_checksums_export"],
-        )
 
     @staticmethod
     def _create_table(driver, path):
@@ -168,13 +142,77 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
         key = f"{prefix}/table_checksum.json"
         return json.loads(self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read())
 
-    def _prepare_current_backup(self):
-        flags, disabled = prepare_feature_flags(list(CHECKSUM_FLAGS) + ["enable_checksums_export"], [])
+    def _assert_legacy_backup(self, prefix):
+        metadata = self._metadata(prefix)
+        document = json.loads(metadata)
+        assert not document.get("table_checksum_enabled")
+        assert "table_checksum" not in document
+        with pytest.raises(self.s3.exceptions.NoSuchKey):
+            self.s3.get_object(Bucket=self.bucket, Key=f"{prefix}/table_checksum.json")
+        return metadata
+
+    @staticmethod
+    def _checksum_feature_flags(node):
+        names = {flag: "".join(part.capitalize() for part in flag.split("_")) for flag in CHECKSUM_FLAGS}
+        query = urlencode({"direct": "true", "features": ",".join(names.values())})
+        url = f"http://{node.host}:{node.mon_port}/viewer/json/feature_flags?{query}"
+        with urlopen(url, timeout=RPC_TIMEOUT_SECONDS) as response:
+            databases = json.load(response)["Databases"]
+        reported = {
+            flag["Name"]: flag.get("Current", flag.get("Default"))
+            for db in databases
+            for flag in db.get("FeatureFlags", [])
+        }
+        return {flag: reported[name] for flag, name in names.items() if name in reported}
+
+    def _supported_checksum_flags(self, node):
+        reported = self._checksum_feature_flags(node)
+        return {flag: value for flag, value in CHECKSUM_FLAGS.items() if flag in reported}
+
+    def _execute_scheme_query(self, query, settings):
+        # Use the same Table Service path as backup setup, without Query Service workload pools.
+        with ydb.SessionPool(self.driver, size=1) as pool:
+            with pool.checkout() as session:
+                session.execute_scheme(query, settings=settings)
+
+
+class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedClusterFixture, CompatibilityReadinessMixin):
+    recreate_driver = True
+    scheme_shard_node = 1
+
+    @pytest.fixture
+    def setup(self, s3_bucket):
+        if self.versions[-1][0] == float("inf"):
+            pytest.skip("An older released binary is required")
+        yield from self.setup_cluster(
+            output_path=os.path.join(yatest.common.test_output_path(), "checksum_importer"),
+            separate_node_configs=True,
+            use_in_memory_pdisks=False,
+            system_tablets={
+                "default_node": [1],
+                "flat_tx_coordinator": [{"node": [1]}],
+                "tx_allocator": [{"node": [1]}],
+                "tx_mediator": [{"node": [1]}],
+                "flat_schemeshard": [{
+                    "node": [self.scheme_shard_node],
+                    "info": {"tablet_id": TabletTypes.FLAT_SCHEMESHARD.tablet_id_for(0)},
+                }],
+            },
+            extra_feature_flags=["enable_checksums_export"],
+        )
+
+    @pytest.fixture
+    def current_backup(self, s3_bucket):
+        source_build = current_binary_version[0] == float("inf")
+        extra_flags = ["enable_checksums_export"]
+        if source_build:
+            extra_flags.extend(CHECKSUM_FLAGS)
+        flags, disabled = prepare_feature_flags(extra_flags, [])
         config = KikimrConfigGenerator(
-            binary_paths=[self.source_binary],
+            binary_paths=[current_binary_path],
             nodes=1,
             erasure=Erasure.NONE,
-            use_in_memory_pdisks=True,
+            use_in_memory_pdisks=source_build,
             output_path=os.path.join(yatest.common.test_output_path(), "checksum_exporter"),
             extra_feature_flags=flags,
             disabled_feature_flags=disabled,
@@ -182,6 +220,15 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
         cluster = KiKiMR(config, cluster_name="checksum_exporter")
         cluster.start()
         try:
+            if not source_build:
+                supported = self._supported_checksum_flags(cluster.nodes[1])
+                missing = CHECKSUM_FLAGS.keys() - supported.keys()
+                if missing:
+                    pytest.skip(
+                        f"Configured target {current_binary_version} lacks flags for table checksum export: {sorted(missing)}"
+                    )
+                config.yaml_config["feature_flags"].update(supported)
+                cluster.update_configurator_and_restart(config)
             with ydb.Driver(endpoint=cluster.nodes[1].endpoint, database="/Root") as driver:
                 driver.wait(timeout=60, fail_fast=True)
                 self._create_table(driver, "/Root/ChecksumSource")
@@ -189,8 +236,13 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
         finally:
             cluster.stop()
         self.current_metadata = self._metadata("current")
-        assert "table_checksum" not in json.loads(self.current_metadata)
         self.current_checksum = self._checksum("current")
+        if not source_build and self.current_checksum is None:
+            pytest.skip(
+                f"Configured target {current_binary_version} did not publish table_checksum.json with checksum flags enabled"
+            )
+        assert "table_checksum" not in json.loads(self.current_metadata)
+        assert self.current_checksum is not None, "The target backup must publish a table checksum"
         assert self.current_checksum["version"] == 1
         assert isinstance(self.current_checksum["algorithm"], str) and self.current_checksum["algorithm"]
         assert self.current_checksum["count"] == str(len(EXPECTED_ROWS))
@@ -201,23 +253,21 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
     def _enable_current_nodes(self, *, table_checksums=True):
         self.stop_driver()
         for node in self.cluster.nodes.values():
-            if node.binary_path != self.source_binary:
+            if node.binary_path != current_binary_path:
                 continue
             config = node.read_node_config()
-            config.setdefault("feature_flags", {}).update(CHECKSUM_FLAGS)
-            config["feature_flags"]["enable_backup_table_checksum"] = table_checksums
+            flags = (
+                CHECKSUM_FLAGS.copy() if current_binary_version[0] == float("inf") else self._supported_checksum_flags(node)
+            )
+            if "enable_backup_table_checksum" in flags:
+                flags["enable_backup_table_checksum"] = table_checksums
+            config.setdefault("feature_flags", {}).update(flags)
             node.stop()
             self.cluster.overwrite_configs(config, node_ids=[node.node_id])
             node.start()
             with grpc.insecure_channel(node.endpoint) as channel:
                 grpc.channel_ready_future(channel).result(timeout=120)
         self._wait_for_readiness()
-
-    def _execute_scheme_query(self, query, settings):
-        # Use the same Table Service path as backup setup, without Query Service workload pools.
-        with ydb.SessionPool(self.driver, size=1) as pool:
-            with pool.checkout() as session:
-                session.execute_scheme(query, settings=settings)
 
     def _check_current_backup_import(self):
         assert {node.binary_path for node in self.cluster.nodes.values()} == set(self.all_binary_paths)
@@ -226,8 +276,9 @@ class TableChecksumCompatibilityBase(MixedClusterFixture, RollingUpgradeAndDowng
         assert self._metadata("current") == self.current_metadata
 
 
-class TestOldBinaryTableChecksumMetadata(TableChecksumCompatibilityBase):
-    def test_old_binary_ignores_table_checksum(self):
+@pytest.mark.parametrize("base_setup", [[path] for path in LEGACY_BINARY_PATHS], ids=LEGACY_NAMES, indirect=True)
+class TestOldBinaryTableChecksumMetadata(CurrentBackupCompatibilityBase):
+    def test_old_binary_ignores_table_checksum(self, current_backup, setup):
         assert json.loads(self.current_metadata)["table_checksum_enabled"] is True
         key = "current/table_checksum.json"
         self.s3.delete_object(Bucket=self.bucket, Key=key)
@@ -237,9 +288,10 @@ class TestOldBinaryTableChecksumMetadata(TableChecksumCompatibilityBase):
         self._check_current_backup_import()
 
 
-class MixedTableChecksumCompatibilityBase(TableChecksumCompatibilityBase):
-    mixed = True
-
+@pytest.mark.parametrize(
+    "base_setup", [[current_binary_path, path] for path in LEGACY_BINARY_PATHS], ids=LEGACY_NAMES, indirect=True
+)
+class MixedTableChecksumCompatibilityBase(CurrentBackupCompatibilityBase):
     def _hive_request(self, **params):
         node = self.cluster.nodes[1]
         query = urlencode({"TabletID": DEFAULT_HIVE_ID, **params})
@@ -287,9 +339,9 @@ class MixedTableChecksumCompatibilityBase(TableChecksumCompatibilityBase):
 
 
 class TestMixedBinaryTableChecksumMetadata(MixedTableChecksumCompatibilityBase):
-    def test_mixed_cluster_import_and_export(self):
+    def test_mixed_cluster_import_and_export(self, current_backup, setup):
         self._enable_current_nodes()
-        worker = next(node for node in self.cluster.nodes.values() if node.binary_path == self.source_binary)
+        worker = next(node for node in self.cluster.nodes.values() if node.binary_path == current_binary_path)
         self._place_datashards(worker)
         self._check_current_backup_import()
         self._wait_datashards(worker, self._table_shards("/Root/FromCurrent"))
@@ -307,23 +359,23 @@ class TestMixedBinaryTableChecksumMetadata(MixedTableChecksumCompatibilityBase):
 class TestCurrentSchemeShardWithLegacyDataShards(MixedTableChecksumCompatibilityBase):
     scheme_shard_node = 2
 
-    def test_mixed_cluster_uses_legacy_backup_protocol(self):
+    def test_mixed_cluster_uses_legacy_backup_protocol(self, setup):
         self._enable_current_nodes(table_checksums=False)
-        assert self.cluster.nodes[self.scheme_shard_node].binary_path == self.source_binary
-        worker = next(node for node in self.cluster.nodes.values() if node.binary_path != self.source_binary)
+        assert self.cluster.nodes[self.scheme_shard_node].binary_path == current_binary_path
+        worker = next(node for node in self.cluster.nodes.values() if node.binary_path != current_binary_path)
         self._place_datashards(worker)
 
         source = "/Root/LegacyDataShardExport"
         self._create_table(self.driver, source)
         self._wait_datashards(worker, self._table_shards(source))
         self._export(self.driver, source, "legacy_datashard")
-        assert self._checksum("legacy_datashard") is None
+        self._assert_legacy_backup("legacy_datashard")
         self._import("legacy_datashard", "/Root/FromLegacyDataShard")
 
-    def test_import_rejects_missing_restore_digest(self):
+    def test_import_rejects_missing_restore_digest(self, current_backup, setup):
         self._enable_current_nodes()
-        assert self.cluster.nodes[self.scheme_shard_node].binary_path == self.source_binary
-        worker = next(node for node in self.cluster.nodes.values() if node.binary_path != self.source_binary)
+        assert self.cluster.nodes[self.scheme_shard_node].binary_path == current_binary_path
+        worker = next(node for node in self.cluster.nodes.values() if node.binary_path != current_binary_path)
         self._place_datashards(worker)
 
         destination = "/Root/FromCurrent"
@@ -337,11 +389,11 @@ class TestCurrentSchemeShardWithLegacyDataShards(MixedTableChecksumCompatibility
 class TestExportMetadataPublicationCompatibility(MixedTableChecksumCompatibilityBase):
     scheme_shard_node = 2
 
-    def test_old_schemeshard_reads_completed_checksum_export(self):
+    def test_old_schemeshard_reads_completed_checksum_export(self, current_backup, setup):
         self._enable_current_nodes()
         owner = self.cluster.nodes[self.scheme_shard_node]
-        assert owner.binary_path == self.source_binary
-        worker = next(node for node in self.cluster.nodes.values() if node.binary_path == self.source_binary)
+        assert owner.binary_path == current_binary_path
+        worker = next(node for node in self.cluster.nodes.values() if node.binary_path == current_binary_path)
         self._place_datashards(worker)
         source = "/Root/ExportItemMetadata"
         self._create_table(self.driver, source)
@@ -374,3 +426,42 @@ class TestExportMetadataPublicationCompatibility(MixedTableChecksumCompatibility
         assert self._metadata("before_downgrade") == metadata
         self._export(self.driver, source, "after_downgrade")
         assert self._checksum("after_downgrade") is None
+
+
+@pytest.mark.parametrize("base_setup", all_binary_combinations_rolling, ids=FORWARD_RESTART_IDS, indirect=True)
+class TestLegacyBackupChecksumRestart(TableChecksumCompatibilityBase, RestartToAnotherVersionFixture):
+    @pytest.fixture(autouse=True)
+    def setup(self, s3_bucket):
+        if self.versions[0] >= self.versions[1]:
+            pytest.skip("Only check forward compatibility")
+        yield from self.setup_cluster(extra_feature_flags=["enable_checksums_export"])
+
+    def test_import_legacy_backup_after_upgrade(self):
+        source = "/Root/LegacyChecksumSource"
+        self._create_table(self.driver, source)
+        self._export(self.driver, source, "legacy")
+        metadata = self._assert_legacy_backup("legacy")
+
+        source_build = self.versions[1][0] == float("inf")
+        if source_build:
+            self.config.yaml_config["feature_flags"].update(CHECKSUM_FLAGS)
+        self.change_cluster_version()
+
+        validation_flag = "enable_backup_table_checksum"
+        if not source_build:
+            # Startup YAML must only contain flags this archived binary recognizes.
+            flags = self._supported_checksum_flags(self.cluster.nodes[1])
+            if validation_flag not in flags:
+                pytest.skip(f"Configured import version {self.versions[1]} lacks EnableBackupTableChecksum")
+            self.config.yaml_config["feature_flags"].update(flags)
+            self.stop_driver()
+            self.cluster.update_configurator_and_restart(self.config)
+            self.driver = self.create_driver()
+            self._wait_for_readiness(probe_data=True)
+
+        for node in self.cluster.nodes.values():
+            assert self._checksum_feature_flags(node).get(validation_flag) is True, (
+                f"EnableBackupTableChecksum must be enabled on node {node.node_id} before import"
+            )
+        self._import("legacy", "/Root/FromLegacyChecksumSource")
+        assert self._metadata("legacy") == metadata

@@ -1066,7 +1066,8 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         h.Clients->Inventory.push_back({ParseEndpoint(replacement), "c", 3});
         h.Run(50);
         UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Verified);
-        UNIT_ASSERT(!h.Clients->Removed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.front(), C);
     }
 
     Y_UNIT_TEST(DiscoveryReverifiesChangedNodeAtTheSameLearnedAddress) {

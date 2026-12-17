@@ -1830,9 +1830,31 @@ bool TDataShard::SysGetActorId(NIceDb::TNiceDb& db, ui64 key, TActorId& value) {
     return true;
 }
 
+bool TDataShard::LoadCommitResults(NIceDb::TNiceDb& db, ui64 commitId, TWriteOperation::TCommitHistory& results) {
+    // Every result has a tracked owner, so a fresh CommitId needs no LocalDB lookup.
+    if (!HasCommitState(commitId)) {
+        return true;
+    }
+    using TResults = Schema::CommitResults;
+    // A merge can bring results from several origins. Finish the scan before
+    // registering dependencies, since Next() may page fault.
+    auto rows = db.Table<TResults>().Prefix(commitId).Select<TResults::Result>();
+    if (!rows.IsReady()) {
+        return false;
+    }
+    while (!rows.EndOfSet()) {
+        results.push_back(std::make_unique<NKikimrDataEvents::TEvWriteResult>(rows.GetValue<TResults::Result>()));
+        if (!rows.Next()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void TDataShard::PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
         const NKikimrDataEvents::TEvWriteResult& result) {
     Y_ENSURE(commitId && result.GetOrigin());
+    Y_ENSURE(result.GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL);
     using TResults = Schema::CommitResults;
     db.Table<TResults>().Key(commitId, result.GetOrigin()).Update(
         NIceDb::TUpdate<TResults::OwnerNodeId>(ownerNodeId),

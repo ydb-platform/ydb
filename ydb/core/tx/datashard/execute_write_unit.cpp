@@ -608,6 +608,54 @@ public:
         }
     }
 
+    bool HasExpectedLock(const NKikimrDataEvents::TLock& lock) const {
+        const auto info = DataShard.SysLocksTable().GetRawLock(lock.GetLockId());
+        // A matching id alone does not identify a transferred ancestor lock.
+        return info && (lock.GetDataShard() == DataShard.TabletID()
+            || info->GetAncestorLocks().contains(TLockKey{lock.GetDataShard(), lock.GetCreatedOn()}));
+    }
+
+    std::optional<EExecutionStatus> CheckCommitRetry(TWriteOperation& op, NIceDb::TNiceDb& db,
+            const NKikimrDataEvents::TKqpLocks& locks) {
+        using TResult = NKikimrDataEvents::TEvWriteResult;
+        TWriteOperation::TCommitHistory history;
+        if (!DataShard.LoadCommitResults(db, op.GetCommitId(), history)) {
+            return EExecutionStatus::Restart;
+        }
+
+        auto& manager = DataShard.GetVolatileTxManager();
+        // Wait for all volatile transactions that appear in our commit history or own our locks.
+        for (const auto& result : history) {
+            Y_ENSURE(result->GetTxId() != op.GetTxId());
+            if (manager.AttachWaitingRemovalOperation(result->GetTxId(), op.GetTxId())) {
+                op.AddVolatileDependency(result->GetTxId());
+            }
+        }
+        for (const auto& lock : locks.GetLocks()) {
+            if (const auto* owner = manager.FindByCommitTxId(lock.GetLockId())) {
+                Y_ENSURE(manager.AttachWaitingRemovalOperation(owner->TxId, op.GetTxId()));
+                op.AddVolatileDependency(owner->TxId);
+            }
+        }
+        if (op.HasVolatileDependencies()) {
+            // Re-read the history on wakeup. An abort may replace or erase a vote.
+            return EExecutionStatus::Continue;
+        }
+
+        if (!history.empty()) {
+            if (AnyOf(history, [](const auto& result) { return result->GetStatus() == TResult::STATUS_ABORTED_NOT_FATAL; })) {
+                op.SetError(TResult::STATUS_INTERNAL_ERROR, "Unexpected non-fatal abort in CommitResults");
+                return std::nullopt;
+            }
+            op.History = std::move(history);
+            op.SetError(TResult::STATUS_ABORTED_NOT_FATAL, "A previous commit attempt has a recorded result");
+        } else if (op.WriteRequest->Record.GetMayHaveCommittedBefore()
+                && !AnyOf(locks.GetLocks(), [&](const auto& lock) { return HasExpectedLock(lock); })) {
+            op.SetError(TResult::STATUS_UNDETERMINED, "Neither commit results nor expected locks remain on the shard");
+        }
+        return std::nullopt;
+    }
+
     EExecutionStatus Execute(TOperation::TPtr op, TTransactionContext& txc, const TActorContext& ctx) override {
         TWriteOperation* writeOp = TWriteOperation::CastWriteOperation(op);
         const ui64 tabletId = DataShard.TabletID();
@@ -719,26 +767,17 @@ public:
             DataShard.TrackCommitOwner(commitId, ownerNodeId);
         };
 
-        auto persistExistingCommitLocks = [&](bool eraseLocks) {
+        auto persistCommitLocks = [&](bool eraseLocks) {
             Y_ENSURE(commitId && kqpLocks);
             auto& sysLocks = DataShard.SysLocksTable();
             absl::flat_hash_set<ui64> processedLockIds;
             for (const auto& lock : kqpLocks->GetLocks()) {
                 const ui64 lockId = lock.GetLockId();
-                const auto info = sysLocks.GetRawLock(lockId);
-                if (!info) {
-                    continue;
-                }
-                // Transfer may now be disabled. Only a matching ancestor identifies
-                // a previously transferred lock that we can safely remove.
-                if (lock.GetDataShard() != tabletId
-                        && !info->GetAncestorLocks().contains(TLockKey{lock.GetDataShard(), lock.GetCreatedOn()})) {
-                    continue;
-                }
                 // Several ancestor descriptions can name the same physical lock after a merge.
                 if (!processedLockIds.insert(lockId).second) {
                     continue;
                 }
+                // Cleanup uses the physical LockId even if the logical lock is already gone.
                 DataShard.PersistCommitLock(db, commitId, lockId, ownerNodeId);
                 if (eraseLocks) {
                     sysLocks.EraseLock(lockId);
@@ -849,6 +888,22 @@ public:
                 }
             };
 
+            if (commitId) {
+                if (auto status = CheckCommitRetry(*writeOp, db, *kqpLocks)) {
+                    return *status;
+                }
+                if (writeOp->GetWriteResult()) {
+                    // NOTE: In principle, we could recompute UNDETERMINED on retry instead of persisting it.
+                    if (writeOp->GetWriteResult()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED) {
+                        persistCommitResult();
+                    }
+                    // KQP keeps the first fatal error. Without FLAG_NOT_FATAL, a peer's
+                    // STATUS_ABORTED could mask our UNDETERMINED if it arrives first.
+                    return ensureAbortOutReadSets(NKikimrTx::TEvReadSet::FLAG_NOT_FATAL)
+                        .value_or(EExecutionStatus::ExecutedNoMoreRestarts);
+                }
+            }
+
             const bool requireReadOnlyLocks = op->IsReadOnly() || op->HasFlag(TTxFlags::ReadOnlyPrepare);
 
             auto [decision, brokenLocks] = [&]() {
@@ -867,7 +922,7 @@ public:
                 Y_ENSURE(commitId && brokenLocks.empty());
                 writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
                     "Distributed commit attempt aborted by a readset");
-                persistExistingCommitLocks(/* eraseLocks */ false);
+                persistCommitLocks(/* eraseLocks */ false);
                 // This path saves no commit result, so register the owner here.
                 DataShard.TrackCommitOwner(commitId, ownerNodeId);
 
@@ -904,7 +959,7 @@ public:
                 }
 
                 if (localCommitError) {
-                    persistExistingCommitLocks(/* eraseLocks */ true);
+                    persistCommitLocks(/* eraseLocks */ true);
                 } else {
                     KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
                 }

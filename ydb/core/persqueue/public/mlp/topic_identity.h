@@ -1,6 +1,6 @@
 #pragma once
 
-#include <util/stream/output.h>
+#include <util/stream/fwd.h>
 #include <util/system/types.h>
 
 namespace NKikimrSchemeOp {
@@ -22,8 +22,7 @@ namespace NKikimr::NPQ::NMLP {
         {
         }
 
-        template <typename T>
-        friend void ::Out(IOutputStream& out, typename TTypeTraits<T>::TFuncParam value);
+        friend void Out(IOutputStream& o, const TTopicIdentity& value);
 
         ui64 SchemeshardId = 0; // scheme owner of the topic
         ui64 PathId = 0;        // LocalPathId of the topic

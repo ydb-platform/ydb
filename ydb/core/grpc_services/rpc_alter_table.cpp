@@ -7,6 +7,7 @@
 #include "table_settings.h"
 #include "service_table.h"
 
+#include <ydb/core/base/replication_request.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/protos/console_config.pb.h>
@@ -519,6 +520,12 @@ private:
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
+        }
+
+        if (OpType == EOp::DropChangefeed && UserToken
+            && Request_->GetRequestType().GetOrElse("") == ReplicationSourceCleanupRequestType)
+        {
+            modifyScheme->SetInternal(true);
         }
 
         ctx.Send(MakeTxProxyID(), proposeRequest.release());

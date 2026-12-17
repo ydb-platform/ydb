@@ -3,7 +3,13 @@ PY3TEST()
 ENV(YDB_USE_IN_MEMORY_PDISKS=true)
 
 TEST_SRCS(
-    test_data_read_only.py
+    test_switchover.py
+    test_drop_replication.py
+    test_rotate_replication.py
+)
+
+PY_SRCS(
+    fixtures.py
 )
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)

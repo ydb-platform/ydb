@@ -1,5 +1,6 @@
 #include <ydb/apps/bridge_skipper/http/http.h>
 #include <ydb/apps/bridge_skipper/http/page.h>
+#include <ydb/apps/bridge_skipper/runtime/diagnostics.h>
 #include <ydb/library/actors/http/http_proxy.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -196,6 +197,25 @@ double Sample(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
+    Y_UNIT_TEST(OperationIdAcceptsAnEncodedPathSegment) {
+        auto snapshot = Startup();
+        auto diagnostics = std::make_shared<TDiagnosticStore>("boot");
+        snapshot.Diagnostics = diagnostics;
+        NJson::TJsonValue operation(NJson::JSON_MAP);
+        operation["operation_id"] = "boot:operation:7";
+        diagnostics->Operation("boot:operation:7", operation, false);
+        const auto now = TMonotonic::Seconds(100);
+        const auto wallNow = TInstant::Seconds(100);
+
+        const auto raw = RouteHttpRequest("GET", "/api/operations/boot:operation:7", snapshot, now, wallNow);
+        const auto encoded = RouteHttpRequest("GET", "/api/operations/boot%3Aoperation%3A7?ignored=1", snapshot, now, wallNow);
+        const auto unknown = RouteHttpRequest("GET", "/api/operations/boot%3Aoperation%3A8", snapshot, now, wallNow);
+        UNIT_ASSERT_VALUES_EQUAL(raw.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(encoded.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(encoded.Body, raw.Body);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.Status, 404);
+    }
+
     Y_UNIT_TEST(DatabaseStorageOwnersAndFreshness) {
         auto snapshot = Full();
         const auto now = TMonotonic::Seconds(100);

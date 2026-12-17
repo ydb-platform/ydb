@@ -54,6 +54,10 @@ void TBuildSlicesTask::ReplyError(const TString& message, const NColumnShard::TE
     TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
 }
 
+void TBuildSlicesTask::DoOnCannotExecute(const TString& reason) {
+    ReplyError(reason, NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Internal);
+}
+
 class TPortionWriteController: public NColumnShard::IWriteController,
                                public NColumnShard::TMonitoringObjectsCounter<TPortionWriteController, true> {
 public:

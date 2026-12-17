@@ -216,6 +216,27 @@ public:
     }
 };
 
+void TBuildPackSlicesTask::ReplyError(const TString& message, const bool isInternal) {
+    std::vector<NColumnShard::TWriteResult> writeResults;
+    writeResults.reserve(WriteUnits.size());
+    for (const auto& unit : WriteUnits) {
+        unit.GetData()->GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::PackSlicesError);
+        const ui32 recordsCount = unit.GetBatch()->num_rows();
+        // Failed writes do not need primary keys; avoid Arrow processing on the error path.
+        auto& result =
+            writeResults.emplace_back(unit.GetData()->GetWriteMetaPtr(), unit.GetData()->GetSize(), nullptr, !recordsCount, recordsCount);
+        result.SetErrorMessage(message, isInternal);
+    }
+    NColumnShard::TInsertedPortions pack(std::move(writeResults), std::vector<NColumnShard::TInsertedPortion>());
+    auto result = std::make_unique<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(
+        NKikimrProto::EReplyStatus::ERROR, nullptr, std::move(pack));
+    TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+}
+
+void TBuildPackSlicesTask::DoOnCannotExecute(const TString& reason) {
+    ReplyError(reason, true);
+}
+
 void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
     const YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
               {"tabletId", TabletId},
@@ -286,16 +307,7 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
             TActorContext::AsActorContext().Register(NColumnShard::CreateWriteActor(TabletId, writeController, TInstant::Max()));
         }
     } else {
-        for (auto&& unit : WriteUnits) {
-            unit.GetData()->GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::PackSlicesError);
-        }
-        for (auto&& i : writeResults) {
-            i.SetErrorMessage(cancelWritingReason, false);
-        }
-        NColumnShard::TInsertedPortions pack(std::move(writeResults), std::vector<NColumnShard::TInsertedPortion>());
-        auto result = std::make_unique<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(
-            NKikimrProto::EReplyStatus::ERROR, nullptr, std::move(pack));
-        TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+        ReplyError(cancelWritingReason, false);
     }
 }
 }   // namespace NKikimr::NOlap::NWritingPortions

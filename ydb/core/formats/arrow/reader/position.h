@@ -725,7 +725,7 @@ public:
     //  (-inf, it1), [it1, it2), [it2, it3), ..., [itLast, +inf)
     template <class TBordersIterator>
     [[nodiscard]] static TConclusion<std::vector<std::shared_ptr<arrow::RecordBatch>>> SplitByBorders(
-        const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, TBordersIterator& it) {
+        const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, TBordersIterator& it) try {
         std::vector<std::shared_ptr<arrow::RecordBatch>> result;
         if (!batch || batch->num_rows() == 0) {
             while (it.IsValid()) {
@@ -775,6 +775,8 @@ public:
         }
         YDB_LOG_VERIFY_OR_THROW(batch->num_rows() == recordsCountSplitted);
         return result;
+    } catch (const NConclusion::TVerifyFailedException& e) {
+        return TConclusionStatus::Fail(e.what());
     }
 
     template <class TContainer>

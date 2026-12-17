@@ -191,6 +191,53 @@ std::shared_ptr<TGeneralContainer> MakeChunkedSeekData(const bool failingPayload
 } // namespace
 
 Y_UNIT_TEST_SUITE(SortableBatchPosition) {
+    Y_UNIT_TEST(SplitPropagatesBorderIteratorFailure) {
+        class TFailingBordersIterator: public NMerger::TRWSortableBatchPosition::TIntervalPointsIterator {
+            using TBase = NMerger::TRWSortableBatchPosition::TIntervalPointsIterator;
+            const bool FailOnSkip;
+
+        public:
+            TFailingBordersIterator(const NMerger::TIntervalPositions& borders, const bool failOnSkip)
+                : TBase(borders)
+                , FailOnSkip(failOnSkip)
+            {
+            }
+
+            void SkipToUpper(const NMerger::TSortableBatchPosition& position) {
+                if (FailOnSkip) {
+                    ythrow NConclusion::TVerifyFailedException() << "injected border search failure";
+                }
+                TBase::SkipToUpper(position);
+            }
+
+            void Next() {
+                ythrow NConclusion::TVerifyFailedException() << "injected border iteration failure";
+            }
+        };
+
+        const auto batch = TDataRowTableBuilder::buildBatch({{1, 10}, {2, 20}, {3, 30}}, 0);
+        NMerger::TIntervalPositions borders;
+        borders.AddPosition(NMerger::TSortableBatchPosition(batch, 1, {"id1"}, {}, false), false);
+        for (const bool failOnSkip : {true, false}) {
+            TFailingBordersIterator it(borders, failOnSkip);
+            const auto result = NMerger::TRWSortableBatchPosition::SplitByBorders(batch, {"id1"}, it);
+            UNIT_ASSERT(result.IsFail());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorMessage(),
+                failOnSkip ? "injected border search failure" : "injected border iteration failure");
+        }
+    }
+
+    Y_UNIT_TEST(SplitByIntervalBorders) {
+        const auto batch = TDataRowTableBuilder::buildBatch({{1, 10}, {2, 20}, {3, 30}}, 0);
+        NMerger::TIntervalPositions borders;
+        borders.AddPosition(NMerger::TSortableBatchPosition(batch, 1, {"id1"}, {}, false), false);
+        const auto result = NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(batch, {"id1"}, borders);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
+        UNIT_ASSERT_VALUES_EQUAL(result->size(), 2);
+        UNIT_ASSERT((*result)[0]->Equals(*batch->Slice(0, 1)));
+        UNIT_ASSERT((*result)[1]->Equals(*batch->Slice(1)));
+    }
+
     Y_UNIT_TEST(FindPositionSynchronizesPayload) {
         const auto data = MakeChunkedSeekData();
         for (const bool reverse : {false, true}) {

@@ -2988,11 +2988,13 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             ctx.CompletePersistentBufferIo<NDDisk::TEvWritePersistentBufferResult>(disk, storage),
             TReplyStatus::OK);
 
+        const ui32 readsBeforeCacheHit = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selectorA, 1, 1, {true}));
         auto cacheHit =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(cacheHit, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadCount(), readsBeforeCacheHit, "Cache hit must not read from PDisk");
         UNIT_ASSERT_VALUES_EQUAL(cacheHit->Get()->GetPayload(0).ConvertToString(), payloadA);
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 0);
 
@@ -3018,18 +3020,22 @@ Y_UNIT_TEST_SUITE(TDDiskChecksumTests) {
             storage.SetBlock(chunkIdx, offset, std::move(mutated));
         }
 
+        const ui32 readsBeforeDiskRead = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selectorA, 1, 1, {true}));
         auto diskRead =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(diskRead, TReplyStatus::CORRUPTED);
+        UNIT_ASSERT_C(storage.GetReadCount() > readsBeforeDiskRead, "Read after eviction must fetch data from PDisk");
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 1);
 
+        const ui32 readsBeforeSecondDiskRead = storage.GetReadCount();
         SendToDDisk(ctx, disk.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds, selectorA, 1, 1, {true}));
         auto secondDiskRead =
             ctx.CompletePersistentBufferIo<NDDisk::TEvReadPersistentBufferResult>(disk, storage);
         AssertStatus(secondDiskRead, TReplyStatus::CORRUPTED);
+        UNIT_ASSERT_C(storage.GetReadCount() > readsBeforeSecondDiskRead, "Corrupted data must be read from PDisk again");
         UNIT_ASSERT_VALUES_EQUAL(GetChecksumCounter(ctx, disk, "ChecksumMismatch")->Val(), 2);
     }
 

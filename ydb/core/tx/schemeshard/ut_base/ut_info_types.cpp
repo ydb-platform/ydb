@@ -457,13 +457,12 @@ ColumnFamilies {
             TString error;
             UNIT_ASSERT_C(importInfo->SchemaMapping->Deserialize(schemaMapping, error), error);
 
-            auto fillResult = runtime.RunCall(
-                [&]() {
-                    return importInfo->FillItemsFromSchemaMapping(schemeshard);
-                }
-            );
+            auto fillResult = runtime.RunCall([&]() {
+                return importInfo->ResolveItemsFromSchemaMapping(schemeshard);
+            });
             if (expectSuccess) {
                 UNIT_ASSERT_C(fillResult.Success, fillResult.ErrorMessage);
+                importInfo->Items.swap(fillResult.Items);
             } else {
                 UNIT_ASSERT(!fillResult.Success);
                 UNIT_ASSERT_STRING_CONTAINS(fillResult.ErrorMessage, expectedError);

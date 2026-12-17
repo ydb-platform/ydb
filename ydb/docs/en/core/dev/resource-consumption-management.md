@@ -11,11 +11,7 @@ For example, one typical resource isolation scenario is to separate two classes 
 {% if feature_flags.enable_resource_pools == false %}
 {% note warning "Experimental feature" %}
 
-<<<<<<< HEAD
-The presented functionality for managing resource consumption is in the Preview stage
-=======
 This feature is under development and is disabled by default by the [`enable_resource_pools`](../reference/configuration/feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](../reference/configuration/feature_flags.md#experimental).
->>>>>>> f44d195ad15 ([docs] Make the Workload Manager warning depend on the feature flag (#57217))
 
 {% endnote %}
 {% endif %}

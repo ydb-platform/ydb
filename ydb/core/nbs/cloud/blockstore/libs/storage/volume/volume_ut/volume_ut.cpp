@@ -350,6 +350,67 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         }
     }
 
+    Y_UNIT_TEST(ShouldRejectAnotherRegisteredClient)
+    {
+        TVolumeTestEnv env;
+        env.GrabResponse(env.SendUpdate(1));
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto pipeA = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+        const auto pipeB = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+
+        const auto addClient =
+            [&](const TString& clientId, const TActorId& pipe)
+        {
+            auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
+            request->Record.SetDiskId("test-volume");
+            request->Record.MutableHeaders()->SetClientId(clientId);
+            return SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
+                       env,
+                       edge,
+                       pipe,
+                       std::move(request))
+                .GetError()
+                .GetCode();
+        };
+        const auto removeClient =
+            [&](const TString& clientId, const TActorId& pipe)
+        {
+            auto request =
+                std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
+            request->Record.SetDiskId("test-volume");
+            request->Record.MutableHeaders()->SetClientId(clientId);
+            return SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
+                       env,
+                       edge,
+                       pipe,
+                       std::move(request))
+                .GetError()
+                .GetCode();
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeA));
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeB));
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_BS_MOUNT_CONFLICT,
+            addClient("client-b", pipeB));
+        UNIT_ASSERT_VALUES_EQUAL(S_ALREADY, removeClient("client-b", pipeB));
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, removeClient("client-a", pipeA));
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_BS_MOUNT_CONFLICT,
+            addClient("client-b", pipeA));
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, removeClient("client-a", pipeB));
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-b", pipeA));
+    }
+
     Y_UNIT_TEST(ShouldRejectUnsupportedMountParameters)
     {
         TVector<NCompatProto::TAddClientRequest> invalid;

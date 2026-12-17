@@ -471,6 +471,13 @@ void TVolumeActor::HandleAddClient(
     if (!HasError(error)) {
         error = NBlockStore::ValidateMountParameters(record);
     }
+    if (!HasError(error) && !ClientPipes.empty() &&
+        !ClientPipes.contains(clientId))
+    {
+        error = MakeError(
+            E_BS_MOUNT_CONFLICT,
+            "NBS2 volume has another registered client");
+    }
     auto response = std::make_unique<TNbs1Volume::TEvAddClientResponse>(error);
     if (!HasError(error)) {
         // The pipe server remains in Recipient after forwarding to the tablet.

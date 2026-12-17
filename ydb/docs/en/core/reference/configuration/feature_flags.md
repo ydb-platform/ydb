@@ -82,7 +82,7 @@ feature_flags:
 | `enable_kafka_transactions`                              | Enabling transactions in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |
 | `enable_external_data_sources`                           | Enabling [external data sources](../../concepts/datamodel/external_data_source.md) |
 | `enable_grpc_audit`                                      | Enabling [audit](../../security/audit-log.md) of gRPC connection state changes |
-| `enable_fs_backups`                                      | Enabling [backup and restore operations to a network file system](../../recipes/backup/nfs-backup/nfs-backup.md#nfs-feature-flags) |
+| `enable_fs_backups`                                      | Enabling [backup and restore operations to a network file system](../../concepts/backup.md) |
 | `switch_to_config_v2` | Switching from configuration V1 to [configuration V2](../../devops/configuration-management/migration/migration-to-v2.md) |
 | `enable_streaming_queries` | Enabling [streaming queries](../../concepts/streaming-query/streaming-query.md) |
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |

@@ -520,6 +520,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     THashMap<std::tuple<TString, TString, const TTypeAnnotationNode*>, TUdfCachedInfo> UdfTypeCache; // (name,typecfg,type)->info
     bool UseTableMetaFromGraph = false;
     bool FixedPartitionsByKeysAndLMapBehavior = false;
+    bool FixedSwitchBehavior = false;
     bool DiscoveryMode = false;
     bool WindowNewPipeline = true;
     bool ForceDq = false;

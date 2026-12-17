@@ -1,7 +1,5 @@
 #include "columnshard_impl.h"
 
-#include "blobs_action/transaction/tx_blobs_written.h"
-
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::TryMakeMediatorTimeReady(const TActorContext& ctx) {
@@ -45,14 +43,6 @@ void TColumnShard::OnMediatorTimeReady() {
 }
 
 void TColumnShard::OnPlanStepAdvanced(const TActorContext& ctx) {
-    const auto replies = ProgressTxController->CollectNoTxWritesReadyToReply();
-    for (const auto& write : replies.Ready) {
-        write->SendPendingSuccessReplies(ctx, Counters);
-    }
-    if (replies.NextStep) {
-        MediatorTime.WaitStep(*replies.NextStep, ctx);
-    }
-
     RescheduleWaitingReads();
 
     // Only NoTx writes can stop the queue while waiting for their plan step.

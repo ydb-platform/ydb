@@ -9,6 +9,8 @@
 #include <ydb/core/tx/columnshard/tracing/probes.h>
 #include <ydb/core/tx/data_events/write_data.h>
 
+#include <optional>
+
 namespace NKikimr::NColumnShard {
 
 LWTRACE_USING(YDB_CS);
@@ -63,6 +65,7 @@ private:
 
 protected:
     std::unique_ptr<TTxBlobsWritingFailed> FailedWrite;
+    TWriteOperation::TPtr GetFirstWriteOperation() const;
     void PrepareWriteOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner);
     void InstallUncommittedPortions(const TWriteOperation& owner);
     bool RecordWriteForReadLocks(const TWriteResult& result, const TWriteOperation& op);
@@ -93,7 +96,7 @@ public:
 };
 
 class TNoTxWrite final: public TWriteBase {
-    TWriteOperation::TPtr QueuedBatchOwner;
+    std::optional<NOlap::TSnapshot> QueuedSnapshot;
 
     void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
     void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
@@ -109,21 +112,14 @@ public:
 
 class TQueuedNoTxWrite {
     const TOperationWriteId OwnerId;
-    const bool CommitGuaranteed;
-    const ui32 WritesCount;
     std::vector<TPendingWriteReply> PendingReplies;
     const TInstant StartTime;
     TDuration TransactionTime;
     bool Aborted = false;
 
 public:
-    TQueuedNoTxWrite(const TWriteOperation& owner, std::vector<TPendingWriteReply>&& replies, TInstant startTime, TDuration transactionTime);
+    TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime);
 
-    bool IsCommitGuaranteed() const {
-        return CommitGuaranteed;
-    }
-
-    void SendPendingSuccessReplies(const TActorContext& ctx, const TCountersManager& counters);
     void Execute(TColumnShard& shard, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc);
     void Complete(TColumnShard& shard, const TActorContext& ctx);
 };

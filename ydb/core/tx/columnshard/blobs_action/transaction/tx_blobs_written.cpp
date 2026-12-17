@@ -99,6 +99,11 @@ void TWriteBase::Execute(NTabletFlatExecutor::TTransactionContext& txc, const TA
     TransactionTime = TInstant::Now() - startTransactionTime;
 }
 
+TWriteOperation::TPtr TWriteBase::GetFirstWriteOperation() const {
+    const auto& first = PortionsToInsert.GetWriteResults().front();
+    return Self->GetOperationsManager().GetOperationVerified(TOperationWriteId(first.GetWriteMeta().GetWriteId()));
+}
+
 void TWriteBase::PrepareWriteOperation(NTabletFlatExecutor::TTransactionContext& txc, TWriteOperation& owner) {
     auto& granule = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PortionsToInsert.GetPathId());
     std::vector<TInsertWriteId> insertWriteIds;
@@ -179,7 +184,7 @@ void TWriteWithLock::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, co
             {"packOperationId", operationId}, {"operationId", result.GetWriteMeta().GetWriteId()});
     }
 
-    auto op = Self->OperationsManager->GetOperationVerified(static_cast<TOperationWriteId>(operationId));
+    const auto op = GetFirstWriteOperation();
     PrepareWriteOperation(txc, *op);
 
     const auto& info = Self->OperationsManager->GetLockVerified(op->GetLockId());
@@ -197,9 +202,7 @@ void TWriteWithLock::Complete(const TActorContext& ctx) {
     ReleaseWriteBytesAndCount();
     SendReplies(ctx);
 
-    const auto operationId = PortionsToInsert.GetWriteResults().front().GetWriteMeta().GetWriteId();
-    const auto owner = Self->GetOperationsManager().GetOperationVerified(TOperationWriteId(operationId));
-    InstallUncommittedPortions(*owner);
+    InstallUncommittedPortions(*GetFirstWriteOperation());
     FinishWrites(stats);
 }
 
@@ -245,19 +248,14 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
 }
 
 void TNoTxWrite::PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) {
+    Self->GetProgressTxController().ReserveNoTxSnapshot(snapshot);
+    QueuedSnapshot = snapshot;
     // The write buffer merges data from multiple NoTx operations into one or more portions. Use the first operation to commit them all.
-    const auto& first = PortionsToInsert.GetWriteResults().front();
-    QueuedBatchOwner = Self->GetOperationsManager().GetOperationVerified(TOperationWriteId(first.GetWriteMeta().GetWriteId()));
-    auto& controller = Self->GetProgressTxController();
-    controller.ReserveNoTxSnapshot(snapshot);
-    // An earlier schema transaction may invalidate this write, so we cannot guarantee its commit yet.
-    const bool commitGuaranteed = !controller.HasPendingSchemaTxBefore(snapshot);
-    QueuedBatchOwner->SetNoTxCommit(snapshot, commitGuaranteed);
-    PrepareWriteOperation(txc, *QueuedBatchOwner);
+    PrepareWriteOperation(txc, *GetFirstWriteOperation());
 }
 
 void TNoTxWrite::Complete(const TActorContext& ctx) {
-    if (QueuedBatchOwner) {
+    if (QueuedSnapshot) {
         return CompleteEnqueue(ctx);
     }
 
@@ -272,28 +270,23 @@ void TNoTxWrite::Complete(const TActorContext& ctx) {
 }
 
 void TNoTxWrite::CompleteEnqueue(const TActorContext& ctx) {
+    const auto owner = GetFirstWriteOperation();
     auto& operations = Self->GetOperationsManager();
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
         const auto op = operations.GetOperationVerified(TOperationWriteId(result.GetWriteMeta().GetWriteId()));
         YDB_LOG_VERIFY(op->GetBehaviour() == EOperationBehaviour::NoTxWrite);
         AddWriteReply(result, *op, NEvents::TDataEvents::TEvWriteResult::BuildCompleted(Self->TabletID()));
         operations.SetOperationFinished(op->GetWriteId());
-        if (op != QueuedBatchOwner) {
+        if (op != owner) {
             operations.CommitTransactionOnComplete(*Self, 0, op->GetLockId());
         }
     }
-    InstallUncommittedPortions(*QueuedBatchOwner);
+    InstallUncommittedPortions(*owner);
     // Keep each request counted until publication so a stalled queue still limits new writes.
     Self->Counters.GetWritesMonitor()->OnFinishWrite(BytesReservedInOverloadManager, /*writesCount=*/0);
 
-    const auto snapshot = *QueuedBatchOwner->GetNoTxCommitSnapshot();
-    auto& controller = Self->GetProgressTxController();
-    auto write = std::make_shared<TQueuedNoTxWrite>(*QueuedBatchOwner, std::move(PendingReplies), StartTime, TransactionTime);
-    controller.QueueNoTxWrite(snapshot, write);
-    // A fresh read after the reply must get a snapshot that includes this write.
-    if (write->IsCommitGuaranteed() && !Self->WaitForPlanStep(snapshot.GetPlanStep(), ctx)) {
-        write->SendPendingSuccessReplies(ctx, Self->Counters);
-    }
+    auto write = std::make_shared<TQueuedNoTxWrite>(owner->GetWriteId(), std::move(PendingReplies), StartTime);
+    Self->GetProgressTxController().QueueNoTxWrite(*QueuedSnapshot, std::move(write));
     Self->EnqueueProgressTx(ctx);
 }
 
@@ -316,38 +309,19 @@ void TNoTxWrite::FinishOperation(const TWriteOperation& op) {
     Self->OperationsManager->CommitTransactionOnComplete(*Self, 0, op.GetLockId());
 }
 
-TQueuedNoTxWrite::TQueuedNoTxWrite(
-    const TWriteOperation& owner, std::vector<TPendingWriteReply>&& replies, TInstant startTime, TDuration transactionTime)
-    : OwnerId(owner.GetWriteId())
-    , CommitGuaranteed(owner.GetCommitGuaranteed())
-    , WritesCount(replies.size())
+TQueuedNoTxWrite::TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime)
+    : OwnerId(ownerId)
     , PendingReplies(std::move(replies))
     , StartTime(startTime)
-    , TransactionTime(transactionTime)
 {
-}
-
-void TQueuedNoTxWrite::SendPendingSuccessReplies(const TActorContext& ctx, const TCountersManager& counters) {
-    if (PendingReplies.empty()) {
-        return;
-    }
-    const TWriteCompletionStats stats{ counters, StartTime, TransactionTime };
-    auto replies = std::exchange(PendingReplies, {});
-    for (auto& reply : replies) {
-        reply.Send(ctx);
-        reply.Meta->OnStage(NEvWrite::EWriteStage::Replied);
-        stats.RecordSuccess(*reply.Meta, EOperationBehaviour::NoTxWrite);
-    }
 }
 
 void TQueuedNoTxWrite::Execute(TColumnShard& shard, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc) {
     const auto start = TInstant::Now();
     auto& operations = shard.GetOperationsManager();
     const auto owner = operations.GetOperationVerified(OwnerId);
-    YDB_LOG_VERIFY(owner->GetNoTxCommitSnapshot() == snapshot);
     const auto lockId = owner->GetLockId();
     if (!shard.TablesManager.IsTableAvailableAt(owner->GetPathId().InternalPathId, snapshot)) {
-        YDB_LOG_VERIFY(!PendingReplies.empty(), {"snapshot", snapshot}, {"ownerId", OwnerId});
         operations.AbortTransactionOnExecute(shard, /*txId=*/0, lockId, txc);
         Aborted = true;
         return;
@@ -361,7 +335,7 @@ void TQueuedNoTxWrite::Complete(TColumnShard& shard, const TActorContext& ctx) {
     auto& operations = shard.GetOperationsManager();
     const auto owner = operations.GetOperationVerified(OwnerId);
     const auto lockId = owner->GetLockId();
-    shard.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, WritesCount);
+    shard.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, PendingReplies.size());
     if (Aborted) {
         operations.AbortTransactionOnComplete(shard, /*txId=*/0, lockId);
         for (auto& reply : PendingReplies) {
@@ -376,7 +350,12 @@ void TQueuedNoTxWrite::Complete(TColumnShard& shard, const TActorContext& ctx) {
     }
 
     operations.CommitTransactionOnComplete(shard, /*txId=*/0, lockId);
-    SendPendingSuccessReplies(ctx, shard.Counters);
+    const TWriteCompletionStats stats{ shard.Counters, StartTime, TransactionTime };
+    for (auto& reply : PendingReplies) {
+        reply.Send(ctx);
+        reply.Meta->OnStage(NEvWrite::EWriteStage::Replied);
+        stats.RecordSuccess(*reply.Meta, EOperationBehaviour::NoTxWrite);
+    }
     shard.SetupCompaction({ owner->GetPathId().InternalPathId });
 }
 

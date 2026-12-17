@@ -162,7 +162,7 @@ NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForWriteAbort(const IPlannedTxs& 
 
 NOlap::TSnapshot TSnapshotOrdering::GetReadSnapshotForSnapshotlessWrite(
     const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const {
-    // To preserve read-after-write, the internal scan must see NoTx writes acknowledged before publication.
+    // Choose the read snapshot once so later writes cannot keep the internal scan waiting.
     const auto lastPendingNoTx = plannedTxs.GetLastPendingNoTxSnapshot().value_or(NOlap::TSnapshot::Zero());
     // SchemeShard publishes the new schema as soon as it receives the schema transaction's plan step.
     // KQP can use it for a write before ColumnShard even executes the transaction. Its snapshot becomes readable after Complete().

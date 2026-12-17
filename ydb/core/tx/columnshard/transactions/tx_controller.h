@@ -496,7 +496,6 @@ private:
     std::set<NOlap::TSnapshot> PlanQueue;
     // A reserved snapshot blocks later transactions until CompleteEnqueue() installs the portions.
     std::map<NOlap::TSnapshot, std::shared_ptr<TQueuedNoTxWrite>> NoTxQueue;
-    ui64 LastStepCheckedForNoTxReplies = 0;
     std::set<NOlap::TSnapshot> RunningPlannedTxs;
     std::set<NOlap::TSnapshot> RunningNoTxWrites;
     TTxProgressCounters Counters;
@@ -565,16 +564,8 @@ public:
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
     std::optional<TNextTx> GetNextTxToExecute() const override;
-    bool HasPendingSchemaTxBefore(const NOlap::TSnapshot& snapshot) const;
     void ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot);
     void QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write);
-
-    struct TNoTxReplies {
-        std::vector<std::shared_ptr<TQueuedNoTxWrite>> Ready;
-        std::optional<ui64> NextStep;
-    };
-
-    TNoTxReplies CollectNoTxWritesReadyToReply();
 
     void StartPlannedTx(const NOlap::TSnapshot& snapshot);
     std::shared_ptr<TQueuedNoTxWrite> TryStartNoTxWrite(const NOlap::TSnapshot& snapshot);

@@ -78,13 +78,6 @@ void TWriteOperation::CommitOnComplete(TColumnShard& owner) const {
     }
 }
 
-void TWriteOperation::SetNoTxCommit(const NOlap::TSnapshot& snapshot, bool commitGuaranteed) {
-    YDB_LOG_ENSURE(Behaviour == EOperationBehaviour::NoTxWrite && Status == EOperationStatus::Started && !NoTxCommitSnapshot,
-        {"writeId", WriteId}, {"snapshot", snapshot});
-    NoTxCommitSnapshot = snapshot;
-    CommitGuaranteed = commitGuaranteed;
-}
-
 void TWriteOperation::PrepareImmediate() {
     Y_ABORT_UNLESS(Status == EOperationStatus::Started);
     Status = EOperationStatus::Prepared;
@@ -120,10 +113,6 @@ void TWriteOperation::ToProto(NKikimrTxColumnShard::TInternalOperationData& prot
     for (auto&& portionId : PortionIds) {
         proto.AddPortionIds(portionId);
     }
-    if (NoTxCommitSnapshot) {
-        NoTxCommitSnapshot->SerializeToProto(*proto.MutableNoTxCommitSnapshot());
-        proto.SetCommitGuaranteed(CommitGuaranteed);
-    }
     proto.SetModificationType((ui32)ModificationType);
     proto.SetWritePortions(true);
     proto.SetIsBulk(IsBulk());
@@ -143,12 +132,6 @@ void TWriteOperation::FromProto(const NKikimrTxColumnShard::TInternalOperationDa
     YDB_LOG_VERIFY(PathId.InternalPathId);
     if (proto.HasSchemeShardLocalPathId()) {   //TODO remove this check in 25.3
         PathId.SchemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(proto);
-    }
-    if (proto.HasNoTxCommitSnapshot()) {
-        NoTxCommitSnapshot = NOlap::TSnapshot::Zero();
-        NoTxCommitSnapshot->DeserializeFromProto(proto.GetNoTxCommitSnapshot()).Validate();
-        CommitGuaranteed = proto.GetCommitGuaranteed();
-        Behaviour = EOperationBehaviour::NoTxWrite;
     }
     if (proto.HasModificationType()) {
         ModificationType = (NEvWrite::EModificationType)proto.GetModificationType();

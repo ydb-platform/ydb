@@ -36,7 +36,7 @@ i32 GetDataChunkCodec(const NKikimrPQClient::TDataChunk& proto) {
 }
 
 void SetKafkaBatchBaseOffsetIfNeeded(NKikimrPQClient::TDataChunk& proto, ui64 offset) {
-    if (GetDataChunkCodec(proto) == Ydb::Topic::CODEC_KAFKA_BATCH) {
+    if (GetDataChunkCodec(proto) == Ydb::Topic::CODEC_BATCH_KAFKA) {
         NKafka::SetKafkaBatchBaseOffset(*proto.MutableData(), offset);
     }
 }

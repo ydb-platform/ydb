@@ -93,7 +93,7 @@ TConsumerBatchProcessor::TConsumerBatchProcessor(ui64 tabletId, const NActors::T
     , LogPrefix_(YDB_LOG_CREATE_MESSAGE(
         {"consumer", User}))
 {
-    BatchCutters.emplace(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1, MakeHolder<TKafkaBatchCutter>());
+    BatchCutters.emplace(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1, MakeHolder<TKafkaBatchCutter>());
 }
 
 const TStructuredMessage& TConsumerBatchProcessor::GetLogPrefix() const {
@@ -135,8 +135,9 @@ void TConsumerBatchProcessor::Handle(TEvProcessBatch::TPtr& ev, const NActors::T
     results->Clear();
 
     ui32 resultsCount = 0;
-    auto addResult = [&](TReadResult& result) {
-        if (result.GetOffset() < context.Offset) {
+    auto addResult = [&](TReadResult& result, bool keepBatch = false) {
+        if (result.GetOffset() < context.Offset &&
+            (!keepBatch || context.Offset - result.GetOffset() >= result.GetLogicalMessageCount())) {
             return false;
         }
         if (context.LastOffset != 0 && result.GetOffset() >= context.LastOffset) {
@@ -153,6 +154,13 @@ void TConsumerBatchProcessor::Handle(TEvProcessBatch::TPtr& ev, const NActors::T
 
         if (!originalResult.GetIsBatch()) {
             if (addResult(originalResult)) {
+                break;
+            }
+            continue;
+        }
+
+        if (dataChunk.HasCodec() && context.SupportedBatchCodecs.contains(dataChunk.GetCodec() + 1)) {
+            if (addResult(originalResult, true)) {
                 break;
             }
             continue;

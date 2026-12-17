@@ -146,7 +146,7 @@ void FillBatchFieldsFromTopicWriteMessage(
         const Ydb::Topic::StreamWriteMessage::WriteRequest::MessageData& msg,
         NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmdWrite)
 {
-    if (writeRequest.codec() != static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH)) {
+    if (writeRequest.codec() != static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA)) {
         return;
     }
 
@@ -1233,7 +1233,7 @@ void TWriteSessionActor<Protocol>::ProcessWriteResponse(
                 const auto& writeMessage = userWriteRequest->Request.write_request().messages(messageIndex);
                 const auto writtenSequenceNumber = writeMessage.seq_no();
                 auto expectedPartitionSequenceNumber = writtenSequenceNumber;
-                if (userWriteRequest->Request.write_request().codec() == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH)) {
+                if (userWriteRequest->Request.write_request().codec() == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA)) {
                     if (const auto header = NKafka::ReadKafkaBatchHeader(writeMessage.data())) {
                         expectedPartitionSequenceNumber = header->BaseSequence;
                     }
@@ -1711,7 +1711,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
             }
 
             const ui32 codecID = data.codec();
-            const bool isKafkaBatch = codecID == static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+            const bool isKafkaBatch = codecID == static_cast<ui32>(Ydb::Topic::CODEC_BATCH_KAFKA);
             TString error = "unspecified (id 0)";
             if (codecID == 0 || (!isKafkaBatch && !ValidateWriteWithCodec(InitialPQTabletConfig, FromTopicCodec(static_cast<NYdb::NTopic::ECodec>(codecID)), error))) {
                 CloseSession(TStringBuilder() << "bad write request - codec is invalid: " << error, PersQueue::ErrorCode::BAD_REQUEST, ctx);

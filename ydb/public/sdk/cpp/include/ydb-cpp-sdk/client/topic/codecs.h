@@ -26,7 +26,7 @@ enum class ECodec : uint32_t {
     GZIP = 2,
     LZOP = 3,
     ZSTD = 4,
-    KAFKA_BATCH = 5,
+    KAFKA_BATCH = 20000,
     CUSTOM = 10000,
 };
 
@@ -144,6 +144,17 @@ public:
                 throw yexception() << "codec with id " << uint32_t(codecId) << " not provided";
             }
             return Codecs.at(codecId).get();
+        }
+    }
+
+    std::vector<uint32_t> GetRegisteredCodecIds() const {
+        with_lock(Lock) {
+            std::vector<uint32_t> codecs;
+            codecs.reserve(Codecs.size());
+            for (const auto& [codecId, _] : Codecs) {
+                codecs.push_back(codecId);
+            }
+            return codecs;
         }
     }
 

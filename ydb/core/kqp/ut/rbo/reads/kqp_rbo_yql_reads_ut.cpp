@@ -1787,6 +1787,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select line, payload from `/Root/moves` where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1},
             {"select line, payload from `/Root/moves` where doc = 1 order by line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
             {"select line, payload from `/Root/moves` where doc = 2 order by line desc limit 2 offset 1", "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            // The point range fixes doc wherever it occurs in ORDER BY.
+            {"select line, payload from `/Root/moves` where doc = 1 order by doc, line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 2 order by line desc, doc desc limit 2 offset 1",
+             "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            {"select doc, substring(payload, 0, 1) from `/Root/moves` view idx_doc_line where doc = 1 order by doc limit 2",
+             "[[[1];[\"p\"]];[[1];[\"p\"]]]", true, false, 2},
+            // The next varying index key is line. Ordering by id still requires all matches.
+            {"select id, payload from `/Root/moves` view idx_doc_line where doc = 1 order by doc, id limit 2", "[[0;[\"p1\"]];[1;[\"p4\"]]]", false},
             // A filter on the fetched rows must run before the limit.
             {"select line from `/Root/moves` view idx_doc_line where doc = 1 and payload != 'p50' order by line desc limit 1", "[[[49]]]", false},
             // Several ranges do not return the rows in the order of the sort.

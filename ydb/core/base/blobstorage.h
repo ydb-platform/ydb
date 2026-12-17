@@ -998,6 +998,9 @@ struct TEvBlobStorage {
         EvIncrHugeReadLogResult,
         EvIncrHugeScanResult,
 
+        // Keep these values equal to main. The gap contains events that are not backported to this branch.
+        EvUpdateReplTokenPriority = EvPut + 17 * 512 + 31,
+        EvYieldReplToken = EvPut + 17 * 512 + 32,
         EvEnd
     };
 

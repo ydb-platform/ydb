@@ -8,6 +8,7 @@ INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 
 SRCS(
     replication.cpp
+    replication_generation.cpp
     replication_huge.cpp
 )
 

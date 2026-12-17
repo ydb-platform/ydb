@@ -232,7 +232,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct TargetId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
         struct MissingCount: Column<8, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
         struct Issue: Column<9, NScheme::NTypeIds::Utf8> {};
-        struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> {}; // index names joined by '/'
+        struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> { // index names joined by '/'
+            using Type = TVector<TNotReplicatedObject>;
+            static TString Encode(const Type& entries);
+            static Type Decode(TStringBuf data); // reasons are left empty
+        };
         struct Kind: Column<11, NScheme::NTypeIds::Uint8> {
             using Type = TReplication::ETargetKind;
             static constexpr Type Default = TReplication::ETargetKind::Table;
@@ -240,7 +244,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
         struct RetryAfter: Column<13, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
         struct RetryDelay: Column<14, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
-        struct NotReplicatedReasons: Column<15, NScheme::NTypeIds::Utf8> {}; // joined by '\n', aligned with the names
+        struct NotReplicatedReasons: Column<15, NScheme::NTypeIds::Utf8> { // joined by '\n', aligned with the names
+            using Type = TVector<TNotReplicatedObject>;
+            static TString Encode(const Type& entries);
+            static Type Decode(TStringBuf data); // names are left empty
+        };
         struct RemovalRetryAfter: Column<16, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
         struct RemovalRetryDelay: Column<17, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
         struct RemovalAttemptDelayed: Column<18, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
@@ -297,5 +305,41 @@ struct TControllerSchema: NIceDb::Schema {
     >;
 
 }; // TControllerSchema
+
+// Fills the reasons of the decoded names from the aligned reasons column; an older row has none.
+TVector<TNotReplicatedObject> MergeNotReplicatedReasons(
+    TVector<TNotReplicatedObject> names, const TVector<TNotReplicatedObject>& reasons);
+
+}
+
+namespace NKikimr::NIceDb {
+
+template <typename TColumn>
+struct TConvertValue<TColumn, TRawTypeValue, TVector<NReplication::NController::TNotReplicatedObject>> {
+    TString Storage;
+    TTypeValue Value;
+
+    TConvertValue(const TVector<NReplication::NController::TNotReplicatedObject>& entries)
+        : Storage(TColumn::Encode(entries))
+        , Value(Storage, TColumn::ColumnType)
+    {}
+
+    operator const TRawTypeValue&() const {
+        return Value;
+    }
+};
+
+template <typename TColumn>
+struct TConvertValue<TColumn, TVector<NReplication::NController::TNotReplicatedObject>, TRawTypeValue> {
+    TVector<NReplication::NController::TNotReplicatedObject> Value;
+
+    TConvertValue(const TRawTypeValue& value)
+        : Value(TColumn::Decode(TStringBuf(static_cast<const char*>(value.Data()), value.Size())))
+    {}
+
+    operator const TVector<NReplication::NController::TNotReplicatedObject>&() const {
+        return Value;
+    }
+};
 
 }

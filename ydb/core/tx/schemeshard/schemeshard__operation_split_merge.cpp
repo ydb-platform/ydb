@@ -857,10 +857,9 @@ public:
         }
 
         auto srcShardIdx = tableInfo->GetPartitions()[srcPartitionIdx]->ShardIdx;
-        const auto forceShardSplitSettings = context.SS->SplitSettings.GetForceShardSplitSettings();
 
         if (tableInfo->GetExpectedPartitionCount() + count - 1 > tableInfo->GetMaxPartitionsCount() &&
-            !tableInfo->IsForceSplitBySizeShardIdx(srcShardIdx, forceShardSplitSettings))
+            !tableInfo->IsForceSplitBySizeShardIdx(srcShardIdx, context.SS->GetSplitMergeSettings()))
         {
             errStr = "Reached MaxPartitionsCount limit: " + ToString(tableInfo->GetMaxPartitionsCount());
             return false;
@@ -1170,7 +1169,7 @@ public:
                 return result;
             }
 
-            if (context.SS->SplitSettings.SplitMergePartCountLimit != -1) {
+            if (context.SS->GetSplitMergeSettings().SplitMergePartCountLimit != Max<ui64>()) {
                 const auto* stats = tableInfo->GetStats().PartitionStats.FindPtr(srcShardIdx);
                 if (!stats || stats->ShardState != NKikimrTxDataShard::Ready) {
                     TString errMsg = TStringBuilder() << "Src TabletId " << srcTabletId << " is not in Ready state";
@@ -1186,8 +1185,8 @@ public:
             srcPartitionIdxs.push_back(pi);
         }
 
-        if (context.SS->SplitSettings.SplitMergePartCountLimit != -1 &&
-            totalSrcPartCount >= context.SS->SplitSettings.SplitMergePartCountLimit)
+        if (context.SS->GetSplitMergeSettings().SplitMergePartCountLimit != Max<ui64>() &&
+            ui64(totalSrcPartCount) >= context.SS->GetSplitMergeSettings().SplitMergePartCountLimit)
         {
             setResultError(NKikimrScheme::StatusNotAvailable,
                              Sprintf("Split/Merge operation involves too many parts: %" PRIu64, totalSrcPartCount));

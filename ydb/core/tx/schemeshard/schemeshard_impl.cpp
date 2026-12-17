@@ -22,10 +22,12 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/protos/auth.pb.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard_config.pb.h>
+#include <ydb/core/protos/schemeshard_database_settings.pb.h>  // for NKikimrDatabaseSettings::TDatabaseSettings
 #include <ydb/core/protos/table_stats.pb.h>  // for TStoragePoolsStats
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/statistics/events.h>
@@ -48,6 +50,9 @@
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 
 #include <util/random/random.h>
 #include <util/system/byteorder.h>
@@ -1648,6 +1653,170 @@ TSubDomainInfo::TPtr TSchemeShard::ResolveDomainInfo(TPathElement::TPtr pathEl) 
     return info;
 }
 
+const TSplitMergeSettings& TSchemeShard::GetSplitMergeSettings() const {
+    return SplitMergeSettings;
+}
+
+// Base-layer source label: the control value compared against the config
+// view and the registered default. ICB wins by definition when its value
+// differs from both; an equal value credits the layer below.
+ESplitMergeSettingSource TSchemeShard::ResolveBaseControlSource(
+    const TControlWrapper& control,
+    const google::protobuf::Message* configSection,
+    const google::protobuf::FieldDescriptor* configField)
+{
+    if (configSection && configField) {
+        const auto* reflection = configSection->GetReflection();
+        if (reflection->HasField(*configSection, configField)) {
+            i64 configValue = 0;
+            switch (configField->cpp_type()) {
+                case google::protobuf::FieldDescriptor::CPPTYPE_INT32:
+                    configValue = reflection->GetInt32(*configSection, configField);
+                    break;
+                case google::protobuf::FieldDescriptor::CPPTYPE_UINT32:
+                    configValue = static_cast<i64>(reflection->GetUInt32(*configSection, configField));
+                    break;
+                case google::protobuf::FieldDescriptor::CPPTYPE_INT64:
+                    configValue = reflection->GetInt64(*configSection, configField);
+                    break;
+                case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
+                    configValue = static_cast<i64>(reflection->GetUInt64(*configSection, configField));
+                    break;
+                case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
+                    configValue = reflection->GetBool(*configSection, configField) ? 1 : 0;
+                    break;
+                default:
+                    Y_ABORT("Unexpected control field type: %s", configField->full_name().c_str());
+            }
+            if (i64(control) == configValue) {
+                return ESplitMergeSettingSource::CONFIG;
+            }
+        }
+    }
+    if (i64(control) != control.GetDefault()) {
+        return ESplitMergeSettingSource::ICB;
+    }
+    return ESplitMergeSettingSource::CODE;
+}
+
+NKikimrDatabaseSettings::TSplitMergeSettings TSchemeShard::BuildBaseSplitMergeSettings() const {
+    NKikimrDatabaseSettings::TSplitMergeSettings base;
+    base.SetSplitByLoadEnabled(i64(SplitSettingsICBControls.SplitByLoadEnabled) != 0);
+    base.SetMergeBySizeEnabled(i64(SplitSettingsICBControls.MergeBySizeEnabled) != 0);
+    base.SetMergeByLoadMinUptimeSec(i64(SplitSettingsICBControls.MergeByLoadMinUptimeSec));
+    base.SetMergeByLoadMinLowLoadDurationSec(i64(SplitSettingsICBControls.MergeByLoadMinLowLoadDurationSec));
+    return base;
+}
+
+// Shared resolution of the split/merge settings: node-level controls, then
+// (when requested) provenance, then the main subdomain's stored overrides
+// (RootPathId), gated by EnableDatabaseLevelSettings. The flag gates only
+// the override layer: base values and provenance resolve (and render)
+// identically while the mechanism is off.
+void TSchemeShard::ResolveSplitMergeSettings(
+    TSplitMergeSettings& settings,
+    std::array<TSplitMergeProvenance, SplitMergeSettingsOverridableCount>* sources) const
+{
+    settings = TSplitMergeSettings(SplitSettingsICBControls);
+
+    if (sources) {
+        std::pair<ESplitMergeSetting, const TControlWrapper*> overridableControls[SplitMergeSettingsOverridableCount] = {
+            {ESplitMergeSetting::SplitByLoadEnabled, &SplitSettingsICBControls.SplitByLoadEnabled},
+            {ESplitMergeSetting::MergeBySizeEnabled, &SplitSettingsICBControls.MergeBySizeEnabled},
+            {ESplitMergeSetting::MergeByLoadMinUptimeSec, &SplitSettingsICBControls.MergeByLoadMinUptimeSec},
+            {ESplitMergeSetting::MergeByLoadMinLowLoadDurationSec, &SplitSettingsICBControls.MergeByLoadMinLowLoadDurationSec},
+        };
+        // The knob's config field is looked up by name in SchemeShardControls;
+        // the mirrored TSplitMergeSettings descriptor owns the names.
+        const auto& splitDescriptor = *NKikimrDatabaseSettings::TSplitMergeSettings::descriptor();
+        const auto& configControls = LastConfigView.GetSchemeShardControls();
+        for (const auto& [knob, control] : overridableControls) {
+            const auto* configField = configControls.GetDescriptor()->FindFieldByName(
+                splitDescriptor.field(int(knob))->name());
+            auto& provenance = (*sources)[size_t(knob)];
+            provenance.Base = ResolveBaseControlSource(*control, &configControls, configField);
+            provenance.Effective = provenance.Base;
+        }
+    }
+
+    if (!AppData()->FeatureFlags.GetEnableDatabaseLevelSettings()) {
+        return;
+    }
+
+    // The console subscription is live before TTxInit/TTxInitRoot populate
+    // SubDomains[RootPathId()], and a config delivery in that window can
+    // already turn the flag on — a missing record is legitimate here; only
+    // the DB-override branch is skipped, the base values are complete.
+    auto subDomain = SubDomains.FindPtr(RootPathId());
+    if (!subDomain) {
+        return;
+    }
+    const auto& stored = (*subDomain)->GetDatabaseSettings().GetSplitMergeSettings();
+    const auto apply = [&](ESplitMergeSetting knob, bool has, auto value, auto& dst) {
+        if (has) {
+            dst = value;
+            if (sources) {
+                (*sources)[size_t(knob)].Effective = ESplitMergeSettingSource::DATABASE;
+            }
+        }
+    };
+
+    apply(
+        ESplitMergeSetting::SplitByLoadEnabled,
+        stored.HasSplitByLoadEnabled(),
+        stored.GetSplitByLoadEnabled(),
+        settings.SplitByLoadEnabled
+    );
+    apply(
+        ESplitMergeSetting::MergeBySizeEnabled,
+        stored.HasMergeBySizeEnabled(),
+        stored.GetMergeBySizeEnabled(),
+        settings.MergeBySizeEnabled
+    );
+    apply(
+        ESplitMergeSetting::MergeByLoadMinUptimeSec,
+        stored.HasMergeByLoadMinUptimeSec(),
+        ui64(stored.GetMergeByLoadMinUptimeSec()),
+        settings.MergeByLoadMinUptimeSec
+    );
+    apply(
+        ESplitMergeSetting::MergeByLoadMinLowLoadDurationSec,
+        stored.HasMergeByLoadMinLowLoadDurationSec(),
+        ui64(stored.GetMergeByLoadMinLowLoadDurationSec()),
+        settings.MergeByLoadMinLowLoadDurationSec
+    );
+
+    // The ICB kill switch is one-directional: an ICB-disabled knob stays off
+    // even if the database stores Enabled=1; the effective source then follows
+    // the base value's provenance.
+    if (i64(SplitSettingsICBControls.SplitByLoadEnabled) == 0) {
+        settings.SplitByLoadEnabled = false;
+        if (sources) {
+            (*sources)[size_t(ESplitMergeSetting::SplitByLoadEnabled)].Effective =
+                (*sources)[size_t(ESplitMergeSetting::SplitByLoadEnabled)].Base;
+        }
+    }
+    if (i64(SplitSettingsICBControls.MergeBySizeEnabled) == 0) {
+        settings.MergeBySizeEnabled = false;
+        if (sources) {
+            (*sources)[size_t(ESplitMergeSetting::MergeBySizeEnabled)].Effective =
+                (*sources)[size_t(ESplitMergeSetting::MergeBySizeEnabled)].Base;
+        }
+    }
+}
+
+void TSchemeShard::RecomputeSplitMergeSettings() {
+    ResolveSplitMergeSettings(SplitMergeSettings, nullptr);
+}
+
+std::array<TSchemeShard::TSplitMergeProvenance, SplitMergeSettingsOverridableCount>
+TSchemeShard::ResolveSplitMergeSettingsSources() const {
+    std::array<TSplitMergeProvenance, SplitMergeSettingsOverridableCount> sources;
+    TSplitMergeSettings settings;
+    ResolveSplitMergeSettings(settings, &sources);
+    return sources;
+}
+
 TPathId TSchemeShard::GetDomainKey(TPathElement::TPtr pathEl) const {
     auto pathIdForDomain = ResolvePathIdForDomain(pathEl);
     TPathElement::TPtr domainPathElement = PathsById.at(pathIdForDomain);
@@ -2815,6 +2984,8 @@ void TSchemeShard::PersistSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId, 
     PersistSubDomainAuditSettings(db, pathId, subDomain);
     PersistSubDomainServerlessComputeResourcesMode(db, pathId, subDomain);
     PersistSubDomainTablesMetricsLevel(db, pathId, subDomain);
+    // The sidecar is not persisted here: the only writer is the DevUI
+    // ChangeDatabaseSettings action, and no scheme op carries it.
 
     db.Table<Schema::SubDomainsAlterData>().Key(pathId.LocalPathId).Delete();
 
@@ -2990,6 +3161,22 @@ void TSchemeShard::PersistSubDomainTablesMetricsLevel(NIceDb::TNiceDb& db, const
 void TSchemeShard::PersistSubDomainTablesMetricsLevelAlter(NIceDb::TNiceDb& db, const TPathId& pathId,
                                                            const TSubDomainInfo& subDomain) {
     PersistSubDomainTablesMetricsLevelImpl<Schema::SubDomainsAlterData>(db, pathId, subDomain.GetTablesMetricsLevel());
+}
+
+template <class Table>
+static void PersistSubDomainDatabaseSettingsImpl(NIceDb::TNiceDb& db, const TPathId& pathId, const NKikimrDatabaseSettings::TDatabaseSettings& value) {
+    using Field = typename Table::DatabaseSettings;
+    if (value.ByteSizeLong()) {
+        TString serialized;
+        Y_ABORT_UNLESS(value.SerializeToString(&serialized));
+        db.Table<Table>().Key(pathId.LocalPathId).Update(NIceDb::TUpdate<Field>(serialized));
+    } else {
+        db.Table<Table>().Key(pathId.LocalPathId).template UpdateToNull<Field>();
+    }
+}
+
+void TSchemeShard::PersistSubDomainDatabaseSettings(NIceDb::TNiceDb& db, const TPathId& pathId, const TSubDomainInfo& subDomain) {
+    PersistSubDomainDatabaseSettingsImpl<Schema::SubDomains>(db, pathId, subDomain.GetDatabaseSettings());
 }
 
 void TSchemeShard::PersistACL(NIceDb::TNiceDb& db, const TPathElement::TPtr path) {
@@ -5851,7 +6038,6 @@ TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
     , DisablePublicationsOfDropping(0, 0, 1)
     , FillAllocatePQ(0, 0, 1)
     , TolerateOrphanedPaths(0, 0, 1)
-    , SplitSettings()
     , IsReadOnlyMode(false)
     , ParentDomainLink(this)
     , SubDomainsLinks(this)
@@ -9187,6 +9373,27 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
 
         StartStopShred();
     }
+
+    // Refresh the config view first: it feeds the per-setting source labeling.
+    LastConfigView.Clear();
+    if (appConfig.HasSchemeShardConfig()) {
+        *LastConfigView.MutableSchemeShardConfig() = appConfig.GetSchemeShardConfig();
+    }
+    if (appConfig.HasImmediateControlsConfig()) {
+        const auto& controlsConfig = appConfig.GetImmediateControlsConfig();
+        if (controlsConfig.HasSchemeShardControls()) {
+            *LastConfigView.MutableSchemeShardControls() = controlsConfig.GetSchemeShardControls();
+        }
+        if (controlsConfig.HasBackupControls()) {
+            *LastConfigView.MutableS3Controls() = controlsConfig.GetBackupControls().GetS3Controls();
+        }
+        if (controlsConfig.HasTabletControls()) {
+            *LastConfigView.MutableTabletControls() = controlsConfig.GetTabletControls();
+        }
+    }
+
+    // The config may flip EnableDatabaseLevelSettings: recompute.
+    RecomputeSplitMergeSettings();
 }
 
 void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featureFlags, const TActorContext& ctx) {

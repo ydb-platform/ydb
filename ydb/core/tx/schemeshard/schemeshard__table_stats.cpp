@@ -102,6 +102,13 @@ public:
 
     void Complete(const TActorContext& ctx) override;
 
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        // Once per batch: pick up possible ICB drift so the per-item
+        // GetSplitMergeSettings reads below stay cache hits.
+        Self->RecomputeSplitMergeSettings();
+        return TTxStoreStats<TEvDataShard::TEvPeriodicTableStats>::Execute(txc, ctx);
+    }
+
     // returns true to continue batching
     bool PersistSingleStats(const TPathId& pathId, const TStatsQueue<TEvDataShard::TEvPeriodicTableStats>::TItem& item, TInstant now, TTransactionContext& txc, const TActorContext& ctx) override;
     void ScheduleNextBatch(const TActorContext& ctx) override;
@@ -374,6 +381,8 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
         Self->SysPartitionStatsCollector,
         Self->BuildStatsForCollector(pathId, shardIdx, datashardId, followerId, nodeId, startTime, newStats, ctx).Release());
 
+    const auto& splitSettings = Self->GetSplitMergeSettings();
+
     // Skip statistics from follower
     if (followerId) {
         if (!isDataShard) {
@@ -418,7 +427,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
 
         TString splitReason;
 
-        if (!(table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason))) {
+        if (!(table->CheckSplitByLoad(splitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason))) {
             YDB_LOG_DEBUG_CTX(ctx, "Do not want to split tablet by the CPU load from the follower",
                 {"tabletId", datashardId},
                 {"followerId", followerId},
@@ -648,8 +657,6 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
         // else check for demand type and record proper deferral
     }
 
-    const auto forceShardSplitSettings = Self->SplitSettings.GetForceShardSplitSettings();
-
     // Determine the demand direction, so that a slot-limit deferral is recorded with the
     // shard's actual direction instead of being hardcoded as split demand (the former
     // PartitionsWithDeferredSplitDemand overcount caveat).
@@ -657,7 +664,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
     TString mergeReason;
     bool mergeByLoad = false;
     if ((!index || index->State == NKikimrSchemeOp::EIndexStateReady)
-        && table->CheckCanMergePartitions(Self->SplitSettings, forceShardSplitSettings, shardIdx, Self->ShardInfos[shardIdx].TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad)) {
+        && table->CheckCanMergePartitions(splitSettings, shardIdx, Self->ShardInfos[shardIdx].TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad)) {
 
         Self->NoteMergeDemandDetected();
         if (DemandTracking) {
@@ -726,7 +733,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
 
     TString splitReason;
     bool splitByLoad = false;
-    if (table->ShouldSplitBySize(dataSize, forceShardSplitSettings, splitReason)) {
+    if (table->ShouldSplitBySize(dataSize, splitSettings, splitReason)) {
         // We would like to split by size and do this no matter how many partitions there are
         YDB_LOG_NOTICE_CTX(ctx, "Want to split tablet by size",
             {"datashard", datashardId},
@@ -753,7 +760,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
             {"maxPartitions", table->GetMaxPartitionsCount()},
         );
         return true;
-    } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason)) {
+    } else if (table->CheckSplitByLoad(splitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason)) {
         YDB_LOG_NOTICE_CTX(ctx, "Want to split tablet by load",
             {"datashard", datashardId},
             {"reason", splitReason},
@@ -1321,6 +1328,8 @@ public:
         }
 
         const TInstant now = ctx.Now();
+        const auto& splitSettings = Self->GetSplitMergeSettings();
+
         // Round-robin: give each currently-waiting table at most one turn this wave. The number of
         // ops that actually start is bounded by free slots (CheckInFlightLimit, re-checked each turn).
         size_t turns = Self->SplitMergeRevisitQueue.size();
@@ -1351,7 +1360,7 @@ public:
 
             const TShardIdx shardIdx = table->PickMostDeferredPartition();
             if (shardIdx != InvalidShardIdx) {
-                if (!TryMergeInline(pathId, table, shardIdx, now, txc, ctx)) {
+                if (!TryMergeInline(pathId, table, shardIdx, splitSettings, now, txc, ctx)) {
                     // Not mergeable from cached stats -> re-request fresh stats to re-drive a split
                     // with the now-free slot (the histogram path fires it and records it).
                     if (const auto* shardInfo = Self->ShardInfos.FindPtr(shardIdx)) {
@@ -1396,7 +1405,7 @@ public:
 
 private:
     bool TryMergeInline(const TPathId& pathId, TTableInfo::TPtr table, const TShardIdx& shardIdx,
-            TInstant now, TTransactionContext& txc, const TActorContext& ctx) {
+            const TSplitMergeSettings& splitSettings, TInstant now, TTransactionContext& txc, const TActorContext& ctx) {
         const auto* shardInfo = Self->ShardInfos.FindPtr(shardIdx);
         if (!shardInfo) {
             return false;
@@ -1414,13 +1423,11 @@ private:
 
         const TTableIndexInfo* index = Self->Indexes.Value(pathElementIt->second->ParentPathId, nullptr).Get();
         const TTableInfo* mainTableForIndex = (index ? Self->GetMainTableForIndex(pathId) : nullptr);
-        const auto forceShardSplitSettings = Self->SplitSettings.GetForceShardSplitSettings();
-
         TVector<TShardIdx> shardsToMerge;
         TString mergeReason;
         bool mergeByLoad = false;
         if ((index && index->State != NKikimrSchemeOp::EIndexStateReady)
-            || !table->CheckCanMergePartitions(Self->SplitSettings, forceShardSplitSettings, shardIdx,
+            || !table->CheckCanMergePartitions(splitSettings, shardIdx,
                 shardInfo->TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad)) {
             return false;
         }

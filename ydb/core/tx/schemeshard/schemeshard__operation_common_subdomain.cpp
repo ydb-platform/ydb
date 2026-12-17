@@ -313,9 +313,12 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
     Y_ABORT_UNLESS(alter);
     Y_VERIFY_S(subDomain->GetVersion() < alter->GetVersion(), "" << subDomain->GetVersion() << " and " << alter->GetVersion());
 
-    subDomain->ActualizeAlterData(context.SS->ShardInfos, context.Ctx.Now(),
-            /* isExternal */ path->PathType == TPathElement::EPathType::EPathTypeExtSubDomain,
-            context.SS);
+    subDomain->ActualizeAlterData(
+        context.SS->ShardInfos,
+        context.Ctx.Now(),
+        /* isExternal */ path->PathType == TPathElement::EPathType::EPathTypeExtSubDomain,
+        context.SS
+    );
 
     context.SS->SubDomains.Set(pathId, alter);
     context.SS->UpdateDatabaseSpaceSubscriptions();

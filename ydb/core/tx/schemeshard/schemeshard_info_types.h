@@ -9,6 +9,8 @@
 #include "schemeshard_tx_infly.h"
 #include "schemeshard_types.h"
 
+#include <array>
+
 #include <util/generic/yexception.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
@@ -37,6 +39,7 @@
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/schemeshard_config.pb.h>
+#include <ydb/core/protos/schemeshard_database_settings.pb.h>  // for NKikimrDatabaseSettings::TDatabaseSettings
 #include <ydb/core/protos/sys_view_types.pb.h>
 #include <ydb/core/protos/test_shard_control.pb.h>
 #include <ydb/core/protos/yql_translation_settings.pb.h>
@@ -79,13 +82,8 @@ bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl);
 
 class TSchemeShard;
 
-struct TForceShardSplitSettings {
-    ui64 ForceShardSplitDataSize;
-    bool DisableForceShardSplit;
-    bool MergeBySizeEnabled;
-};
 
-struct TSplitSettings {
+struct TSplitMergeICBControls {
     TControlWrapper SplitMergePartCountLimit;
     TControlWrapper FastSplitSizeThreshold;
     TControlWrapper FastSplitRowCountThreshold;
@@ -101,7 +99,7 @@ struct TSplitSettings {
     TControlWrapper MaxShardsToMerge;
     TControlWrapper SplitMergeInFlightLimit;
 
-    TSplitSettings()
+    TSplitMergeICBControls()
         : SplitMergePartCountLimit(2000, -1, 1000000)
         , FastSplitSizeThreshold(4*1000*1000, 100*1000, 4ll*1000*1000*1000)
         , FastSplitRowCountThreshold(100*1000, 1000, 1ll*1000*1000*1000)
@@ -138,12 +136,56 @@ struct TSplitSettings {
         TControlBoard::RegisterSharedControl(SplitMergeInFlightLimit,          icb->SchemeShardControls.SplitMergeInFlightLimit);
     }
 
-    TForceShardSplitSettings GetForceShardSplitSettings() const {
-        return TForceShardSplitSettings{
-            .ForceShardSplitDataSize = ui64(ForceShardSplitDataSize),
-            .DisableForceShardSplit = ui64(DisableForceShardSplit) != 0,
-            .MergeBySizeEnabled = ui64(MergeBySizeEnabled) != 0,
-        };
+};
+
+// Plain-value split/merge settings for the split-merge decision points:
+// a snapshot of the node-level TSplitMergeICBControls merged with
+// database-level overrides.
+struct TSplitMergeSettings {
+    ui64 SplitMergePartCountLimit = 0;
+    ui64 FastSplitSizeThreshold = 0;
+    ui64 FastSplitRowCountThreshold = 0;
+    ui64 FastSplitCpuPercentageThreshold = 0;
+    bool SplitByLoadEnabled = false;
+    ui64 SplitByLoadMaxShardsDefault = 0;
+    ui64 MergeByLoadMinUptimeSec = 0;
+    ui64 MergeByLoadMinLowLoadDurationSec = 0;
+    ui64 ForceShardSplitDataSize = 0;
+    bool DisableForceShardSplit = false;
+    bool EnableSplitMergeFairScheduling = false;
+    bool MergeBySizeEnabled = false;
+
+    TSplitMergeSettings() = default;
+    explicit TSplitMergeSettings(const TSplitMergeICBControls& node)
+        : SplitMergePartCountLimit(i64(node.SplitMergePartCountLimit) == -1
+            ? Max<ui64>()
+            : ui64(node.SplitMergePartCountLimit))
+        , FastSplitSizeThreshold(ui64(node.FastSplitSizeThreshold))
+        , FastSplitRowCountThreshold(ui64(node.FastSplitRowCountThreshold))
+        , FastSplitCpuPercentageThreshold(ui64(node.FastSplitCpuPercentageThreshold))
+        , SplitByLoadEnabled(node.SplitByLoadEnabled != 0)
+        , SplitByLoadMaxShardsDefault(ui64(node.SplitByLoadMaxShardsDefault))
+        , MergeByLoadMinUptimeSec(ui64(node.MergeByLoadMinUptimeSec))
+        , MergeByLoadMinLowLoadDurationSec(ui64(node.MergeByLoadMinLowLoadDurationSec))
+        , ForceShardSplitDataSize(ui64(node.ForceShardSplitDataSize))
+        , DisableForceShardSplit(node.DisableForceShardSplit != 0)
+        , EnableSplitMergeFairScheduling(node.EnableSplitMergeFairScheduling != 0)
+        , MergeBySizeEnabled(node.MergeBySizeEnabled != 0)
+    {}
+
+    friend bool operator==(const TSplitMergeSettings& a, const TSplitMergeSettings& b) {
+        return a.SplitMergePartCountLimit == b.SplitMergePartCountLimit
+            && a.FastSplitSizeThreshold == b.FastSplitSizeThreshold
+            && a.FastSplitRowCountThreshold == b.FastSplitRowCountThreshold
+            && a.FastSplitCpuPercentageThreshold == b.FastSplitCpuPercentageThreshold
+            && a.SplitByLoadEnabled == b.SplitByLoadEnabled
+            && a.SplitByLoadMaxShardsDefault == b.SplitByLoadMaxShardsDefault
+            && a.MergeByLoadMinUptimeSec == b.MergeByLoadMinUptimeSec
+            && a.MergeByLoadMinLowLoadDurationSec == b.MergeByLoadMinLowLoadDurationSec
+            && a.ForceShardSplitDataSize == b.ForceShardSplitDataSize
+            && a.DisableForceShardSplit == b.DisableForceShardSplit
+            && a.EnableSplitMergeFairScheduling == b.EnableSplitMergeFairScheduling
+            && a.MergeBySizeEnabled == b.MergeBySizeEnabled;
     }
 };
 
@@ -1529,15 +1571,13 @@ public:
         return ExpectedPartitionCount;
     }
 
-    bool TryAddShardToMerge(const TSplitSettings& splitSettings,
-                            const TForceShardSplitSettings& forceShardSplitSettings,
+    bool TryAddShardToMerge(const TSplitMergeSettings& splitSettings,
                             TShardIdx shardIdx, TVector<TShardIdx>& shardsToMerge,
                             THashSet<TTabletId>& partOwners, ui64& totalSize, float& totalLoad,
                             float cpuUsageThreshold, const TTableInfo* mainTableForIndex, TInstant now,
                             TString& reason, bool& mergeByLoad) const;
 
-    bool CheckCanMergePartitions(const TSplitSettings& splitSettings,
-                                 const TForceShardSplitSettings& forceShardSplitSettings,
+    bool CheckCanMergePartitions(const TSplitMergeSettings& splitSettings,
                                  TShardIdx shardIdx, const TTabletId& tabletId, TVector<TShardIdx>& shardsToMerge,
                                  const TTableInfo* mainTableForIndex, TInstant now,
                                  TString& reason, bool& mergeByLoad) const;
@@ -1554,29 +1594,29 @@ public:
      * @return True if the given partition should be split by load
      */
     bool CheckSplitByLoad(
-        const TSplitSettings& splitSettings,
+        const TSplitMergeSettings& splitSettings,
         const TShardIdx& shardIdx,
         ui64 currentCpuUsage,
         const TTableInfo* mainTableForIndex,
         TString& reason
     ) const;
 
-    bool IsSplitBySizeEnabled(const TForceShardSplitSettings& params) const {
+    bool IsSplitBySizeEnabled(const TSplitMergeSettings& splitSettings) const {
         // Respect unspecified SizeToSplit when force shard splits are disabled
-        if (params.DisableForceShardSplit && PartitionConfig().GetPartitioningPolicy().GetSizeToSplit() == 0) {
+        if (splitSettings.DisableForceShardSplit && PartitionConfig().GetPartitioningPolicy().GetSizeToSplit() == 0) {
             return false;
         }
         // Auto split is always enabled, unless table is using external blobs
         return (IsExternalBlobsEnabled == false);
     }
 
-    bool IsMergeBySizeEnabled(const TForceShardSplitSettings& params) const {
+    bool IsMergeBySizeEnabled(const TSplitMergeSettings& splitSettings) const {
         // Global switch: merge by size can be disabled cluster-wide via ICB
-        if (!params.MergeBySizeEnabled) {
+        if (!splitSettings.MergeBySizeEnabled) {
             return false;
         }
         // Auto merge is only enabled when auto split is also enabled
-        if (!IsSplitBySizeEnabled(params)) {
+        if (!IsSplitBySizeEnabled(splitSettings)) {
             return false;
         }
         // We want auto merge enabled when user has explicitly specified the
@@ -1589,7 +1629,7 @@ public:
         // We also want auto merge enabled when table has more shards than the
         // specified maximum number of partitions. This way when something
         // splits by size over the limit we merge some smaller partitions.
-        return Partitions.size() > GetMaxPartitionsCount() && !params.DisableForceShardSplit;
+        return Partitions.size() > GetMaxPartitionsCount() && !splitSettings.DisableForceShardSplit;
     }
 
     NKikimrSchemeOp::TSplitByLoadSettings GetEffectiveSplitByLoadSettings(
@@ -1642,29 +1682,29 @@ public:
         return IsSplitByLoadEnabled(mainTableForIndex);
     }
 
-    ui64 GetShardSizeToSplit(const TForceShardSplitSettings& params) const {
-        if (!IsSplitBySizeEnabled(params)) {
+    ui64 GetShardSizeToSplit(const TSplitMergeSettings& splitSettings) const {
+        if (!IsSplitBySizeEnabled(splitSettings)) {
             return Max<ui64>();
         }
         ui64 threshold = PartitionConfig().GetPartitioningPolicy().GetSizeToSplit();
-        if (params.DisableForceShardSplit) {
+        if (splitSettings.DisableForceShardSplit) {
             if (threshold == 0) {
                 return Max<ui64>();
             }
         } else {
-            if (threshold == 0 || threshold >= params.ForceShardSplitDataSize) {
-                return params.ForceShardSplitDataSize;
+            if (threshold == 0 || threshold >= splitSettings.ForceShardSplitDataSize) {
+                return splitSettings.ForceShardSplitDataSize;
             }
         }
         return threshold;
     }
 
-    ui64 GetSizeToMerge(const TForceShardSplitSettings& params) const {
-        if (!IsMergeBySizeEnabled(params)) {
+    ui64 GetSizeToMerge(const TSplitMergeSettings& splitSettings) const {
+        if (!IsMergeBySizeEnabled(splitSettings)) {
             // Disable auto-merge by default
             return 0;
         } else {
-            return GetShardSizeToSplit(params) / 2;
+            return GetShardSizeToSplit(splitSettings) / 2;
         }
     }
 
@@ -1678,38 +1718,38 @@ public:
         return val == 0 ? 32*1024 : val;
     }
 
-    bool IsForceSplitBySizeShardIdx(TShardIdx shardIdx, const TForceShardSplitSettings& params) const {
-        if (!Stats.PartitionStats.contains(shardIdx) || params.DisableForceShardSplit) {
+    bool IsForceSplitBySizeShardIdx(TShardIdx shardIdx, const TSplitMergeSettings& splitSettings) const {
+        if (!Stats.PartitionStats.contains(shardIdx) || splitSettings.DisableForceShardSplit) {
             return false;
         }
         const auto& stats = Stats.PartitionStats.at(shardIdx);
-        return stats.DataSize >= params.ForceShardSplitDataSize;
+        return stats.DataSize >= splitSettings.ForceShardSplitDataSize;
     }
 
-    bool ShouldSplitBySize(ui64 dataSize, const TForceShardSplitSettings& params, TString& reason) const {
+    bool ShouldSplitBySize(ui64 dataSize, const TSplitMergeSettings& splitSettings, TString& reason) const {
         // Don't split/merge backup tables
         if (IsBackup) {
             return false;
         }
 
-        if (!IsSplitBySizeEnabled(params)) {
+        if (!IsSplitBySizeEnabled(splitSettings)) {
             return false;
         }
         // When shard is over the maximum size we split even when over max partitions
-        if (dataSize >= params.ForceShardSplitDataSize && !params.DisableForceShardSplit) {
+        if (dataSize >= splitSettings.ForceShardSplitDataSize && !splitSettings.DisableForceShardSplit) {
             reason = TStringBuilder() << "force split by size ("
                 << "shardSize: " << dataSize << ", "
-                << "maxShardSize: " << params.ForceShardSplitDataSize << ")";
+                << "maxShardSize: " << splitSettings.ForceShardSplitDataSize << ")";
 
             return true;
         }
         // Otherwise we split when we may add one more partition
-        if (Partitions.size() < GetMaxPartitionsCount() && dataSize >= GetShardSizeToSplit(params)) {
+        if (Partitions.size() < GetMaxPartitionsCount() && dataSize >= GetShardSizeToSplit(splitSettings)) {
             reason = TStringBuilder() << "split by size ("
                 << "shardCount: " << Partitions.size() << ", "
                 << "maxShardCount: " << GetMaxPartitionsCount() << ", "
                 << "shardSize: " << dataSize << ", "
-                << "maxShardSize: " << GetShardSizeToSplit(params) << ")";
+                << "maxShardSize: " << GetShardSizeToSplit(splitSettings) << ")";
 
             return true;
         }
@@ -2698,7 +2738,12 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
 
     void UpdateCounters(IQuotaCounters* counters);
 
-    void ActualizeAlterData(const THashMap<TShardIdx, TShardInfo>& allShards, TInstant now, bool isExternal, IQuotaCounters* counters) {
+    void ActualizeAlterData(
+        const THashMap<TShardIdx, TShardInfo>& allShards,
+        TInstant now,
+        bool isExternal,
+        IQuotaCounters* counters
+    ) {
         Y_ENSURE(AlterData);
 
         AlterData->SetPathsInside(GetPathsInside());
@@ -2724,6 +2769,10 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         AlterData->SmallBlobsQuotaExceeded = SmallBlobsQuotaExceeded;
         AlterData->StorageSpaceExhausted = StorageSpaceExhausted;
         AlterData->SeparateStorageSpaceErrors = SeparateStorageSpaceErrors;
+
+        // Sidecar: carry the live value onto the alter so the wholesale
+        // replace does not lose a concurrent DevUI change.
+        AlterData->DatabaseSettings = DatabaseSettings;
 
         // Update usage and recheck quotas (which may have changed by an alter)
         AlterData->DiskSpaceUsage = DiskSpaceUsage;
@@ -3183,6 +3232,17 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         TablesMetricsLevel = level;
     }
 
+    // Per-database settings. Unset fields inherit the base value: the node-level
+    // ICB control, the config value (cluster-level or database-scoped) or the
+    // compiled-in default.
+    const NKikimrDatabaseSettings::TDatabaseSettings& GetDatabaseSettings() const {
+        return DatabaseSettings;
+    }
+
+    void SetDatabaseSettings(NKikimrDatabaseSettings::TDatabaseSettings&& settings) {
+        DatabaseSettings = std::move(settings);
+    }
+
 private:
     bool InitiatedAsGlobal = false;
     NKikimrSubDomains::TProcessingParams ProcessingParams;
@@ -3232,6 +3292,8 @@ private:
     TMaybeAuditSettings AuditSettings;
 
     ETablesMetricsLevel TablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
+
+    NKikimrDatabaseSettings::TDatabaseSettings DatabaseSettings;
 
     TVector<TTabletId> FilterPrivateTablets(TTabletTypes::EType type, const THashMap<TShardIdx, TShardInfo>& allShards) const {
         TVector<TTabletId> tablets;

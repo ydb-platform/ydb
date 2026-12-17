@@ -216,6 +216,11 @@
                 "ColumnId": 130,
                 "ColumnName": "InitialBootPending",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 131,
+                "ColumnName": "PacedDelete",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -252,7 +257,8 @@
                     127,
                     128,
                     129,
-                    130
+                    130,
+                    131
                 ],
                 "RoomID": 0,
                 "Codec": 0,

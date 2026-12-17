@@ -270,18 +270,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto& newStage = props.StageGraph.AddStage();
         input->Props.StageId = newStage.Id();
 
-        TVector<NYql::NNodes::TCoAtom> columnAtoms;
-        THashSet<TString> fetchedNames;
-        for (const auto id : lookup->GetColumns()) {
-            const auto column = props.InfoUnitRegistry.Get(id).GetColumnName();
-            if (fetchedNames.insert(column).second) {
-                columnAtoms.push_back(NYql::NNodes::Build<NYql::NNodes::TCoAtom>(exprCtx, lookup->Pos).Value(column).Done());
-            }
-        }
-        auto columnsNode = NYql::NNodes::Build<NYql::NNodes::TCoAtomList>(exprCtx, lookup->Pos).Add(columnAtoms).Done().Ptr();
-
         TKqpStreamLookupSettings settings;
-        NYql::TExprNode::TPtr inputTypeNode;
         if (lookup->IsJoin()) {
             settings.Strategy = lookup->JoinKind == "LeftSemi" ? EStreamLookupStrategyType::LookupSemiJoinRows : EStreamLookupStrategyType::LookupJoinRows;
             // For point prefix lookup we allow null keys with it size.
@@ -289,20 +278,10 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             settings.AllowNullKeysPrefixSize = prefixSize + (lookup->AllowNullKeys ? lookup->LookupKeys.Items().size() : 0);
         } else {
             settings.Strategy = EStreamLookupStrategyType::LookupRows;
-
-            TVector<const NYql::TItemExprType*> keyItems;
-            for (const auto& [key, column] : lookup->LookupKeys.Items()) {
-                const auto* keyType = lookup->GetInput()->GetIUType(key, exprCtx);
-                Y_ENSURE(keyType, "Lookup key type is not available");
-                keyItems.push_back(exprCtx.MakeType<NYql::TItemExprType>(column, keyType));
-            }
-            const auto* keyStructType = exprCtx.MakeType<NYql::TStructExprType>(keyItems);
-            const auto* keyListType = exprCtx.MakeType<NYql::TListExprType>(keyStructType);
-            inputTypeNode = NYql::ExpandType(lookup->Pos, *keyListType, exprCtx);
         }
         auto settingsNode = settings.BuildNode(exprCtx, lookup->Pos).Ptr();
 
-        auto connection = MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, columnsNode, inputTypeNode, settingsNode);
+        auto connection = MakeIntrusive<TStreamLookupConnection>(output, lookup->Table, settingsNode);
         connection->MaterializeKeys = lookup->Strategy == ELookupStrategy::LookupRowsWithMaterializedKeys;
         props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*lookup->GetInput()), newStage, std::move(connection)));
         YQL_CLOG(TRACE, CoreDq) << "Assign stages table lookup";

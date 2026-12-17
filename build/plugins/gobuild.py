@@ -285,12 +285,18 @@ def _GO_PROCESS_SRCS(unit: ymake.Unit):
 
     # We have cleaned up the list of files from _GO_SRCS_VALUE var and we have to update
     # the value since it is used in module command line
-    unit.set(['_GO_SRCS_VALUE', ' '.join(itertools.chain(go_files, asm_files, syso_files))])
+    # Preprocessed assembly is compiled by onsrc below, but vet also needs its
+    # original path: the resulting .S.o does not identify an assembly source.
+    unit.set(['_GO_SRCS_VALUE', ' '.join(itertools.chain(go_files, asm_files, syso_files, s_files))])
 
     # Add go vet check
     if unit.enabled('_GO_VET_ADD_CHECK') and need_lint(unit_path):
         vet_report_file_name = os.path.join(unit_path, '{}{}'.format(unit.filename(), unit.get('GO_VET_REPORT_EXT')))
         unit.onadd_check(["govet", '$(BUILD_ROOT)/' + tobuilddir(vet_report_file_name)[3:]])
+
+    # No lint config scope or migration entry matches vendor/contrib packages and their vet report is never checked
+    if not need_lint(unit_path):
+        unit.set(['_GO_VET_LINT_CONFIGS', ''])
 
     for f in ev_files:
         ev_proto_file = '{}.proto'.format(f)

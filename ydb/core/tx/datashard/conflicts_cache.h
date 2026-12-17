@@ -1,6 +1,8 @@
 #pragma once
 #include "datashard_active_transaction.h"
 
+#include <ydb/core/tablet_flat/tablet_flat_executor.h>
+
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/containers/absl/flat_hash_set.h>
 #include <variant>
@@ -109,7 +111,19 @@ public:
 
     using TPendingWrites = std::vector<TPendingWrite>;
 
-    class TTxFindWriteConflicts;
+    class TTxFindWriteConflicts
+        : public NTabletFlatExecutor::TTransactionBase<TDataShard>
+    {
+    public:
+        TTxFindWriteConflicts(TDataShard* self, ui64 txId);
+
+        TTxType GetTxType() const override;
+        bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
+        void Complete(const TActorContext& ctx) override;
+
+    private:
+        const ui64 TxId;
+    };
 
 public:
     TConflictsCache(TDataShard* self)

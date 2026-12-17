@@ -110,6 +110,7 @@ public:
 
     TStringBuf ParseString32();
     TStringBuf ParseStringVar();
+    TStringBuf ParseUtf8Var();
     TStringBuf ParseYson32();
 
     TStringBuf ParseStringFixed(i64 size);
@@ -184,6 +185,7 @@ public:
 
     TStringBuf ParseString32();
     TStringBuf ParseStringVar();
+    TStringBuf ParseUtf8Var();
     TStringBuf ParseYson32();
 
     TStringBuf ParseStringFixed(i64 size);
@@ -243,6 +245,7 @@ public:
 
     void WriteString32(TStringBuf value);
     void WriteStringVar(TStringBuf value);
+    void WriteUtf8Var(TStringBuf value);
     void WriteYson32(TStringBuf value);
 
     void WriteStringFixed(TStringBuf value);
@@ -310,6 +313,7 @@ public:
 
     void WriteString32(TStringBuf value);
     void WriteStringVar(TStringBuf value);
+    void WriteUtf8Var(TStringBuf value);
     void WriteYson32(TStringBuf value);
 
     void WriteStringFixed(TStringBuf value);

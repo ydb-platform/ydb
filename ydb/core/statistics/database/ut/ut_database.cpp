@@ -9,8 +9,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <util/string/escape.h>
 
-#include <thread>
-
 namespace NKikimr::NStat {
 
 Y_UNIT_TEST_SUITE(StatisticsSaveLoad) {
@@ -19,6 +17,7 @@ Y_UNIT_TEST_SUITE(StatisticsSaveLoad) {
             auto* tableService = settings.AppConfig->MutableTableServiceConfig();
             tableService->SetEnableNewRBO(EnableNewRbo);
             tableService->SetEnableFallbackToYqlOptimizer(false);
+            tableService->SetEnableFallbackOnDML(false);
         });
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");
@@ -105,10 +104,83 @@ Y_UNIT_TEST_SUITE(StatisticsSaveLoad) {
         UNIT_ASSERT_VALUES_EQUAL(*read(false)->Get()->Data, "full");
         UNIT_ASSERT_VALUES_EQUAL(*read(false, EStatType::SIMPLE_COLUMN)->Get()->Data, "another-type");
 
+        TStatisticsItem omitted(1, type, {});
+        omitted.ColumnTags = columns;
+        omitted.Sampling = result->Get()->Sampling;
+        TStatisticsItem replacement(1, EStatType::SIMPLE_COLUMN, "replacement");
+        replacement.ColumnTags = columns;
+        TBlockEvents<NKqp::TEvKqp::TEvQueryRequest> clearCommit(runtime, [](const auto& ev) {
+            return ev->Get()->GetQuery().Contains("NULL AS sampled_data");
+        });
+        runtime.Register(CreateSaveStatisticsQuery(sender, "/Root/Database", pathId,
+            {std::move(omitted), std::move(replacement)}));
+        runtime.WaitFor("omitted sample commit", [&] { return !clearCommit.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(*read(true)->Get()->Data, "mixed-sample");
+        clearCommit.Stop().Unblock();
+        const auto clearSave = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvSaveStatisticsQueryResponse>(sender);
+        UNIT_ASSERT_C(clearSave->Get()->Success, clearSave->Get()->Issues.ToString());
+        result = read(true);
+        UNIT_ASSERT(result->Get()->Success && !result->Get()->Sampling);
+        UNIT_ASSERT_VALUES_EQUAL(*result->Get()->Data, "full");
+        UNIT_ASSERT_VALUES_EQUAL(*read(false, EStatType::SIMPLE_COLUMN)->Get()->Data, "replacement");
+
         save("new-full", false);
         result = read(true);
         UNIT_ASSERT(result->Get()->Success && !result->Get()->Sampling);
         UNIT_ASSERT_VALUES_EQUAL(*result->Get()->Data, "new-full");
+    }
+
+    Y_UNIT_TEST(OlderTraversalCannotOverwriteOrDeleteNewStatistics) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Register(CreateStatisticsTableCreator(
+            std::make_unique<TEvStatistics::TEvStatTableCreationResponse>(), "/Root/Database"),
+            0, 0, TMailboxType::Simple, 0, sender);
+        runtime.GrabEdgeEventRethrow<TEvStatistics::TEvStatTableCreationResponse>(sender);
+
+        const TPathId path(1, 1);
+        const auto type = EStatType::SIMPLE_COLUMN;
+        auto write = [&](ui64 attempt, TString data) {
+            runtime.Register(CreateSaveStatisticsQuery(sender, "/Root/Database", path,
+                {TStatisticsItem(1, type, std::move(data))}, attempt));
+        };
+        auto awaitWrite = [&] {
+            const auto response = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvSaveStatisticsQueryResponse>(sender);
+            UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToString());
+        };
+        auto erase = [&](ui64 attempt) {
+            runtime.Register(CreateDeleteStatisticsQuery(sender, "/Root/Database", path, attempt));
+            const auto response = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvDeleteStatisticsQueryResponse>(sender);
+            UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToString());
+        };
+        auto read = [&] {
+            runtime.RunCall([&] {
+                DispatchLoadStatisticsQuery(sender, 0, "/Root/Database", path, type, TColumnTags(1u));
+                return 0;
+            });
+            return runtime.GrabEdgeEventRethrow<TEvStatistics::TEvLoadStatisticsQueryResponse>(sender);
+        };
+
+        // Suspend the older transaction after it reads the fence and before it writes.
+        TBlockEvents<NKqp::TEvKqp::TEvQueryRequest> hold(runtime, [](const auto& ev) {
+            return ev->Get()->GetQuery().Contains("DECLARE $attempt AS String");
+        });
+        write(1, "old");
+        runtime.WaitFor("old statistics write", [&] { return !hold.empty(); });
+        hold.Stop();
+        write(2, "new");
+        awaitWrite();
+        hold.Unblock();
+        awaitWrite();
+        erase(1);
+        UNIT_ASSERT_VALUES_EQUAL(read()->Get()->Data.value(), "new");
+
+        erase(3);
+        write(2, "late");
+        awaitWrite();
+        UNIT_ASSERT(!read()->Get()->Data);
     }
 
     Y_UNIT_TEST(MalformedSampleFallsBackToFullStatistics) {
@@ -310,30 +382,26 @@ Y_UNIT_TEST_SUITE(StatisticsSaveLoad) {
 
     Y_UNIT_TEST(ForbidAccess) {
         TTestEnv env(1, 1);
-        auto& runtime = *env.GetServer().GetRuntime();
 
         CreateDatabase(env, "Database", 1, true);
         PrepareUniformTable(env, "Database", "Table");
 
-        NYdb::EStatus status;
-        auto test = [&] () {
+        const auto status = env.RunInThreadPool([&] {
             auto driverConfig = NYdb::TDriverConfig()
                 .SetEndpoint(env.GetEndpoint())
                 .SetDatabase("/Root")
                 .SetAuthToken("user@builtin");
             auto driver = NYdb::TDriver(driverConfig);
             auto db = NYdb::NTable::TTableClient(driver);
-            auto session = db.CreateSession().GetValueSync().GetSession();
+            auto sessionResult = db.CreateSession().GetValueSync();
+            UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+            auto session = sessionResult.GetSession();
 
             auto result = session.ExecuteDataQuery(R"(
                 SELECT * FROM `/Root/Database/.metadata/statistics_v2`;
             )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-            status = result.GetStatus();
-        };
-        std::thread testThread(test);
-
-        runtime.SimulateSleep(TDuration::Seconds(1));
-        testThread.join();
+            return result.GetStatus();
+        });
 
         UNIT_ASSERT_VALUES_EQUAL(status, NYdb::EStatus::SCHEME_ERROR);
     }

@@ -8,8 +8,14 @@ namespace NKikimr {
 namespace NTable {
 
     struct TPageCollectionComponents {
-        // fully identified by this LargeGlobId
-        NPageCollection::TLargeGlobId LargeGlobId;
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(bool outer) const {
+            if (outer) {
+                return MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(Id, TSharedData(RawMeta));
+            }
+            return MakeIntrusiveConst<NPageCollection::TPageCollection>(Id, TSharedData(RawMeta));
+        }
+
+        NPageCollection::TPageCollectionId Id;
         // raw serialized meta blob (parsed by StageParseMeta)
         TSharedData RawMeta;
         // Optional pre-populated pages (compaction path only)
@@ -18,6 +24,15 @@ namespace NTable {
     };
 
     struct TPartComponents {
+        static TVector<TPageCollectionComponents> MakePageCollections(TConstArrayRef<NPageCollection::TPageCollectionId> ids)
+        {
+            TVector<TPageCollectionComponents> components(ids.size());
+            for (size_t slot = 0; slot < ids.size(); ++slot) {
+                components[slot].Id = ids[slot];
+            }
+            return components;
+        }
+
         explicit operator bool() const
         {
             return bool(PageCollectionComponents);

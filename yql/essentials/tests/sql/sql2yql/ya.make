@@ -31,9 +31,11 @@ ENDIF()
         contrib/libs/protobuf/python
     )
     DATA(
+        arcadia/yql/essentials/data/language/features.json
+        arcadia/yql/essentials/data/language/langver.json
         arcadia/yql/essentials/tests/sql/suites
-        arcadia/yql/essentials/cfg/tests
     )
+    INCLUDE(${ARCADIA_ROOT}/yql/essentials/cfg/configs.inc)
     PEERDIR(
         yql/essentials/tests/common/test_framework
         library/python/testing/swag/lib

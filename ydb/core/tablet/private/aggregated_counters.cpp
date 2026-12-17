@@ -32,9 +32,11 @@ using THistogramVector = TVector<THolder<THistogramCounter>>;
 
 TAggregatedSimpleCounters::TAggregatedSimpleCounters(
     ::NMonitoring::TDynamicCounterPtr counterGroup,
-    ::NMonitoring::TCountableBase::EVisibility visibility)
+    ::NMonitoring::TCountableBase::EVisibility visibility,
+    bool memOnly)
     : CounterGroup(counterGroup)
     , Visibility(visibility)
+    , MemOnly(memOnly)
 {}
 
 void TAggregatedSimpleCounters::Reserve(size_t hint) {
@@ -53,7 +55,7 @@ void TAggregatedSimpleCounters::AddSimpleCounter(
     TString sumName = Sprintf("SUM(%s)", name);
 
     auto fnAddCounter = [this](const char* name, TCountersVector& container) {
-        auto counter = CounterGroup->GetCounter(name, false, Visibility);
+        auto counter = CounterGroup->GetCounter(name, false, Visibility, MemOnly);
         container.push_back(counter);
     };
     fnAddCounter(maxName.data(), MaxSimpleCounters);
@@ -88,7 +90,7 @@ void TAggregatedSimpleCounters::SetMax(ui32 counterIndex, ui64 value) {
 }
 
 void TAggregatedSimpleCounters::SetValues(
-    ui64 tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType)
+    const TTabletKey& tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType)
 {
     size_t count = ChangedCounters.size();
     Y_ABORT_UNLESS(count <= values.size(),
@@ -115,7 +117,7 @@ void TAggregatedSimpleCounters::SetValues(
     }
 }
 
-void TAggregatedSimpleCounters::ForgetTablet(ui64 tabletId) {
+void TAggregatedSimpleCounters::ForgetTablet(const TTabletKey& tabletId) {
     if (CountersByTabletId.erase(tabletId) != 0) {
         size_t count = ChangedCounters.size();
         for (size_t i = 0; i < count; ++i) {
@@ -178,7 +180,7 @@ bool TAggregatedSimpleCounters::Find(const TString& name, TVector<TTabletCounter
             Y_ABORT_UNLESS(i < values.size(), "inconsistent counter values, %u >= %lu", i, values.size());
             results.push_back({
                 .Name = CounterNames[i],
-                .TabletId = tabletId,
+                .TabletId = tabletId.first,
                 .Value = values[i],
             });
         }
@@ -195,9 +197,11 @@ bool TAggregatedSimpleCounters::Find(const TString& name, TVector<TTabletCounter
 
 TAggregatedCumulativeCounters::TAggregatedCumulativeCounters(
     ::NMonitoring::TDynamicCounterPtr counterGroup,
-    ::NMonitoring::TCountableBase::EVisibility visibility)
+    ::NMonitoring::TCountableBase::EVisibility visibility,
+    bool memOnly)
     : CounterGroup(counterGroup)
     , Visibility(visibility)
+    , MemOnly(memOnly)
 {}
 
 void TAggregatedCumulativeCounters::Reserve(size_t hint) {
@@ -214,7 +218,7 @@ void TAggregatedCumulativeCounters::AddCumulativeCounter(
     TString maxName = Sprintf("MAX(%s)", name);
 
     auto fnAddCounter = [this](const char* name, TCountersVector& container) {
-        auto counter = CounterGroup->GetCounter(name, false, Visibility);
+        auto counter = CounterGroup->GetCounter(name, false, Visibility, MemOnly);
         container.push_back(counter);
     };
     fnAddCounter(maxName.data(), MaxCumulativeCounters);
@@ -236,7 +240,7 @@ void TAggregatedCumulativeCounters::SetMax(ui32 counterIndex, ui64 value) {
 }
 
 void TAggregatedCumulativeCounters::SetValues(
-    ui64 tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType)
+    const TTabletKey& tabletId, const TVector<ui64>& values, NKikimrTabletBase::TTabletTypes::EType tabletType)
 {
     size_t count = ChangedCounters.size();
     Y_ABORT_UNLESS(count <= values.size(),
@@ -263,7 +267,7 @@ void TAggregatedCumulativeCounters::SetValues(
     }
 }
 
-void TAggregatedCumulativeCounters::ForgetTablet(ui64 tabletId) {
+void TAggregatedCumulativeCounters::ForgetTablet(const TTabletKey& tabletId) {
     if (CountersByTabletId.erase(tabletId) != 0) {
         size_t count = ChangedCounters.size();
         for (size_t i = 0; i < count; ++i) {
@@ -322,7 +326,7 @@ bool TAggregatedCumulativeCounters::Find(const TString& name, TVector<TTabletCou
             Y_ABORT_UNLESS(i < values.size(), "inconsistent counter values, %u >= %lu", i, values.size());
             results.push_back({
                 .Name = CounterNames[i],
-                .TabletId = tabletId,
+                .TabletId = tabletId.first,
                 .Value = values[i],
             });
         }
@@ -339,9 +343,11 @@ bool TAggregatedCumulativeCounters::Find(const TString& name, TVector<TTabletCou
 
 TAggregatedHistogramCounters::TAggregatedHistogramCounters(
     ::NMonitoring::TDynamicCounterPtr counterGroup,
-    ::NMonitoring::TCountableBase::EVisibility visibility)
+    ::NMonitoring::TCountableBase::EVisibility visibility,
+    bool memOnly)
     : CounterGroup(counterGroup)
     , Visibility(visibility)
+    , MemOnly(memOnly)
 {}
 
 void TAggregatedHistogramCounters::Reserve(size_t hint) {
@@ -374,7 +380,7 @@ bool TAggregatedHistogramCounters::AddCounter(
     }
 
     auto histogram = CounterGroup->GetHistogram(
-        name, NMonitoring::ExplicitHistogram(bucketBounds), isDerivative, Visibility);
+        name, NMonitoring::ExplicitHistogram(bucketBounds), isDerivative, Visibility, MemOnly);
 
     if (histogramAggregate) {
         // either simple or cumulative aggregate will handle this histogram,
@@ -398,7 +404,7 @@ bool TAggregatedHistogramCounters::AddCounter(
 }
 
 void TAggregatedHistogramCounters::SetValue(
-    ui64 tabletId,
+    const TTabletKey& tabletId,
     ui32 counterIndex,
     const NKikimr::TTabletPercentileCounter& percentileCounter,
     const char* name,
@@ -454,7 +460,7 @@ void TAggregatedHistogramCounters::SetValue(
     }
 }
 
-void TAggregatedHistogramCounters::ForgetTablet(ui64 tabletId) {
+void TAggregatedHistogramCounters::ForgetTablet(const TTabletKey& tabletId) {
     for (auto idx : xrange(CountersByTabletId.size())) {
         auto &tabletToCounters = CountersByTabletId[idx];
         auto it = tabletToCounters.find(tabletId);

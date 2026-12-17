@@ -32,7 +32,7 @@ template<typename T, typename IS>
 class TDqYtReadWrapperBase : public TStatefulWideFlowCodegeneratorNode<TDqYtReadWrapperBase<T, IS>> {
 using TBaseComputation =  TStatefulWideFlowCodegeneratorNode<TDqYtReadWrapperBase<T, IS>>;
 public:
-    TDqYtReadWrapperBase(const TComputationNodeFactoryContext& ctx, const TString& clusterName,
+    TDqYtReadWrapperBase(const TComputationNodeFactoryContext& ctx, const TString& clusterUrl,
         const TString& token, const NYT::TNode& inputSpec, const NYT::TNode& samplingSpec,
         const TVector<ui32>& inputGroups,
         TType* itemType, const TVector<TString>& tableNames, TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>&& tables,
@@ -41,7 +41,7 @@ public:
         : TBaseComputation(ctx.Mutables, this, EValueRepresentation::Boxed, EValueRepresentation::Boxed)
         , Width(AS_TYPE(TStructType, itemType)->GetMembersCount())
         , CodecCtx(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory)
-        , ClusterName(clusterName)
+        , ClusterUrl(clusterUrl)
         , Token(token)
         , SamplingSpec(samplingSpec)
         , Tables(std::move(tables))
@@ -246,7 +246,7 @@ public:
     NCommon::TCodecContext CodecCtx;
     TMkqlIOSpecs Specs;
 
-    TString ClusterName;
+    TString ClusterUrl;
     TString Token;
     NYT::TNode SamplingSpec;
     TVector<std::pair<NYT::TRichYPath, NYT::TFormat>> Tables;

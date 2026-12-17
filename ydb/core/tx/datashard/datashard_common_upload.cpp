@@ -6,6 +6,28 @@
 
 namespace NKikimr::NDataShard {
 
+TString CheckUploadKeySizeLimit(TConstArrayRef<TCell> keys) {
+    ui64 keyBytes = 0;
+    for (const auto& key : keys) {
+        keyBytes += key.Size();
+    }
+    if (keyBytes > NLimits::MaxWriteKeySize) {
+        return TStringBuilder() << "Row key size of " << keyBytes
+            << " bytes is larger than the allowed threshold " << NLimits::MaxWriteKeySize;
+    }
+    return {};
+}
+
+TString CheckUploadValueSizeLimit(TConstArrayRef<TCell> values) {
+    for (const auto& value : values) {
+        if (value.Size() > NLimits::MaxWriteValueSize) {
+            return TStringBuilder() << "Row cell size of " << value.Size()
+                << " bytes is larger than the allowed threshold " << NLimits::MaxWriteValueSize;
+        }
+    }
+    return {};
+}
+
 template <typename TEvRequest, typename TEvResponse>
 TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest::TPtr& ev, bool breakLocks, bool collectChanges)
     : Ev(ev)
@@ -17,10 +39,16 @@ TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest:
 template <typename TEvRequest, typename TEvResponse>
 bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTransactionContext& txc,
         const TRowVersion& mvccVersion, ui64 globalTxId,
-        absl::flat_hash_set<ui64>* volatileReadDependencies)
+        absl::flat_hash_set<ui64>* volatileReadDependencies,
+        std::optional<TIndexBuildUploadTarget> indexBuildUploadTarget)
 {
     const auto& record = Ev->Get()->Record;
     Result = MakeHolder<TEvResponse>(self->TabletID());
+
+    if (self->IsUserTableWriteBlocked()) {
+        SetError(NKikimrTxDataShard::TError::WRONG_SHARD_STATE, "Database or table is frozen for writes");
+        return true;
+    }
 
     TInstant deadline = TInstant::MilliSeconds(record.GetCancelDeadlineMs());
     if (deadline && deadline < AppData()->TimeProvider->Now()) {
@@ -40,6 +68,36 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const TUserTable& tableInfo = *self->GetUserTables().at(tableId); /// ... find
     Y_ENSURE(tableInfo.LocalTid == localTableId);
     Y_ENSURE(tableInfo.ShadowTid == shadowTableId);
+
+    const auto* rows = &record.GetRows();
+    ui64 newUploadGeneration = 0;
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        const auto* fence = record.HasIndexBuildUploadFence() ? &record.GetIndexBuildUploadFence() : nullptr;
+        if (record.HasFencedRows()) {
+            const auto& fenced = record.GetFencedRows();
+            if (fence || !rows->empty() || !fenced.GetFence().GetGeneration() ||
+                    !fenced.GetFence().HasTargetTableId() ||
+                    TPathId::FromProto(fenced.GetFence().GetTargetTableId()) != fullTableId.PathId) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid fenced index build upload");
+                return true;
+            }
+            fence = &fenced.GetFence();
+            rows = &fenced.GetRows();
+        }
+        if (fence) {
+            using TSchema = TDataShard::Schema;
+            NIceDb::TNiceDb db(txc.DB);
+            ui64 uploadGeneration = 0;
+            if (!self->SysGetUi64(db, TSchema::Sys_IndexBuildUploadGeneration, uploadGeneration)) {
+                return false;
+            }
+            if (fence->GetSchemeShardId() != self->GetCurrentSchemeShardId() || fence->GetGeneration() < uploadGeneration) {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Stale index build upload");
+                return true;
+            }
+            newUploadGeneration = fence->GetGeneration() > uploadGeneration ? fence->GetGeneration() : 0;
+        }
+    }
 
     // Check schemas
     if (record.GetRowScheme().KeyColumnIdsSize() != tableInfo.KeyColumnIds.size()) {
@@ -69,7 +127,41 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     const bool upsertIfExists = record.GetUpsertIfExists();
     const bool writeToTableShadow = record.GetWriteToTableShadow();
+    const bool fillIfUnset = record.HasFillIfUnset();
+
+    if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
+        || record.GetRowScheme().ValueColumnIdsSize() != 1)) {
+        SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
+        return true;
+    }
+
+    if (fillIfUnset) {
+        const auto& target = record.GetFillIfUnset();
+        const ui32 columnId = target.GetColumnId();
+        const ui64 buildIndexId = target.GetBuildIndexId();
+        const auto* column = tableInfo.Columns.FindPtr(columnId);
+        if (!columnId || record.GetRowScheme().GetValueColumnIds(0) != columnId
+            || !column || !column->MatchesActiveBuild(buildIndexId))
+        {
+            SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for this column");
+            return true;
+        }
+    }
+
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
+
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        if (record.HasFencedRows()) {
+            // A legacy replacement may write without advancing the stored fence.
+            // Require a fresh owner lookup if the table changed while checking it
+            // or while this upload was waiting on other operations.
+            if (!indexBuildUploadTarget || indexBuildUploadTarget->TableId != writeTableId
+                    || indexBuildUploadTarget->Head != txc.DB.Head(writeTableId)) {
+                SetError(NKikimrTxDataShard::TError::WRONG_SHARD_STATE, "Index upload target changed during fence validation");
+                return true;
+            }
+        }
+    }
 
     const bool breakWriteConflicts = BreakLocks && (
         self->SysLocksTable().HasWriteLocks(fullTableId) ||
@@ -93,6 +185,9 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             return true;
         }
         valueCols.emplace_back(colId, col->Type);
+        if (fillIfUnset) {
+            tagsForSelect.push_back(colId);
+        }
     }
 
     TVector<TRawTypeValue> key;
@@ -103,12 +198,13 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     bool pageFault = false;
     bool commitAdded = false;
-    NTable::TRowState rowState;
+    using EBlobPayloads = NTable::TRowState::EBlobPayloads;
+    NTable::TRowState rowState(tagsForSelect.size(), fillIfUnset ? EBlobPayloads::Skip : EBlobPayloads::Load);
 
     absl::flat_hash_set<ui64> volatileDependencies;
 
     ui64 bytes = 0;
-    for (const auto& r : record.GetRows()) {
+    for (const auto& r : *rows) {
         // TODO: use safe parsing!
         keyCells.Parse(r.GetKeyColumns());
         valueCells.Parse(r.GetValueColumns());
@@ -124,25 +220,20 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             return true;
         }
 
+        if (auto error = CheckUploadKeySizeLimit(keyCells.GetCells())) {
+            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, error);
+            return true;
+        }
+
         key.clear();
         size_t ki = 0;
-        ui64 keyBytes = 0;
         for (const auto& kt : tableInfo.KeyColumnTypes) {
             const TCell& c = keyCells.GetCells()[ki];
-            keyBytes += c.Size();
             key.emplace_back(TRawTypeValue(c.AsRef(), kt.GetTypeId()));
             ++ki;
         }
 
-        if (keyBytes > NLimits::MaxWriteKeySize) {
-            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
-                     Sprintf("Row key size of %" PRISZT " bytes is larger than the allowed threshold %" PRIu64,
-                             keyBytes, NLimits::MaxWriteKeySize));
-            return true;
-        }
-
         if (upsertIfExists) {
-            rowState.Init(tagsForSelect.size());
             auto ready = userDb.SelectRow(fullTableId, key, tagsForSelect, rowState);
             if (ready == NTable::EReady::Page) {
                 pageFault = true;
@@ -156,18 +247,20 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
+            if (fillIfUnset && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
+                // An explicit NULL counts as a value already written.
+                continue;
+            }
+        }
+
+        if (auto error = CheckUploadValueSizeLimit(valueCells.GetCells())) {
+            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, error);
+            return true;
         }
 
         value.clear();
         size_t vi = 0;
         for (const auto& vt : valueCols) {
-            if (valueCells.GetCells()[vi].Size() > NLimits::MaxWriteValueSize) {
-                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
-                         Sprintf("Row cell size of %" PRISZT " bytes is larger than the allowed threshold %" PRIu64,
-                                 valueCells.GetBuffer().size(), NLimits::MaxWriteValueSize));
-                return true;
-            }
-
             value.emplace_back(NTable::TUpdateOp(vt.first, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), vt.second.GetTypeId())));
             ++vi;
         }
@@ -220,6 +313,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 throw TNeedGlobalTxId();
             }
             txc.DB.UpdateTx(writeTableId, NTable::ERowOp::Upsert, key, value, globalTxId);
+            self->UpdateHnswIndex(writeTableId, NTable::ERowOp::Upsert, keyCells.GetCells(), value, txc.DB, mvccVersion, globalTxId);
             self->GetConflictsCache().GetTableCache(writeTableId).AddUncommittedWrite(keyCells.GetCells(), globalTxId, txc.DB);
             if (!commitAdded) {
                 // Make sure we see our own changes on further iterations
@@ -228,6 +322,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
             }
         } else {
             txc.DB.Update(writeTableId, NTable::ERowOp::Upsert, key, value, mvccVersion);
+            self->UpdateHnswIndex(writeTableId, NTable::ERowOp::Upsert, keyCells.GetCells(), value, txc.DB, mvccVersion);
             self->GetConflictsCache().GetTableCache(writeTableId).RemoveUncommittedWrites(keyCells.GetCells(), txc.DB);
         }
     }
@@ -261,7 +356,21 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         // Note: transaction is already committed, no additional waiting needed
     }
 
-    self->IncCounter(COUNTER_UPLOAD_ROWS, record.GetRows().size());
+    if (newUploadGeneration) {
+        // The replacement uploads the same border rows before moving on to catch-up.
+        // Publish its generation atomically with the writes on each destination.
+        using TSchema = TDataShard::Schema;
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<TSchema::Sys>().Key(TSchema::Sys_IndexBuildUploadGeneration).Update<TSchema::Sys::Uint64>(newUploadGeneration);
+    }
+
+    if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
+        if (record.HasFencedRows()) {
+            Result->Record.SetFencedRowsApplied(true);
+        }
+    }
+
+    self->IncCounter(COUNTER_UPLOAD_ROWS, rows->size());
     self->IncCounter(COUNTER_UPLOAD_ROWS_BYTES, bytes);
 
     tableInfo.Stats.UpdateTime = TAppData::TimeProvider->Now();

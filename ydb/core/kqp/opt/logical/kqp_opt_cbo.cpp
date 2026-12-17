@@ -305,6 +305,17 @@ double TKqpProviderContext::ComputeJoinCost(
     }
 }
 
+double TKqpProviderContext::ComputeTotalJoinCost(
+    const TOptimizerStatistics& leftStats,
+    const TOptimizerStatistics& rightStats,
+    double outputRows,
+    double outputByteSize,
+    EJoinAlgoType joinAlgo
+) const {
+    return ComputeJoinCost(leftStats, rightStats, outputRows, outputByteSize, joinAlgo)
+        + leftStats.Cost + CONSTS_RIGHT_SIDE_COST_MULT * rightStats.Cost;
+}
+
 TOptimizerStatistics TKqpProviderContext::ComputeJoinStatsV1(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
@@ -496,12 +507,16 @@ std::pair<TMaybe<double>, TMaybe<double>> GetJoinKeyUniqueVals(
         auto lhsIt = leftData.find(lhs);
         auto rhsIt = rightData.find(rhs);
 
-        if (lhsIt != leftData.end() && lhsIt->second.NumUniqueVals) {
-            lhsUniqueVals = lhsIt->second.NumUniqueVals.value();
+        if (lhsIt != leftData.end()) {
+            if (const auto ndv = lhsIt->second.GetDistinctCount()) {
+                lhsUniqueVals = *ndv;
+            }
         }
 
-        if (rhsIt != rightData.end() && rhsIt->second.NumUniqueVals) {
-            rhsUniqueVals = rhsIt->second.NumUniqueVals.value();
+        if (rhsIt != rightData.end()) {
+            if (const auto ndv = rhsIt->second.GetDistinctCount()) {
+                rhsUniqueVals = *ndv;
+            }
         }
     }
 
@@ -692,10 +707,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
         newCard = maybeHint->ApplyHint(newCard);
     }
 
-    double currentCost = ComputeJoinCost(leftStats, rightStats, newCard, newByteSize, joinAlgo);
-
-    // cost model is dominated by inputs (i.e. not output size). Also, double counting costs.
-    double cost = currentCost + leftStats.Cost + CONSTS_RIGHT_SIDE_COST_MULT * rightStats.Cost;
+    double cost = ComputeTotalJoinCost(leftStats, rightStats, newCard, newByteSize, joinAlgo);
 
     if (isCrossJoin) {
         /* in case of cross join we broadcast the right part to the left */

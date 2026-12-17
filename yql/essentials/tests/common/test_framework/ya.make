@@ -21,15 +21,16 @@ PEERDIR(
     contrib/python/six
     contrib/python/urllib3
     library/python/cyson
-    library/python/resource
+    library/python/func
     library/python/port_manager
     yql/essentials/core/file_storage/proto
     yql/essentials/providers/common/proto
 )
 
-RESOURCE(
-    yql/essentials/data/language/features.json yql/essentials/data/language/features.json
-    yql/essentials/data/language/langver.json yql/essentials/data/language/langver.json
+PEERDIR_FROM_POLICY(
+    ALLOW
+    logos/libs/testy/yql_lite
+    logos/projects/ads/mldwh/querygen
 )
 
 END()

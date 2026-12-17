@@ -104,6 +104,10 @@ private:
     }
 
     bool DoValidate() override {
+        if (!AppData()->FeatureFlags.GetEnableClientModifications()) {
+            MakeError(MutableErrorDesc(), NErrors::ACCESS_DENIED, "Client data writes are disabled");
+            return false;
+        }
         const size_t maxMessageSize = Min(TLimits::MaxMessageSize, QueueAttributes_->MaximumMessageSize);
         if (IsBatch_) {
             size_t size  = 0;
@@ -262,9 +266,11 @@ private:
             if (!deduplicationId.empty()) {
                 message.MessageDeduplicationId = std::move(deduplicationId);
             }
-            message.MessageGroupId = std::move(currentRequest->GetMessageGroupId());
+            if (currentRequest->HasMessageGroupId()) {
+                message.MessageGroupId = std::move(currentRequest->GetMessageGroupId());
+            }
 
-           {
+            {
                 Ydb::Ymq::V1::SendMessageBatchRequestEntry entry;
                 for (const auto& attr : currentRequest->GetMessageAttributes()) {
                     Ydb::Ymq::V1::MessageAttribute dstAttribute;

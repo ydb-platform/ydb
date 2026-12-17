@@ -551,7 +551,7 @@ void TProducer::TEventsWorker::HandleSessionClosedEvent(TSessionClosedEvent&& ev
         partitionIt->second.Locked_ = true;
     }
 
-    if (event.GetStatus() == EStatus::OVERLOADED) {
+    if (IsInactivePartitionError(event.GetStatus(), event.GetIssues())) {
         Producer->HandleAutoPartitioning(partition);
         return;
     }
@@ -961,7 +961,6 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
         .ProducerId(producerId)
         .MessageGroupId(producerId)
         .MaxMemoryUsage(std::numeric_limits<std::uint64_t>::max())
-        .RetryPolicy(Producer->RetryPolicy)
         .EventHandlers(TWriteSessionSettings::TEventHandlers()
         .ReadyToAcceptHandler({})
         .AcksHandler({})
@@ -972,7 +971,7 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
         alteredSettings.PartitionId(partitionId);
     }
     auto writeSession = std::make_shared<TWriteSessionWrapper>(
-        Producer->Client->CreateWriteSession(alteredSettings),
+        Producer->Client->CreateWriteSession(alteredSettings, directToPartition),
         partition,
         directToPartition
     );
@@ -1525,40 +1524,6 @@ void TProducer::TMessagesWorker::RebuildPendingMessagesIndex(std::uint32_t parti
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// TProducer::TProducerRetryPolicy
-
-TProducer::TProducerRetryPolicy::TProducerRetryPolicy(TProducer* producer)
-    : Producer(producer)
-{}
-
-typename TProducer::TProducerRetryPolicy::IRetryState::TPtr TProducer::TProducerRetryPolicy::CreateRetryState() const {
-    struct TRetryState : public IRetryState {
-        TRetryState(TProducer* producer)
-            : Producer(producer)
-        {}
-        ~TRetryState() = default;
-        TMaybe<TDuration> GetNextRetryDelay(EStatus status) override {
-            if (status == EStatus::OVERLOADED) {
-                return Nothing();
-            }
-
-            if (!UserRetryState) {
-                auto policy = Producer->Settings.RetryPolicy_ ? Producer->Settings.RetryPolicy_ : NYdb::NTopic::IRetryPolicy::GetDefaultPolicy();
-                UserRetryState = policy->CreateRetryState();
-            }
-
-            return UserRetryState->GetNextRetryDelay(status);
-        }
-
-    private:
-        TProducer* Producer;
-        IRetryState::TPtr UserRetryState;
-    };
-    
-    return std::make_unique<TRetryState>(Producer);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TProducer::Metrics
 
 void TProducer::TMetricGauge::Add(std::uint64_t value) {
@@ -1767,7 +1732,6 @@ TProducer::TProducer(
     SessionsWorker = std::make_shared<TSessionsWorker>(this);
     MessagesWorker = std::make_shared<TMessagesWorker>(this);
     EventsWorker = std::make_shared<TEventsWorker>(this);
-    RetryPolicy = std::make_shared<TProducerRetryPolicy>(this);
 
     if (Settings.AsyncExecutionMode_) {
         MainWorkerThread = SystemThreadFactory()->Run([this] {
@@ -2030,7 +1994,9 @@ void TProducer::RunUserEventLoop() {
 
 bool TProducer::IsFederation(const std::string& endpoint) {
     std::string_view host = GetHost(endpoint);
-    return host == "logbroker.yandex.net" || host == "logbroker-prestable.yandex.net";
+    return host == "logbroker.yandex.net" ||
+           host == "logbroker-prestable.yandex.net" ||
+           host.ends_with(".lbk.logbroker.yandex.net");
 }
 
 void TProducer::GetSessionClosedEventAndDie(WrappedWriteSessionPtr wrappedSession, std::optional<TSessionClosedEvent> sessionClosedEvent) {
@@ -2047,7 +2013,9 @@ void TProducer::GetSessionClosedEventAndDie(WrappedWriteSessionPtr wrappedSessio
         }
     }
 
-    if (!receivedSessionClosedEvent || receivedSessionClosedEvent->GetStatus() == EStatus::SUCCESS || receivedSessionClosedEvent->GetStatus() == EStatus::OVERLOADED) {
+    if (!receivedSessionClosedEvent || receivedSessionClosedEvent->IsSuccess() ||
+        IsInactivePartitionError(receivedSessionClosedEvent->GetStatus(), receivedSessionClosedEvent->GetIssues()))
+    {
         LOG_LAZY(DbDriverState->Log, TLOG_ERR, LogPrefix() << "Failed to get session closed event");
         EventsWorker->HandleSessionClosedEvent(std::move(*sessionClosedEvent), wrappedSession->Partition);
     } else {

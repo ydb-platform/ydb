@@ -3,9 +3,20 @@
 #include "diff.h"
 #include "table_merger.h"
 
+#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
+#include <google/protobuf/unknown_field_set.h>
+
+#include <util/stream/mem.h>
+
+#include <algorithm>
+#include <map>
+#include <vector>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER_AUDIT
 
@@ -16,6 +27,7 @@ namespace NKikimr::NBsController {
             TConfigState &State;
             THashMap<TNodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate> Services;
             THashSet<TPDiskId> DeletedPDiskIds;
+            THashSet<TVSlotId> PublishedVSlots;
             NKikimrBlobStorage::TCacheUpdate CacheUpdate;
 
         public:
@@ -26,6 +38,7 @@ namespace NKikimr::NBsController {
 
             void Execute() {
                 ApplyUpdates();
+                PublishVDiskSettings();
 
                 for (auto &pair : Services) {
                     const TNodeId &nodeId = pair.first;
@@ -38,7 +51,7 @@ namespace NKikimr::NBsController {
                         record.SetNodeID(nodeId);
                         record.SetInstanceId(Self->InstanceId);
                         record.SetAvailDomain(AppData()->DomainsInfo->GetDomain()->DomainUid);
-                        State.Outbox.emplace_back(nodeId, std::move(event), 0);
+                        State.Outbox.emplace_back(nodeId, std::move(event), 0, false, node->ConnectedServerId);
                     }
                 }
 
@@ -75,6 +88,48 @@ namespace NKikimr::NBsController {
                         ApplyGroupCreated(overlay->first, *overlay->second);
                     } else {
                         ApplyGroupDiff(overlay->first, *base->second, *overlay->second);
+                    }
+                }
+            }
+
+            // Resend slot records when pool overrides may have changed or the group was resized. Donors
+            // retain their own generation and receive the new size through the slot record.
+            void PublishVDiskSettings() {
+                THashSet<TGroupId> groups;
+                const auto& storagePoolGroups = State.StoragePoolGroups.Get();
+                for (const TBoxStoragePoolId& poolId : State.VDiskOverridesChanged) {
+                    for (auto it = storagePoolGroups.lower_bound({poolId, Min<TGroupId>()});
+                            it != storagePoolGroups.end() && it->first == poolId; ++it) {
+                        groups.insert(it->second);
+                    }
+                }
+                for (auto&& [base, overlay] : State.Groups.Diff()) {
+                    if (base && overlay->second && (base->second->StoragePoolId != overlay->second->StoragePoolId ||
+                            base->second->GroupSizeInUnits != overlay->second->GroupSizeInUnits)) {
+                        groups.insert(overlay->first);
+                    }
+                }
+
+                auto publish = [&](TVSlotId vslotId) {
+                    // a slot being wiped gets its record with the mood change once the wipe is done, and NodeWarden
+                    // starts the VDisk from that record
+                    const TVSlotInfo *vslot = State.VSlots.Find(vslotId);
+                    if (vslot && !vslot->IsBeingDeleted() && vslot->Mood != TMood::Wipe &&
+                            !PublishedVSlots.contains(vslotId)) {
+                        AddVSlotToProtobuf(vslotId, *vslot, static_cast<TMood::EValue>(vslot->Mood));
+                    }
+                };
+                for (TGroupId groupId : groups) {
+                    const TGroupInfo *group = State.Groups.Find(groupId);
+                    Y_ABORT_UNLESS(group);
+                    for (const TVSlotInfo *slot : group->VDisksInGroup) {
+                        const TVSlotId vslotId = slot->VSlotId;
+                        publish(vslotId);
+                        if (const TVSlotInfo *vslot = State.VSlots.Find(vslotId)) {
+                            for (const TVSlotId& donorId : vslot->Donors) {
+                                publish(donorId);
+                            }
+                        }
                     }
                 }
             }
@@ -161,6 +216,7 @@ namespace NKikimr::NBsController {
                 NKikimrBlobStorage::TNodeWardenServiceSet &service = *Services[vslotId.NodeId].MutableServiceSet();
 
                 NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk &item = *service.AddVDisks();
+                PublishedVSlots.insert(vslotId);
 
                 // fill in VDiskID for this new VSlot
                 VDiskIDFromVDiskID(vslotInfo.GetVDiskId(), item.MutableVDiskID());
@@ -204,8 +260,10 @@ namespace NKikimr::NBsController {
                 }
 
                 if (const TGroupInfo *group = State.Groups.Find(vslotInfo.GroupId); group && mood != TMood::Delete) {
-                    item.SetStoragePoolName(State.StoragePools.Get().at(group->StoragePoolId).Name);
+                    const TStoragePoolInfo& pool = State.StoragePools.Get().at(group->StoragePoolId);
+                    item.SetStoragePoolName(pool.Name);
                     item.SetGroupSizeInUnits(group->GroupSizeInUnits);
+                    pool.FillVDiskOverrides(&item);
 
                     const TVSlotFinder vslotFinder{[this](TVSlotId vslotId, auto&& callback) {
                         if (const TVSlotInfo *vslot = State.VSlots.Find(vslotId)) {
@@ -235,12 +293,11 @@ namespace NKikimr::NBsController {
                 if (!prev.IsBeingDeleted() && cur.IsBeingDeleted()) {
                     // the slot has started deletion during this update
                     AddVSlotToProtobuf(vslotId, prev, TMood::Delete);
-                } else if (prev.Mood != cur.Mood) {
-                    // the slot mood has changed
+                } else if (prev.Mood != cur.Mood || prev.GroupGeneration != cur.GroupGeneration) {
+                    // the slot mood or generation has changed; the slot keeps its mood with the new generation, as on
+                    // registration of the node, so that a read-only VDisk stays read-only and the one being wiped
+                    // finishes the wipe
                     AddVSlotToProtobuf(vslotId, cur, static_cast<TMood::EValue>(cur.Mood));
-                } else if (prev.GroupGeneration != cur.GroupGeneration) {
-                    // the slot generation has changed
-                    AddVSlotToProtobuf(vslotId, cur, TMood::Normal);
                 }
             }
 
@@ -322,6 +379,8 @@ namespace NKikimr::NBsController {
                 }
                 Y_ABORT_UNLESS(prev.VDisksInGroup.size() == cur.VDisksInGroup.size() ||
                     (cur.VDisksInGroup.empty() && cur.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) ||
+                    // inline pile has been removed along with its pile, the group serves as bridge proxy only now
+                    (cur.VDisksInGroup.empty() && prev.IsInlinePile() && !cur.BridgePileId && cur.BridgeGroupInfo) ||
                     (prev.VDisksInGroup.empty() && cur.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING));
                 for (size_t i = 0; i < Min(prev.VDisksInGroup.size(), cur.VDisksInGroup.size()); ++i) {
                     const TVSlotInfo& prevSlot = *prev.VDisksInGroup[i];
@@ -338,14 +397,26 @@ namespace NKikimr::NBsController {
             }
         };
 
-        bool TBlobStorageController::ValidateConfigUpdates(TConfigState& state, TValidateConfigUpdatesParameters parameters,
-                TString *errorDescription, NKikimrBlobStorage::TConfigResponse *response) {
+        // Completes the set of groups getting new generation when the changes made so far are committed. It only adds the
+        // groups which would be added at commit anyway, so it may be called at any point of the transaction.
+        void TBlobStorageController::PropagateGroupContentChanged(TConfigState& state) {
+            // virtual group state reported to node wardens may change without explicit group content change (for
+            // instance, when decommission starts or BlobDepot creation fails), deliver it with new generation
+            for (const auto& [base, overlay] : state.Groups.Diff()) {
+                if (base && overlay->second && base->second->GetReportedVirtualGroupState() !=
+                        overlay->second->GetReportedVirtualGroupState()) {
+                    state.GroupContentChanged.insert(overlay->first);
+                }
+            }
 
             // when bridged non-proxy groups get updated, we update parent group too
             THashSet<TGroupId> updates;
             for (TGroupId groupId : state.GroupContentChanged) {
                 if (const TGroupInfo *group = state.Groups.Find(groupId)) {
-                    if (group->BridgeProxyGroupId && !state.GroupContentChanged.contains(*group->BridgeProxyGroupId)) {
+                    // earlier versions deleted the bridge proxy group on cancelled decommission, leaving its parts
+                    // referring to it
+                    if (group->BridgeProxyGroupId && !state.GroupContentChanged.contains(*group->BridgeProxyGroupId) &&
+                            state.Groups.Find(*group->BridgeProxyGroupId)) {
                         updates.insert(*group->BridgeProxyGroupId);
                     }
                 }
@@ -356,15 +427,27 @@ namespace NKikimr::NBsController {
             updates.clear();
             for (TGroupId groupId : state.GroupContentChanged) {
                 if (const TGroupInfo *group = state.Groups.Find(groupId); group && group->BridgeGroupInfo) {
-                    for (const auto& pile : group->BridgeGroupInfo->GetBridgeGroupState().GetPile()) {
+                    NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
+                            const NKikimrBridge::TGroupState::TPile& pile) {
                         const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
                         if (!state.GroupContentChanged.contains(groupId)) {
                             updates.insert(groupId);
                         }
-                    }
+                    });
                 }
             }
             state.GroupContentChanged.insert(updates.begin(), updates.end());
+        }
+
+        bool TBlobStorageController::ValidateConfigUpdates(TConfigState& state, TValidateConfigUpdatesParameters parameters,
+                TString *errorDescription, NKikimrBlobStorage::TConfigResponse *response) {
+
+            if (auto result = state.ValidateMirror3dcGroupStates(parameters); !result) {
+                *errorDescription = result.error();
+                return false;
+            }
+
+            PropagateGroupContentChanged(state);
 
             // spin generation for every changed group
             THashSet<TGroupId> bridgeProxyGroupIds;
@@ -372,6 +455,13 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->IsBackupPileMember()) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    config.SetBridgeGroupGeneration(group->Generation);
+                    group->BlobDepotConfig = config.SerializeAsString();
+                    group->NeedAlter = true;
+                }
                 for (const TVSlotInfo *slot : group->VDisksInGroup) {
                     if (slot->GroupGeneration != group->Generation) {
                         TVSlotInfo *mutableSlot = state.VSlots.FindForUpdate(slot->VSlotId);
@@ -391,13 +481,21 @@ namespace NKikimr::NBsController {
                 Y_ABORT_UNLESS(group->BridgeGroupInfo);
 
                 // set correct generations for bridge groups
-                for (auto& pile : *group->BridgeGroupInfo->MutableBridgeGroupState()->MutablePile()) {
+                NBridge::ForEachGroupPile(group->BridgeGroupInfo->MutableBridgeGroupState(), [&](TBridgePileId,
+                        NKikimrBridge::TGroupState::TPile& pile) {
                     const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
                     Y_ABORT_UNLESS(state.GroupContentChanged.contains(groupId));
                     const TGroupInfo *referenced = state.Groups.Find(groupId);
                     Y_ABORT_UNLESS(referenced);
                     Y_DEBUG_ABORT_UNLESS(pile.GetGroupGeneration() + 1 == referenced->Generation);
                     pile.SetGroupGeneration(referenced->Generation);
+                });
+
+                // the new group state is made for the cluster state we know; proxies won't serve the group with older one
+                auto *bridgeGroupState = group->BridgeGroupInfo->MutableBridgeGroupState();
+                if (StorageConfig) {
+                    bridgeGroupState->SetClusterStateGeneration(Max(bridgeGroupState->GetClusterStateGeneration(),
+                        StorageConfig->GetClusterState().GetGeneration()));
                 }
             }
 
@@ -453,8 +551,13 @@ namespace NKikimr::NBsController {
                         // A single non-Ready VDisk that is REPLICATING with only phantoms remaining may be ignored by
                         // the degraded check when AllowDegradedWithSinglePhantomsOnly is set. The full failure set must
                         // still pass the disintegrated check.
+                        // When TreatPhantomsOnlyVDisksAsWorking is set, all such VDisks are not counted as failed ones
+                        // at all, neither for the degraded check, nor for the disintegrated one.
                         TBlobStorageGroupInfo::TGroupVDisks allowedNonReady(&topology);
                         for (const TVSlotInfo *slot : group->VDisksInGroup) {
+                            if (parameters.TreatPhantomsOnlyVDisksAsWorking && slot->IsReplicatingWithPhantomsOnly()) {
+                                continue;
+                            }
                             if (!slot->IsReady) {
                                 failed |= {&topology, slot->GetShortVDiskId()};
 
@@ -465,13 +568,13 @@ namespace NKikimr::NBsController {
                             }
                         }
                         // check the failure model
-                        auto& checker = *topology.QuorumChecker;
-                        if (!checker.CheckFailModelForGroup(failed)) {
+                        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
                             disintegrated.push_back(groupId);
                             errors = true;
                         } else {
                             TBlobStorageGroupInfo::TGroupVDisks failedWithSkip = failed - allowedNonReady;
-                            if (!parameters.SuppressDegradedGroupsChecking && checker.IsDegraded(failedWithSkip)) {
+                            if (!parameters.SuppressDegradedGroupsChecking
+                                    && TBlobStorageGroupInfo::IsDegraded(failedWithSkip)) {
                                 degraded.push_back(groupId);
                                 errors = true;
                             }
@@ -533,7 +636,7 @@ namespace NKikimr::NBsController {
 
         std::optional<TString> TBlobStorageController::ValidateAndCommitConfigUpdate(std::optional<TConfigState>& state,
                 TConfigTxFlags flags, TTransactionContext& txc,
-                NKikimrBlobStorage::TConfigResponse *response) {
+                NKikimrBlobStorage::TConfigResponse *response, bool dryRun) {
             if (!state || !state->Changed()) {
                 return std::nullopt;
             }
@@ -548,6 +651,9 @@ namespace NKikimr::NBsController {
             if (!ValidateConfigUpdates(*state, parameters, &error, response)) {
                 RollbackConfigUpdate(state);
                 return error;
+            } else if (dryRun) {
+                RollbackConfigUpdate(state);
+                return std::nullopt;
             }
 
             CommitConfigUpdates(*state, txc);
@@ -563,6 +669,20 @@ namespace NKikimr::NBsController {
 
         void TBlobStorageController::CommitConfigUpdates(TConfigState& state, TTransactionContext& txc) {
             NIceDb::TNiceDb db(txc.DB);
+            for (const auto& [base, overlay] : state.Groups.Diff()) {
+                state.GroupStateUpdates.insert(overlay->first.GetRawId());
+            }
+
+            bool policySubmitted = state.DataCenterStates.Changed();
+            bool firstPolicy = policySubmitted && !HasDataCenterPolicy;
+            bool targetsChanged = policySubmitted && state.DataCenterStates.Get() != DataCenterStates;
+            if (firstPolicy || targetsChanged) {
+                state.Groups.ForEach([&](TGroupId id, const TGroupInfo& group) {
+                    if (group.ErasureSpecies == TErasureType::ErasureMirror3dc) {
+                        state.GroupStateUpdates.insert(id.GetRawId());
+                    }
+                });
+            }
 
             if (state.HostConfigs.Changed()) {
                 MakeTableMerger<Schema::HostConfig>(&HostConfigs, &state.HostConfigs.Get(), this)(txc);
@@ -572,12 +692,73 @@ namespace NKikimr::NBsController {
             }
             if (state.StoragePools.Changed()) {
                 MakeTableMerger<Schema::BoxStoragePool>(&StoragePools, &state.StoragePools.Get(), this)(txc);
+                for (const auto& [previous, current] : Diff(&StoragePools, &state.StoragePools.Get())) {
+                    TStoragePoolInfo::UpdatePDiskFilters(txc.DB,
+                        previous ? &previous->second.PDiskFilters : nullptr,
+                        current ? &current->second.PDiskFilters : nullptr);
+                    if (previous && current && previous->second.TargetInvariant != current->second.TargetInvariant) {
+                        const auto& groups = state.StoragePoolGroups.Get();
+                        const TBoxStoragePoolId& poolId = current->first;
+                        for (auto it = groups.lower_bound({poolId, TGroupId::Zero()});
+                                it != groups.end() && it->first == poolId; ++it) {
+                            state.GroupStateUpdates.insert(it->second.GetRawId());
+                        }
+                    }
+                }
             }
             if (state.Nodes.Changed()) {
                 MakeTableMerger<Schema::Node>(&Nodes, &state.Nodes.Get(), this)(txc);
             }
+            if (state.BackupPileS3Settings.Changed()) {
+                MakeTableMerger<Schema::BackupPileS3Settings>(&BackupPileS3Settings, &state.BackupPileS3Settings.Get(), this)(txc);
+                state.Callbacks.push_back([this] { UpdateBackupPileConfigs(); });
+            }
             if (state.BlobDepotDeleteQueue.Changed()) {
                 MakeTableMerger<Schema::BlobDepotDeleteQueue>(&BlobDepotDeleteQueue, &state.BlobDepotDeleteQueue.Get(), this)(txc);
+            }
+
+            // while converting to bridged cluster, watch for groups that have to be converted or stop blocking conversion
+            if (StorageConfig && StorageConfig->GetClusterStateDetails().GetBscConversionPending()) {
+                for (const auto& [base, overlay] : state.Groups.Diff()) {
+                    const TGroupInfo *prev = base ? &*base->second : nullptr;
+                    const TGroupInfo *cur = overlay->second.Get();
+                    if ((cur && cur->IsBridgeConversionCandidate()) ||
+                            (prev && prev->BlocksBridgeConversion() && !(cur && cur->BlocksBridgeConversion()))) {
+                        state.Callbacks.push_back([this] { CheckBridgeConversion(); });
+                        break;
+                    }
+                }
+            }
+
+            // the groups that didn't let BSC adopt storage pool pile overrides of StorageConfig may be gone now; only
+            // the changes able to make them fit are of interest (see CheckGroupsAgainstPileOverrides), as groups change
+            // all the time for other reasons (e.g. sync stages)
+            if (PileOverridesError) {
+                bool recheck = state.StoragePools.Changed();
+                if (!recheck) {
+                    for (const auto& [base, overlay] : state.Groups.Diff()) {
+                        const TGroupInfo *prev = base ? &*base->second : nullptr;
+                        const TGroupInfo *cur = overlay->second ? &*overlay->second : nullptr;
+                        if (prev && (!cur || cur->StoragePoolId != prev->StoragePoolId ||
+                                cur->BridgePileId != prev->BridgePileId ||
+                                cur->VDisksInGroup.empty() != prev->VDisksInGroup.empty())) {
+                            recheck = true;
+                            break;
+                        }
+                    }
+                }
+                if (recheck) {
+                    state.Callbacks.push_back([this] { UpdatePileOverrides(); });
+                }
+            }
+
+            // groups relying on single parts get synced or lose their parts, see if they are done with it
+            for (const auto& [base, overlay] : state.Groups.Diff()) {
+                if (const TGroupInfo *cur = overlay->second.Get(); cur && cur->BridgeGroupInfo &&
+                        cur->BridgeGroupInfo->GetBridgeGroupState().GetAuthorityPileId()) {
+                    state.Callbacks.push_back([this] { CheckBridgeGroupModes(); });
+                    break;
+                }
             }
 
             // apply overlay maps to their respective tables
@@ -585,6 +766,26 @@ namespace NKikimr::NBsController {
             state.VSlots.ApplyToTable(this, txc);
             state.Groups.ApplyToTable(this, txc);
             state.DrivesSerials.ApplyToTable(this, txc);
+
+            if (state.DataCenterStates.Changed()) {
+                db.Table<Schema::State>().Key(true).Update<Schema::State::DataCenterStates>(
+                    SerializeDataCenterStates(state.DataCenterStates.Get()));
+            }
+            for (const auto& [base, overlay] : state.Groups.Diff()) {
+                if (overlay->second) {
+                    NKikimrBlobStorage::TFailRealmStates states;
+                    if (overlay->second->FailRealmStates) {
+                        for (NKikimrBlobStorage::TDataCenterState::EState value : *overlay->second->FailRealmStates) {
+                            states.AddState(value);
+                        }
+                    }
+                    if (overlay->second->Mirror3dcState) {
+                        states.SetGroupState(*overlay->second->Mirror3dcState);
+                    }
+                    db.Table<Schema::Group>().Key(overlay->first.GetRawId())
+                        .Update<Schema::Group::FailRealmStates>(states);
+                }
+            }
 
             // apply group to storage pool mapping
             for (auto&& [base, overlay] : state.Groups.Diff()) {
@@ -671,8 +872,8 @@ namespace NKikimr::NBsController {
                     if (NKikimr::IsDynamicGroup(groupId)) {
                         const TNodeId nodeId = overlay->second->VSlotId.NodeId;
                         auto& node = GetNode(nodeId);
-                        if (node.ConnectedServerId && node.GroupsRequested.insert(groupId).second) {
-                            GroupToNode.emplace(groupId, nodeId);
+                        if (node.ConnectedServerId) {
+                            SubscribeNodeToGroup(nodeId, node, groupId);
                         }
                     }
                 }
@@ -700,6 +901,7 @@ namespace NKikimr::NBsController {
             TNodeWardenUpdateNotifier(this, state).Execute();
 
             state.CheckConsistency();
+            HasDataCenterPolicy |= state.DataCenterStates.Changed();
             state.Commit();
             ValidateInternalState();
 
@@ -801,7 +1003,8 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            // apply created/deleted groups
+            // apply created/deleted groups and the ones moved to another storage pool: their status and the space
+            // allocated by their remaining VDisks, donors included, go along with them
             for (const auto& [base, overlay] : state.Groups.Diff()) {
                 if (!base) { // newly created group
                     overlay->second->StatusFlags = overlay->second->GetStorageStatusFlags();
@@ -812,13 +1015,42 @@ namespace NKikimr::NBsController {
                         StoragePoolStat->Update(TStoragePoolStat::ConvertId(base->second->StoragePoolId),
                             base->second->StatusFlags, std::nullopt);
                     }
+                } else if (base->second->StoragePoolId != overlay->second->StoragePoolId) { // moved group
+                    const TGroupInfo& group = *overlay->second;
+                    i64 allocatedSize = 0;
+                    for (const TVSlotInfo *vslot : group.VDisksInGroup) {
+                        allocatedSize += vslot->Metrics.GetAllocatedSize();
+                        for (const TVSlotId& donorId : vslot->Donors) {
+                            if (const TVSlotInfo *donor = state.VSlots.Find(donorId)) {
+                                allocatedSize += donor->Metrics.GetAllocatedSize();
+                            }
+                        }
+                    }
+                    if (state.StoragePools.Get().count(base->second->StoragePoolId)) {
+                        const auto origin = TStoragePoolStat::ConvertId(base->second->StoragePoolId);
+                        StoragePoolStat->Update(origin, base->second->StatusFlags, std::nullopt);
+                        StoragePoolStat->UpdateAllocatedSize(origin, -allocatedSize);
+                    }
+                    const auto target = TStoragePoolStat::ConvertId(group.StoragePoolId);
+                    StoragePoolStat->Update(target, std::nullopt, group.StatusFlags);
+                    StoragePoolStat->UpdateAllocatedSize(target, allocatedSize);
                 }
             }
 
-            // apply VDisks going for destruction
+            // apply VDisks going for destruction; their space is accounted in the pool of their group as it was before
+            // this transaction, as the moved groups take only the space of the remaining VDisks to the new one
             for (const auto& [base, overlay] : state.VSlots.Diff()) {
                 if (overlay->second && overlay->second->DeletedFromStoragePoolId && overlay->second->Metrics.GetAllocatedSize()) {
-                    StoragePoolStat->UpdateAllocatedSize(TStoragePoolStat::ConvertId(*overlay->second->DeletedFromStoragePoolId),
+                    // the committed state is still in GroupMap, along with the groups this transaction deletes
+                    TBoxStoragePoolId storagePoolId = *overlay->second->DeletedFromStoragePoolId;
+                    if (base) {
+                        const auto it = GroupMap.find(base->second->GroupId);
+                        Y_DEBUG_ABORT_UNLESS(it != GroupMap.end());
+                        if (it != GroupMap.end()) {
+                            storagePoolId = it->second->StoragePoolId;
+                        }
+                    }
+                    StoragePoolStat->UpdateAllocatedSize(TStoragePoolStat::ConvertId(storagePoolId),
                         -overlay->second->Metrics.GetAllocatedSize());
                 }
             }
@@ -834,14 +1066,22 @@ namespace NKikimr::NBsController {
         void TBlobStorageController::CommitDatabaseSpaceUpdates(TConfigState& state, NIceDb::TNiceDb& db) {
             {
                 TDatabaseSpaceTracker::TBatch batch(DatabaseSpace);
+                const TGroupInfo::TGroupFinder finder = [&state](TGroupId groupId) {
+                    return state.Groups.Find(groupId);
+                };
 
                 // created/changed/deleted groups (group may change its storage pool or stop being a physical one);
                 // done first, so that deleted pools have no groups left
                 for (const auto& [base, overlay] : state.Groups.Diff()) {
                     if (overlay->second) {
-                        UpdateDatabaseSpaceGroup(*overlay->second);
+                        UpdateDatabaseSpaceGroup(*overlay->second, finder, state.BridgeInfo.get());
                     } else {
                         DatabaseSpace.RemoveGroup(overlay->first);
+                        if (base && base->second->BridgeProxyGroupId) {
+                            if (const TGroupInfo *proxy = finder(*base->second->BridgeProxyGroupId)) {
+                                UpdateDatabaseSpaceGroup(*proxy, finder, state.BridgeInfo.get());
+                            }
+                        }
                     }
                 }
 
@@ -878,6 +1118,12 @@ namespace NKikimr::NBsController {
             }
             for (const auto& [prev, cur] : Diff(&StoragePools, &state.StoragePools.Get())) {
                 SysViewChangedStoragePools.insert(cur ? cur->first : prev->first);
+                if (prev && cur && prev->second.BridgeMode != cur->second.BridgeMode) {
+                    for (auto it = StoragePoolGroups.lower_bound({cur->first, TGroupId::Zero()});
+                            it != StoragePoolGroups.end() && it->first == cur->first; ++it) {
+                        SysViewChangedGroups.insert(it->second);
+                    }
+                }
             }
         }
 
@@ -885,7 +1131,10 @@ namespace NKikimr::NBsController {
             for (TOutgoingMessage& msg : Outbox) {
                 if (msg.ToLocalWarden) {
                     Self.Send(MakeBlobStorageNodeWardenID(Self.SelfId().NodeId()), std::move(msg.Event), 0, msg.Cookie);
-                } else {
+                } else if (const auto *node = Self.FindNode(msg.NodeId);
+                        node && node->ConnectedServerId == msg.ConnectedServerId) {
+                    // The delta was prepared for this registration. A new NodeWarden gets a full snapshot;
+                    // forwarding an old delta to it before that snapshot can start a VDisk without its PDisk.
                     Self.SendToWarden(msg.NodeId, std::move(msg.Event), msg.Cookie);
                 }
             }
@@ -901,6 +1150,9 @@ namespace NKikimr::NBsController {
                 TActivationContext::Send(std::make_unique<IEventHandle>(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
             }
 
+            for (ui32 groupId : GroupStateUpdates) {
+                Self.UpdateGroupStateActor(TGroupId::FromValue(groupId));
+            }
             for (auto& fn : Callbacks) {
                 fn();
             }
@@ -908,6 +1160,49 @@ namespace NKikimr::NBsController {
                 Self.PushStaticGroupsToSelfHeal();
             }
             return Self.NextConfigTxSeqNo++;
+        }
+
+        void TBlobStorageController::TConfigState::CheckBridgedPartDataRestorable(const TGroupInfo& group,
+                const TBlobStorageGroupInfo::TGroupVDisks& dataless) const {
+            if (!BridgeInfo) {
+                return;
+            }
+            if (!group.BridgePileId || !group.BridgeProxyGroupId) {
+                const auto& pool = StoragePools.Get().at(group.StoragePoolId);
+                // A surviving BlobDepot mapping cannot restore a payload lost from its physical channel group.
+                if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
+                        !TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(dataless)) {
+                    throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
+                        << "', the change would leave it unable to restore its data from its pile";
+                }
+                return;
+            }
+            // The part of the pile taking part in data quorum keeps its sync stage, and the pile its state, whatever
+            // happens to its VDisks: the part (the pile being SYNCHRONIZED, or becoming such) is trusted with the data
+            // it has lost then, and the failover to the pile loses it. The part of the pile out of data quorum gets
+            // reset and resynced when the pile gets back.
+            const auto *pile = BridgeInfo->FindPile(group.BridgePileId);
+            if (!pile || !NBridge::PileStateTraits(pile->State).RequiresDataQuorum) {
+                return;
+            }
+            // the data lost by the part is lost by the group when there is no other part to resync it from, like in
+            // the cluster of a single pile; the usual checks of the request decide then
+            const TGroupInfo *proxy = Groups.Find(*group.BridgeProxyGroupId);
+            if (!proxy || !proxy->BridgeGroupInfo || !NBridge::FindGroupPile(proxy->BridgeGroupInfo->GetBridgeGroupState(),
+                    [&](TBridgePileId bridgePileId, const NKikimrBridge::TGroupState::TPile& part) {
+                        const auto *source = BridgeInfo->FindPile(bridgePileId);
+                        return bridgePileId != group.BridgePileId && source &&
+                            source->State == NKikimrBridge::TClusterState::SYNCHRONIZED &&
+                            part.GetStage() == NKikimrBridge::TGroupState::SYNCED;
+                    })) {
+                return;
+            }
+            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(dataless)) {
+                throw TExError() << "GroupId# " << group.ID << " is the part of the bridged group in the '" << pile->Name
+                    << "' pile being " << NKikimrBridge::TClusterState::EPileState_Name(pile->State)
+                    << ", the change would leave it unable to restore its data from its pile."
+                    " Take the pile out and rejoin it to resync the part from another pile";
+            }
         }
 
         void TBlobStorageController::TConfigState::DestroyVSlot(TVSlotId vslotId, const TVSlotInfo *ensureAcceptorSlot) {
@@ -1027,7 +1322,9 @@ namespace NKikimr::NBsController {
                     Y_ABORT_UNLESS(donor->GetShortVDiskId() == vslot.GetShortVDiskId());
                 }
             });
+            size_t numGroups = 0;
             Groups.ForEach([&](const auto& groupId, const auto& group) {
+                ++numGroups;
                 Y_ABORT_UNLESS(groupId == group.ID);
                 for (const TVSlotInfo *vslot : group.VDisksInGroup) {
                     Y_ABORT_UNLESS(VSlots.Find(vslot->VSlotId) == vslot);
@@ -1035,7 +1332,25 @@ namespace NKikimr::NBsController {
                     Y_ABORT_UNLESS(vslot->GroupId == groupId);
                     Y_ABORT_UNLESS(vslot->GroupGeneration == group.Generation);
                 }
+                Y_ABORT_UNLESS(StoragePoolGroups.Get().contains({group.StoragePoolId, groupId}));
             });
+            for (const auto& [storagePoolId, groupId] : StoragePoolGroups.Get()) {
+                Y_ABORT_UNLESS(StoragePools.Get().contains(storagePoolId));
+                const TGroupInfo *group = Groups.Find(groupId);
+                Y_ABORT_UNLESS(group);
+                Y_ABORT_UNLESS(group->StoragePoolId == storagePoolId);
+            }
+            // species index lists every existing group exactly once, under the group's species
+            std::unordered_set<TGroupId> indexedGroups;
+            for (const auto& [species, groupIds] : IndexGroupSpeciesToGroup.Get()) {
+                for (const TGroupId groupId : groupIds) {
+                    Y_ABORT_UNLESS(indexedGroups.insert(groupId).second);
+                    const TGroupInfo *group = Groups.Find(groupId);
+                    Y_ABORT_UNLESS(group);
+                    Y_ABORT_UNLESS(group->GetGroupSpecies() == species);
+                }
+            }
+            Y_ABORT_UNLESS(indexedGroups.size() == numGroups);
 #endif
         }
 
@@ -1106,6 +1421,171 @@ namespace NKikimr::NBsController {
             }
         }
 
+        using TStoragePool = TBlobStorageController::TStoragePoolInfo;
+
+        NKikimrBlobStorage::TPDiskFilterLists TStoragePool::GetAdditionalPDiskFilters() const {
+            NKikimrBlobStorage::TPDiskFilterLists lists;
+            if (SerializedAdditionalPDiskFilters) {
+                Y_ABORT_UNLESS(lists.ParseFromString(*SerializedAdditionalPDiskFilters));
+            }
+            return lists;
+        }
+
+        static TStoragePool::TPDiskFilters ParseAlternatives(
+                const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
+                const auto& parse, const TStoragePool::TFilterErrorHandler& onError = {}) {
+            TStoragePool::TPDiskFilters alternatives;
+            for (const auto& filter : filters) {
+                try {
+                    alternatives.insert(parse(filter));
+                } catch (const TExError& ex) {
+                    if (!onError) {
+                        throw;
+                    }
+                    onError(filter, ex);
+                }
+            }
+            return alternatives;
+        }
+
+        bool TStoragePool::UpdateAdditionalPDiskFilters(
+                const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilterList>& replacements,
+                const google::protobuf::RepeatedField<int>& resetPurposes) {
+            using TList = NKikimrBlobStorage::TPDiskFilterList;
+            // Stable ordering of purposes and alternatives makes equivalent updates generation-neutral.
+            std::map<TList::EPurpose, std::optional<TList>> byPurpose;
+            const auto addPurpose = [&](TList::EPurpose purpose) -> std::optional<TList>& {
+                const auto [it, inserted] = byPurpose.try_emplace(purpose);
+                if (!inserted) {
+                    throw TExError() << "duplicate additional PDisk filter purpose# " << static_cast<int>(purpose);
+                }
+                return it->second;
+            };
+            for (const int purpose : resetPurposes) {
+                addPurpose(static_cast<TList::EPurpose>(purpose));
+            }
+            for (const TList& list : replacements) {
+                TList& replacement = addPurpose(list.GetPurpose()).emplace();
+                replacement.SetPurpose(list.GetPurpose());
+                for (const TPDiskFilter& filter : ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseProperties)) {
+                    if (filter.IsUnsupported) {
+                        throw TExError() << "Cannot add an unsupported PDisk filter";
+                    }
+                    TBlobStorageController::Serialize(replacement.AddFilters(), filter);
+                }
+            }
+            const auto current = GetAdditionalPDiskFilters();
+            for (const TList& list : current.GetLists()) {
+                byPurpose.try_emplace(list.GetPurpose(), list);
+            }
+            NKikimrBlobStorage::TPDiskFilterLists normalized;
+            for (const auto& [purpose, list] : byPurpose) {
+                if (list) {
+                    *normalized.AddLists() = *list;
+                }
+            }
+            std::optional<TString> data;
+            if (normalized.ListsSize()) {
+                data = normalized.SerializeAsString();
+            }
+            if (data == SerializedAdditionalPDiskFilters) {
+                return false;
+            }
+            SerializedAdditionalPDiskFilters = std::move(data);
+            return true;
+        }
+
+        bool TStoragePool::TPDiskFilter::MatchPDisk(NKikimrBlobStorage::EPDiskType type, ui64 kind,
+                TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            return !IsUnsupported
+                && (!Type || *Type == type)
+                && (!SharedWithOs || *SharedWithOs == sharedWithOs)
+                && (!ReadCentric || *ReadCentric == readCentric)
+                && (!Kind || *Kind == kind)
+                && (!RequiredLocation || MatchPDiskLocation(location, *RequiredLocation));
+        }
+
+        bool TStoragePool::TPDiskFilter::MatchPDisk(ui64 category, TMaybe<bool> sharedWithOs,
+                TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            const TPDiskCategory disk(category);
+            return MatchPDisk(PDiskTypeToPDiskType(disk.Type()), disk.Kind(), sharedWithOs, readCentric, location);
+        }
+
+        TStoragePool::TPlacementFilters TStoragePool::GetPlacementFilters() const {
+            TPlacementFilters result;
+            result.Configured = PDiskFilters;
+            const auto additional = GetAdditionalPDiskFilters();
+            for (const auto& list : additional.GetLists()) {
+                result.Additional.push_back(ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseProperties));
+            }
+            return result;
+        }
+
+        TStoragePool::TPlacementFilters TStoragePool::GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool,
+                const TFilterErrorHandler& onError) {
+            TPlacementFilters result;
+            result.Configured = ParseAlternatives(pool.GetPDiskFilter(), [&](const auto& filter) {
+                return TPDiskFilter::Parse(pool.GetBoxId(), pool.GetStoragePoolId(), filter);
+            }, onError);
+            for (const auto& list : pool.GetAdditionalPDiskFilters()) {
+                result.Additional.push_back(ParseAlternatives(list.GetFilters(), TPDiskFilter::ParseProperties, onError));
+            }
+            return result;
+        }
+
+        bool TStoragePool::TPlacementFilters::Matches(NKikimrBlobStorage::EPDiskType type, ui64 kind,
+                TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            const auto matchesList = [&](const TPDiskFilters& list) {
+                return std::ranges::any_of(list, [&](const TPDiskFilter& filter) {
+                    return filter.MatchPDisk(type, kind, sharedWithOs, readCentric, location);
+                });
+            };
+            return matchesList(Configured) && std::ranges::all_of(Additional, matchesList);
+        }
+
+        bool TStoragePool::TPlacementFilters::Matches(TPDiskCategory category, TMaybe<bool> sharedWithOs,
+                TMaybe<bool> readCentric, const TNodeLocation& location) const {
+            return Matches(PDiskTypeToPDiskType(category.Type()), category.Kind(), sharedWithOs, readCentric, location);
+        }
+
+        TString TStoragePool::TPlacementFilters::ToString() const {
+            if (Additional.empty()) {
+                return TPDiskFilter::ToString(Configured);
+            }
+            TStringBuilder text;
+            text << "(" << TPDiskFilter::ToString(Configured) << ")";
+            for (const TPDiskFilters& list : Additional) {
+                text << " & (" << TPDiskFilter::ToString(list) << ")";
+            }
+            return text;
+        }
+
+        TString TStoragePool::TPlacementFilters::Serialize() const {
+            TStringStream output;
+            // Statistics and reserve grouping use only matching predicates. Keep even an empty additional
+            // list because it prevents any disk from matching.
+            ::Save(&output, GetMatchingFilters(Configured));
+            if (!Additional.empty()) {
+                std::vector<TPDiskFilters> additional;
+                additional.reserve(Additional.size());
+                for (const auto& list : Additional) {
+                    additional.push_back(GetMatchingFilters(list));
+                }
+                ::Save(&output, additional);
+            }
+            return output.Str();
+        }
+
+        TStoragePool::TPlacementFilters TStoragePool::TPlacementFilters::Deserialize(const TString& data) {
+            TMemoryInput input(data.data(), data.size());
+            TPlacementFilters result;
+            ::Load(&input, result.Configured);
+            if (input.Avail()) {
+                ::Load(&input, result.Additional);
+            }
+            return result;
+        }
+
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TDefineStoragePool *pb, const TBoxStoragePoolId &id, const TStoragePoolInfo &pool) {
             pb->SetBoxId(std::get<0>(id));
             pb->SetStoragePoolId(std::get<1>(id));
@@ -1162,6 +1642,12 @@ namespace NKikimr::NBsController {
             }
 
             pb->SetKind(pool.Kind);
+            pb->SetBridgeMode(pool.BridgeMode);
+            if (pool.BackupPileName) {
+                pb->SetBackupPileName(*pool.BackupPileName);
+            }
+            const auto additional = pool.GetAdditionalPDiskFilters();
+            pb->MutableAdditionalPDiskFilters()->CopyFrom(additional.GetLists());
             pb->SetNumGroups(pool.NumGroups);
             pb->SetRandomizeGroupMapping(pool.RandomizeGroupMapping);
             if (pool.DefaultGroupSizeInUnits != 0) {
@@ -1175,15 +1661,255 @@ namespace NKikimr::NBsController {
             for (const TStoragePoolInfo::TPDiskFilter &filter : pool.PDiskFilters) {
                 Serialize(pb->AddPDiskFilter(), filter);
             }
+
+            NKikimrBlobStorage::TStoragePoolSettings settings;
+            Serialize(&settings, pool);
+            if (settings.ByteSizeLong()) {
+                pb->MutableSettings()->Swap(&settings);
+            }
+        }
+
+        void TBlobStorageController::Serialize(NKikimrBlobStorage::TStoragePoolSettings *pb, const TStoragePoolInfo &pool) {
+            pool.FillVDiskOverrides(pb);
+            if (pool.TargetInvariant) {
+                pb->SetTargetInvariant(*pool.TargetInvariant);
+            }
+            if (pool.MinHugeBlobSizeInBytes) {
+                pb->SetMinHugeBlobSizeInBytes(*pool.MinHugeBlobSizeInBytes);
+            }
+        }
+
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilters
+        TBlobStorageController::TStoragePoolInfo::GetMatchingFilters(const TPDiskFilters& filters) {
+            TPDiskFilters result;
+            for (const auto& filter : filters) {
+                if (!filter.IsUnsupported) {
+                    result.insert(TPDiskFilter{.Type = filter.Type, .SharedWithOs = filter.SharedWithOs,
+                        .ReadCentric = filter.ReadCentric, .Kind = filter.Kind, .Location = filter.Location,
+                        .RequiredLocation = filter.RequiredLocation});
+                }
+            }
+            return result;
+        }
+
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilters
+        TBlobStorageController::TStoragePoolInfo::ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
+                const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
+                const TPDiskFilters* previous) {
+            // The conjunction is a set: a client such as Console may resend its entries in another order. Entries
+            // are compared by their exact bytes, since the wire order inside an opaque property can decide which
+            // oneof member a newer reader sees.
+            auto conjunctionKey = [](const NKikimrBlobStorage::TPDiskFilter& proto) {
+                NKikimrBlobStorage::TPDiskFilter sorted = proto;
+                auto& entries = *sorted.MutableProperty();
+                std::sort(entries.pointer_begin(), entries.pointer_end(), [](const auto* x, const auto* y) {
+                    return x->SerializeAsString() < y->SerializeAsString();
+                });
+                return sorted.SerializeAsString();
+            };
+            std::map<TString, std::vector<const TPDiskFilter*>> stored;
+            if (previous) {
+                for (const auto& filter : *previous) {
+                    NKikimrBlobStorage::TPDiskFilter proto;
+                    Serialize(&proto, filter);
+                    stored[conjunctionKey(proto)].push_back(&filter);
+                }
+            }
+            struct TRequestedFilter {
+                const NKikimrBlobStorage::TPDiskFilter* Proto = nullptr;
+                size_t Count = 0;
+            };
+            std::map<TString, TRequestedFilter> requested;
+            for (const auto& proto : filters) {
+                auto& request = requested[conjunctionKey(proto)];
+                request.Proto = &proto;
+                ++request.Count;
+            }
+            TPDiskFilters result;
+            for (const auto& [bytes, request] : requested) {
+                if (const auto it = stored.find(bytes); it != stored.end()) {
+                    const auto& encodings = it->second;
+                    if (std::any_of(encodings.begin(), encodings.end(),
+                            [](const auto* filter) { return filter->IsUnsupported; })) {
+                        // A wire round trip can reorder unknown oneof alternatives, so distinct opaque keys with the
+                        // same wire response may still differ in meaning. Reuse the original keys and never guess
+                        // which one was removed.
+                        if (request.Count < encodings.size()) {
+                            throw TExError() << "Ambiguous PDisk filter edit; preserve or remove all identical branches";
+                        }
+                        for (const auto* filter : encodings) {
+                            result.insert(*filter);
+                        }
+                    } else {
+                        // Identical supported encodings mean the same thing, so a single row is kept. The set order
+                        // puts the legacy row first, and that one stays readable by pre-V2 builds.
+                        result.insert(*encodings.front());
+                    }
+                } else {
+                    auto filter = TPDiskFilter::Parse(boxId, storagePoolId, *request.Proto);
+                    if (filter.IsUnsupported) {
+                        throw TExError() << "Cannot add an unsupported PDisk filter";
+                    }
+                    result.insert(std::move(filter));
+                }
+            }
+            return result;
+        }
+
+        bool TBlobStorageController::TStoragePoolInfo::LoadPDiskFilters(NIceDb::TNiceDb& db,
+                const TBoxStoragePoolId& id) {
+            PDiskFilters.clear();
+            auto load = [&]<typename T>() {
+                auto rows = db.Table<T>().Range(std::get<0>(id), std::get<1>(id)).Select();
+                if (!rows.IsReady()) {
+                    return false;
+                }
+                while (rows.IsValid()) {
+                    if constexpr (std::is_same_v<T, Schema::BoxStoragePoolPDiskFilter>) {
+                        PDiskFilters.insert(TPDiskFilter::CreateFromRowset(rows));
+                    } else {
+                        const auto key = rows.template GetValue<typename T::Filter>();
+                        const auto [boxId, poolId] = id;
+                        std::optional<TPDiskFilter> filter;
+                        NKikimrBlobStorage::TPDiskFilter proto;
+                        if (proto.ParseFromString(key)) {
+                            try {
+                                filter = TPDiskFilter::Parse(boxId, poolId, proto, &key);
+                            } catch (const TExError&) {
+                                // A future writer may use validation rules this binary does not understand.
+                            }
+                        }
+                        // Whatever this binary cannot decode or validate stays an inactive row: it matches no disk,
+                        // survives pool edits that resend it and is erased by its key once a definition omits it.
+                        PDiskFilters.insert(filter ? std::move(*filter) : TPDiskFilter{.BoxId = boxId,
+                            .StoragePoolId = poolId, .SerializedFilter = key, .IsUnsupported = true});
+                    }
+                    if (!rows.Next()) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            return load.template operator()<Schema::BoxStoragePoolPDiskFilter>()
+                && load.template operator()<Schema::BoxStoragePoolPDiskFilterV2>();
+        }
+
+        void TBlobStorageController::TStoragePoolInfo::UpdatePDiskFilters(NTable::TDatabase& db,
+                const TPDiskFilters* previous, const TPDiskFilters* current) {
+            for (const auto& [prev, cur] : Diff(previous, current)) {
+                if (prev && cur) {
+                    continue;
+                }
+                const auto op = cur ? NTable::ERowOp::Upsert : NTable::ERowOp::Erase;
+                const auto& filter = cur ? *cur : *prev;
+                auto update = [&]<typename T>(const auto& key) {
+                    auto keyTuple = NTableAdapter::PrepareKeyTuple<T>(&key);
+                    TStackVec<TRawTypeValue, std::tuple_size_v<decltype(keyTuple)>> rawKey;
+                    NTableAdapter::MapKey<T>(&keyTuple, rawKey);
+                    db.Update(T::TableId, op, rawKey, {});
+                };
+                if (filter.SerializedFilter) {
+                    update.template operator()<Schema::BoxStoragePoolPDiskFilterV2>(
+                        std::make_tuple(filter.BoxId, filter.StoragePoolId, *filter.SerializedFilter));
+                } else {
+                    update.template operator()<Schema::BoxStoragePoolPDiskFilter>(filter.GetLegacyKey());
+                }
+            }
+        }
+
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilter
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilter::Parse(ui64 boxId, ui64 storagePoolId,
+                const NKikimrBlobStorage::TPDiskFilter& proto, const TString* serialized) {
+            TPDiskFilter filter = ParseProperties(proto);
+            if (!filter.Type && !filter.IsUnsupported) {
+                throw TExError() << "TPDiskFilter did not specify Type property";
+            }
+            filter.BoxId = boxId;
+            filter.StoragePoolId = storagePoolId;
+            if (serialized) {
+                // Loaded V2 rows must retain their original keys.
+                filter.SerializedFilter = *serialized;
+            } else if (filter.Location && !filter.SerializedFilter) {
+                // Canonicalize understood location filters. Plain filters stay readable by pre-V2 builds.
+                NKikimrBlobStorage::TPDiskFilter canonical;
+                Serialize(&canonical, filter);
+                filter.SerializedFilter = canonical.SerializeAsString();
+            }
+            return filter;
+        }
+
+        TStoragePool::TPDiskFilter TStoragePool::TPDiskFilter::ParseProperties(const NKikimrBlobStorage::TPDiskFilter& proto) {
+            TPDiskFilter filter;
+            bool hasLocation = false;
+
+            for (const auto &property : proto.GetProperty()) {
+                if (HasUnknownPDiskFilterFields(property)) {
+                    // Preserve the whole constraint if any part of it is not understood.
+                    filter.IsUnsupported = true;
+                    continue;
+                }
+                switch (property.GetPropertyCase()) {
+#define PROPERTY(NAME) \
+                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::k ## NAME: { \
+                        if (filter.NAME) { \
+                            throw TExError() << #NAME << " already set"; \
+                        } else { \
+                            filter.NAME = property.Get ## NAME(); \
+                            continue; \
+                        } \
+                    }
+
+                    PROPERTY(Type)
+                    PROPERTY(SharedWithOs)
+                    PROPERTY(ReadCentric)
+                    PROPERTY(Kind)
+#undef PROPERTY
+
+                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
+                        if (std::exchange(hasLocation, true)) {
+                            throw TExError() << "Location already set";
+                        }
+                        if (!IsValidPDiskFilterLocation(property.GetLocation())) {
+                            throw TExError() << "Location requires current string fields; legacy numeric fields are not supported";
+                        }
+                        // An empty location imposes no matching constraint.
+                        if (TNodeLocation location(property.GetLocation()); !location.GetItems().empty()) {
+                            filter.SetLocation(location.GetSerializedLocation());
+                        }
+                        continue;
+
+                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
+                        throw TExError() << "TPDiskFilter.TRequiredProperty.Property not set";
+                }
+
+                throw TExError() << "TPDiskFilter.TRequiredProperty.Property has invalid case";
+            }
+
+            if (filter.IsUnsupported || !proto.GetReflection()->GetUnknownFields(proto).empty()) {
+                // Keep opaque branches distinct from known alternatives with the same parsed properties.
+                filter.SerializedFilter = proto.SerializeAsString();
+            }
+            return filter;
         }
 
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TPDiskFilter *pb, const TStoragePoolInfo::TPDiskFilter &filter) {
+            if (filter.SerializedFilter) {
+                if (!pb->ParseFromString(*filter.SerializedFilter)) {
+                    // Bytes this binary cannot decode were kept as an inactive row. They round-trip as an empty filter,
+                    // which ParsePDiskFilters maps back to the same row, and are erased by its key when omitted.
+                    pb->Clear();
+                }
+                return;
+            }
 #define SERIALIZE_VARIABLE(NAME) (filter.NAME && (pb->AddProperty()->Set##NAME(*filter.NAME), true))
             SERIALIZE_VARIABLE(Type);
             SERIALIZE_VARIABLE(SharedWithOs);
             SERIALIZE_VARIABLE(ReadCentric);
             SERIALIZE_VARIABLE(Kind);
 #undef SERIALIZE_VARIABLE
+            if (filter.Location) {
+                *pb->AddProperty()->MutableLocation() = TNodeLocation::ParseLocation(*filter.Location);
+            }
         }
 
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TBaseConfig::TPDisk *pb, const TPDiskId &id, const TPDiskInfo &pdisk) {
@@ -1271,13 +1997,25 @@ namespace NKikimr::NBsController {
                 const TGroupInfo::TGroupFinder& finder, const TBridgeInfo *bridgeInfo) {
             pb->SetGroupId(group.ID.GetRawId());
             pb->SetGroupGeneration(group.Generation);
+            if (group.Mirror3dcState) {
+                pb->SetMirror3dcState(*group.Mirror3dcState);
+            }
             pb->SetErasureSpecies(TBlobStorageGroupType::ErasureSpeciesName(group.ErasureSpecies));
+            if (group.ErasureSpecies == TErasureType::ErasureMirror3dc) {
+                for (ui32 realm = 0; realm < 3; ++realm) {
+                    pb->AddFailRealms()->SetState(group.FailRealmStates ? (*group.FailRealmStates)[realm]
+                        : NKikimrBlobStorage::TDataCenterState::INCLUDED);
+                }
+            }
             for (const TVSlotInfo *vslot : group.VDisksInGroup) {
                 Serialize(pb->AddVSlotId(), vslot->VSlotId);
             }
             pb->SetBoxId(std::get<0>(group.StoragePoolId));
             pb->SetStoragePoolId(std::get<1>(group.StoragePoolId));
             pb->SetSeenOperational(group.SeenOperational);
+            if (group.DDisk) {
+                pb->SetDDisk(true);
+            }
             if (group.GroupSizeInUnits != 0) {
                 pb->SetGroupSizeInUnits(group.GroupSizeInUnits);
             }
@@ -1286,7 +2024,7 @@ namespace NKikimr::NBsController {
             pb->SetOperatingStatus(status.OperatingStatus);
             pb->SetExpectedStatus(status.ExpectedStatus);
 
-            if (group.BridgeGroupInfo) {
+            if (group.BridgeGroupInfo && !group.IsInlinePile()) { // inline pile has its own VDisks
                 pb->SetIsProxyGroup(true);
             }
 
@@ -1358,6 +2096,9 @@ namespace NKikimr::NBsController {
             group->SetGroupID(groupInfo.ID.GetRawId());
             group->SetGroupGeneration(groupInfo.Generation);
             group->SetStoragePoolName(poolInfo.Name);
+            if (poolInfo.MinHugeBlobSizeInBytes) {
+                group->SetMinHugeBlobSizeInBytes(*poolInfo.MinHugeBlobSizeInBytes);
+            }
 
             group->SetEncryptionMode(groupInfo.EncryptionMode.GetOrElse(0));
             group->SetLifeCyclePhase(groupInfo.LifeCyclePhase.GetOrElse(0));
@@ -1373,6 +2114,9 @@ namespace NKikimr::NBsController {
                 pb->SetX2(x.second);
             }
 
+            if (groupInfo.Mirror3dcState) {
+                group->SetMirror3dcState(*groupInfo.Mirror3dcState);
+            }
             if (groupInfo.VDisksInGroup) {
                 group->SetErasureSpecies(groupInfo.ErasureSpecies);
                 group->SetDeviceType(PDiskTypeToPDiskType(groupInfo.GetCommonDeviceType()));
@@ -1390,6 +2134,9 @@ namespace NKikimr::NBsController {
                 for (const auto& [vdiskId, vslot] : vdisks) {
                     if (!realm || prevVDiskId.FailRealm != vdiskId.FailRealm) {
                         realm = group->AddRings();
+                        if (groupInfo.FailRealmStates) {
+                            realm->SetState((*groupInfo.FailRealmStates)[vdiskId.FailRealm]);
+                        }
                         domain = nullptr;
                     }
                     if (!domain || prevVDiskId.FailDomain != vdiskId.FailDomain) {
@@ -1402,11 +2149,8 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            if (groupInfo.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::WORKING) {
-                Y_ABORT_UNLESS(groupInfo.BlobDepotId);
-                group->SetBlobDepotId(*groupInfo.BlobDepotId);
-            } else if (groupInfo.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::CREATE_FAILED) {
-                group->SetBlobDepotId(0);
+            if (const auto blobDepotId = groupInfo.GetReportedBlobDepotId()) {
+                group->SetBlobDepotId(*blobDepotId);
             }
 
             if (groupInfo.DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::NONE) {
@@ -1447,6 +2191,8 @@ namespace NKikimr::NBsController {
             settings->AddAllowMultipleRealmsOccupation(AllowMultipleRealmsOccupation);
             settings->AddUseSelfHealLocalPolicy(UseSelfHealLocalPolicy);
             settings->AddTryToRelocateBrokenDisksLocallyFirst(TryToRelocateBrokenDisksLocallyFirst);
+            settings->AddBridgeSyncTotalRateBytesPerSecond(BridgeSyncTotalRate);
+            settings->AddBridgeSyncMaxSyncers(BridgeSyncMaxSyncers);
         }
 
         void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TGetInterfaceVersion& /*cmd*/,

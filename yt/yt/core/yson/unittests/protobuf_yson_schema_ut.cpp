@@ -22,9 +22,10 @@ using namespace NYTree;
 TEST(TProtobufYsonSchemaTest, WriteMessageSchema)
 {
     TStringStream outputStream;
-    TYsonWriter ysonWriter(&outputStream, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&outputStream, EYsonFormat::Text);
 
     WriteSchema(ReflectProtobufMessageType<NProto::TTestSchemaMessage>(), &ysonWriter);
+    ysonWriter.Flush();
     TStringBuf expected = R"({
         type_name="struct";
         members=[
@@ -62,9 +63,10 @@ TEST(TProtobufYsonSchemaTest, WriteMessageSchema)
 TEST(TProtobufYsonSchemaTest, CamelCaseNames)
 {
     TStringStream outputStream;
-    TYsonWriter ysonWriter(&outputStream, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&outputStream, EYsonFormat::Text);
 
     WriteSchema(ReflectProtobufMessageType<NProto::TCamelCaseStyleTestSchemaMessage1>(), &ysonWriter);
+    ysonWriter.Flush();
     TStringBuf expected = R"({
         type_name="struct";
         members=[
@@ -96,9 +98,10 @@ TEST(TProtobufYsonSchemaTest, ForceSnakeCaseNames)
     SetProtobufInteropConfig(newConfig);
 
     TStringStream outputStream;
-    TYsonWriter ysonWriter(&outputStream, EYsonFormat::Text);
+    TBufferedYsonWriter ysonWriter(&outputStream, EYsonFormat::Text);
 
     WriteSchema(ReflectProtobufMessageType<NProto::TCamelCaseStyleTestSchemaMessage2>(), &ysonWriter);
+    ysonWriter.Flush();
     TStringBuf expected = R"({
         type_name="struct";
         members=[

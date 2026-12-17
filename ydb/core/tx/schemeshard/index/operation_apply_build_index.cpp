@@ -1,7 +1,9 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -13,7 +15,7 @@ namespace NKikimr {
 namespace NSchemeShard {
 namespace {
 
-ISubOperation::TPtr FinalizeIndexImplTable(TOperationContext& context, const TPath& index, const TOperationId& partId, const TString& name, const TPathId& pathId, const NKikimrSchemeOp::TLockGuard& lockGuard) {
+ISubOperation::TPtr FinalizeIndexImplTable(TOperationContext& context, const TPath& index, const TOperationId& partId, const TString& name, const TPathId& pathId, const NKikimrSchemeOp::TLockGuard& lockGuard, bool internal) {
     TPath implTable = index.Child(name);
     {
         // To safely fill the TransactionTemplate below, we need to check if the table is valid.
@@ -37,6 +39,7 @@ ISubOperation::TPtr FinalizeIndexImplTable(TOperationContext& context, const TPa
 
     TTableInfo::TPtr table = context.SS->Tables.at(pathId);
     auto transaction = TransactionTemplate(index.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexImplTable);
+    transaction.SetInternal(internal);
 
     auto operation = transaction.MutableAlterTable();
     operation->SetName(name);
@@ -51,7 +54,7 @@ ISubOperation::TPtr FinalizeIndexImplTable(TOperationContext& context, const TPa
     return CreateFinalizeBuildIndexImplTable(partId, transaction);
 }
 
-ISubOperation::TPtr DropIndexImplTable(const TPath& index, const TOperationId& nextId, const TOperationId& partId, const TString& name, const TPathId& pathId, const NKikimrSchemeOp::TLockGuard& lockGuard, bool& rejected) {
+ISubOperation::TPtr DropIndexImplTable(const TPath& index, const TOperationId& nextId, const TOperationId& partId, const TString& name, const TPathId& pathId, const NKikimrSchemeOp::TLockGuard& lockGuard, bool& rejected, bool internal) {
     TPath implTable = index.Child(name);
     {
         const auto checks = implTable.Check();
@@ -79,6 +82,8 @@ ISubOperation::TPtr DropIndexImplTable(const TPath& index, const TOperationId& n
         // otherwise `CheckLocks` check would fail
         *transaction.MutableLockGuard() = lockGuard;
     }
+
+    transaction.SetInternal(internal);
     auto operation = transaction.MutableDrop();
     operation->SetName(name);
     return CreateDropTable(partId, transaction);
@@ -111,14 +116,34 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         }
     }
 
+    if (config.GetForReplication() && (!tx.GetInternal() || !table.IsAsyncReplicaTable())) {
+        return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
+            "Replication index finalization requires an internal operation on a replica")};
+    }
+
     TVector<ISubOperation::TPtr> result;
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
         *finalize.MutableLockGuard() = tx.GetLockGuard();
+        finalize.SetInternal(tx.GetInternal());
         auto op = finalize.MutableFinalizeBuildIndexMainTable();
         op->SetTableName(table.LeafName());
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
+        if (config.HasVectorIndexKmeansTreeDescription()) {
+            // The vector build takes an additional main table snapshot for the delta
+            // scan and switches the index to WriteOnly. Drop that snapshot together
+            // with the build snapshot.
+            const auto tablePathId = table.Base()->PathId;
+            if (auto it = context.SS->TablesWithSnapshots.find(tablePathId); it != context.SS->TablesWithSnapshots.end()) {
+                for (const TTxId txId : it->second) {
+                    if (ui64(txId) != config.GetSnapshotTxId()) {
+                        op->SetExtraSnapshotTxId(ui64(txId));
+                        break;
+                    }
+                }
+            }
+        }
         if (!indexName.empty()) {
             TPath index = table.Child(indexName);
             index.Base()->PathId.ToProto(op->MutableOutcome()->MutableApply()->MutableIndexPathId());
@@ -132,15 +157,24 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         TPath index = table.Child(indexName);
         auto tableIndexAltering = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
         *tableIndexAltering.MutableLockGuard() = tx.GetLockGuard();
+        tableIndexAltering.SetInternal(tx.GetInternal());
         auto alterIndex = tableIndexAltering.MutableAlterTableIndex();
         alterIndex->SetName(index.LeafName());
         alterIndex->SetState(NKikimrSchemeOp::EIndexState::EIndexStateReady);
 
         if (config.HasVectorIndexKmeansTreeDescription()) {
-            *alterIndex->MutableVectorIndexKmeansTreeDescription() = config.GetVectorIndexKmeansTreeDescription();
+            if (context.SS->Indexes.at(index.Base()->PathId)->Type == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+                *alterIndex->MutableHnswIndexDescription()->MutableSettings() = config.GetVectorIndexKmeansTreeDescription().GetSettings();
+            } else {
+                *alterIndex->MutableVectorIndexKmeansTreeDescription() = config.GetVectorIndexKmeansTreeDescription();
+            }
         }
 
         result.push_back(CreateAlterTableIndex(NextPartId(nextId, result), tableIndexAltering));
+    }
+
+    if (config.GetForReplication()) {
+        return result; // Replica impl tables have no shadow data or scan snapshot.
     }
 
     // IsBuildIndex()
@@ -152,21 +186,24 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             const auto partId = NextPartId(nextId, result);
             if (NTableIndex::IsBuildImplTable(indexImplTableName)) {
                 bool rejected = false;
-                auto op = DropIndexImplTable(index, nextId, partId, indexImplTableName, indexChildItems.second, tx.GetLockGuard(), rejected);
+                auto op = DropIndexImplTable(index, nextId, partId, indexImplTableName, indexChildItems.second, tx.GetLockGuard(), rejected, tx.GetInternal());
                 if (rejected) {
                     return {std::move(op)};
                 }
                 result.push_back(std::move(op));
-            } else if (context.SS->TablesWithSnapshots.contains(indexChildItems.second)) {
+            } else if (context.SS->HasTableSnapshot(indexChildItems.second)) {
+                // This is the index impl table during unique-index validation,
+                // which holds exactly one snapshot.
                 auto finalize = TransactionTemplate(index.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
                 *finalize.MutableLockGuard() = tx.GetLockGuard();
                 auto op = finalize.MutableFinalizeBuildIndexMainTable();
                 op->SetTableName(indexImplTableName);
-                op->SetSnapshotTxId(ui64(context.SS->TablesWithSnapshots.at(indexChildItems.second)));
+                op->SetSnapshotTxId(ui64(context.SS->GetSingleTableSnapshot(indexChildItems.second)));
                 op->SetBuildIndexId(config.GetBuildIndexId());
                 result.push_back(CreateFinalizeBuildIndexMainTable(partId, finalize));
             } else {
-                result.push_back(FinalizeIndexImplTable(context, index, partId, indexImplTableName, indexChildItems.second, tx.GetLockGuard()));
+                result.push_back(FinalizeIndexImplTable(context, index, partId, indexImplTableName,
+                    indexChildItems.second, tx.GetLockGuard(), tx.GetInternal()));
             }
         }
     }
@@ -199,16 +236,36 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         }
     }
 
+    if (config.GetForReplication() && (!tx.GetInternal() || !table.IsAsyncReplicaTable())) {
+        return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
+            "Replication index cancellation requires an internal operation on a replica")};
+    }
+
     TVector<ISubOperation::TPtr> result;
 
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
         *finalize.MutableLockGuard() = tx.GetLockGuard();
+        finalize.SetInternal(tx.GetInternal());
 
         auto op = finalize.MutableFinalizeBuildIndexMainTable();
         op->SetTableName(table.LeafName());
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
+
+        const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+        if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
+            // Drop the delta scan snapshot if the build already took it.
+            const auto tablePathId = table.Base()->PathId;
+            if (auto it = context.SS->TablesWithSnapshots.find(tablePathId); it != context.SS->TablesWithSnapshots.end()) {
+                for (const TTxId txId : it->second) {
+                    if (ui64(txId) != config.GetSnapshotTxId()) {
+                        op->SetExtraSnapshotTxId(ui64(txId));
+                        break;
+                    }
+                }
+            }
+        }
 
         // IsBuildIndex()
         if (!indexName.empty()) {
@@ -223,6 +280,7 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
     if (!indexName.empty()) {
         TPath index = table.Child(indexName);
         auto tableIndexDropping = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndex);
+        tableIndexDropping.SetInternal(tx.GetInternal());
         auto operation = tableIndexDropping.MutableDrop();
         operation->SetName(index.Base()->Name);
 
@@ -232,7 +290,7 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         for (auto& indexChildItems : index.Base()->GetChildren()) {
             const auto partId = NextPartId(nextId, result);
             bool rejected = false;
-            auto op = DropIndexImplTable(index, nextId, partId, indexChildItems.first, indexChildItems.second, tx.GetLockGuard(), rejected);
+            auto op = DropIndexImplTable(index, nextId, partId, indexChildItems.first, indexChildItems.second, tx.GetLockGuard(), rejected, tx.GetInternal());
             if (rejected) {
                 return {std::move(op)};
             }

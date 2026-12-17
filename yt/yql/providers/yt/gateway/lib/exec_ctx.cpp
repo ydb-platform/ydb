@@ -1,10 +1,14 @@
 #include "exec_ctx.h"
+#include "client_config.h"
 
 #include <library/cpp/yson/node/node_io.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <yt/yql/providers/yt/common/yql_names.h>
 #include <yt/yql/providers/yt/gateway/lib/yt_helpers.h>
+
+#include <yt/yql/providers/yt/lib/qlfilter/qlfilter.h>
+
 #include <yt/yql/providers/yt/lib/schema/schema.h>
 
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
@@ -13,6 +17,27 @@
 namespace NYql {
 
 using namespace NNodes;
+
+namespace {
+
+// Match the true representations accepted by the YT operation spec's bool deserializer.
+bool IsTrueValue(const NYT::TNode& value) {
+    return (value.IsBool() && value.AsBool()) ||
+        (value.IsInt64() && value.AsInt64() == 1) ||
+        (value.IsUint64() && value.AsUint64() == 1) ||
+        (value.IsString() && (value.AsString() == "true" || value.AsString() == "1"));
+}
+
+bool IsColumnOmissionEnabled(const TMaybe<NYT::TNode>& operationSpec, const NYT::TNode& clientSpec) {
+    constexpr TStringBuf key = "omit_inaccessible_columns";
+    // The SDK merges operation options over the client defaults.
+    if (operationSpec && operationSpec->IsMap() && operationSpec->HasKey(key)) {
+        return IsTrueValue((*operationSpec)[key]);
+    }
+    return clientSpec.IsMap() && IsTrueValue(clientSpec[key]);
+}
+
+} // namespace
 
 TInputInfo::TInputInfo(const TString& name, const NYT::TRichYPath& path, bool temp, bool strict, const TYtTableBaseInfo& info, const NYT::TNode& spec, ui32 group)
     : Name(name)
@@ -136,6 +161,11 @@ void TExecContextBaseSimple::SetInput(TExprBase input, bool forcePathColumns, co
         TMaybe<bool> hasScheme;
         size_t loggedTable = 0;
         const bool localChainTest = IsLocalChainTest();
+        // Pruning on stored values can drop rows that pass the mapper's WHERE after column omission.
+        // TODO(lucius): Remove the omission guard once input_query respects omit_inaccessible_columns
+        // in both chunk pruning and key range inference (YT-30546).
+        const bool enableQLFilter = settings->_EnableQLFilter.Get(Cluster_).GetOrElse(DEFAULT_ENABLE_QL_FILTER) &&
+            !IsColumnOmissionEnabled(settings->OperationSpec.Get(Cluster_), NYT::TConfig::Get()->Spec);
         ui32 group = 0;
         for (auto section: input.Cast<TYtSectionList>()) {
             TVector<TStringBuf> columns;
@@ -154,7 +184,6 @@ void TExecContextBaseSimple::SetInput(TExprBase input, bool forcePathColumns, co
                 }
             }
 
-            const bool enableQLFilter = settings->_EnableQLFilter.Get(Cluster_).GetOrElse(DEFAULT_ENABLE_QL_FILTER);
             const ui32 qlFilterDepthLimit = settings->QLFilterDepthLimit.Get(Cluster_).GetOrElse(DEFAULT_QL_FILTER_DEPTH_LIMIT);
             TNodeMap<TMaybe<TString>> inputQueries;
 
@@ -393,7 +422,7 @@ TMaybe<TString> TExecContextBaseSimple::GetImpersonationUser(const TYtSettings::
 NYT::IClientPtr TExecContextBaseSimple::CreateYtClient(const TYtSettings::TConstPtr& config) const {
     TString token = GetAuth(config);
     TMaybe<TString> impersonationUser = GetImpersonationUser(config);
-    auto createClientOptions = NYT::TCreateClientOptions().Token(token);
+    auto createClientOptions = NYT::TCreateClientOptions().Token(token).Config(CreateYtClientConfig(*config));
     if (impersonationUser) {
         createClientOptions = createClientOptions.ImpersonationUser(*impersonationUser);
     }

@@ -1,8 +1,16 @@
 #include "controller_impl.h"
 #include "dst_schema_changer.h"
+#include "target_table.h"
 
+#include <ydb/core/base/path.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
+#include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+
+#include <contrib/libs/zstd/include/zstd.h>
+
+#include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -10,23 +18,47 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+using TFamily = NKikimrReplication::TSchemaChange::TFamily;
+
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
-    if (!schema.HasVersion()
-        || !schema.GetSourceSchemaVersion()
-        || !schema.ColumnsSize()
-        || !schema.PrimaryKeyColumnNamesSize())
-    {
+    if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
+        const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
+        return schema.HasVersion()
+            && metadata.GetSnapshotStep()
+            && metadata.GetSnapshotTxId()
+            && TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId())
+            && (!schema.HasChecksumResult()
+                || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
+    }
+    if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
+        return false;
+    }
+
+    if (!schema.ColumnsSize() || !schema.PrimaryKeyColumnNamesSize()) {
         return false;
     }
 
     THashSet<TString> families;
     if (schema.FamiliesSize()) {
         for (const auto& family : schema.GetFamilies()) {
-            if (!family.GetName() || !families.insert(family.GetName()).second
-                || !IsValidCompression(family.GetCompression())
-                || !IsValidCacheMode(family.GetCacheMode())
-                || (family.HasMedia() && family.GetMedia().empty()))
-            {
+            if (!family.GetName() || !families.insert(family.GetName()).second) {
+                return false;
+            }
+
+            if (!IsValidCompression(family.GetCompression()) || !IsValidCacheMode(family.GetCacheMode())) {
+                return false;
+            }
+
+            if (family.HasCompressionLevel()) {
+                if (family.GetCompression() != TFamily::COMPRESSION_ZSTD) {
+                    return false;
+                }
+                if (family.GetCompressionLevel() > static_cast<ui32>(ZSTD_maxCLevel())) {
+                    return false;
+                }
+            }
+
+            if (family.HasMedia() && family.GetMedia().empty()) {
                 return false;
             }
         }
@@ -51,8 +83,21 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
         }
     }
 
+    THashSet<TString> tablePrimaryKeyColumns;
     for (const auto& key : schema.GetPrimaryKeyColumnNames()) {
         if (!columns.contains(key)) {
+            return false;
+        }
+        tablePrimaryKeyColumns.insert(key);
+    }
+
+    THashSet<TString> indexes;
+    for (const auto& index : schema.GetIndexes().GetItems()) {
+        if (!index.GetName() || !index.GetType() || !index.IndexColumnsSize() || !indexes.insert(index.GetName()).second) {
+            return false;
+        }
+
+        if (!IsValidIndexColumns(index, columns, tablePrimaryKeyColumns)) {
             return false;
         }
     }
@@ -85,9 +130,10 @@ ESchemaChangeRelation CompareSchemaChanges(
         const NKikimrReplication::TSchemaChange& reported,
         const NKikimrReplication::TSchemaChange& barrier)
 {
-    if (reported.SerializeAsString() == barrier.SerializeAsString()) {
+    if (IsSameSchemaChange(reported, barrier)) {
         return ESchemaChangeRelation::Same;
     }
+
     if (IsNewerSchemaChange(reported, barrier)) {
         return ESchemaChangeRelation::Newer;
     }
@@ -113,7 +159,109 @@ ESchemaReportStage GetSchemaReportStage(const NKikimrReplication::TEvSchemaChang
     return ESchemaReportStage::Observed;
 }
 
+void SaveSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
+    using Schema = TControllerSchema;
+    db.Table<Schema::SchemaBarrierWorkers>()
+        .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
+        .Update(
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Reported>(false),
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(0),
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false));
+}
+
+void DeleteSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
+    using Schema = TControllerSchema;
+    db.Table<Schema::SchemaBarrierWorkers>().Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Delete();
+}
+
 } // anonymous namespace
+
+bool TController::IsReadingWorker(const TWorkerId& id) const {
+    if (SplitMergeTransitions.IsParentRemovalRequested(id) || SplitMergeTransitions.IsTransitionCompleted(id)) {
+        return false;
+    }
+
+    const auto worker = Workers.find(id);
+    return worker == Workers.end() || !worker->second.IsDataEnded();
+}
+
+void TController::AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db) {
+    if (IsReadingWorker(id) && barrier.ExpectedWorkers.insert(id).second) {
+        SaveSchemaBarrierWorker(db, id);
+    }
+
+    const auto worker = Workers.find(id);
+    if (worker != Workers.end()) {
+        for (const auto& child : worker->second.GetChildren()) {
+            AddReadingSchemaBarrierWorker(barrier, child, db);
+        }
+    }
+}
+
+bool TController::EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx) {
+    const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
+    const auto it = SchemaBarriers.find(key);
+    if (it == SchemaBarriers.end() || !it->second.ExpectedWorkers.contains(id)) {
+        return false;
+    }
+
+    it->second.EraseWorker(id);
+    DeleteSchemaBarrierWorker(db, id);
+    return AdvanceCollectingSchemaBarrier(key, it->second, db, ctx);
+}
+
+const TVector<ui64>& TController::TSchemaBarrier::FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds) {
+    if (WriteTxIdsBeforeSchemaChange.empty()) {
+        for (const auto& [_, writeTxId] : assignedTxIds) {
+            WriteTxIdsBeforeSchemaChange.push_back(writeTxId);
+        }
+    }
+    return WriteTxIdsBeforeSchemaChange;
+}
+
+bool TController::AdvanceCollectingSchemaBarrier(
+        const std::pair<ui64, ui64>& key,
+        TSchemaBarrier& barrier,
+        NIceDb::TNiceDb& db,
+        const TActorContext& ctx)
+{
+    if (barrier.Phase != ESchemaBarrierPhase::Collecting || barrier.ExpectedWorkers.empty()
+        || barrier.ReportedWorkers.size() != barrier.ExpectedWorkers.size())
+    {
+        return false;
+    }
+
+    YDB_LOG_NOTICE_CTX(ctx, "Schema barrier fully collected",
+        {"replicationId", key.first},
+        {"targetId", key.second},
+        {"workers", barrier.ExpectedWorkers.size()});
+
+    NKikimrReplicationController::TSchemaBarrierFlushTxIds snapshot;
+    const auto replication = Find(key.first);
+    if (replication && IsGlobalConsistency(*replication) && !barrier.Schema.HasIndexes()) {
+        const auto& ids = barrier.FreezeWriteTxIdsBeforeSchemaChange(GlobalWriteTxs.GetAssignedTxIds());
+        snapshot.MutableWriteTxIds()->Assign(ids.begin(), ids.end());
+    }
+
+    barrier.Phase = ESchemaBarrierPhase::Altering;
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(snapshot.SerializeAsString()));
+    return true;
+}
+
+void TController::StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, const TActorContext& ctx) {
+    const auto it = SchemaBarriers.find(key);
+    if (it == SchemaBarriers.end()) {
+        return;
+    }
+
+    if (it->second.Phase == ESchemaBarrierPhase::Altering) {
+        StartSchemaChangeDstAlter(key, ctx);
+    }
+}
 
 void TController::SendSchemaChangeResult(
         const TWorkerId& id,
@@ -131,6 +279,12 @@ void TController::SendSchemaChangeResult(
     auto event = MakeHolder<TEvService::TEvSchemaChangeResult>();
     id.Serialize(*event->Record.MutableWorker());
     event->Record.MutableSchema()->CopyFrom(schema);
+    const auto barrier = SchemaBarriers.find({id.ReplicationId(), id.TargetId()});
+    if (barrier != SchemaBarriers.end() && !barrier->second.IndexMetadataWorkers.contains(id)) {
+        // Old workers compare serialized schemas, including unknown fields.
+        event->Record.MutableSchema()->ClearIndexes();
+    }
+
     event->Record.SetOffset(offset);
 
     auto& controller = *event->Record.MutableController();
@@ -144,6 +298,7 @@ void TController::SendSchemaChangeResult(
 
 class TController::TTxSchemaChangeReport: public TTxBase {
     TEvService::TEvSchemaChangeReport::TPtr Event;
+    TChecksumCleanup ChecksumCleanup;
     enum class EReporterReply {
         None,
         Release,
@@ -152,11 +307,20 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     };
 
     EReporterReply ReporterReply = EReporterReply::None;
-    bool StartAlter = false;
-    bool StartTargetFlush = false;
-    bool ResumeDeferredAlters = false;
+    bool RestartAlter = false;
     bool RecheckHeartbeats = false;
     bool ProgressReplication = false;
+    bool ProgressRemovedIndexes = false;
+
+    void ReplyToReporter(const NKikimrReplication::TEvSchemaChangeReport& record) {
+        if (record.GetCompleted()) {
+            ReporterReply = EReporterReply::Completed;
+        } else if (record.GetApplied()) {
+            ReporterReply = EReporterReply::Applied;
+        } else {
+            ReporterReply = EReporterReply::Release;
+        }
+    }
 
     static bool CanReplaceBarrier(const TSchemaBarrier& barrier, const NKikimrReplication::TSchemaChange& schema) {
         return barrier.IsDestinationSchemaReady()
@@ -182,6 +346,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             NIceDb::TNiceDb& db,
             const TActorContext& ctx)
     {
+        if (!Self->CompleteWorkerSets.contains(key)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
+                {"worker", id});
+            return nullptr;
+        }
         auto it = Self->SchemaBarriers.find(key);
 
         // Keep the last completed data-plane barrier for idempotent retries;
@@ -202,6 +371,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         if (it == Self->SchemaBarriers.end()) {
+            if (!Self->IsReadingWorker(id)) {
+                YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
+                    {"worker", id});
+                return nullptr;
+            }
+
             TSchemaBarrier barrier;
             barrier.Schema.CopyFrom(schema);
 
@@ -213,14 +388,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                     continue;
                 }
 
-                barrier.ExpectedWorkers.insert(workerId);
-                db.Table<Schema::SchemaBarrierWorkers>()
-                    .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId())
-                    .Update(
-                        NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Reported>(false),
-                        NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
-                        NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
-                        NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(0));
+                Self->AddReadingSchemaBarrierWorker(barrier, workerId, db);
             }
 
             if (barrier.ExpectedWorkers.empty() || !barrier.ExpectedWorkers.contains(id)) {
@@ -310,9 +478,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 .Update(NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(true));
         }
 
-        // The last completion is the durable point at which an Applied
-        // barrier ceases to hold lifecycle changes.
-        ResumeDeferredAlters = barrier.AreAllWorkersCompleted();
         ReporterReply = EReporterReply::Completed;
     }
 
@@ -390,7 +555,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             const TActorContext& ctx)
     {
         switch (barrier.Phase) {
-        case ESchemaBarrierPhase::FlushingTarget:
         case ESchemaBarrierPhase::Altering:
             if (relation != ESchemaChangeRelation::Same) {
                 YDB_LOG_NOTICE_CTX(ctx, "Defer schema report until destination alter completes",
@@ -433,6 +597,68 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
     }
 
+    void RemoveDroppedIndexTargets(const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db)
+    {
+        if (!schema.HasIndexes()) {
+            return;
+        }
+
+        auto replication = Self->Find(key.first);
+        auto* table = replication ? replication->FindTarget(key.second) : nullptr;
+        if (!table || table->GetKind() != TReplication::ETargetKind::Table) {
+            return;
+        }
+
+        THashSet<TString> retained;
+        for (const auto& index : schema.GetIndexes().GetItems()) {
+            retained.insert(CanonizePath(ChildPath(SplitPath(table->GetSrcPath()), index.GetName())));
+        }
+
+        const auto tablePath = CanonizePath(table->GetSrcPath());
+        for (auto* target : replication->GetTargets()) {
+            const auto kind = target->GetKind();
+            const auto state = target->GetDstState();
+            if (kind != TReplication::ETargetKind::IndexTable || state == TReplication::EDstState::Removing) {
+                continue;
+            }
+
+            const auto sourcePath = target->GetSrcIndexPath();
+            const auto parentPath = CanonizePath(TString(ExtractParent(sourcePath)));
+            if (parentPath != tablePath || retained.contains(sourcePath)) {
+                continue;
+            }
+
+            // Persist exclusion with the first accepted base-table report.
+            // The source DROP has already removed the index stream.
+            target->SetDstState(TReplication::EDstState::Removing);
+            target->SetStreamState(TReplication::EStreamState::Removed);
+            db.Table<Schema::Targets>().Key(key.first, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
+            );
+            db.Table<Schema::SrcStreams>().Key(key.first, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
+            );
+
+            for (const auto wid : target->GetWorkers()) {
+                const TWorkerId id(key.first, target->GetId(), wid);
+                Self->WorkersWithHeartbeat.erase(id);
+                Self->PendingHeartbeats.erase(id);
+                Self->BootQueue.erase(id);
+                for (auto it = Self->WorkersByHeartbeat.begin(); it != Self->WorkersByHeartbeat.end();) {
+                    it->second.erase(id);
+                    if (it->second.empty()) {
+                        it = Self->WorkersByHeartbeat.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            ProgressRemovedIndexes = true;
+            RecheckHeartbeats = true;
+        }
+    }
+
     void HandleCollectingReport(
             const TWorkerId& id,
             ESchemaChangeRelation relation,
@@ -461,41 +687,27 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return;
         }
 
+        if (!barrier.Schema.HasIndexes() && record.GetSchema().HasIndexes()) {
+            barrier.Schema.MutableIndexes()->CopyFrom(record.GetSchema().GetIndexes());
+            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
+            );
+        }
+
+        RemoveDroppedIndexTargets(key, barrier.Schema, db);
+
         if (barrier.ReportedWorkers.insert(id).second) {
             barrier.WorkerOffsets[id] = record.GetOffset();
             db.Table<Schema::SchemaBarrierWorkers>()
                 .Key(id.ReplicationId(), id.TargetId(), id.WorkerId())
                 .Update(
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Reported>(true),
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(record.GetOffset()));
         }
 
-        if (barrier.ReportedWorkers.size() == barrier.ExpectedWorkers.size()) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema barrier fully collected",
-                {"replicationId", key.first},
-                {"targetId", key.second},
-                {"workers", barrier.ExpectedWorkers.size()});
-            auto replication = Self->Find(key.first);
-            NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            if (replication && IsGlobalConsistency(*replication) && !Self->AssignedTxIds.empty()) {
-                // Commit the old-schema writes to this destination before its
-                // DDL. Keep the IDs globally assigned so the next ordinary
-                // commit remains an idempotent all-target operation.
-                barrier.Phase = ESchemaBarrierPhase::FlushingTarget;
-                barrier.TargetFlushTxIds.reserve(Self->AssignedTxIds.size());
-                for (const auto& [_, writeTxId] : Self->AssignedTxIds) {
-                    barrier.TargetFlushTxIds.push_back(writeTxId);
-                    flushTxIds.AddWriteTxIds(writeTxId);
-                }
-                StartTargetFlush = !Self->CommittingTxId;
-            } else {
-                barrier.Phase = ESchemaBarrierPhase::Altering;
-                StartAlter = true;
-            }
-            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-                NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(flushTxIds.SerializeAsString()));
-        }
+        Self->AdvanceCollectingSchemaBarrier(key, barrier, db, ctx);
     }
 
     void HandleObservedReport(
@@ -512,6 +724,116 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         } else {
             HandleEstablishedBarrierReport(id, relation, barrier, key, db, ctx);
         }
+    }
+
+    void HandleBarrierReport(
+            const TWorkerId& id,
+            TSchemaBarrier& barrier,
+            const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            const TActorContext& ctx)
+    {
+        const auto& schema = record.GetSchema();
+        const auto relation = CompareSchemaChanges(schema, barrier.Schema);
+        if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {
+            if (schema.HasIndexes()) {
+                barrier.IndexMetadataWorkers.insert(id);
+            } else {
+                barrier.IndexMetadataWorkers.erase(id);
+            }
+
+            db.Table<Schema::SchemaBarrierWorkers>()
+                .Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Update(
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(schema.HasIndexes()));
+
+            const auto phase = barrier.Phase;
+            const bool pastCollection = phase != ESchemaBarrierPhase::Collecting && phase != ESchemaBarrierPhase::Error;
+            const bool missingIndexes = !barrier.Schema.HasIndexes() && schema.HasIndexes();
+            if (pastCollection && missingIndexes) {
+                // A barrier written by an older controller may already have
+                // left collection without the index snapshot. Reconcile it
+                // before accepting another report or releasing its workers.
+                barrier.Schema.MutableIndexes()->CopyFrom(schema.GetIndexes());
+                db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                    NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
+                );
+                RemoveDroppedIndexTargets(key, barrier.Schema, db);
+                const bool oldAlterMayBeActive = barrier.Phase == ESchemaBarrierPhase::Altering;
+                barrier.Phase = ESchemaBarrierPhase::Altering;
+                // Workers may have advanced their durable topic offsets.
+                // Their apply and completion acknowledgements cannot be
+                // replayed from the original schema record.
+                // An active alter may already own a DDL transaction; keep
+                // its id so the replacement waits for its completion.
+                if (!oldAlterMayBeActive) {
+                    barrier.DstAlterTxId = 0;
+                }
+
+                db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                    NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
+                );
+                RestartAlter = true;
+            }
+        }
+
+        const auto stage = GetSchemaReportStage(record);
+        if (RestartAlter && stage != ESchemaReportStage::Observed) {
+            return;
+        }
+
+        switch (stage) {
+        case ESchemaReportStage::Completed:
+            HandleCompletedReport(id, relation, barrier, record, db, ctx);
+            break;
+        case ESchemaReportStage::Applied:
+            HandleAppliedReport(id, relation, barrier, record, db, ctx);
+            break;
+        case ESchemaReportStage::Observed:
+            HandleObservedReport(id, relation, barrier, key, record, db, ctx);
+            break;
+        }
+    }
+
+    TSchemaBarrier* FindChecksumBarrier(const std::pair<ui64, ui64>& key, TRowVersion version) {
+        auto* barrier = Self->SchemaBarriers.FindPtr(key);
+        if (barrier && barrier->Schema.HasChecksumCheckpoint() && TRowVersion::FromProto(barrier->Schema.GetVersion()) == version) {
+            return barrier;
+        }
+        return nullptr;
+    }
+
+    void HandleChecksumResultReport(
+            const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            TInstant now)
+    {
+        ReplyToReporter(record);
+        Self->ObserveChecksumResult(key, record.GetSchema(), db, now, ChecksumCleanup);
+    }
+
+    void HandleChecksumCheckpointReport(
+            const TWorkerId& id,
+            const std::pair<ui64, ui64>& key,
+            const NKikimrReplication::TEvSchemaChangeReport& record,
+            NIceDb::TNiceDb& db,
+            const TActorContext& ctx)
+    {
+        const auto& schema = record.GetSchema();
+        const auto* check = Self->FindOrCreateReplicaCheck(key, schema, db, ctx.Now());
+        if (check && check->IsRunning()) {
+            if (auto* barrier = FindOrCreateBarrier(id, schema, key, db, ctx)) {
+                HandleBarrierReport(id, *barrier, key, record, db, ctx);
+            }
+            return;
+        }
+        if (auto* barrier = FindChecksumBarrier(key, TRowVersion::FromProto(schema.GetVersion()))) {
+            HandleBarrierReport(id, *barrier, key, record, db, ctx);
+            return;
+        }
+        ReplyToReporter(record);
     }
 
 public:
@@ -538,37 +860,24 @@ public:
         }
 
         const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
-        if (!Self->CompleteWorkerSets.contains(key)) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
-                {"worker", id});
-            return true;
-        }
-
         auto replication = Self->Find(key.first);
-        if (!replication) {
-            YDB_LOG_NOTICE_CTX(ctx, "Schema report for unknown replication",
+        if (!replication || !replication->FindTarget(key.second)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Schema report for unknown replication target",
                 {"worker", id});
             return true;
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        auto* barrierPtr = FindOrCreateBarrier(id, schema, key, db, ctx);
-        if (!barrierPtr) {
+        if (schema.HasChecksumResult()) {
+            HandleChecksumResultReport(key, record, db, ctx.Now());
             return true;
         }
-
-        auto& barrier = *barrierPtr;
-        const auto relation = CompareSchemaChanges(schema, barrier.Schema);
-        switch (GetSchemaReportStage(record)) {
-        case ESchemaReportStage::Completed:
-            HandleCompletedReport(id, relation, barrier, record, db, ctx);
-            break;
-        case ESchemaReportStage::Applied:
-            HandleAppliedReport(id, relation, barrier, record, db, ctx);
-            break;
-        case ESchemaReportStage::Observed:
-            HandleObservedReport(id, relation, barrier, key, record, db, ctx);
-            break;
+        if (schema.HasChecksumCheckpoint()) {
+            HandleChecksumCheckpointReport(id, key, record, db, ctx);
+            return true;
+        }
+        if (auto* barrier = FindOrCreateBarrier(id, schema, key, db, ctx)) {
+            HandleBarrierReport(id, *barrier, key, record, db, ctx);
         }
 
         return true;
@@ -576,7 +885,9 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (ProgressReplication) {
-            if (const auto id = TWorkerId::Parse(Event->Get()->Record.GetWorker()); auto replication = Self->Find(id.ReplicationId())) {
+            const auto id = TWorkerId::Parse(Event->Get()->Record.GetWorker());
+            Self->StopIndexedTableWorkers({id.ReplicationId(), id.TargetId()});
+            if (auto replication = Self->Find(id.ReplicationId())) {
                 replication->Progress(ctx);
             }
             return;
@@ -584,6 +895,16 @@ public:
 
         const auto& record = Event->Get()->Record;
         const auto id = TWorkerId::Parse(record.GetWorker());
+        if (RestartAlter) {
+            Self->StopSchemaChangeDstAlter({id.ReplicationId(), id.TargetId()}, ctx);
+        }
+
+        if (ProgressRemovedIndexes) {
+            if (auto replication = Self->Find(id.ReplicationId())) {
+                replication->Progress(ctx);
+            }
+        }
+
         if (ReporterReply != EReporterReply::None) {
             const bool applied = ReporterReply == EReporterReply::Applied
                 || ReporterReply == EReporterReply::Completed;
@@ -591,37 +912,22 @@ public:
             Self->SendSchemaChangeResult(id, record.GetSchema(), record.GetOffset(), applied, completed, ctx);
         }
 
+        ChecksumCleanup.Complete(*Self, ctx);
+        Self->ProgressChecksumsAndAlters(ctx);
         if (ReporterReply == EReporterReply::Release) {
             return;
         }
 
-        if (ResumeDeferredAlters) {
-            for (const auto replicationId : Self->DeferredAlters) {
-                if (!Self->HasActiveSchemaBarrier(replicationId)) {
-                    ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
-                }
-            }
-        }
+        Self->RunTxIndexBuild(ctx);
 
         if (RecheckHeartbeats) {
             Self->RunTxHeartbeat(ctx);
         }
-
-        if (StartTargetFlush) {
-            Self->StartSchemaChangeTargetFlush({id.ReplicationId(), id.TargetId()}, ctx);
-            return;
-        }
-
-        if (!StartAlter) {
-            return;
-        }
-
-        Self->StartSchemaChangeDstAlter({id.ReplicationId(), id.TargetId()}, ctx);
     }
 };
 
 void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx) {
-    if (SchemaChangeDstAlterers.contains(key)) {
+    if (ReplicationsWithSourceOffsetMismatch.contains(key.first) || SchemaChangeDstAlterers.contains(key)) {
         return;
     }
 
@@ -629,13 +935,34 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     auto* target = FindTarget(id);
     auto replication = Find(key.first);
     auto it = SchemaBarriers.find(key);
-    if (!target || !replication || replication->GetState() == TReplication::EState::Removing || it == SchemaBarriers.end()) {
+    if (!target || !replication || it == SchemaBarriers.end()) {
         return;
     }
 
+    if (replication->GetState() == TReplication::EState::Removing) {
+        return;
+    }
+
+    if (it->second.Schema.HasChecksumCheckpoint()) {
+        StartChecksumSnapshot(
+            key, TRowVersion::FromProto(it->second.Schema.GetVersion()), replication->GetDatabase(), target->GetDstPath(), ctx);
+        return;
+    }
+
+    if (HasChecksumReads(key)) {
+        return;
+    }
+
+    const bool global = IsGlobalConsistency(*replication);
+    const TSchemaChangeDstAlterSettings settings{
+        .TxId = it->second.DstAlterTxId,
+        .StopBeforeTableChange = global
+            && !GlobalWriteTxs.GetAssignedTxIds().empty()
+            && it->second.WriteTxIdsBeforeSchemaChange.empty(),
+        .GlobalConsistency = global,
+    };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
-        key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema,
-        it->second.DstAlterTxId));
+        key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
     SchemaChangeDstAlterers.emplace(key, actorId);
 }
 
@@ -667,6 +994,11 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         auto it = Self->SchemaBarriers.find(key);
+        auto alterer = Self->SchemaChangeDstAlterers.find(key);
+        if (alterer == Self->SchemaChangeDstAlterers.end() || alterer->second != Event->Sender) {
+            return true;
+        }
+
         if (it == Self->SchemaBarriers.end() || it->second.Phase != ESchemaBarrierPhase::Altering) {
             return true;
         }
@@ -695,70 +1027,111 @@ void TController::RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAl
     Execute(new TTxSchemaChangeDstAlterTxId(this, ev), ctx);
 }
 
-void TController::StartSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key, const TActorContext& ctx) {
-    const auto barrierIt = SchemaBarriers.find(key);
-    if (barrierIt == SchemaBarriers.end() || barrierIt->second.Phase != ESchemaBarrierPhase::FlushingTarget) {
+void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key) {
+    const auto it = SchemaBarriers.find(key);
+    if (it == SchemaBarriers.end()) {
         return;
     }
 
-    auto& barrier = barrierIt->second;
-    YDB_LOG_TRACE_CTX(ctx, "Start schema change target flush",
-        {"replicationId", key.first},
-        {"targetId", key.second},
-        {"nextTxId", barrier.NextTargetFlushTxId},
-        {"txIds", barrier.TargetFlushTxIds.size()});
-    if (ActiveSchemaTargetFlush && *ActiveSchemaTargetFlush != key) {
-        return;
+    for (const auto& workerId : it->second.ExpectedWorkers) {
+        db.Table<Schema::SchemaBarrierWorkers>()
+            .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
     }
-
-    if (barrier.NextTargetFlushTxId == barrier.TargetFlushTxIds.size()) {
-        ActiveSchemaTargetFlush.reset();
-        barrier.Phase = ESchemaBarrierPhase::Altering;
-        StartSchemaChangeDstAlter(key, ctx);
-        return;
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
+        NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
+    if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
+        Send(alterer->second, new TEvents::TEvPoison());
+        SchemaChangeDstAlterers.erase(alterer);
     }
-
-    const ui64 writeTxId = barrier.TargetFlushTxIds[barrier.NextTargetFlushTxId];
-    auto replication = Find(key.first);
-    auto* target = FindTarget(TWorkerId(key.first, key.second, 0));
-    if (!replication
-        || replication->GetState() == TReplication::EState::Removing
-        || !target
-        || SchemaTargetFlushes.contains(writeTxId))
-    {
-        return;
-    }
-
-    ActiveSchemaTargetFlush = key;
-    SchemaTargetFlushes.emplace(writeTxId, key);
-    ctx.Send(MakeTxProxyID(), MakeCommitProposal(writeTxId, {target->GetDstPath()}).Release(), 0, writeTxId);
-}
-
-void TController::StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key) {
-    if (ActiveSchemaTargetFlush == key) {
-        ActiveSchemaTargetFlush.reset();
-    }
-
-    for (auto it = SchemaTargetFlushes.begin(); it != SchemaTargetFlushes.end();) {
-        if (it->second == key) {
-            SchemaTargetFlushes.erase(it++);
-        } else {
-            ++it;
-        }
-    }
+    SchemaBarriers.erase(it);
 }
 
 void TController::RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaChangeReport(this, ev), ctx);
 }
 
+class TController::TTxSchemaChangeWorkerDataEnd: public TTxBase {
+    const TWorkerId Id;
+    bool Collected = false;
+
+public:
+    TTxSchemaChangeWorkerDataEnd(TController* self, const TWorkerId& id)
+        : TTxBase("TxSchemaChangeWorkerDataEnd", self)
+        , Id(id)
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_SCHEMA_CHANGE_REPORT;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        const auto key = std::make_pair(Id.ReplicationId(), Id.TargetId());
+        auto it = Self->SchemaBarriers.find(key);
+        if (it == Self->SchemaBarriers.end() || it->second.Phase != ESchemaBarrierPhase::Collecting) {
+            return true;
+        }
+
+        auto& barrier = it->second;
+        if (!barrier.ExpectedWorkers.contains(Id) || barrier.ReportedWorkers.contains(Id)) {
+            return true;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "Replace ended worker with its children in schema barrier",
+            {"worker", Id});
+        NIceDb::TNiceDb db(txc.DB);
+        Self->AddReadingSchemaBarrierWorker(barrier, Id, db);
+        Collected = Self->EraseSchemaBarrierWorker(Id, db, ctx);
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (Collected) {
+            Self->StartCollectedSchemaBarrier(std::make_pair(Id.ReplicationId(), Id.TargetId()), ctx);
+        }
+    }
+};
+
+void TController::RunTxSchemaChangeWorkerDataEnd(const TWorkerId& id, const TActorContext& ctx) {
+    const auto barrier = SchemaBarriers.find(std::make_pair(id.ReplicationId(), id.TargetId()));
+    if (barrier == SchemaBarriers.end() || barrier->second.Phase != ESchemaBarrierPhase::Collecting) {
+        return;
+    }
+
+    Execute(new TTxSchemaChangeWorkerDataEnd(this, id), ctx);
+}
+
+void TController::TSchemaBarrierRelease::Prepare(
+    const std::pair<ui64, ui64>& key, TSchemaBarrier& barrier, ESchemaBarrierPhase phase, NIceDb::TNiceDb& db) {
+    barrier.Phase = phase;
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(phase)));
+    Change = barrier.Schema;
+    for (const auto& worker : barrier.ExpectedWorkers) {
+        Workers.emplace_back(worker, barrier.WorkerOffsets.at(worker));
+    }
+}
+
+void TController::TSchemaBarrierRelease::Send(TController& controller, const TActorContext& ctx) const {
+    for (const auto& [worker, offset] : Workers) {
+        controller.SendSchemaChangeResult(worker, Change, offset, false, false, ctx);
+    }
+}
+
 class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
     TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr Event;
-    TVector<TWorkerId> Release;
-    THashMap<TWorkerId, ui64> ReleaseOffsets;
-    NKikimrReplication::TSchemaChange Schema;
-    bool AwaitPostSchemaHeartbeats = false;
+    TSchemaBarrierRelease Release;
+    bool RestartAlter = false;
     bool Failed = false;
+
+    bool ResetsHeartbeats() const {
+        const auto replication = Self->Find(Event->Get()->ReplicationId);
+        return Event->Get()->IsSuccess() && !Event->Get()->StoppedBeforeTableChange
+            && replication && IsGlobalConsistency(*replication);
+    }
 
 public:
     TTxSchemaChangeDstAlterResult(TController* self, TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev)
@@ -771,18 +1144,40 @@ public:
         return TXTYPE_SCHEMA_CHANGE_REPORT;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         auto it = Self->SchemaBarriers.find(key);
-        if (it == Self->SchemaBarriers.end()
-            || it->second.Phase != ESchemaBarrierPhase::Altering
-            || !it->second.DstAlterTxId
-            || it->second.DstAlterTxId != Event->Get()->DstAlterTxId)
-        {
+        if (it == Self->SchemaBarriers.end()) {
+            return true;
+        }
+
+        const auto alterer = Self->SchemaChangeDstAlterers.find(key);
+        if (alterer == Self->SchemaChangeDstAlterers.end() || alterer->second != Event->Sender) {
+            return true;
+        }
+
+        if (it->second.Phase != ESchemaBarrierPhase::Altering || it->second.DstAlterTxId != Event->Get()->DstAlterTxId) {
             return true;
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        THashSet<TWorkerId> removedWorkerRows;
+        if (ResetsHeartbeats()) {
+            bool ready = true;
+            for (const auto& id : Self->RemoveQueue) {
+                auto row = db.Table<Schema::Workers>().Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Select();
+                if (!row.IsReady()) {
+                    ready = false;
+                } else if (!row.IsValid()) {
+                    removedWorkerRows.insert(id);
+                }
+            }
+            if (!ready) {
+                return false;
+            }
+        }
+
         if (!Event->Get()->IsSuccess()) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -805,24 +1200,86 @@ public:
             return true;
         }
 
-        auto replication = Self->Find(key.first);
-        AwaitPostSchemaHeartbeats = replication && IsGlobalConsistency(*replication);
-        it->second.Phase = AwaitPostSchemaHeartbeats
-            ? ESchemaBarrierPhase::Verifying
-            : ESchemaBarrierPhase::Applied;
-        Schema.CopyFrom(it->second.Schema);
-        Release.assign(it->second.ExpectedWorkers.begin(), it->second.ExpectedWorkers.end());
-        ReleaseOffsets = it->second.WorkerOffsets;
-        db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-            NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(it->second.Phase)));
+        if (Event->Get()->StoppedBeforeTableChange) {
+            auto& barrier = it->second;
+            NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
+            for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
+                barrier.WriteTxIdsBeforeSchemaChange.push_back(writeTxId);
+                writeTxIdsBeforeSchemaChange.AddWriteTxIds(writeTxId);
+            }
+            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(writeTxIdsBeforeSchemaChange.SerializeAsString()));
+            RestartAlter = true;
+            return true;
+        }
 
-        if (AwaitPostSchemaHeartbeats) {
+        auto replication = Self->Find(key.first);
+        if (replication && IsSchemaSync(replication->GetConfig())) {
+            auto* base = replication->FindTarget(key.second);
+            auto* object = base && base->GetKind() == TReplication::ETargetKind::Table
+                ? Self->FindSchemaObject(*replication, *base) : nullptr;
+            // without index metadata the alterer did not look at indexes
+            if (object && SetNotReplicatedIndexes(*object, it->second.Schema.HasIndexes()
+                    ? std::make_optional(Event->Get()->NotReplicatedIndexes) : std::nullopt))
+            {
+                PersistSchemaObject(db, key.first, *object);
+            }
+        }
+
+        if (replication && it->second.Schema.HasIndexes()) {
+            auto* base = replication->FindTarget(key.second);
+            if (base && base->GetKind() == TReplication::ETargetKind::Table) {
+                Self->SaveNotReplicatedIndexes(db, key.first, *base, Event->Get()->NotReplicatedIndexes, ctx);
+                for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
+                    if (index.GetType() != "GlobalSync") {
+                        continue;
+                    }
+
+                    const auto src = CanonizePath(ChildPath(SplitPath(base->GetSrcPath()), index.GetName()));
+                    bool exists = false;
+                    for (const auto* target : replication->GetTargets()) {
+                        exists |= target->GetKind() == TReplication::ETargetKind::IndexTable
+                            && target->GetDstState() != TReplication::EDstState::Removing
+                            && target->GetSrcIndexPath() == src;
+                    }
+                    if (exists) {
+                        continue;
+                    }
+
+                    const auto dst = CanonizePath(ChildPath(SplitPath(base->GetDstPath()),
+                        {index.GetName(), "indexImplTable"}));
+                    auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst, false);
+                    const auto tid = replication->AddTarget(TReplication::ETargetKind::IndexTable, config);
+                    replication->FindTarget(tid)->SetIndexBuild(true);
+                    auto& build = Self->IndexBuilds[{key.first, tid}];
+                    build.SetPhase(NKikimrReplication::TIndexBuildState::FILLING);
+                    build.SetSnapshotTxId(it->second.DstAlterTxId);
+                    db.Table<Schema::Targets>().Key(key.first, tid).Update(
+                        NIceDb::TUpdate<Schema::Targets::Kind>(TReplication::ETargetKind::IndexTable),
+                        NIceDb::TUpdate<Schema::Targets::SrcPath>(src),
+                        NIceDb::TUpdate<Schema::Targets::DstPath>(dst),
+                        NIceDb::TUpdate<Schema::Targets::IndexBuild>(build.SerializeAsString())
+                    );
+                }
+                db.Table<Schema::Replications>().Key(key.first).Update(
+                    NIceDb::TUpdate<Schema::Replications::NextTargetId>(replication->GetNextTargetId())
+                );
+            }
+        }
+
+        const bool awaitPostSchemaHeartbeats = replication && IsGlobalConsistency(*replication);
+        Release.Prepare(key, it->second, awaitPostSchemaHeartbeats ? ESchemaBarrierPhase::Verifying : ESchemaBarrierPhase::Applied, db);
+
+        if (awaitPostSchemaHeartbeats) {
             // Require a quorum strictly newer than the schema DDL. Persisting
             // the reset prevents recovery from accepting the old quorum.
             Self->WorkersWithHeartbeat.clear();
             Self->WorkersByHeartbeat.clear();
             for (auto& [workerId, worker] : Self->Workers) {
                 worker.ClearHeartbeat();
+                if (removedWorkerRows.contains(workerId)) {
+                    continue;
+                }
                 db.Table<Schema::Workers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId())
                     .Update(
@@ -841,27 +1298,26 @@ public:
             Self->SchemaChangeDstAlterers.erase(alterer);
         }
 
+        if (RestartAlter) {
+            Self->StartSchemaChangeDstAlter(key, ctx);
+            return;
+        }
+
         if (Failed) {
+            Self->StopIndexedTableWorkers(key);
             if (auto replication = Self->Find(Event->Get()->ReplicationId)) {
                 replication->Progress(ctx);
             }
         }
 
-        for (const auto& id : Release) {
-            Self->SendSchemaChangeResult(id, Schema, ReleaseOffsets.at(id), false, false, ctx);
+        if (auto replication = Self->Find(key.first)) {
+            replication->Progress(ctx);
         }
 
-        for (const auto& [key, barrier] : Self->SchemaBarriers) {
-            if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-                Self->StartSchemaChangeTargetFlush(key, ctx);
-            }
-        }
+        Release.Send(*Self, ctx);
 
-        for (const auto replicationId : Self->DeferredAlters) {
-            if (!Self->HasActiveSchemaBarrier(replicationId)) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
-            }
-        }
+        Self->ProgressChecksumsAndAlters(ctx);
+        Self->RunTxIndexBuild(ctx);
 
         Self->RunTxHeartbeat(ctx);
     }
@@ -869,6 +1325,25 @@ public:
 
 void TController::RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaChangeDstAlterResult(this, ev), ctx);
+}
+
+void TController::SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
+        const TVector<TString>& indexes, const TActorContext& ctx)
+{
+    if (target.GetNotReplicatedIndexes() == indexes) {
+        return;
+    }
+
+    target.SetNotReplicatedIndexes(indexes);
+    db.Table<Schema::Targets>().Key(rid, target.GetId()).Update(
+        NIceDb::TUpdate<Schema::Targets::NotReplicatedIndexes>(JoinSeq("/", indexes)));
+    if (!indexes.empty()) {
+        YDB_LOG_WARN_CTX(ctx, "Source indexes are not replicated",
+            {"rid", rid},
+            {"tid", target.GetId()},
+            {"srcPath", target.GetSrcPath()},
+            {"indexes", JoinSeq(",", indexes)});
+    }
 }
 
 } // NKikimr::NReplication::NController

@@ -1,3 +1,4 @@
+#include <ydb/library/yql/providers/yt/async_io/yql_yt_message_stream_source.h>
 #include "kqp_compute_actor.h"
 #include "kqp_compute_actor_impl.h"
 
@@ -7,6 +8,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/federated_query/actors/lookup_actor/kikimr_lookup_factories.h>
 #include <ydb/core/kqp/runtime/kqp_compute.h>
+#include <ydb/core/kqp/runtime/common/kqp_remote_embedder_stage.h>
 #include <ydb/core/kqp/runtime/kqp_full_text_source.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
 #include <ydb/core/kqp/runtime/kqp_read_table.h>
@@ -20,8 +22,10 @@
 #include <ydb/library/yql/dq/actors/input_transforms/dq_input_transform_lookup_factory.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_block_hash_join.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_hash_combine.h>
+#include <ydb/library/yql/dq/comp_nodes/dq_scalar_hash_join.h>
 #include <ydb/library/yql/dq/proto/dq_tasks.pb.h>
 #include <ydb/library/yql/providers/generic/actors/yql_generic_provider_factories.h>
+#include <ydb/library/yql/providers/ydb_external/actors/dq_ydb_external_read_actor.h>
 #include <ydb/library/yql/providers/pq/async_io/dq_pq_control_plane_actor.h>
 #include <ydb/library/yql/providers/pq/async_io/dq_pq_info_aggregation_actor.h>
 #include <ydb/library/yql/providers/pq/async_io/dq_pq_read_actor.h>
@@ -53,6 +57,10 @@ TComputationNodeFactory GetKqpActorComputeFactory(TKqpScanComputeContext* comput
 
             auto name = callable.GetType()->GetName();
 
+            if (name == "KqpRemoteEmbedderStage"sv) {
+                return WrapKqpRemoteEmbedderStage(callable, ctx, *computeCtx);
+            }
+
             if (name == "KqpWideReadTable"sv) {
                 return WrapKqpScanWideReadTable(callable, ctx, *computeCtx);
             }
@@ -78,16 +86,16 @@ TComputationNodeFactory GetKqpActorComputeFactory(TKqpScanComputeContext* comput
                 return WrapDqBlockHashJoin(callable, ctx);
             }
 
+            if (name == "DqScalarHashJoin"sv) {
+                return WrapDqScalarHashJoin(callable, ctx);
+            }
+
             if (name == "DqHashCombine"sv) {
                 return WrapDqHashCombine(callable, ctx);
             }
 
             if (name == "DqHashAggregate"sv) {
                 return WrapDqHashAggregate(callable, ctx);
-            }
-
-            if (name == "FulltextAnalyze"sv) {
-                return WrapFulltextAnalyze(callable, ctx);
             }
 
             if (name == "KqpStreamEnumerate"sv) {
@@ -155,19 +163,24 @@ IDqOutputConsumer::TPtr TKqpTaskRunnerExecutionContext::CreateOutputConsumer(con
     const NKikimr::NMiniKQL::THolderFactory& holderFactory,
     TVector<IDqOutput::TPtr>&& outputs, NUdf::IPgBuilder* /* pgBuilder */) const
 {
+    IDqOutputConsumer::TPtr output;
     switch (outputDesc.GetTypeCase()) {
         case NDqProto::TTaskOutput::kRangePartition: {
             YQL_ENSURE(false, "unsupported");
         }
 
         case NDqProto::TTaskOutput::kEffects: {
-            return MakeIntrusive<TKqpApplyEffectsConsumer>(applyCtx);
+            output = MakeIntrusive<TKqpApplyEffectsConsumer>(applyCtx);
+            break;
         }
 
         default: {
-            return DqBuildOutputConsumer(outputDesc, type, typeEnv, holderFactory, std::move(outputs), MinFillPercentage_);
+            output = DqBuildOutputConsumer(outputDesc, type, typeEnv, holderFactory, std::move(outputs), MinFillPercentage_);
+            break;
         }
     }
+    ComputeCtx_.RegisterRemoteEmbedderOutput(output.Get());
+    return output;
 }
 
 NYql::NDq::IDqAsyncIoFactory::TPtr CreateKqpAsyncIoFactory(
@@ -192,12 +205,26 @@ NYql::NDq::IDqAsyncIoFactory::TPtr CreateKqpAsyncIoFactory(
 
     if (federatedQuerySetup) {
         auto s3HttpRetryPolicy = NYql::GetFqHTTPRetryPolicy();
-        s3ActorsFactory->RegisterS3ReadActorFactory(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway, s3HttpRetryPolicy, federatedQuerySetup->S3ReadActorFactoryConfig, nullptr, federatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles());
-        s3ActorsFactory->RegisterS3WriteActorFactory(*factory,  federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway, s3HttpRetryPolicy);
+        s3ActorsFactory->RegisterS3ReadActorFactory(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway,
+            s3HttpRetryPolicy, federatedQuerySetup->S3ReadActorFactoryConfig, nullptr, federatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles(),
+            counters->GetKqpCounters()->GetSubgroup("subsystem", "S3ReadActor"));
+        s3ActorsFactory->RegisterS3WriteActorFactory(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->HttpGateway,
+            {
+                .Default = s3HttpRetryPolicy,
+                .DataUpload = NYql::GetFqHTTPRetryPolicy(NYql::ERewindRetry::Enabled),
+            });
 
         if (federatedQuerySetup->ConnectorClient) {
             RegisterGenericProviderFactories(*factory, federatedQuerySetup->CredentialsFactory, federatedQuerySetup->ConnectorClient);
         }
+
+        // Register the runtime independently of compilation-time availability.
+        Y_VALIDATE(federatedQuerySetup->YdbExternalResources, "Missing YdbExternal resources");
+        NYql::NDq::RegisterYdbExternalReadActorFactory(
+            *factory, [resources = federatedQuerySetup->YdbExternalResources](bool useTls) {
+                return *resources->GetDriver(useTls);
+            },
+            federatedQuerySetup->CredentialsFactory);
 
         static_assert(
             static_cast<ui32>(NYql::NDq::EEventSpaceSolomonProvider::ES_SOLOMON_PROVIDER) == static_cast<ui32>(NKikimr::TKikimrEvents::ES_SOLOMON_PROVIDER),
@@ -212,7 +239,16 @@ NYql::NDq::IDqAsyncIoFactory::TPtr CreateKqpAsyncIoFactory(
         const auto& driver = federatedQuerySetup->Driver;
         Y_VALIDATE(driver, "Missing YDB driver in federated query setup");
 
-        NYql::NDq::RegisterDqPqReadActorFactory(*factory, *driver, federatedQuerySetup->CredentialsFactory, pqGateway, counters->GetKqpCounters()->GetSubgroup("subsystem", "DqSourceTracker"), {}, enableStreamingQueriesCounters);
+        NYql::NDq::RegisterDqPqReadActorFactory(
+            *factory,
+            *driver,
+            federatedQuerySetup->CredentialsFactory,
+            pqGateway,
+            counters->GetKqpCounters()->GetSubgroup("subsystem", "DqSourceTracker"),
+            {},
+            enableStreamingQueriesCounters,
+            NKikimr::AppData()->FeatureFlags.GetEnableStreamingQueryTopicAutopartitioning());
+        NYql::NDq::RegisterYtMessageStreamReadActorFactory(*factory, federatedQuerySetup->CredentialsFactory);
         NYql::NDq::RegisterDqPqWriteActorFactory(*factory, *driver, federatedQuerySetup->CredentialsFactory, pqGateway, counters->GetKqpCounters()->GetSubgroup("subsystem", "DqSinkTracker"), enableStreamingQueriesCounters, NKikimr::AppData()->FeatureFlags.GetEnableStreamingQueriesPqSinkDeduplication());
         NYql::NDq::RegisterDqPqInfoAggregationActorFactory(*factory);
         NYql::NDq::RegisterDqPqControlPlaneActorFactory(*factory, *driver, federatedQuerySetup->CredentialsFactory, pqGateway);

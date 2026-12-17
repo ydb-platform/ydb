@@ -20,6 +20,7 @@ TMessageEnricherActor::TMessageEnricherActor(ui64 tabletId, ui32 partitionId, co
     for (size_t i = 0; i < Replies.size(); ++i) {
         auto& pr = PendingResponses[i];
         pr.TotalMessages = Replies[i].Messages.size();
+        pr.Response->Record.SetWaitDurationMs(Replies[i].WaitDuration.MilliSeconds());
         pr.EnrichedCount = 0;
         pr.Sent = false;
 

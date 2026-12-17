@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = "server" ]; then
+    shift
+    exec /ydbd-bin server --grpc-public-host "$(hostname -i)" "$@"
+fi
+
+exec /ydbd-bin "$@"

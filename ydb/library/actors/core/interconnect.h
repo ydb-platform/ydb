@@ -109,6 +109,17 @@ namespace NActors {
                 : std::nullopt;
         }
 
+        // The data_center item alone (unlike GetDataCenterId(), which also includes the bridge pile name); unset
+        // when it is missing or empty. A legacy-only location yields the label packed into DataCenterNum, the same
+        // one GetDataCenterId() reports for it.
+        std::optional<TString> GetDataCenter() const {
+            auto comp = [](const auto& p, TKeys::E value) { return p.first < value; };
+            const auto it = std::lower_bound(Items.begin(), Items.end(), TKeys::DataCenter, comp);
+            return it != Items.end() && it->first == TKeys::DataCenter && it->second
+                ? std::make_optional(it->second)
+                : std::nullopt;
+        }
+
         bool HasKey(TKeys::E key) const {
             auto comp = [](const auto& p, TKeys::E value) { return p.first < value; };
             const auto it = std::lower_bound(Items.begin(), Items.end(), key, comp);

@@ -21,7 +21,7 @@
 
 #include <yt/yt/core/rpc/dispatcher.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
@@ -30,6 +30,8 @@
 #include <util/network/interface.h>
 
 #include <util/string/hex.h>
+
+#include <cstddef>
 
 #ifdef _win_
     #include <ws2ipdef.h>
@@ -351,21 +353,28 @@ TNetworkAddress TNetworkAddress::CreateIPv6Loopback(int port)
 
 TNetworkAddress TNetworkAddress::CreateUnixDomainSocketAddress(const std::string& socketPath)
 {
-#ifdef _linux_
-    // Abstract unix sockets are supported only on Linux.
+#if defined(_linux_) || defined(_darwin_)
     sockaddr_un sockAddr = {};
-    if (socketPath.size() > sizeof(sockAddr.sun_path)) {
+    auto maxPathLength = sizeof(sockAddr.sun_path);
+#ifdef _darwin_
+    --maxPathLength;
+    if (socketPath.empty() || socketPath.front() == '\0') {
+        THROW_ERROR_EXCEPTION("Abstract Unix domain sockets are not supported on this platform");
+    }
+#endif
+    if (socketPath.size() > maxPathLength) {
         THROW_ERROR_EXCEPTION("Unix domain socket path is too long")
             .With("socket_path", socketPath)
-            .With("max_socket_path_length", sizeof(sockAddr.sun_path));
+            .With("max_socket_path_length", maxPathLength);
     }
 
     sockAddr.sun_family = AF_UNIX;
     memcpy(sockAddr.sun_path, socketPath.data(), socketPath.length());
-    return TNetworkAddress(
-        *reinterpret_cast<sockaddr*>(&sockAddr),
-        sizeof(sockAddr.sun_family) +
-        socketPath.length());
+    auto addressLength = offsetof(sockaddr_un, sun_path) + socketPath.length();
+#ifdef _darwin_
+    sockAddr.sun_len = ++addressLength;
+#endif
+    return TNetworkAddress(*reinterpret_cast<sockaddr*>(&sockAddr), addressLength);
 #else
     Y_UNUSED(socketPath);
     YT_ABORT();
@@ -416,14 +425,15 @@ std::string ToString(const TNetworkAddress& address, const TNetworkAddressFormat
         case AF_UNIX: {
             const auto* typedAddr = reinterpret_cast<const sockaddr_un*>(sockAddr);
             //! See `man unix`.
-            if (address.GetLength() == sizeof(sa_family_t)) {
+            if (address.GetLength() <= offsetof(sockaddr_un, sun_path)) {
                 return "unix://[*unnamed*]";
             } else if (typedAddr->sun_path[0] == 0) {
-                auto addressRef = TStringBuf(typedAddr->sun_path + 1, address.GetLength() - 1 - sizeof(sa_family_t));
+                auto addressRef = TStringBuf(typedAddr->sun_path + 1, address.GetLength() - 1 - offsetof(sockaddr_un, sun_path));
                 auto quoted = Format("%Qv", addressRef);
                 return Format("unix://[%v]", quoted.substr(1, quoted.size() - 2));
             } else {
-                auto addressRef = std::string(typedAddr->sun_path, address.GetLength() - sizeof(sa_family_t));
+                auto pathLength = strnlen(typedAddr->sun_path, address.GetLength() - offsetof(sockaddr_un, sun_path));
+                auto addressRef = std::string(typedAddr->sun_path, pathLength);
                 return Format("unix://%v", NFS::GetRealPath(addressRef));
             }
         }
@@ -1085,7 +1095,7 @@ private:
 
     std::atomic<bool> HasCachedLocalAddresses_ = false;
     std::vector<TNetworkAddress> CachedLocalAddresses_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, CacheLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, CacheLock_);
 
     const TActionQueuePtr Queue_ = New<TActionQueue>("AddressResolver");
 
@@ -1279,36 +1289,6 @@ void TMtnAddress::SetBytesRangeValue(int leftIndex, int rightIndex, ui64 value)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-
-namespace {
-
-////////////////////////////////////////////////////////////////////////////////
-
-constexpr size_t MaxYPClusterNameSize = 32;
-
-////////////////////////////////////////////////////////////////////////////////
-
-} // namespace
-
-std::optional<TStringBuf> InferYPClusterFromHostNameRaw(TStringBuf hostName)
-{
-    auto start = hostName.find_first_of('.');
-    if (start == TStringBuf::npos) {
-        return {};
-    }
-    auto end = hostName.find_first_of('.', start + 1);
-    if (end == TStringBuf::npos) {
-        return {};
-    }
-    auto cluster = hostName.substr(start + 1, end - start - 1);
-    if (cluster.empty()) {
-        return {};
-    }
-    if (cluster.length() > MaxYPClusterNameSize) {
-        return {};
-    }
-    return {cluster};
-}
 
 std::optional<std::string> InferYPClusterFromHostName(TStringBuf hostName)
 {

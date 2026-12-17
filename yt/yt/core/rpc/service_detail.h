@@ -41,8 +41,8 @@
 
 #include <library/cpp/containers/concurrent_hash/concurrent_hash.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <atomic>
 
@@ -305,6 +305,14 @@ public:
         return *Response_;
     }
 
+    //! Call after filling the response. Charges the response protobuf to #tracker until the context
+    //! is destroyed and the serialized response body until its last reference is released.
+    void TrackResponseMemory(IMemoryUsageTrackerPtr tracker)
+    {
+        ResponseMemoryGuard_ = TMemoryUsageTrackerGuard::Acquire(tracker, Response_->SpaceUsedLong());
+        ResponseMemoryUsageTracker_ = std::move(tracker);
+    }
+
     using IServiceContext::Reply;
 
     void Reply()
@@ -331,6 +339,9 @@ public:
 
 protected:
     const THandlerInvocationOptions Options_;
+
+    IMemoryUsageTrackerPtr ResponseMemoryUsageTracker_;
+    TMemoryUsageTrackerGuard ResponseMemoryGuard_;
 
     typename TRequestPool::TObjectUniquePtr Request_;
     typename TResponsePool::TObjectUniquePtr Response_;
@@ -388,6 +399,10 @@ protected:
                     NYson::ReflectProtobufMessageType<TResponseMessage>(),
                     formatOptionsYson);
             }
+        }
+
+        if (ResponseMemoryUsageTracker_) {
+            serializedBody = ResponseMemoryUsageTracker_->Track(std::move(serializedBody));
         }
 
         auto responseAttachmentsFuture = AsyncCompressAttachments(Response_->Attachments(), attachmentCodecId);
@@ -668,7 +683,9 @@ protected:
         //! Like #RequestAttachmentsDptEnabled but for the response attachments.
         bool ResponseAttachmentsDptEnabled = false;
 
-        //! If |true| then requests and responses are pooled.
+        //! Allows request and response pooling for this method, including via configuration.
+        bool AllowPool = true;
+        //! Default pooling setting when #AllowPool is enabled.
         bool Pooled = true;
 
         // If |true| then method exception will be handled by |OnMethodError|.
@@ -692,6 +709,7 @@ protected:
         TMethodDescriptor SetStreamingEnabled(bool value) const;
         TMethodDescriptor SetRequestAttachmentsDptEnabled(bool value) const;
         TMethodDescriptor SetResponseAttachmentsDptEnabled(bool value) const;
+        TMethodDescriptor SetAllowPool(bool value) const;
         TMethodDescriptor SetPooled(bool value) const;
         TMethodDescriptor SetHandleMethodError(bool value) const;
     };
@@ -837,7 +855,7 @@ protected:
 
         std::atomic<ERequestTracingMode> TracingMode = ERequestTracingMode::Enable;
 
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, RequestQueuesLock);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, RequestQueuesLock);
         std::vector<TRequestQueue*> RequestQueues;
     };
 
@@ -974,13 +992,13 @@ private:
 
     std::atomic<bool> Active_ = false;
 
-    THashMap<std::string, TRuntimeMethodInfoPtr, THash<std::string>, TEqualTo<>> MethodMap_;
+    THashMap<std::string, TRuntimeMethodInfoPtr> MethodMap_;
 
     THashSet<int> SupportedServerFeatureIds_;
 
     struct TRequestBucket
     {
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
         THashMap<TRequestId, TWeakPtr<TServiceContext>> RequestIdToContext;
         THashMap<TRequestId, TPendingPayloadsEntry> RequestIdToPendingPayloads;
     };
@@ -996,7 +1014,7 @@ private:
 
     struct TReplyBusBucket
     {
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
         THashMap<NYT::NBus::IBusPtr, TReplyBusData> ReplyBusToData;
     };
 
@@ -1005,7 +1023,7 @@ private:
 
     struct TQueuedReplyBucket
     {
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
         THashMap<TRequestId, TFuture<void>> QueuedReplies;
     };
 
@@ -1036,7 +1054,7 @@ private:
 
     using TDiscoverRequestSet = TConcurrentHashMap<TCtxDiscoverPtr, int>;
     THashMap<std::string, TDiscoverRequestSet> DiscoverRequestsByPayload_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, DiscoverRequestsByPayloadLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, DiscoverRequestsByPayloadLock_);
 
     const TPerformanceCountersPtr PerformanceCounters_;
     const TMethodPerformanceCountersPtr UnknownMethodPerformanceCounters_;
@@ -1183,7 +1201,7 @@ private:
     const std::string Name_;
     const std::any Tag_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, RegisterLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, RegisterLock_);
     std::atomic<bool> Registered_ = false;
     TServiceBase* Service_;
     TServiceBase::TRuntimeMethodInfo* RuntimeInfo_ = nullptr;

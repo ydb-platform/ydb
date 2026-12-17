@@ -1,6 +1,7 @@
 #include "ydb_tools_infer.h"
 
 #include <ydb/library/arrow_inference/arrow_inference.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/lib/ydb_cli/common/interactive.h>
 #include <ydb/public/lib/ydb_cli/common/pretty_table.h>
 #include <ydb/public/lib/ydb_cli/common/print_utils.h>
@@ -15,7 +16,6 @@
 #include <library/cpp/string_utils/csv/csv.h>
 #include <util/string/builder.h>
 #include <util/string/strip.h>
-#include <util/string/subst.h>
 #include <util/stream/file.h>
 #include <regex>
 
@@ -92,7 +92,7 @@ void TCommandToolsInferCsv::Parse(TConfig& config) {
 
 namespace {
     std::string GetRelativePath(const std::string& fullPath, TClientCommand::TConfig& config) {
-        if (!config.Database) {
+        if (!config.Database || !config.Database.StartsWith('/')) {
             return fullPath;
         }
 
@@ -109,10 +109,7 @@ namespace {
     void PrintStringQuotedIfNeeded(TStringBuilder& builder, const TString& str) {
         for (size_t i = 0; i < str.size(); ++i) {
             if (!((str[i] >= '0' && str[i] <= '9' && i > 0) || (str[i] >= 'a' && str[i] <= 'z') || (str[i] >= 'A' && str[i] <= 'Z') || str[i] == '_')) {
-                TString escapedStr = str;
-                SubstGlobal(escapedStr, "\\", "\\\\");
-                SubstGlobal(escapedStr, "`", "\\`");
-                builder << '`' << escapedStr << '`';
+                builder << NKikimr::QuoteYqlIdentifier(str);
                 return;
             }
         }
@@ -346,7 +343,7 @@ int TCommandToolsInferCsv::Run(TConfig& config) {
         }
         query << ',' << Endl;
     }
-    query << "    PRIMARY KEY (`" << firstColumnName << "`) -- First column is chosen. Probably need to change this." << Endl;
+    query << "    PRIMARY KEY (" << NKikimr::QuoteYqlIdentifier(firstColumnName) << ") -- First column is chosen. Probably need to change this." << Endl;
     query <<
 R"()
 WITH (

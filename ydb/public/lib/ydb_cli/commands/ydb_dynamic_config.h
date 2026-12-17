@@ -36,6 +36,7 @@ public:
         bool allowEmptyDatabase);
     void Config(TConfig& config) override;
     void Parse(TConfig& config) override;
+    bool Prompt(TConfig& config) override;
     int Run(TConfig& config) override;
 
 private:

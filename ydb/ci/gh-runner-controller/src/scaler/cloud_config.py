@@ -1,4 +1,5 @@
 import pkgutil
+import shlex
 
 import yaml
 
@@ -8,19 +9,17 @@ def create_userdata(repo_url, gh_token, runner_name, runner_labels, ssh_keys, ag
 
     install_script = pkgutil.get_data(__name__, "scripts/install_runner.sh")
 
-    runner_labels = ",".join(runner_labels)
-
-    env_file = f"""
-RUNNER_USERNAME="{runner_username}"
-REPO_URL="{repo_url}"
-GITHUB_TOKEN="{gh_token}"
-RUNNER_NAME="{runner_name}"
-RUNNER_LABELS="{runner_labels}"
-AGENT_MIRROR_URL_PREFIX="{agent_mirror_url_prefix}"
-PRESET_NAME="{preset_name}"
-""".strip().encode(
-        "utf8"
-    )
+    env = {
+        "RUNNER_USERNAME": runner_username,
+        "REPO_URL": repo_url,
+        "GITHUB_TOKEN": gh_token,
+        "RUNNER_NAME": runner_name,
+        "RUNNER_LABELS": ",".join(runner_labels),
+        "AGENT_MIRROR_URL_PREFIX": agent_mirror_url_prefix,
+        "PRESET_NAME": preset_name,
+    }
+    # The installer sources this file as root. Keep every value a shell literal.
+    env_file = "".join(f"{key}={shlex.quote(str(value))}\n" for key, value in env.items()).encode("utf8")
 
     cloud_cfg = {
         "package_update": False,

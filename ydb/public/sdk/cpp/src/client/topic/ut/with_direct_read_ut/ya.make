@@ -1,5 +1,7 @@
 UNITTEST_FOR(ydb/public/sdk/cpp/src/client/topic)
 
+INCLUDE(${ARCADIA_ROOT}/ydb/public/sdk/cpp/tests/coverage.inc)
+
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
@@ -27,6 +29,7 @@ SRCS(
     describe_topic_ut.cpp
     direct_read_ut.cpp
     local_partition_ut.cpp
+    reader_metrics_ut.cpp
     topic_to_table_ut.cpp
 )
 

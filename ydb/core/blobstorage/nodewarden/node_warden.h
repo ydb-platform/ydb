@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/base/bridge_failover_on_startup.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
@@ -37,6 +38,7 @@ namespace NKikimr {
         std::unique_ptr<NKikimrConfig::TDomainsConfig> DomainsConfig;
         std::unique_ptr<NKikimrConfig::TSelfManagementConfig> SelfManagementConfig;
         std::unique_ptr<NKikimrConfig::TBridgeConfig> BridgeConfig;
+        std::optional<TBridgeFailoverOnStartup> BridgeFailoverOnStartup;
         std::unique_ptr<NKikimrConfig::TDynamicNodeConfig> DynamicNodeConfig;
         TString ConfigDirPath;
         std::optional<NKikimrBlobStorage::TYamlConfig> YamlConfig;
@@ -57,6 +59,7 @@ namespace NKikimr {
         bool EnableVDiskCooldownTimeout = false;
         TDuration RequestReportingThrottlerDelay = TDuration::Seconds(60);
         TDuration LongRequestThreshold = TDuration::Seconds(50);
+        TDuration SelfHealStateRequestTimeout;
 
         // debugging options
         bool VDiskReplPausedAtStart = false;
@@ -91,6 +94,9 @@ namespace NKikimr {
         return TActorId(0, TStringBuf("DistConfCCkr", 12));
     }
 
-    IActor *CreateDistconfBridgeConnectionCheckerActor(TBridgePileId selfBridgePileId);
+    // selfBridgePileId is the pile id resolved against local bridge config (it is used until the storage config is
+    // received), selfBridgePileName is the pile name from node's location
+    IActor *CreateDistconfBridgeConnectionCheckerActor(TBridgePileId selfBridgePileId,
+        std::optional<TString> selfBridgePileName);
 
 } // NKikimr

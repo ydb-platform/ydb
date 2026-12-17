@@ -253,8 +253,11 @@ class KiKiMRDistConfReassignStateStorageBaseTest(KiKiMRDistConfReassignStateStor
 
 class TestKiKiMRDistConfReassignStateStorageBadCases(KiKiMRDistConfReassignStateStorageBaseTest):
     def check_failed(self, req, message):
+        original_config = self.do_request_config()
         resp = self.do_request(req)
+        assert_eq(resp.get("Status"), "ERROR")
         assert_that(resp.get("ErrorReason", "").startswith(message), {"Response": resp, "Expected": message})
+        assert_eq(self.do_request_config(), original_config)
 
     def do_test(self, storageName):
         defaultRingGroup = get_ring_group(self.do_request_config(), storageName)
@@ -266,17 +269,17 @@ class TestKiKiMRDistConfReassignStateStorageBadCases(KiKiMRDistConfReassignState
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [defaultRingGroup, {"Ring": [{"Node": [4]}]}]}}},
                           f"{storageName} invalid ring group selection")
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [defaultRingGroup, {"NToSelect": 1, "Ring": [{"Ring": [{"Node": [4]}]}]}]}}},
-                          f"{storageName} too deep nested ring declaration")
+                          f"New {storageName} has too deep nested ring declaration")
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [defaultRingGroup, {"NToSelect": 1, "Ring": [{"Node": [4]}]}]}}},
                           "New introduced ring group should be WriteOnly")
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [defaultRingGroup, {"NToSelect": 2, "Ring": [{"Node": [4]}]}]}}},
                           f"{storageName} invalid ring group selection")
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [defaultRingGroup, {"NToSelect": 1, "Node": [4], "Ring": [{"Node": [4]}]}]}}},
-                          f"{storageName} Ring and Node are defined, use the one of them")
+                          f"New {storageName} Ring and Node are defined, use one of them")
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [{"WriteOnly": True, "NToSelect": 1, "Ring": [{"Node": [4]}]}, defaultRingGroup]}}},
-                          f"New {storageName} configuration first RingGroup is writeOnly")
+                          f"New {storageName} configuration first ring group is WriteOnly")
         self.check_failed({"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [defaultRingGroup, {"NToSelect": 1, "Ring": [{"RingGroupActorIdOffset": 2, "Node": [4]}]}]}}},
-                          f"{storageName} RingGroupActorIdOffset should be used in ring group level, not ring")
+                          f"New {storageName} RingGroupActorIdOffset should be used in ring group level, not ring")
         node = defaultRingGroup["Node"][0] if "Node" in defaultRingGroup else defaultRingGroup["Ring"][0]["Node"][0]
         cmd = {"ReconfigStateStorage": {f"{storageName}Config": {"RingGroups": [
             defaultRingGroup,
@@ -399,6 +402,7 @@ class TestKiKiMRChangeRingGroupWithConfigDistconfBadCases(KiKiMRDistConfReassign
         }
 
     def do_bad_case_test(self, ssConfig, message):
+        original_state_storage = self.do_request_config()
         fetched_config = fetch_config(self.config_client)
         parsed_fetched_config = yaml.safe_load(fetched_config)
         logger.debug(f"parsed_fetched_config: {yaml.dump(parsed_fetched_config)}")
@@ -410,10 +414,12 @@ class TestKiKiMRChangeRingGroupWithConfigDistconfBadCases(KiKiMRDistConfReassign
 
         assert_that(replace_config_response.operation.status == StatusIds.INTERNAL_ERROR)
         assert_that(replace_config_response.operation.issues[0].message.startswith(message))
+        assert_eq(yaml.safe_load(fetch_config(self.config_client)), yaml.safe_load(fetched_config))
+        assert_eq(self.do_request_config(), original_state_storage)
 
     def test(self):
         self.do_bad_case_test({"ring_groups": [{"nto_select": 10, "ring": [{"node": [1]}]}]},
-                              "Error while deriving StorageConfig: StateStorage NToSelect/rings differs")
+                              "Error while deriving StorageConfig: StateStorage ring group selection parameters differ")
         self.do_bad_case_test({"ring_groups": [
                               {"nto_select": 5, "ring": [{"node": [1]}, {"node": [2]}, {"node": [3]}, {"node": [4]}, {"node": [5]}, {"node": [6]}, {"node": [7]}, {"node": [8]}]},
                               {"nto_select": 10, "ring": [{"node": [1]}]}]},

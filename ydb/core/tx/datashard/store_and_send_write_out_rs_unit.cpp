@@ -63,7 +63,8 @@ EExecutionStatus TStoreAndSendWriteOutRSUnit::Execute(TOperation::TPtr op,
             auto lock = DataShard.SysLocksTable().GetRawLock(lockId, TRowVersion::Min());
             if (lock && lock->IsPersistent()) {
                 // Trackers have no logical lock to validate or cache.
-                AFL_ENSURE(!lock->IsTrackingOnly())("lockId", lockId);
+                YDB_LOG_ENSURE(!lock->IsTrackingOnly(),
+                    {"lockId", lockId});
                 TDataShardLocksDb locksDb(DataShard, txc);
                 lock->SetFrozen(&locksDb);
             }

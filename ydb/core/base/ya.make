@@ -18,6 +18,8 @@ SRCS(
     board_replica.cpp
     boot_type.cpp
     boot_type.h
+    bootstrapper_tablet_type.cpp
+    bootstrapper_tablet_type.h
     bridge.cpp
     bridge.h
     bridge_failover_on_startup.h
@@ -37,6 +39,8 @@ SRCS(
     feature_flags_service.h
     fulltext.cpp
     fulltext.h
+    fulltext_regex.cpp
+    fulltext_regex.h
     group_stat.cpp
     group_stat.h
     hive.h
@@ -105,6 +109,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/re2
     contrib/libs/snowball
     library/cpp/deprecated/atomic
     library/cpp/deprecated/enum_codegen

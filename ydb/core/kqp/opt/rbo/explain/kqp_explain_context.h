@@ -14,7 +14,8 @@ namespace NKikimr::NKqp {
 // Share one context across a plan's operators, result sets and output views.
 class TExplainContext {
 public:
-    TExplainContext();
+    explicit TExplainContext(bool enableCompilerOptimizations = false);
+    const bool EnableCompilerOptimizations;
     ~TExplainContext();
     NEval::TSession& Evaluation() noexcept;
     TString DescribeOpaqueExpression(const NYql::TExprNode::TPtr& node);

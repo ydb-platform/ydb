@@ -2,12 +2,15 @@
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/tablet_flat/flat_page_iface.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include "datashard_ut_common_kqp.h"
 
 #include <util/digest/multi.h>
+#include <util/generic/size_literals.h>
 #include <util/random/fast.h>
 #include <util/string/join.h>
 
@@ -327,6 +330,104 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Try waiting for lock 2 result now
         lockRows.ExpectResult(req2);
+    }
+
+    Y_UNIT_TEST_TWIN(PrechargeColdLockKeys, UniqueIndex) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        auto [runtime, server, sender] = TestCreateServer(pm, settings);
+
+        // Use one uncompressed row per page and one index node so index misses
+        // don't split the first batch of data pages.
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        policy->MinBTreeIndexNodeSize = 128_KB;
+        auto opts = TShardedTableOptions()
+            .Columns({{"uniq", "Int32", true, false}, {"pk", "Int32", true, false}, {"payload", "String", false, false}})
+            .Families({{.Name = "default", .ColumnCodec = NKikimrSchemeOp::ColumnCodecPlain}})
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        if (UniqueIndex) {
+            opts.Indexes({{"idx", {"uniq"}, {"payload"}, NKikimrSchemeOp::EIndexTypeGlobalUnique}});
+        }
+        CreateShardedTable(server, sender, "/Root", "table", opts);
+        constexpr ui32 rowCount = 1024;
+        constexpr ui32 payloadSize = 8_KB;
+        TStringBuilder query;
+        query << "$payload = '" << TString(payloadSize, 'x') << "';\n"
+              << "$rows = ListMap(ListFromRange(0, " << rowCount << "), ($i) -> (\n"
+              << "    AsStruct($i AS uniq, 10 AS pk, $payload AS payload)));\n"
+              << "UPSERT INTO `/Root/table` SELECT * FROM AS_TABLE($rows);";
+        UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime, query), "<empty>");
+        const TString path = UniqueIndex ? "/Root/table/idx/indexImplTable" : "/Root/table";
+        const auto tableId = ResolveTableId(server, sender, path);
+        const auto shard = GetTableShards(server, sender, path).at(0);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId, false).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+        RebootTablet(runtime, shard, sender);
+
+        TTestPipe pipe(runtime, shard);
+        TLockHandle lock(123, runtime.GetActorSystem(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+        size_t firstDataPages = 0;
+        ui64 maxPageBytes = 0;
+        ui64 maxDataBytes = 0;
+        auto observer = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
+            if (ev->Cookie != static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction)
+                    || ev->Get()->PageCollection->Label().TabletID() != shard) {
+                return;
+            }
+            size_t dataPages = 0;
+            ui64 dataBytes = 0;
+            for (const auto& page : ev->Get()->Pages) {
+                if (page.Type == NTable::NPage::EPage::DataPage && page.Size >= payloadSize) {
+                    ++dataPages;
+                    dataBytes += page.Size;
+                    maxPageBytes = Max(maxPageBytes, page.Size);
+                }
+            }
+            if (!firstDataPages) {
+                firstDataPages = dataPages;
+            }
+            maxDataBytes = Max(maxDataBytes, dataBytes);
+        });
+
+        // Keys past the end of the part consume probes but no data pages. The first
+        // 32767 probes cover 128 real rows, leaving 7 MiB to exercise the byte limit.
+        constexpr ui32 firstRows = 128;
+        constexpr ui32 missingKeys = 32767 - firstRows;
+        // A different PK suffix still matches a unique prefix.
+        TKeysBuilder keys(2);
+        const i32 suffix = UniqueIndex ? 20 : 10;
+        std::move(keys).Add(0).Add(suffix);
+        for (ui32 i = 0; i < missingKeys; ++i) {
+            std::move(keys).Add(rowCount + i).Add(suffix);
+        }
+        for (ui32 key = 1; key < rowCount; ++key) {
+            std::move(keys).Add(key).Add(suffix);
+        }
+        auto request = lockRows.SendRequest(lock, tableId, std::move(keys).Build(), [](auto* req) {
+            req->Record.AddColumnIds(2);
+            req->Record.SetSkipAbsent(true);
+        });
+        auto result = lockRows.ExpectResult(request);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.LockedKeysSize(), rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.SkippedAbsentKeysSize(), missingKeys);
+        for (ui32 i = 0; i < missingKeys; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetSkippedAbsentKeys(i), i + 1);
+        }
+        for (ui32 i = 0; i < rowCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetLockedKeys(i), i == 0 ? 0 : i + missingKeys);
+        }
+        // The last probe may also fetch the page immediately after its key.
+        UNIT_ASSERT_GE(firstDataPages, firstRows);
+        UNIT_ASSERT_LE(firstDataPages, firstRows + 1);
+        // Later batches should be larger. Overlapping probes can charge a page
+        // repeatedly, and the final probe can touch a row and both neighbours.
+        UNIT_ASSERT_GT(maxDataBytes, firstDataPages * maxPageBytes);
+        UNIT_ASSERT_LE(maxDataBytes, 5_MB + 3 * maxPageBytes);
     }
 
     Y_UNIT_TEST(RequestCancelledOnSplit) {

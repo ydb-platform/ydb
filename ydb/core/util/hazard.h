@@ -20,6 +20,7 @@ namespace NKikimr {
     {
         friend class THazardDomain;
         friend class THazardCache;
+        friend class TAutoHazardPointer;
 
     private:
         THazardPointer() noexcept = default;
@@ -49,6 +50,7 @@ namespace NKikimr {
 
     private:
         std::atomic<void*> ProtectedPointer{ nullptr };
+        std::atomic<size_t> Owners{ 0 };
         THazardPointer* CachedNext = nullptr;
     };
 
@@ -175,6 +177,22 @@ namespace NKikimr {
             Clear();
         }
 
+        TAutoHazardPointer(const TAutoHazardPointer& rhs) noexcept
+            : Domain(rhs.Domain)
+            , Pointer(rhs.Pointer)
+        {
+            if (Pointer) {
+                Pointer->Owners.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        TAutoHazardPointer& operator=(const TAutoHazardPointer& rhs) noexcept {
+            if (this != &rhs) {
+                *this = TAutoHazardPointer(rhs);
+            }
+            return *this;
+        }
+
         TAutoHazardPointer(TAutoHazardPointer&& rhs) noexcept
             : Domain(rhs.Domain)
             , Pointer(rhs.Pointer)
@@ -193,17 +211,27 @@ namespace NKikimr {
         }
 
         void* Protect(const std::atomic<void*>& ptr) noexcept {
-            if (!Pointer) {
-                Y_ABORT_UNLESS(Domain, "Uninitialized hazard pointer");
-                Pointer = Domain->Acquire();
+            // Observe the last reader's release before republishing a shared slot.
+            if (Pointer && Pointer->Owners.load(std::memory_order_acquire) == 1) {
+                return Pointer->Protect(ptr);
             }
-            return Pointer->Protect(ptr);
+
+            // Copies share the same published hazard until one follows another edge.
+            Y_ABORT_UNLESS(Domain, "Uninitialized hazard pointer");
+            auto* next = Domain->Acquire();
+            next->Owners.store(1, std::memory_order_relaxed);
+            void* value = next->Protect(ptr);
+            Clear();
+            Pointer = next;
+            return value;
         }
 
         void Clear() noexcept {
             if (Pointer) {
-                Pointer->Clear();
-                Domain->Release(Pointer);
+                if (Pointer->Owners.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    Pointer->Clear();
+                    Domain->Release(Pointer);
+                }
                 Pointer = nullptr;
             }
         }

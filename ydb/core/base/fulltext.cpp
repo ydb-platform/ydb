@@ -1,5 +1,6 @@
 #include "fulltext.h"
 #include "fulltext_query.h"
+#include "fulltext_regex.h"
 #include "superlemmer.h"
 
 #include <contrib/libs/snowball/include/libstemmer.h>
@@ -812,14 +813,14 @@ void BuildNgrams(const TString& token, size_t lengthMin, size_t lengthMax, bool 
     while (ngram_begin_ptr < end) {
         const unsigned char* ngram_end_ptr = ngram_begin_ptr;
         size_t ngram_length = 0;
-        while (ngram_end_ptr < end) {
+        while (ngram_end_ptr < end && ngram_length < lengthMax) {
             if (SafeReadUTF8Char(symbol, symbolBytes, ngram_end_ptr, end) != RECODE_OK) {
                 Y_ASSERT(false); // should already be validated during tokenization
                 return;
             }
             ngram_length++;
             ngram_end_ptr += symbolBytes;
-            if (lengthMin <= ngram_length && ngram_length <= lengthMax) {
+            if (lengthMin <= ngram_length) {
                 ngrams.emplace_back((const char*)ngram_begin_ptr, ngram_end_ptr - ngram_begin_ptr);
             }
         }
@@ -963,21 +964,26 @@ TVector<TString> BuildSearchTerms(const TString& query, const Ydb::Table::Fullte
 TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::optional<char> escape,
     const Ydb::Table::FulltextIndexSettings::Analyzers& settings)
 {
+    if (mode == "REGEX") {
+        return BuildRegexCandidates(text, settings).UniqueTerms();
+    }
+    if (mode == "REGEX_EXACT") {
+        return ExactRegexPostingTerms(text, settings);
+    }
     if (mode == "ILIKE" && !settings.use_filter_lowercase()) {
         return {};
     }
     const bool like = mode == "LIKE" || mode == "ILIKE";
-    const bool startsWithAny = mode == "ENDS_WITH" || mode == "CONTAINS";
-    const bool endsWithAny = mode == "STARTS_WITH" || mode == "CONTAINS";
+    const bool contains = mode == "CONTAINS" || mode == "REGEX_LITERAL";
+    const bool startsWithAny = mode == "ENDS_WITH" || contains;
+    const bool endsWithAny = mode == "STARTS_WITH" || contains;
     Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
-    // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
-    // terms from its escaped-backslash and NUL quoting bugs.
+    // Preserve the escapes ignored by Re2::PatternFromLike and avoid unsafe
+    // terms when the escape character occurs in its \x00 encoding of NUL.
     if (like && escape) {
         if (*escape == '\0' || *escape == '%' || *escape == '_' || *escape == '\\') {
             escape.reset();
-        } else if (text.find(TString(1, *escape) + '\\') != TStringBuf::npos ||
-            ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos))
-        {
+        } else if ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos) {
             return {};
         }
     }
@@ -1032,11 +1038,12 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
                     : analyzers.tokenizer() != Ydb::Table::FulltextIndexSettings::KEYWORD && IsWhitespace(symbol) &&
                         (analyzers.tokenizer() != Ydb::Table::FulltextIndexSettings::STANDARD || !IsKatakanaOrSymbol(symbol));
                 if (!delimiter && analyzers.tokenizer() == Ydb::Table::FulltextIndexSettings::STANDARD &&
-                    previous != 0x200D && IsNonStandard(symbol) &&
+                    previous != 0x200D && !(previous == '"' && IsHebrew(symbol)) && IsNonStandard(symbol) &&
                     !IsExtendNumLet(symbol) && !IsExtendOrFormat(symbol) &&
                     !IsMidLetterChar(symbol) && !IsMidNumberChar(symbol) && symbol != '\"' && symbol != '\'')
                 {
-                    // Reuse the tokenizer to distinguish punctuation from script-specific tokens.
+                    // A ZWJ or Hebrew double quote can absorb punctuation into the preceding token.
+                    // Otherwise reuse the tokenizer to distinguish punctuation from script-specific tokens.
                     separatorTokens.clear();
                     TokenizeStandard(TStringBuf(reinterpret_cast<const char*>(ptr), bytes), separatorTokens, {});
                     delimiter = separatorTokens.empty();
@@ -1076,7 +1083,12 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
                     ptr += bytes;
                     continue;
                 }
-                if (IsALetter(symbol) || IsDecdigit(symbol) || IsWhitespace(symbol) || !mayBeJoined) {
+                if (mode == "REGEX_LITERAL" && IsDecdigit(symbol) && IsSouthEastAsian(symbol)) {
+                    // A preceding Southeast Asian token can absorb this digit and split it from the next letter.
+                    return;
+                }
+                if (IsALetter(symbol) || IsDecdigit(symbol) ||
+                    (IsWhitespace(symbol) && !IsKatakanaOrSymbol(symbol)) || !mayBeJoined) {
                     break;
                 }
                 ptr += bytes;
@@ -1111,12 +1123,16 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
         literal = TString(text);
         appendLiteral(endsWithAny);
     } else {
-        for (size_t i = 0; i < text.size(); ++i) {
-            const char c = text[i];
-            if (escape && c == *escape) {
-                if (i + 1 < text.size()) {
-                    literal.push_back(text[++i]);
-                }
+        bool escapeOn = false;
+        for (const char c : text) {
+            if (escapeOn) {
+                literal.push_back(c);
+                // FIXME: Re2::PatternFromLike incorrectly keeps ESCAPE active
+                // across backslashes. Once the UDF is fixed, clear escapeOn
+                // unconditionally here and update the corresponding tests.
+                escapeOn = c == '\\';
+            } else if (escape && c == *escape) {
+                escapeOn = true;
             } else if (c == '%' || c == '_') {
                 appendLiteral(true);
                 followsWildcard = true;

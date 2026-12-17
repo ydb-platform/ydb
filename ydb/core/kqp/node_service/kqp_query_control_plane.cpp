@@ -26,42 +26,43 @@
 
 namespace NKikimr::NKqp {
 
+struct TQueryMemoryTaskSlot {
+    const ui64 TaskId;
+    std::atomic<ui64> ReservedMemory;
+    std::atomic<ui64> ExtraMemory = 0;
+};
+
 class TQueryMemoryAccounting {
 public:
-    struct TTaskSlot {
-        const ui64 TaskId;
-        std::atomic<ui64> ReservedMemory;
-        std::atomic<ui64> ExtraMemory = 0;
-    };
-    using TSlot = std::list<TTaskSlot>::iterator;
+    using TSlot = std::list<TQueryMemoryTaskSlot>::iterator;
 
     TSlot RegisterTask(ui64 taskId, ui64 limit) {
         std::lock_guard guard(Mutex);
         auto slot = Tasks.emplace(Tasks.end(), taskId, limit);
-        TotalReservedMemory.fetch_add(limit, std::memory_order_relaxed);
+        TaskReservedMemory.fetch_add(limit, std::memory_order_relaxed);
+        TaskCount.store(Tasks.size(), std::memory_order_relaxed);
         return slot;
     }
 
     void RemoveTask(TSlot slot) {
         std::lock_guard guard(Mutex);
-        TotalReservedMemory.fetch_sub(slot->ReservedMemory.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        TaskReservedMemory.fetch_sub(slot->ReservedMemory.load(std::memory_order_relaxed), std::memory_order_relaxed);
         TotalExtraMemory.fetch_sub(slot->ExtraMemory.load(std::memory_order_relaxed), std::memory_order_relaxed);
         Tasks.erase(slot);
+        TaskCount.store(Tasks.size(), std::memory_order_relaxed);
     }
 
     void UpdateTask(TSlot slot, ui64 limit, ui64 extra) {
-        Publish(slot->ReservedMemory, TotalReservedMemory, limit);
+        Publish(slot->ReservedMemory, TaskReservedMemory, limit);
         Publish(slot->ExtraMemory, TotalExtraMemory, extra);
     }
 
     void AddChannelMemory(ui64 bytes) {
-        TotalReservedMemory.fetch_add(bytes, std::memory_order_relaxed);
         ChannelReservedMemory.fetch_add(bytes, std::memory_order_relaxed);
     }
 
     void FreeChannelMemory(ui64 bytes) {
         ChannelReservedMemory.fetch_sub(bytes, std::memory_order_relaxed);
-        TotalReservedMemory.fetch_sub(bytes, std::memory_order_relaxed);
     }
 
     ui64 GetChannelMemory() const {
@@ -69,7 +70,19 @@ public:
     }
 
     TQueryMemoryTotals GetTotals() const {
-        return {TotalReservedMemory.load(std::memory_order_relaxed), TotalExtraMemory.load(std::memory_order_relaxed)};
+        return {TaskReservedMemory.load(std::memory_order_relaxed) + GetChannelMemory(),
+            TotalExtraMemory.load(std::memory_order_relaxed)};
+    }
+
+    i64 GetMemoryAvailability(i64 base, const TQueryMemoryTaskSlot& caller) const {
+        if (base == std::numeric_limits<i64>::max()) {
+            return base;
+        }
+        const __int128 actual = TaskReservedMemory.load(std::memory_order_relaxed);
+        const __int128 callerReserved = caller.ReservedMemory.load(std::memory_order_relaxed);
+        const __int128 estimated = callerReserved * TaskCount.load(std::memory_order_relaxed);
+        return std::clamp<__int128>(base + actual - estimated,
+            std::numeric_limits<i64>::min(), base);
     }
 
     TQueryMemoryDetails GetDetails() const {
@@ -98,15 +111,22 @@ private:
     }
 
     mutable std::mutex Mutex;
-    std::list<TTaskSlot> Tasks;
-    std::atomic<ui64> TotalReservedMemory = 0;
+    std::list<TQueryMemoryTaskSlot> Tasks;
+    std::atomic<size_t> TaskCount = 0;
+    std::atomic<ui64> TaskReservedMemory = 0;
     std::atomic<ui64> TotalExtraMemory = 0;
     std::atomic<ui64> ChannelReservedMemory = 0;
 };
 
-IQueryQuotaManager::IQueryQuotaManager()
+IQueryQuotaManager::IQueryQuotaManager(bool enableTaskAwareMemoryAvailability)
     : MemoryAccounting(std::make_shared<TQueryMemoryAccounting>())
+    , EnableTaskAwareMemoryAvailability(enableTaskAwareMemoryAvailability)
 {}
+
+i64 IQueryQuotaManager::GetMemoryAvailability(const TQueryMemoryTaskSlot& caller) const {
+    const i64 base = GetMemoryAvailability();
+    return EnableTaskAwareMemoryAvailability ? MemoryAccounting->GetMemoryAvailability(base, caller) : base;
+}
 
 TQueryMemoryTotals IQueryQuotaManager::GetMemoryTotals() const {
     return MemoryAccounting->GetTotals();
@@ -121,8 +141,9 @@ namespace {
 // Everything is taken from the resource manager, see FeatureFlags.EnableComputeSchedulerMemory
 class TQueryQuotaManager final : public IQueryQuotaManager {
 public:
-    explicit TQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx)
-        : Tx(std::move(tx))
+    TQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, bool enableTaskAwareMemoryAvailability)
+        : IQueryQuotaManager(enableTaskAwareMemoryAvailability)
+        , Tx(std::move(tx))
     {
         Y_ABORT_UNLESS(Tx && Tx->ResourceManager);
     }
@@ -237,8 +258,10 @@ private:
 // The execution units are taken from the resource manager, the memory - from the compute scheduler
 class TSchedulerQueryQuotaManager final : public IQueryQuotaManager {
 public:
-    TSchedulerQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory, ui64 taskMemory)
-        : Tx(std::move(tx))
+    TSchedulerQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory, ui64 taskMemory,
+        bool enableTaskAwareMemoryAvailability)
+        : IQueryQuotaManager(enableTaskAwareMemoryAvailability)
+        , Tx(std::move(tx))
         , Memory(std::move(memory))
         , TaskMemory(taskMemory)
     {
@@ -494,13 +517,13 @@ private:
 
 } // namespace
 
-TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx) {
-    return std::make_shared<TQueryQuotaManager>(std::move(tx));
+TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, bool enableTaskAwareMemoryAvailability) {
+    return std::make_shared<TQueryQuotaManager>(std::move(tx), enableTaskAwareMemoryAvailability);
 }
 
 TQueryQuotaManagerPtr CreateQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
-    ui64 taskMemory) {
-    return std::make_shared<TSchedulerQueryQuotaManager>(std::move(tx), std::move(memory), taskMemory);
+    ui64 taskMemory, bool enableTaskAwareMemoryAvailability) {
+    return std::make_shared<TSchedulerQueryQuotaManager>(std::move(tx), std::move(memory), taskMemory, enableTaskAwareMemoryAvailability);
 }
 
 // for CA/task, is NOT thread safe
@@ -577,7 +600,7 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     }
 
     i64 GetExtraMemoryAvailability() const override {
-        return Query->GetMemoryAvailability();
+        return Query->GetMemoryAvailability(*Slot);
     }
 
     TString MemoryConsumptionDetails() const override {
@@ -887,11 +910,11 @@ public:
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
                     poolId, /* memoryPoolPercent */ 100.0, msg.GetDatabase(), CaFactory_->GetVerboseMemoryLimitException()),
                     NScheduler::CreateSchedulableMemory(query, databaseId, poolId, CaFactory_->ElasticMemoryPercent),
-                    CaFactory_->TaskMemory);
+                    CaFactory_->TaskMemory, CaFactory_->EnableTaskAwareMemoryAvailability.load());
             } else {
                 QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(ResourceManager_, txId, TInstant::Now(),
                     poolId, msg.GetMemoryPoolPercent(),
-                    msg.GetDatabase(),  CaFactory_->GetVerboseMemoryLimitException()));
+                    msg.GetDatabase(), CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
             }
         }
 

@@ -1,0 +1,23 @@
+YQL_EXPORT_SYMBOLS(
+    YqlPureCalcImportArrowV1
+    YqlPureCalcExportArrowV1
+    YqlPureCalcArrowDatumV1
+    YqlPureCalcCreateV1
+    YqlPureCalcFreeFactoryV1
+    YqlPureCalcAddUdfV1
+    YqlPureCalcCountersV1
+    YqlPureCalcCompileV1
+    YqlPureCalcFreeProgramV1
+    YqlPureCalcProgramV1
+    YqlPureCalcWorkerV1
+    YqlPureCalcLoggingV1
+    YqlPureCalcAllocatorV1
+    YqlPureCalcFreeResultV1
+    YqlPureCalcResultV1
+    YqlPureCalcErrorV1
+    YqlPureCalcIsCompileErrorV1
+    YqlPureCalcExceptionKindV1
+    YqlPureCalcTakeHandleV1
+    YqlPureCalcGetHandleV1
+    YqlPureCalcSystemStatusV1
+)

@@ -170,13 +170,8 @@ public:
         HiveDomainStats[RootHiveId] = MakeRequestHiveDomainStats(RootHiveId);
         if (AppData()->BridgeModeEnabled) {
             if (Database.empty()) {
-                auto request = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorage>();
-                request->Record.SetView(NKikimrBridge::TStorageQuery::DATABASES);
-                request->Record.SetGroupByStoragePool(true);
-                request->Record.SetIncludeSyncMetrics(true);
-                BridgeStorageResponse = MakeRequestToTablet<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>(
-                    GetBSControllerId(), request.release());
-            } else {
+                RequestBridgeStorage();
+            } else if (Database != DomainPath) {
                 PoolsResponse = MakeCachedRequestBSControllerPools();
             }
         }
@@ -772,7 +767,7 @@ public:
     };
 
     void MaybeRequestBridgeStorage() {
-        if (!AppData()->BridgeModeEnabled || Database.empty() || BridgeStorageResponse || !PoolsResponse || !PoolsResponse->IsOk()) {
+        if (!AppData()->BridgeModeEnabled || Database.empty() || BridgeStorageResponse) {
             return;
         }
         const auto it = NavigateKeySetResult.find(Database);
@@ -780,26 +775,38 @@ public:
             return;
         }
         const auto& entry = it->second.Get()->Request->ResultSet.front();
-        if (!entry.DomainInfo || !entry.DomainDescription) {
-            return;
-        }
         const auto* resource = ResourceNavigateResponse && ResourceNavigateResponse->IsOk()
             ? &ResourceNavigateResponse->Get()->Request->ResultSet.front() : nullptr;
         const auto poolNames = GetBridgeDatabaseStoragePools(entry, resource);
         if (!poolNames) {
             return;
         }
-        const auto pools = FindBridgeDatabasePoolEntries(*poolNames, PoolsResponse->Get()->Record);
-        if (!pools) {
+        if (poolNames->empty()) {
+            if (Database == DomainPath) {
+                RequestBridgeStorage();
+            }
             return;
         }
+        if (!PoolsResponse) {
+            PoolsResponse = MakeCachedRequestBSControllerPools();
+        }
+        if (!PoolsResponse->IsOk()) {
+            return;
+        }
+        if (const auto pools = FindBridgeDatabasePoolEntries(*poolNames, PoolsResponse->Get()->Record)) {
+            RequestBridgeStorage(*pools);
+        }
+    }
+
+    void RequestBridgeStorage(const THashMap<TString, const NKikimrSysView::TStoragePoolEntry*>& pools = {}) {
         auto request = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorage>();
         auto& query = request->Record;
         query.SetView(NKikimrBridge::TStorageQuery::DATABASES);
         query.SetGroupByStoragePool(true);
         query.SetIncludeSyncMetrics(true);
-        query.SetFilterPools(true);
-        for (const auto& [_, pool] : *pools) {
+        query.SetFilterPools(!Database.empty());
+        query.SetIncludeStaticStorageMode(Database.empty() || (Database == DomainPath && pools.empty()));
+        for (const auto& [_, pool] : pools) {
             auto* id = query.AddStoragePoolIds();
             id->set_box_id(pool->GetKey().GetBoxId());
             id->set_pool_id(pool->GetKey().GetStoragePoolId());
@@ -1036,15 +1043,20 @@ public:
                 if (tenant.GetType() == NKikimrViewer::UnknownTenantType) {
                     tenant.SetType(NKikimrViewer::Dedicated);
                 }
+                auto storageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
                 if (const auto it = bridgeStats.find(subDomainKey); it != bridgeStats.end()) {
                     const auto& stats = it->second;
-                    if (stats.Mode == NKikimrBridge::BRIDGED || stats.Mode == NKikimrBridge::ORDINARY) {
-                        tenant.SetBridgeMode(stats.Mode == NKikimrBridge::BRIDGED);
-                    }
+                    storageMode = stats.Mode;
                     tenant.SetBridgeSyncStatus(stats.GetStatus());
                     if (stats.Mode != NKikimrBridge::ORDINARY) {
                         FillBridgeSync(stats.Groups, *tenant.MutableBridgeSync());
                     }
+                } else if (id == RootId && entry.DomainDescription && entry.DomainDescription->Description.GetStoragePools().empty() &&
+                        BridgeStorageResponse && BridgeStorageResponse->IsOk()) {
+                    storageMode = BridgeStorageResponse->Get()->Record.GetStaticStorageMode();
+                }
+                if (storageMode == NKikimrBridge::BRIDGED || storageMode == NKikimrBridge::ORDINARY) {
+                    tenant.SetBridgeMode(storageMode == NKikimrBridge::BRIDGED);
                 }
                 tenant.SetCreateTime(TInstant::MicroSeconds(entry.CreateStep).MilliSeconds());
                 if (entry.SecurityObject) {

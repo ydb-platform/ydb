@@ -2,11 +2,14 @@
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/common/snapshot.h>
 #include <ydb/core/tx/columnshard/counters/columnshard.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/message_seqno.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
+
+#include <optional>
 
 namespace NKikimr::NOlap::NTxInteractions {
 class TManager;
@@ -173,7 +176,16 @@ enum class ETxOperatorStatus {
     Any
 };
 
-class TTxController {
+class IPlannedTxs {
+public:
+    virtual ~IPlannedTxs() = default;
+
+    // Includes transactions that have executed and are waiting for Complete().
+    virtual std::optional<NOlap::TSnapshot> GetFirstPlannedTx() const = 0;
+    virtual std::optional<NOlap::TSnapshot> GetNextTxToExecute() const = 0;
+};
+
+class TTxController: public IPlannedTxs {
 public:
     struct TPlanQueueItem {
         const ui64 Step = 0;
@@ -508,7 +520,7 @@ public:
         if (!txInfo) {
             return;
         }
-        GetTxOperator(txInfo->TxId, ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
+        GetTxOperator(txInfo->GetTxId(), ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
     }
 
     ui64 GetMemoryUsage() const;
@@ -531,13 +543,13 @@ public:
     bool ExecuteOnCancel(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
-    std::optional<TPlanQueueItem> GetNextTxToExecute() const;
+    std::optional<NOlap::TSnapshot> GetNextTxToExecute() const override;
     std::optional<TTxInfo> PopFirstPlannedTx();
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     void ProgressOnComplete(const TPlanQueueItem& tx);
     THashSet<ui64> GetTxs() const;
 
-    std::optional<TPlanQueueItem> GetFirstPlannedTx() const;
+    std::optional<NOlap::TSnapshot> GetFirstPlannedTx() const override;
     std::optional<TTxInfo> GetTxInfo(const ui64 txId, ETxOperatorStatus status) const;
     TTxInfo GetTxInfoVerified(const ui64 txId, ETxOperatorStatus status) const;
     NEvents::TDataEvents::TCoordinatorInfo BuildCoordinatorInfo(const TTxInfo& txInfo) const;

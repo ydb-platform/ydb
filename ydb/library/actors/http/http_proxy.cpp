@@ -89,7 +89,8 @@ protected:
     template<typename TEventType>
     TAutoPtr<NActors::IEventHandle> Forward(const TActorId& dest, TAutoPtr<NActors::TEventHandle<TEventType>>&& event) {
         auto self(SelfId());
-        return new IEventHandle(dest, event->Sender, event->Release().Release(), event->Flags, event->Cookie, &self, std::move(event->TraceId));
+        const auto flags = event->Flags | IEventHandle::FlagForwardOnNondelivery;
+        return new IEventHandle(dest, event->Sender, event->Release().Release(), flags, event->Cookie, &self, std::move(event->TraceId));
     }
 
     void Handle(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {

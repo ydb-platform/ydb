@@ -358,6 +358,9 @@ struct Schema : NIceDb::Schema {
         struct TargetInvariant : Column<31, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TGroupState::ETargetInvariant; };
 
         struct BackupPileName : Column<32, NScheme::NTypeIds::String> {};
+        struct VDiskFreshLogoBlobBTreeNumLeadingDisks : Column<33, NScheme::NTypeIds::Uint32> {};
+        struct MinHugeBlobSizeInBytes : Column<34, NScheme::NTypeIds::Uint32> {};
+        struct AdditionalPDiskFilters : Column<35, NScheme::NTypeIds::String> {}; // serialized TPDiskFilterLists
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -366,7 +369,8 @@ struct Schema : NIceDb::Schema {
             VDiskKind, SpaceBytes, WriteIOPS, WriteBytesPerSecond, ReadIOPS, ReadBytesPerSecond, InMemCacheBytes,
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
             DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode,
-            TargetInvariant, BackupPileName>;
+            TargetInvariant, BackupPileName, VDiskFreshLogoBlobBTreeNumLeadingDisks, MinHugeBlobSizeInBytes,
+            AdditionalPDiskFilters>;
     };
 
     struct BoxStoragePoolUser : Table<121> {
@@ -533,14 +537,24 @@ struct Schema : NIceDb::Schema {
     struct BoxStoragePoolPDiskFilterV2 : Table<136> {
         using BoxId = BoxStoragePoolPDiskFilter::BoxId;
         using StoragePoolId = BoxStoragePoolPDiskFilter::StoragePoolId;
-        // A protobuf key allows adding filter properties without extending the table key.
-        struct Filter : Column<3, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TPDiskFilter; };
+        // Keep the exact protobuf bytes: parsing and serializing can change a key, including unknown fields.
+        struct Filter : Column<3, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<BoxId, StoragePoolId, Filter>;
         using TColumns = TableColumns<BoxId, StoragePoolId, Filter>;
     };
 
     // Table 137 was used for retired BlobDepot S3 namespaces.
+
+    struct BackupPileS3Settings : Table<139> {
+        struct PileName : Column<1, NScheme::NTypeIds::Utf8> {};
+        struct Revision : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct Settings : Column<3, NScheme::NTypeIds::String> {}; // serialized TBlobDepotS3Update
+        struct DefinitionGeneration : Column<4, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<PileName>;
+        using TColumns = TableColumns<PileName, Revision, Settings, DefinitionGeneration>;
+    };
 
     using TTables = SchemaTables<
         Node,
@@ -570,7 +584,8 @@ struct Schema : NIceDb::Schema {
         DirectBlockGroupTabletState,
         DirectBlockGroupClaims,
         DatabaseSpaceExhaustedPool,
-        BoxStoragePoolPDiskFilterV2
+        BoxStoragePoolPDiskFilterV2,
+        BackupPileS3Settings
     >;
 
     using TSettings = SchemaSettings<

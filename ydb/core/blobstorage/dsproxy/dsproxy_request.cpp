@@ -39,6 +39,8 @@ namespace NKikimr {
 
         if (Mon) {
             Mon->CountDormancyTransition(IsDormant);
+            // Reset before the first Put of the new active period can record bytes.
+            Mon->ResetThroughput();
         }
         if (MonActor) {
             Send(MonActor, new TEvSetProxyDormant(IsDormant));
@@ -260,7 +262,7 @@ namespace NKikimr {
         }
         BatchedPutRequestCount++;
 
-        Send(MonActor, new TEvThroughputAddRequest(ev->Get()->HandleClass, bytes));
+        Mon->CountThroughput(ev->Get()->HandleClass, bytes);
         EnableWilsonTracing(ev, Mon->PutSamplePPM);
 
         Y_DEBUG_ABORT_UNLESS(MinHugeBlobInBytes);
@@ -272,6 +274,9 @@ namespace NKikimr {
                 !BatchedPutIds.contains(ev->Get()->Id) &&
                 // A restarted cancellable put needs its own watcher when it sends requests to BSQueue.
                 !(ev->Get()->RestartCounter && ev->Get()->ExternalRelevanceWatcher)) {
+            if (AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             NKikimrBlobStorage::EPutHandleClass handleClass = ev->Get()->HandleClass;
             TEvBlobStorage::TEvPut::ETactic tactic = ev->Get()->Tactic;
             const bool reduceInterpileTraffic = ev->Get()->ReduceInterpileTraffic;
@@ -864,8 +869,13 @@ namespace NKikimr {
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
-                setRaceToError = true;
-                return false;
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {

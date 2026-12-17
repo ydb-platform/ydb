@@ -144,11 +144,11 @@ namespace NBoot {
                             // for borrowed parts, otherwise we cannot perform
                             // many important gc tasks without knowing the full
                             // list of blobs.
-                            if (schema.ColdBorrow && !bundle.Deltas && bundle.LargeGlobIds[0].Lead.TabletID() != Back->Tablet) {
+                            if (schema.ColdBorrow && !bundle.Deltas && bundle.PageCollections[0].Label().TabletID() != Back->Tablet) {
                                 Back->DatabaseImpl->Merge(
                                     se.Table,
                                     new NTable::TColdPartStore(
-                                        std::move(bundle.LargeGlobIds),
+                                        std::move(bundle.PageCollections),
                                         std::move(bundle.Legacy),
                                         std::move(bundle.Opaque),
                                         bundle.Epoch));
@@ -156,7 +156,7 @@ namespace NBoot {
                             }
 
                             if (const ui32 tier = tierManaged ? schema.CompactionPolicy->GetTierForLevel(bundle.Level) : 0) {
-                                Logic->Result().PartTiers.emplace(bundle.LargeGlobIds.front().Lead, tier);
+                                Logic->Result().PartTiers.emplace(bundle.PageCollections.front().Label(), tier);
                             }
                             Pending += Spawn<TBundleLoadStep>(se.Table, bundle);
                         }

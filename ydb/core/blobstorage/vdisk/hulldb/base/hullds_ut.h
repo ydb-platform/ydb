@@ -158,15 +158,6 @@ namespace NKikimr {
             return Sprintf("%d", *It);
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            merger->Add(*It);
-        }
-
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            heap.Add(this);
-        }
     };
 
 } // NKikimr

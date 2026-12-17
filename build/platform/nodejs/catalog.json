@@ -2,7 +2,7 @@
   "title": "Node.js",
   "description": "Интерпретатор JS.\n\nНаравне с pnpm является основополагающими ресурсами.\nИменно он запускается во всех процессах сборки, линтинга и тестирования под капотом у `ya tool nots`.",
   "type": "NODE_JS",
-  "default": "24.23.0",
+  "default": "24.24.0",
   "links": {
     "Home": "https://nodejs.org/",
     "Sources": "https://github.com/nodejs/node",
@@ -206,6 +206,81 @@
         },
         {
           "id": 14470036274,
+          "platform": "darwin",
+          "arch": "arm64"
+        }
+      ]
+    },
+    "22.24.0": {
+      "add_date": "2026-12-10T07:17:37",
+      "resources": [
+        {
+          "id": 14491132899,
+          "platform": "linux",
+          "arch": "x64"
+        },
+        {
+          "id": 14491133934,
+          "platform": "linux",
+          "arch": "arm64"
+        },
+        {
+          "id": 14491134472,
+          "platform": "darwin",
+          "arch": "x64"
+        },
+        {
+          "id": 14491134964,
+          "platform": "darwin",
+          "arch": "arm64"
+        }
+      ]
+    },
+    "24.24.0": {
+      "add_date": "2026-12-10T07:18:36",
+      "resources": [
+        {
+          "id": 14491139548,
+          "platform": "linux",
+          "arch": "x64"
+        },
+        {
+          "id": 14491140273,
+          "platform": "linux",
+          "arch": "arm64"
+        },
+        {
+          "id": 14491140781,
+          "platform": "darwin",
+          "arch": "x64"
+        },
+        {
+          "id": 14491141308,
+          "platform": "darwin",
+          "arch": "arm64"
+        }
+      ]
+    },
+    "26.15.0": {
+      "add_date": "2026-12-10T07:19:42",
+      "resources": [
+        {
+          "id": 14491146590,
+          "platform": "linux",
+          "arch": "x64"
+        },
+        {
+          "id": 14491147139,
+          "platform": "linux",
+          "arch": "arm64"
+        },
+        {
+          "id": 14491147707,
+          "platform": "darwin",
+          "arch": "x64"
+        },
+        {
+          "id": 14491148098,
           "platform": "darwin",
           "arch": "arm64"
         }

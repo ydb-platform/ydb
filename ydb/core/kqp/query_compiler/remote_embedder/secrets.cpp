@@ -24,7 +24,7 @@ namespace NKikimr::NKqp {
                 const auto& named = *call.Child(2);
                 if (named.IsCallable("AsStruct")) {
                     for (const auto& field : named.Children()) {
-                        if (field->IsList() && field->ChildrenSize() == 2 && field->Head().IsAtom() && AsciiEqualsIgnoreCase(field->Head().Content(), "AuthSecretName")) {
+                        if (field->IsList() && field->ChildrenSize() == 2 && field->Head().IsAtom() && AsciiEqualsIgnoreCase(field->Head().Content(), "SecretPath")) {
                             return field->Child(1);
                         }
                     }
@@ -54,7 +54,7 @@ namespace NKikimr::NKqp {
         VisitSecretArguments(node, [&](const auto& call, const auto* secret) {
             if (!IsAbsoluteSecretPathLiteral(secret)) {
                 NYql::TIssue issue(ctx.GetPosition(secret ? secret->Pos() : call.Pos()),
-                                   "RemoteEmbedder: AuthSecretName must be a non-empty String literal with an absolute schema secret path");
+                                   "RemoteEmbedder: SecretPath must be a non-empty String literal with an absolute schema secret path");
                 issue.SetCode(NYql::TIssuesIds::KIKIMR_BAD_REQUEST, NYql::TSeverityIds::S_ERROR);
                 ctx.AddError(issue);
                 valid = false;

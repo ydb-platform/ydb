@@ -3,8 +3,6 @@
 #include "dsproxy_blackboard.h"
 #include "dsproxy_strategy_put_mirror3dc.h"
 
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
-
 #include <algorithm>
 #include <array>
 #include <tuple>
@@ -45,7 +43,7 @@ class TMirror3dcGetStrategy : public IStrategy {
     }
 
     EStrategyOutcome ProcessRead(TBlobState* state, TBlackboard* blackboard,
-            TGroupDiskRequests* groupDiskRequests, const TMirror3dcWriteQuorumChecker& checker,
+            TGroupDiskRequests* groupDiskRequests, const TBlobStorageGroupInfo::TBlobQuorum& quorum,
             const TReadState& readState, const TAccelerationParams& accelerationParams) const {
         if (blackboard->AccelerationMode == TBlackboard::AccelerationModeSkipNSlowest) {
             blackboard->MarkSlowDisks(*state, false, accelerationParams);
@@ -73,7 +71,7 @@ class TMirror3dcGetStrategy : public IStrategy {
         }
 
         // Without ERROR, NOT_YET replies confirm missing data for an ordinary Get.
-        const auto absenceState = checker.GetBlobState(readState.Parts,
+        const auto absenceState = quorum.GetBlobState(readState.Parts,
             readState.HasErrors ? readState.Uncertain : readState.Failed);
         if (PhantomCheck) {
             // A likely phantom is still an error until every disk confirms missing data.
@@ -89,7 +87,7 @@ class TMirror3dcGetStrategy : public IStrategy {
 
     EStrategyOutcome ProcessRestore(TLogContext* logCtx, TBlobState* state, const TBlobStorageGroupInfo& info,
             TBlackboard* blackboard, TGroupDiskRequests* groupDiskRequests,
-            const TMirror3dcWriteQuorumChecker& checker, const TReadState& readState,
+            const TBlobStorageGroupInfo::TBlobQuorum& quorum, const TReadState& readState,
             const TAccelerationParams& accelerationParams) const {
         // On the first call, read all parts from Included and Leaving realms in parallel.
         // Requested prevents duplicate reads on subsequent calls.
@@ -104,12 +102,12 @@ class TMirror3dcGetStrategy : public IStrategy {
             }
         }
         if (!readState.Missing) {
-            if (checker.CheckQuorumForLayout(readState.Parts)) {
+            if (quorum.CheckQuorumForLayout(readState.Parts)) {
                 state->WholeSituation = TBlobState::ESituation::Present;
                 return EStrategyOutcome::DONE;
             }
             // Pending reads are provisional failures only for deciding when restoration may start.
-            if (checker.GetBlobState(readState.Parts, readState.Unknown) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
+            if (quorum.GetBlobState(readState.Parts, readState.Unknown) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
                 return EStrategyOutcome::IN_PROGRESS;
             }
             const auto outcome = TMirror3dcPutStrategy(TEvBlobStorage::TEvPut::TacticMaxThroughput,
@@ -117,7 +115,7 @@ class TMirror3dcGetStrategy : public IStrategy {
                     accelerationParams);
             if (outcome == EStrategyOutcome::ERROR) {
                 // An outstanding read can still confirm the existing layout when repair cannot write.
-                if (readState.Unknown && checker.CheckEnsuredLayout(readState.Parts, readState.Unknown)) {
+                if (readState.Unknown && quorum.CheckEnsuredLayout(readState.Parts, readState.Unknown)) {
                     return EStrategyOutcome::IN_PROGRESS;
                 }
                 state->WholeSituation = TBlobState::ESituation::Error;
@@ -130,7 +128,7 @@ class TMirror3dcGetStrategy : public IStrategy {
         if (readState.Unknown) {
             return EStrategyOutcome::IN_PROGRESS;
         }
-        const auto absenceState = checker.GetBlobState(readState.Parts, readState.Uncertain);
+        const auto absenceState = quorum.GetBlobState(readState.Parts, readState.Uncertain);
         if (PhantomCheck) {
             state->LooksLikePhantom = absenceState != TBlobStorageGroupInfo::EBS_DISINTEGRATED;
         }
@@ -157,8 +155,8 @@ public:
         if (state.WholeSituation == TBlobState::ESituation::Present) {
             return EStrategyOutcome::DONE;
         }
-        const auto checker = TMirror3dcWriteQuorumChecker::TryCreate(info, state.Id.Hash());
-        if (!checker || state.Disks.size() != 9) {
+        const auto quorum = info.TryPrepareBlobQuorum(state.Id.Hash());
+        if (!quorum || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
         }
 
@@ -166,8 +164,7 @@ public:
             ? TIntervalSet<i32>(0, state.Id.BlobSize()) : state.Whole.Needed);
         for (ui32 part = 0; part < 3; ++part) {
             const ui32 realm = info.GetVDiskId(state.Disks[part].OrderNumber).FailRealm;
-            const auto realmState = info.GetFailRealmState(realm);
-            readState.Readable[part] = IsReadable(realmState);
+            readState.Readable[part] = info.IsFailRealmReadable(realm);
             if (readState.Readable[part]) {
                 const auto& data = state.Parts[part];
                 state.Whole.Data.CopyFrom(data.Data, data.Here() & (readState.Needed - state.Whole.Here()));
@@ -212,14 +209,13 @@ public:
 
         if (MustRestoreFirst) {
             if ((!PhantomCheck || !readState.Missing)
-                    && checker->GetBlobState(readState.Parts, readState.Failed) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
+                    && quorum->GetBlobState(readState.Parts, readState.Failed) == TBlobStorageGroupInfo::EBS_DISINTEGRATED) {
                 state.WholeSituation = TBlobState::ESituation::Error;
                 return EStrategyOutcome::DONE;
             }
-            return ProcessRestore(&logCtx, &state, info, &blackboard, &groupDiskRequests, *checker, readState,
-                accelerationParams);
+            return ProcessRestore(&logCtx, &state, info, &blackboard, &groupDiskRequests, *quorum, readState, accelerationParams);
         }
-        return ProcessRead(&state, &blackboard, &groupDiskRequests, *checker, readState, accelerationParams);
+        return ProcessRead(&state, &blackboard, &groupDiskRequests, *quorum, readState, accelerationParams);
     }
 };
 

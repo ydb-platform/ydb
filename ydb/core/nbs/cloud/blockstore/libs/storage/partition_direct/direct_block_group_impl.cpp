@@ -61,6 +61,21 @@ NProto::TError MakeSessionError(ui32 nodeId, THostIndex host)
     return MakeError(E_REJECTED, result);
 }
 
+NProto::TError MakeBlockedGenerationError()
+{
+    return MakeError(E_REJECTED, "Tablet generation is blocked");
+}
+
+// A completion callback may modify state that the caller is still traversing.
+template <typename TResponse>
+TFuture<TResponse> ReplyAfterCurrentTask(
+    TExecutor& executor,
+    TResponse response)
+{
+    return executor.Execute([response = std::move(response)]() mutable
+                            { return std::move(response); });
+}
+
 bool MatchesBalanceStrategy(
     const TVChunk& vChunk,
     EDDiskBalanceStrategy strategy)
@@ -398,6 +413,12 @@ TDirectBlockGroup::ReadBlocksFromDDisk(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGReadBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
+
     using TEvReadResultFuture =
         TFuture<NKikimrBlobStorage::NDDisk::TEvReadResult>;
     using TDBGReadBlocksResponseFuture =
@@ -600,6 +621,12 @@ TDirectBlockGroup::WriteBlocksToDDisk(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGWriteBlocksResponse{.Error = MakeBlockedGenerationError()});
+    }
 
     using TEvWriterResultFuture =
         NThreading::TFuture<NKikimrBlobStorage::NDDisk::TEvWriteResult>;
@@ -906,6 +933,39 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
         std::move(writeToManyPBuffersCB));
 }
 
+void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
+    THostIndex hostIndex,
+    bool isCoordinator,
+    TDuration executionTime,
+    const NProto::TError& error)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (isCoordinator) {
+        // Closes the coordinator's request and records its result.
+        OnResponse(
+            hostIndex,
+            executionTime,
+            EOperation::WriteToManyPBuffers,
+            true /* needDecreaseInflightCounters */,
+            error);
+        return;
+    }
+
+    // The coordinator failed, so this says nothing about the disk's health.
+    if (IsCoordinatorFailedError(error)) {
+        return;
+    }
+
+    // The disk got the forwarded write, so its result is its health.
+    OnResponse(
+        hostIndex,
+        executionTime,
+        EOperation::WriteToPBuffer,
+        false /* needDecreaseInflightCounters */,
+        error);
+}
+
 void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
     const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult& response,
     THostIndex coordinatorHostIndex,
@@ -939,14 +999,14 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         const bool isCoordinator = coordinatorHostIndex == *hostIndex;
         coordinatorFound = coordinatorFound || isCoordinator;
 
-        OnResponse(
+        // Health counts only what the disk itself did.
+        UpdateIndirectWriteHostHealth(
             *hostIndex,
-            executionTime,
-            isCoordinator ? EOperation::WriteToManyPBuffers
-                          : EOperation::WriteToPBuffer,
             isCoordinator,
+            executionTime,
             error);
 
+        // The write needs an answer for every disk, whoever failed.
         dbgResponse.Responses.push_back(
             {.HostIndex = *hostIndex, .Error = std::move(error)});
     }
@@ -969,6 +1029,15 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
     const NWilson::TTraceId& traceId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return ReplyAfterCurrentTask(
+            *Executor,
+            TDBGFlushResponse{
+                .Errors = TVector<NProto::TError>(
+                    segments.size(),
+                    MakeBlockedGenerationError())});
+    }
 
     auto childSpan = CreateChildSpan(traceId, "NbsPartition.SyncWithPBuffer");
     auto promise = NewPromise<TDBGFlushResponse>();
@@ -1352,16 +1421,42 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
     if (hostIndex >= Connections.GetSlotCount()) {
         return MakeFuture(TListPBufferResponse{.Error = MakeError(E_FAIL)});
     }
-    Y_ABORT_UNLESS(!Connections.IsSlotDead(hostIndex));
+    // The host may be removed while the listing waits for an earlier host.
+    if (Connections.IsSlotDead(hostIndex)) {
+        return MakeFuture(TListPBufferResponse{
+            .Error = MakeError(E_REJECTED, "host removed")});
+    }
 
-    const auto& connection = Connections.GetPBuffer(hostIndex);
     // Hold a local copy of the connect future,
     // do not put an address of changeable field into a wait.
-    auto connectFuture = connection.GetFuture();
+    auto connectFuture = Connections.GetPBuffer(hostIndex).GetFuture();
     // Switch co-routine context if needed.
     const NProto::TError& connectError = Executor->WaitFor(connectFuture);
     if (HasError(connectError)) {
         return MakeFuture(TListPBufferResponse{.Error = connectError});
+    }
+    // The removal releases only a pending connect, so the host may have been
+    // removed after the waited connect succeeded.
+    if (Connections.IsSlotDead(hostIndex)) {
+        return MakeFuture(TListPBufferResponse{
+            .Error = MakeError(E_REJECTED, "host removed")});
+    }
+
+    // The connection is looked up after the wait: a host added meanwhile may
+    // have relocated the connections.
+    const auto& connection = Connections.GetPBuffer(hostIndex);
+    // A disconnect handled after the waited connect succeeded resets the
+    // connection without failing the waited future, and leaves the token of
+    // the reset connection in place. Only a connect that is current and
+    // successful permits the listing.
+    const auto& currentConnectFuture = connection.GetFuture();
+    if (!currentConnectFuture.HasValue()) {
+        return MakeFuture(TListPBufferResponse{
+            .Error = MakeError(E_REJECTED, "PBuffer connection reset")});
+    }
+    if (HasError(currentConnectFuture.GetValue())) {
+        return MakeFuture(
+            TListPBufferResponse{.Error = currentConnectFuture.GetValue()});
     }
 
     auto promise = NewPromise<TListPBufferResponse>();
@@ -1729,28 +1824,18 @@ void TDirectBlockGroup::DoEstablishConnection(
 
     using TEvConnectResult = NKikimrBlobStorage::NDDisk::TEvConnectResult;
 
-    auto futures = StorageTransport->Connect(connection.HostConnection);
-    if (connectionType == EConnectionType::DDisk) {
-        futures.DisconnectFuture.Subscribe(
-            [hostIndex, weakSelf = weak_from_this(), executor = Executor]   //
-            (const TFuture<ui32>& f)
-            {
-                executor->ExecuteSimple(
-                    [hostIndex, nodeId = f.GetValue(), weakSelf]   //
-                    () mutable -> void
-                    {
-                        if (auto self = weakSelf.lock()) {
-                            self->OnNodeDisconnected(hostIndex, nodeId);
-                        }
-                    });
-            });
-    }
+    const ui64 connectAttempt = ++LastConnectAttempt;
+    connection.ConnectAttempt = connectAttempt;
 
+    auto futures = StorageTransport->Connect(connection.HostConnection);
+    // The connect result is subscribed to first: when both futures are ready
+    // already, the result of the attempt is handled before its disconnect.
     futures.ConnectFuture.Subscribe(
         [weakSelf = weak_from_this(),
          executor = Executor,
          connectionType = connection.HostConnection.ConnectionType,
          hostIndex,
+         connectAttempt,
          actualSeqNo]   //
         (const TFuture<TEvConnectResult>& f) mutable
         {
@@ -1758,6 +1843,7 @@ void TDirectBlockGroup::DoEstablishConnection(
                 [weakSelf = std::move(weakSelf),
                  connectionType,
                  hostIndex,
+                 connectAttempt,
                  f,
                  actualSeqNo]   //
                 () mutable
@@ -1766,8 +1852,37 @@ void TDirectBlockGroup::DoEstablishConnection(
                         self->OnConnectResponse(
                             connectionType,
                             hostIndex,
+                            connectAttempt,
                             actualSeqNo,
                             f.GetValue());
+                    }
+                });
+        });
+
+    // Both DDisk and PBuffer deactivate a connection when its interconnect
+    // session is lost, so either kind must be re-established.
+    futures.DisconnectFuture.Subscribe(
+        [hostIndex,
+         connectionType,
+         connectAttempt,
+         weakSelf = weak_from_this(),
+         executor = Executor]   //
+        (const TFuture<ui32>& f)
+        {
+            executor->ExecuteSimple(
+                [hostIndex,
+                 connectionType,
+                 connectAttempt,
+                 nodeId = f.GetValue(),
+                 weakSelf]   //
+                () mutable -> void
+                {
+                    if (auto self = weakSelf.lock()) {
+                        self->OnNodeDisconnected(
+                            connectionType,
+                            hostIndex,
+                            connectAttempt,
+                            nodeId);
                     }
                 });
         });
@@ -1776,12 +1891,27 @@ void TDirectBlockGroup::DoEstablishConnection(
 void TDirectBlockGroup::OnConnectResponse(
     EConnectionType connectionType,
     THostIndex hostIndex,
+    ui64 connectAttempt,
     ui64 seqNo,
     const NKikimrBlobStorage::NDDisk::TEvConnectResult& result)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     TDDiskConnection& connection = Connections.Get(connectionType, hostIndex);
+    if (connectAttempt != connection.ConnectAttempt) {
+        // The connection has been reset since this attempt, e.g. by a
+        // disconnect, and is being re-established already: the result must
+        // not resolve the promise of the next attempt.
+        LOG_DEBUG(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s OnConnectResponse %s %s ignored for superseded attempt %lu",
+            LogTitle.GetWithTime().c_str(),
+            ToString(connectionType).c_str(),
+            PrintHostAndNode(hostIndex).c_str(),
+            connectAttempt);
+        return;
+    }
 
     NProto::TError error = TranslateError(result);
 
@@ -1830,14 +1960,17 @@ void TDirectBlockGroup::OnConnectResponse(
             connection.SessionState = EDDiskSessionState::Locked;
             connection.ConfirmedSessionSeqNo = seqNo;
             Oracle.OnDDiskConnected(hostIndex, TInstant::Now());
+        } else {
+            Oracle.OnPBufferConnected(hostIndex);
         }
         // INVARIANT: PBuffer does NOT require a session/lock
     } else if (IsSessionBlockedError(error)) {
         Counters.OnConnectErr(ToDBGConnectionType(connectionType));
         // Terminal: our tablet generation is stale. Suicide, no reconnect.
         HandleBlockedGeneration(hostIndex, "Connect");
-        // Unblock waiters on ConnectFuture with the error.
-        connection.ConnectPromise.SetValue(error);
+        // Unblock waiters on ConnectFuture with the error, unless the call
+        // above has done it.
+        connection.AbandonPendingConnect(error);
         return;
     } else {
         Counters.OnConnectErr(ToDBGConnectionType(connectionType));
@@ -1891,33 +2024,64 @@ void TDirectBlockGroup::ReEstablishConnection(
     }
 
     connection.ResetSession();
-    TDuration reconnectDelay = Oracle.GetHostReconnectDelay(hostIndex);
+    const TDuration reconnectDelay =
+        connectionType == EConnectionType::DDisk
+            ? Oracle.GetHostReconnectDelay(hostIndex)
+            : Oracle.GetPBufferReconnectDelay(hostIndex);
     Schedule(
         reconnectDelay,
         [hostIndex, weakSelf = weak_from_this(), connectionType]()
         {
-            if (auto self = weakSelf.lock()) {
+            auto self = weakSelf.lock();
+            // the host may have been removed, or the generation found blocked,
+            // while the reconnect was waiting
+            if (self && !self->Connections.IsSlotDead(hostIndex) &&
+                !self->BlockedGenerationDetected)
+            {
                 self->DoEstablishConnection(hostIndex, connectionType);
             }
         });
 }
 
-void TDirectBlockGroup::OnNodeDisconnected(THostIndex hostIndex, ui32 nodeId)
+void TDirectBlockGroup::OnNodeDisconnected(
+    EConnectionType connectionType,
+    THostIndex hostIndex,
+    ui64 connectAttempt,
+    ui32 nodeId)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    auto& connection = Connections.Get(connectionType, hostIndex);
+    if (connectAttempt != connection.ConnectAttempt) {
+        // The connection has been reset since this attempt and is being
+        // re-established already.
+        LOG_DEBUG(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "%s OnNodeDisconnected %s %s ignored for superseded attempt %lu",
+            LogTitle.GetWithTime().c_str(),
+            ToString(connectionType).c_str(),
+            PrintHostAndNodeId(hostIndex, nodeId).c_str(),
+            connectAttempt);
+        return;
+    }
 
     LOG_WARN(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s OnNodeDisconnected %s",
+        "%s OnNodeDisconnected %s %s",
         LogTitle.GetWithTime().c_str(),
+        ToString(connectionType).c_str(),
         PrintHostAndNodeId(hostIndex, nodeId).c_str());
 
-    Counters.OnDisconnect(EDBGConnectionType::DDisk);
-    Oracle.OnDDiskDisconnected(hostIndex, TInstant::Now());
+    Counters.OnDisconnect(ToDBGConnectionType(connectionType));
+    if (connectionType == EConnectionType::DDisk) {
+        Oracle.OnDDiskDisconnected(hostIndex, TInstant::Now());
+    }
 
-    // OnNodeDisconnected may be called only for DDisk
-    ReEstablishConnection(EConnectionType::DDisk, hostIndex);
+    // The server has deactivated the connection and its token, so the
+    // connection must be re-established for its requests to be accepted.
+    ReEstablishConnection(connectionType, hostIndex);
 }
 
 void TDirectBlockGroup::MarkSlotDead(
@@ -1933,8 +2097,11 @@ bool TDirectBlockGroup::HasPBufferQuorum() const
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     size_t sessionsEstablishedCount = 0;
-    for (const auto& c: Connections.GetPBuffers()) {
-        if (c.ConnectPromise.HasValue()) {
+    for (THostIndex h = 0; h < Connections.GetSlotCount(); ++h) {
+        // A host removed after it connected is no longer a quorum member.
+        if (!Connections.IsSlotDead(h) &&
+            Connections.GetPBuffer(h).IsConnected())
+        {
             ++sessionsEstablishedCount;
         }
     }
@@ -1946,8 +2113,11 @@ bool TDirectBlockGroup::HasLockedQuorum() const
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     size_t lockedCount = 0;
-    for (const auto& c: Connections.GetDDisks()) {
-        if (c.SessionState == EDDiskSessionState::Locked) {
+    for (THostIndex h = 0; h < Connections.GetSlotCount(); ++h) {
+        // A host removed after it locked is no longer a quorum member.
+        if (!Connections.IsSlotDead(h) &&
+            Connections.GetDDisk(h).SessionState == EDDiskSessionState::Locked)
+        {
             ++lockedCount;
         }
     }
@@ -2028,6 +2198,12 @@ void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
         }
     }
 
+    // The hosts left to list are removed, so nothing is hidden there anymore.
+    if (hostsToList.Empty()) {
+        OnPBuffersListed({});
+        return;
+    }
+
     auto restoreExecutor = std::make_shared<TRestoreRequestExecutor>(
         ActorSystem,
         shared_from_this(),
@@ -2057,6 +2233,10 @@ void TDirectBlockGroup::OnPBuffersListed(
     }
 
     for (const auto& [hostIndex, metaVector]: response.ListOk) {
+        // A host removed while its listing was in flight is not restored from.
+        if (Connections.IsSlotDead(hostIndex)) {
+            continue;
+        }
         for (const auto& meta: metaVector) {
             RestoredPBuffers[meta.VChunkIndex].Meta.push_back(
                 {.PBufferKey = meta.PBufferKey,
@@ -2289,6 +2469,11 @@ void TDirectBlockGroup::HandleBlockedGeneration(
 
     // No retry/reconnect: signal the actor to suicide.
     Service->StopTablet(reason);
+
+    // Nothing reconnects anymore, so the waiters of pending connects, whose
+    // results may never come, are released.
+    Connections.AbandonPendingConnects(
+        MakeError(E_REJECTED, TString(TabletGenerationBlockedErrorMessage)));
 }
 
 TDBGDumpResponse TDirectBlockGroup::DoDebugPrintDirtyMap() const
@@ -2542,8 +2727,8 @@ TConnectionSnapshot TDirectBlockGroup::MakeConnectionSnapshot(
         .DDiskId = ddisk.HostConnection.DDiskId,
         .PBufferId = pbuffer.HostConnection.DDiskId,
         .DDiskSession = ToString(ddisk.SessionState),
-        .DDiskConnected = ddisk.ConnectPromise.HasValue(),
-        .PBufferConnected = pbuffer.ConnectPromise.HasValue(),
+        .DDiskConnected = ddisk.IsConnected(),
+        .PBufferConnected = pbuffer.IsConnected(),
     };
 }
 

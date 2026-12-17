@@ -565,12 +565,31 @@ TExprBase DqBuildPartitionsStageStub(
 
     if constexpr(std::is_base_of<TCoPartitionsByKeys, TPartition>::value) {
         if (useSortForPartitionsByKeys) {
-            // Sort + AssumeChopped, then apply handler via ForwardList/ToFlow
             const auto pos = node.Pos();
-            auto sorted = BuildSortForPartitionsByKeys(partition, newPartitionsInput, ctx);
-
-            auto handlerResult = ctx.ReplaceNode(handler.Body().Ptr(), handler.Args().Arg(0).Ref(),
-                ctx.NewCallable(pos, "ForwardList", {std::move(sorted)}));
+            const bool fixedEmptyInput = typeCtx && typeCtx->FixedPartitionsByKeysAndLMapBehavior;
+            // clang-format off
+            auto stageHandler = ctx.Builder(pos)
+                .Lambda()
+                    .Param("flow")
+                    .Callable("ToFlow")
+                        .Apply(0, handler.Ref())
+                            .With(0)
+                                .Callable("ForwardList")
+                                    .Arg(0, "flow")
+                                .Seal()
+                            .Done()
+                        .Seal()
+                    .Seal()
+                .Seal().Build();
+            // clang-format on
+            if (fixedEmptyInput && !IsDepended(handler.Body().Ref(), handler.Args().Arg(0).Ref())) {
+                stageHandler = MakeFirstRowFlatMap(stageHandler, ctx);
+            } else {
+                newPartitionsInput = BuildSortForPartitionsByKeys(partition, newPartitionsInput, ctx);
+                if (fixedEmptyInput) {
+                    stageHandler = MakeSingleGroupChopper(stageHandler, ctx);
+                }
+            }
 
             auto partitionStage = Build<TDqStage>(ctx, node.Pos())
                 .Inputs()
@@ -578,7 +597,10 @@ TExprBase DqBuildPartitionsStageStub(
                     .Build()
                 .Program()
                     .Args(inputArgs)
-                    .Body(TExprBase(ctx.NewCallable(pos, "ToFlow", {std::move(handlerResult)})))
+                    .template Body<TExprApplier>()
+                        .Apply(TCoLambda(stageHandler))
+                        .With(0, TExprBase(newPartitionsInput))
+                    .Build()
                     .Build()
                 .Settings(TDqStageSettings().SetPartitionMode(TDqStageSettings::EPartitionMode::Aggregate).BuildNode(ctx, node.Pos()))
                 .Done();
@@ -1163,7 +1185,7 @@ TExprBase DqPushFlatmapToStage(TExprBase node, TExprContext& ctx, IOptimizationC
 
 template <typename BaseLMap>
 TExprBase DqPushBaseLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap, bool allowStageMultiUsage = true)
+    const TParentsMap& parentsMap, bool allowStageMultiUsage, bool fixedEmptyInputBehavior)
 {
     if (!node.Maybe<BaseLMap>().Input().template Maybe<TDqCnUnionAll>()) {
         return node;
@@ -1187,7 +1209,7 @@ TExprBase DqPushBaseLMapToStage(TExprBase node, TExprContext& ctx, IOptimization
         .Args({"arg"})
         .template Body<TCoToFlow>()
             .template Input<TExprApplier>()
-                .Apply(lmap.Lambda())
+                .Apply(fixedEmptyInputBehavior ? TCoLambda(MakeNonEmptyLMapHandler(lmap.Lambda().Ptr(), ctx)) : lmap.Lambda())
                 .template With<TCoFromFlow>(0)
                     .Input("arg")
                 .Build()
@@ -1226,19 +1248,19 @@ TExprBase DqPushBaseLMapToStage(TExprBase node, TExprContext& ctx, IOptimization
 }
 
 TExprBase DqPushOrderedLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap, bool allowStageMultiUsage)
+    const TParentsMap& parentsMap, bool allowStageMultiUsage, bool fixedEmptyInputBehavior)
 {
-    return DqPushBaseLMapToStage<TCoOrderedLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage);
+    return DqPushBaseLMapToStage<TCoOrderedLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage, fixedEmptyInputBehavior);
 }
 
 TExprBase DqPushLMapToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap, bool allowStageMultiUsage)
+    const TParentsMap& parentsMap, bool allowStageMultiUsage, bool fixedEmptyInputBehavior)
 {
-    return DqPushBaseLMapToStage<TCoLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage);
+    return DqPushBaseLMapToStage<TCoLMap>(node, ctx, optCtx, parentsMap, allowStageMultiUsage, fixedEmptyInputBehavior);
 }
 
 template <typename BaseLMap>
-TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::IOptimizationContext&, const NYql::TParentsMap& parentsMap) {
+TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::IOptimizationContext&, const NYql::TParentsMap& parentsMap, bool fixedEmptyInputBehavior) {
     if (!node.Maybe<BaseLMap>()) {
         return node;
     }
@@ -1292,9 +1314,21 @@ TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::I
             .Add(muxArgs)
             .Build()
         .Done().Ptr();
-    auto lmapLambda = ctx.DeepCopyLambda(lmap.Lambda().Ref());
-    Y_ABORT_UNLESS(lmapLambda->Child(0)->ChildrenSize() == 1, "unexpected number of arguments in lmap lambda");
-    auto newBody = ctx.ReplaceNodes(lmapLambda->Child(1), {{lmapLambda->Child(0)->Child(0), newMux}});
+    auto lmapLambda = fixedEmptyInputBehavior ? MakeNonEmptyLMapHandler(lmap.Lambda().Ptr(), ctx) : ctx.DeepCopyLambda(lmap.Lambda().Ref());
+    if (fixedEmptyInputBehavior) {
+        // clang-format off
+        newMux = ctx.Builder(node.Pos())
+            .Callable("ToStream")
+                .Add(0, std::move(newMux))
+            .Seal().Build();
+        // clang-format on
+    }
+    // clang-format off
+    auto newBody = ctx.Builder(node.Pos())
+        .Apply(*lmapLambda)
+            .With(0, std::move(newMux))
+        .Seal().Build();
+    // clang-format on
     auto lmapStage = Build<TDqStage>(ctx, lmap.Pos())
         .Inputs()
             .Add(inputConns)
@@ -1315,15 +1349,15 @@ TExprBase DqBuildLMapOverMuxStageStub(TExprBase node, TExprContext& ctx, NYql::I
 }
 
 TExprBase DqBuildOrderedLMapOverMuxStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap)
+    const TParentsMap& parentsMap, bool fixedEmptyInputBehavior)
 {
-    return DqBuildLMapOverMuxStageStub<TCoOrderedLMap>(node, ctx, optCtx, parentsMap);
+    return DqBuildLMapOverMuxStageStub<TCoOrderedLMap>(node, ctx, optCtx, parentsMap, fixedEmptyInputBehavior);
 }
 
 TExprBase DqBuildLMapOverMuxStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap)
+    const TParentsMap& parentsMap, bool fixedEmptyInputBehavior)
 {
-    return DqBuildLMapOverMuxStageStub<TCoLMap>(node, ctx, optCtx, parentsMap);
+    return DqBuildLMapOverMuxStageStub<TCoLMap>(node, ctx, optCtx, parentsMap, fixedEmptyInputBehavior);
 }
 
 TExprBase DqPushCombineToStage(TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx,

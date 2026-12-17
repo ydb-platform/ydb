@@ -160,23 +160,31 @@ namespace NKikimr::NDDisk {
         const bool committed = IsChunkCommitted(write.ResolvedCredentials.TabletId, sync.VChunkIndex);
         const bool broken = IsBroken();
         TStringBuilder errors;
-        for (auto& input : sync.Requests) {
+        bool hasErrors = false;
+        for (size_t index = 0; index < sync.Requests.size(); ++index) {
+            auto& input = sync.Requests[index];
             if (broken || (Stopping && (!committed
                     || (input.Status == TStatus::OK && input.Retired != input.Selector.Size)))) {
                 input.Status = broken ? TStatus::BROKEN : TStatus::SESSION_MISMATCH;
                 input.ErrorReason = broken ? GetBrokenReason() : TString(StoppingReason);
             }
             if (input.Status != TStatus::OK) {
-                errors << input.ErrorReason << "; ";
+                hasErrors = true;
+                if (input.ErrorReason.empty()) {
+                    errors << "segment " << index << ": " << TStatus::E_Name(input.Status);
+                } else {
+                    errors << input.ErrorReason;
+                }
+                errors << "; ";
             }
         }
         const auto status = broken ? TStatus::BROKEN
-            : errors ? (Stopping ? TStatus::SESSION_MISMATCH : TStatus::ERROR) : TStatus::OK;
+            : hasErrors ? (Stopping ? TStatus::SESSION_MISMATCH : TStatus::ERROR) : TStatus::OK;
         auto reply = std::make_unique<TEvSyncResult>(status, errors);
         for (const auto& input : sync.Requests) {
             reply->AddSegmentResult(input.Status, input.ErrorReason);
         }
-        Counters.Interface.Sync.Reply(!errors);
+        Counters.Interface.Sync.Reply(!hasErrors);
         auto h = std::make_unique<IEventHandle>(write.Reply.OriginalRequester, SelfId(), reply.release(),
             0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
         if (write.Reply.InterconnectSession) {

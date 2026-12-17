@@ -212,15 +212,10 @@ TMemoryUsageTrackerGuard& TMemoryUsageTrackerGuard::operator=(TMemoryUsageTracke
 
 void TMemoryUsageTrackerGuard::MoveFrom(TMemoryUsageTrackerGuard&& other) noexcept
 {
-    Tracker_ = other.Tracker_;
-    Size_ = other.Size_;
-    AcquiredSize_ = other.AcquiredSize_;
-    Granularity_ = other.Granularity_;
-
-    other.Tracker_ = nullptr;
-    other.Size_ = 0;
-    other.AcquiredSize_ = 0;
-    other.Granularity_ = 0;
+    Tracker_ = std::exchange(other.Tracker_, nullptr);
+    Size_ = std::exchange(other.Size_, 0);
+    AcquiredSize_ = std::exchange(other.AcquiredSize_, 0);
+    Granularity_ = std::exchange(other.Granularity_, 0);
 }
 
 TMemoryUsageTrackerGuard TMemoryUsageTrackerGuard::Build(

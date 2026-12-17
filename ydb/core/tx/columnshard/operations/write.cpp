@@ -146,7 +146,7 @@ void TWriteOperation::AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::T
     TBlobGroupSelector dsGroupSelector(owner.Info());
     NOlap::TDbWrapper dbTable(txc.DB, &dsGroupSelector);
 
-    auto abortSnapshot = owner.SnapshotOrdering.GetSnapshotForInternalModification();
+    const auto abortSnapshot = owner.SnapshotOrdering.GetSnapshotForWriteAbort(owner.GetProgressTxController());
     for (auto&& i : InsertWriteIds) {
         owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).AbortPortionOnExecute(txc, i,
             abortSnapshot);

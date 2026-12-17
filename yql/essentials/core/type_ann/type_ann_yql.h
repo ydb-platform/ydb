@@ -40,6 +40,9 @@ IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     TVector<std::pair<TString, TString>>& implicitUsing,
     TExtContext& ctx);
 
+IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
+
 IGraphTransformer::TStatus InferYqlInferUnionType(
     TPositionHandle pos,
     const TExprNode::TListType& children,

@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/test/libs/rows/cook.h>
 
 #include <ydb/core/tablet_flat/flat_ops_compact.h>
+#include <ydb/core/tablet_flat/flat_part_iter.h>
 #include <ydb/core/tablet_flat/flat_scan_feed.h>
 
 #include <ydb/core/base/fulltext.h>
@@ -186,10 +187,11 @@ namespace {
             return EScan::Feed;
         }
 
-        EScan Feed(const TRow &row, ui64 txId) override {
-            auto res = Deltas.try_emplace(txId, row);
+        EScan Feed(const TRow &row, ui64 txId, ui32 savepointSeqNum) override {
+            const NTabletFlatExecutor::TCompactDeltaKey key(txId, savepointSeqNum);
+            auto res = Deltas.try_emplace(key, row);
             if (res.second) {
-                DeltasOrder.emplace_back(txId);
+                DeltasOrder.emplace_back(key);
             } else if (!res.first->second.IsFinalized()) {
                 res.first->second.Merge(row);
             }
@@ -236,8 +238,8 @@ namespace {
         TIntrusivePtr<TPartWriter> Writer;
         THolder<NTabletFlatExecutor::TCompactCfg> CompactCfg;
         std::unique_ptr<NTabletFlatExecutor::TFulltextCompact> FtState;
-        THashMap<ui64, TRow> Deltas;
-        TSmallVec<ui64> DeltasOrder;
+        THashMap<NTabletFlatExecutor::TCompactDeltaKey, TRow> Deltas;
+        TSmallVec<NTabletFlatExecutor::TCompactDeltaKey> DeltasOrder;
         bool IsLocked = false;
     };
 
@@ -312,6 +314,34 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TFulltextCompaction) {
+
+    Y_UNIT_TEST(ReplayUncommittedSavepointDeltas) {
+        auto lay = MakeFulltextLayout();
+        const auto older = MakeSegment({1, 3});
+        const auto newer = MakeSegment({2, 3});
+        constexpr ui64 txId = 123;
+        auto part = TPartCook(lay, { false, 4096 })
+            .Delta(txId, 2).AddN(TString("hello"), 100_u64, 3_u64, true, newer)
+            .Delta(txId, 1).AddN(TString("hello"), 100_u64, 3_u64, true, older)
+            .Finish();
+
+        auto result = TFulltextCompaction(true).Do(part, TRowVersion::Min());
+        TTestEnv env;
+        TPartIter it(result.Lone().Get(), {TagSegment}, result.Scheme->Keys, &env);
+        auto checkDelta = [&](ui32 seqNum, const TString& segment) {
+            UNIT_ASSERT(it.IsDelta());
+            UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaTxId(), txId);
+            UNIT_ASSERT_VALUES_EQUAL(it.GetDeltaSavepointSeqNum(), seqNum);
+            TRowState row(1);
+            it.ApplyDelta(row);
+            UNIT_ASSERT_VALUES_EQUAL(row.Get(0).AsBuf(), segment);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(it.Seek(0), EReady::Data);
+        checkDelta(2, newer);
+        UNIT_ASSERT_VALUES_EQUAL(it.SkipDelta(), EReady::Data);
+        checkDelta(1, older);
+        UNIT_ASSERT_VALUES_EQUAL(it.SkipDelta(), EReady::Gone);
+    }
 
     Y_UNIT_TEST(NonFinalAddedOnly) {
         auto lay = MakeFulltextLayout();
@@ -840,6 +870,181 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 50);
         UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
         UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{10, 20}));
+    }
+
+    Y_UNIT_TEST(NonFinalKeepsBaseLayoutWithRemovedDelta) {
+        auto lay = MakeFulltextLayout();
+
+        // The token's base segments are split across parts: max_id 10 and 30 are in the first one, so
+        // only max_id 20 lives in the second one. A removed delta arrives before the second part is
+        // compacted (like a table being restored from a backup in batches). Merging the first part
+        // alone would resplit the gen==max range and intersect max_id 20 of the untouched segment.
+        auto seg1 = MakeSegment({1, 5, 10});
+        auto seg2 = MakeSegment({21, 30});
+        auto segRemoved = MakeSegment({5});
+        auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
+            .Ver({100, 1}).AddN(TString("hello"), 25_u64, 30_u64, false, segRemoved)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 30_u64, true, seg2)
+            .Finish();
+        auto seg3 = MakeSegment({11, 20});
+        auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 20_u64, true, seg3)
+            .Finish();
+
+        auto partial = TFulltextCompaction(false /* non-final */).Do(part1, {100, 1});
+        auto partialRows = ReadFulltextRows(partial);
+
+        // Only gen==max keys would be merged, so the layout must be preserved as is
+        UNIT_ASSERT_VALUES_EQUAL(partialRows.size(), 3);
+
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[0].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[0].Gen, 25);
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[0].Added, false);
+        UNIT_ASSERT(partialRows[0].DocIds == (TVector<ui64>{5}));
+
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[1].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[1].Gen, UINT64_MAX);
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[1].MaxId, 10);
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[1].Added, true);
+        UNIT_ASSERT(partialRows[1].DocIds == (TVector<ui64>{1, 5, 10}));
+
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[2].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[2].Gen, UINT64_MAX);
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[2].MaxId, 30);
+        UNIT_ASSERT_VALUES_EQUAL(partialRows[2].Added, true);
+        UNIT_ASSERT(partialRows[2].DocIds == (TVector<ui64>{21, 30}));
+
+        // The final compaction over both parts must not trip on an intersecting max_id range
+        auto finalEggs = TFulltextCompaction(true /* final */).Do(lay.RowScheme(), { &partial, &part2 }, {100, 1});
+        auto finalRows = ReadFulltextRows(finalEggs);
+
+        UNIT_ASSERT_VALUES_EQUAL(finalRows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Gen, UINT64_MAX);
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].MaxId, 30);
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Added, true);
+        UNIT_ASSERT(finalRows[0].DocIds == (TVector<ui64>{1, 10, 11, 20, 21, 30}));
+    }
+
+    Y_UNIT_TEST(NonFinalKeepsBaseLayoutWithNonMergeableDelta) {
+        auto lay = MakeFulltextLayout();
+
+        auto seg1 = MakeSegment({1, 5});
+        auto seg2 = MakeSegment({21, 30});
+        auto segDelta = MakeSegment({10, 20});
+        auto part = NTest::TPartCook(lay, { false, 4096 })
+            // non-mergeable update, so only gen==max keys are left for the merge
+            .Ver({101, 1}).AddN(TString("hello"), 40_u64, 20_u64, true, segDelta)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 5_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 30_u64, true, seg2)
+            .Finish();
+
+        auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
+        auto rows = ReadFulltextRows(result);
+
+        // Base segments keep their layout, the non-mergeable delta is preserved as well
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 3);
+
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 40);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
+        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{10, 20}));
+
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, UINT64_MAX);
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].MaxId, 5);
+        UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, true);
+        UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{1, 5}));
+
+        UNIT_ASSERT_VALUES_EQUAL(rows[2].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(rows[2].Gen, UINT64_MAX);
+        UNIT_ASSERT_VALUES_EQUAL(rows[2].MaxId, 30);
+        UNIT_ASSERT_VALUES_EQUAL(rows[2].Added, true);
+        UNIT_ASSERT(rows[2].DocIds == (TVector<ui64>{21, 30}));
+    }
+
+    Y_UNIT_TEST(NonFinalMergesBaseWithAddedDelta) {
+        auto lay = MakeFulltextLayout();
+
+        auto seg1 = MakeSegment({1, 5});
+        auto seg2 = MakeSegment({11, 20});
+        auto part = NTest::TPartCook(lay, { false, 4096 })
+            .Ver({100, 1}).AddN(TString("hello"), 30_u64, 20_u64, true, seg2)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
+            .Finish();
+
+        auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
+        auto rows = ReadFulltextRows(result);
+
+        // A mergeable added delta lowers the output gen, so the merge is still performed
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 30);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].MaxId, 20);
+        UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, true);
+        UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{1, 5, 11, 20}));
+    }
+
+    Y_UNIT_TEST(KeepEraseMarkersDuringImportKeepsBaseLayout) {
+        auto lay = MakeFulltextLayout();
+
+        // As if the index data is restored from a backup in batches with KeepEraseMarkers set on the
+        // impl table, so every compaction is non-final. The base segment and the first batch of deltas
+        // arrive while the table is still incomplete. With a final compaction here the base segment
+        // would be re-split at FulltextMaxSegment and a second base segment (max_id = the delta's last
+        // doc id) would appear, which later intersects the base segments that arrive afterwards.
+        auto segBase = MakeSegment({10, 20, 30, 40});
+        auto segRemoved = MakeSegment({20});
+        auto segAdded = MakeSegment({1000, 2000, 3000});
+        auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
+            .Ver({100, 1}).AddN(TString("hello"), 20_u64, 3000_u64, true, segAdded)
+            .Ver({100, 1}).AddN(TString("hello"), 30_u64, 40_u64, false, segRemoved)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 40_u64, true, segBase)
+            .Finish();
+
+        // MaxSegment = 3 mimics the production 10000-document split
+        auto duringImport = TFulltextCompaction(false /* non-final, KeepEraseMarkers */, 3).Do(part1, {100, 1});
+        auto duringImportRows = ReadFulltextRows(duringImport);
+
+        // No base segments are produced: everything is folded into deltas
+        UNIT_ASSERT_VALUES_EQUAL(duringImportRows.size(), 2);
+        for (const auto& row : duringImportRows) {
+            UNIT_ASSERT_VALUES_EQUAL(row.Token, "hello");
+            UNIT_ASSERT_VALUES_EQUAL(row.RowOp, ERowOp::Upsert);
+            UNIT_ASSERT_VALUES_EQUAL(row.Added, true);
+            UNIT_ASSERT(row.Gen != UINT64_MAX);
+            UNIT_ASSERT_VALUES_EQUAL(row.Gen, 30);
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(duringImportRows[0].MaxId, 40);
+        UNIT_ASSERT(duringImportRows[0].DocIds == (TVector<ui64>{10, 30, 40}));
+
+        UNIT_ASSERT_VALUES_EQUAL(duringImportRows[1].MaxId, 3000);
+        UNIT_ASSERT(duringImportRows[1].DocIds == (TVector<ui64>{1000, 2000, 3000}));
+
+        // The rest of the import arrives: one more base segment, which lands between 40 and 3000 by key
+        auto segLate = MakeSegment({1200, 1300, 1500});
+        auto segDelta = MakeSegment({40});
+        auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
+            .Ver({100, 1}).AddN(TString("hello"), 10_u64, 40_u64, true, segDelta)
+            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 1500_u64, true, segLate)
+            .Finish();
+
+        // After the import (KeepEraseMarkers is reset) a final compaction produces one consistent segment
+        auto finalEggs = TFulltextCompaction(true /* final */).Do(lay.RowScheme(), { &duringImport, &part2 }, {100, 1});
+        auto finalRows = ReadFulltextRows(finalEggs);
+
+        UNIT_ASSERT_VALUES_EQUAL(finalRows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Token, "hello");
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Gen, UINT64_MAX);
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].MaxId, 3000);
+        UNIT_ASSERT_VALUES_EQUAL(finalRows[0].Added, true);
+        UNIT_ASSERT(finalRows[0].DocIds == (TVector<ui64>{10, 30, 40, 1000, 1200, 1300, 1500, 2000, 3000}));
+
+        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(finalRows, 20), 0);
+        UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(finalRows, 40), 1);
     }
 
 }

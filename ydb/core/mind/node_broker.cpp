@@ -1690,6 +1690,8 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
 
         void CheckBridgePile(const TActorContext& ctx) {
             const auto bridgePileName = GetBridgePileName();
+            // without bridge info, node without pile name is refused in multi-pile config, as only the pile registry
+            // knows whether the cluster has an implicit pile
             const bool resolved = BridgeInfo
                 ? static_cast<bool>(BridgeInfo->ResolvePile(bridgePileName))
                 : NBridge::ResolvePileIndex(AppData()->BridgeConfig, bridgePileName).has_value();

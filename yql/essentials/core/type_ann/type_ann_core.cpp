@@ -8,6 +8,7 @@
 #include "type_ann_wide.h"
 #include "type_ann_types.h"
 #include "type_ann_pg.h"
+#include "type_ann_sql.h"
 #include "type_ann_yql.h"
 #include "type_ann_match_recognize.h"
 
@@ -13013,11 +13014,7 @@ IGraphTransformer::TStatus SqlProjectWrapper(const TExprNode::TPtr& input, TExpr
     if (!autoNameIndexes.empty()) {
         auto sqlProjectItems = input->Child(1)->ChildrenList();
         for (size_t nameSuffix = autoNameIndexes.front(), i = 0; i < autoNameIndexes.size();) {
-            TString autoName = "column" + ToString(nameSuffix);
-            if (!addedInProjectionFields.insert(autoName).second) {
-                ++nameSuffix;
-                continue;
-            }
+            TString autoName = AllocateSqlColumnName(nameSuffix, addedInProjectionFields);
 
             if (i + 1 != autoNameIndexes.size()) {
                 nameSuffix = autoNameIndexes[i + 1];
@@ -16341,8 +16338,8 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["ToBytes"] = &ToBytesWrapper;
     Functions["GroupByKey"] = &GroupByKeyWrapper;
     Functions["PartitionByKey"] = &PartitionByKeyWrapper;
-    Functions["PartitionsByKeys"] = &PartitionsByKeysWrapper<false>;
-    Functions["LPartitionsByKeys"] = &PartitionsByKeysWrapper<true>;
+    ExtFunctions["PartitionsByKeys"] = &PartitionsByKeysWrapper<false>;
+    ExtFunctions["LPartitionsByKeys"] = &PartitionsByKeysWrapper<true>;
     Functions["Reverse"] = &ReverseWrapper;
     ExtFunctions["Skip"] = &TakeWrapperEx;
     ExtFunctions["Take"] = &TakeWrapperEx;
@@ -16952,6 +16949,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
 
     ExtFunctions["YqlFlattenBy"] = &YqlFlattenWrapper;
     ExtFunctions["YqlFlattenColumns"] = &YqlFlattenWrapper;
+    ExtFunctions["YqlSelectWriteOptions"] = &YqlSelectWriteOptionsWrapper;
     ExtFunctions["YqlSelect"] = &SqlSelectWrapper;
     ExtFunctions["YqlSetItem"] = &SqlSetItemWrapper;
     ExtFunctions["YqlResultItem"] = &SqlResultItemWrapper;

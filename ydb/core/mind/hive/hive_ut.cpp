@@ -40,6 +40,7 @@
 #include <ydb/library/actors/interconnect/interconnect_impl.h>
 
 #include <library/cpp/json/json_reader.h>
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/malloc/api/malloc.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -13714,8 +13715,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             while ((pos = html.find("<td>{", pos)) != TString::npos) {
                 pos += 4;
                 const size_t end = html.find("</td>", pos);
+                UNIT_ASSERT(end != TString::npos);
                 NJson::TJsonValue operation;
-                UNIT_ASSERT(NJson::ReadJsonTree(html.substr(pos, end - pos), &operation));
+                UNIT_ASSERT(NJson::ReadJsonTree(DecodeHtmlPcdata(html.substr(pos, end - pos)), &operation));
                 result.push_back(std::move(operation));
                 pos = end;
             }

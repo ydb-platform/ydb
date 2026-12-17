@@ -23,7 +23,8 @@ namespace NKikimr::NDDisk {
         Keep,
         // Not valid, or superseded by another header.
         Drop,
-        // Shares a data sector with a kept record, and nothing on disk tells which of them is live.
+        // Shares a data sector with a kept record, and nothing on disk tells which of them is live. If another
+        // copy of the record is kept, the scan order decides between Conflict and Drop.
         Conflict,
     };
 

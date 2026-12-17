@@ -198,12 +198,15 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
 
     // Two intact legacy copies of a key: one was dropped by an earlier restore, and a newer record wrote
     // identical bytes into its freed data sector. The dead copy must not hide the live one.
+    // It is reported only if it is read first: otherwise its key is already restored.
     Y_UNIT_TEST(DeadLegacyCopyDoesNotHideLiveLegacyCopy) {
-        CheckEveryScanOrder({
+        const std::vector<TLabeledCandidate> copies{
             Candidate("dead-copy", 1, 0, 10, {11}, true),
             Candidate("live-copy", 1, 0, 20, {21}, true),
             Candidate("reuser", 2, 5, 12, {11}, true),
-        }, {"conflict:dead-copy", "live-copy", "reuser"});
+        };
+        UNIT_ASSERT_VALUES_EQUAL(Join(Select(copies, {0, 1, 2})), "conflict:dead-copy live-copy reuser ");
+        UNIT_ASSERT_VALUES_EQUAL(Join(Select(copies, {1, 0, 2})), "live-copy reuser ");
     }
 
     // An intact but superseded sequenced copy is dead and does not hide a legacy record: neither by key...

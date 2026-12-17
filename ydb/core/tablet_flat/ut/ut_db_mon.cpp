@@ -499,6 +499,7 @@ struct TAddKeys : ITransaction {
         table(106, {N::Utf8, N::Datetime});
         table(107, {N::Utf8, N::Utf8});
         db.Update(107, NTable::ERowOp::Upsert, {TText("alpha"), {}}, {});
+        db.Update(107, NTable::ERowOp::Upsert, {TText("alpha"), TText("")}, {});
         db.Update(107, NTable::ERowOp::Upsert, {TText(""), TText("alpha")}, {});
         db.Update(107, NTable::ERowOp::Upsert, {TText("\u0085"), TText("\\u0085")}, {});
         db.Update(107, NTable::ERowOp::Upsert, {TText(TString(1023, 'a') + "\\\\"), TText(TString("a\0b", 3))}, {});
@@ -690,6 +691,10 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         UNIT_ASSERT_STRING_CONTAINS(control, "id='key1' value='\\u0085'");
         UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "\\xED\\xA0\\x80"}, {"KeyPart", ""}}, 106), "Invalid or unsupported key value.");
         UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "é"}, {"KeyPart", ""}, {"Lookup", "Exact"}}, 106), "Invalid or unsupported key value.");
+        UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "alpha"}, {"KeyPart", "\\N"}, {"Lookup", "Exact"}}, 107), "<td>alpha</td><td><i>&lt;null&gt;</i></td>");
+        const auto emptySuffix = post({{"KeyPart", "alpha"}, {"KeyPart", ""}, {"Lookup", "Exact"}}, 107);
+        UNIT_ASSERT_STRING_CONTAINS(emptySuffix, "<td>alpha</td><td></td>");
+        UNIT_ASSERT_STRING_CONTAINS(emptySuffix, "id='key2' value='\\E'");
         UNIT_ASSERT_STRING_CONTAINS(env.Request("Key=,alpha&Lookup=Exact", 107), "<td>alpha</td><td><i>&lt;null&gt;</i></td>");
         UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", ""}, {"KeyPart", "alpha"}, {"Lookup", "Exact"}}, 107), "<td></td><td>alpha</td>");
         UNIT_ASSERT_STRING_CONTAINS(env.Request("KeyPart=7&KeyPart=&KeyPart=&MaxRows=1", 108), "<td>7</td><td><i>&lt;null&gt;</i></td><td></td>");

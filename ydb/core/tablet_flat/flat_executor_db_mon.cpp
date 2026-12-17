@@ -189,7 +189,11 @@ void RenderControls(IOutputStream& out, const TTableInfo& table, const TCgiParam
             << (string ? " placeholder='Text with C escapes'" : "")
             << " id='key" << id << "' value='";
         if (!column.IsSensitive && i < values.size()) {
-            RenderText(out, values[i]);
+            if (i && string && values[i].empty()) {
+                out << "\\E";
+            } else {
+                RenderText(out, values[i]);
+            }
         }
         out << "'> ";
     }
@@ -206,7 +210,7 @@ void RenderControls(IOutputStream& out, const TTableInfo& table, const TCgiParam
     }
     out << "</select><p class='help-block'>Find one row requires an exact key match. "
            "Browse starts at the entered key or the next higher key. "
-           "Use <code>\\N</code> for NULL and leave a string field blank for an empty string.</p></form>";
+           "Use <code>\\N</code> for NULL. Blank trailing fields after the first mean NULL. Use <code>\\E</code> for an empty string suffix.</p></form>";
 }
 
 constexpr TStringBuf PageScript = R"js(
@@ -271,7 +275,9 @@ constexpr TStringBuf PageScript = R"js(
     form.onsubmit = event => {
         event.preventDefault();
         const params = new URLSearchParams(form.dataset.query);
-        for (const [name, value] of new FormData(form)) params.append(name, value);
+        const parts = new FormData(form).getAll('KeyPart');
+        for (let i = parts.length - 1; i > 0 && !parts[i]; --i) parts[i] = '\\N';
+        parts.forEach((value, i) => params.append('KeyPart', i && value === '\\E' ? '' : value));
         if (event.submitter?.value !== 'browse') params.set('Lookup', 'Exact');
         params.set('MaxRows', size.value);
         navigate(params);

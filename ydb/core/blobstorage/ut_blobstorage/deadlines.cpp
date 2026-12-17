@@ -97,7 +97,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
     template <class TDelayedRequest, class TResultRequest>
     void TestImpl(const TBlobStorageGroupType& erasure, TDuration delay, TDuration timeout, TSendRequest sendCallback,
-            ui32 requestsSent = 1) {
+            ui32 requestsSent = 1, void (*checkResponse)(const TDelayedRequest&) = nullptr) {
         Y_ABORT_UNLESS(timeout < delay);
 
         TestCtx ctx(erasure, delay);
@@ -105,10 +105,15 @@ Y_UNIT_TEST_SUITE(Deadlines) {
 
         TInstant now = TAppData::TimeProvider->Now();
 
+        bool checkedResponse = false;
         ctx.VDiskDelayEmulator->LogUnwrap = true;
         ctx.VDiskDelayEmulator->AddHandler(TDelayedRequest::EventType, [&](std::unique_ptr<IEventHandle>& ev) {
             ui32 nodeId = ev->Sender.NodeId();
             if (nodeId < ctx.NodeCount) {
+                if (checkResponse) {
+                    checkResponse(*ev->Get<TDelayedRequest>());
+                    checkedResponse = true;
+                }
                 ctx.VDiskDelayEmulator->DelayMsg(ev);
                 return false;
             }
@@ -131,6 +136,7 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             UNIT_ASSERT_C(res, "Recieved responses# " << i);
             UNIT_ASSERT(res->Get()->Status == NKikimrProto::DEADLINE);
         }
+        UNIT_ASSERT_C(!checkResponse || checkedResponse, "No VDisk response intercepted");
     }
 
     template <class TVResult>
@@ -221,7 +227,13 @@ Y_UNIT_TEST_SUITE(Deadlines) {
             });
         };
 
-        TestImpl<TEvBlobStorage::TEvVMovedPatchResult, TEvBlobStorage::TEvPatchResult>(erasure, delay, timeout, send);
+        TestImpl<TEvBlobStorage::TEvVMovedPatchResult, TEvBlobStorage::TEvPatchResult>(erasure, delay, timeout, send, 1,
+                [](const TEvBlobStorage::TEvVMovedPatchResult& result) {
+                    const NKikimrBlobStorage::TTimestamps& timestamps = result.Record.GetTimestamps();
+                    UNIT_ASSERT(timestamps.HasReceivedByVDiskUs());
+                    UNIT_ASSERT(timestamps.HasSentByVDiskUs());
+                    UNIT_ASSERT(timestamps.GetSentByVDiskUs() >= timestamps.GetReceivedByVDiskUs());
+                });
     }
 
     void TestDiscoverImpl(const TBlobStorageGroupType& erasure, bool readBody) {

@@ -337,7 +337,7 @@ message TFeatureFlags {
     optional bool EnableFulltextIndexRowId = 289 [default = true];
     optional bool EnableForcedColumnCompactions = 290 [default = true];
     optional bool EnableExportFiltering = 291 [default = false];
-    optional bool EnableNodeBrokerLongLease = 292 [default = false];
+    optional bool EnableNodeBrokerLongLease = 292 [default = true];
     optional bool EnableExportInParquet = 293 [default = false];
     optional bool EnableCutHistory = 294 [default = false];
     optional bool DisableOldSecretCreation = 295 [default = true];

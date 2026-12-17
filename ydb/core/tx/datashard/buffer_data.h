@@ -82,12 +82,14 @@ public:
     }
 
     void AddRow(TConstArrayRef<TCell> rowKey, TConstArrayRef<TCell> rowValue, TString&& rowValueSerialized,  TConstArrayRef<TCell> originalKey = {}) {
-        RowCellBytes += CountRowCellBytes(rowKey, rowValue);
-        Rows->emplace_back(TSerializedCellVec{rowKey}, std::move(rowValueSerialized));
-        const auto bytes = Rows->back().first.GetBuffer().size() + Rows->back().second.size();
-        BufferBytes += bytes;
-        UpdateBufferBytes(bytes);
+        AppendRow(TSerializedCellVec{rowKey}, std::move(rowValueSerialized), CountRowCellBytes(rowKey, rowValue));
         LastKey = TSerializedCellVec{originalKey};
+    }
+
+    void AddRow(TSerializedCellVec&& rowKey, TString&& rowValue, ui64 rowCellBytes, ui64 readBytes) {
+        AppendRow(std::move(rowKey), std::move(rowValue), rowCellBytes);
+        LastKey = Rows->back().first;
+        AddReadBytes(readBytes);
     }
 
     bool HasReachedLimits(const TIndexBuildScanSettings& scanSettings) const {
@@ -103,6 +105,14 @@ public:
     }
 
 private:
+    void AppendRow(TSerializedCellVec&& rowKey, TString&& rowValue, ui64 rowCellBytes) {
+        Rows->emplace_back(std::move(rowKey), std::move(rowValue));
+        const auto bytes = Rows->back().first.GetBuffer().size() + Rows->back().second.size();
+        BufferBytes += bytes;
+        RowCellBytes += rowCellBytes;
+        UpdateBufferBytes(bytes);
+    }
+
     void UpdateBufferBytes(i64 delta) {
         if (BufferBytesCounter) {
             *BufferBytesCounter += delta;

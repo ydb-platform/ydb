@@ -42,7 +42,6 @@ SRCS(
     build_index/filter_kmeans.cpp
     build_index/fulltext.cpp
     build_index/fulltext_dict.cpp
-    build_index/generated_column.cpp
     build_index/table_range_reader.cpp
     build_index/vector_resolve_actor.cpp
     build_index/recompute_kmeans.cpp

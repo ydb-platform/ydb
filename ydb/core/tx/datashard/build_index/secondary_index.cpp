@@ -1,6 +1,5 @@
 #include "build_index_scan_manager.h"
 #include "common_helper.h"
-#include "generated_column.h"
 
 #include "../datashard_impl.h"
 #include "../range_ops.h"
@@ -11,6 +10,8 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/protos/datashard_config.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet_flat/flat_row_state.h>
@@ -21,11 +22,14 @@
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
+#include <ydb/library/generated_columns/row_program.h>
+
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/core/ydb_convert/table_description.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/bitops.h>
+#include <util/generic/scope.h>
 #include <util/string/builder.h>
 
 #include <deque>
@@ -355,10 +359,6 @@ protected:
         }
     }
 
-    virtual void OnUploadSuccess() {
-        Driver->Touch(EScan::Feed);
-    }
-
     virtual void HandleWakeup(const NActors::TActorContext& /*ctx*/) {
         YDB_LOG_DEBUG("Retrying row upload",
             {"debug", Debug()});
@@ -427,7 +427,7 @@ protected:
                 Upload();
             }
 
-            OnUploadSuccess();
+            Driver->Touch(EScan::Feed);
             return;
         }
 
@@ -519,24 +519,23 @@ class TGeneratedColumnScan final
     : public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR>
     , public NTable::IScanResourceBrokerAdmission
 {
-    THolder<IActor> GeneratedWorker;
-    TActorId GeneratedWorkerId;
-    NKikimrConfig::TGeneratedColumnBuildConfig GeneratedConfig;
-    THolder<TEvGeneratedColumn::TEvEvaluateBatch> GeneratedInput;
-    THolder<TEvGeneratedColumn::TEvResultBatch> GeneratedResult;
+    struct TInputColumn {
+        size_t Position;
+        bool Key;
+    };
 
-    NMonitoring::TDynamicCounters::TCounterPtr GeneratedWorkerMessages;
-    NMonitoring::TDynamicCounters::TCounterPtr QueuedResultBytesCounter;
+    const NKikimrConfig::TGeneratedColumnBuildConfig Config;
+    const NTxProxy::TColumnBuildTarget ColumnBuild;
     ui64 WorkingMemory = 0;
     TIntrusivePtr<TSharedQuotaRequest> MemoryRequest;
-    ui64 GeneratedInputBytes = 0;
-    ui64 QueuedResultBytes = 0;
 
-    size_t GeneratedResultPos = 0;
-    bool GeneratedWorkerReady = false;
-    bool GeneratedBatchInFlight = false;
-    bool GeneratedExhausted = false;
-    const NTxProxy::TColumnBuildTarget ColumnBuild;
+    TString Bytecode;
+    TVector<NGeneratedColumns::TRowColumn> InputSchema;
+    TVector<ui32> InputColumnIds;
+    NGeneratedColumns::TRowColumn OutputSchema;
+    TVector<TInputColumn> InputColumns;
+    TVector<TCell> InputCells;
+    std::unique_ptr<NGeneratedColumns::IRowProgram> Program;
 
 public:
     TGeneratedColumnScan(ui64 buildIndexId,
@@ -551,26 +550,39 @@ public:
                          const TColumnsTags& tags,
                          const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true)
+        , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild())
         , ColumnBuild{buildIndexId, columnBuildSettings.column(0).GetColumnId()} {
         Y_ENSURE(columnBuildSettings.columnSize() == 1);
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
-        const auto& firstColumn = columnBuildSettings.column(0);
-        GeneratedConfig = AppData()->DataShardConfig.GetGeneratedColumnBuild();
-        if (!GeneratedConfig.GetMaxEvaluationBatchRows() || !GeneratedConfig.GetMaxEvaluationBatchBytes()
-            || !GeneratedConfig.GetMaxResultBatchBytes() || !GeneratedConfig.GetProgramMemoryLimitBytes())
-        {
-            SetAdmissionError("Generated column build limits must be positive");
-        } else if (firstColumn.GetGeneratedProgram().size() > GeneratedConfig.GetMaxProgramBytes()) {
-            SetAdmissionError("Generated column program exceeds the configured byte limit");
-        } else if (!TryCalculateGeneratedColumnReservation(firstColumn.GetGeneratedProgram().size(),
-            GeneratedConfig.GetProgramMemoryLimitBytes(), GeneratedConfig.GetMaxEvaluationBatchBytes(),
-            GeneratedConfig.GetMaxResultBatchBytes(), ScanSettings.GetMaxBatchBytes(), WorkingMemory))
-        {
-            SetAdmissionError("Generated column memory reservation overflows");
-        } else {
-            GeneratedWorker.Reset(CreateGeneratedColumnWorker(tableInfo, firstColumn, GeneratedConfig, tags, ScanTags));
+        const auto& column = columnBuildSettings.column(0);
+        const auto bytecodeBytes = column.GetGeneratedProgram().size();
+        if (!Config.GetMaxEvaluationBatchBytes() || !Config.GetMaxResultBatchBytes()
+            || !Config.GetProgramMemoryLimitBytes()) {
+            SetBuildError("Generated column build limits must be positive");
+            return;
         }
+        if (bytecodeBytes > Config.GetMaxProgramBytes()) {
+            SetBuildError("Generated column program exceeds the configured byte limit");
+            return;
+        }
+        if (!CalculateWorkingMemory(bytecodeBytes)) {
+            SetBuildError("Generated column memory reservation overflows");
+            return;
+        }
+
+        for (const auto& name : column.default_from_expression().GetDependencyColumnNames()) {
+            const auto* id = tags.FindPtr(name);
+            if (!id) {
+                SetBuildError(TStringBuilder() << "Unknown generated dependency: " << name);
+                return;
+            }
+
+            InputSchema.push_back(MakeColumnSchema(tableInfo.Columns.at(*id)));
+            InputColumnIds.push_back(*id);
+        }
+        OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild.ColumnId));
+        Bytecode = column.GetGeneratedProgram();
     }
 
     bool TryAdmitToResourceBroker() override {
@@ -587,7 +599,7 @@ public:
         }
         if (WorkingMemory > *limit) {
             MemoryRequest.Reset();
-            SetAdmissionError(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << WorkingMemory
+            SetBuildError(TStringBuilder() << "Cannot reserve memory for generated column backfill: " << WorkingMemory
                 << " bytes exceeds the node limit of " << *limit << " bytes");
             return true;
         }
@@ -599,12 +611,6 @@ public:
         return bool(MemoryLease);
     }
 
-    ~TGeneratedColumnScan() override {
-        if (QueuedResultBytes) {
-            *QueuedResultBytesCounter -= QueuedResultBytes;
-        }
-    }
-
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
         auto initial = TBuildScanUpload::Prepare(driver, scheme);
         if (!UploadStatus.IsNone()) {
@@ -613,172 +619,101 @@ public:
         }
 
         Y_ENSURE(MemoryLease);
+        for (ui32 id : std::exchange(InputColumnIds, {})) {
+            const size_t keyPosition = FindIndex(KeyColumnIds, id);
+            if (keyPosition < KeyColumnIds.size()) {
+                InputColumns.push_back({keyPosition, true});
+            } else {
+                InputColumns.push_back({ScanTags.size(), false});
+                ScanTags.push_back(id);
+            }
+        }
+
+        const TAlignedPagePoolCounters counters(AppData()->Counters, "generated_column_backfill");
+        auto result = NGeneratedColumns::PrepareRowProgram(
+            Bytecode, InputSchema, OutputSchema, *AppData()->FunctionRegistry, Config.GetProgramMemoryLimitBytes(), &counters);
+        Bytecode = {};
+        if (!result.Program) {
+            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+            UploadStatus.Issues.AddIssues(result.Issues);
+            initial.Scan = EScan::Final;
+            return initial;
+        }
+        Program = std::move(result.Program);
+        InputCells.reserve(InputColumns.size());
+
         UploadRequestLimiter = MakeIntrusive<NTxProxy::TUploadRowsRequestLimiter>(MemoryLease);
-        auto counters = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
-        const auto bufferBytes = counters->GetCounter("UploadBufferBytes");
+        const auto countersGroup = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
+        const auto bufferBytes = countersGroup->GetCounter("UploadBufferBytes");
         ReadBuf.TrackBufferBytes(bufferBytes);
         WriteBuf.TrackBufferBytes(bufferBytes);
-        QueuedResultBytesCounter = counters->GetCounter("QueuedResultBytes");
-
-        // Counts evaluation, accepted result and ack messages; it is not an in-flight gauge.
-        // QueuedResultBytes covers only undrained serialized results held by this scan.
-        // UploadBufferBytes covers ReadBuf/WriteBuf payloads, excluding uploader/protobuf copies.
-        GeneratedWorkerMessages = counters->GetCounter("WorkerMessages", true);
-        this->Become(&TGeneratedColumnScan::StateGenerated);
-        SetGeneratedColumnWorkerMemoryLease(*GeneratedWorker, MemoryLease);
-        GeneratedWorkerId = this->Register(GeneratedWorker.Release(), TMailboxType::HTSwap, AppData()->BatchPoolId);
-        return {EScan::Sleep, {}};
-    }
-
-    EScan Exhausted() override {
-        if (GeneratedInput) {
-            GeneratedExhausted = true;
-            SendGeneratedBatch();
-            return EScan::Sleep;
-        }
-        return TBuildScanUpload::Exhausted();
+        return initial;
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
         const auto cells = *row;
-        Y_ENSURE(!GeneratedBatchInFlight);
-        const auto limit = GeneratedConfig.GetMaxEvaluationBatchBytes();
-        const auto bytes = TSerializedCellVec::SerializedSize(key)
+        const auto inputLimit = Config.GetMaxEvaluationBatchBytes();
+        const auto keyBytes = TSerializedCellVec::SerializedSize(key);
+        const auto inputBytes = keyBytes
             + (cells.empty() ? 0 : TSerializedCellVec::SerializedSize(cells));
-        if (bytes > limit) {
-            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
-            UploadStatus.Issues.AddIssue(TStringBuilder() << "Generated column input exceeds the backfill row limit of " << limit << " bytes");
+        if (inputBytes > inputLimit) {
+            SetBuildError(TStringBuilder() << "Generated column input exceeds the backfill row limit of " << inputLimit << " bytes");
             return EScan::Final;
         }
 
-        if (GeneratedInput && bytes > limit - GeneratedInputBytes) {
-            SendGeneratedBatch();
+        try {
+            auto result = Evaluate(key, cells, keyBytes);
+            ReadBuf.AddRow(TSerializedCellVec(key), std::move(result.Serialized), CountRowCellBytes(key, {}) + result.CellBytes, inputBytes);
+        } catch (const TMemoryLimitExceededException&) {
+            SetBuildError("Generated column evaluation exceeded its memory limit");
+            return EScan::Final;
+        } catch (...) {
+            SetBuildError(TStringBuilder() << "Scan failed " << CurrentExceptionMessage());
+            return EScan::Final;
         }
 
-        // The iterator has already advanced, including when this row starts the next batch.
-        if (!GeneratedInput) {
-            GeneratedInput = MakeHolder<TEvGeneratedColumn::TEvEvaluateBatch>();
-            GeneratedInput->MemoryLease = MemoryLease;
-        }
-        GeneratedInput->Rows.push_back({TSerializedCellVec(key), TSerializedCellVec::Serialize(cells), bytes});
-        GeneratedInputBytes += bytes;
-
-        if (!GeneratedBatchInFlight && (GeneratedInputBytes == limit
-            || GeneratedInput->Rows.size() >= GeneratedConfig.GetMaxEvaluationBatchRows()))
-        {
-            SendGeneratedBatch();
-        }
-        return GeneratedBatchInFlight ? EScan::Sleep : EScan::Feed;
-    }
-
-    TAutoPtr<IDestructable> Finish(EStatus status) override {
-        if (GeneratedWorkerId) {
-            this->Send(GeneratedWorkerId, new TEvents::TEvPoisonPill);
-            GeneratedWorkerId = {};
-        }
-        return TBuildScanUpload::Finish(status);
+        return FlushIfNeeded();
     }
 
 private:
+    static NGeneratedColumns::TRowColumn MakeColumnSchema(const TUserTable::TUserColumn& column) {
+        return {column.Name, column.Type, column.NotNull, column.TypeMod};
+    }
+
+    NGeneratedColumns::TRowProgramValue Evaluate(TConstArrayRef<TCell> key, TConstArrayRef<TCell> cells, ui64 keyBytes) {
+        const auto limit = Config.GetMaxResultBatchBytes();
+        Y_ENSURE(keyBytes < limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
+
+        Y_DEFER { InputCells.clear(); };
+        for (const auto& column : InputColumns) {
+            InputCells.push_back((column.Key ? key : cells)[column.Position]);
+        }
+        return Program->Evaluate(InputCells, limit - keyBytes);
+    }
+
+    bool CalculateWorkingMemory(ui64 bytecodeBytes) {
+        WorkingMemory = bytecodeBytes;
+        const ui64 uploadBytes = ScanSettings.GetMaxBatchBytes();
+        const ui64 rowBytes = Config.GetMaxResultBatchBytes();
+        const auto add = [this](ui64 bytes, ui64 count = 1) {
+            if (bytes > (Max<ui64>() - WorkingMemory) / count) {
+                return false;
+            }
+            WorkingMemory += bytes * count;
+            return true;
+        };
+        // Bound both upload buffers and the retained request, including their overshoot.
+        // Also allow a temporary output row and three separately owned last keys.
+        return add(Config.GetProgramMemoryLimitBytes()) && add(uploadBytes, 3) && add(rowBytes, 7);
+    }
+
     const NTxProxy::TColumnBuildTarget* GetColumnBuildTarget() const override {
         return &ColumnBuild;
     }
 
-    STFUNC(StateGenerated) {
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvGeneratedColumn::TEvReady, HandleGeneratedReady);
-            hFunc(TEvGeneratedColumn::TEvResultBatch, HandleGeneratedResult);
-            default:
-                this->StateWork(ev);
-        }
-    }
-
-    void SendGeneratedBatch() {
-        GeneratedBatchInFlight = true;
-        GeneratedInputBytes = 0;
-        ++*GeneratedWorkerMessages;
-        this->Send(GeneratedWorkerId, GeneratedInput.Release());
-    }
-
-    void OnUploadSuccess() override {
-        if (GeneratedResult) {
-            DrainGeneratedResult();
-        } else if (GeneratedWorkerReady && !GeneratedBatchInFlight) {
-            Driver->Touch(EScan::Feed);
-        }
-    }
-
-    void SetAdmissionError(const TString& issue) {
+    void SetBuildError(const TString& issue) {
         UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
         UploadStatus.Issues.AddIssue(issue);
-    }
-
-    void FailGeneratedBuild(const NYql::TIssues& issues) {
-        UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
-        UploadStatus.Issues.AddIssues(issues);
-        Driver->Touch(EScan::Final);
-    }
-
-    void HandleGeneratedReady(TEvGeneratedColumn::TEvReady::TPtr& ev) {
-        if (!Driver || ev->Sender != GeneratedWorkerId || GeneratedWorkerReady) {
-            return;
-        }
-
-        const auto& result = *ev->Get();
-        if (!result.Success) {
-            FailGeneratedBuild(result.Issues);
-            return;
-        }
-        GeneratedWorkerReady = true;
-        Driver->Touch(EScan::Feed);
-    }
-
-    void HandleGeneratedResult(TEvGeneratedColumn::TEvResultBatch::TPtr& ev) {
-        if (!Driver || ev->Sender != GeneratedWorkerId || !GeneratedBatchInFlight || GeneratedResult) {
-            return;
-        }
-
-        ++*GeneratedWorkerMessages;
-        if (!ev->Get()->Issues.Empty()) {
-            FailGeneratedBuild(ev->Get()->Issues);
-            return;
-        }
-
-        GeneratedResult.Reset(ev->Release());
-        GeneratedResultPos = 0;
-        QueuedResultBytes = GeneratedResult->ResultBytes;
-        *QueuedResultBytesCounter += QueuedResultBytes;
-        DrainGeneratedResult();
-    }
-
-    void DrainGeneratedResult() {
-        while (GeneratedResultPos < GeneratedResult->Rows.size()) {
-            auto row = std::move(GeneratedResult->Rows[GeneratedResultPos++]);
-            const auto bytes = row.Key.GetBuffer().size() + row.Value.size();
-            QueuedResultBytes -= bytes;
-            *QueuedResultBytesCounter -= bytes;
-
-            const auto key = row.Key.GetCells();
-            TVector<TCell> value;
-            Y_ENSURE(TSerializedCellVec::TryParseCells(row.Value, value));
-            ReadBuf.AddRow(key, value, std::move(row.Value), key);
-            ReadBuf.AddReadBytes(row.ReadBytes);
-            if (FlushIfNeeded() == EScan::Sleep) {
-                return;
-            }
-        }
-
-        const bool hasMore = GeneratedResult->HasMore;
-        GeneratedResult.Reset();
-        if (hasMore) {
-            // Acknowledge only after the upload buffers have accepted the entire chunk.
-            ++*GeneratedWorkerMessages;
-            this->Send(GeneratedWorkerId, new TEvGeneratedColumn::TEvResultAck);
-            return;
-        }
-
-        GeneratedBatchInFlight = false;
-        Driver->Touch(std::exchange(GeneratedExhausted, false) ? EScan::Reset : EScan::Feed);
     }
 };
 

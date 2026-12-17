@@ -9,6 +9,8 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/yexception.h>
 
+#include <future>
+
 namespace NKikimr::NGeneratedColumns {
 namespace {
 
@@ -68,7 +70,7 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
 
         for (const i32 value : {42, 0, -5}) {
             const TCell cell = TCell::Make(value);
-            const TSerializedCellVec generated(worker.Program->Evaluate({&cell, 1}));
+            const TSerializedCellVec generated(worker.Program->Evaluate({&cell, 1}).Serialized);
 
             UNIT_ASSERT_VALUES_EQUAL(generated.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(generated.GetCells().front().AsValue<i32>(), value + 1);
@@ -122,7 +124,7 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         const TCell validRow[] = {largeCell, TCell("x", 1)};
         const TCell oversizedRow[] = {largeCell, largeCell};
         const auto checkValidRow = [&] {
-            const TSerializedCellVec result(worker.Program->Evaluate(validRow));
+            const TSerializedCellVec result(worker.Program->Evaluate(validRow).Serialized);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), largeSize + 1);
         };
@@ -155,14 +157,14 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
 
         const TString large(largeSize, 'x');
         const TCell largeCell(large.data(), large.size());
-        const TSerializedCellVec length(sizeWorker.Program->Evaluate({&largeCell, 1}));
+        const TSerializedCellVec length(sizeWorker.Program->Evaluate({&largeCell, 1}).Serialized);
         UNIT_ASSERT_VALUES_EQUAL(length.GetCells().size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(length.GetCells().front().AsValue<ui32>(), largeSize);
 
         UNIT_ASSERT_EXCEPTION(concatWorker.Program->Evaluate({&largeCell, 1}), TMemoryLimitExceededException);
 
         const TCell smallCell("abc", 3);
-        const TSerializedCellVec doubledLength(concatWorker.Program->Evaluate({&smallCell, 1}));
+        const TSerializedCellVec doubledLength(concatWorker.Program->Evaluate({&smallCell, 1}).Serialized);
         UNIT_ASSERT_VALUES_EQUAL(doubledLength.GetCells().size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(doubledLength.GetCells().front().AsValue<ui32>(), 6u);
     }
@@ -184,12 +186,14 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         const TString large(16 * 1024 * 1024, 'x');
         const TCell cell(large.data(), large.size());
 
-        for (size_t i = 0; i < 2; ++i) {
-            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}));
-
+        const auto evaluate = [&] {
+            TScopedAlloc callerAlloc(__LOCATION__);
+            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}).Serialized);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), large.size());
             UNIT_ASSERT_LT(poolCounters.TotalBytesAllocatedCntr->Val(), static_cast<i64>(large.size()));
-        }
+        };
+        std::async(std::launch::async, evaluate).get();
+        evaluate();
 
         worker.Program.reset();
         UNIT_ASSERT_VALUES_EQUAL(poolCounters.TotalBytesAllocatedCntr->Val(), 0);
@@ -212,7 +216,7 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         for (const size_t size : {rowSize, rowSize + 1}) {
             const TString value(size, 'x');
             const TCell cell(value.data(), value.size());
-            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}));
+            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}).Serialized);
 
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), size);
         }
@@ -233,7 +237,7 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
 
         const auto checkDifference = [&](i32 b, i32 a, i32 expected) {
             const TCell row[] = {TCell::Make(b), TCell::Make(a)};
-            const TSerializedCellVec result(worker.Program->Evaluate(row));
+            const TSerializedCellVec result(worker.Program->Evaluate(row).Serialized);
 
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<i32>(), expected);
@@ -266,10 +270,17 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
             const TCell emptyCell(&emptyBuffer, 0);
             const TCell binaryCell(source.data(), source.size());
 
-            serializedNullBefore = worker.Program->Evaluate({&nullCell, 1});
-            serializedEmpty = worker.Program->Evaluate({&emptyCell, 1});
-            serializedBinary = worker.Program->Evaluate({&binaryCell, 1});
-            serializedNullAfter = worker.Program->Evaluate({&nullCell, 1});
+            serializedNullBefore = worker.Program->Evaluate({&nullCell, 1}).Serialized;
+            const auto empty = worker.Program->Evaluate({&emptyCell, 1});
+            UNIT_ASSERT_VALUES_EQUAL(empty.CellBytes, 0u);
+            serializedEmpty = empty.Serialized;
+
+            const auto limit = TSerializedCellVec::SerializedSize({&binaryCell, 1});
+            UNIT_ASSERT_EXCEPTION_CONTAINS(worker.Program->Evaluate({&binaryCell, 1}, limit - 1), yexception, "result exceeds");
+            auto binary = worker.Program->Evaluate({&binaryCell, 1}, limit);
+            UNIT_ASSERT_VALUES_EQUAL(binary.CellBytes, source.size());
+            serializedBinary = std::move(binary.Serialized);
+            serializedNullAfter = worker.Program->Evaluate({&nullCell, 1}).Serialized;
 
             worker.Program.reset();
         }

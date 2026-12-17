@@ -930,7 +930,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         });
         env.SendAsync(controller, std::move(request));
         runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
-        const auto& stats = pending.front()->Get()->Result;
+        const auto& stats = *pending.front()->Get()->Result;
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
         UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
 

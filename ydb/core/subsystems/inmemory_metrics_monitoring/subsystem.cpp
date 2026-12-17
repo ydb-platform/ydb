@@ -10,6 +10,7 @@
 #include <util/generic/hash.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
+#include <algorithm>
 
 namespace NKikimr::NInMemoryMetricsMonitoring {
 namespace {
@@ -21,11 +22,13 @@ class TViewer : public TActorBootstrapped<TViewer> {
         ui64 Cookie = 0;
         int SubRequestId = 0;
         TDuration Period;
+        TMonotonic Deadline;
         bool IncludeHistory = false;
     };
 
     THashMap<ui64, TRequest> Pending;
     ui64 NextRequest = 0;
+    bool WakeupScheduled = false;
 
     void Reply(const TRequest& request, TStringBuf status, const TString& body) {
         TStringBuilder response;
@@ -76,8 +79,13 @@ class TViewer : public TActorBootstrapped<TViewer> {
             Error(request, "503 Service Unavailable", "Metrics registry is busy or stopped");
             return;
         }
+        request.Deadline = TActivationContext::Monotonic() + TDuration::Seconds(10);
         Pending.emplace(id, request);
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(id));
+        // All requests have the same timeout, so a new deadline cannot precede the armed wakeup.
+        if (!WakeupScheduled) {
+            Schedule(request.Deadline, new TEvents::TEvWakeup());
+            WakeupScheduled = true;
+        }
     }
 
     void Handle(TEvInMemoryMetricsSnapshot::TPtr ev) {
@@ -92,11 +100,21 @@ class TViewer : public TActorBootstrapped<TViewer> {
             registry->GetConfig(), TInstant::Now(), request.Period, request.IncludeHistory));
     }
 
-    void Handle(TEvents::TEvWakeup::TPtr ev) {
-        const auto it = Pending.find(ev->Get()->Tag);
-        if (it != Pending.end()) {
-            Error(it->second, "504 Gateway Timeout", "Metrics snapshot timed out");
-            Pending.erase(it);
+    void Handle(TEvents::TEvWakeup::TPtr) {
+        TMonotonic now = TActivationContext::Monotonic();
+        TMonotonic next = TMonotonic::Max();
+        for (THashMap<ui64, TRequest>::iterator it = Pending.begin(); it != Pending.end();) {
+            if (it->second.Deadline <= now) {
+                Error(it->second, "504 Gateway Timeout", "Metrics snapshot timed out");
+                Pending.erase(it++);
+            } else {
+                next = std::min(next, it->second.Deadline);
+                ++it;
+            }
+        }
+        WakeupScheduled = !Pending.empty();
+        if (WakeupScheduled) {
+            Schedule(next, new TEvents::TEvWakeup());
         }
     }
 

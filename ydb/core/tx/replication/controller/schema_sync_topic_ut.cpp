@@ -19,8 +19,8 @@ const TString DstTopic = "/Root/dst/topic";
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
-            const TString& sourceToken = "root@builtin")
-        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]", sourceToken)
+            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0)
+        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds)
     {
     }
 
@@ -499,6 +499,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 1), (TVector<TString>{"p1"}));
         env.WriteTopic(env.Source, SrcTopic, {"b"});
         env.WaitMirrored({"a", "b"});
+        env.CheckOneTopicTarget();
+    }
+
+    // A partition increase seen while the destination is busy is followed once it is ready, not after the walk throttle.
+    Y_UNIT_TEST(PendingPartitionIncreaseIsNotThrottled) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, TSchemaSyncEnv::TopicFlags(), "root@builtin", 3600);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        // Restarts force the walks that the throttle would hold back.
+        env.HoldAllocateTxId(true);
+        env.SetPartitions(SrcTopic, 2);
+        env.RebootController();
+        env.WaitFor([&] { return env.AllocateHeldCount->load() >= 1; }, "partition alter started");
+        env.SetPartitions(SrcTopic, 3);
+        const auto held = env.AllocateHeldCount->load();
+        env.RebootController();
+        env.WaitFor([&] { return env.AllocateHeldCount->load() > held; }, "partition alter restarted");
+        env.WaitRound();
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionCount(env.Destination, DstTopic), 1);
+
+        env.HoldAllocateTxId(false);
+        env.WaitFor([&] { return env.PartitionCount(env.Destination, DstTopic) == 3; }, "destination partitions",
+            TDuration::Seconds(30));
         env.CheckOneTopicTarget();
     }
 

@@ -1118,7 +1118,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushLimitIntoSortRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushTopSortThroughUnionAllRule>());
     // FIXME: Supply temporary equality keys before CBO and physical join selection.
-    logicalStage_II_Rules.emplace_back(std::make_unique<TAddKeylessLeftJoinKeysRule>());
+    logicalStage_II_Rules.emplace_back(std::make_unique<TAddKeylessJoinKeysRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Logical rewrites II", std::move(logicalStage_II_Rules)));
 
     RBO.AddStage(std::make_unique<TGlobalPruningStage>("Pruning I", pruneKeyColumns));
@@ -1175,6 +1175,10 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TFuseFiltersRule>());
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TPushSimpleJoinFilterRule>());
+    // Late filter inlining creates shared inputs after the early expansion stage.
+    if (!allowChannelSpilling) {
+        inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TExpandReplicateRule>());
+    }
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Inline join filters after CBO", std::move(inlineJoinFiltersAfterCBORules)));
 
     RBO.AddStage(std::make_unique<TGlobalPruningStage>("Pruning II"));

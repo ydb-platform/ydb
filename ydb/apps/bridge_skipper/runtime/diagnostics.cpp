@@ -4,6 +4,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/logger/record.h>
+#include <util/charset/utf8.h>
 #include <util/string/cast.h>
 
 #include <algorithm>
@@ -41,7 +42,11 @@ public:
         if (json["microseconds"].IsUInteger()) {
             eventAt = TInstant::MicroSeconds(json["microseconds"].GetUInteger());
         }
-        Store->Log(level, TString(text.substr(0, 4096)), eventAt);
+        constexpr size_t MaxRetainedBytes = 4096;
+        const TStringBuf retained = text.size() > MaxRetainedBytes
+            ? Utf8TruncateRobust(text, MaxRetainedBytes)
+            : TStringBuf(text);
+        Store->Log(level, TString(retained), eventAt);
         Output->WriteData(TLogRecord(record.Priority, text.data(), text.size(), record.MetaFlags));
     }
 

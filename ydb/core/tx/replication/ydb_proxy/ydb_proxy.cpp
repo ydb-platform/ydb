@@ -562,11 +562,11 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
         Call<TEvYdbProxy::TEvExportToS3Response>(ev, &TExportClient::ExportToS3);
     }
 
-    void Handle(TEvYdbProxy::TEvGetExportOperationRequest::TPtr& ev) {
+    void Handle(TEvYdbProxy::TEvGetExportToS3OperationRequest::TPtr& ev) {
         // Get() is overloaded on settings, so the member pointer needs disambiguating.
         using TGet = NThreading::TFuture<TExportToS3Response> (TOperationClient::*)(
             const NYdb::TOperation::TOperationId&);
-        Call<TEvYdbProxy::TEvGetExportOperationResponse>(ev,
+        Call<TEvYdbProxy::TEvGetExportToS3OperationResponse>(ev,
             static_cast<TGet>(&TOperationClient::Get<TExportToS3Response>));
     }
 
@@ -649,7 +649,7 @@ public:
             hFunc(TEvYdbProxy::TEvCreateTopicReaderRequest, Handle);
             hFunc(TEvYdbProxy::TEvCommitOffsetRequest, Handle);
             hFunc(TEvYdbProxy::TEvExportToS3Request, Handle);
-            hFunc(TEvYdbProxy::TEvGetExportOperationRequest, Handle);
+            hFunc(TEvYdbProxy::TEvGetExportToS3OperationRequest, Handle);
             hFunc(TEvYdbProxy::TEvCancelOperationRequest, Handle);
             hFunc(TEvYdbProxy::TEvForgetOperationRequest, Handle);
 

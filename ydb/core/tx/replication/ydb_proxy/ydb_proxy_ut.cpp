@@ -772,8 +772,8 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
         const NYdb::TOperation::TOperationId missing("ydb://export/6?id=281474976715999&kind=s3");
         {
-            auto ev = env.Send<TEvYdbProxy::TEvGetExportOperationResponse>(
-                new TEvYdbProxy::TEvGetExportOperationRequest(missing));
+            auto ev = env.Send<TEvYdbProxy::TEvGetExportToS3OperationResponse>(
+                new TEvYdbProxy::TEvGetExportToS3OperationRequest(missing));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::NOT_FOUND,
                 ev->Get()->Result.Status().GetIssues().ToOneLineString());

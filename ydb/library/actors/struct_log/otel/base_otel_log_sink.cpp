@@ -218,33 +218,69 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate, bool acquireStopLock) {
 
     const auto self = shared_from_this();
 
-    // Try to schedule alarm
-    bool expected = false;
-    if (!FlushScheduled.compare_exchange_strong(expected, true)) {
-        return;
+    const auto scheduledState = immediate
+        ? TFlushScheduleState::ScheduledImmediate
+        : TFlushScheduleState::ScheduledDelayed;
+
+    bool upgradeDelayedToImmediate = false;
+    if (immediate) {
+        const auto previousState = FlushScheduleState.exchange(
+            scheduledState,
+            std::memory_order_acq_rel);
+        if (previousState == TFlushScheduleState::ScheduledImmediate) {
+            return;
+        }
+        upgradeDelayedToImmediate = previousState == TFlushScheduleState::ScheduledDelayed;
+    } else {
+        TFlushScheduleState expected = TFlushScheduleState::NotScheduled;
+        if (!FlushScheduleState.compare_exchange_strong(
+                expected,
+                scheduledState,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return;
+        }
     }
 
     const auto createFlushAlarm = [&]() {
         if (!IsAlive()) {
-            FlushScheduled.store(false);
+            FlushScheduleState.store(TFlushScheduleState::NotScheduled, std::memory_order_release);
             return;
         }
+
+        if (upgradeDelayedToImmediate) {
+            if (auto existingAlarm = FlushAlarm.GetAtomic()) {
+                existingAlarm->Cancel();
+            }
+            FlushAlarm.ResetAtomic();
+        }
+
         auto flushAlarm = std::make_shared<grpc::Alarm>();
         FlushAlarm.SetAtomic(flushAlarm);
         const auto t = std::chrono::system_clock::now() +
-            (immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
-        flushAlarm->Set(t, [self](bool expired) {
+            (immediate ? std::chrono::milliseconds(0)
+                       : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
+        flushAlarm->Set(t, [self, scheduledState](bool expired) {
             std::shared_lock lock(self->StopLock);
             const TInCallbackGuard inCallback(*self);
-            if (!expired || !self->IsAlive()) {
-                return;
-            }
-            self->FlushAlarm.ResetAtomic();
-            self->FlushScheduled.store(false);
-
             if (!expired) {
                 return;
             }
+            if (!self->IsAlive()) {
+                self->FlushScheduleState.store(TFlushScheduleState::NotScheduled, std::memory_order_release);
+                return;
+            }
+
+            TFlushScheduleState expected = scheduledState;
+            if (!self->FlushScheduleState.compare_exchange_strong(
+                    expected,
+                    TFlushScheduleState::NotScheduled,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return;
+            }
+
+            self->FlushAlarm.ResetAtomic();
             self->Flush(false);
         });
     };
@@ -453,7 +489,7 @@ void TBaseOtelLogSink::Stop() {
         }
 
         FlushAlarm.ResetAtomic();
-        FlushScheduled.store(false);
+        FlushScheduleState.store(TFlushScheduleState::NotScheduled, std::memory_order_release);
     }
 
     {

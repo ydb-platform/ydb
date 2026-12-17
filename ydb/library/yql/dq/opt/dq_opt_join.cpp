@@ -14,11 +14,6 @@ namespace NYql::NDq {
 
 using namespace NYql::NNodes;
 
-bool IsHashJoinAnyEnabled(const TTypeAnnotationContext& typeCtx) {
-    static const char Flag[] = "HashJoinAny";
-    return IsOptimizerEnabled<Flag>(typeCtx) && !IsOptimizerDisabled<Flag>(typeCtx);
-}
-
 namespace {
 
 struct TJoinInputDesc {
@@ -309,7 +304,7 @@ TMaybe<TJoinInputDesc> BuildDqJoin(
     const bool needAnyJoinFallback = linkSettings.JoinAlgo != EJoinAlgoType::StreamLookupJoin
         && (mode == EHashJoinMode::Off || mode == EHashJoinMode::Map);
     // Only the broadcast input is complete on every task. Left ANY still needs global partitioning.
-    const bool scalarRightAny = needAnyJoinFallback && rightAny && IsHashJoinAnyEnabled(typeCtx)
+    const bool scalarRightAny = needAnyJoinFallback && rightAny && callbacks.UseScalarHashJoinForAny
         && !lStreaming && !rStreaming && (joinType == "Inner" || joinType.StartsWith("Left"))
         && (linkSettings.JoinAlgo == EJoinAlgoType::MapJoin || linkSettings.JoinAlgo == EJoinAlgoType::Undefined);
 

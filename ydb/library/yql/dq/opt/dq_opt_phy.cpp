@@ -3270,7 +3270,8 @@ TExprBase DqBuildJoin(
     bool buildCollectStage,
     bool blockHashJoinBuildSideLeft,
     bool useScalarHashJoin,
-    bool useScalarHashJoinForMap
+    bool useScalarHashJoinForMap,
+    bool enableHashJoinAny
 ) {
     if (!node.Maybe<TDqJoin>()) {
         return node;
@@ -3319,7 +3320,7 @@ TExprBase DqBuildJoin(
         return node;
     }
 
-    if (join.Flags() && !join.Flags().Cast().Empty() && !IsHashJoinAnyEnabled(typeCtx)) {
+    if (!enableHashJoinAny && join.Flags() && !join.Flags().Cast().Empty()) {
         // GraceJoinCore consumes the original ANY flags. Never drop them on a block join.
         useBlockHashJoin = false;
         useScalarHashJoinForMap = false;

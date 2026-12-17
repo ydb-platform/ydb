@@ -104,6 +104,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         TKikimrSettings settings;
         settings.SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableHashJoinAny(true);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);
@@ -116,7 +117,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                     << "PRAGMA ydb.OptimizerHints='JoinType(L R " << (Broadcast ? "Broadcast" : "Shuffle") << ")';\n"
                     << "PRAGMA ydb.UseBlockHashJoin='true';\n"
                     << "PRAGMA ydb.UseScalarHashJoinForMap='true';\n"
-                    << (enabled ? "PRAGMA config.flags('OptimizerFlags', 'HashJoinAny');\n" : "")
+                    << (enabled ? "" : "PRAGMA ydb.EnableHashJoinAny='false';\n")
                     << "SELECT COUNT(*), COUNT(DISTINCT R.id) FROM " << (leftAny ? "ANY " : "")
                     << "L INNER JOIN ANY R ON L.k = R.k;";
 

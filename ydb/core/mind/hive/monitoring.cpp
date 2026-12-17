@@ -4956,15 +4956,17 @@ class TMoveTabletWaitActor : public TActor<TMoveTabletWaitActor>, public ISubAct
 public:
     TActorId Source;
     THive* Hive;
+    TNodeId RequestedNodeId;
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::HIVE_MON_REQUEST;
     }
 
-    TMoveTabletWaitActor(const TActorId& source, THive* hive)
+    TMoveTabletWaitActor(const TActorId& source, THive* hive, TNodeId requestedNodeId)
         : TActor(&TMoveTabletWaitActor::StateWork)
         , Source(source)
         , Hive(hive)
+        , RequestedNodeId(requestedNodeId)
     {}
 
     void PassAway() override {
@@ -4984,6 +4986,12 @@ public:
     void Handle(TEvPrivate::TEvRestartComplete::TPtr& result) {
         NJson::TJsonValue response;
         response["status"] = result->Get()->Status;
+        response["requestedNodeId"] = RequestedNodeId;
+        response["completed"] = result->Get()->ConfirmedNodeId != 0;
+        response["actualNodeId"] = NJson::TJsonValue();
+        if (result->Get()->ConfirmedNodeId) {
+            response["actualNodeId"] = result->Get()->ConfirmedNodeId;
+        }
         Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false)));
         PassAway();
     }
@@ -5033,7 +5041,7 @@ public:
             return true;
         }
         if (Wait) {
-            TMoveTabletWaitActor* waitActor = new TMoveTabletWaitActor(Source, Self);
+            TMoveTabletWaitActor* waitActor = new TMoveTabletWaitActor(Source, Self, NodeId);
             TActorId waitActorId = ctx.RegisterWithSameMailbox(waitActor);
             tablet->ActorsToNotifyOnRestart.emplace_back(waitActorId);
             Self->SubActors.emplace_back(waitActor);
@@ -5046,11 +5054,16 @@ public:
             {"tabletId", TabletId},
             {"fromNodeId", tablet->NodeId},
             {"toNodeId", NodeId});
-        Self->RecordTabletEvent(*tablet, EHiveEventType::Moved, EHiveEventReason::ManualMove,
-            TStringBuilder() << "from=" << tablet->NodeId << " to=" << NodeId);
+        Self->RecordTabletEvent(*tablet, EHiveEventType::MoveRequested, EHiveEventReason::ManualMove,
+            TStringBuilder() << "from=" << tablet->NodeId << " requestedNode=" << NodeId);
         Self->Execute(Self->CreateRestartTablet(tablet->GetFullTabletId(), NodeId));
         if (!Wait) {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+            NJson::TJsonValue response;
+            response["accepted"] = true;
+            response["requestedNodeId"] = NodeId;
+            response["completed"] = false;
+            response["actualNodeId"] = NJson::TJsonValue();
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false)));
         }
         return true;
     }

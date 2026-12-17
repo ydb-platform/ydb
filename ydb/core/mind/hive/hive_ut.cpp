@@ -15104,12 +15104,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
-    NActorsProto::TRemoteHttpInfo MakeMoveTabletRequest(ui64 tabletId, ui32 nodeId) {
+    NActorsProto::TRemoteHttpInfo MakeMoveTabletRequest(ui64 tabletId, ui32 nodeId, bool wait = false) {
         NActorsProto::TRemoteHttpInfo request;
         request.SetMethod(HTTP_METHOD_POST);
         request.SetPath("/app");
         const std::pair<TString, TString> params[] = {
-            {"page", "MoveTablet"}, {"tablet", ToString(tabletId)}, {"node", ToString(nodeId)}, {"wait", "0"},
+            {"page", "MoveTablet"}, {"tablet", ToString(tabletId)}, {"node", ToString(nodeId)}, {"wait", wait ? "1" : "0"},
         };
         for (const auto& [key, value] : params) {
             auto* param = request.AddQueryParams();
@@ -15121,6 +15121,122 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     void SetAllSynchronizedPiles(NKikimrConfig::THiveConfig& config) {
         config.SetBridgeTabletPlacement(NKikimrConfig::THiveConfig::ALL_SYNCHRONIZED_PILES);
+    }
+
+    NJson::TJsonValue ReadMoveResponse(TBridgeDrainTest& test, TActorId sender) {
+        const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+        NJson::TJsonValue result;
+        UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+        return result;
+    }
+
+    void SendMoveRequest(TBridgeDrainTest& test, ui64 tablet, ui32 node, TActorId sender, bool wait = true) {
+        test.Runtime.SendToPipe(test.HiveTablet, sender,
+            new NMon::TEvRemoteHttpInfo(MakeMoveTabletRequest(tablet, node, wait)), 0, GetPipeConfigWithRetries());
+    }
+
+    void TestMonMovePlacement(bool fallback) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const ui32 requestedNode = test.Runtime.GetNodeId(0);
+        if (fallback) {
+            test.SetDown(0, true);
+        }
+        SendMoveRequest(test, tablet, requestedNode, test.Sender);
+        const auto response = ReadMoveResponse(test, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "OK");
+        UNIT_ASSERT_VALUES_EQUAL(response["requestedNodeId"].GetUIntegerSafe(), requestedNode);
+        UNIT_ASSERT(response["completed"].GetBooleanSafe());
+        const ui32 actualNode = response["actualNodeId"].GetUIntegerSafe();
+        UNIT_ASSERT_VALUES_EQUAL(actualNode, test.Runtime.GetNodeId(fallback ? 1 : 0));
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletInfo(tablet).GetNodeID(), actualNode);
+
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender,
+            new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=TabletInfo&format=html&tablet=" << tablet));
+        const auto html = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
+        UNIT_ASSERT_STRING_CONTAINS(html, "MoveRequested");
+        UNIT_ASSERT_C(!html.Contains(">Moved<"), html);
+        UNIT_ASSERT_STRING_CONTAINS(html, "Running");
+        UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << "node=" << actualNode);
+        UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << "requestedNode=" << requestedNode);
+    }
+
+    Y_UNIT_TEST(TestMonMoveRequestedDestination) {
+        TestMonMovePlacement(false);
+    }
+
+    Y_UNIT_TEST(TestMonMoveFallbackDestination) {
+        TestMonMovePlacement(true);
+    }
+
+    Y_UNIT_TEST(TestMonMoveAcceptedBeforePlacement) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const ui32 requestedNode = test.Runtime.GetNodeId(0);
+        TBlockEvents<TEvLocal::TEvTabletStatus> status(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTabletID() == tablet &&
+                ev->Get()->Record.GetStatus() == TEvLocal::TEvTabletStatus::StatusOk;
+        });
+        SendMoveRequest(test, tablet, requestedNode, test.Sender, false);
+        const auto response = ReadMoveResponse(test, test.Sender);
+        UNIT_ASSERT(response["accepted"].GetBooleanSafe());
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(response["requestedNodeId"].GetUIntegerSafe(), requestedNode);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !status.empty(); }), "restart did not reach target");
+        status.Stop().Unblock();
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tablet, 0); }), "move did not complete");
+    }
+
+    Y_UNIT_TEST(TestMonMoveDeletedBeforePlacement) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const auto waiter = test.Runtime.AllocateEdgeActor();
+        TBlockEvents<TEvLocal::TEvTabletStatus> status(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTabletID() == tablet &&
+                ev->Get()->Record.GetStatus() == TEvLocal::TEvTabletStatus::StatusOk;
+        });
+        SendMoveRequest(test, tablet, test.Runtime.GetNodeId(0), waiter);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !status.empty(); }), "restart did not reach target");
+        UNIT_ASSERT(SendDeleteTestTablet(test.Runtime, test.HiveTablet,
+            MakeHolder<TEvHive::TEvDeleteTablet>(test.OwnerTablet, 0, 0)));
+        const auto response = ReadMoveResponse(test, waiter);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "delete");
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+    }
+
+    Y_UNIT_TEST(TestMonMoveConfirmationSurvivesDeletion) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const auto waiter = test.Runtime.AllocateEdgeActor();
+        const ui32 target = test.Runtime.GetNodeId(0);
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> complete(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->TabletId.first == tablet;
+        });
+        SendMoveRequest(test, tablet, target, waiter);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !complete.empty(); }), "restart did not complete");
+        UNIT_ASSERT_VALUES_EQUAL(complete.front()->Get()->ConfirmedNodeId, target);
+        UNIT_ASSERT(SendDeleteTestTablet(test.Runtime, test.HiveTablet,
+            MakeHolder<TEvHive::TEvDeleteTablet>(test.OwnerTablet, 0, 0)));
+        complete.Stop().Unblock();
+        const auto response = ReadMoveResponse(test, waiter);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "OK");
+        UNIT_ASSERT(response["completed"].GetBooleanSafe());
+        UNIT_ASSERT_VALUES_EQUAL(response["actualNodeId"].GetUIntegerSafe(), target);
+    }
+
+    Y_UNIT_TEST(TestMonMoveBootDelayIsUnconfirmed) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        test.SetDown(0, true);
+        test.SetDown(1, true);
+        SendMoveRequest(test, tablet, test.Runtime.GetNodeId(0), test.Sender);
+        const auto response = ReadMoveResponse(test, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "boot delay");
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletInfo(tablet).GetNodeID(), 0);
     }
 
     Y_UNIT_TEST(TestBridgeAllSynchronizedPilesPlacement) {

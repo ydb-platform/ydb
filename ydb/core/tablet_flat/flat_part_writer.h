@@ -43,7 +43,6 @@ namespace NTable {
             , WriteBTreeIndexV2(conf.WriteBTreeIndexV2)
             , WriteBTreeIndex(WriteBTreeIndexV1 || WriteBTreeIndexV2)
             , WriteFlatIndex(conf.WriteFlatIndex || !WriteBTreeIndex)
-            , ShareRelocatedBlobs(conf.EnableMoveDataCrossFrameBlobSharing)
             , Epoch(epoch)
             , SliceSize(conf.SliceSize)
             , MainPageCollectionEdge(conf.MainPageCollectionEdge)
@@ -1016,14 +1015,11 @@ namespace NTable {
 
         bool HasRelocatedBlob(ui32 tag, const TLogoBlobID& source) const override
         {
-            return ShareRelocatedBlobs && RelocatedGlobs.contains(std::pair{tag, source});
+            return RelocatedGlobs.contains(std::pair{tag, source});
         }
 
         TLargeObj SaveLarge(TRowId row, ui32 tag, TArrayRef<const char> plain, const TLogoBlobID* source) override
         {
-            if (!ShareRelocatedBlobs) {
-                source = nullptr;
-            }
             if (source) {
                 if (const auto* glob = RelocatedGlobs.FindPtr(std::pair{tag, *source})) {
                     return Register(row, tag, *glob);
@@ -1225,7 +1221,6 @@ namespace NTable {
         const bool WriteBTreeIndexV2;
         const bool WriteBTreeIndex;  /* any b-tree index is written */
         const bool WriteFlatIndex;
-        const bool ShareRelocatedBlobs;
         const TEpoch Epoch;
         const ui64 SliceSize;
         const ui64 MainPageCollectionEdge;

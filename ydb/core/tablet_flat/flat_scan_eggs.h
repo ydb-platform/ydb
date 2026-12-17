@@ -18,7 +18,6 @@ namespace NTabletFlatExecutor {
             bool Trace = false; /* Record used by ref (seen) blobs  */
             ui64 Tablet = 0;    /* Allow blobs only for this tablet */
             THashSet<ui32> ForceMaterializeGroups;
-            const THashSet<TLogoBlobID>* PreviouslyRetainedBlobs = nullptr;
             NBlockIO::EPriority ReadPrio = NBlockIO::EPriority::Bulk;
         };
 

@@ -615,7 +615,7 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         UNIT_ASSERT(tiered.GetRelocation(0) == EBlobRelocation::Repack);
     }
 
-    Y_UNIT_TEST(TraceRetainedBlobAfterMaterialization)
+    Y_UNIT_TEST(KeepSharedBlobAcrossVersionFrames)
     {
         NPage::TFrameWriter writer(1);
         writer.Put(10, 0, 250);
@@ -630,33 +630,28 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
 
         TBlobQueue queue;
         const THashSet<ui32> groups{5};
-        THashSet<TLogoBlobID> retained;
-        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, &groups, &retained);
+        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, &groups);
         auto get = [&](ui32 ref) {
             return cache.Get(&queue, TPageOffset::FromPageIndex(ref), EPage::Opaque, 0);
         };
-        auto materialize = [&](ui32 ref) {
-            const auto need = get(ref);
-            UNIT_ASSERT(need.Need && !need.Page);
-            UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(queue.Pages.front().Offset.AsPageIndex(), ref);
-            NPageCollection::TLoadedPage loaded(queue.Pages.front(), TSharedData::Copy(TString(250, 'x')));
-            queue.Pages.clear();
-            cache.Fill(loaded, {}, EPage::Opaque);
-            UNIT_ASSERT(get(ref).Page);
-            UNIT_ASSERT(cache.GetRelocation(ref) == EBlobRelocation::KeepExternal);
-        };
-
-        // Enter through a later frame and keep its blob by reference.
+        // Enter through a later frame, then materialize a blob from the requested group.
         const auto keep = get(1);
         UNIT_ASSERT(!keep.Need && !keep.Page);
-        materialize(0);
-        // Rollback-compatible output must fetch the shared blob for an older
-        // version, but the newer version still keeps its original ID alive.
-        retained.insert(blobs->Glob(1).Logo);
-        materialize(1);
+        const auto need = get(0);
+        UNIT_ASSERT(need.Need && !need.Page);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.front().Offset.AsPageIndex(), 0u);
+        NPageCollection::TLoadedPage loaded(queue.Pages.front(), TSharedData::Copy(TString(250, 'x')));
+        cache.Fill(loaded, {}, EPage::Opaque);
+        UNIT_ASSERT(get(0).Page);
+        UNIT_ASSERT(cache.GetRelocation(0) == EBlobRelocation::KeepExternal);
+
+        // Older versions must still reuse the current-group blob by reference.
+        const auto shared = get(1);
+        UNIT_ASSERT(!shared.Need && !shared.Page);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
         cache.ReleaseRowHistory();
-        UNIT_ASSERT_VALUES_EQUAL(cache.Stat.Usage, 500u);
+        UNIT_ASSERT_VALUES_EQUAL(cache.Stat.Usage, 250u);
         const auto trace = cache.Traced();
         UNIT_ASSERT_VALUES_EQUAL(trace.size(), 1u);
         UNIT_ASSERT(trace.front() == TScreen::THole(1, 2));

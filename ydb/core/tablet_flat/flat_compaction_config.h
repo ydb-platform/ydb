@@ -12,7 +12,6 @@ namespace NKikimr::NTabletFlatExecutor {
         bool WriteBTreeIndexV1 = true;
         bool WriteBTreeIndexV2 = false;
         bool WriteFlatIndex = true;
-        bool EnableMoveDataCrossFrameBlobSharing = false;
         ui32 MaxBlobSize = 8 * 1024 * 1024;
         NUtil::TChannelsShares ChannelsShares;
     };
@@ -102,7 +101,6 @@ namespace NKikimr::NTabletFlatExecutor {
                 output.Layout.Final = garbage.Final;
                 output.OwnedUnderlayMask = std::move(garbage.UnderlayMask);
             }
-            output.Layout.EnableMoveDataCrossFrameBlobSharing = settings.EnableMoveDataCrossFrameBlobSharing;
             output.Layout.WriteBTreeIndexV1 = settings.WriteBTreeIndexV1;
             output.Layout.WriteBTreeIndexV2 = settings.WriteBTreeIndexV2;
             output.Layout.WriteFlatIndex = !settings.WriteBTreeIndexV2 && settings.WriteFlatIndex;

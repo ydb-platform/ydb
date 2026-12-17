@@ -24,14 +24,12 @@ namespace NFwd {
 
         TBlobs(TIntrusiveConstPtr<NPage::TFrames> frames, TIntrusiveConstPtr<TSlices> slices, TEdges edge, bool trace,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
-                const THashSet<ui32>* forceMaterializeGroups = nullptr,
-                const THashSet<TLogoBlobID>* previouslyRetainedBlobs = nullptr)
+                const THashSet<ui32>* forceMaterializeGroups = nullptr)
             : Edge(std::move(edge))
             , Frames(std::move(frames))
             , PageCollection(std::move(pageCollection))
             , Filter(std::move(slices))
             , ForceMaterializeGroups(forceMaterializeGroups)
-            , PreviouslyRetainedBlobs(previouslyRetainedBlobs)
             , Trace(trace ? new THoles{ } : nullptr)
         {
             Tags.resize(Frames->Stats().Tags.size(), 0);
@@ -130,15 +128,8 @@ namespace NFwd {
     private:
         bool NeedMaterialize(const TPage& page) const
         {
-            if (page.Size < Edge.at(page.Tag)) {
-                return true;
-            }
-            if (!ForceMaterializeGroups) {
-                return false;
-            }
-            const auto& glob = PageCollection->Glob(page.Offset.AsPageIndex());
-            return ForceMaterializeGroups->contains(glob.Group)
-                || (PreviouslyRetainedBlobs && PreviouslyRetainedBlobs->contains(glob.Logo));
+            return page.Size < Edge.at(page.Tag)
+                || (ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(page.Offset.AsPageIndex()).Group));
         }
 
         TPage& Lookup(TPageId id)
@@ -257,9 +248,13 @@ namespace NFwd {
         {
             for (; Position && (Pages[0].Ready() || force); Position--) {
 
-                if (Trace && (Pages.front().Usage == EUsage::Seen || Pages.front().Usage == EUsage::SeenAndKeep)) {
-                    // A newer version may still reference the original blob
-                    // even if an older version materialized it for rollback compatibility.
+                if (Trace && Pages.front().Usage == EUsage::Seen) {
+                    /* Trace mode is used to track entities that was used by
+                        reference and, thus, has not been materialized into
+                        another storage unit. Later this set may be used for
+                        resource lifetime prolongation.
+                     */
+
                     Trace->Pass(Pages.front().Offset.AsPageIndex());
                 }
 
@@ -276,7 +271,6 @@ namespace NFwd {
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         const TSlicesRowFilter Filter;
         const THashSet<ui32>* const ForceMaterializeGroups;
-        const THashSet<TLogoBlobID>* const PreviouslyRetainedBlobs;
         TVector<ui8> Tags;              /* Ever used col tags on env    */
         TRowId Row = Max<TRowId>();     /* Logical row across MVCC frames */
         TPageId RowBegin = 0;           /* Retained row lower bound ref */

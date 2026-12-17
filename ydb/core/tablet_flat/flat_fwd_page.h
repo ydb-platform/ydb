@@ -16,7 +16,6 @@ namespace NFwd {
         None    = 0,
         Seen    = 1,    /* Page has been used by reference  */
         Keep    = 2,    /* Data has been used at least once */
-        SeenAndKeep = 3, /* An earlier version kept the reference before fetching the data */
     };
 
     enum class EFetch : ui8 {
@@ -85,11 +84,11 @@ namespace NFwd {
         {
             if (Offset != offset || (!Data && Fetch == EFetch::Done)) {
                 Y_TABLET_ERROR("Touching page that doesn't fit to this action");
-            } else if (Fetch == EFetch::None) {
-                Usage = EUsage::Seen;
-            } else if (Usage == EUsage::None || Usage == EUsage::Seen) {
-                Usage = Usage == EUsage::Seen ? EUsage::SeenAndKeep : EUsage::Keep;
-                stat.Usage += Size;
+            } else {
+                auto to = Fetch == EFetch::None ? EUsage::Seen : EUsage::Keep;
+
+                if (std::exchange(Usage, to) != to && to == EUsage::Keep)
+                    stat.Usage += Size;
             }
 
             return Plain();

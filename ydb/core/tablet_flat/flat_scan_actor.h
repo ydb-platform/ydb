@@ -342,7 +342,6 @@ namespace NOps {
             if (!Args.ForceMaterializeGroups.empty()) {
                 conf.ForceMaterializeGroups = &Args.ForceMaterializeGroups;
             }
-            conf.PreviouslyRetainedBlobs = Args.PreviouslyRetainedBlobs;
             conf.Tablet = Args.Tablet;
 
             Cache = NTable::NFwd::MakeEnv(conf, Subset);

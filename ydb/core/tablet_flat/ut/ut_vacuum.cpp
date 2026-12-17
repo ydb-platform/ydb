@@ -1,11 +1,9 @@
 #include "flat_executor_ut_common.h"
-#include "flat_part_iter.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
-#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 
 namespace NKikimr::NTable {
@@ -1357,7 +1355,6 @@ Y_UNIT_TEST_SUITE(MoveData) {
         // The payload is below the new edge, but its eight-byte label puts the stored blob above it.
         const TString value(largeEdge - 4, 'v');
         TMyEnvBase env;
-        env->GetAppData().FeatureFlags.SetEnableLocalDBMoveDataCrossFrameBlobSharing(true);
         RaiseBlobThresholdAfterRestart(env, value, largeEdge);
         const auto original = LiveExternalBlobs(env, 2, value);
 
@@ -1372,55 +1369,8 @@ Y_UNIT_TEST_SUITE(MoveData) {
         env.SendSync(new NFake::TEvExecute{new TTxCheckBlobVersions(1, value)});
     }
 
-    class TTxCheckLegacyBlobReadOrder : public ITransaction {
-    public:
-        explicit TTxCheckLegacyBlobReadOrder(size_t versions)
-            : Versions(versions)
-        {}
-
-        bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            const auto parts = txc.DB.GetTableParts(101);
-            UNIT_ASSERT_VALUES_EQUAL(parts.size(), 1u);
-            const auto& part = *parts.front();
-            UNIT_ASSERT(part.Large);
-            ui32 frameBegin = 0;
-            for (bool history : {false, true}) {
-                const NPage::TGroupId group(0, history);
-                TPartGroupRowIter iter(&part, txc.DB.GetPagesEnv(), group);
-                for (size_t row = 0; row < (history ? Versions - 1 : 1); ++row) {
-                    const auto ready = iter.Seek(row);
-                    if (ready == EReady::Page) {
-                        return false;
-                    }
-                    UNIT_ASSERT_EQUAL(ready, EReady::Data);
-                    const auto* record = iter.GetRecord();
-                    for (const auto& column : part.Scheme->GetLayout(group).Columns) {
-                        if (record->GetCellOp(column) == ELargeObj::Extern) {
-                            const auto ref = record->Cell(column).AsValue<ui64>();
-                            UNIT_ASSERT_LT(ref, part.Large->Stats().Items);
-                            // The previous reader accepts unordered refs only inside its current frame.
-                            UNIT_ASSERT_GE_C(ref, frameBegin, "history=" << history << " row=" << row << " column=" << column.Tag);
-                            frameBegin = Min<ui32>(ref, part.Large->Relation(ref).AbsRef(ref));
-                        }
-                    }
-                }
-            }
-            return true;
-        }
-
-        void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
-        }
-
-    private:
-        const size_t Versions;
-    };
-
-    void CheckFullCompactionAfterMovingSharedBlob(bool enableSharing, bool compactBeforeMove = false) {
+    void CheckFullCompactionAfterMovingSharedBlob(bool compactBeforeMove) {
         TMyEnvBase env;
-        if (enableSharing) {
-            env->GetAppData().FeatureFlags.SetEnableLocalDBMoveDataCrossFrameBlobSharing(true);
-        }
         const TString value(100 * 1024, 'v');
         TVector<TString> revisions = {TString(100 * 1024, 'a'), TString(100 * 1024, 'b'), TString(100 * 1024, 'c')};
         env.FireDummyTablet(TestTabletFlags);
@@ -1442,24 +1392,22 @@ Y_UNIT_TEST_SUITE(MoveData) {
         env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 1, "x", MarkerColumnId, TRowVersion(5, 1))});
         revisions.push_back(revisions.back());
         if (compactBeforeMove) {
-            // Exercise the on-disk reader when the newest version keeps a
-            // current-group blob and the next version needs a physical copy.
+            // Exercise the same shared references in an on-disk part.
             env.SendSync(new NFake::TEvCompact(101));
             env.WaitFor<NFake::TEvCompacted>();
         }
         UNIT_ASSERT_EQUAL(MoveData(env, {2}), NKikimrTabletBase::TEvMoveDataResponse::Success);
         UNIT_ASSERT(LiveExternalBlobs(env, 2, value).empty());
         const auto relocated = LiveExternalBlobs(env, 3, value);
-        UNIT_ASSERT_VALUES_EQUAL(relocated.size(), enableSharing ? 1u : 1 + revisions.size());
-        for (size_t i = 0; i < currentGroupIds.size(); ++i) {
-            UNIT_ASSERT(IsIn(LiveExternalBlobs(env, 3, revisions[i]), currentGroupIds[i]));
-        }
-        if (!enableSharing) {
-            env.SendSync(new NFake::TEvExecute{new TTxCheckLegacyBlobReadOrder(1 + revisions.size())});
-        }
-
-        // Parts written with sharing enabled must stay readable after the writer flag is turned off.
-        env->GetAppData().FeatureFlags.SetEnableLocalDBMoveDataCrossFrameBlobSharing(false);
+        UNIT_ASSERT_VALUES_EQUAL(relocated.size(), 1u);
+        auto checkCurrentBlobs = [&] {
+            for (size_t i = 0; i < currentGroupIds.size(); ++i) {
+                const auto blobs = LiveExternalBlobs(env, 3, revisions[i]);
+                UNIT_ASSERT_VALUES_EQUAL(blobs.size(), 1u);
+                UNIT_ASSERT(blobs.front() == currentGroupIds[i]);
+            }
+        };
+        checkCurrentBlobs();
 
         // Vacuum may have left compaction notifications on the edge actor. Wait for this full compaction's id.
         ui64 compactionId = 0;
@@ -1478,23 +1426,39 @@ Y_UNIT_TEST_SUITE(MoveData) {
         } while (finishedId < compactionId);
 
         UNIT_ASSERT(LiveExternalBlobs(env, 3, value) == relocated);
-        UNIT_ASSERT(IsIn(LiveExternalBlobs(env, 3, revisions.back()), currentGroupIds.back()));
-        if (!enableSharing) {
-            env.SendSync(new NFake::TEvExecute{new TTxCheckLegacyBlobReadOrder(1 + revisions.size())});
-        }
+        checkCurrentBlobs();
         env.SendSync(new NFake::TEvExecute{new TTxCheckBlobVersions(1, value, revisions)});
     }
 
     Y_UNIT_TEST(FullCompactionAfterMovingSharedBlob) {
-        CheckFullCompactionAfterMovingSharedBlob(true);
-    }
-
-    Y_UNIT_TEST(FullCompactionAfterMovingSharedBlobWithDefaultFlags) {
         CheckFullCompactionAfterMovingSharedBlob(false);
     }
 
     Y_UNIT_TEST(RetainedOnDiskBlobSurvivesMoveDataAndFullCompaction) {
-        CheckFullCompactionAfterMovingSharedBlob(false, true);
+        CheckFullCompactionAfterMovingSharedBlob(true);
+    }
+
+    Y_UNIT_TEST(UnrelatedGroupKeepsSharedBlob) {
+        TMyEnvBase env;
+        env.FireDummyTablet(TestTabletFlags);
+        env.SendSync(new NFake::TEvExecute{new TTxConfigureExternalBlobs(101)});
+        RestartWithReassignedBlobChannel(env);
+
+        const TString value(100 * 1024, 'v');
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 1, value, ValueColumnId, TRowVersion(1, 1))});
+        TVector<TString> revisions;
+        for (ui64 step = 2; step <= 32; ++step) {
+            revisions.push_back(ToString(step));
+            env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 1, revisions.back(), RevisionColumnId, TRowVersion(step, 1))});
+        }
+        env.SendSync(new NFake::TEvCompact(101));
+        env.WaitFor<NFake::TEvCompacted>();
+        const auto original = LiveExternalBlobs(env, 3, value);
+        UNIT_ASSERT_VALUES_EQUAL(original.size(), 1u);
+
+        UNIT_ASSERT_EQUAL(MoveData(env, {2}), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        UNIT_ASSERT(LiveExternalBlobs(env, 3, value) == original);
+        env.SendSync(new NFake::TEvExecute{new TTxCheckBlobVersions(1, value, revisions)});
     }
 
     Y_UNIT_TEST(RepackSmallBlobDuringMoveData) {
@@ -1512,7 +1476,6 @@ Y_UNIT_TEST_SUITE(MoveData) {
 
     void CheckMoveExternalBlobs(bool queueMoveData) {
         TMyEnvBase env;
-        env->GetAppData().FeatureFlags.SetEnableLocalDBMoveDataCrossFrameBlobSharing(true);
         const TString compactedValue(100 * 1024, 'a');
         const TString memTableValue(100 * 1024, 'b');
         const TString currentValue(100 * 1024, 'c');

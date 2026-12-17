@@ -873,6 +873,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     // Still listed by the verified source, so not gone; its partitions stay undecided and the next poll walks again.
     void KeepUndescribed(const TRequest& req) {
         Result->Objects[req.ObjectIdx].Targets.clear();
+        Result->Objects[req.ObjectIdx].Undescribed = true;
         Undescribed = true;
         if (req.Disputed && !Result->DisputedCreation) {
             Result->DisputedCreation = req.SrcPath;

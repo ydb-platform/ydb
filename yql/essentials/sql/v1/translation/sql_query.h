@@ -90,7 +90,13 @@ bool IsYqlSelectCompatiblePragma(TStringBuf prefix, TStringBuf pragma);
 
 bool AcceptsSqlProjectSetting(const NYql::TProjectSettings::TPragma& pragma);
 
+struct TPragmaMeta {
+    ui32 MinValues;
+    ui32 MaxValues;
+};
+
 void EnumeratePragmas(std::function<void(std::string_view)> callback);
+void EnumeratePragmas(std::function<void(std::string_view, TPragmaMeta)> callback);
 void EnumerateStmtContexts(std::function<void(std::string_view)> callback);
 
 } // namespace NSQLTranslationV1

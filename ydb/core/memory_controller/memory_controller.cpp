@@ -3,10 +3,12 @@
 #include "consumer_collection.h"
 #include "memtable_collection.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/base/memory_controller_iface.h_serialized.h>
+#include <ydb/core/base/scan_admission.h>
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/mon_alloc/stats.h>
@@ -712,6 +714,13 @@ private:
     }
 
     void ProcessResourceBrokerConfig(const TActorContext& ctx, NKikimrMemory::TMemoryStats& memoryStats, ui64 hardLimitBytes, ui64 activitiesLimitBytes) {
+        // Generated backfills reserve memory in AppData. Apply the same node
+        // and startup build-index ceilings without changing the broker queues.
+        const auto* buildIndexLimit = ResourceBrokerSelfConfig.QueueLimits.FindPtr("queue_build_index");
+        AppData(ctx)->BuildIndexScanAdmission->SetTotalLimit(
+            Min(TScanAdmissionControl::DefaultTotalByteLimit, activitiesLimitBytes),
+            buildIndexLimit ? *buildIndexLimit : Max<ui64>());
+
         TResourceBrokerConfig config{
             .LimitBytes = activitiesLimitBytes,
             .QueueLimits = {

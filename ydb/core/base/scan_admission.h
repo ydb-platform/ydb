@@ -14,11 +14,18 @@ namespace NKikimr {
 // One instance per AppData/node, shared by every DataShard. The lease owns the
 // accounting state, so its destruction does not depend on the tablet's lifetime.
 class TScanAdmissionControl {
+public:
+    static constexpr ui64 DefaultTotalByteLimit = 512_MB;
+    static constexpr ui64 DefaultPendingByteLimit = 64_MB;
+
+private:
     struct TState {
         TSpinLock Lock;
         ui64 Count = 0;
         ui64 Bytes = 0;
-        ui64 TotalLimit = 512_MB;
+        ui64 ActiveCount = 0;
+        ui64 ActiveBytes = 0;
+        ui64 TotalLimit = DefaultTotalByteLimit;
         ui64 ActiveLimit = Max<ui64>();
         ui64 BrokerLimit = Max<ui64>();
         ui64 BrokerLimitGeneration = 0;
@@ -46,6 +53,71 @@ public:
         ui64 Count;
         ui64 Bytes;
     };
+
+    enum class EActiveAdmission {
+        Acquired,
+        Busy,
+        TooLarge,
+    };
+
+    class TActiveLease {
+    public:
+        ~TActiveLease() {
+            if (Armed) {
+                with_lock(State->Lock) {
+                    Y_ABORT_UNLESS(State->ActiveCount && State->ActiveBytes >= Bytes);
+                    --State->ActiveCount;
+                    State->ActiveBytes -= Bytes;
+                }
+            }
+        }
+
+        TActiveLease(const TActiveLease&) = delete;
+        TActiveLease& operator=(const TActiveLease&) = delete;
+
+    private:
+        friend class TScanAdmissionControl;
+        TActiveLease(std::shared_ptr<TState> state, ui64 bytes)
+            : State(std::move(state))
+            , Bytes(bytes)
+        {}
+
+        const std::shared_ptr<TState> State;
+        const ui64 Bytes;
+        bool Armed = false;
+    };
+
+    struct TActiveResult {
+        EActiveAdmission Status;
+        std::shared_ptr<TActiveLease> Lease;
+    };
+
+    TActiveResult TryAcquireActive(ui64 bytes) {
+        auto lease = std::shared_ptr<TActiveLease>(new TActiveLease(State, bytes));
+        with_lock(State->Lock) {
+            const ui64 limit = Min(State->ActiveLimit,
+                State->TotalLimit - CalculatePendingByteLimit(State->TotalLimit, DefaultPendingByteLimit));
+            if (bytes > limit) {
+                return {EActiveAdmission::TooLarge, {}};
+            }
+            if (State->ActiveBytes > limit - bytes) {
+                return {EActiveAdmission::Busy, {}};
+            }
+            if (State->Bytes > State->TotalLimit - State->ActiveBytes - bytes) {
+                return {EActiveAdmission::Busy, {}};
+            }
+            ++State->ActiveCount;
+            State->ActiveBytes += bytes;
+            lease->Armed = true;
+        }
+        return {EActiveAdmission::Acquired, std::move(lease)};
+    }
+
+    TUsage GetActiveUsage() const {
+        with_lock(State->Lock) {
+            return {State->ActiveCount, State->ActiveBytes};
+        }
+    }
 
     class TLease {
     public:
@@ -172,6 +244,10 @@ public:
 private:
     bool CanAcquireLocked(ui64 bytes, ui64 countLimit, ui64 bytesLimit) const {
         bytesLimit = CalculatePendingByteLimit(State->TotalLimit, bytesLimit);
+        if (State->ActiveBytes > State->TotalLimit) {
+            return false;
+        }
+        bytesLimit = Min(bytesLimit, State->TotalLimit - State->ActiveBytes);
         return State->Count < countLimit && State->Bytes <= bytesLimit && bytes <= bytesLimit - State->Bytes;
     }
 

@@ -7,6 +7,37 @@
 namespace NKikimr {
 namespace NTxProxy {
 
+class TUploadRowsRequestLimiter::TAttempt final : public TThrRefBase {
+public:
+    explicit TAttempt(TUploadRowsRequestLimiter* limiter)
+        : Limiter(limiter)
+    {}
+
+    ~TAttempt() override {
+        std::lock_guard lock(Limiter->Lock);
+        Limiter->Busy = false;
+    }
+
+private:
+    const TIntrusivePtr<TUploadRowsRequestLimiter> Limiter;
+};
+
+TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(std::shared_ptr<TScanAdmissionControl::TActiveLease> memoryLease)
+    : MemoryLease(std::move(memoryLease))
+{
+    Y_ABORT_UNLESS(MemoryLease);
+}
+
+TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire() {
+    std::lock_guard lock(Lock);
+    if (Busy) {
+        return {};
+    }
+    auto attempt = MakeIntrusive<TAttempt>(this);
+    Busy = true;
+    return attempt;
+}
+
 class TUploadRowsInternal : public TUploadRowsBase<NKikimrServices::TActivity::UPLOAD_ROWS_INTERNAL> {
 public:
     TUploadRowsInternal(
@@ -23,8 +54,9 @@ public:
         ui64 cookie,
         TBackoff backoff,
         const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence,
-        std::optional<TColumnBuildTarget> columnBuild = std::nullopt)
-        : TUploadRowsBase(std::move(rows), userCtx)
+        std::optional<TColumnBuildTarget> columnBuild = std::nullopt,
+        TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter = {})
+        : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(requestLimiter))
         , Sender(sender)
         , Database(database)
         , Table(table)
@@ -142,7 +174,8 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
     std::shared_ptr<const TUploadRows> rows,
     TColumnBuildTarget target,
     ui64 cookie,
-    TBackoff backoff)
+    TBackoff backoff,
+    TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter)
 {
     return new TUploadRowsInternal(sender,
         database,
@@ -157,7 +190,8 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
         cookie,
         backoff,
         nullptr,
-        target);
+        target,
+        std::move(requestLimiter));
 }
 
 } // namespace NTxProxy

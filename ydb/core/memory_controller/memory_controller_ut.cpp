@@ -1,3 +1,4 @@
+#include <ydb/core/base/scan_admission.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <memory_controller.h>
@@ -609,6 +610,28 @@ Y_UNIT_TEST(ResourceBroker_QueryExecutionLimitNotLessThanActivitiesLimit) {
     runtime.SimulateSleep(TDuration::Seconds(2));
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 100_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 300_MB - 100_MB);
+}
+
+Y_UNIT_TEST(GeneratedBackfillAdmissionFollowsActivitiesLimit) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetActivitiesLimitPercent(50);
+    TControllerFixture fixture(config);
+    auto& quota = *fixture.Runtime.GetAppData().BuildIndexScanAdmission;
+
+    fixture.Provider->ProcessMemoryInfo.CGroupLimit = 256_MB;
+    fixture.Tick();
+    using EAdmission = TScanAdmissionControl::EActiveAdmission;
+    auto active = quota.TryAcquireActive(96_MB);
+    UNIT_ASSERT(active.Status == EAdmission::Acquired);
+    UNIT_ASSERT(quota.TryAcquireActive(96_MB + 1).Status == EAdmission::TooLarge);
+
+    fixture.Provider->ProcessMemoryInfo.CGroupLimit = 128_MB;
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(quota.GetActiveUsage().Bytes, 96_MB);
+    UNIT_ASSERT(quota.TryAcquireActive(1).Status == EAdmission::Busy);
+    UNIT_ASSERT(quota.TryAcquireActive(48_MB + 1).Status == EAdmission::TooLarge);
+    active.Lease.reset();
+    UNIT_ASSERT(quota.TryAcquireActive(48_MB).Status == EAdmission::Acquired);
 }
 
 Y_UNIT_TEST_TWIN(ResourceBroker_ConfigLimit, EnableComputeSchedulerMemory) {

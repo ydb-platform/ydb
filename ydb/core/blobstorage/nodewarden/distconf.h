@@ -8,6 +8,7 @@
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
+#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/syncer/group_state.h>
 
 #include <ydb/core/protos/config.pb.h>
@@ -1366,6 +1367,8 @@ namespace NKikimr::NStorage {
     // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
     bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
         const NKikimrBlobStorage::TDataCenterStates& command);
+    bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
+        const TDataCenterStates& previous, const TDataCenterStates& nextStates);
 
 } // NKikimr::NStorage
 

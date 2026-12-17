@@ -18,25 +18,29 @@ namespace NKikimr::NStorage {
             bool Changed = false;
         };
 
-        TDataCenterChange MakeDataCenterChange(const TStorageConfig& base, const TChange& command) {
+        THashSet<TString> GetStaticDataCenters(const TStorageConfig& base, const TChange& command) {
             Y_ENSURE(base.GetGeneration() && base.GetSelfManagementConfig().GetEnabled() && !base.HasClusterState(),
                 "Data center changes require an initialized non-bridged distconf cluster");
             const auto& groups = base.GetBlobStorageConfig().GetServiceSet().GetGroups();
             Y_ENSURE(!groups.empty() && std::ranges::all_of(groups, IsOrdinaryMirror3dcGroup),
                 "Data center changes require ordinary mirror-3-dc static groups");
 
-            const auto previous = ParseDataCenterStates(base.GetDataCenterStates());
-            Y_ENSURE(previous, previous.error());
-            auto states = *previous;
-            TDataCenterChange change{.Next = base};
-            auto& active = change.ActiveDataCenters;
+            THashSet<TString> dataCenters;
             for (const auto& node : base.GetAllNodes()) {
                 const auto& dc = node.GetLocation().GetDataCenter();
                 Y_ENSURE(!dc.empty(), "Missing data center for node " << node.GetNodeId());
-                active.insert(dc);
+                dataCenters.insert(dc);
             }
-            Y_ENSURE(active.size() == 3, "DC failover requires exactly three named data centers for static nodes");
-            Y_ENSURE(active.contains(command.GetName()), "Unknown data center: " << command.GetName());
+            Y_ENSURE(dataCenters.size() == 3, "DC failover requires exactly three named data centers for static nodes");
+            Y_ENSURE(dataCenters.contains(command.GetName()), "Unknown data center: " << command.GetName());
+            return dataCenters;
+        }
+
+        TDataCenterChange MakeDataCenterChange(const TStorageConfig& base, const TChange& command) {
+            auto active = GetStaticDataCenters(base, command);
+            const auto previous = ParseDataCenterStates(base.GetDataCenterStates());
+            Y_ENSURE(previous, previous.error());
+            auto states = *previous;
             for (const auto& [dc, state] : states) {
                 if (state == TState::EXCLUDED) {
                     active.erase(dc);
@@ -51,6 +55,7 @@ namespace NKikimr::NStorage {
             }
             Y_ENSURE(!active.empty(), "Cannot exclude the last data center");
 
+            TDataCenterChange change{.Next = base, .ActiveDataCenters = std::move(active)};
             change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
             return change;
         }
@@ -61,7 +66,8 @@ namespace NKikimr::NStorage {
             return false;
         }
         try {
-            MakeDataCenterChange(*Self->StorageConfig, command);
+            // Earlier requests can change the realm roles before this one reaches the front.
+            GetStaticDataCenters(*Self->StorageConfig, command);
             return true;
         } catch (const yexception&) {
             return false;

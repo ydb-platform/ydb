@@ -13,9 +13,12 @@
 
 namespace NKikimr::NStorage {
     namespace {
-        std::optional<TString> ValidateDataCenterRingGroup(const TStateStorageInfo::TRingGroup& group,
-                const THashMap<ui32, TString>& dcByNode, const THashSet<TString>& activeDataCenters) {
-            THashMap<TString, ui32> ringsPerDc;
+        std::optional<TString> ValidateDataCenterRingGroup(const TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode) {
+            struct TRingCounts {
+                ui32 Total = 0;
+                ui32 Enabled = 0;
+            };
+            THashMap<TString, TRingCounts> ringsPerDc;
             ui32 enabled = 0;
             for (const auto& ring : group.Rings) {
                 TString dc;
@@ -29,25 +32,28 @@ namespace NKikimr::NStorage {
                     }
                     dc = *location;
                 }
-                ++ringsPerDc[dc];
-                enabled += !ring.IsDisabled && activeDataCenters.contains(dc);
+                auto& counts = ringsPerDc[dc];
+                ++counts.Total;
+                if (!ring.IsDisabled) {
+                    ++counts.Enabled;
+                    ++enabled;
+                }
             }
 
-            const size_t activeDcs = std::ranges::count_if(ringsPerDc, [&](const auto& item) { return activeDataCenters.contains(item.first); });
-            if (activeDcs != activeDataCenters.size()) {
-                return "DC failover requires State Storage rings in every remaining data center";
-            }
-            if (!activeDcs || ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
-                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second * 3 == group.Rings.size(); })) {
+            if (ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
+                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second.Total * 3 == group.Rings.size(); })) {
                 return "DC failover requires State Storage to select all rings, distributed equally among three data centers";
             }
 
-            // In a 3+3+3 layout, 5 of 6 guarantees a majority in each remaining DC.
-            const ui32 votingRings = activeDcs == 2 ? group.NToSelect : group.NToSelect / 3;
-            const ui32 quorum = votingRings / 2 + 1;
-            if (enabled < quorum) {
-                return TStringBuilder() << "State Storage has " << enabled << " enabled rings in the remaining data centers, but needs "
-                    << quorum << " for quorum";
+            // Rings are frozen during failover. Either DC may return first, and a quorum in every
+            // pair also guarantees a local majority in each equally sized DC.
+            const ui32 quorum = group.NToSelect / 2 + 1;
+            for (const auto& [dc, counts] : ringsPerDc) {
+                const ui32 votes = enabled - counts.Enabled;
+                if (votes < quorum) {
+                    return TStringBuilder() << "Only " << votes << " enabled ring" << (votes == 1 ? "" : "s")
+                        << " outside " << dc << ", need " << quorum << " for quorum";
+                }
             }
             return {};
         }
@@ -72,17 +78,19 @@ namespace NKikimr::NStorage {
                 return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
             }
         }
-        if (activeDataCenters.empty() || activeDataCenters.size() == 3) {
+        if (activeDataCenters.empty()) {
             return "DC failover requires one or two active data centers";
         }
-        for (const auto* ss : {&config.GetStateStorageConfig(), &config.GetStateStorageBoardConfig(), &config.GetSchemeBoardConfig()}) {
-            if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *ss)) {
+        for (const auto& [name, ss] : {std::pair{"StateStorage", &config.GetStateStorageConfig()},
+                                      std::pair{"StateStorageBoard", &config.GetStateStorageBoardConfig()},
+                                      std::pair{"SchemeBoard", &config.GetSchemeBoardConfig()}}) {
+            if (auto error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
                 return error;
             }
             const auto info = BuildStateStorageInfo(*ss);
             for (const auto& group : info->RingGroups) {
-                if (auto error = ValidateDataCenterRingGroup(group, dcByNode, activeDataCenters)) {
-                    return error;
+                if (auto error = ValidateDataCenterRingGroup(group, dcByNode)) {
+                    return TStringBuilder() << name << ": " << *error;
                 }
             }
         }

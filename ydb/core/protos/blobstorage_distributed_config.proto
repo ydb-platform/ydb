@@ -385,7 +385,8 @@ message TEvNodeConfigInvokeOnRoot {
     }
 
     message TChangeDataCenterState {
-        // Fence the failed DC externally before exclusion.
+        // Fence the failed DC externally before exclusion. Keep excluded DCs from making
+        // independent changes until they rejoin. Send a 2-to-1 change to the surviving DC.
         string Name = 1;
         optional bool Failed = 2;
     }
@@ -583,7 +584,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TValidateTargetedProposition ValidateTargetedProposition = 14;
         TPileConnectivity PileConnectivity = 15;
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
-        TDataCenterStates CommittedDataCenterStates = 17;
+        TDataCenterStates CommittedDataCenterStates = 17; // Confirmed by Distconf. BSC reconciles asynchronously.
     }
 }
 

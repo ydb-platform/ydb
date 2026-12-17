@@ -1462,7 +1462,7 @@ namespace NKikimr::NStorage {
         queue.insert(pos, operation);
         if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
-        } else if (!deferExecution && operation.IsFailover() && !queue.front().IsFailover() && queue[1].ActorId == actorId) {
+        } else if (!deferExecution && QueuedFailover(queue.front().ActorId) && queue[1].ActorId == actorId) {
             if (CurrentProposition && ShouldYieldToBridgeFailover(queue.front().ActorId)) {
                 const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
                 ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());

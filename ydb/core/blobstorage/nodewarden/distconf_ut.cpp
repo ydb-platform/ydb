@@ -6207,6 +6207,11 @@ selector_config: []
         node->MutableLocation()->SetDataCenter("dc-1");
         UNIT_ASSERT(!NStorage::ValidateConfigUpdate(prepared, next));
 
+        auto moved = MakeNextConfig(next, 4);
+        moved.MutableAllNodes(3)->MutableLocation()->SetDataCenter("dc-2");
+        const auto moveError = NStorage::ValidateConfigUpdate(next, moved);
+        UNIT_ASSERT(moveError && moveError->Contains("Cannot move a node between data centers"));
+
         next.MutableAllNodes(1)->MutableLocation()->SetDataCenter("dc-1");
         next.MutableAllNodes(3)->MutableLocation()->SetDataCenter("dc-2");
         for (auto *ss : {next.MutableStateStorageConfig(), next.MutableStateStorageBoardConfig(), next.MutableSchemeBoardConfig()}) {
@@ -6214,6 +6219,17 @@ selector_config: []
         }
         const auto duplicate = NStorage::ValidateConfig(next);
         UNIT_ASSERT(duplicate && duplicate->Contains("one static fail realm per data center"));
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverRequiresQuorumWhenEitherDataCenterReturnsFirst) {
+        TCommitConfirmationFixture fixture;
+        StartDataCenterFixture(fixture);
+        auto current = fixture.Config;
+        current.MutableStateStorageConfig()->MutableRingGroups(0)->MutableRing(2)->SetIsDisabled(true);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+        UNIT_ASSERT(!NStorage::ValidateConfig(current));
+        const auto error = NStorage::ValidateConfigUpdate(current, MakeTwoDataCenterConfig(current));
+        UNIT_ASSERT_C(error && error->Contains("StateStorage") && error->Contains("1 enabled ring"), error.value_or("accepted a disabled DC"));
     }
 
     Y_UNIT_TEST(DataCenterFailoverChangesOneDataCenterAtATime) {
@@ -6394,6 +6410,7 @@ selector_config: []
         TString pendingFingerprint;
         if (scenario == EDataCenterRecoveryTest::OutstandingProposal) {
             *fixture.Metadata(1).MutableProposedStorageConfig() = MakeNextConfig(published, published.GetGeneration() + 1);
+            pendingFingerprint = fixture.Metadata(1).GetProposedStorageConfig().GetFingerprint();
         }
 
         auto edge = runtime.AllocateEdgeActor(1);
@@ -6457,6 +6474,7 @@ selector_config: []
                 auto *pending = fixture.Metadata(1).MutableProposedStorageConfig();
                 pending->MutableSelfManagementConfig()->SetAutomaticBootstrap(false);
                 NStorage::TDistributedConfigKeeper::UpdateFingerprint(pending);
+                pendingFingerprint = pending->GetFingerprint();
             }
             const auto restartFingerprint = fixture.Metadata(1).GetCommittedStorageConfig().GetFingerprint();
             runtime.StartNode(1);
@@ -6483,6 +6501,10 @@ selector_config: []
             UNIT_ASSERT_C(result->GetStatus() == TResult::NO_QUORUM, result->DebugString());
             if (scenario == EDataCenterRecoveryTest::DifferentProposal) {
                 UNIT_ASSERT_STRING_CONTAINS(result->GetErrorReason(), "outstanding proposal does not match");
+            }
+            if (!pendingFingerprint.empty()) {
+                UNIT_ASSERT(fixture.Metadata(1).HasProposedStorageConfig());
+                UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetProposedStorageConfig().GetFingerprint(), pendingFingerprint);
             }
             UNIT_ASSERT_VALUES_EQUAL(committed.GetFingerprint(), published.GetFingerprint());
             UNIT_ASSERT(!result->HasCommittedDataCenterStates());
@@ -6526,11 +6548,17 @@ selector_config: []
 
     Y_UNIT_TEST(DataCenterFailoverResumesInterruptedCommit) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::AfterProposal);
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverRetriesAfterPublication) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::AfterPublication);
     }
 
     Y_UNIT_TEST(DataCenterFailoverResumesOnlyMatchingPartialProposal) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::PartialProposal);
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverRejectsDifferentPartialProposal) {
         CheckSingleDataCenterRecovery(EDataCenterRecoveryTest::DifferentProposal);
     }
 
@@ -6767,6 +6795,59 @@ selector_config: []
         UNIT_ASSERT_C(replies[Query]->GetStatus() == TResult::OK, replies[Query]->DebugString());
         const auto& config = replies[Query]->GetQueryConfig().GetConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.GetGeneration(), fixture.Config.GetGeneration() + 2);
+        UNIT_ASSERT(!NStorage::HasExcludedDataCenters(config));
+    }
+
+    Y_UNIT_TEST(DataCenterChangesKeepOrderWhileAnotherDataCenterReturns) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+        TCommitConfirmationFixture fixture;
+        StartDataCenterFixture(fixture);
+        auto& runtime = fixture.Runtime;
+        RegisterStaticTestVDisks(runtime, fixture.Config);
+        const auto root = fixture.Root();
+        const auto client = runtime.AllocateEdgeActor(root.NodeId());
+        std::vector<std::unique_ptr<IEventHandle>> delayed;
+        std::vector<TResult> replies;
+        bool hold = false;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(node, *ev);
+            if (hold && ev->GetTypeRewrite() == TWrite::EventType && ev->Get<TWrite>()->Record.HasProposedStorageConfig()) {
+                delayed.push_back(std::move(ev));
+                return false;
+            }
+            if (ev->GetRecipientRewrite() == client && ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, replies.size());
+                replies.push_back(ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record);
+                return false;
+            }
+            return true;
+        };
+        Y_DEFER { runtime.FilterFunction = nullptr; };
+
+        InvokeKeeper(runtime, root, MakeDataCenterRequest("dc-3", true));
+        hold = true;
+        auto change = [&](ui64 cookie, const char* name, bool failed) {
+            runtime.Send(new IEventHandle(root, client, MakeDataCenterRequest(name, failed).release(), 0, cookie), root.NodeId());
+        };
+        change(0, "dc-3", false);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return !delayed.empty(); }));
+        // Excluding dc-2 becomes legal only after the group returns to NORMAL.
+        change(1, "dc-2", true);
+        change(2, "dc-2", false);
+        UNIT_ASSERT(!SimUntil(runtime, [&] { return !replies.empty(); }, TDuration::Seconds(1)));
+        hold = false;
+        ReplayDelayedEvents(runtime, delayed);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return replies.size() == 3; }));
+        for (const auto& reply : replies) {
+            UNIT_ASSERT_C(reply.GetStatus() == TResult::OK && reply.HasCommittedDataCenterStates(), reply.DebugString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(replies[0].GetCommittedDataCenterStates().DataCenterSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(replies[1].GetCommittedDataCenterStates().DataCenterSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replies[1].GetCommittedDataCenterStates().GetDataCenter(0).GetName(), "dc-2");
+        UNIT_ASSERT_VALUES_EQUAL(replies[2].GetCommittedDataCenterStates().DataCenterSize(), 0);
+        const auto config = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetGeneration(), fixture.Config.GetGeneration() + 4);
         UNIT_ASSERT(!NStorage::HasExcludedDataCenters(config));
     }
 
@@ -16357,10 +16438,15 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
             const auto disabled = NStorage::ValidateDataCenterStateStorage(config);
             UNIT_ASSERT_C(disabled && disabled->Contains("4 enabled rings"), disabled.value_or("accepted four votes for a quorum of five"));
 
-            rings->MutableRing()->DeleteSubrange(6, 3);
-            rings->SetNToSelect(6);
             rings->MutableRing(0)->SetIsDisabled(false);
             rings->MutableRing(1)->SetIsDisabled(false);
+            rings->MutableRing(6)->SetIsDisabled(true);
+            rings->MutableRing(7)->SetIsDisabled(true);
+            const auto rejoin = NStorage::ValidateDataCenterStateStorage(config);
+            UNIT_ASSERT_C(rejoin && rejoin->Contains("4 enabled rings"), rejoin.value_or("accepted a DC that cannot rejoin first"));
+
+            rings->MutableRing()->DeleteSubrange(6, 3);
+            rings->SetNToSelect(6);
             const auto missingDc = NStorage::ValidateDataCenterStateStorage(config);
             UNIT_ASSERT_C(missingDc && missingDc->Contains("three data centers"), missingDc.value_or("accepted a layout missing C"));
             ss->CopyFrom(layout);

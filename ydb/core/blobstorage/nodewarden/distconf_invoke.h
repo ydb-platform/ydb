@@ -3,14 +3,11 @@
 #include "distconf.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr::NStorage {
 
     bool IsOrdinaryMirror3dcGroup(const NKikimrBlobStorage::TGroupInfo& group);
-    bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
-        const TDataCenterStates& previous, const TDataCenterStates& nextStates);
 
     // Bump generation of the bridge proxy group after the groups of its piles got their generations bumped; inline pile
     // is its own pile, so it is not bumped twice. bumpedAsPile tells whether the group was bumped as the pile.

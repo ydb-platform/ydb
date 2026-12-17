@@ -811,24 +811,6 @@ namespace NKikimr::NStorage {
                 AUDIT_LOG(
                     const auto& replaceConfig = record.GetReplaceStorageConfig();
 
-                    const TString oldConfig = TStringBuilder()
-                        << Self->MainConfigYaml
-                        << Self->StorageConfigYaml.value_or("");
-
-                    TStringBuilder newConfig;
-                    if (replaceConfig.HasYAML()) {
-                        newConfig << replaceConfig.GetYAML();
-                    } else {
-                        newConfig << Self->MainConfigYaml;
-                    }
-                    if (replaceConfig.HasStorageYAML()) {
-                        newConfig << replaceConfig.GetStorageYAML();
-                    } else if (replaceConfig.HasSwitchDedicatedStorageSection() && !replaceConfig.GetSwitchDedicatedStorageSection()) {
-                        // dedicated storage YAML is switched off by this operation -- no storage config will be set
-                    } else if (Self->StorageConfigYaml) {
-                        newConfig << *Self->StorageConfigYaml;
-                    }
-
                     NACLib::TUserToken userToken(replaceConfig.GetUserToken());
 
                     auto wrapEmpty = [](const TString& value) { return value ? value : TString("{none}"); };
@@ -840,8 +822,8 @@ namespace NKikimr::NStorage {
                     AUDIT_PART("status", "SUCCESS")
                     AUDIT_PART("reason", TString(), false)
                     AUDIT_PART("operation", "REPLACE CONFIG")
-                    AUDIT_PART("old_config", oldConfig)
-                    AUDIT_PART("new_config", newConfig)
+                    AUDIT_PART("old_config", Self->MainConfigYaml)
+                    AUDIT_PART("new_config", replaceConfig.GetYAML())
                 );
             }
         }

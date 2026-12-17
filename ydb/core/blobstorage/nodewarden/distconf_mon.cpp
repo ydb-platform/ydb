@@ -252,10 +252,6 @@ namespace NKikimr::NStorage {
                                         out << "<pre>" << yaml << "</pre>";
                                     }
                                 }
-                                if (auto yaml = GetStorageYaml(*config)) {
-                                    out << "<strong>storage.yaml (size " << yaml->size() << ")</strong><br/><pre>"
-                                        << *yaml << "</pre>";
-                                }
                             } else {
                                 out << "not defined";
                             }

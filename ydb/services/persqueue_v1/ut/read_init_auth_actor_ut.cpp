@@ -125,9 +125,16 @@ namespace NKikimr::NGRpcProxy::V1 {
                     static_cast<int>(Ydb::PersQueue::ErrorCode::ERROR));
                 UNIT_ASSERT_STRING_CONTAINS(close->Get()->Reason, "could not retrieve child topic description");
 
-                TAutoPtr<IEventHandle> second;
-                UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvMetaCache::TEvDescribeTopicsRequest>(
-                    second, TDuration::MilliSeconds(50)));
+                // An empty edge queue throws instead of returning null. That is the
+                // expected outcome: the session was closed after the single describe.
+                bool secondDescribe = false;
+                try {
+                    TAutoPtr<IEventHandle> second;
+                    secondDescribe = runtime.GrabEdgeEvent<TEvMetaCache::TEvDescribeTopicsRequest>(
+                        second, TDuration::MilliSeconds(1)) != nullptr;
+                } catch (const TEmptyEventQueueException&) {
+                }
+                UNIT_ASSERT(!secondDescribe);
             }
         }
     } // Y_UNIT_TEST_SUITE(ReadInitAndAuthActor)

@@ -244,6 +244,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             replication.RequestSchemaRound();
         } else {
             PersistSchemaObject(db, rid, *object);
+            if (object->State == ESchemaObjectState::Blocked) {
+                // Walks skipped it while it cleaned up and may have taken in a drop of its source.
+                replication.RequestSchemaRound();
+            }
         }
     }
     replication.RemoveTarget(targetId);

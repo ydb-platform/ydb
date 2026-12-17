@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 
+#define YDB_LOG_THIS_FILE_COMPONENT OTEL_LOG_SINK
+
 namespace NActors::NStructuredLog {
 
 otel_logs_v1::SeverityNumber TBaseOtelLogSink::GetOtelSeverity(NActors::NLog::EPrio priority) {
@@ -167,7 +169,7 @@ std::optional<TDuration> TBaseOtelLogSink::TryExtractRetryDelay(const grpc::Stat
             }
             const i64 millis = retryDelay.seconds() * 1000
                 + (retryDelay.nanos() + nanosPerMillisecond - 1) / nanosPerMillisecond;
-            return TDuration::MilliSeconds(std::max<i64>(1, millis));
+            return TDuration::MilliSeconds(millis);
         }
     }
 
@@ -185,7 +187,14 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, std::optional<
     }
 
     if (retryBackoffOverride) {
-        request->LastRetryBackoff = *retryBackoffOverride;
+        const i64 serverMs = static_cast<i64>(retryBackoffOverride->MilliSeconds());
+        const i64 capMs = static_cast<i64>(Settings.LastRetryBackoff.MilliSeconds());
+        i64 delayMs = serverMs;
+        if (request->LastRetryBackoff) {
+            const i64 doubledMs = static_cast<i64>(request->LastRetryBackoff.value().MilliSeconds()) * 2;
+            delayMs = std::max(serverMs, std::min(doubledMs, capMs));
+        }
+        request->LastRetryBackoff = TDuration::MilliSeconds(delayMs);
     } else if (!request->LastRetryBackoff) {
         request->LastRetryBackoff = Settings.FirstRetryBackoff;
     } else {
@@ -296,7 +305,7 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate, bool acquireStopLock) {
 void TBaseOtelLogSink::DumpStatistics() {
     const auto skipedRecords = SkipedRecords.exchange(0);
     if (skipedRecords != 0) {
-        YDB_LOG_NOTICE_COMP(0, "Otel log sink has droped records",
+        YDB_LOG_NOTICE("Otel log sink has droped records",
             {"count", skipedRecords});
     }
 }
@@ -373,6 +382,9 @@ void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Stat
 }
 
 void TBaseOtelLogSink::Write(const TLogMessage& message) {
+    if (message.Component == NKikimrServices::EServiceKikimr::OTEL_LOG_SINK) {
+        return;
+    }
     if (!IsAlive()) {
         return;
     }
@@ -519,7 +531,7 @@ void TBaseOtelLogSink::Stop() {
     }
 
     if (RecordsInFly.load() != 0) {
-        YDB_LOG_NOTICE_COMP(0, "Otel log sink stopped, but it had records in flight",
+        YDB_LOG_NOTICE("Otel log sink stopped, but it had records in flight",
             {"count", RecordsInFly.load()});
     }
 

@@ -2014,20 +2014,13 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrCo
 }
 
 void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettings& logSettings) {
-    NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
-
-    auto oldSinksPtr = logSettings.Sinks.atomic_load();
-    if (oldSinksPtr) {
-        oldSinks = *oldSinksPtr;
-    }
+    NActors::NLog::TSettings::TLogSinkMap sinks;
 
     const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
     TString defaultSinkConfig;
     for(const auto& sink: config.GetSink()) {
         if (sink.GetSource() == DefaultSinkName) {
             defaultSinkConfig = sink.ShortDebugString();
-            YDB_LOG_INFO("LogSinksConfig: Found default sink settings",
-                {"sinkConfig", defaultSinkConfig});
             defaultSinkPtr = & sink;
             break;
         }
@@ -2046,44 +2039,27 @@ void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettin
         effectiveSettings.MergeFrom(sink);
 
         auto sinkConfig = effectiveSettings.ShortDebugString();
-        YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
 
         if (!sink.HasSource()) {
-            YDB_LOG_ERROR("LogSinksConfig: Source is not specified");
+            Cerr << "LogSinksConfig: Source is not specified for config=" << sinkConfig << Endl;
             continue;
         }
 
-        TStringBuilder key;
-        key << sinkConfig;
-
-        if (keys.contains(key)) {
-            YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
+        if (keys.contains(sinkConfig)) {
+            Cerr << "LogSinksConfig: Configuration has duplicate sinks config=" << sinkConfig << Endl;
             continue;
         }
-        keys.insert(key);
+        keys.insert(sinkConfig);
 
-        auto it = oldSinks.find(key);
-        if (it != end(oldSinks)) {
-            YDB_LOG_INFO("LogSinksConfig: Don't reconfigure sink");
-
-            newSinks[key] = it->second;
-            oldSinks.erase(it);
+        auto sinkPtr = CreateLogSink(effectiveSettings);
+        if (sinkPtr != nullptr) {
+            sinks[sinkConfig] = sinkPtr;
         } else {
-            auto sinkPtr = CreateLogSink(effectiveSettings);
-            if (sinkPtr != nullptr) {
-                YDB_LOG_INFO("LogSinksConfig: Create sink");
-
-                newSinks[key] = sinkPtr;
-            } else {
-                YDB_LOG_ERROR("LogSinksConfig: Can't create sink");
-            }
+            Cerr << "LogSinksConfig: Can't create sink config=" << sinkConfig << Endl;
         }
     }
 
-    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
-    for(auto& oldSink: oldSinks) {
-        oldSink.second->Stop();
-    }
+    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(sinks)));
 }
 
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)

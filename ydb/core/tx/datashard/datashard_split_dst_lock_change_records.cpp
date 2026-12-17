@@ -20,11 +20,11 @@ public:
             TActorId owner,
             ui64 srcTabletId,
             ui64 dstTabletId,
-            const NKikimrTxDataShard::TLockChangeRecordsPosition& from)
+            const NKikimrTxDataShard::TLockChangeRecordsCursor& cursor)
         : Owner(owner)
         , SrcTabletId(srcTabletId)
         , DstTabletId(dstTabletId)
-        , From(from)
+        , Cursor(cursor)
         , PipeCache(MakePipePerNodeCacheID(false))
     { }
 
@@ -56,7 +56,7 @@ private:
         auto request = MakeHolder<TEvDataShard::TEvGetLockChangeRecords>();
         request->Record.SetReadId(++CurrentReadId);
         request->Record.SetDstTabletId(DstTabletId);
-        *request->Record.MutableFrom() = From;
+        *request->Record.MutableCursor() = Cursor;
         YDB_LOG_DEBUG("Requesting lock change records from srcTablet",
             {"tabletId", DstTabletId},
             {"srcTabletId", SrcTabletId},
@@ -94,15 +94,50 @@ private:
     const TActorId Owner;
     const ui64 SrcTabletId;
     const ui64 DstTabletId;
-    const NKikimrTxDataShard::TLockChangeRecordsPosition From;
+    const NKikimrTxDataShard::TLockChangeRecordsCursor Cursor;
     const TActorId PipeCache;
     ui64 CurrentReadId = 0;
 };
 
+using TTransfers = TDataShard::Schema::LockChangeRecordsTransfers;
+using TTransferCursors = THashMap<ui64, std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>>;
+
+template <typename TRowset>
+std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> ReadTransferCursor(TRowset& rows) {
+    if (!rows.template HaveValue<TTransfers::CursorWriteTxId>()) {
+        return std::nullopt;
+    }
+    NKikimrTxDataShard::TLockChangeRecordsCursor cursor;
+    cursor.SetWriteTxId(rows.template GetValue<TTransfers::CursorWriteTxId>());
+    cursor.SetRecordIndex(rows.template GetValue<TTransfers::CursorRecordIndex>());
+    return cursor;
+}
+
+std::optional<TTransferCursors> SelectTransferCursors(NIceDb::TNiceDb& db) {
+    TTransferCursors cursors;
+    if (!db.HaveTable<TTransfers>()) {
+        return cursors;
+    }
+    auto rows = db.Table<TTransfers>().Select();
+    if (!rows.IsReady()) {
+        return std::nullopt;
+    }
+    while (!rows.EndOfSet()) {
+        cursors[rows.GetValue<TTransfers::SrcTabletId>()] = ReadTransferCursor(rows);
+        if (!rows.Next()) {
+            return std::nullopt;
+        }
+    }
+    return cursors;
+}
+
 }
 
 bool TDataShard::ShouldTransferLockChangeRecords(const TEvDataShard::TEvSplitTransferSnapshot& snapshot) const {
-    return snapshot.Record.GetTransferLockChangeRecords() && ReceiveSnapshotsFrom.contains(snapshot.Record.GetSrcTabletId());
+    const ui64 srcTabletId = snapshot.Record.GetSrcTabletId();
+    return snapshot.Record.GetTransferLockChangeRecords()
+        && ReceiveSnapshotsFrom.contains(srcTabletId)
+        && !IsLockChangeRecordsTransferFinished(srcTabletId);
 }
 
 bool TDataShard::IsLockChangeRecordsTransferRunning(ui64 srcTabletId) const {
@@ -110,9 +145,14 @@ bool TDataShard::IsLockChangeRecordsTransferRunning(ui64 srcTabletId) const {
     return it != LockChangeRecordsTransfers.end() && it->second.Snapshot;
 }
 
+bool TDataShard::IsLockChangeRecordsTransferFinished(ui64 srcTabletId) const {
+    const auto it = LockChangeRecordsTransfers.find(srcTabletId);
+    return it != LockChangeRecordsTransfers.end() && !it->second.Cursor;
+}
+
 void TDataShard::RequestLockChangeRecords(ui64 srcTabletId) {
-    const auto& position = LockChangeRecordsTransfers.at(srcTabletId).Position;
-    Actors.insert(RegisterWithSameMailbox(new TLockChangeRecordsClient(SelfId(), srcTabletId, TabletID(), position)));
+    const auto& cursor = *LockChangeRecordsTransfers.at(srcTabletId).Cursor;
+    Actors.insert(RegisterWithSameMailbox(new TLockChangeRecordsClient(SelfId(), srcTabletId, TabletID(), cursor)));
 }
 
 class TDataShard::TTxSaveLockChangeRecordsPage : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -134,7 +174,7 @@ public:
             {"tabletId", Self->TabletID()},
             {"srcTabletId", msg->SrcTabletId},
             {"records", msg->Page.RecordsSize()},
-            {"finished", msg->Page.GetFinished()});
+            {"finished", !msg->Page.HasCursor()});
 
         if (!Self->IsLockChangeRecordsTransferRunning(msg->SrcTabletId)) {
             YDB_LOG_WARN_CTX(ctx, "Ignoring unexpected lock change records from srcTablet",
@@ -145,7 +185,9 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         Self->SaveLockChangeRecords(db, msg->Page.GetRecords());
-        Self->SaveLockChangeRecordsPosition(db, msg->SrcTabletId, msg->Page.GetNext());
+        Self->SaveLockChangeRecordsCursor(db, msg->SrcTabletId, msg->Page.HasCursor()
+            ? std::make_optional(msg->Page.GetCursor())
+            : std::nullopt);
         Saved = true;
         return true;
     }
@@ -155,10 +197,10 @@ public:
             return;
         }
         const ui64 srcTabletId = Ev->Get()->SrcTabletId;
-        if (Ev->Get()->Page.GetFinished()) {
-            Self->ApplySplitSnapshot(std::move(Self->LockChangeRecordsTransfers.at(srcTabletId).Snapshot), ctx);
-        } else {
+        if (Ev->Get()->Page.HasCursor()) {
             Self->RequestLockChangeRecords(srcTabletId);
+        } else {
+            Self->ApplySplitSnapshot(std::move(Self->LockChangeRecordsTransfers.at(srcTabletId).Snapshot), ctx);
         }
     }
 };
@@ -175,8 +217,8 @@ void TDataShard::SaveLockChangeRecords(
     for (const auto& proto : records) {
         const auto tableId = TPathId::FromProto(proto.GetTableId());
         auto record = TChangeRecordBuilder(static_cast<TChangeRecord::EKind>(proto.GetKind()))
-            .WithLockId(proto.GetLockId())
-            .WithLockOffset(GetNextChangeRecordLockOffset(proto.GetLockId()))
+            .WithLockId(proto.GetWriteTxId())
+            .WithLockOffset(GetNextChangeRecordLockOffset(proto.GetWriteTxId()))
             .WithTableId(tableId)
             .WithPathId(TPathId::FromProto(proto.GetPathId()))
             .WithSchemaVersion(proto.GetSchemaVersion())
@@ -187,16 +229,21 @@ void TDataShard::SaveLockChangeRecords(
     }
 }
 
-void TDataShard::SaveLockChangeRecordsPosition(
+void TDataShard::SaveLockChangeRecordsCursor(
         NIceDb::TNiceDb& db,
         ui64 srcTabletId,
-        const NKikimrTxDataShard::TLockChangeRecordsPosition& next)
+        const std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>& cursor)
 {
-    using TTransfers = Schema::LockChangeRecordsTransfers;
-    db.Table<TTransfers>().Key(srcTabletId).Update(
-        NIceDb::TUpdate<TTransfers::NextLockId>(next.GetLockId()),
-        NIceDb::TUpdate<TTransfers::NextLockOffset>(next.GetLockOffset()));
-    LockChangeRecordsTransfers[srcTabletId].Position = next;
+    if (cursor) {
+        db.Table<TTransfers>().Key(srcTabletId).Update(
+            NIceDb::TUpdate<TTransfers::CursorWriteTxId>(cursor->GetWriteTxId()),
+            NIceDb::TUpdate<TTransfers::CursorRecordIndex>(cursor->GetRecordIndex()));
+    } else {
+        db.Table<TTransfers>().Key(srcTabletId).Update(
+            NIceDb::TNull<TTransfers::CursorWriteTxId>(),
+            NIceDb::TNull<TTransfers::CursorRecordIndex>());
+    }
+    LockChangeRecordsTransfers[srcTabletId].Cursor = cursor;
 }
 
 void TDataShard::RemoveLockChangeRecordsTransfer(NIceDb::TNiceDb& db, ui64 srcTabletId) {
@@ -206,22 +253,13 @@ void TDataShard::RemoveLockChangeRecordsTransfer(NIceDb::TNiceDb& db, ui64 srcTa
 }
 
 bool TDataShard::LoadLockChangeRecordsTransfers(NIceDb::TNiceDb& db) {
-    using TTransfers = Schema::LockChangeRecordsTransfers;
-    LockChangeRecordsTransfers.clear();
-    if (State != TShardState::SplitDstReceivingSnapshot || !db.HaveTable<TTransfers>()) {
-        return true;
-    }
-    auto rows = db.Table<TTransfers>().Select();
-    if (!rows.IsReady()) {
+    auto cursors = SelectTransferCursors(db);
+    if (!cursors) {
         return false;
     }
-    while (!rows.EndOfSet()) {
-        auto& position = LockChangeRecordsTransfers[rows.GetValue<TTransfers::SrcTabletId>()].Position;
-        position.SetLockId(rows.GetValue<TTransfers::NextLockId>());
-        position.SetLockOffset(rows.GetValue<TTransfers::NextLockOffset>());
-        if (!rows.Next()) {
-            return false;
-        }
+    LockChangeRecordsTransfers.clear();
+    for (auto& [srcTabletId, cursor] : *cursors) {
+        LockChangeRecordsTransfers[srcTabletId].Cursor = std::move(cursor);
     }
     return true;
 }

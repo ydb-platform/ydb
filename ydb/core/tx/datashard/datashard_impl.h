@@ -1024,11 +1024,11 @@ class TDataShard
 
         struct LockChangeRecordsTransfers : Table<46> {
             struct SrcTabletId : Column<1, NScheme::NTypeIds::Uint64> {};
-            struct NextLockId : Column<2, NScheme::NTypeIds::Uint64> {};
-            struct NextLockOffset : Column<3, NScheme::NTypeIds::Uint64> {};
+            struct CursorWriteTxId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct CursorRecordIndex : Column<3, NScheme::NTypeIds::Uint64> {};
 
             using TKey = TableKey<SrcTabletId>;
-            using TColumns = TableColumns<SrcTabletId, NextLockId, NextLockOffset>;
+            using TColumns = TableColumns<SrcTabletId, CursorWriteTxId, CursorRecordIndex>;
         };
 
         struct UserTablesStats : Table<27> {
@@ -1527,15 +1527,16 @@ class TDataShard
 
     bool ShouldTransferLockChangeRecords(const TEvDataShard::TEvSplitTransferSnapshot& snapshot) const;
     bool IsLockChangeRecordsTransferRunning(ui64 srcTabletId) const;
+    bool IsLockChangeRecordsTransferFinished(ui64 srcTabletId) const;
     void RequestLockChangeRecords(ui64 srcTabletId);
     void Handle(TEvPrivate::TEvLockChangeRecordsPage::TPtr& ev, const TActorContext& ctx);
     void SaveLockChangeRecords(
         NIceDb::TNiceDb& db,
         const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TLockChangeRecord>& records);
-    void SaveLockChangeRecordsPosition(
+    void SaveLockChangeRecordsCursor(
         NIceDb::TNiceDb& db,
         ui64 srcTabletId,
-        const NKikimrTxDataShard::TLockChangeRecordsPosition& next);
+        const std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>& cursor);
     void ApplySplitSnapshot(TEvDataShard::TEvSplitTransferSnapshot::TPtr&& ev, const TActorContext& ctx);
     void RemoveLockChangeRecordsTransfer(NIceDb::TNiceDb& db, ui64 srcTabletId);
     bool LoadLockChangeRecordsTransfers(NIceDb::TNiceDb& db);
@@ -1543,11 +1544,6 @@ class TDataShard
     void Handle(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
     const NKikimrTxDataShard::TKeyRangeToTablet* FindSplitDstKeyRange(ui64 dstTabletId) const;
     void ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
-    std::optional<NKikimrTxDataShard::TEvLockChangeRecords> ReadLockChangeRecordsPage(
-        NTable::TDatabase& db,
-        const TSerializedTableRange& range,
-        const NKikimrTxDataShard::TLockChangeRecordsPosition& from,
-        ui64 maxBytes) const;
 
     void Handle(TEvDataShard::TEvSplitTransferSnapshotAck::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitPartitioningChanged::TPtr& ev, const TActorContext& ctx);
@@ -3808,7 +3804,7 @@ private:
     THashMap<ui64, TSerializedTableRange> SrcTabletToRange;
 
     struct TLockChangeRecordsTransfer {
-        NKikimrTxDataShard::TLockChangeRecordsPosition Position;
+        std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> Cursor = NKikimrTxDataShard::TLockChangeRecordsCursor();
         TEvDataShard::TEvSplitTransferSnapshot::TPtr Snapshot;
     };
 

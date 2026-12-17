@@ -2646,12 +2646,12 @@
             },
             {
                 "ColumnId": 2,
-                "ColumnName": "NextLockId",
+                "ColumnName": "CursorWriteTxId",
                 "ColumnType": "Uint64"
             },
             {
                 "ColumnId": 3,
-                "ColumnName": "NextLockOffset",
+                "ColumnName": "CursorRecordIndex",
                 "ColumnType": "Uint64"
             }
         ],

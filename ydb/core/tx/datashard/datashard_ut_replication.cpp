@@ -1675,11 +1675,11 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             auto& request = ev->Get()->Record;
             clientToDstTabletId[ev->Sender] = request.GetDstTabletId();
             request.SetMaxBytes(1);
-            if (Reboot && !restarted && request.GetFrom().GetLockOffset() == 1) {
+            if (Reboot && !restarted && request.GetCursor().GetRecordIndex() == 1) {
                 restarted = request.GetDstTabletId();
                 RebootTablet(runtime, restarted, sender);
             } else if (restarted && request.GetDstTabletId() == restarted) {
-                UNIT_ASSERT_VALUES_EQUAL(request.GetFrom().GetLockOffset(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(request.GetCursor().GetRecordIndex(), 1u);
                 resumed = true;
             }
         });

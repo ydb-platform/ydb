@@ -162,15 +162,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
         alloc.AddNewChunk(0);
         alloc.AddNewChunk(1);
 
-        // Lock chunk 1 (fully free) to protect it from being used for allocation.
-        alloc.LockedChunkIdx = 1;
+        // With equal free space, chunk 0 is the first allocation candidate.
+        alloc.LockedChunkIdx = 0;
 
-        // Requesting all 4 sectors of a single chunk should come from chunk 0 (unlocked),
-        // leaving chunk 1 fully free and lockable/deallocatable.
-        auto sectors = alloc.Occupy(4);
+        // Allocation must skip chunk 0 and leave it fully free for deallocation.
+        const auto sectors = alloc.Occupy(4);
         UNIT_ASSERT_VALUES_EQUAL(sectors.size(), 4u);
-        for (auto& s : sectors) {
-            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(s.ChunkIdx), 0u);
+        for (const auto& sector : sectors) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(sector.ChunkIdx), 1u);
         }
         UNIT_ASSERT(alloc.DeallocateChunk());
     }

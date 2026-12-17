@@ -36,6 +36,11 @@ namespace NTable {
         ui32 Need() const noexcept { return Need_; }
         ui32 Left() const noexcept { return Left_; }
         TPos Size() const noexcept { return Cells.size(); }
+<<<<<<< HEAD
+=======
+        void SkipBlobPayloads() noexcept { BlobPayloads = EBlobPayloads::Skip; }
+        bool LoadBlobPayloads() const noexcept { return BlobPayloads == EBlobPayloads::Load; }
+>>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
 
         bool operator==(ERowOp rop) const noexcept
         {

@@ -200,11 +200,13 @@ double EstimateLookupCostPerLeftRow(const TKikimrTableMetadata& target, const TK
     double fetched = lookupsPerLeftRow * EstimateRowsPerKeyPrefix(target, lookupPrefixLen, rows, mainTableMeta.Name, typeCtx);
 
     // The read's predicate estimates the rows under the point prefix, seeing the skew of its points and the correlation
-    // of its columns, which the product of the distinct counts of the key columns does not
+    // of its columns, which the product of the distinct counts of the key columns does not. It only raises the estimate:
+    // the join keys are spread over the prefix by their table-wide distinct counts, and a prefix holding few of their
+    // values has more rows per key than that.
     if (pointPrefixSelectivity && pointPrefixLen < lookupPrefixLen && lookupPrefixLen < target.KeyColumnNames.size()) {
         if (const auto perJoinKey = EstimateRowsPerJoinKey(target, pointPrefixLen, lookupPrefixLen, rows * *pointPrefixSelectivity,
                                                            mainTableMeta.Name, typeCtx)) {
-            fetched = *perJoinKey;
+            fetched = std::max(fetched, *perJoinKey);
         }
     }
 

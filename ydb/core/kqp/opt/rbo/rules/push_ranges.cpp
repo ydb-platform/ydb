@@ -17,6 +17,21 @@ namespace {
 using namespace NYql::NNodes;
 using namespace NKikimr;
 
+// The rows under a point prefix are taken from the predicate only when statistics estimate every leaf: IS NULL,
+// parameters and the like get fixed guesses (IS NULL is 1.0), which would overrule the lookup cost's distinct counts
+bool IsEstimatedByStatistics(const TTreeNode& node) {
+    if (node.Operator == ELogicalOperator::Leaf) {
+        return node.Kind == EPredicateKind::Comparison || node.Kind == EPredicateKind::MergedRanges;
+    }
+    return std::all_of(node.Children.begin(), node.Children.end(),
+                       [](const auto& child) { return child && IsEstimatedByStatistics(*child); });
+}
+
+std::shared_ptr<TTreeNode> PointPrefixPredicate(const TKeyRangeMatch& match, size_t len) {
+    auto predicate = PointPrefixConsumed(match, len);
+    return predicate && IsEstimatedByStatistics(*predicate) ? predicate : nullptr;
+}
+
 bool IsValidForRange(const NYql::TExprNode::TPtr& node) {
     TExprBase expr(node);
     if (auto sqlin = expr.Maybe<TCoSqlIn>()) {
@@ -729,7 +744,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             ? MakePointPrefix(match.PointPrefixLen, match.PointRanges, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings)
             : ExtractPointPrefix(match.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings, rboCtx);
         if (prefix) {
-            pointPrefixPredicates.push_back(PointPrefixConsumed(match, match.PointPrefixLen));
+            pointPrefixPredicates.push_back(PointPrefixPredicate(match, match.PointPrefixLen));
             pointPrefixes.push_back(std::move(*prefix));
         }
     };
@@ -1078,7 +1093,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         if (auto prefix = ExtractPointPrefix(chosen.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, chosenKeyColumns,
                                              chosenIndexMeta ? *chosenIndexMeta : mainMeta, settings, rboCtx)) {
             if (costBasedSelection) {
-                const auto selectivities = EstimatePredicateSelectivities({PointPrefixConsumed(winner.Match, chosen.PointPrefixLen)},
+                const auto selectivities = EstimatePredicateSelectivities({PointPrefixPredicate(winner.Match, chosen.PointPrefixLen)},
                                                                           *read, mainMeta.RecordsCount, rboCtx, props);
                 prefix->Selectivity = selectivities.front();
             }

@@ -765,6 +765,23 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->ResponseSz, 1);
         }
 
+        // A bridge must never choose a pile or supply a missing generation for a physical part read.
+        const auto info = env.GetGroupInfo(groupId);
+        for (bool fenced : {true, false}) {
+            const TLogoBlobID part(id, 1);
+            auto ev = std::make_unique<TEvBlobStorage::TEvGet>(part, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+            ev->ReplicationTarget = info->GetOrderNumber(info->GetVDiskInSubgroup(0, id.Hash()));
+            if (fenced) {
+                ev->ForceGroupGeneration = generation;
+            }
+            send(ev.release());
+            const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
+            const auto expected = fenced ? NKikimrProto::OK : NKikimrProto::ERROR;
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, expected, res->Get()->ToString());
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[0].Status, expected);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[0].Id, part);
+        }
+
         // and the generation of such request is a fence which must not be replaced
         {
             const TString data = "data with stale generation";

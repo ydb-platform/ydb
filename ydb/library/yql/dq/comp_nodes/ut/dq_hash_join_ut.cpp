@@ -3458,36 +3458,62 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     }
 
-    Y_UNIT_TEST(TestAnyJoinSpillsPreviouslyEmittedKeys) {
-        TScopedAlloc alloc(__LOCATION__);
-        const auto layout = NPackedTuple::TTupleLayout::Create({
+    struct TAnyJoinTestSource {
+        THolder<NPackedTuple::TTupleLayout> Layout = NPackedTuple::TTupleLayout::Create({
             {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
-        struct TSource {
-            TMKQLDeque<TPackResult> Pages;
-            FetchResult<TPackResult> FetchRow() {
-                if (auto page = GetFrontOrNull(Pages)) {
-                    return One<TPackResult>{std::move(*page)};
-                }
-                return Finish{};
-            }
-        } source;
-        for (ui32 count : {32u, 64u}) {
+        TMKQLDeque<TPackResult> Pages;
+
+        void AddKeys(ui32 count, bool collide = false) {
             TVector<ui64> keys(count);
             std::iota(keys.begin(), keys.end(), 0);
             const ui8* columns[] = {reinterpret_cast<const ui8*>(keys.data())};
             const ui8* valid[] = {nullptr};
-            auto& page = source.Pages.emplace_back();
+            auto& page = Pages.emplace_back();
             page.NTuples = count;
-            page.PackedTuples.resize(count * layout->TotalRowSize);
-            layout->Pack(columns, valid, page.PackedTuples.data(), page.Overflow, 0, count);
-            // Force repeated splits of the same bucket, including hash collisions.
-            for (ui32 i = 0; i < count; ++i) {
-                WriteUnaligned<ui32>(page.PackedTuples.data() + i * layout->TotalRowSize, 0);
+            page.PackedTuples.resize(count * Layout->TotalRowSize);
+            Layout->Pack(columns, valid, page.PackedTuples.data(), page.Overflow, 0, count);
+            if (collide) {
+                for (ui32 i = 0; i < count; ++i) {
+                    WriteUnaligned<ui32>(page.PackedTuples.data() + i * Layout->TotalRowSize, 0);
+                }
             }
         }
+
+        FetchResult<TPackResult> FetchRow() {
+            if (auto page = GetFrontOrNull(Pages)) {
+                return One<TPackResult>{std::move(*page)};
+            }
+            return Finish{};
+        }
+    };
+
+    Y_UNIT_TEST(TestAnyJoinIndexGrowth) {
+        TScopedAlloc alloc(__LOCATION__);
+        TAnyJoinTestSource source;
+        // Cross the old 16,384-key resize (a single 4 MiB allocation), then
+        // look up every key while the last bucket split round is incomplete.
+        constexpr ui32 count = 16385;
+        source.AddKeys(count);
+        source.AddKeys(count);
+        alloc.SetLimit(alloc.GetAllocated() + 1);
+        alloc.Ref().SetIncreaseMemoryLimitCallback([&alloc](ui64 limit, ui64 required) {
+            alloc.SetLimit(std::min<ui64>(required, limit + 1_MB));
+        });
+        NJoinPackedTuples::TAnyJoin<TestStorageSettings> distinct(nullptr, source.Layout.Get());
+        auto first = distinct.FetchRow(source);
+        UNIT_ASSERT_VALUES_EQUAL(GetPayload(first).NTuples, count);
+        UNIT_ASSERT(std::holds_alternative<Finish>(distinct.FetchRow(source)));
+    }
+
+    Y_UNIT_TEST(TestAnyJoinSpillsPreviouslyEmittedKeys) {
+        TScopedAlloc alloc(__LOCATION__);
+        TAnyJoinTestSource source;
+        // Force repeated splits of the same bucket, including hash collisions.
+        source.AddKeys(32, /*collide=*/true);
+        source.AddKeys(64, /*collide=*/true);
         auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
         constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
-        NJoinPackedTuples::TAnyJoin<settings> distinct(spiller, layout.Get());
+        NJoinPackedTuples::TAnyJoin<settings> distinct(spiller, source.Layout.Get());
         TVector<ui64> result;
         alloc.Ref().ForcefullySetMemoryYellowZone(false);
         for (;;) {
@@ -3500,7 +3526,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
                 continue;
             }
             for (auto row : GetPayload(page)) {
-                result.push_back(ReadUnaligned<ui64>(row.PackedData + layout->KeyColumnsOffset));
+                result.push_back(ReadUnaligned<ui64>(row.PackedData + source.Layout->KeyColumnsOffset));
             }
             alloc.Ref().ForcefullySetMemoryYellowZone(true);
         }

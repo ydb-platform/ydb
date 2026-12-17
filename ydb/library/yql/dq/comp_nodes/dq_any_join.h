@@ -3,8 +3,8 @@
 #include <array>
 #include <bit>
 #include <numeric>
+#include <utility>
 
-#include "dq_rh_hash.h"
 #include "hash_join_utils/spilled_storage.h"
 
 namespace NKikimr::NMiniKQL::NJoinPackedTuples {
@@ -16,21 +16,42 @@ class TAnyJoin {
     using TLayout = NPackedTuple::TTupleLayout;
     static constexpr int RadixBits = 3;
 
-    // Positions survive reallocations of the packed key and overflow buffers.
-    struct TPosition {
+    struct TEntry {
+        TEntry* Next;
+        ui32 Hash;
         ui32 Page;
         ui32 Row;
     };
 
-    struct TEqual {
-        const TAnyJoin* Owner;
+    // Linear hashing. Both deques grow in blocks and existing entries stay
+    // in place. Each new bucket splits just one chain of the previous round.
+    struct TIndex {
+        TMKQLDeque<TEntry*> Buckets{nullptr};
+        TMKQLDeque<TEntry> Entries;
 
-        bool operator()(TPosition lhs, TPosition rhs) const {
-            return Owner->Equal(Owner->Key(lhs), Owner->Key(rhs));
+        TEntry*& Bucket(ui32 hash) {
+            const size_t mask = std::bit_ceil(Buckets.size()) - 1;
+            const size_t id = hash & mask;
+            // Until this bucket splits, its parent still holds both chains.
+            return Buckets[id < Buckets.size() ? id : (id & (mask >> 1))];
+        }
+
+        void Add(ui32 hash, ui32 page, ui32 row) {
+            if (Entries.size() == Buckets.size()) {
+                const size_t size = Buckets.size();
+                const size_t parent = size - std::bit_floor(size);
+                Buckets.push_back(nullptr);
+                auto* chain = std::exchange(Buckets[parent], nullptr);
+                while (chain) {
+                    auto* entry = chain;
+                    chain = entry->Next;
+                    entry->Next = std::exchange(Bucket(entry->Hash), entry);
+                }
+            }
+            auto& head = Bucket(hash);
+            head = &Entries.emplace_back(TEntry{head, hash, page, row});
         }
     };
-
-    using TIndex = TDqRobinHoodHashSet<TPosition, TEqual, TMKQLAllocator<char, EMemorySubPool::Temporary>>;
 
     struct TBlob {
         ISpiller::TKey Key;
@@ -143,8 +164,9 @@ class TAnyJoin {
         return {page.PackedTuples.data() + index * layout->TotalRowSize, page.Overflow.data()};
     }
 
-    TSingleTuple Key(TPosition pos) const {
-        return Row(Keys_[pos.Page], pos.Row, KeyLayout_.Get());
+    ui32 PartitionHash(TSingleTuple row) const {
+        // The lower bits of a replayed partition are already fixed.
+        return std::rotr(NPackedTuple::Hash(row.PackedData), Current_ ? Current_->Shift : 0);
     }
 
     bool Equal(TSingleTuple lhs, TSingleTuple rhs) const {
@@ -152,7 +174,8 @@ class TAnyJoin {
     }
 
     static bool PageFull(const TPackResult& page) {
-        return page.AllocatedBytes() + page.NTuples * TIndex::GetCellSize() >= Settings.BucketSizeBytes;
+        constexpr i64 indexBytes = sizeof(TEntry) + sizeof(TEntry*);
+        return page.AllocatedBytes() + page.NTuples * indexBytes >= Settings.BucketSizeBytes;
     }
 
     bool Insert(TSingleTuple row) {
@@ -161,20 +184,20 @@ class TAnyJoin {
             return true;
         }
         if (!Index_) {
-            Index_.emplace(TEqual{this}, 64);
+            Index_.emplace();
+        }
+        const ui32 hash = PartitionHash(row);
+        for (auto* entry = Index_->Bucket(hash); entry; entry = entry->Next) {
+            if (entry->Hash == hash && Equal(Row(Keys_[entry->Page], entry->Row, KeyLayout_.Get()), row)) {
+                return false;
+            }
         }
         if (Keys_.empty() || PageFull(Keys_.back())) {
             Keys_.emplace_back();
         }
-        TPosition pos{static_cast<ui32>(Keys_.size() - 1), static_cast<ui32>(Keys_.back().NTuples)};
-        bool inserted;
-        Index_->InsertWithEqual(pos, NPackedTuple::Hash(row.PackedData), inserted,
-                                [&](TPosition stored, TPosition) { return Equal(Key(stored), row); });
-        if (inserted) {
-            Keys_.back().AppendTuple(row, KeyLayout_.Get());
-            Index_->CheckGrow();
-        }
-        return inserted;
+        Index_->Add(hash, static_cast<ui32>(Keys_.size() - 1), static_cast<ui32>(Keys_.back().NTuples));
+        Keys_.back().AppendTuple(row, KeyLayout_.Get());
+        return true;
     }
 
     void StartSplit() {
@@ -210,15 +233,13 @@ class TAnyJoin {
 
     bool PartitionPage(const TPackResult& page, bool keysOnly, i64& cursor) {
         const auto* layout = keysOnly ? KeyLayout_.Get() : Layout_;
-        const int shift = Current_ ? Current_->Shift : 0;
         while (cursor < page.NTuples) {
             const auto row = Row(page, cursor, layout);
             if (!keysOnly && Split_->Filter.LookupAny(row, [](TSingleTuple) { return true; })) {
                 ++cursor;
                 continue;
             }
-            const ui32 hash = std::rotr(NPackedTuple::Hash(row.PackedData), shift);
-            auto& bucket = Split_->Buckets[hash & (Split_->Buckets.size() - 1)];
+            auto& bucket = Split_->Buckets[PartitionHash(row) & (Split_->Buckets.size() - 1)];
             if (bucket.KeysOnly != keysOnly) {
                 Flush(bucket);
                 bucket.KeysOnly = keysOnly;

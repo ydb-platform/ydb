@@ -1017,7 +1017,7 @@ void TReadSessionActor::Handle(V1::TEvPQProxy::TEvAuthResultOk::TPtr& ev, const 
                 const auto& [name, topic] = entry;
                 if (auto error = NPQ::GetWriteModeError(topic.WriteMode)) {
                     YDB_LOG_INFO_CTX(ctx, "Skipping topic with restricted write mode",
-                        {PQ_LOG_PREFIX},
+                        {"PQLOGPREFIX", PQ_LOG_PREFIX},
                         {"topic", topic.TopicNameConverter->GetPrimaryPath()},
                         {"reason", error->Reason});
                     if (!firstWriteModeError) {

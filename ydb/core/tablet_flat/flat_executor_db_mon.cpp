@@ -750,7 +750,8 @@ public:
         if (ready == NTable::EReady::Page) {
             // Storage adds one row for truncation checks. This viewer needs no lookahead.
             const auto remaining = limit - Scan.RenderedRows.size();
-            if (!exact && remaining > 1 && !cgi.Has("DisableOffsetScanPrecharge")) {
+            // Speculative pages count against the same hard limit as required reads.
+            if (!exact && remaining > 1 && !Self->Memory->Profile->GetTxMemoryLimit() && !cgi.Has("DisableOffsetScanPrecharge")) {
                 if (Scan.LastSeenKey) {
                     start = MakeRawKey(*table, Scan.LastSeenKey->GetCells());
                     (reverse ? range.MaxKey : range.MinKey) = start;
@@ -759,10 +760,8 @@ public:
                 if (exclusive || Scan.LastSeenKey) {
                     flags |= NTable::EHint::ExclusiveStart;
                 }
-                // Speculative secondary reads may pin overwritten values against a hard limit.
-                const bool groups = !Scan.RenderedRows.empty() && !Self->Memory->Profile->GetTxMemoryLimit();
-                const auto tags = groups ? NTable::TTagsRef(columns) : NTable::TTagsRef{};
-                txc.DB.Precharge(tableId, range.MinKey, range.MaxKey, tags, flags,
+                // Only the iterator knows which secondary groups survive newer writes.
+                txc.DB.Precharge(tableId, range.MinKey, range.MaxKey, {}, flags,
                     remaining - 1, PrechargeBytes,
                     reverse ? NTable::EDirection::Reverse : NTable::EDirection::Forward);
             }

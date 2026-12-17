@@ -852,6 +852,18 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         AssertRenderedWindow(env.Request("Key=0&Lookup=Exact"), 0, 1);
     }
 
+    Y_UNIT_TEST(PrevFromMemtableUnderMemoryLimit)
+    {
+        TDbMonEnv env;
+        env.SetIndex(false);
+        env.AddRowsAndCompact(8, 400 * 1024);
+        env.SendSync(TDbMonRowsModel::MakeRows(11, 1025));
+        const auto before = RowKey(env.Request("Key=10&MaxRows=1"));
+        env.SetSharedCacheLimit(0);
+        env.LimitMemory(768 * 1024);
+        AssertRenderedWindow(env.Request("MaxRows=2&Before=" + before), 8, 2);
+    }
+
     Y_UNIT_TEST(ColdTwoRowWindow)
     {
         for (bool btree : {true, false}) {
@@ -1029,7 +1041,10 @@ Y_UNIT_TEST_SUITE(TabletMon) {
                     UNIT_ASSERT_VALUES_EQUAL(GetOffsetScanDataSteps(page->Html), 100);
                     UNIT_ASSERT(page->TxPageCacheMisses > 0);
                 }
-                UNIT_ASSERT_C(withPrecharge.TxPostponed > 0 && withPrecharge.TxPostponed < withoutPrecharge.TxPostponed,
+                // All keys fit on one main page for separate values. Only demand reads should fault there.
+                UNIT_ASSERT(withPrecharge.TxPostponed > 0);
+                UNIT_ASSERT_C(separate ? withPrecharge.TxPostponed == withoutPrecharge.TxPostponed
+                                       : withPrecharge.TxPostponed < withoutPrecharge.TxPostponed,
                     "secondary " << separate << ", reverse " << reverse << ", retries with " << withPrecharge.TxPostponed
                     << ", without " << withoutPrecharge.TxPostponed);
             }

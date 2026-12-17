@@ -215,6 +215,8 @@ public:
         cFunc(EvUpdateDriveStatus, UpdateDriveStatus);
         cFunc(TEvents::TSystem::Wakeup, Connect);
         hFunc(TEvNodeWardenQueryStorageConfig, Handle);
+        // The controller unsubscribes on shutdown, but this mock keeps no storage config subscribers.
+        IgnoreFunc(TEvents::TEvUnsubscribe);
         IgnoreFunc(NStorage::TEvNodeWardenUpdateCache);
         IgnoreFunc(NStorage::TEvNodeWardenQueryCache);
         IgnoreFunc(NStorage::TEvNodeWardenUnsubscribeFromCache);

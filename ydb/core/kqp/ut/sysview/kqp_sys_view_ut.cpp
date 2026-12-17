@@ -23,6 +23,12 @@
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
+#include <ydb/core/formats/factory.h>
+#include <ydb/public/api/grpc/draft/ydb_clickhouse_internal_v1.grpc.pb.h>
+
+#include <grpcpp/client_context.h>
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
 namespace NKikimr {
 namespace NKqp {
 
@@ -1930,6 +1936,108 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT(second->Get()->Finished);
         UNIT_ASSERT_VALUES_EQUAL(second->Get()->Rows.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pageSizes, (TVector<ui64>{100, 200}));
+    }
+
+    // The test server registers no block formats; ReadColumns only needs row and byte accounting.
+    class TByteCountingBlockBuilder : public IBlockBuilder {
+    public:
+        bool Start(const std::vector<std::pair<TString, NScheme::TTypeInfo>>&, ui64, ui64, TString&) override {
+            Buffer.clear();
+            return true;
+        }
+
+        void AddRow(const TDbTupleRef&, const TDbTupleRef& value) override {
+            for (size_t index = 0; index < value.ColumnCount; ++index) {
+                Buffer.append(value.Columns[index].AsBuf());
+                Buffer.append('\n');
+            }
+        }
+
+        TString Finish() override {
+            return Buffer;
+        }
+
+        size_t Bytes() const override {
+            return Buffer.size();
+        }
+
+    private:
+        std::unique_ptr<IBlockBuilder> Clone() const override {
+            return std::make_unique<TByteCountingBlockBuilder>();
+        }
+
+        TString Buffer;
+    };
+
+    Y_UNIT_TEST(CompileCacheReadColumnsScanPages) {
+        // ClickhouseInternal.Scan acknowledges with its byte budget instead of zero
+        // credit, so the scanner keeps fetching pages until the view is exhausted.
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
+        auto* formats = const_cast<TFormatFactory*>(runtime.GetAppData().FormatFactory);
+        UNIT_ASSERT(formats);
+        formats->RegisterBlockBuilder(std::make_unique<TByteCountingBlockBuilder>(), "clickhouse_native");
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] {
+            return client.CreateSession().GetValueSync();
+        });
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+
+        const TString probe = "read_columns_probe";
+        const TString padding(512, 'x');
+        const ui32 queries = 16;
+        for (ui32 i = 0; i < queries; ++i) {
+            auto populated = kikimr.RunCall([&] {
+                return session.GetSession().ExecuteDataQuery(
+                    TStringBuilder() << "SELECT " << i << " AS " << probe << " /*" << padding << "*/",
+                    TTxControl::BeginTx().CommitTx(), TExecDataQuerySettings().KeepInQueryCache(true)).GetValueSync();
+            });
+            UNIT_ASSERT_C(populated.IsSuccess(), populated.GetIssues().ToString());
+        }
+
+        const ui64 maxBytes = 4000;
+        TVector<ui64> pageBudgets;
+        const auto requestObserver = runtime.AddObserver<TEvKqp::TEvListQueryCacheQueriesRequest>(
+            [&](TEvKqp::TEvListQueryCacheQueriesRequest::TPtr& ev) {
+                pageBudgets.push_back(ev->Get()->Record.GetFreeSpace());
+            });
+        ui32 listedProbes = 0;
+        const auto responseObserver = runtime.AddObserver<TEvKqp::TEvListQueryCacheQueriesResponse>(
+            [&](TEvKqp::TEvListQueryCacheQueriesResponse::TPtr& ev) {
+                for (const auto& entry : ev->Get()->Record.GetCacheCacheQueries()) {
+                    listedProbes += entry.GetQuery().find(probe) != TString::npos;
+                }
+            });
+
+        Ydb::ClickhouseInternal::ScanRequest request;
+        request.set_table("/Root/.sys/compile_cache_queries");
+        request.add_columns("NodeId");
+        request.add_columns("QueryId");
+        request.set_max_bytes(maxBytes);
+        const auto response = kikimr.RunCall([&] {
+            auto channel = grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials());
+            auto stub = Ydb::ClickhouseInternal::V1::ClickhouseInternalService::NewStub(channel);
+            grpc::ClientContext context;
+            context.AddMetadata("x-ydb-database", "/Root");
+            Ydb::ClickhouseInternal::ScanResponse response;
+            const auto status = stub->Scan(&context, request, &response);
+            UNIT_ASSERT_C(status.ok(), status.error_message());
+            return response;
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS,
+            response.operation().DebugString());
+        Ydb::ClickhouseInternal::ScanResult scan;
+        UNIT_ASSERT(response.operation().result().UnpackTo(&scan));
+        UNIT_ASSERT_C(scan.eos(), scan.DebugString());
+        UNIT_ASSERT(!scan.blocks().empty());
+
+        // Every cached probe reached the RPC across several pages, each bounded by the budget.
+        UNIT_ASSERT_VALUES_EQUAL(listedProbes, queries);
+        UNIT_ASSERT_C(pageBudgets.size() >= 2, pageBudgets.size());
+        for (ui64 budget : pageBudgets) {
+            UNIT_ASSERT_C(budget > 0 && budget <= maxBytes, budget);
+        }
     }
 
     Y_UNIT_TEST(CompileCacheTruncatedTextPreservesUtf8) {

@@ -11813,6 +11813,126 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         check(node["Tablets"]["Dummy"]["Tablets"]);
     }
 
+    enum class EMonWaitEnd {
+        Stop,
+        Poison,
+        Shutdown,
+        Result,
+    };
+
+    template <class TResult>
+    void CheckMonWaitInterruption(const TString& page, EMonWaitEnd end) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        // InitMigration requires a non-root Hive. An unconfigured Hive returns an error result.
+        const ui64 hiveTablet = MakeDefaultHiveID() + (page == "InitMigration" ? 1 : 0);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto admin = runtime.AllocateEdgeActor();
+        ui64 tablet = 0;
+        if (page == "MoveTablet" || page == "StopTablet" || page == "ResumeTablet") {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(MakeTabletID(false, 1), 0,
+                TTabletTypes::Dummy, BINDED_CHANNELS);
+            tablet = SendCreateTestTablet(runtime, hiveTablet, MakeTabletID(false, 1), std::move(request), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+        }
+        TBlockEvents<TResult> result(runtime);
+        // Keep responses blocked: edge events may be observed again while the runtime waits.
+        TBlockEvents<NMon::TEvRemoteJsonInfoRes> jsonResponses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == client;
+        });
+        TBlockEvents<NMon::TEvRemoteBinaryInfoRes> httpResponses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == client;
+        });
+        runtime.SendToPipe(hiveTablet, client, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=" << page << "&wait=1&tablet=" << tablet
+                << "&node=" << runtime.GetNodeId(0), HTTP_METHOD_POST), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("command result held before reaching monitoring waiter", [&] { return !result.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
+        const auto waiter = result.front()->GetRecipientRewrite();
+        UNIT_ASSERT(runtime.FindActor(waiter));
+        NJson::TJsonValue expected;
+        if constexpr (std::is_same_v<TResult, TEvHive::TEvDrainNodeResult>) {
+            expected["status"] = NKikimrProto::EReplyStatus_Name(result.front()->Get()->Record.GetStatus());
+            expected["movements"] = result.front()->Get()->Record.GetMovements();
+        } else if constexpr (std::is_same_v<TResult, NHive::TEvPrivate::TEvRestartComplete>) {
+            expected["status"] = result.front()->Get()->Status;
+        } else {
+            TString serialized;
+            if constexpr (std::is_same_v<TResult, TEvHive::TEvStopTabletResult>
+                || std::is_same_v<TResult, TEvHive::TEvResumeTabletResult>) {
+                serialized = TStringBuilder() << result.front()->Get()->Record.AsJSON();
+            } else {
+                NProtobufJson::TProto2JsonConfig config;
+                config.SetEnumMode(NProtobufJson::TProto2JsonConfig::EnumName);
+                NProtobufJson::Proto2Json(result.front()->Get()->Record, serialized, config);
+            }
+            UNIT_ASSERT(NJson::ReadJsonTree(serialized, &expected));
+        }
+        if (end == EMonWaitEnd::Result) {
+            result.Unblock();
+        } else if (end == EMonWaitEnd::Poison) {
+            runtime.Send(new IEventHandle(waiter, admin, new TEvents::TEvPoisonPill()), 0, true);
+        } else if (end == EMonWaitEnd::Shutdown) {
+            // Result sender is Hive; its poison handler invokes THive::Cleanup.
+            runtime.Send(new IEventHandle(result.front()->Sender, admin, new TEvents::TEvPoisonPill()), 0, true);
+        } else {
+            runtime.SendToPipe(hiveTablet, admin, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=Subactors&stop=" << waiter.LocalId(), HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+            runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(admin);
+        }
+        NJson::TJsonValue json;
+        if (end == EMonWaitEnd::Result) {
+            runtime.WaitFor("normal monitoring response", [&] { return !jsonResponses.empty(); });
+            const auto& response = jsonResponses.front()->Get()->Json;
+            UNIT_ASSERT(NJson::ReadJsonTree(response, &json));
+            UNIT_ASSERT_C(json == expected, response);
+            // A stop after completion must not send another response.
+            runtime.SendToPipe(hiveTablet, admin, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=Subactors&stop=" << waiter.LocalId(), HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+            runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(admin);
+        } else {
+            runtime.WaitFor("interrupted monitoring response", [&] { return !httpResponses.empty(); });
+            const auto& http = httpResponses.front()->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 503 Service Unavailable\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json\r\n");
+            UNIT_ASSERT(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &json));
+            UNIT_ASSERT_VALUES_EQUAL(json["status"].GetStringSafe(), "ERROR");
+            UNIT_ASSERT_VALUES_EQUAL(json["error"].GetStringSafe(),
+                "Waiting for command result was interrupted. The command may still be running.");
+            // Deliver the original result after interruption. The waiter must already be gone.
+            UNIT_ASSERT(!runtime.FindActor(waiter));
+            bool lateResult = false;
+            auto lateObserver = runtime.AddObserver<TResult>([&](const auto& ev) {
+                if (ev->GetRecipientRewrite() == waiter) {
+                    lateResult = true;
+                }
+            });
+            result.Stop().Unblock();
+            runtime.WaitFor("late command result delivered", [&] { return lateResult; });
+        }
+        UNIT_ASSERT(!runtime.FindActor(waiter));
+        UNIT_ASSERT_VALUES_EQUAL(jsonResponses.size() + httpResponses.size(), 1);
+    }
+
+#define MON_WAIT_TEST(name, result) \
+    Y_UNIT_TEST(TestMonWait##name) { \
+        for (auto end : {EMonWaitEnd::Stop, EMonWaitEnd::Poison, EMonWaitEnd::Shutdown, EMonWaitEnd::Result}) { \
+            CheckMonWaitInterruption<result>(#name, end); \
+        } \
+    }
+
+    MON_WAIT_TEST(DrainNode, TEvHive::TEvDrainNodeResult)
+    MON_WAIT_TEST(InitMigration, TEvHive::TEvInitMigrationReply)
+    MON_WAIT_TEST(QueryMigration, TEvHive::TEvQueryMigrationReply)
+    MON_WAIT_TEST(MoveTablet, NHive::TEvPrivate::TEvRestartComplete)
+    MON_WAIT_TEST(StopTablet, TEvHive::TEvStopTabletResult)
+    MON_WAIT_TEST(ResumeTablet, TEvHive::TEvResumeTabletResult)
+#undef MON_WAIT_TEST
+
     Y_UNIT_TEST(TestMonResumeTabletTxType) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

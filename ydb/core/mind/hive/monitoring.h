@@ -39,6 +39,7 @@ struct THttpStatus {
     static const inline TString OK = "200 Ok";
     static const inline TString CONFLICT = "409 Conflict";
     static const inline TString BAD_REQUEST = "400 Bad Request";
+    static const inline TString SERVICE_UNAVAILABLE = "503 Service Unavailable";
     static const inline TString NOT_FOUND = "404 Not Found";
 };
 

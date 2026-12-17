@@ -4232,6 +4232,12 @@ public:
     }
 };
 
+// These actors only wait for a command result; stopping them does not cancel the command.
+static NMon::TEvRemoteBinaryInfoRes* MakeInterruptedMonWaitResponse() {
+    return MakeRawHttpEvent(THttpStatus::SERVICE_UNAVAILABLE,
+        R"({"status":"ERROR","error":"Waiting for command result was interrupted. The command may still be running."})");
+}
+
 class TDrainNodeWaitActor : public TActor<TDrainNodeWaitActor>, public ISubActor {
 public:
     TActorId Source;
@@ -4253,6 +4259,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4269,7 +4276,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvDrainNodeResult, Handle);
         }
     }
@@ -4780,6 +4787,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4798,7 +4806,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvInitMigrationReply, Handle);
         }
     }
@@ -4891,6 +4899,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4909,7 +4918,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvQueryMigrationReply, Handle);
         }
     }
@@ -4964,6 +4973,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -4980,7 +4990,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvPrivate::TEvRestartComplete, Handle);
         }
     }
@@ -5069,6 +5079,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -5083,7 +5094,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvStopTabletResult, Handle);
         }
     }
@@ -5223,6 +5234,7 @@ public:
     }
 
     void Cleanup() override {
+        Send(Source, MakeInterruptedMonWaitResponse());
         PassAway();
     }
 
@@ -5237,7 +5249,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
+            cFunc(TEvents::TSystem::PoisonPill, Cleanup);
             hFunc(TEvHive::TEvResumeTabletResult, Handle);
         }
     }

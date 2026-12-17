@@ -117,12 +117,25 @@ public:
             return result;
         }
 
+<<<<<<< HEAD
+=======
+        NSchemeShard::TPath parentPath = NSchemeShard::TPath::Resolve(parentPathStr, context.SS);
+        if (tableIndexCreation.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !context.SS->EnableHnswIndex) {
+            const bool copyingReadyIndexToBackup = internal && parentPath.IsResolved() && parentPath.IsBackupTable()
+                && tableIndexCreation.GetState() == NKikimrSchemeOp::EIndexStateReady;
+            if (!copyingReadyIndexToBackup) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "HNSW index support is disabled (EnableHnswIndex)");
+                return result;
+            }
+        }
+
+>>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
         if (!tableIndexCreation.HasName()) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, "Name is not present in CreateTableIndex");
             return result;
         }
 
-        NSchemeShard::TPath parentPath = NSchemeShard::TPath::Resolve(parentPathStr, context.SS);
         {
             NSchemeShard::TPath::TChecker checks = parentPath.Check();
             checks

@@ -1561,6 +1561,37 @@ Y_UNIT_TEST_SUITE(ConsoleDatabaseReadOnly) {
         requests.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
     }
+
+    Y_UNIT_TEST(ReadOnlyNavigationRejectsChangedDomainKey) {
+        TEnv env;
+        const auto path = NKikimr::SplitPath(Database);
+        TBlockEvents<TNavigateResult> replies(env.Runtime, [&](const auto& ev) {
+            const auto& navigation = *ev->Get()->Request;
+            return navigation.DatabaseName == Database && navigation.ResultSet.size() == 1
+                && navigation.ResultSet.front().Path == path && navigation.ResultSet.front().SyncVersion;
+        });
+
+        const auto operation = env.SetDataReadOnly(true);
+        UNIT_ASSERT(!operation.id().empty());
+        UNIT_ASSERT(!operation.ready());
+        env.Runtime.WaitFor("read-only navigation reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        auto& navigation = *replies.front()->Get()->Request;
+        UNIT_ASSERT_VALUES_EQUAL(navigation.ErrorCount, 0);
+        auto& entry = navigation.ResultSet.front();
+        UNIT_ASSERT(entry.DomainInfo);
+
+        // Keep the requested path and SchemeShard, but return a different database incarnation.
+        const auto& original = *entry.DomainInfo;
+        const TPathId replacementKey(original.DomainKey.OwnerId, original.DomainKey.LocalPathId + 1);
+        auto replacement = MakeIntrusive<NSchemeCache::TDomainInfo>(replacementKey, replacementKey);
+        replacement->Params = original.Params;
+        entry.DomainInfo = std::move(replacement);
+        replies.Stop().Unblock();
+
+        const auto result = env.Wait(operation.id());
+        UNIT_ASSERT_VALUES_EQUAL(result.status(), TStatus::ABORTED);
+        UNIT_ASSERT_VALUES_EQUAL(env.FreezeRequests, 0);
+    }
 }
 
 } // namespace NKikimr::NConsole

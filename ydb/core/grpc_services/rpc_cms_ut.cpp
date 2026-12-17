@@ -10,6 +10,7 @@
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/testlib/tenant_runtime.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -24,6 +25,7 @@
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
+#include <google/protobuf/unknown_field_set.h>
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
 
@@ -470,6 +472,10 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         denied.set_id(requestedId);
         denied.set_ready(true);
         denied.set_status(Ydb::StatusIds::UNAUTHORIZED);
+        TOperation evicted;
+        evicted.set_id(requestedId);
+        evicted.set_ready(true);
+        evicted.set_status(Ydb::StatusIds::NOT_FOUND);
         const TString userToken = NACLib::TUserToken("read-only-user", {}).SerializeAsString();
         auto checkPoll = [&](const TString& credentials, const TOperation& expected) {
             auto future = env.StartGet(requestedId, credentials);
@@ -491,6 +497,7 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         };
         checkPoll(token, pending);
         checkPoll(token, completed);
+        checkPoll(token, evicted);
         checkPoll(userToken, denied);
         checkPoll(TString(), denied);
         UNIT_ASSERT(subscriptions.empty());
@@ -590,6 +597,33 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
                 UNIT_ASSERT_VALUES_EQUAL(operation.issues(0).message(), issue);
             }
         }
+    }
+
+    Y_UNIT_TEST(AlterDatabaseForwardsUnknownFieldsToConsole) {
+        TCmsRpcEnv env;
+        TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
+        Ydb::Cms::AlterDatabaseRequest request;
+        request.set_data_read_only(true);
+        request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
+        request.GetReflection()->MutableUnknownFields(&request)->AddVarint(100, 1);
+        auto future = StartAlterRpc(env.Runtime, std::move(request));
+        env.Runtime.WaitFor("AlterDatabase request with unknown fields", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
+
+        const auto& forwarded = alterations.front()->Get()->Record.GetRequest();
+        const auto& unknown = forwarded.GetReflection()->GetUnknownFields(forwarded);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.field_count(), 1);
+        const auto& field = unknown.field(0);
+        UNIT_ASSERT_VALUES_EQUAL(field.number(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(field.type(), google::protobuf::UnknownField::TYPE_VARINT);
+        UNIT_ASSERT_VALUES_EQUAL(field.varint(), 1);
+
+        TOperation rejected;
+        rejected.set_ready(true);
+        rejected.set_status(Ydb::StatusIds::BAD_REQUEST);
+        env.Reply<TEvConsole::TEvAlterTenantResponse>(alterations.front(), rejected);
+        alterations.pop_front();
+        UNIT_ASSERT_VALUES_EQUAL(env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation().status(),
+            Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(RemoveDatabaseForwardsReadOnlyRejections) {
@@ -764,19 +798,35 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly) {
         const auto freeze = env.SetDataReadOnly(true, TOperationParams::SYNC);
         UNIT_ASSERT_VALUES_EQUAL(freeze.status(), Ydb::StatusIds::SUCCESS);
 
-        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreezeResult>([&](auto& ev) {
-            auto& result = ev->Get()->Record;
-            if (result.GetTabletId() == shards.front()
-                && result.GetStage() == NKikimrTxDataShard::TDatabaseFreezeState::OPEN
-                && result.GetReady() && result.GetStatus() == Ydb::StatusIds::SUCCESS)
+        // The first partition owns key 1. Reject OPEN there before it can change the fence.
+        const auto blockedShard = shards.front();
+        const auto shardActor = ResolveTablet(env.Runtime, blockedShard);
+        UNIT_ASSERT(shardActor);
+        ui64 rejectedEpoch = 0;
+        auto failure = env.Runtime.AddObserver<TEvDataShard::TEvDatabaseFreeze>([&](auto& ev) {
+            const auto& request = ev->Get()->Record;
+            if (ev->GetRecipientRewrite() != shardActor
+                || request.GetStage() != NKikimrTxDataShard::TDatabaseFreezeState::OPEN
+                || (rejectedEpoch && request.GetEpoch() != rejectedEpoch))
             {
-                result.SetStatus(Ydb::StatusIds::UNAVAILABLE);
-                result.SetIssue("Injected read-write failure");
+                return;
             }
+            rejectedEpoch = request.GetEpoch();
+            auto reply = MakeHolder<TEvDataShard::TEvDatabaseFreezeResult>();
+            reply->Record.SetTabletId(blockedShard);
+            reply->Record.SetEpoch(rejectedEpoch);
+            reply->Record.SetStage(request.GetStage());
+            reply->Record.SetReady(true);
+            reply->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+            reply->Record.SetIssue("Injected failure before applying OPEN");
+            const auto nodeIndex = ev->Sender.NodeId() - env.Runtime.GetFirstNodeId();
+            env.Runtime.Send(new IEventHandle(ev->Sender, shardActor, reply.Release(), 0, ev->Cookie), nodeIndex, true);
+            ev.Reset();
         });
         const auto failed = env.SetDataReadOnly(false, TOperationParams::SYNC);
         UNIT_ASSERT_VALUES_EQUAL(failed.status(), Ydb::StatusIds::UNAVAILABLE);
-        failure.Remove();
+        UNIT_ASSERT(rejectedEpoch);
+        UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
         const auto thaw = env.SetDataReadOnly(false, TOperationParams::SYNC);
         UNIT_ASSERT_VALUES_EQUAL(thaw.status(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(thaw.id() != failed.id());

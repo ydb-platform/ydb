@@ -6,7 +6,6 @@
 #include <yql/essentials/public/udf/udf_value.h>
 
 #include <util/generic/array_ref.h>
-#include <util/generic/scope.h>
 #include <util/system/compiler.h>
 #include <util/system/types.h>
 
@@ -133,13 +132,18 @@ public:
         KeyLayout.Destroy(record);
     }
 
-    [[nodiscard]] auto PackForInsert(TArrayRef<NUdf::TUnboxedValue> values, void* record) const {
+    template <typename TInsert>
+    void PackAndInsert(TArrayRef<NUdf::TUnboxedValue> values, void* record, TInsert&& insert) const {
         Clear(record);
-        TDeferredOnceFunction rollback([this, record]() noexcept { Destroy(record); });
-        const auto keyCount = KeyLayout.GetItems().size();
-        KeyLayout.PackMove(values.first(keyCount), record);
-        StateLayout.PackMove(values.subspan(keyCount), static_cast<char*>(record) + StateOffset);
-        return rollback;
+        try {
+            const auto keyCount = KeyLayout.GetItems().size();
+            KeyLayout.PackMove(values.first(keyCount), record);
+            StateLayout.PackMove(values.subspan(keyCount), static_cast<char*>(record) + StateOffset);
+            insert();
+        } catch (...) {
+            Destroy(record);
+            throw;
+        }
     }
 
     std::optional<size_t> GetStaticMemorySize() const {

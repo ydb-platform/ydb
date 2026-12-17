@@ -161,10 +161,13 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackWithRefs(
     TArrayRef<const NUdf::TUnboxedValuePod> values, void* storage,
     TArrayRef<const TDqHashCombineString> strings) const
 {
-    // The copied values have not acquired references yet
-    TDeferredOnceFunction rollback([&]() noexcept { Clear(storage); });
-    PackBorrowed(values, storage, strings);
-    std::move(rollback).Drop();
+    try {
+        PackBorrowed(values, storage, strings);
+    } catch (...) {
+        // The copied values have not acquired references yet
+        Clear(storage);
+        throw;
+    }
     if (StringCount) {
         AcquireReferences(storage);
     } else {

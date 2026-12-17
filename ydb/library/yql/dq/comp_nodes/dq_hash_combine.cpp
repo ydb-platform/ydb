@@ -210,17 +210,18 @@ struct TSegmentedArena
 template <typename TGetValue>
 void FillWithRefs(TUnboxedValuePod* values, size_t count, TGetValue&& getValue) {
     size_t filled = 0;
-    TDeferredOnceFunction rollback([&]() noexcept {
+    try {
+        for (; filled < count; ++filled) {
+            const auto value = getValue(filled);
+            value.Ref();
+            values[filled] = value;
+        }
+    } catch (...) {
         for (size_t i = 0; i < filled; ++i) {
             values[i].UnRef();
         }
-    });
-    for (; filled < count; ++filled) {
-        const auto value = getValue(filled);
-        value.Ref();
-        values[filled] = value;
+        throw;
     }
-    std::move(rollback).Drop();
 }
 
 std::optional<size_t> EstimateUvPackSize(const TArrayRef<const TUnboxedValuePod> items, const TArrayRef<TType* const> types) {
@@ -1045,11 +1046,11 @@ protected:
 
                 const ui64 hash = Hasher(reinterpret_cast<TUnboxedValuePod*>(logicalTuple.data()));
                 Store->Alloc(0, [&](char* record) {
-                    auto rollback = RecordLayout.PackForInsert(keyAndStateArr, record);
-                    bool isNew = false;
-                    Map->Insert(record, GlobalHashToRhItemHash(hash), isNew);
-                    MKQL_ENSURE(isNew, "Every key in the spilled state must be unique");
-                    std::move(rollback).Drop();
+                    RecordLayout.PackAndInsert(keyAndStateArr, record, [&] {
+                        bool isNew = false;
+                        Map->Insert(record, GlobalHashToRhItemHash(hash), isNew);
+                        MKQL_ENSURE(isNew, "Every key in the spilled state must be unique");
+                    });
                 });
             }
         }
@@ -2348,9 +2349,19 @@ public:
                 break;
             }
 
-            TDeferredOnceFunction rollback([&]() noexcept { RecordLayout.Destroy(tuple); });
-            FinalizeRecord(tuple, OutputBufferPointers.data(), false);
+            try {
+                FinalizeRecord(tuple, OutputBufferPointers.data(), false);
+            } catch (...) {
+                RecordLayout.Destroy(tuple);
+                throw;
+            }
 
+            // FinalizeRecord moves out all owned values except native string keys
+            Y_DEFER {
+                if constexpr (NativeStrings) {
+                    RecordLayout.GetKeyLayout().Destroy(tuple);
+                }
+            };
             for (size_t i = 0; i < OutputColumns; ++i) {
                 if constexpr (NativeStrings) {
                     if (const auto key = NativeOutputKeys[i]) {
@@ -2360,12 +2371,6 @@ public:
                 }
                 blockBuilders[i]->Add(OutputItemConverters[i]->MakeItem(OutputBuffer[i]));
                 OutputBuffer[i] = TUnboxedValuePod();
-            }
-            std::move(rollback).Drop();
-
-            // FinalizeRecord moves out all owned values except native string keys
-            if constexpr (NativeStrings) {
-                RecordLayout.GetKeyLayout().Destroy(tuple);
             }
 
             ++currentBlockSize;

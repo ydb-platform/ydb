@@ -272,7 +272,7 @@ Y_UNIT_TEST_SUITE(TDqHashCombineLayoutTest) {
         UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
 
         std::vector<TUnboxedValue> values(4, owner);
-        UNIT_ASSERT_EXCEPTION((void)layout.PackForInsert(values, storage.Data()), TMemoryLimitExceededException);
+        UNIT_ASSERT_EXCEPTION(layout.PackAndInsert(values, storage.Data(), [] {}), TMemoryLimitExceededException);
         UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 2);
         UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
         UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 1).HasValue());
@@ -281,18 +281,19 @@ Y_UNIT_TEST_SUITE(TDqHashCombineLayoutTest) {
         UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
     }
 
-    Y_UNIT_TEST(DiscardRestoredRecordBeforeInsert) {
+    Y_UNIT_TEST(DiscardRestoredRecordOnInsertFailure) {
         TLayoutTestEnv env;
         std::vector<TType*> types = {env.Data<char*>()};
         TDqHashCombineLayout layout(types, types, {true});
         TStorage storage(layout.GetRecordSize());
         const TUnboxedValue owner = MakeString("a long string used for both key and state");
         std::vector<TUnboxedValue> values(2, owner);
-        {
-            auto rollback = layout.PackForInsert(values, storage.Data());
+        auto insert = [&] {
             UNIT_ASSERT(layout.GetKeyLayout().GetString(storage.Data(), 0).IsExternal());
             UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
-        }
+            throw std::runtime_error("insert failure");
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(layout.PackAndInsert(values, storage.Data(), insert), std::runtime_error, "insert failure");
         UNIT_ASSERT(!layout.GetKeyLayout().GetString(storage.Data(), 0).HasValue());
         UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
     }

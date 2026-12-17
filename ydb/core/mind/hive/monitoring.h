@@ -18,6 +18,17 @@ protected:
 
 TCgiParameters GetParams(const NMon::TEvRemoteHttpInfo* ev);
 
+struct TMonDestroyTarget {
+    // A nonzero TabletId selects a tablet; zero selects the owner pair.
+    ui64 TabletId = 0;
+    ui64 Owner = 0;
+    ui64 OwnerIdx = 0;
+};
+
+// Validate the merged request once; dispatch must use the returned target.
+TMaybe<TMonDestroyTarget> ValidateMonDestroyRequest(HTTP_METHOD method, bool enabled,
+    const TCgiParameters& params, TString& error);
+
 // user SID from the request's auth token; empty when the request carries no token
 TString GetMonUser(const NMon::TEvRemoteHttpInfo* ev);
 

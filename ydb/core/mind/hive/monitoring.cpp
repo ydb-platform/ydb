@@ -7061,29 +7061,52 @@ public:
     void Complete(const TActorContext&) override {}
 };
 
-bool THive::IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx) {
-    NMon::TEvRemoteHttpInfo* httpInfo = ev->Get();
-    if (httpInfo->GetMethod() != HTTP_METHOD_POST) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
-        return false;
+TMaybe<TMonDestroyTarget> ValidateMonDestroyRequest(HTTP_METHOD method, bool enabled,
+        const TCgiParameters& params, TString& error) {
+    if (method != HTTP_METHOD_POST) {
+        error = "Must use POST request";
+        return Nothing();
     }
-    if (!GetEnableDestroyOperations()) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, "{\"error\":\"destroy operations are disabled\"}"));
-        return false;
+    if (!enabled) {
+        error = "destroy operations are disabled";
+        return Nothing();
     }
-    TCgiParameters cgi(httpInfo->Cgi());
+    for (const auto* name : {"page", "tablet", "owner", "owner_idx", "key"}) {
+        if (params.count(name) > 1) {
+            error = "duplicate operation parameters";
+            return Nothing();
+        }
+    }
+
+    const bool reset = params.Get("page") == "ResetTablet";
+    const bool byTablet = !params.Get("tablet").empty();
+    const bool byOwner = !params.Get("owner").empty() || !params.Get("owner_idx").empty();
+    TMonDestroyTarget target;
+    const bool knownOperation = reset || params.Get("page") == "DeleteTablet";
+    const bool invalidTarget = byTablet == byOwner || (reset && !byTablet);
+    if (!knownOperation || invalidTarget) {
+        error = "specify tablet or (owner, owner_idx); ResetTablet requires tablet";
+        return Nothing();
+    }
+    if (byTablet) {
+        if (!ParseMonUnsigned(params, "tablet", target.TabletId) || !target.TabletId) {
+            error = "invalid tablet parameter";
+            return Nothing();
+        }
+    } else if (params.Get("owner").empty() || params.Get("owner_idx").empty()
+            || !ParseMonUnsigned(params, "owner", target.Owner)
+            || !ParseMonUnsigned(params, "owner_idx", target.OwnerIdx)) {
+        error = "invalid owner or owner_idx parameter";
+        return Nothing();
+    }
+
     TStringBuilder keyData;
-    keyData << cgi.Get("tablet") << cgi.Get("owner") << cgi.Get("owner_idx");
-    if (keyData.empty()) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, "{\"error\":\"tablet, owner or owner_idx parameters not set\"}"));
-        return false;
+    keyData << params.Get("tablet") << params.Get("owner") << params.Get("owner_idx");
+    if (MD5::Data(keyData) != params.Get("key")) {
+        error = "key parameter is incorrect";
+        return Nothing();
     }
-    TString key = MD5::Data(keyData);
-    if (key != cgi.Get("key")) {
-        ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, "{\"error\":\"key parameter is incorrect\"}"));
-        return false;
-    }
-    return true;
+    return target;
 }
 
 void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx) {
@@ -7158,34 +7181,30 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
     if (page == "ObjectStats") {
         return Execute(new TTxMonEvent_ObjectStats(ev->Sender, this), ctx);
     }
-    if (page == "ResetTablet") {
-        if (IsSafeOperation(ev, ctx)) {
-            TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
-            return Execute(new TTxMonEvent_ResetTablet(ev->Sender, tabletId, GetMonUserForLog(httpInfo), this), ctx);
+    if (page == "ResetTablet" || page == "DeleteTablet") {
+        TString error;
+        const auto target = ValidateMonDestroyRequest(httpInfo->GetMethod(), GetEnableDestroyOperations(), cgi, error);
+        if (!target) {
+            ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                TStringBuilder() << "{\"error\":\"" << error << "\"}"));
+            return;
         }
-        return;
-    }
-    if (page == "DeleteTablet") {
-        if (IsSafeOperation(ev, ctx)) {
-            if (cgi.Has("owner") && cgi.Has("owner_idx")) {
-                ui64 owner = FromStringWithDefault<ui64>(cgi.Get("owner"), 0);
-                ui64 ownerIdx = FromStringWithDefault<ui64>(cgi.Get("owner_idx"), 0);
-                YDB_LOG_INFO("Hive UI: tablet delete requested",
-                    {"logPrefix", GetLogPrefix()},
-                    {"user", GetMonUserForLog(httpInfo)},
-                    {"owner", owner},
-                    {"ownerIdx", ownerIdx});
-                ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, owner, ownerIdx, this));
-            } else if (cgi.Has("tablet")) {
-                TTabletId tabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), 0);
-                YDB_LOG_INFO("Hive UI: tablet delete requested",
-                    {"logPrefix", GetLogPrefix()},
-                    {"user", GetMonUserForLog(httpInfo)},
-                    {"tabletId", tabletId});
-                ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, tabletId, this));
-            } else {
-                ctx.Send(ev->Sender, new NMon::TEvRemoteJsonInfoRes(R"({"error":"tablet or (owner, owner_idx) params must be specified"})"));
-            }
+        if (page == "ResetTablet") {
+            return Execute(new TTxMonEvent_ResetTablet(ev->Sender, target->TabletId, GetMonUserForLog(httpInfo), this), ctx);
+        }
+        if (!target->TabletId) {
+            YDB_LOG_INFO("Hive UI: tablet delete requested",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetMonUserForLog(httpInfo)},
+                {"owner", target->Owner},
+                {"ownerIdx", target->OwnerIdx});
+            ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, target->Owner, target->OwnerIdx, this));
+        } else {
+            YDB_LOG_INFO("Hive UI: tablet delete requested",
+                {"logPrefix", GetLogPrefix()},
+                {"user", GetMonUserForLog(httpInfo)},
+                {"tabletId", target->TabletId});
+            ctx.RegisterWithSameMailbox(new TDeleteTabletActor(ev->Sender, target->TabletId, this));
         }
         return;
     }

@@ -10,6 +10,7 @@ FORK_SUBTESTS()
 SPLIT_FACTOR(32)
 
 TEST_SRCS(
+    test_controller.py
     test_e2e.py
     test_ports.py
     test_standalone.py

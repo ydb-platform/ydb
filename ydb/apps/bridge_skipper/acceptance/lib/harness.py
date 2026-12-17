@@ -166,18 +166,20 @@ class Controller:
                 error, self.last_state, self.log_path.read_text()[-16000:])) from error
 
     async def stop(self, timeout=8):
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                await asyncio.to_thread(self.process.wait, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                # Stalled-child regressions must never leave a writer behind.
-                self.process.kill()
-                await asyncio.to_thread(self.process.wait, timeout=5)
-                raise AssertionError("skipper failed to stop within %s seconds" % timeout)
-        if self.output:
-            self.output.close()
-            self.output = None
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    await asyncio.to_thread(self.process.wait, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    # Stalled-child regressions must never leave a writer behind.
+                    self.process.kill()
+                    await asyncio.to_thread(self.process.wait, timeout=5)
+                    raise AssertionError("skipper failed to stop within %s seconds" % timeout)
+        finally:
+            if self.output:
+                self.output.close()
+                self.output = None
 
     def persistent(self):
         return json.loads((self.state_dir / "state.json").read_text())

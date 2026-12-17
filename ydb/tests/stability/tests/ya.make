@@ -55,7 +55,6 @@ PY3TEST()
             ydb/tests/stress/result_set_format
             ydb/tests/stress/remove_storage_groups
             ydb/tests/stress/system_tablet_backup
-            ydb/tests/stress/s3_backups/table_checksums
             ydb/tests/stress/tpcc
         )
     ENDIF()

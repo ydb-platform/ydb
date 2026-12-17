@@ -214,10 +214,6 @@ The framework supports these external parameters:
 - `cluster_log` - Log collection mode ('default', 'all')
 - `duration` - Test duration override
 - `nodes_percentage` - Percentage of nodes to use (1-100)
-- `table-checksum-fs-path` - Enables `TableChecksum_fs` with an absolute writable backup directory shared by the workload hosts and YDB.
-- `table-checksum-s3-config` - Enables `TableChecksum_s3` with a JSON file at the supplied path on each workload host. The file provides `endpoint`, `bucket`, `access_key`, and `secret_key` for an existing bucket.
-
-Both workloads require `enable_backup_table_checksum`, `enable_checksum_table`, `enable_checksums_export`, `enable_snapshots_locking`, and `enable_data_shard_snapshot_locking`. The filesystem workload also requires `enable_fs_backups`.
 
 ### Environment Variables
 

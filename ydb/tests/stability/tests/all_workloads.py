@@ -5,8 +5,6 @@ only once when first imported, even when imported from multiple places.
 """
 from copy import deepcopy
 import logging
-import shlex
-
 import yatest.common
 
 _all_stress_utils = None
@@ -274,17 +272,6 @@ def _init_stress_utils():
             'args': ["--endpoint", "grpc://{node_host}:2135", '--in-flight', '3', '--version', 'v1', '--config-name', config_preset],
             'local_path': 'ydb/tests/stress/kv_volume/workload_keyvalue_volume'
         }
-
-    for storage, param, option in [
-        ("fs", "table-checksum-fs-path", "--fs-path"),
-        ("s3", "table-checksum-s3-config", "--s3-config"),
-    ]:
-        path = yatest.common.get_param(param, None)
-        if path:
-            _all_stress_utils[f"TableChecksum_{storage}"] = {
-                "args": ["--endpoint", "grpc://{node_host}:2135", "--storage", storage, option, shlex.quote(path)],
-                "local_path": "ydb/tests/stress/s3_backups/table_checksums/table_checksums",
-            }
 
     filtered_stress_utils_arg: str = yatest.common.get_param('stress-utils-to-run', None)
 

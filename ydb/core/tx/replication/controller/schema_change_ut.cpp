@@ -5293,6 +5293,30 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
+    // Skipped while the row sync index flag was off: a later column add must not fail on it.
+    Y_UNIT_TEST(SkippedSyncIndexDoesNotBlockColumnAddAfterFlagOn) {
+        auto schema = MakeSchemaChange(100, 10, 3);
+        auto* index = schema.MutableIndexes()->AddItems();
+        index->SetName("by_value");
+        index->SetType("GlobalSync");
+        index->AddIndexColumns("value");
+        TSchemaAltererTestEnv env(schema, 100, false, false, true);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
+
+        env.ReplyMatchingDescription(false, false, true);
+        const auto transaction = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(transaction.GetOperationType()),
+            static_cast<int>(NKikimrSchemeOp::ESchemeOpAlterTable));
+        UNIT_ASSERT_VALUES_EQUAL(transaction.GetAlterTable().ColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(transaction.GetAlterTable().GetColumns(0).GetName(), "extra");
+        env.CompleteAlter(100);
+        env.ReplyMatchingDescription();
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value");
+        env.ExpectUnlink();
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);

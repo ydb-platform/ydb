@@ -408,7 +408,13 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
             if (index->GetType() == "GlobalSync") {
                 // schema sync skips a sync index this consistency cannot build
-                if (skipUnsupported && !syncIndexSupported) {
+                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name))) {
+                    NotReplicatedIndexes.push_back(name);
+                    continue;
+                }
+                if (skipUnsupported && (added || dropped || HasTableChanges())) {
+                    // e.g. skipped before the row sync index flag: the other changes go on without it
+                    DeferredSyncIndexes.insert(name);
                     NotReplicatedIndexes.push_back(name);
                     continue;
                 }
@@ -789,6 +795,7 @@ private:
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
     TVector<TString> NotReplicatedIndexes;
+    THashSet<TString> DeferredSyncIndexes; // left out of this alter, also on its re-describes
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

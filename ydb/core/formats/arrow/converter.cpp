@@ -243,6 +243,9 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> InplaceConvertColumns(const s
     for (i32 i = 0; i < batch->num_columns(); ++i) {
         auto& colName = batch->column_name(i);
         auto origType = batch->schema()->GetFieldByName(colName);
+        if (!origType) {
+            return arrow::Status::Invalid("Cannot convert Arrow batch with duplicate field name: ", colName);
+        }
         auto it = columnsToConvert.find(TString(colName.data(), colName.size()));
         if (it != columnsToConvert.end()) {
             columns[i] = InplaceConvertColumn(columns[i], it->second);

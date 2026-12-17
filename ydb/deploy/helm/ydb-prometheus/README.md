@@ -16,7 +16,10 @@ Select the regular **VDisk job** before choosing a storage pool on the distribut
 storage latency dashboard. Use distinct storage job names for clusters sharing
 a Prometheus data source. The VDisk panels match the selected job and its
 `_async` and `_extended` suffixes. Select the database and **DSProxy pool**
-independently for the proxy panels.
+independently for the proxy panels. Each section heading shows its selected
+pool. Update saved links that used
+`var-storagePool=pool-b` for both sets of panels to include
+`var-storagePool=pool-b&var-dsProxyPool=pool-b`.
 
 The default `vdisks` scrape covers foreground latency. On upgraded nodes,
 `vdisks_extended` supplies PutAsyncBlob, GetDiscover and GetAsync latency

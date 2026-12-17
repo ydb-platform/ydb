@@ -600,7 +600,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             }
         };
         TDbMonEnv env;
-        env.SendSync(TDbMonRowsModel::MakeRows(3, 1));
+        env.SendSync(TDbMonRowsModel::MakeRows(3, 1025));
         TTestMon mon(env.Env.SingleSys(), env.Edge);
         env.Env.GetAppData().Mon = &mon;
         env.StartProxy();
@@ -625,12 +625,21 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         const NHttp::THeaders headers(first->Headers);
         const auto cookie = headers["Set-Cookie"].Before(';');
         UNIT_ASSERT(cookie.StartsWith("csrf_token=") && !cookie.After('=').empty());
-        const auto body = Attribute(first->Body, "data-query=\"", true);
-        const TString post = TStringBuilder() << "POST /tablets/db HTTP/1.1\r\nHost: localhost\r\n"
-            << "Cookie: ydb_session_id=session; " << cookie << "\r\nX-CSRF-Token: " << cookie.After('=') << "\r\n"
-            << "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
-        AssertRenderedWindow(TString(request(post)->Body), 1, 1);
-        request(post, Ydb::StatusIds::UNAUTHORIZED);
+        auto post = [&](TStringBuf body) -> TString {
+            return TStringBuilder() << "POST /tablets/db HTTP/1.1\r\nHost: localhost\r\n"
+                << "Cookie: ydb_session_id=session; " << cookie << "\r\nX-CSRF-Token: " << cookie.After('=') << "\r\n"
+                << "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        const auto next = post(Attribute(first->Body, "data-query=\"", true));
+        AssertRenderedWindow(TString(request(next)->Body), 1, 1);
+        request(next, Ydb::StatusIds::UNAUTHORIZED);
+
+        TCgiParameters expand(Attribute(first->Body, "data-query='"));
+        expand.emplace("At", Attribute(first->Body, "data-key='"));
+        expand.emplace("Column", Attribute(first->Body, "data-column='"));
+        const auto value = request(post(expand.QuotedPrint()));
+        UNIT_ASSERT_STRING_CONTAINS(value->Body, TString(1025, 'x'));
+        UNIT_ASSERT_VALUES_EQUAL(CountSubstrings(TString(first->Body), "await post(params)"), 1 + 1);
         UNIT_ASSERT_STRING_CONTAINS(first->Body, "document.cookie.match");
         UNIT_ASSERT_STRING_CONTAINS(first->Body, "'X-CSRF-Token': csrfToken");
         env.Env.GetAppData().Mon = nullptr;

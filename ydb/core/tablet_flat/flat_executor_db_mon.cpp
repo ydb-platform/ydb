@@ -219,16 +219,19 @@ constexpr TStringBuf PageScript = R"js(
     const form = document.getElementById('go-form');
     const size = document.getElementById('page-size');
     const nav = document.getElementById('db-nav');
+    function post(params) {
+        const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
+        return fetch('db', {
+            method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
+        });
+    }
     async function navigate(params) {
         const page = form.closest('[data-db-page]');
         page.inert = true;
         let next;
         try {
             // A query-only tablet cannot interpret the POST. Never display its first row as a match.
-            const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
-            const response = await fetch('db', {
-                method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
-            });
+            const response = await post(params);
             const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
             next = doc.querySelector('[data-db-page]');
             if (!response.ok || !next) throw new Error();
@@ -290,7 +293,7 @@ constexpr TStringBuf PageScript = R"js(
             params.set('Column', button.dataset.column);
             if (button.dataset.offset) params.set('ValueOffset', button.dataset.offset);
             try {
-                const response = await fetch('db', { method: 'POST', body: params });
+                const response = await post(params);
                 const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
                 const status = doc.getElementById('db-value-status');
                 const value = doc.getElementById('db-value');

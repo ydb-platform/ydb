@@ -333,8 +333,8 @@ TTenantTestConfig CmsRpcTestConfig() {
     return config;
 }
 
-// Keep the real RPC actor and Console tablet pipe, with responses supplied by
-// the test at the Console boundary. No database or subordinate tablet is needed.
+// Keep the real RPC actor and Console tablet pipe. Tests can supply responses
+// at the Console boundary without creating a database or subordinate tablets.
 struct TCmsRpcEnv {
     TTenantTestRuntime Runtime{CmsRpcTestConfig()};
 
@@ -503,6 +503,31 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         UNIT_ASSERT(subscriptions.empty());
     }
 
+    Y_UNIT_TEST(AsyncThawReturnsPendingOperation) {
+        TCmsRpcEnv env;
+        TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
+        TBlockEvents<TEvConsole::TEvNotifyOperationCompletionRequest> subscriptions(env.Runtime);
+
+        Ydb::Cms::AlterDatabaseRequest request;
+        request.set_data_read_only(false);
+        request.mutable_operation_params()->set_operation_mode(TOperationParams::ASYNC);
+        auto future = StartAlterRpc(env.Runtime, std::move(request));
+        env.Runtime.WaitFor("async thaw request to Console", [&] { return !alterations.empty(); }, TDuration::Seconds(30));
+        const auto& forwarded = alterations.front()->Get()->Record.GetRequest();
+        UNIT_ASSERT(forwarded.has_data_read_only());
+        UNIT_ASSERT(!forwarded.data_read_only());
+        UNIT_ASSERT_C(forwarded.operation_params().operation_mode() == TOperationParams::ASYNC, forwarded.ShortDebugString());
+
+        TOperation pending;
+        pending.set_id(NOperationId::ProtoToString(MakeCmsOperationId()));
+        pending.set_ready(false);
+        env.Reply<TEvConsole::TEvAlterTenantResponse>(alterations.front(), pending);
+        const auto result = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
+        UNIT_ASSERT(!result.ready());
+        UNIT_ASSERT_VALUES_EQUAL(result.id(), pending.id());
+        UNIT_ASSERT(subscriptions.empty());
+    }
+
     Y_UNIT_TEST(SyncWaitsForCompletionOrConsoleDisconnect) {
         TCmsRpcEnv env;
         TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
@@ -551,22 +576,36 @@ Y_UNIT_TEST_SUITE(CmsDatabaseReadOnlyRpc) {
         }
     }
 
-    Y_UNIT_TEST(AsyncForgetAfterIsRejectedBeforeConsole) {
+    Y_UNIT_TEST(AlterDatabaseRejectsUnsupportedOperationParameters) {
         TCmsRpcEnv env;
-        TBlockEvents<TEvConsole::TEvAlterTenantRequest> alterations(env.Runtime);
-        Ydb::Cms::AlterDatabaseRequest request;
-        request.set_data_read_only(true);
-        auto* params = request.mutable_operation_params();
-        params->set_operation_mode(TOperationParams::ASYNC);
-        params->mutable_forget_after()->set_seconds(60);
-        auto future = StartAlterRpc(env.Runtime, std::move(request));
-        env.Runtime.WaitFor("RPC rejects forget_after", [&] {
-            return future.IsReady() || !alterations.empty();
-        }, TDuration::Seconds(30));
-        UNIT_ASSERT(alterations.empty());
-        const auto result = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
-        UNIT_ASSERT(result.ready());
-        UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::UNSUPPORTED);
+        bool consoleReceivedRequest = false;
+        auto observer = env.Runtime.AddObserver<TEvConsole::TEvAlterTenantRequest>([&](auto&) {
+            consoleReceivedRequest = true;
+        });
+        for (const bool readOnly : {false, true}) {
+            for (const auto mode : {TOperationParams::SYNC, TOperationParams::ASYNC}) {
+                for (const bool cancel : {false, true}) {
+                    Ydb::Cms::AlterDatabaseRequest request;
+                    request.set_data_read_only(readOnly);
+                    auto* params = request.mutable_operation_params();
+                    params->set_operation_mode(mode);
+                    if (cancel) {
+                        params->mutable_cancel_after()->set_seconds(60);
+                    } else {
+                        params->mutable_forget_after()->set_seconds(60);
+                    }
+                    const auto details = request.ShortDebugString();
+                    consoleReceivedRequest = false;
+                    auto future = StartAlterRpc(env.Runtime, std::move(request));
+                    const auto result = env.Runtime.WaitFuture(future, TDuration::Seconds(30)).operation();
+                    UNIT_ASSERT_C(result.ready(), details);
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.status(), Ydb::StatusIds::UNSUPPORTED, details);
+                    // The RPC rejects ASYNC forget_after before opening the Console pipe.
+                    const bool forwardedToConsole = cancel || mode == TOperationParams::SYNC;
+                    UNIT_ASSERT_VALUES_EQUAL_C(consoleReceivedRequest, forwardedToConsole, details);
+                }
+            }
+        }
     }
 
     Y_UNIT_TEST(AlterDatabaseForwardsReadOnlyErrorsAndIssues) {

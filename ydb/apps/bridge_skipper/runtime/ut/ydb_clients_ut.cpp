@@ -93,7 +93,7 @@ public:
     // Answers the next call with this operation status, then SUCCESS again.
     Ydb::StatusIds::StatusCode NextStatus = Ydb::StatusIds::SUCCESS;
     std::atomic<bool> HangSelfCheck{false};
-    std::atomic<bool> SelfCheckEntered{false};
+    NThreading::TPromise<bool> SelfCheckEntered;
     bool EchoSelfCheckToken = false;
     std::atomic<bool> HangDiscovery{false};
     bool DedicatedStorage = false;
@@ -248,7 +248,9 @@ public:
             }
             status = std::exchange(NextStatus, Ydb::StatusIds::SUCCESS);
         }
-        SelfCheckEntered = true;
+        if (SelfCheckEntered.Initialized()) {
+            SelfCheckEntered.TrySetValue(true);
+        }
         while (HangSelfCheck && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -1133,13 +1135,15 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         service.HangSelfCheck = true;
         auto promise = NThreading::NewPromise<TSelfCheckResult>();
         auto future = promise.GetFuture();
-        clients->SelfCheck({endpoint, "a", 2}, [promise](auto result) mutable {
+        service.SelfCheckEntered = NThreading::NewPromise<bool>();
+        auto entered = service.SelfCheckEntered.GetFuture();
+        clients->SelfCheck({endpoint, "a", 2}, [promise, enteredSignal = service.SelfCheckEntered](auto result) mutable {
             promise.SetValue(std::move(result));
+            enteredSignal.TrySetValue(false);
         });
-        for (unsigned n = 0; n < 100 && !service.SelfCheckEntered; ++n) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        UNIT_ASSERT(service.SelfCheckEntered);
+        UNIT_ASSERT_C(entered.Wait(config.Timing.SelfCheckClientTimeout),
+            "Timed out waiting for the SelfCheck handler to capture the request");
+        UNIT_ASSERT_C(entered.GetValueSync(), "SelfCheck RPC completed before the handler captured the request");
         UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "intermediate-secret-token");
         rotate("final-secret-token\n");
         UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "final-secret-token");

@@ -296,6 +296,8 @@ class TestSqsTopicJavaSdkV1(KikimrSqsTopicTestBase):
         auth_config['use_access_service'] = True
         auth_config['use_access_service_tls'] = False
         auth_config['access_service_endpoint'] = 'localhost:{}'.format(cls.access_service_port)
+        # stable-26-3-1 leaves this off, so the proxy calls servicecontrol.v1 and this v2 mock answers Method not found.
+        config_generator.yaml_config.setdefault('feature_flags', {})['enable_access_service_v2_interface'] = True
         security_config = config_generator.yaml_config['domains_config']['security_config']
         security_config['enforce_user_token_check_requirement'] = True
         return config_generator

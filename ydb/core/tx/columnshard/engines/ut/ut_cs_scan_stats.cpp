@@ -201,11 +201,11 @@ NColumnShard::TStep MakeStep(const char* name) {
     return step;
 }
 
-NColumnShard::TStep MakeReserveStep(NColumnShard::TReserveMemoryDetails::EStage stage, const char* type, ui64 bytes) {
+NColumnShard::TStep MakeReserveStep(NColumnShard::TReserveMemoryDetails::EMemType type, ui64 bytes) {
     auto step = MakeStep("ALLOCATE_MEMORY::FILTER");
-    auto* requested = step.MutableReserveMemory()->AddRequestedBytes();
-    requested->SetStage(stage);
-    (*requested->MutableRequestedBytesByMemType())[type] = bytes;
+    auto& requested = *step.MutableReserveMemory()->MutableRequestedBytesByMemType();
+    requested.Resize(NColumnShard::TReserveMemoryDetails::EMemType_ARRAYSIZE, 0);
+    requested[type] = bytes;
     return step;
 }
 
@@ -292,6 +292,13 @@ Y_UNIT_TEST_SUITE(TestStatsBuilding) {
                 const auto& step = metastep.GetSteps(index++);
                 UNIT_ASSERT_VALUES_EQUAL(step.GetName(), name);
                 UNIT_ASSERT(step.GetDetailsCase() == details);
+                if (step.HasReserveMemory()) {
+                    const auto& requested = step.GetReserveMemory().GetRequestedBytesByMemType();
+                    UNIT_ASSERT_VALUES_EQUAL(requested.size(), TReserveMemoryDetails::EMemType_ARRAYSIZE);
+                    UNIT_ASSERT(std::ranges::all_of(requested, [](ui64 bytes) {
+                        return bytes == 0;
+                    }));
+                }
                 UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 0);
                 UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 0);
                 UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 0);
@@ -551,10 +558,11 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             const auto& pending = FindStep(beforeResume, FETCH_PROJECTION_COLUMNS, "ALLOCATE_MEMORY::FETCHING");
             UNIT_ASSERT_VALUES_EQUAL(pending.GetCalls(), 1);
             UNIT_ASSERT_VALUES_EQUAL(pending.GetWaitTimeUs(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(pending.GetReserveMemory().RequestedBytesSize(), 1);
-            const auto& requested = pending.GetReserveMemory().GetRequestedBytes(0);
-            UNIT_ASSERT(requested.GetStage() == TReserveMemoryDetails::FETCHING);
-            UNIT_ASSERT_VALUES_EQUAL(requested.GetRequestedBytesByMemType().at("Blob"), blobBytes);
+            const auto& requested = pending.GetReserveMemory().GetRequestedBytesByMemType();
+            UNIT_ASSERT_VALUES_EQUAL(requested.size(), TReserveMemoryDetails::EMemType_ARRAYSIZE);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::BLOB], blobBytes);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW], 0);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW_SEQUENTIAL], 0);
 
             readContext->AddPendingStats(std::move(beforeResume));
             job->Start(std::make_unique<NCommon::TDataSourceLease>(source));
@@ -680,21 +688,23 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
 
     Y_UNIT_TEST(StepDetailsReserveMemory) {
         using namespace NKikimr::NColumnShard;
+        static_assert(static_cast<int>(NCommon::EMemType::Blob) == TReserveMemoryDetails::BLOB);
+        static_assert(static_cast<int>(NCommon::EMemType::Raw) == TReserveMemoryDetails::RAW);
+        static_assert(static_cast<int>(NCommon::EMemType::RawSequential) == TReserveMemoryDetails::RAW_SEQUENTIAL);
+
         TMetastepCounters counters;
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::FILTER, "Raw", 0));
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::FILTER, "Blob", 7));
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::FILTER, "Blob", 3));
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::FETCHING, "Blob", 2));
-        const auto stats = counters.TakeStepStats().value();
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::RAW, 5));
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::BLOB, 7));
+        auto first = counters.TakeStepStats();
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::BLOB, 3));
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::RAW_SEQUENTIAL, 2));
+        const auto stats = counters.TakeStepStats(std::move(first)).value();
         const auto& details = FindStep(stats, FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER").GetReserveMemory();
-        UNIT_ASSERT_VALUES_EQUAL(details.RequestedBytesSize(), 2);
-        const auto& filter = details.GetRequestedBytes(0);
-        UNIT_ASSERT(filter.GetStage() == TReserveMemoryDetails::FILTER);
-        UNIT_ASSERT_VALUES_EQUAL(filter.GetRequestedBytesByMemType().at("Raw"), 0);
-        UNIT_ASSERT_VALUES_EQUAL(filter.GetRequestedBytesByMemType().at("Blob"), 10);
-        const auto& fetching = details.GetRequestedBytes(1);
-        UNIT_ASSERT(fetching.GetStage() == TReserveMemoryDetails::FETCHING);
-        UNIT_ASSERT_VALUES_EQUAL(fetching.GetRequestedBytesByMemType().at("Blob"), 2);
+        const auto& requested = details.GetRequestedBytesByMemType();
+        UNIT_ASSERT_VALUES_EQUAL(requested.size(), TReserveMemoryDetails::EMemType_ARRAYSIZE);
+        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW], 5);
+        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::BLOB], 10);
+        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW_SEQUENTIAL], 2);
     }
 
     Y_UNIT_TEST(StepStatisticsAggregateAcrossDrains) {

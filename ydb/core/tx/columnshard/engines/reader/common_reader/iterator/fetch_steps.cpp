@@ -144,12 +144,11 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
     const TMonotonic start = TMonotonic::Now();
     ui64 size = PredefinedSize.value_or(0);
     std::optional<NColumnShard::TStep> description;
-    NColumnShard::TReserveMemoryDetails::TStageInfo* requested = nullptr;
     const auto& stepCounters = source.GetStepCounters();
     if (GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
         description.emplace().SetName(GetName());
-        requested = description->MutableReserveMemory()->AddRequestedBytes();
-        requested->SetStage(static_cast<NColumnShard::TReserveMemoryDetails::EStage>(StageIndex));
+        auto* requested = description->MutableReserveMemory()->MutableRequestedBytesByMemType();
+        requested->Resize(NColumnShard::TReserveMemoryDetails::EMemType_ARRAYSIZE, 0);
     }
     for (auto&& i : Packs) {
         ui64 sizeLocal = source.GetColumnsVolume(i.GetColumns().GetColumnIds(), i.GetMemType());
@@ -162,8 +161,8 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
             }
         }
         size += sizeLocal;
-        if (requested) {
-            (*requested->MutableRequestedBytesByMemType())[::ToString(i.GetMemType())] += sizeLocal;
+        if (description) {
+            (*description->MutableReserveMemory()->MutableRequestedBytesByMemType())[static_cast<int>(i.GetMemType())] += sizeLocal;
         }
     }
     ReportTracing(source, step, TMonotonic::Now() - start, size);

@@ -130,6 +130,11 @@ TStep& AddStep(TMetastep& metastep, const char* name) {
     return step;
 }
 
+void AddReserveMemoryStep(TMetastep& metastep, const char* name) {
+    auto* details = AddStep(metastep, name).MutableReserveMemory();
+    details->MutableRequestedBytesByMemType()->Resize(TReserveMemoryDetails::EMemType_ARRAYSIZE, 0);
+}
+
 void InitMetastep(TMetastep& metastep, EMetastepKind kind) {
     metastep.SetKind(kind);
     // Keep this order aligned with TSpecialReadContext::BuildColumnsFetchingPlan.
@@ -139,22 +144,22 @@ void InitMetastep(TMetastep& metastep, EMetastepKind kind) {
             AddStep(metastep, "DETECT_IN_MEM_FLAG");
             break;
         case SHARDING_FILTER:
-            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddReserveMemoryStep(metastep, "ALLOCATE_MEMORY::FILTER");
             AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
             AddStep(metastep, "ASSEMBLER::SPEC_SHARDING").MutableAssemble();
             AddStep(metastep, "SHARDING").MutableShardingFilter();
             break;
         case FETCH_FILTER_INPUTS:
-            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddReserveMemoryStep(metastep, "ALLOCATE_MEMORY::FILTER");
             AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
             break;
         case DELETION_FILTER:
-            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddReserveMemoryStep(metastep, "ALLOCATE_MEMORY::FILTER");
             AddStep(metastep, "ASSEMBLER::SPEC_DELETION").MutableAssemble();
             AddStep(metastep, "DELETION").MutableDeletionFilter();
             break;
         case PK_FILTER:
-            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddReserveMemoryStep(metastep, "ALLOCATE_MEMORY::FILTER");
             AddStep(metastep, "ASSEMBLER::PREDICATE").MutableAssemble();
             AddStep(metastep, "PREDICATE").MutablePKFilter();
             break;
@@ -168,7 +173,7 @@ void InitMetastep(TMetastep& metastep, EMetastepKind kind) {
             AddStep(metastep, "PROGRAM_EXECUTION").MutableProgram();
             break;
         case FETCH_PROJECTION_COLUMNS:
-            AddStep(metastep, "ALLOCATE_MEMORY::FETCHING").MutableReserveMemory();
+            AddReserveMemoryStep(metastep, "ALLOCATE_MEMORY::FETCHING");
             AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
             AddStep(metastep, "ASSEMBLER::LAST").MutableAssemble();
             break;

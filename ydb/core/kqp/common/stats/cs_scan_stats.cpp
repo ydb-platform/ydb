@@ -5,6 +5,7 @@
 #include <util/datetime/base.h>
 
 #include <algorithm>
+#include <functional>
 #include <ranges>
 
 namespace NKikimr::NKqp {
@@ -61,19 +62,6 @@ namespace NKikimr::NKqp {
             }
         }
 
-        void MergeReserveMemory(NColumnShard::TReserveMemoryDetails& target, const NColumnShard::TReserveMemoryDetails& source) {
-            auto& stages = *target.MutableRequestedBytes();
-            for (const auto& stage : source.GetRequestedBytes()) {
-                const auto it = std::ranges::find(stages, stage.GetStage(), &NColumnShard::TReserveMemoryDetails::TStageInfo::GetStage);
-                auto& current = it == stages.end() ? *stages.Add() : *it;
-                current.SetStage(stage.GetStage());
-                auto& bytesByType = *current.MutableRequestedBytesByMemType();
-                for (const auto& [type, bytes] : stage.GetRequestedBytesByMemType()) {
-                    bytesByType[type] += bytes;
-                }
-            }
-        }
-
         void MergeStep(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
             target.SetCalls(target.GetCalls() + source.GetCalls());
             target.SetActiveTimeUs(
@@ -112,9 +100,12 @@ namespace NKikimr::NKqp {
 
     void MergeStepDetails(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
         switch (source.GetDetailsCase()) {
-            case NColumnShard::TStep::kReserveMemory:
-                MergeReserveMemory(*target.MutableReserveMemory(), source.GetReserveMemory());
+            case NColumnShard::TStep::kReserveMemory: {
+                auto& bytesByType = *target.MutableReserveMemory()->MutableRequestedBytesByMemType();
+                bytesByType.Resize(NColumnShard::TReserveMemoryDetails::EMemType_ARRAYSIZE, 0);
+                std::ranges::transform(bytesByType, source.GetReserveMemory().GetRequestedBytesByMemType(), bytesByType.begin(), std::plus{});
                 break;
+            }
             case NColumnShard::TStep::kFetchColumns: {
                 auto& bytesByColumn = *target.MutableFetchColumns()->MutableReadBytesPerColumn();
                 for (const auto& [columnId, bytes] : source.GetFetchColumns().GetReadBytesPerColumn()) {

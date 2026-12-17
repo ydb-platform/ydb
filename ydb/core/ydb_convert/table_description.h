@@ -101,6 +101,7 @@ bool BuildAlterTableCompactRequest(const Ydb::Table::AlterTableRequest* req, NKi
 
 // Internal SQL request builders. Public overloads share their implementations.
 THashSet<EAlterOperationKind> GetAlterOperationKinds(const NKikimrKqp::TKqpAlterTableRequest* req);
+THashSet<EAlterOperationKind> GetColumnTableAlterOperationKinds(const NKikimrKqp::TKqpAlterTableRequest* req);
 bool BuildAlterTableModifyScheme(const TString& path, const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
     const TTableProfiles& profiles, const TPathId& resolvedPathId,
     Ydb::StatusIds::StatusCode& status, TString& error);

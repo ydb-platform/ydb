@@ -353,11 +353,7 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
-        const auto& user = OptimizeCtx->UserRequestContext;
-        const bool useGenericPlan = (!user || (!user->IsStreamingQuery && !user->StreamingDisposition))
-            && SessionCtx->Query().GenericPlan && SessionCtx->Tables().HasTableSlots()
-            && !OptimizeCtx->GetOverrideStatistics() && CollectGenericPlanInputs(SessionCtx->Query(), dataQueryBlocks, ctx);
-        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry, useGenericPlan);
+        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry, TGenericPlanner::Prepare(*OptimizeCtx, dataQueryBlocks));
 
         YQL_ENSURE(cluster == Cluster);
         YQL_ENSURE(!settings.CommitTx);
@@ -438,7 +434,7 @@ private:
         };
         sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
         const auto buildPipeline = [&](TVector<TTransformStage> stages, bool newRbo) {
-            if (!useGenericPlan || OptimizeCtx->OptimizerInput.PreCboGraph || OptimizeCtx->OptimizerInput.PeepholeLookup) {
+            if (!useGenericPlan) {
                 return CreateCompositeGraphTransformer(stages, false);
             }
             // Only generic plan hits skip physical preparation. Both paths explain the bound plan.
@@ -448,7 +444,7 @@ private:
                 .AddTypeAnnotationTransformer()
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
                 .Build(false);
-            auto prepare = WrapGenericPlan(CreateCompositeGraphTransformer(stages, false), annotate,
+            auto prepare = TGenericPlanner::Wrap(CreateCompositeGraphTransformer(stages, false), annotate,
                 sessionCtx, Cluster, *typesCtx, *TransformCtx, newRbo);
             return CreateCompositeGraphTransformer({
                 TTransformStage{prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
@@ -559,7 +555,7 @@ private:
                     LogStage("PhysicalPeephole"),
                     TTransformStage{ CreateCompileTraceEnd(getTrace, "Convert to physical plan", &oldRboPhases), "TraceEndConvertToPhysicalPlan", TIssuesIds::DEFAULT_ERROR },
                     TTransformStage{ compilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR },
-                    TTransformStage{ preparedExplainTransformer, "ExplainQuery", TIssuesIds::DEFAULT_ERROR },
+                    TTransformStage{ preparedExplainTransformer, "ExplainQuery", TIssuesIds::DEFAULT_ERROR }, // TODO(sk): only on stats mode or if explain-only
                 }, /*newRbo=*/false);
 
         }
@@ -643,6 +639,10 @@ private:
             stages.reserve(6);
             stages.emplace_back(newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR);
             stages.push_back(LogStage("NewRBOPhysicalOptimize"));
+            // stages.emplace_back(newRBOPhysicalBuildTxsTransformer, "NewRBOPhysicalBuildTxs", TIssuesIds::DEFAULT_ERROR);
+            // stages.push_back(LogStage("NewRBOPhysicalBuildTxs"));
+            // stages.emplace_back(newRBOPhysicalBuildQueryTransformer, "NewRBOPhysicalBuildQuery", TIssuesIds::DEFAULT_ERROR);
+            // stages.push_back(LogStage("NewRBOPhysicalBuildQuery"));
             if (sessionCtx->Tables().HasTableSlots()) {
                 // Replacing table paths invalidates type annotations.
                 auto bindSlots = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
@@ -652,8 +652,10 @@ private:
                 stages.emplace_back(bindSlots, "NewRBOBindTableSlots", TIssuesIds::DEFAULT_ERROR);
             }
             stages.emplace_back(CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR);
+            // stages.emplace_back(newRBOPhysicalPeepholeTransformer, "NewRBOPhysicalPeephole", TIssuesIds::DEFAULT_ERROR);
+            // stages.push_back(LogStage("NewRBOPhysicalPeephole"));
             stages.emplace_back(newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR);
-            stages.emplace_back(newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR);
+            stages.emplace_back(newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR); // TODO(sk): only on stats mode or if explain-only
             NewRBOTransformer = buildPipeline(std::move(stages), /*newRbo=*/true);
         }
     }

@@ -128,7 +128,7 @@ struct TKqpCompileRequest {
         bool RecompileByUid = false; // PG revalidation on a client compile request also requires the original UID.
         bool RevalidatePgCompatibility = false;
         bool HasExecutionSettingsOverride = false;
-        bool UseGenericPlan = false;
+        bool SkipExactCache = false;
         bool EnablePreCboCache = false;
         bool StartedWithSourceGraph = false;
     };
@@ -165,6 +165,24 @@ struct TKqpCompileRequest {
     }
 
     bool CanShareCompilation() const { return !Attempt.HasExecutionSettingsOverride && !HasTempTables(); }
+
+    // A bound execution stays private even when diagnostics or an unsupported program
+    // prevent generic reuse. PREPARE and UID recompilations keep their exact entries.
+    bool ShouldSkipExactCache(bool bindingsEnabled) const {
+        return bindingsEnabled && CompileSettings.KeepInCache && !CompileSettings.IsQueryActionPrepare
+            && !Attempt.RecompileByUid && !Attempt.SourceEntry && CompileSettings.Action == ECompileActorAction::COMPILE
+            && TTableBindings::HasPragma(Query.Text());
+    }
+
+    bool CanUseGenericPlan() const {
+        if (!Attempt.SkipExactCache || CollectDiagnostics || SplitExpr) {
+            return false;
+        }
+        const auto& settings = Query.Settings();
+        return settings.Syntax == Ydb::Query::Syntax::SYNTAX_YQL_V1
+            && (settings.QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+                || settings.QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY);
+    }
 
     bool CanUseSourceGraph(ui64 configGeneration, TKqpQueryCache& cache) const {
         return Attempt.EnablePreCboCache && Attempt.SourceEntry && !Attempt.RevalidatePgCompatibility
@@ -267,6 +285,10 @@ public:
             for (auto it : *waiting) {
                 // Leave canceled and expired V2 waiters to the regular dequeue path.
                 if (isolateContexts && (!it->IsIntrestedInResult() || it->IsPastDeadline(now))) {
+                    continue;
+                }
+                // A diagnostic request needs its own compilation even if the SQL text matches.
+                if (active.Attempt.SkipExactCache && active.CollectDiagnostics != it->CollectDiagnostics) {
                     continue;
                 }
                 if ((!it->Attempt.RecompileByUid || it->Uid == active.Uid)
@@ -489,7 +511,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             if (active.Attempt.RevalidatePgCompatibility) {
                 rule.WaitForUid = EWaitForUid::AllPrepares;
             }
-            rule.AttachReplayWithoutPublication = !stale && !active.Attempt.UseGenericPlan
+            rule.AttachReplayWithoutPublication = !stale && !active.Attempt.SkipExactCache
                 && !(active.Attempt.RevalidatePgCompatibility && (!allowCache || tableClash));
         }
 
@@ -1212,7 +1234,7 @@ private:
                             compileRequest.GenericPlanBuild->Finish(plan);
                         }
                         // A bound plan is private to this execution. A joined PREPARE still needs a UID.
-                        if (!compileRequest.Attempt.UseGenericPlan || AnyOf(waiting, [](auto it) {
+                        if (!compileRequest.Attempt.SkipExactCache || AnyOf(waiting, [](auto it) {
                             return it->CompileSettings.IsQueryActionPrepare;
                         })) {
                             auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
@@ -1546,12 +1568,8 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
-        request.Attempt.UseGenericPlan = request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
-            && !request.Attempt.RecompileByUid && !request.Attempt.SourceEntry
-            && request.CompileSettings.Action == ECompileActorAction::COMPILE
-            && AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache()
-            && request.Query.Text().StartsWith(TTableBindings::PragmaPrefix);
-        request.Attempt.EnablePreCboCache = !request.Attempt.UseGenericPlan
+        request.Attempt.SkipExactCache = request.ShouldSkipExactCache(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
+        request.Attempt.EnablePreCboCache = !request.Attempt.SkipExactCache
             && QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
             && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
@@ -1561,9 +1579,9 @@ private:
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
             request.Attempt.StartedWithSourceGraph = true;
         }
-        std::shared_ptr<TGenericPlanRequest> genericPlan;
-        if (request.Attempt.UseGenericPlan && !request.CollectDiagnostics) {
-            genericPlan = std::make_shared<TGenericPlanRequest>();
+        std::shared_ptr<TGenericPlanSettings> genericPlan;
+        if (request.CanUseGenericPlan()) {
+            genericPlan = std::make_shared<TGenericPlanSettings>();
             genericPlan->QueryContext = request.Query.CompilationContextKey();
             genericPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
             genericPlan->ConfigGeneration = ConfigGeneration;
@@ -1819,7 +1837,7 @@ TGenericPlanFuture TKqpQueryCacheV1::FindOrStartGenericPlanBuild(const TGenericP
             return NThreading::MakeFuture(plan);
         }
     }
-    return JoinOrStartGenericPlanBuildLocked(key, sizes, build, Lock);
+    return GenericBuilds.JoinOrStartLocked(key, sizes, build);
 }
 
 void TKqpQueryCacheV1::EraseIfCurrent(const TGenericPlan& candidate) {

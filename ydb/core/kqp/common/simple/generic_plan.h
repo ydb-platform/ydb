@@ -76,6 +76,14 @@ struct TGenericPlanTableStats {
     }
 };
 
+// A reusable query plan for compatible temporary tables from a pool.
+// The SQL names a logical slot such as __ydb_bind/0. Each request maps that slot to a physical
+// table via PRAGMA ydb.TableBindings, e.g. /Root/_temp/_pool_17 on one execution and
+// /Root/_temp/_pool_93 on the next.
+//
+// The cached graph uses TableSlot nodes for bound tables. The physical query stores their logical
+// paths. On a cache hit, KQP binds a private copy of the plan to the current tables using their
+// physical paths, IDs and schema versions. Fixed tables keep their original identities.
 struct TGenericPlan {
     // Identity of the entry: the optimizer choice, the query text after the bindings pragma and the
     // signatures of the bound and the fixed tables.
@@ -99,20 +107,19 @@ struct TGenericPlan {
 using TGenericPlanPtr = std::shared_ptr<const TGenericPlan>;
 using TGenericPlanFuture = NThreading::TFuture<TGenericPlanPtr>;
 
-// One instance belongs to a compilation attempt and its retry.
-struct TGenericPlanRequest {
+// Shared read-only across retries. A planner owns the mutable state of each attempt.
+struct TGenericPlanSettings {
     std::function<TGenericPlanFuture(const TGenericPlanKey&, const TVector<TGenericPlanTableStats>&)> Lookup;
     std::function<void(const TGenericPlan&)> Reject;
     TString QueryContext;
     bool DisablePgCompatibility = false;
     ui64 ConfigGeneration = 0;
-    // Exact SQL suffix after the bindings literal, including settings on the same line.
-    TString LogicalText;
-    // Canonical paths of the tables of the query, logical names included, in operation order.
-    TVector<TString> Paths;
-    std::shared_ptr<const TGenericPlan> Candidate;
-    std::shared_ptr<const TGenericPlan> Captured;
-    bool Reused = false;
+};
+
+struct TGenericPlanResult {
+    // Keep the exact candidate on failure so a retry can invalidate only the plan it tried.
+    TGenericPlanPtr Reused;
+    TGenericPlanPtr Captured;
 };
 
 } // namespace NKikimr::NKqp

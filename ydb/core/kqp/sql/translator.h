@@ -4,9 +4,14 @@
 
 namespace NKikimr::NKqp {
 
-    // Optional output for a leading PRAGMA assignment. Counts the original string token,
-    // including delimiters and escapes. The output must outlive the translator.
+    struct TKqpSqlParseInfo : NYql::TStmtParseInfo {
+        // Only collect source information when requested. Count the raw token, including escapes.
+        bool CollectSourceInfo = false;
+        size_t FirstPragmaLiteralBytes = 0;
+    };
+
+    // Optional output must outlive the translator.
     NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true,
-        size_t* firstPragmaLiteralBytes = nullptr);
+        TKqpSqlParseInfo* parseInfo = nullptr);
 
 } // namespace NKikimr::NKqp

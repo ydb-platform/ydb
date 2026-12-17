@@ -214,7 +214,7 @@ public:
     }
 
 private:
-    friend class TKqpQueryCache;
+    friend class TGenericPlanBuildRegistry;
     std::function<void(TGenericPlanPtr)> OnFinish;
 };
 
@@ -274,19 +274,29 @@ public:
     virtual size_t EraseExpiredQueries() = 0;
 
     virtual void Clear() = 0;
+};
 
-protected:
-    // Called on a miss under the same lock as the lookup, so publication cannot pass a new waiter.
-    TGenericPlanFuture JoinOrStartGenericPlanBuildLocked(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes,
-        TGenericPlanBuild& build, TAdaptiveLock& lock);
+// A miss and a reservation must be atomic with respect to publication. Each cache
+// owns its registry and uses the same lock for both storage and in-flight builds.
+class TGenericPlanBuildRegistry {
+public:
+    TGenericPlanBuildRegistry(TKqpQueryCache& owner, TAdaptiveLock& lock)
+        : Owner(owner)
+        , Lock(lock)
+    {}
+
+    TGenericPlanFuture JoinOrStartLocked(const TGenericPlanKey& key,
+        const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build);
 
 private:
-    struct TPendingGenericPlanBuild {
+    TKqpQueryCache& Owner;
+    TAdaptiveLock& Lock;
+    struct TPending {
         TVector<TGenericPlanTableStats> Sizes;
         NThreading::TPromise<TGenericPlanPtr> Result;
     };
     // Config generation belongs to the key. Clear retires resident plans, owners finish their own waiters.
-    THashMap<TGenericPlanKey, TVector<std::shared_ptr<TPendingGenericPlanBuild>>> PendingGenericPlanBuilds;
+    THashMap<TGenericPlanKey, TVector<std::shared_ptr<TPending>>> Pending;
 };
 
 // Cache is shared between query sessions, compile service and kqp proxy.
@@ -402,6 +412,7 @@ private:
 
     TQueryCacheView CacheView;
     TAdaptiveLock Lock;
+    TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
 
     // Guarded by Lock (except the two atomics below).
     THashSet<TString> WarmupPendingHitUids;
@@ -475,7 +486,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
     bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {},
-    std::shared_ptr<TGenericPlanRequest> genericPlan = {});
+    std::shared_ptr<const TGenericPlanSettings> genericPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

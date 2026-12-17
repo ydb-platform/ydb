@@ -56,7 +56,7 @@ public:
     };
 
     struct TPrepareSettings: public TExecSettings {
-        std::shared_ptr<TGenericPlanRequest> GenericPlan;
+        std::shared_ptr<const TGenericPlanSettings> GenericPlan;
         TMaybe<bool> IsInternalCall;
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;
@@ -86,6 +86,7 @@ public:
     virtual ~IKqpHost() {}
 
     virtual TOptimizerCacheOutput TakeOptimizerCacheOutput() = 0;
+    virtual TGenericPlanResult TakeGenericPlanResult() = 0;
 
     /* Data queries */
     virtual IAsyncQueryResultPtr ExplainDataQuery(const TKqpQueryRef& query, bool isSql) = 0;

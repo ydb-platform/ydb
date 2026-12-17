@@ -14,25 +14,25 @@
 
 namespace NKikimr::NKqp {
 
-TGenericPlanFuture TKqpQueryCache::JoinOrStartGenericPlanBuildLocked(const TGenericPlanKey& key,
-    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build, TAdaptiveLock& lock)
+TGenericPlanFuture TGenericPlanBuildRegistry::JoinOrStartLocked(const TGenericPlanKey& key,
+    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build)
 {
-    auto& builds = PendingGenericPlanBuilds[key];
+    auto& builds = Pending[key];
     for (const auto& pending : builds) {
         if (TGenericPlanTableStats::Compatible(sizes, pending->Sizes)) {
             return pending->Result.GetFuture();
         }
     }
 
-    auto pending = std::make_shared<TPendingGenericPlanBuild>(TPendingGenericPlanBuild{sizes, NThreading::NewPromise<TGenericPlanPtr>()});
+    auto pending = std::make_shared<TPending>(TPending{sizes, NThreading::NewPromise<TGenericPlanPtr>()});
     // The intrusive reference keeps the concrete cache and its lock alive until completion.
-    build.OnFinish = [cache = TKqpQueryCachePtr(this), &lock, key, pending](TGenericPlanPtr plan) {
+    build.OnFinish = [this, owner = TKqpQueryCachePtr(&Owner), key, pending](TGenericPlanPtr plan) {
         {
-            TGuard<TAdaptiveLock> guard(lock);
-            auto it = cache->PendingGenericPlanBuilds.find(key);
+            TGuard<TAdaptiveLock> guard(Lock);
+            auto it = Pending.find(key);
             Erase(it->second, pending);
             if (it->second.empty()) {
-                cache->PendingGenericPlanBuilds.erase(it);
+                Pending.erase(it);
             }
         }
         // Subscribers can enter the compiler again.
@@ -187,7 +187,7 @@ public:
         if (hit) {
             return NThreading::MakeFuture(std::move(hit));
         }
-        return JoinOrStartGenericPlanBuildLocked(key, sizes, build, Lock);
+        return GenericBuilds.JoinOrStartLocked(key, sizes, build);
     }
 
     void EraseIfCurrent(const TGenericPlan& candidate) override {
@@ -485,6 +485,7 @@ private:
     ui64 CacheBytes = 0;
     ui64 PreCboGraphBytes = 0;
     const bool Enabled;
+    TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
     // One UID for text lookup. Other prepared UIDs remain addressable directly.
     THashMap<TKqpQueryId, TString> QueryIndex;
 

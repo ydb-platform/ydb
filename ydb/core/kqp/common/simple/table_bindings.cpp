@@ -17,6 +17,15 @@ bool IsNameChar(char c) {
 
 } // namespace
 
+TStringBuf TTableBindings::QueryBody(TStringBuf sql, size_t literalBytes) {
+    // The opening quote belongs to both the canonical prefix and the parser's raw token.
+    constexpr size_t offset = PragmaPrefix.size() - 1;
+    if (!HasPragma(sql) || !literalBytes || literalBytes >= sql.size() - offset) {
+        return {};
+    }
+    return sql.Tail(offset + literalBytes);
+}
+
 TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
     if (json.size() > MaxBytes) {
         error = TStringBuilder() << "table bindings exceed " << MaxBytes << " bytes";
@@ -27,24 +36,19 @@ TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
         error = "table bindings must be a JSON object";
         return Nothing();
     }
-    const NJson::TJsonValue* version = nullptr;
-    const NJson::TJsonValue* tables = nullptr;
-    for (const auto& [field, value] : root.GetMapSafe()) {
-        if (field == "version") {
-            version = &value;
-        } else if (field == "tables") {
-            tables = &value;
-        } else {
-            error = TStringBuilder() << "unknown table bindings field " << field.Quote();
-            return Nothing();
-        }
-    }
+    const auto& fields = root.GetMapSafe();
+    const auto* version = fields.FindPtr("version");
     if (!version || !version->IsInteger() || version->GetInteger() != Version) {
         error = TStringBuilder() << "table bindings must have \"version\": " << Version;
         return Nothing();
     }
+    const auto* tables = fields.FindPtr("tables");
     if (!tables || !tables->IsMap()) {
         error = "table bindings must have a \"tables\" object";
+        return Nothing();
+    }
+    if (fields.size() != 2) {
+        error = "table bindings must contain only \"version\" and \"tables\"";
         return Nothing();
     }
     const auto& entries = tables->GetMapSafe();
@@ -101,6 +105,16 @@ TString TTableBindings::Resolve(TStringBuf path) const {
     }
     // The binding is absolute: it replaces the prefix the translator added to the logical name.
     return TString::Join(*location->Physical, path.Tail(location->End));
+}
+
+TMaybe<TString> TTableBindings::ResolveColumn(TStringBuf column) const {
+    TStringBuf qualifier, field;
+    if (column.TryRSplit('.', qualifier, field)) {
+        if (const auto location = Locate(qualifier)) {
+            return TString::Join(*location->Physical, qualifier.Tail(location->End), ".", field);
+        }
+    }
+    return Nothing();
 }
 
 TString TTableBindings::ToJson() const {

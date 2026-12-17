@@ -703,6 +703,14 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(single("tmp_2", padding), EHit::GenericPlan, "[[22u]]", {"tmp_2"});
         checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
         checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
+        // A string literal can coincide with the physical path of a subsequent binding.
+        auto withLiteral = [&](const char* table) -> TString {
+            TText text;
+            const TString ref = text.Ref(table);
+            return text.Header() + prelude + " SELECT v, '/Root/_temp/tmp_2' AS tag FROM " + ref;
+        };
+        checkQuery(withLiteral("tmp_1"), EHit::Miss, R"([[11u;"/Root/_temp/tmp_2"]])", {"tmp_1"});
+        checkQuery(withLiteral("tmp_2"), EHit::GenericPlan, R"([[22u;"/Root/_temp/tmp_2"]])", {"tmp_2"});
         // A whole executable can have multiple results reading the same bound table.
         auto twoResults = [&](const char* table, bool hit, const char* expected) {
             TText text;
@@ -1130,12 +1138,19 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             "[[11u;11u]]", {"tmp_1"});
         // An index of a bound table is maintained by writes.
         write(text({"tmp_101"}, "UPDATE " + b0 + " SET v = 31ul WHERE id = 1ul"));
-        write(text({"tmp_101"}, "INSERT INTO " + b0 + " (id, v) VALUES (2ul, 32ul)"));
+        check(text({"tmp_101"}, "INSERT INTO " + b0 + " (id, v) VALUES (2ul, 32ul); "
+            "SELECT v FROM `/Root/_temp/tmp_101` VIEW by_v WHERE v = 32ul"), "[[32u]]", {"tmp_101", "tmp_101/by_v/indexImplTable"});
         check(text({"tmp_101"}, "SELECT id, v FROM " + b0 + " VIEW by_v ORDER BY v"), "[[1u;31u];[2u;32u]]", {"tmp_101/by_v/indexImplTable"});
         const auto conflict = session.ExecuteQuery(text({"tmp_101"}, "INSERT INTO " + b0 + " (id, v) VALUES (3ul, 31ul)"), tx).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), EStatus::PRECONDITION_FAILED, conflict.GetIssues().ToString());
         write(text({"tmp_101"}, "DELETE FROM " + b0 + " WHERE id = 2ul"));
-        write(text({"tmp_1"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 12ul)"));
+        // Reads must observe earlier writes through any name of the same physical table.
+        check(text({"tmp_1"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 12ul); SELECT v FROM `/Root/_temp/tmp_1`"),
+            "[[12u]]", {"tmp_1"});
+        check(text({"tmp_1", "tmp_1"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 13ul); SELECT v FROM " + b1),
+            "[[13u]]", {"tmp_1"});
+        check(text({"tmp_1"}, "UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 12ul); SELECT v FROM " + b0),
+            "[[12u]]", {"tmp_1"});
         check(text({"tmp_1"}, "SELECT t.v FROM " + b0 + " AS t"), "[[12u]]", {"tmp_1"});
         check(text({"tmp_101"}, "SELECT id FROM " + b0), "[[1u]]", {"tmp_101"});
         // Both the literal and the explicit output alias belong to the user.

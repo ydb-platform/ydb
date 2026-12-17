@@ -22,9 +22,9 @@ namespace NKikimr::NKqp {
 
     Y_UNIT_TEST_SUITE(KqpSqlTranslator) {
         Y_UNIT_TEST(LeadingPragmaLiteralBytes) {
-            size_t bytes = 0;
+            TKqpSqlParseInfo info;
             NSQLTranslation::TTranslators translators(nullptr,
-                MakeKqpSqlV1Translator(false, /*enableRemoteEmbedderAlias=*/true, &bytes), nullptr);
+                MakeKqpSqlV1Translator(false, /*enableRemoteEmbedderAlias=*/true, &info), nullptr);
             const auto settings = MakeSettings();
             const TString literal = R"sql('{"version":1,"tables":{"__ydb_bind/0_a-b_":"/Root/имя\'s;table"}}')sql";
             const TString suffix = "; PRAGMA TablePathPrefix = '/Root';\nSELECT 1";
@@ -32,11 +32,11 @@ namespace NKikimr::NKqp {
             const TString query = prefix + literal + suffix;
             const auto result = NSQLTranslation::SqlToYql(translators, query, settings);
             UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
-            UNIT_ASSERT_VALUES_EQUAL(query.substr(prefix.size() + bytes), suffix);
+            UNIT_ASSERT_VALUES_EQUAL(query.substr(prefix.size() + info.FirstPragmaLiteralBytes), suffix);
 
             const auto ordinary = NSQLTranslation::SqlToYql(translators, "SELECT 'text'", settings);
             UNIT_ASSERT_C(ordinary.IsOk(), ordinary.Issues.ToString());
-            UNIT_ASSERT_VALUES_EQUAL(bytes, 0);
+            UNIT_ASSERT_VALUES_EQUAL(info.FirstPragmaLiteralBytes, 0);
         }
 
         Y_UNIT_TEST(ScalarRemoteEmbedderAliases) {

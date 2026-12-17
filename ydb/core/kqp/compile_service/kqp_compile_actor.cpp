@@ -92,7 +92,7 @@ public:
         ECompileActorAction compileAction,
         std::shared_ptr<NYql::TExprContext> splitCtx,
         NYql::TExprNode::TPtr splitExpr,
-        bool usePessimisticLocks, TOptimizerInput optimizerInput, std::shared_ptr<TGenericPlanRequest> genericPlan)
+        bool usePessimisticLocks, TOptimizerInput optimizerInput, std::shared_ptr<const TGenericPlanSettings> genericPlan)
         : Owner(owner)
         , ModuleResolverState(moduleResolverState)
         , Counters(counters)
@@ -454,14 +454,7 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
-        if (GenericPlan) {
-            // Bound tables join the generic plan only in generic queries compiled from SQL text.
-            const auto queryType = QueryId.Settings().QueryType;
-            if (QueryId.Settings().Syntax != Ydb::Query::Syntax::SYNTAX_YQL_V1 || SplitExpr
-                || (queryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY && queryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
-                GenericPlan.reset();
-            }
-        }
+        GenericPlanResult = {};
         prepareSettings.GenericPlan = GenericPlan;
 
         switch (QueryId.Settings().Syntax) {
@@ -559,14 +552,14 @@ private:
         responseEv->CacheOutput = std::move(cacheOutput);
         responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         if (GenericPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
-            responseEv->CapturedGenericPlan = std::move(GenericPlan->Captured);
+            responseEv->CapturedGenericPlan = std::move(GenericPlanResult.Captured);
         }
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
         auto& stats = responseEv->Stats;
         // A reused generic plan is a cache hit for the client; the server counts it separately.
-        stats.FromCache = GenericPlan && GenericPlan->Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS;
+        stats.FromCache = GenericPlanResult.Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS;
         if (stats.FromCache) {
             Counters->ReportGenericPlanHit(DbCounters);
             CompileActorSpan.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
@@ -642,6 +635,9 @@ private:
         }
 
         auto kqpResult = std::move(AsyncCompileResult->GetResult());
+        if (GenericPlan) {
+            GenericPlanResult = KqpHost->TakeGenericPlanResult();
+        }
         // Native frontend fallback can switch optimizers during asynchronous
         // preparation, after the initial Prepare call has returned.
         EnableNewRBO = Config->GetEnableNewRBO();
@@ -663,11 +659,11 @@ private:
         // A reused generic plan failed on this request's tables. Compile the query on its own before
         // reporting an error. A plan rejected by its own checks leaves the cache; a schema change does not
         // blame the plan. A concurrent compilation may have replaced the entry, so only the tried one goes.
-        if (GenericPlan && GenericPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR
+        if (GenericPlanResult.Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR
             || status == Ydb::StatusIds::BAD_REQUEST || status == Ydb::StatusIds::SCHEME_ERROR
             || status == Ydb::StatusIds::PRECONDITION_FAILED || status == Ydb::StatusIds::UNSUPPORTED)) {
             if (status != Ydb::StatusIds::SCHEME_ERROR && status != Ydb::StatusIds::PRECONDITION_FAILED) {
-                GenericPlan->Reject(*GenericPlan->Candidate);
+                GenericPlan->Reject(*GenericPlanResult.Reused);
             }
             GenericPlan.reset();
             RebuildConfigAndStartCompilation(ctx, "Retry compilation without the reused generic plan", status, kqpResult.Issues());
@@ -868,7 +864,8 @@ private:
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
     TOptimizerInput OptimizerInput;
-    std::shared_ptr<TGenericPlanRequest> GenericPlan;
+    std::shared_ptr<const TGenericPlanSettings> GenericPlan;
+    TGenericPlanResult GenericPlanResult;
 };
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
@@ -882,7 +879,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState,
     ECompileActorAction compileAction, bool collectFullDiagnostics,
     std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
-    bool usePessimisticLocks, TOptimizerInput optimizerInput, std::shared_ptr<TGenericPlanRequest> genericPlan)
+    bool usePessimisticLocks, TOptimizerInput optimizerInput, std::shared_ptr<const TGenericPlanSettings> genericPlan)
 {
     return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, pathNormalizer, queryServiceConfig,
                                 moduleResolverState, counters, gUCSettings, applicationName,

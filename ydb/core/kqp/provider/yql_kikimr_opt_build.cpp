@@ -102,6 +102,8 @@ struct TKiExploreTxResults {
 
     bool ConcurrentResults = true;
     bool IsolateEffects = false;
+    const TKikimrTablesData* BoundTables = nullptr;
+    TString Cluster;
 
     THashSet<const TExprNode*> Ops;
     TVector<TExprBase> Sync;
@@ -298,7 +300,7 @@ struct TKiExploreTxResults {
         curBlock.HasUncommittedChangesRead = uncommittedChangesRead;
 
         for (const auto& [table, op] : ops) {
-            auto& currentOps = curBlock.TablePrimitiveOps[table];
+            auto& currentOps = curBlock.TablePrimitiveOps[BoundTables ? BoundTables->DependencyKey(Cluster, table) : table];
             currentOps |= op;
         }
     }
@@ -320,14 +322,14 @@ struct TKiExploreTxResults {
         curBlock.Results.push_back(result);
     }
 
-    bool HasWriteOps(std::string_view table) {
+    bool HasWriteOps(const TString& table) const {
         if (QueryBlocks.empty()) {
             return false;
         }
 
-        auto& curBlock = QueryBlocks.back();
-        auto currentOps = curBlock.TablePrimitiveOps[table];
-        return currentOps & TPrimitiveYdbOperation::Write;
+        const auto& ops = QueryBlocks.back().TablePrimitiveOps;
+        const auto* current = BoundTables ? ops.FindPtr(BoundTables->DependencyKey(Cluster, table)) : ops.FindPtr(table);
+        return current && (*current & TPrimitiveYdbOperation::Write);
     }
 
     void AddQueryBlock() {
@@ -1215,6 +1217,10 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
     TKiExploreTxResults txExplore;
     txExplore.ConcurrentResults = concurrentResults;
     txExplore.IsolateEffects = isolateEffects;
+    if (tablesData && tablesData->HasTableSlots()) {
+        txExplore.BoundTables = tablesData.Get();
+        txExplore.Cluster = kiDataSink.Cluster().StringValue();
+    }
     if (!ExploreTx(commit.World(), ctx, kiDataSink, txExplore, tablesData, types) || txExplore.HasErrors) {
         if (txExplore.HasErrors) {
             ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "ExploreTx failed"));

@@ -10,7 +10,12 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         const auto bindings = TTableBindings::Parse(R"({"tables":{"__ydb_bind/1":"/Root/other/t","__ydb_bind/0":"/Root/pool/_temp/_pool_17"},"version":1})", error);
         UNIT_ASSERT_C(bindings, error);
         UNIT_ASSERT_VALUES_EQUAL(bindings->Size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(*bindings->FindPhysical("__ydb_bind/0"), "/Root/pool/_temp/_pool_17");
+        UNIT_ASSERT_VALUES_EQUAL(*bindings->ResolveColumn("/Root/dir.v1/__ydb_bind/0.v"), "/Root/pool/_temp/_pool_17.v");
+        UNIT_ASSERT(!bindings->ResolveColumn("tag=__ydb_bind/0.v"));
+        const TString sql = "PRAGMA ydb.TableBindings = '{}'; PRAGMA TablePathPrefix = '/Root'; SELECT 1";
+        UNIT_ASSERT_VALUES_EQUAL(TTableBindings::QueryBody(sql, 4), "; PRAGMA TablePathPrefix = '/Root'; SELECT 1");
+        UNIT_ASSERT(TTableBindings::QueryBody(sql, 0).empty());
+        UNIT_ASSERT(TTableBindings::QueryBody("SELECT 1", 4).empty());
         // The binding replaces the prefix the translator added; anything under the table follows.
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/__ydb_bind/0"), "/Root/pool/_temp/_pool_17");
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/__ydb_bind/1"), "/Root/other/t");

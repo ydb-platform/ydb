@@ -269,19 +269,19 @@ namespace NKikimr::NKqp {
         class TKqpSqlParser final: public NSQLTranslation::IParser {
         public:
             TKqpSqlParser(std::unique_ptr<NSQLTranslation::IParser> parser, bool ansi,
-                          bool enableRemoteEmbedderAlias, size_t* firstPragmaLiteralBytes)
+                          bool enableRemoteEmbedderAlias, TKqpSqlParseInfo* parseInfo)
                 : Parser_(std::move(parser))
                 , Ansi_(ansi)
                 , EnableRemoteEmbedderAlias_(enableRemoteEmbedderAlias)
-                , FirstPragmaLiteralBytes_(firstPragmaLiteralBytes)
+                , ParseInfo_(parseInfo)
             {
             }
 
             google::protobuf::Message* Parse(const TString& query, const TString& queryName,
                                              NAST::IErrorCollector& err, google::protobuf::Arena* arena) override {
                 auto* ast = Parser_->Parse(query, queryName, err, arena);
-                if (FirstPragmaLiteralBytes_) {
-                    *FirstPragmaLiteralBytes_ = ast ? FirstPragmaLiteralBytes(static_cast<const TSQLv1ParserAST&>(*ast)) : 0;
+                if (ParseInfo_) {
+                    ParseInfo_->FirstPragmaLiteralBytes = ast ? FirstPragmaLiteralBytes(static_cast<const TSQLv1ParserAST&>(*ast)) : 0;
                 }
                 if (ast && EnableRemoteEmbedderAlias_ && MayContainAlias(query)) {
                     // Keep the original SQL and token positions for hints and diagnostics.
@@ -294,36 +294,36 @@ namespace NKikimr::NKqp {
             const std::unique_ptr<NSQLTranslation::IParser> Parser_;
             const bool Ansi_;
             const bool EnableRemoteEmbedderAlias_;
-            size_t* const FirstPragmaLiteralBytes_;
+            TKqpSqlParseInfo* const ParseInfo_;
         };
 
         class TKqpSqlParserFactory final: public NSQLTranslation::IParserFactory {
         public:
             TKqpSqlParserFactory(NSQLTranslation::TParserFactoryPtr factory, bool ansi,
-                                 bool enableRemoteEmbedderAlias, size_t* firstPragmaLiteralBytes)
+                                 bool enableRemoteEmbedderAlias, TKqpSqlParseInfo* parseInfo)
                 : Factory_(std::move(factory))
                 , Ansi_(ansi)
                 , EnableRemoteEmbedderAlias_(enableRemoteEmbedderAlias)
-                , FirstPragmaLiteralBytes_(firstPragmaLiteralBytes)
+                , ParseInfo_(parseInfo)
             {
             }
 
             std::unique_ptr<NSQLTranslation::IParser> MakeParser() const override {
                 return std::make_unique<TKqpSqlParser>(Factory_->MakeParser(), Ansi_,
-                    EnableRemoteEmbedderAlias_, FirstPragmaLiteralBytes_);
+                    EnableRemoteEmbedderAlias_, ParseInfo_);
             }
 
         private:
             const NSQLTranslation::TParserFactoryPtr Factory_;
             const bool Ansi_;
             const bool EnableRemoteEmbedderAlias_;
-            size_t* const FirstPragmaLiteralBytes_;
+            TKqpSqlParseInfo* const ParseInfo_;
         };
 
     } // namespace
 
     NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias,
-        size_t* firstPragmaLiteralBytes) {
+        TKqpSqlParseInfo* parseInfo) {
         NSQLTranslationV1::TLexers lexers;
         lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
         lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
@@ -331,11 +331,11 @@ namespace NKikimr::NKqp {
         NSQLTranslationV1::TParsers parsers;
         parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(isAmbiguityError);
         parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
-        if (enableRemoteEmbedderAlias || firstPragmaLiteralBytes) {
+        if (enableRemoteEmbedderAlias || parseInfo) {
             parsers.Antlr4 = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4), /*ansi=*/false,
-                enableRemoteEmbedderAlias, firstPragmaLiteralBytes);
+                enableRemoteEmbedderAlias, parseInfo);
             parsers.Antlr4Ansi = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4Ansi), /*ansi=*/true,
-                enableRemoteEmbedderAlias, firstPragmaLiteralBytes);
+                enableRemoteEmbedderAlias, parseInfo);
         }
         return NSQLTranslationV1::MakeTranslator(lexers, parsers);
     }

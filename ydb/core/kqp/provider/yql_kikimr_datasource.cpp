@@ -332,25 +332,6 @@ private:
     TTypeAnnotationContext& Types;
 };
 
-// Copies the metadata of a bound table and of its index tables under the logical name. The loaded
-// objects stay as they are; the copies get the real names back in TKikimrTablesData::BindTableSlots.
-TIntrusivePtr<TKikimrTableMetadata> RenameTableSlot(const TKikimrTableMetadata& loaded, const TString& slotPath) {
-    auto table = MakeIntrusive<TKikimrTableMetadata>(loaded);
-    const auto realPath = NKikimr::CanonizePath(loaded.Name);
-    table->Name = slotPath;
-    for (auto& impl : table->ImplTables) {
-        for (auto* link = &impl; *link; link = &(*link)->Next) {
-            auto copy = MakeIntrusive<TKikimrTableMetadata>(**link);
-            const auto implPath = NKikimr::CanonizePath(copy->Name);
-            if (implPath.size() > realPath.size() && implPath[realPath.size()] == '/' && implPath.StartsWith(realPath)) {
-                copy->Name = slotPath + implPath.substr(realPath.size());
-            }
-            *link = std::move(copy);
-        }
-    }
-    return table;
-}
-
 class TKiSourceLoadTableMetadataTransformer : public TGraphTransformerBase {
 public:
     TKiSourceLoadTableMetadataTransformer(
@@ -565,10 +546,8 @@ public:
                 } else {
                     tablePath = it.first.second;
                 }
-                // A bound table is loaded by its real path and compiled under its logical name.
-                if (const auto realPath = SessionCtx->Tables().ResolveTableSlotPath(tablePath); realPath != tablePath) {
-                    res.Metadata = RenameTableSlot(*res.Metadata, tablePath);
-                    SessionCtx->Tables().RecordTableSlot(tablePath, realPath);
+                if (SessionCtx->Tables().IsBoundPath(tablePath)) {
+                    res.Metadata = SessionCtx->Tables().RegisterTableSlot(cluster, tablePath, *res.Metadata);
                 }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
 

@@ -22,7 +22,13 @@ namespace NKikimr::NKqp {
 class TTableBindings {
 public:
     // Only the canonical spelling opts into generic plan reuse.
-    static constexpr TStringBuf PragmaPrefix = "PRAGMA ydb.TableBindings = '";
+    static bool HasPragma(TStringBuf sql) {
+        return sql.StartsWith(PragmaPrefix);
+    }
+
+    // Keep every byte after the literal, including settings on the same line.
+    static TStringBuf QueryBody(TStringBuf sql, size_t literalBytes);
+
     static constexpr TStringBuf Prefix = "__ydb_bind/";
     static constexpr size_t MaxBytes = 16 * 1024;
     static constexpr size_t MaxEntries = 256;
@@ -46,9 +52,8 @@ public:
         return ByLogical;
     }
 
-    const TString* FindPhysical(TStringBuf logical) const {
-        return ByLogical.FindPtr(logical);
-    }
+    // Resolve only the qualifier of a result column. Leave literals and unrelated aliases alone.
+    TMaybe<TString> ResolveColumn(TStringBuf column) const;
 
     // True when the path names a bound table or lies under one (an index implementation table).
     bool IsBound(TStringBuf path) const {
@@ -69,6 +74,8 @@ public:
     TString ToJson() const;
 
 private:
+    static constexpr TStringBuf PragmaPrefix = "PRAGMA ydb.TableBindings = '";
+
     struct TLocation {
         size_t Begin; // offset of the logical name in the path
         size_t End; // offset right after the logical name

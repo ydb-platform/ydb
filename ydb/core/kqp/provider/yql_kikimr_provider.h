@@ -56,6 +56,7 @@ namespace NKqp {
 struct TUserRequestContext;
 class TQueryData;
 class TCompileTrace;
+class TGenericPlanner;
 
 } // namespace NKqp
 
@@ -160,8 +161,7 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
-    std::shared_ptr<NKikimr::NKqp::TGenericPlanRequest> GenericPlan;
-    TExprNode::TPtr GenericPlanProgram;
+    std::shared_ptr<NKikimr::NKqp::TGenericPlanner> GenericPlanner;
     bool PrepareOnly = false;
 
     /*
@@ -272,7 +272,7 @@ public:
     void AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable);
 
     const TKikimrTableDescription* GetMainTableIfTableIsImplTableOfIndex(const TStringBuf& cluster, const TStringBuf& id) {
-        auto it = IndexTableToMainTable.find(TableKey(id));
+        auto it = IndexTableToMainTable.find(TableKey(cluster, id));
         if (it == IndexTableToMainTable.end()) {
             return nullptr;
         }
@@ -318,17 +318,22 @@ public:
     }
     // Physical path of a logical name or of a table under it; any other path unchanged.
     TString ResolveTableSlotPath(TStringBuf path) const;
-    void RecordTableSlot(const TString& slotPath, const TString& realPath);
+    TKikimrTableMetadataPtr RegisterTableSlot(const TString& cluster, const TString& slotPath, const TKikimrTableMetadata& loaded);
+    // Query block dependencies follow storage identity, even when two slots refer to the same table.
+    TString DependencyKey(const TString& cluster, const TString& table) const;
+    bool IsSlotTable(const TString& cluster, TStringBuf path) const;
     void BindTableSlots();
 
 private:
-    TString TableKey(TStringBuf table) const;
+    TString TableKey(TStringBuf cluster, TStringBuf table) const;
 
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
     NKikimr::NKqp::TTableBindings::TPtr Bindings;
     TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
-    THashMap<TString, TString> TableSlots; // canonical physical path -> logical key
+    // Every logical name has its own entry in Tables. After binding, any alias of a physical
+    // table can supply its metadata. An explicit reference by physical path takes precedence.
+    THashMap<std::pair<TString, TString>, TVector<TString>> TableSlots;
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

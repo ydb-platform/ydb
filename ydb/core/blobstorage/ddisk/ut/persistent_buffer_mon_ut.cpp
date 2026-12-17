@@ -233,6 +233,34 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_VALUES_EQUAL(json["tablets"][0]["barrier"].GetString(), "2");
     }
 
+    Y_UNIT_TEST(TabletsApiReportsAdjustedPage) {
+        TMonTest test;
+        test.Request("action=tablets&" + test.PBParam() + "&page=2");
+        test.ListBuffers();
+        auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsLimit, 20);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsOffset, 40);
+
+        // The list shrank before DDisk answered, so it returned the last available page.
+        auto reply = std::make_unique<NDDisk::TEvPersistentBufferInfo>();
+        reply->TabletsTotal = 21;
+        reply->TabletsOffset = 20;
+        reply->PerTabletStorageLimit = 4096;
+        reply->TabletInfos.emplace_back(42, 1, 3, 4, TInstant::Now(), TInstant::Now(), 2, 1024, 0, 0);
+        test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+
+        const auto response = test.Response();
+        UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(response.find("\r\n\r\n") + 4), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["pageSize"].GetUInteger(), 20);
+        UNIT_ASSERT_VALUES_EQUAL(json["page"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(json["pages"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(json["total"].GetString(), "21");
+        UNIT_ASSERT_VALUES_EQUAL(json["tablets"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(json["tablets"][0]["tabletId"].GetString(), "42");
+    }
+
     Y_UNIT_TEST(TabletsApiIdentifiesDirectBlockGroups) {
         const auto checkPage = [](ui32 pageSize, ui32 page, ui32 expectedRows) {
             TMonTest test;

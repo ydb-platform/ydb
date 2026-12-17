@@ -530,7 +530,6 @@ class TestStreamingInYdb(StreamingTestBase):
             local_topics,
             entity_name,
             partitions_count=10,
-            shared=True,
         )
 
         sql = R'''
@@ -539,7 +538,8 @@ class TestStreamingInYdb(StreamingTestBase):
                 $in = SELECT time FROM {inp}
                 WITH (
                     FORMAT="json_each_row",
-                    SCHEMA=(time String NOT NULL))
+                    SCHEMA=(time String NOT NULL),
+                    SHARED_READING="TRUE")
                 WHERE time like "%lunch%";
                 INSERT INTO {out} SELECT time FROM $in;
             END DO;'''
@@ -550,6 +550,7 @@ class TestStreamingInYdb(StreamingTestBase):
         kikimr.ydb_client.query(sql.format(query_name=query_name2, inp=inp, out=out))
         self.wait_completed_checkpoints(kikimr, query_name1)
         self.wait_completed_checkpoints(kikimr, query_name2)
+        self.wait_actor_count(kikimr, "FQ_ROW_DISPATCHER_SESSION", 10)
 
         data = ['{"time": "lunch time"}']
         expected_data = ['lunch time', 'lunch time']
@@ -1360,7 +1361,6 @@ FROM `{table_name}`"""
             local_topics,
             entity_name,
             partitions_count=10,
-            shared=True,
         )
 
         sql = R'''
@@ -1369,7 +1369,8 @@ FROM `{table_name}`"""
                 $in = SELECT time FROM {inp}
                 WITH (
                     FORMAT="json_each_row",
-                    SCHEMA=(time String NOT NULL))
+                    SCHEMA=(time String NOT NULL),
+                    SHARED_READING="TRUE")
                 WHERE time like "%lunch%";
                 INSERT INTO {out} SELECT time FROM $in;
             END DO;'''
@@ -1384,6 +1385,7 @@ FROM `{table_name}`"""
         # Check that streaming.query.tasks.count metric exists for both queries
         self.wait_streaming_query_metric(kikimr, query_name1, "streaming.query.tasks.count", expected_value=1)
         self.wait_streaming_query_metric(kikimr, query_name2, "streaming.query.tasks.count", expected_value=1)
+        self.wait_actor_count(kikimr, "FQ_ROW_DISPATCHER_SESSION", 10)
 
         data = ['{"time": "lunch time"}']
         expected_data = ['lunch time', 'lunch time']
@@ -1420,7 +1422,6 @@ FROM `{table_name}`"""
             local_topics,
             entity_name,
             partitions_count=1,
-            shared=True,
         )
 
         sql = R'''
@@ -1429,7 +1430,8 @@ FROM `{table_name}`"""
                 $in = SELECT value FROM {inp}
                 WITH (
                     FORMAT="json_each_row",
-                    SCHEMA=(value String NOT NULL))
+                    SCHEMA=(value String NOT NULL),
+                    SHARED_READING="TRUE")
                 WHERE value like "%value%";
                 INSERT INTO {out} SELECT value FROM $in;
             END DO;'''
@@ -1437,6 +1439,7 @@ FROM `{table_name}`"""
         query_name = f"test_read_topic_shared_reading_restart_nodes_{local_topics!s:.1}"
         kikimr.ydb_client.query(sql.format(query_name=query_name, inp=inp, out=out))
         self.wait_completed_checkpoints(kikimr, query_name)
+        self.wait_actor_count(kikimr, "FQ_ROW_DISPATCHER_SESSION", 1)
 
         self.write_stream(['{"value": "value1"}'], endpoint=endpoint)
         expected_data = ['value1']
@@ -1550,7 +1553,7 @@ FROM `{table_name}`"""
         self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool
     ) -> None:
         inp, out, endpoint = self.get_io_names(
-            kikimr, f"test_json_errors_{local_topics!s:.1}", local_topics, entity_name, partitions_count=10, shared=True
+            kikimr, f"test_json_errors_{local_topics!s:.1}", local_topics, entity_name, partitions_count=10
         )
 
         name = f"test_json_errors_{local_topics!s:.1}"
@@ -1560,19 +1563,22 @@ FROM `{table_name}`"""
                 $in = SELECT data FROM {inp}
                 WITH (
                     FORMAT="json_each_row",
-                    `skip.json.errors` = "true",
+                    SHARED_READING="TRUE",
+                    SHARED_READING_SKIP_JSON_ERRORS="TRUE",
                     SCHEMA=(time UINT32 NOT NULL, data String NOT NULL));
                 INSERT INTO {out} SELECT data FROM $in;
             END DO;'''
 
         kikimr.ydb_client.query(sql.format(query_name=name, inp=inp, out=out))
         self.wait_completed_checkpoints(kikimr, name)
+        self.wait_actor_count(kikimr, "FQ_ROW_DISPATCHER_SESSION", 10)
 
         data = ['{"time": 101, "data": "hello1"}', '{"time": 102, "data": 7777}', '{"time": 103, "data": "hello2"}']
         self.write_stream(data, partition_key="key", endpoint=endpoint)
 
         expected = ['hello1', 'hello2']
         assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
+        kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
 
     @pytest.mark.parametrize("local_topics", [False])
     def test_shared_reading_group(

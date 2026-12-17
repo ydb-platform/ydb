@@ -240,7 +240,7 @@ public:
                     .Build()
                 .RowType(expandedRowType)
                 .DataSource(pqReadTopic.DataSource().Cast<TCoDataSource>())
-                .Settings(BuildDqSourceWrapSettings(pqReadTopic, pos, ctx))
+                .Settings(BuildDqSourceWrapSettings(pqReadTopic, useSharedReading, pos, ctx))
                 .Done();
             // clang-format on
 
@@ -765,15 +765,6 @@ public:
         auto clusterConfiguration = GetClusterConfiguration(cluster);
 
         Add(props, EndpointSetting, clusterConfiguration->Endpoint, pos, ctx);
-        bool useSharedReading = UseSharedReading(clusterConfiguration, pqReadTopic, ctx);
-        Add(props, SharedReading, ToString(useSharedReading), pos, ctx);
-        Add(props, ReconnectPeriod, ToString(clusterConfiguration->ReconnectPeriod), pos, ctx);
-        Add(props, Format, format, pos, ctx);
-        Add(props, ReadGroup, clusterConfiguration->ReadGroup, pos, ctx);
-
-        if (clusterConfiguration->UseSsl) {
-            Add(props, UseSslSetting, "1", pos, ctx);
-        }
 
         if (clusterConfiguration->AddBearerToToken) {
             Add(props, AddBearerToTokenSetting, "1", pos, ctx);
@@ -783,39 +774,27 @@ public:
         TMaybe<ui64> watermarksGranularityUs;
         TMaybe<ui64> watermarksIdleTimeoutUs;
         TMaybe<ui64> watermarksLateArrivalDelayUs;
-        if (!useSharedReading && maybeWatermark) {
-            const auto watermark = maybeWatermark.Cast();
+        bool skipJsonErrors = false;
+        bool withSharedReading = false;
 
-            const auto eventTimeAndDelay = SplitWatermarkExpr(watermark, *State_, ctx);
-            if (!eventTimeAndDelay) {
-                return {};
-            }
-            std::tie(std::ignore, watermarksLateArrivalDelayUs) = *eventTimeAndDelay;
-        }
         for (const auto& setting : settings.Raw()->Children()) {
             const auto settingName = setting->Child(0)->Content();
-            if ("skip.json.errors" == settingName) {
+            if ("skip.json.errors" == settingName || "sharedreadingskipjsonerrors" == settingName) {
                 if (setting->ChildrenSize() != 2) {
-                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "Expected `skip.json.errors` = value"));
+                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "Expected `SHARED_READING_SKIP_JSON_ERRORS` = value"));
                     return {};
                 }
                 const auto settingValue = setting->Child(1);
                 if (!EnsureAtom(*settingValue, ctx)) {
                     return {};
                 }
-                bool skipJsonErrors = true;
                 if (!TryFromString<bool>(settingValue->Content(), skipJsonErrors)) {
-                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "`skip.json.errors` must be boolean type"));
+                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "`SHARED_READING_SKIP_JSON_ERRORS` must be boolean type"));
                     return {};
                 }
                 if (!skipJsonErrors) {
                     continue;
                 }
-                if (!useSharedReading) {
-                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "`skip.json.errors` is supported only in shared reading mode"));
-                    return {};
-                }
-
                 Add(props, SkipJsonErrors, ToString(skipJsonErrors), pos, ctx);
             } else if ("watermarkgranularity" == settingName) {
                 if (setting->ChildrenSize() != 2) {
@@ -890,7 +869,44 @@ public:
                 } else {
                     return {};
                 }
+            } else if ("sharedreading" == settingName) {
+                if (setting->ChildrenSize() != 2) {
+                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "Expected `SHARED_READING` = value"));
+                    return {};
+                }
+                const auto settingValue = setting->Child(1);
+                if (!EnsureAtom(*settingValue, ctx)) {
+                    return {};
+                }
+                if (!TryFromString<bool>(settingValue->Content(), withSharedReading)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "`SHARED_READING` must be boolean type"));
+                    return {};
+                }
             }
+        }
+
+        bool useSharedReading = UseSharedReading(clusterConfiguration, pqReadTopic, withSharedReading, ctx);
+        if (!useSharedReading && skipJsonErrors) {
+            ctx.AddError(TIssue(ctx.GetPosition(pqReadTopic.Pos()), "`SHARED_READING_SKIP_JSON_ERRORS` is supported only in shared reading mode"));
+            return {};
+        }
+
+        if (!useSharedReading && maybeWatermark) {
+            const auto watermark = maybeWatermark.Cast();
+
+            const auto eventTimeAndDelay = SplitWatermarkExpr(watermark, *State_, ctx);
+            if (!eventTimeAndDelay) {
+                return {};
+            }
+            std::tie(std::ignore, watermarksLateArrivalDelayUs) = *eventTimeAndDelay;
+        }
+
+        Add(props, SharedReading, ToString(useSharedReading), pos, ctx);
+        Add(props, ReconnectPeriod, ToString(clusterConfiguration->ReconnectPeriod), pos, ctx);
+        Add(props, Format, format, pos, ctx);
+        Add(props, ReadGroup, clusterConfiguration->ReadGroup, pos, ctx);
+        if (clusterConfiguration->UseSsl) {
+            Add(props, UseSslSetting, "1", pos, ctx);
         }
         if (streamingTopicReadEnabled != State_->StreamingTopicsReadByDefault) {
             Add(props, StreamingTopicRead, ToString(streamingTopicReadEnabled), pos, ctx);
@@ -965,7 +981,8 @@ public:
         return Build<TCoNameValueTupleList>(ctx, pos).Add(props).Done();
     }
 
-    NNodes::TCoNameValueTupleList BuildDqSourceWrapSettings(const TPqReadTopic& pqReadTopic, TPositionHandle pos, TExprContext& ctx) const {
+    NNodes::TCoNameValueTupleList BuildDqSourceWrapSettings(
+        const TPqReadTopic& pqReadTopic, bool useSharedReading, TPositionHandle pos, TExprContext& ctx) const {
         TVector<TCoNameValueTuple> settings;
         settings.push_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build("format") .Value(pqReadTopic.Format()).Done());
 
@@ -1008,8 +1025,7 @@ public:
             innerSettings.push_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build("compression") .Value(pqReadTopic.Compression()).Done());
         }
 
-        const auto clusterConfiguration = GetClusterConfiguration(pqReadTopic.DataSource().Cluster().StringValue());
-        Add(innerSettings, SharedReading, ToString(UseSharedReading(clusterConfiguration, pqReadTopic, ctx)), pos, ctx);
+        Add(innerSettings, SharedReading, ToString(useSharedReading), pos, ctx);
 
         if (!innerSettings.empty()) {
             // clang-format off
@@ -1033,8 +1049,8 @@ public:
         return clusterConfiguration;
     }
 
-    bool UseSharedReading(
-        const TPqClusterConfigurationSettings* clusterConfiguration, const TPqReadTopic& pqReadTopic, TExprContext& ctx) const {
+    bool UseSharedReading(const TPqClusterConfigurationSettings* clusterConfiguration, const TPqReadTopic& pqReadTopic,
+        bool withSharedReading, TExprContext& ctx) const {
         std::string_view format = pqReadTopic.Format().Ref().Content();
         const auto& settings = pqReadTopic.Settings();
         bool streamingTopicReadEnabled = State_->StreamingTopicsReadByDefault;
@@ -1048,7 +1064,7 @@ public:
                 streamingTopicReadEnabled = *parseResult;
             }
         }
-        bool useSharedReading = clusterConfiguration->SharedReading && (format == "json_each_row" || format == "raw");
+        bool useSharedReading = (clusterConfiguration->SharedReading || withSharedReading) && (format == "json_each_row" || format == "raw");
         if (!streamingTopicReadEnabled && useSharedReading) {
             ctx.AddWarning(TIssue(ctx.GetPosition(pqReadTopic.Pos()),
                 "Table topic reading is not supported with sharing reading mode. Reading without shared reading will be used."));

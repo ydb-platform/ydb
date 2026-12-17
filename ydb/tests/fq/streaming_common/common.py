@@ -1093,3 +1093,11 @@ class StreamingTestBase(TestYdsBase):
             node.start()
             kikimr.recreate_driver()
             yield
+
+    def wait_actor_count(self, kikimr: Kikimr, activity: str, expected_count: int) -> None:
+        def actor_count():
+            return sum(self.get_actor_count(kikimr, node_id, activity) for node_id in counter_nodes(kikimr.cluster))
+
+        assert wait_for(lambda: actor_count() >= expected_count, timeout_seconds=60, step_seconds=1), (
+            f"Waiting for {expected_count} {activity} actors failed, current count: {actor_count()}"
+        )

@@ -46,6 +46,7 @@ constexpr ui64 ReplacementShardId = ShardId + 1;
 constexpr ui64 OtherShardId = ShardId + 2;
 
 enum class ETableKind { Column, Row };
+using THashSharding = NKikimrSchemeOp::TColumnTableSharding::THashSharding;
 // Each partition has an exclusive upper key bound; Nothing() denotes +infinity.
 using TPartitions = TVector<std::pair<ui64, TMaybe<ui64>>>;
 
@@ -271,10 +272,12 @@ public:
 
     explicit TSinkFixture(ETableKind kind = ETableKind::Column, i64 memoryLimit = 64_MB,
             TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5,
-            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {})
+            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {},
+            TMaybe<THashSharding::EHashFunction> hashFunction = Nothing())
         : PreviousSettings(GetWriteActorSettings())
         , Kind(kind)
         , RowPartitions(std::move(partitions))
+        , HashFunction(hashFunction)
     {
         auto settings = MakeIntrusive<TWriteActorSettings>(PreviousSettings);
         settings->InFlightMemoryLimitPerActorBytes = memoryLimit;
@@ -373,12 +376,15 @@ public:
 
     void FailWriteTerminally(const TWrite& write, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
         SendWriteError(write, status);
-        Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute([](auto&, auto&) {}));
+        ExpectWriteError([](auto&, auto&) {}, "Expected the query to fail once the retry budget is exhausted");
+    }
+
+    void ExpectWriteError(TSinkOwner::TAction action, TStringBuf message) {
+        Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute(std::move(action)));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, TDuration::Seconds(1)));
-        UNIT_ASSERT_C(!Callbacks.Errors.Empty(),
-            "Expected the query to fail once the retry budget is exhausted");
+        UNIT_ASSERT_C(!Callbacks.Errors.Empty(), message);
         UNIT_ASSERT_C(Runtime.CaptureMailboxEvents(PipeCache.Hint(), PipeCache.NodeId()).empty(),
-            "Unexpected write: the failed writer must not resend anything");
+            "The failed writer must not send data to shards");
     }
 
     void FailWriteSubscribed(const TWrite& write) {
@@ -486,6 +492,9 @@ private:
         auto* sharding = info->Description.MutableSharding();
         sharding->AddColumnShards(ShardId);
         sharding->MutableHashSharding()->AddColumns("key");
+        if (HashFunction) {
+            sharding->MutableHashSharding()->SetFunction(*HashFunction);
+        }
         entry.ColumnTableInfo = std::move(info);
         Runtime.Send(event->Sender, SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request));
     }
@@ -514,6 +523,7 @@ private:
     const TWriteActorSettings PreviousSettings;
     const ETableKind Kind;
     TPartitions RowPartitions;
+    const TMaybe<THashSharding::EHashFunction> HashFunction;
     TTestActorRuntime Runtime;
     TActorId Edge;
     TActorId SchemeCache;
@@ -2672,6 +2682,28 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
 }
 
 Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
+    Y_UNIT_TEST(EmptyInputFinishesWithoutWrites) {
+        for (auto kind : {ETableKind::Row, ETableKind::Column}) {
+            TSinkFixture fixture(kind);
+            fixture.Write(TVector<ui64>{}, Nothing(), true);
+            fixture.AssertNoWrites();
+            UNIT_ASSERT(fixture.Callbacks.Finished);
+        }
+    }
+
+    Y_UNIT_TEST(RejectsMissingShardMapping) {
+        // CLOUD_LOGS cannot assign rows with only one sharding column.
+        TSinkFixture fixture(ETableKind::Column, 64_MB, {}, 5, false, {}, THashSharding::HASH_FUNCTION_CLOUD_LOGS);
+        fixture.ExpectWriteError([](auto& sink, auto& factory) {
+            sink.SendData(MakeData(factory, {42}), 0, Nothing(), true);
+        }, "Expected a non-empty batch without a target shard to fail");
+
+        UNIT_ASSERT_C(fixture.Callbacks.ErrorStatus == NYql::NDqProto::StatusIds::INTERNAL_ERROR,
+            NYql::NDqProto::StatusIds_StatusCode_Name(fixture.Callbacks.ErrorStatus));
+        UNIT_ASSERT_STRING_CONTAINS(fixture.Callbacks.Errors.ToOneLineString(), "No shards found for Arrow batch");
+        UNIT_ASSERT(!fixture.Callbacks.Finished);
+    }
+
     // These event-driven scenarios reproduce the stable-version failures.
     // Main retains in-flight column batches during re-resolution; the same tests
     // also verify checkpoint and backpressure behavior under that retry policy.

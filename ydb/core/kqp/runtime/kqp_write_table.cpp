@@ -504,8 +504,9 @@ public:
     }
 
     void ShardAndFlushBatch(TRecordBatchPtr&& unshardedBatch, bool force) {
-        for (auto [shardId, shardBatch] : Sharding->SplitByShardsToArrowBatches(
-                                                    unshardedBatch, NKikimr::NMiniKQL::GetArrowMemoryPool())) {
+        auto split = Sharding->SplitByShardsToArrowBatches(unshardedBatch, NKikimr::NMiniKQL::GetArrowMemoryPool());
+        Y_ENSURE(!split.empty() || !unshardedBatch->num_rows(), "No shards found for Arrow batch");
+        for (auto [shardId, shardBatch] : split) {
             const i64 shardBatchMemory = NArrow::GetBatchDataSize(shardBatch);
             YDB_LOG_ENSURE(shardBatchMemory != 0);
 

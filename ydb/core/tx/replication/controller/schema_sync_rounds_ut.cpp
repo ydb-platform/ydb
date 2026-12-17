@@ -1019,9 +1019,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.WaitFor([&] { return DstEndOffset(env) == 2u; }, "mirror still running");
     }
 
-    // CheckTopic rejects the split graph: the poller still describes the legacy topic so adoption applies the split policy.
-    Y_UNIT_TEST(LegacyTopicSplitBeforeAdoptionReportsIssue) {
-        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+    // A source split before the first walk: the legacy mirror is adopted and PQ keeps replaying splits.
+    Y_UNIT_TEST(LegacyTopicSplitBeforeAdoptionIsFollowed) {
+        auto flags = LegacyTopicFlags();
+        flags.FeatureFlags.SetEnableTopicSchemaReplication(true);
+        TSchemaSyncEnv env(false, flags, {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
         const auto legacy = TargetIds(env.Describe());
@@ -1029,7 +1031,29 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         SplitSrcPartition(env, 0);
 
         StartCatalog(env, true);
-        env.WaitFor([&] { return HasTargetIssue(env.Describe(), SrcTopic, "unsplit contiguous partitions"); }, "split issue");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 1; }, "adopted");
+        env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
+        env.WaitFor([&] { return DstEndOffset(env, 1) == 1u; }, "child partition mirrored");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+        UNIT_ASSERT_C(!HasTargetIssue(desc, SrcTopic, ""), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+    }
+
+    // Without split replay the poller still describes the legacy topic, so adoption reports why it cannot be followed.
+    Y_UNIT_TEST(LegacyTopicSplitWithoutReplayReportsIssue) {
+        auto flags = LegacyTopicFlags();
+        flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        TSchemaSyncEnv env(false, flags, {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+        SplitSrcPartition(env, 0);
+
+        StartCatalog(env, true);
+        env.WaitFor([&] { return HasTargetIssue(env.Describe(), SrcTopic, "split replay is disabled"); }, "split issue");
         const auto desc = env.Describe();
         UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());

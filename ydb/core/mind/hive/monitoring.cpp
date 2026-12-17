@@ -2305,11 +2305,11 @@ public:
         out << "<div class='row' style='margin-top:50px'>";
 
         out << "<div class='form-group'><label for='tablets_group' style='padding-right:10px'>Groups of Tablet:</label>";
-        out << "<input type='text' id='tablets_group'><input type='submit' value='open' onclick=\"window.open(document.URL + '&page=Groups&tablet_id=' + this.previousSibling.value);\">";
+        out << "<input type='text' id='tablets_group'><input type='submit' value='open' onclick=\"window.open('?TabletID=" << Self->HiveId << "&page=Groups&tablet_id=' + encodeURIComponent(this.previousSibling.value));\">";
         out << "</div>";
 
         out << "<div class='form-group'><label for='groups_tablet' style='padding-right:10px'>Tablets of Group:</label>";
-        out << "<input type='text' id='groups_tablet'><input type='submit' value='open' onclick=\"window.open(document.URL + '&page=Groups&group_id=' + this.previousSibling.value);\">";
+        out << "<input type='text' id='groups_tablet'><input type='submit' value='open' onclick=\"window.open('?TabletID=" << Self->HiveId << "&page=Groups&group_id=' + encodeURIComponent(this.previousSibling.value));\">";
         out << "</div>";
 
         out << "</div>";

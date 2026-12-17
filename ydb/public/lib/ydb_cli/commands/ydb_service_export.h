@@ -84,6 +84,9 @@ protected:
     TString EncryptionAlgorithm;
     TString EncryptionKey;
     TString EncryptionKeyFile;
+
+private:
+    bool ShouldExpandItems() const;
 };
 
 class TCommandExportToS3 : public TCommandExportBase,

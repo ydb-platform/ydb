@@ -699,7 +699,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             .ExpectS3Endpoint(TEST_S3_ENDPOINT)
             .ExpectS3AccessKey("test-key")
             .ExpectS3SecretKey("test-access-key")
-            .ExpectCommonSourcePrefix(GetDatabase() + "/root/path")
+            .ExpectCommonSourcePrefix("root/path")
             .ExpectCommonDstPrefix("dest/prefix")
             .ExpectItem("/test_database/root/path/path", "")
             .ExpectItem("/test_database/root/path/srcpath", "dstpath");
@@ -898,6 +898,20 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             ExpectFail();
 
             RunCli(ExportArgs({"--root-path", root, "--exclude", "^skip$"}));
+        }
+    }
+
+    Y_UNIT_TEST_F(PassRootPathUnchangedForServerExpansion, TExportFixture) {
+        for (const TString& root : {TString("/"), GetDatabase().substr(1) + "/backup"}) {
+            Service<TExportImpl>()
+                .ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root)
+                .ExpectCommonDstPrefix("dst");
+
+            RunCli(ExportArgs({"--root-path", root}));
         }
     }
 

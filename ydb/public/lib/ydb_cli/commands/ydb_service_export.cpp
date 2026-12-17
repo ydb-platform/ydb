@@ -371,12 +371,18 @@ void TCommandExportBase::Parse(TConfig& config) {
     ParseOutputFormats();
 }
 
+bool TCommandExportBase::ShouldExpandItems() const {
+    // A common destination lets the server expand directories when the CLI has no exclusions to apply.
+    return !CommonDestinationPrefix || !ExclusionPatterns.empty();
+}
+
 void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
+    const bool expandItems = ShouldExpandItems();
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
-    // With a relative database name, the server resolves the supplied root and applies exclusions.
-    if (CommonSourcePath && !relativeDatabase) {
+    // Normalize the root for directory listing when the CLI can resolve it against the database path.
+    if (CommonSourcePath && expandItems && !relativeDatabase) {
         if (CommonSourcePath.StartsWith('/')) {
             CommonSourcePath = NormalizePath(CommonSourcePath);
         } else {
@@ -390,7 +396,7 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
 
     for (auto& item : Items) {
         if (CommonSourcePath && item.Source && item.Source[0] != '/'
-            && (!relativeDatabase || !CommonDestinationPrefix || !ExclusionPatterns.empty())) {
+            && (!relativeDatabase || expandItems)) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -464,9 +470,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
 
     settings.IncludeIndexData(IncludeIndexData);
 
-    // YDB supported recursive directories handling along with --destination-prefix option.
-    // So if we use it, then we can suppose that YDB already supports expanding of items.
-    const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
     const TString sourceRoot = CommonSourcePath ? CommonSourcePath
         : (relativeDatabase ? TString(".") : NormalizePath(config.Database));
@@ -480,7 +483,7 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TExportClient client(driver);
     TTableClient tableClient(driver);
 
-    if (expandItems) {
+    if (ShouldExpandItems()) {
         const TStringBuf exportRootForExclusions = relativeDatabase || ExclusionPatterns.empty() ? TStringBuf{} : TStringBuf(sourceRoot);
         static const TVector<TRegExMatch> noExclusions;
         const auto& exclusionPatterns = relativeDatabase ? noExclusions : ExclusionPatterns;

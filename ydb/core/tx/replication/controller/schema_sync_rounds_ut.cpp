@@ -1074,6 +1074,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         CheckDisputedTopicCreation(EGate::LaterStep, true);
     }
 
+    // Path, kind and TxId are cluster-local: the changefeed the controller made on the table is not.
+    Y_UNIT_TEST(UpgradedCatalogNeedsTheTableChangefeed) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+        const TString stream = env.Describe().GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        // The source now holds t1 with the same TxId and without the changefeed, as a foreign one would.
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` DROP CHANGEFEED `" << stream << "`;");
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: /Root/src/t1 lacks changefeed " + stream;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
+            << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
     // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.
     Y_UNIT_TEST(PausedLegacyCatalogWaitsForSourceCheck) {
         TSchemaSyncEnv env;

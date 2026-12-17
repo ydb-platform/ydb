@@ -57,6 +57,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         bool Recheck = false; // the identity check after the walk
         ui64 ListedStep = 0; // the plan step the listing gave the object a describe checks
         bool Disputed = false; // a describe disagreed with the listed creation; kept across retries
+        TString ExpectedStream; // first-time adoption: the stream the controller made on a followed object
     };
 
     static TString ChildOf(const TString& parent, const std::string& name) {
@@ -343,9 +344,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     break;
                 }
                 const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
-                if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
+                const bool known = Known.contains(std::make_pair(table.SrcPath, table.Identity));
+                const auto stream = known ? ExpectedStreams.Value(src, TString()) : TString();
+                if (table.Finished && (!known || stream)) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
-                        .ObjectIdx = Result->Objects.size() - 1});
+                        .ObjectIdx = Result->Objects.size() - 1, .ExpectedStream = stream});
+                } else if (stream && !Result->UndescribedFollowed) {
+                    Result->UndescribedFollowed = src;
                 }
                 break;
             }
@@ -378,9 +383,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 }
                 const auto& topic = AddSeen(TReplication::ETargetKind::Topic, src, dst, child);
                 if (topic.Finished) {
+                    const bool known = Known.contains(std::make_pair(src, topic.Identity));
                     SendRequest(TRequest{.Kind = EKind::DescribeTopic, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic,
-                        .ListedStep = child.CreatedAt.PlanStep});
+                        .ListedStep = child.CreatedAt.PlanStep,
+                        .ExpectedStream = known ? ExpectedStreams.Value(src, TString()) : TString()});
                 } else if (Known.contains(std::make_pair(src, topic.Identity)) && !Result->UndescribedFollowed) {
                     Result->UndescribedFollowed = src;
                 }
@@ -417,6 +424,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return MaybeDone();
         }
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
+        if (req->ExpectedStream) {
+            return TableStreamChecked(*req, result);
+        }
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
         }
@@ -448,6 +458,29 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             table.Indexes.emplace_back(index.GetIndexName());
         }
         MaybeDone();
+    }
+
+    // A followed table proves the source only with the changefeed the controller made on it.
+    void TableStreamChecked(TRequest& req, const NYdb::NTable::TDescribeTableResult& result) {
+        if (!result.IsSuccess() && result.GetStatus() != NYdb::EStatus::SCHEME_ERROR && MaybeRetry(req, result)) {
+            return;
+        }
+        if (!result.IsSuccess()) {
+            if (!Result->UndescribedFollowed) {
+                Result->UndescribedFollowed = req.SrcPath;
+            }
+        } else if (!AnyOf(result.GetTableDescription().GetChangefeedDescriptions(), [&](const auto& changefeed) {
+            return changefeed.GetName() == req.ExpectedStream;
+        })) {
+            NoteMissingStream(req, "changefeed");
+        }
+        MaybeDone();
+    }
+
+    void NoteMissingStream(const TRequest& req, TStringBuf noun) {
+        if (!Result->MissingStream) {
+            Result->MissingStream = TStringBuilder() << req.SrcPath << " lacks " << noun << ' ' << req.ExpectedStream;
+        }
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
@@ -504,6 +537,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         auto& topic = Result->Objects[req->ObjectIdx];
         const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
         const bool newTopic = !known && !Request.LegacyTopics.contains(topic.SrcPath);
+        if (req->ExpectedStream && !AnyOf(description.GetConsumers(), [&](const auto& consumer) {
+            return consumer.GetConsumerName() == req->ExpectedStream;
+        })) {
+            NoteMissingStream(*req, "consumer");
+        }
         auto error = CheckTopic(Request.RowConsistency, description);
         const auto& partitions = description.GetPartitions();
         // Only roots are provisioned by the controller. The mirror recreates children by replaying splits.
@@ -1131,6 +1169,9 @@ public:
         for (const auto& known : Request.Known) {
             Known.emplace(CanonizePath(known.SrcPath), known.Identity);
             KnownKinds.emplace(CanonizePath(known.SrcPath), known.Kind);
+            if (known.StreamName) {
+                ExpectedStreams.emplace(CanonizePath(known.SrcPath), known.StreamName);
+            }
         }
         if (Request.FollowTopics) {
             MirrorError = Request.TopicMirrorError;
@@ -1211,6 +1252,7 @@ private:
     TVector<std::pair<TString, TString>> Roots;
     THashSet<std::pair<TString, TString>> Known;
     THashMap<TString, TReplication::ETargetKind> KnownKinds;
+    THashMap<TString, TString> ExpectedStreams; // by source path
     TString MirrorError;
 
     ui64 NextId = 1;

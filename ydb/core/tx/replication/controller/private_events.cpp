@@ -321,6 +321,7 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " SourceMismatch: " << SourceMismatch
         << " DisputedCreation: " << DisputedCreation
         << " UndescribedFollowed: " << UndescribedFollowed
+        << " MissingStream: " << MissingStream
     << " }";
     return out;
 }

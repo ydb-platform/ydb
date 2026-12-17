@@ -2211,6 +2211,51 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
     }
 
+    // Before a first identity is adopted, a followed object must carry the stream the controller made on it.
+    Y_UNIT_TEST(FirstAdoptionChecksExpectedStream) {
+        using EKind = TReplication::ETargetKind;
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20), Entry("topic", EType::Topic, 10, 30)};
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+        f.State->Topics["/Root/app/topic"] = CreatedAt(TopicProto(1), 30);
+
+        // Steady state: a known table is not described.
+        auto result = f.Run(f.TopicRequest({{"/Root/app/t", "20"}, {"/Root/app/topic", "30", EKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+
+        const TVector<TSchemaRoundRequest::TKnown> adopting = {
+            {"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "30", EKind::Topic, "consumer"}};
+        result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "/Root/app/t lacks changefeed feed");
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
+
+        f.State->Tables["/Root/app/t"].add_changefeeds()->set_name("feed");
+        result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "/Root/app/topic lacks consumer consumer");
+
+        f.State->Topics["/Root/app/topic"].add_consumers()->set_name("consumer");
+        result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").Targets.size(), 1);
+
+        // A table that cannot be described proves nothing either.
+        f.State->Errors["table:/Root/app/t"] = {NYdb::EStatus::SCHEME_ERROR};
+        result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT(FindTable(*result, "/Root/app/t").SrcPath);
+    }
+
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
         TFixture f;
         f.Runtime.GetAppData().FeatureFlags.SetEnableTopicSchemaReplication(true);

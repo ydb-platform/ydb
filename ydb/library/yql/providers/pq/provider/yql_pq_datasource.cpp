@@ -155,21 +155,19 @@ public:
 
         auto settings = Build<TCoNameValueTupleList>(ctx, read.Pos());
 
-        for (const auto& setting : read.Ref().Child(4)->Children()) {
-            if (setting->Head().IsAtom("consumer")) {
-                if (!State_->IsYtflowEngine()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(setting->Pos()), "CONSUMER hint is not supported"));
-                    return nullptr;
-                }
-                if (!EnsureTupleSize(*setting, 2, ctx) || !EnsureAtom(*setting->Child(1), ctx)) {
-                    return nullptr;
-                }
-                if (setting->Child(1)->Content().empty()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(setting->Pos()), "CONSUMER must not be empty"));
-                    return nullptr;
-                }
-                settings.Add(setting);
+        if (auto consumer = topicKeyParser.GetConsumer()) {
+            if (!State_->IsYtflowEngine()) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER hint is not supported"));
+                return nullptr;
             }
+            if (!EnsureTupleSize(*consumer, 2, ctx) || !EnsureAtom(*consumer->Child(1), ctx)) {
+                return nullptr;
+            }
+            if (consumer->Child(1)->Content().empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER must not be empty"));
+                return nullptr;
+            }
+            settings.Add(std::move(consumer));
         }
 
         bool hasDateTimeFormat = false;

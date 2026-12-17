@@ -35,12 +35,14 @@ namespace {
         for (size_t i : order) {
             candidates.push_back(labeled[i].Candidate);
         }
-        const auto kept = SelectRestoredPersistentBufferRecords(candidates);
-        UNIT_ASSERT_VALUES_EQUAL(kept.size(), candidates.size());
+        const auto verdicts = SelectRestoredPersistentBufferRecords(candidates);
+        UNIT_ASSERT_VALUES_EQUAL(verdicts.size(), candidates.size());
         std::vector<TString> labels;
-        for (size_t i = 0; i < kept.size(); ++i) {
-            if (kept[i]) {
+        for (size_t i = 0; i < verdicts.size(); ++i) {
+            if (verdicts[i] == EPersistentBufferRestoreVerdict::Keep) {
                 labels.push_back(labeled[order[i]].Label);
+            } else if (verdicts[i] == EPersistentBufferRestoreVerdict::Conflict) {
+                labels.push_back("conflict:" + labeled[order[i]].Label);
             }
         }
         std::sort(labels.begin(), labels.end());
@@ -256,14 +258,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
     }
 
     // Nothing orders two intact headers without a sequence that share a data sector. Only one of the
-    // records may own it.
+    // records may own it, and the other is reported.
     Y_UNIT_TEST(UnorderedRecordsNeverShareDataSector) {
         const std::vector<TLabeledCandidate> sharing{
             Candidate("first", 1, 0, 10, {11}, true),
             Candidate("second", 2, 0, 20, {11}, true),
         };
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {0, 1})), "first ");
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {1, 0})), "second ");
+        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {0, 1})), "conflict:second first ");
+        UNIT_ASSERT_VALUES_EQUAL(Join(Select(sharing, {1, 0})), "conflict:first second ");
     }
 
     // Headers written before the sequence existed keep the first valid candidate for a key.

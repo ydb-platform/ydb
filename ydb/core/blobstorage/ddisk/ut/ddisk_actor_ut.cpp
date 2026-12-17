@@ -4149,8 +4149,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 for (ui32 chunk : chunks) {
                     allocator.AddNewChunk(chunk);
                 }
-                std::map<NDDisk::TPersistentBufferId, NDDisk::TPersistentBuffer> buffers;
-                restored.RestoreBarriers(buffers, allocator);
+                restored.RestoreBarriers(allocator);
                 for (ui32 i = 0; i < (registration ? 3u : 2u); ++i) {
                     UNIT_ASSERT(restored.HasBarrier(100 + i));
                     UNIT_ASSERT_VALUES_EQUAL(restored.GetBarrier(100 + i).Lsn, registration ? 0 : (i ? 20 : 30));

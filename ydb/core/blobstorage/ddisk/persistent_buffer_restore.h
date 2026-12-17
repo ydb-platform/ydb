@@ -14,11 +14,21 @@ namespace NKikimr::NDDisk {
         ui64 Sequence = 0;
         // Record.Sectors[0] is the header sector, the rest are data sectors.
         TPersistentBuffer::TRecord Record;
-        // Every data sector matches its checksum.
+        // Every data sector matches its checksum, and no barrier or erase covers the record.
         bool Valid = false;
     };
 
-    // Chooses the candidates that restore keeps: the result has one flag per candidate.
-    std::vector<bool> SelectRestoredPersistentBufferRecords(const std::vector<TPersistentBufferRestoreCandidate>& candidates);
+    enum class EPersistentBufferRestoreVerdict : ui8 {
+        Keep,
+        // Not valid, or superseded by another header.
+        Drop,
+        // Shares a data sector with a kept record, and nothing on disk tells which of them is live.
+        Conflict,
+    };
+
+    // Chooses the candidates that restore keeps: the result has one verdict per candidate. The candidates
+    // of one header must be adjacent. Kept candidates have distinct keys and never share a data sector.
+    std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(
+        const std::vector<TPersistentBufferRestoreCandidate>& candidates);
 
 } // NKikimr::NDDisk

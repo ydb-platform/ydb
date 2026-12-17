@@ -749,15 +749,35 @@ namespace NKikimr::NDDisk {
                 }
                 return true;
             };
+            PersistentBufferBarriersManager.RestoreBarriers(PersistentBufferSpaceAllocator);
+            PersistentBufferBarriersManager.RestoreErases(PersistentBufferSpaceAllocator);
+            UpdateRegisteredTabletsCounter();
             for (auto& candidate : PersistentBufferRestoreRecords) {
-                candidate.Valid = isRestoredRecordValid(candidate.Record);
+                const auto& id = candidate.Id;
+                // Without an ownership marker, remnants of a retired registration are not live data.
+                // An erased record must not take the place of a live one, so erases go before the selection.
+                candidate.Valid = PersistentBufferBarriersManager.HasBarrier(id.TabletId, id.DirectBlockGroupIndex)
+                    && !PersistentBufferBarriersManager.IsErased(id)
+                    && isRestoredRecordValid(candidate.Record);
             }
-            const auto kept = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
+            const auto verdicts = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
             for (size_t i = 0; i < PersistentBufferRestoreRecords.size(); ++i) {
                 auto& candidate = PersistentBufferRestoreRecords[i];
                 const auto& id = candidate.Id;
                 auto& record = candidate.Record;
-                if (!kept[i]) {
+                if (verdicts[i] == EPersistentBufferRestoreVerdict::Conflict) {
+                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped a record that shares a data sector with a restored one, their order is unknown",
+                        {"marker", "BSPB"},
+                        {"PBufferId", SelfId()},
+                        {"tabletId", id.TabletId},
+                        {"generation", id.Generation},
+                        {"directBlockGroupIndex", id.DirectBlockGroupIndex},
+                        {"VChunkIndex", record.VChunkIndex},
+                        {"lsn", id.Lsn},
+                        {"sequence", candidate.Sequence});
+                    continue;
+                }
+                if (verdicts[i] == EPersistentBufferRestoreVerdict::Drop) {
                     if (candidate.Valid) {
                         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer superseded record in persistent buffer",
                             {"marker", "BSPB"},
@@ -778,13 +798,6 @@ namespace NKikimr::NDDisk {
             decltype(PersistentBufferRestoreRecords)().swap(PersistentBufferRestoreRecords);
             PersistentBufferDataSectorChecksums.clear();
 
-            PersistentBufferBarriersManager.RestoreBarriers(PersistentBuffers, PersistentBufferSpaceAllocator);
-            UpdateRegisteredTabletsCounter();
-            // Without an ownership marker, remnants of a retired registration are not live data.
-            std::erase_if(PersistentBuffers, [this](const auto& item) {
-                return !PersistentBufferBarriersManager.HasBarrier(item.first.TabletId, item.first.DirectBlockGroupIndex);
-            });
-            PersistentBufferBarriersManager.RestoreErases(PersistentBuffers, PersistentBufferSpaceAllocator);
             for (const auto& [key, location] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {
                 const auto barrier = PersistentBufferBarriersManager.GetBarrier(key.TabletId, key.DirectBlockGroupIndex);
                 if (barrier.Generation == Max<ui32>() && barrier.Lsn == Max<ui64>()) {

@@ -1,18 +1,95 @@
 #include "persistent_buffer_restore.h"
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
+#include <library/cpp/containers/absl/flat_hash_set.h>
 
 #include <algorithm>
+#include <numeric>
+#include <span>
 
 namespace NKikimr::NDDisk {
 
     namespace {
 
-        // The greatest sequences of the headers that use a sector: of any header, and of a kept one.
-        struct TSectorClaim {
+        using TCandidates = std::vector<TPersistentBufferRestoreCandidate>;
+
+        constexpr ui32 NoCandidate = Max<ui32>();
+
+        struct TSectorUsage {
+            // The greatest sequence of the headers that use the sector.
             ui64 Sequence = 0;
-            ui64 KeptSequence = 0;
+            // The first candidate of the header that sits in the sector.
+            ui32 Header = NoCandidate;
+            // The kept candidate that has its data in the sector.
+            ui32 Owner = NoCandidate;
         };
+
+        // Dense per chunk: restore of a full persistent buffer references millions of sectors.
+        class TSectorUsageMap {
+        public:
+            // The reference is valid until the next call.
+            TSectorUsage& operator[](const TPersistentBufferSectorInfo& sector) {
+                auto& chunk = Chunks[sector.ChunkIdx];
+                if (chunk.size() <= sector.SectorIdx) {
+                    chunk.resize(sector.SectorIdx + 1);
+                }
+                return chunk[sector.SectorIdx];
+            }
+
+        private:
+            absl::flat_hash_map<ui32, std::vector<TSectorUsage>> Chunks;
+        };
+
+        TPersistentBufferLocation Location(const TPersistentBufferSectorInfo& sector) {
+            return {.ChunkIdx = static_cast<ui32>(sector.ChunkIdx), .SectorIdx = static_cast<ui32>(sector.SectorIdx)};
+        }
+
+        std::span<const TPersistentBufferSectorInfo> DataSectors(const TPersistentBufferRestoreCandidate& candidate) {
+            return std::span(candidate.Record.Sectors).subspan(1);
+        }
+
+        // The end of the range of candidates that share the header of the candidate at begin.
+        size_t HeaderEnd(const TCandidates& candidates, size_t begin) {
+            const auto header = Location(candidates[begin].Record.Sectors[0]);
+            size_t end = begin + 1;
+            while (end < candidates.size() && Location(candidates[end].Record.Sectors[0]) == header) {
+                ++end;
+            }
+            return end;
+        }
+
+        // If a data sector of header X now holds header Y, then either X is older than Y, or the write of X
+        // did not complete and was never acknowledged. Y took its sectors after their previous owner freed
+        // them, so a record of X that shares a data sector with Y is dead even if its data looks intact. This
+        // is proven by the disk itself and holds whatever sequences the headers have.
+        std::vector<bool> FindLiveCandidates(const TCandidates& candidates, TSectorUsageMap& sectors) {
+            std::vector<bool> live(candidates.size());
+            for (size_t begin = 0, end; begin < candidates.size(); begin = end) {
+                end = HeaderEnd(candidates, begin);
+                absl::flat_hash_set<TPersistentBufferLocation> reused;
+                for (size_t i = begin; i < end; ++i) {
+                    for (const auto& sector : DataSectors(candidates[i])) {
+                        const ui32 header = sectors[sector].Header;
+                        if (header == NoCandidate) {
+                            continue;
+                        }
+                        for (size_t j = header, headerEnd = HeaderEnd(candidates, header); j < headerEnd; ++j) {
+                            for (const auto& reusedSector : DataSectors(candidates[j])) {
+                                reused.insert(Location(reusedSector));
+                            }
+                        }
+                    }
+                }
+                for (size_t i = begin; i < end; ++i) {
+                    const auto data = DataSectors(candidates[i]);
+                    live[i] = candidates[i].Valid && (reused.empty()
+                        || std::none_of(data.begin(), data.end(), [&](const auto& sector) {
+                            return reused.contains(Location(sector));
+                        }));
+                }
+            }
+            return live;
+        }
 
     } // anonymous
 
@@ -23,59 +100,62 @@ namespace NKikimr::NDDisk {
     // a failed attempt, an erased record, or a record whose freed sectors were reused.
     //
     // Headers written without a sequence (before it was introduced, or by an older binary after a rollback)
-    // carry 0, so their place in the log is unknown. They lose only to a kept candidate: one with a greater
-    // sequence that shares the key or a sector, or one earlier in scan order with the same key. Sectors are
-    // not checked among equal sequences (batch siblings and legacy headers).
-    std::vector<bool> SelectRestoredPersistentBufferRecords(const std::vector<TPersistentBufferRestoreCandidate>& candidates) {
-        std::vector<size_t> order(candidates.size());
-        for (size_t i = 0; i < order.size(); ++i) {
-            order[i] = i;
+    // carry 0, so the sequence does not tell their place in the log. They lose only to a kept candidate: one
+    // that shares the key or a data sector. If that candidate has no greater sequence either, the choice
+    // between the two is arbitrary.
+    std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(const TCandidates& candidates) {
+        Y_ABORT_UNLESS(candidates.size() < NoCandidate);
+        TSectorUsageMap sectors;
+        for (size_t begin = 0; begin < candidates.size(); begin = HeaderEnd(candidates, begin)) {
+            sectors[candidates[begin].Record.Sectors[0]].Header = begin;
         }
-        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
-            const auto& cx = candidates[x];
-            const auto& cy = candidates[y];
-            if (cx.Sequence != cy.Sequence) {
-                return cx.Sequence > cy.Sequence;
+        const std::vector<bool> live = FindLiveCandidates(candidates, sectors);
+
+        std::vector<ui32> order(candidates.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](ui32 x, ui32 y) {
+            if (candidates[x].Sequence != candidates[y].Sequence) {
+                return candidates[x].Sequence > candidates[y].Sequence;
             }
-            return cx.Valid && !cy.Valid;
+            return live[x] && !live[y];
         });
 
-        // Dense per-chunk claims: restore of a full persistent buffer references millions of sectors.
-        absl::flat_hash_map<ui32, std::vector<TSectorClaim>> claimedSectors;
         // Key -> whether a kept candidate claimed it.
         absl::flat_hash_map<TPersistentBufferRecordId, bool> claimedKeys;
         claimedKeys.reserve(candidates.size());
 
-        std::vector<bool> kept(candidates.size());
-        for (const size_t i : order) {
+        std::vector<EPersistentBufferRestoreVerdict> verdicts(candidates.size(), EPersistentBufferRestoreVerdict::Drop);
+        for (const ui32 i : order) {
             const auto& candidate = candidates[i];
             const bool legacy = candidate.Sequence == 0;
             bool superseded = false;
+            bool conflict = false;
             for (const auto& sector : candidate.Record.Sectors) {
-                auto& claims = claimedSectors[sector.ChunkIdx];
-                if (claims.size() <= sector.SectorIdx) {
-                    claims.resize(sector.SectorIdx + 1);
-                }
-                const auto& claim = claims[sector.SectorIdx];
-                if ((legacy ? claim.KeptSequence : claim.Sequence) > candidate.Sequence) {
-                    superseded = true;
+                auto& usage = sectors[sector];
+                superseded |= !legacy && usage.Sequence > candidate.Sequence;
+                usage.Sequence = Max(usage.Sequence, candidate.Sequence);
+                if (usage.Owner != NoCandidate) {
+                    const bool ownerNewer = candidates[usage.Owner].Sequence > candidate.Sequence;
+                    superseded |= ownerNewer;
+                    conflict |= !ownerNewer;
                 }
             }
             const auto [keyIt, inserted] = claimedKeys.try_emplace(candidate.Id, false);
-            if (!inserted && (keyIt->second || !legacy)) {
-                superseded = true;
+            superseded |= !inserted && (keyIt->second || !legacy);
+            if (!live[i] || superseded) {
+                continue;
             }
-            kept[i] = !superseded && candidate.Valid;
-            keyIt->second = keyIt->second || kept[i];
-            for (const auto& sector : candidate.Record.Sectors) {
-                auto& claim = claimedSectors[sector.ChunkIdx][sector.SectorIdx];
-                claim.Sequence = Max(claim.Sequence, candidate.Sequence);
-                if (kept[i]) {
-                    claim.KeptSequence = Max(claim.KeptSequence, candidate.Sequence);
-                }
+            if (conflict) {
+                verdicts[i] = EPersistentBufferRestoreVerdict::Conflict;
+                continue;
+            }
+            verdicts[i] = EPersistentBufferRestoreVerdict::Keep;
+            keyIt->second = true;
+            for (const auto& sector : DataSectors(candidate)) {
+                sectors[sector].Owner = i;
             }
         }
-        return kept;
+        return verdicts;
     }
 
 } // NKikimr::NDDisk

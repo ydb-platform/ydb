@@ -1531,8 +1531,14 @@ private:
         result.Body["alternate_synchronized_piles"] = static_cast<ui64>(alternates.GetArray().size());
         result.Body["alternate_synchronized_pile_names"] = std::move(alternates);
         result.Body["cli_command"] = decision.CliCommand;
-        result.Body["pending_mutation"] = Desired.PendingMutation ? PlanJson(TPlan{Desired.PendingMutation->ExpectedGeneration,
-            Desired.PendingMutation->Update, decision.Plan->Endpoint}) : NJson::TJsonValue();
+        result.Body["pending_mutation"] = NJson::TJsonValue();
+        if (const auto& pending = Desired.PendingMutation) {
+            auto& item = result.Body["pending_mutation"];
+            item["expected_generation"] = ::ToString(pending->ExpectedGeneration);
+            item["update"] = UpdateJson(pending->Update);
+            item["kind"] = ToString(pending->Kind);
+            item["origin"] = ToString(pending->Origin);
+        }
         result.Body["evidence"] = NJson::TJsonValue(NJson::JSON_MAP);
         for (const auto& [name, verdict] : Health.Piles) {
             result.Body["evidence"][name]["verdict"] = ToString(verdict.Verdict);

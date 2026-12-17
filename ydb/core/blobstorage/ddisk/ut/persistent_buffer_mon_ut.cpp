@@ -168,6 +168,9 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         reply->PendingEvents = reply->DiskOperationsInflight = 0;
         test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
+        const auto serviceId = ToString(test.PB);
+        UNIT_ASSERT_STRING_CONTAINS(response, "<div class=\"pb-mon-buffer\" data-pb=\"" + serviceId + "\">");
+        UNIT_ASSERT_STRING_CONTAINS(response, "<div class=\"pb-mon-tablets\" data-pb=\"" + serviceId + "\">");
         UNIT_ASSERT_STRING_CONTAINS(response, "aria-expanded=\"false\">Show tablets");
         UNIT_ASSERT_STRING_CONTAINS(response, "pb-mon-tablets-content\" hidden");
         UNIT_ASSERT(!response.Contains("id=\"pb-mon-showTablets\""));

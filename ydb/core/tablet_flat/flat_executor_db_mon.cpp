@@ -246,6 +246,13 @@ constexpr TStringBuf PageScript = R"js(
             restart.textContent = 'Restart browsing';
             next.append('Could not load a compatible table page. ', restart);
         }
+        const exhausted = next.querySelector('#db-exhausted');
+        if (exhausted) {
+            nav.querySelector('#db-exhausted')?.remove();
+            nav.prepend(exhausted);
+            page.inert = false;
+            return;
+        }
         const table = page.querySelector('table.table-sortable');
         const settings = table.config?.originalSettings;
         if (settings) {
@@ -253,22 +260,13 @@ constexpr TStringBuf PageScript = R"js(
             // The filter widget finishes asynchronously and still needs the old table config.
             if (table.config.widgetOptions.filter_initialized) sorter.trigger('destroy');
             else sorter.one('filterInit', () => queueMicrotask(() => {
-                if (!table.isConnected) sorter.trigger('destroy'); // Back may have restored this page.
+                if (!table.isConnected) sorter.trigger('destroy');
             }));
         }
         page.replaceWith(next);
         if (next.querySelector('#go-form')) bindPage();
         next.scrollIntoView();
-        const back = next.querySelector('#db-back');
-        if (back) {
-            back.classList.remove('hidden');
-            back.onclick = () => {
-                page.inert = false;
-                next.replaceWith(page);
-                if (settings) window.jQuery(table).tablesorter(settings);
-                page.scrollIntoView();
-            };
-        } else if (settings) {
+        if (settings) {
             window.jQuery(next).find('table.table-sortable').tablesorter(settings);
         }
     }
@@ -330,7 +328,7 @@ constexpr TStringBuf PageScript = R"js(
                         // This tablesorter updates parsed text only. Filters also use the raw cell.
                         const row = config.cache[0].normalized[cell.parentElement.sectionRowIndex];
                         row[config.columns].raw[cell.cellIndex] = window.jQuery.tablesorter.getElementText(config, cell, cell.cellIndex);
-                        window.jQuery(table).trigger('updateCell', [cell, false]);
+                        window.jQuery(table).trigger('updateCell', [cell, true]);
                     }
                 }
             } catch {
@@ -719,7 +717,7 @@ public:
                     if (table->Columns.at(columns[i]).IsSensitive) {
                         row << "<i>&lt;HIDDEN VALUE&gt;</i>";
                     } else if (iter->Row().GetCellOp(i) == NTable::ELargeObj::Inline &&
-                               (tuple.Columns[i].Size() <= MaxInlineBytes || (preview && IsEscapedString(tuple.Types[i].GetTypeId())))) {
+                               (tuple.Columns[i].Size() <= MaxInlineBytes || ((preview || Scan.LastKey.empty()) && IsEscapedString(tuple.Types[i].GetTypeId())))) {
                         RenderValue(row, tuple, i, stringLimit);
                     } else if (Scan.LastKey.empty()) {
                         row << "<i>Cannot expand this key</i>";
@@ -813,10 +811,10 @@ public:
                 << "<span class='glyphicon glyphicon-" << icon << "' aria-hidden='true'></span> " << label << "</button>";
         };
         if (Scan.RenderedRows.empty()) {
-            out << (exact ? "No matching row." : reverse ? "No earlier rows." : "No more rows.");
             if (reverse || cgi.Has("After")) {
-                out << " <button id='db-back' type='button' class='btn btn-default btn-sm hidden'>"
-                       "<span class='glyphicon glyphicon-arrow-left' aria-hidden='true'></span> Back</button>";
+                out << "<span id='db-exhausted' role='status'>" << (reverse ? "No earlier rows." : "No more rows.") << "</span>";
+            } else {
+                out << (exact ? "No matching row." : "No more rows.");
             }
             if (seek) {
                 Scan.FirstKey = EncodeKey(prefix, Scan.RequestKey.GetBuffer());

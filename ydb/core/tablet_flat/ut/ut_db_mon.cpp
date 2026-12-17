@@ -563,7 +563,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         UNIT_ASSERT_VALUES_EQUAL(GetOffsetScanDataSteps(last), 5);
         auto exhausted = env.Follow(last, "Next");
         UNIT_ASSERT_STRING_CONTAINS(exhausted, "No more rows.");
-        UNIT_ASSERT_STRING_CONTAINS(exhausted, "Back</button>");
+        UNIT_ASSERT_STRING_CONTAINS(exhausted, "id='db-exhausted' role='status'");
         auto prev = env.Follow(last, "Prev");
         AssertRenderedWindow(prev, 5985, 10);
         auto start = env.Follow(prev, "Prev");
@@ -795,7 +795,8 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         UNIT_ASSERT(!html.Contains("data-key="));
         UNIT_ASSERT(!html.Contains(">Show value</button>"));
         UNIT_ASSERT_STRING_CONTAINS(html, "&lt;HIDDEN VALUE&gt;");
-        UNIT_ASSERT_STRING_CONTAINS(html, "Cannot expand");
+        UNIT_ASSERT_STRING_CONTAINS(html, TString(1024, 'x'));
+        UNIT_ASSERT(!html.Contains(TString(1025, 'x')));
     }
 
     Y_UNIT_TEST(ResumeAcrossDeletedKeys)

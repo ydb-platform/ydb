@@ -95,11 +95,10 @@ namespace NKikimr::NDDisk {
             ui64 Lsn;
             ui32 Generation;
             ui32 Index;
-            bool Live;
 
             bool operator<(const TOrderItem& other) const {
-                return std::tie(other.Sequence, other.Live, other.Generation, other.Lsn, Index)
-                    < std::tie(Sequence, Live, Generation, Lsn, other.Index);
+                return std::tie(other.Sequence, other.Generation, other.Lsn, Index)
+                    < std::tie(Sequence, Generation, Lsn, other.Index);
             }
         };
 
@@ -114,8 +113,9 @@ namespace NKikimr::NDDisk {
     // Headers written without a sequence (before it was introduced, or by an older binary after a rollback)
     // carry 0, so the sequence does not tell their place in the log. They lose only to a kept candidate: one
     // that shares the key or a data sector. Losing a data sector is a conflict, because such a record may be
-    // the live one. The choice is then a guess: a header with a sequence is usually newer, and of two headers
-    // without it the one with the greater LSN is.
+    // the live one. The choice is then a guess. A header with a sequence wins: it is newer after an upgrade,
+    // but older if the other one was written during a rollback. Of two headers without a sequence, the one
+    // with the greater LSN wins.
     std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(
         const TPersistentBufferRestoreCandidates& candidates)
     {
@@ -135,7 +135,6 @@ namespace NKikimr::NDDisk {
                 .Lsn = candidate.Id.Lsn,
                 .Generation = candidate.Id.Generation,
                 .Index = i,
-                .Live = live[i],
             });
         }
         std::sort(order.begin(), order.end());
@@ -164,7 +163,7 @@ namespace NKikimr::NDDisk {
             }
             const auto [keyIt, inserted] = claimedKeys.try_emplace(i, false);
             superseded |= !inserted && (keyIt->second || !legacy);
-            if (!item.Live || superseded) {
+            if (!live[i] || superseded) {
                 continue;
             }
             if (conflict) {

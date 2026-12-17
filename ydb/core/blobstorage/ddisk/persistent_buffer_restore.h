@@ -15,7 +15,8 @@ namespace NKikimr::NDDisk {
         ui64 Sequence = 0;
         // Record.Sectors[0] is the header sector, the rest are data sectors.
         TPersistentBuffer::TRecord Record;
-        // Every data sector matches its checksum, and no barrier or erase covers the record.
+        // The namespace is registered, no barrier or erase covers the record, and every data sector matches
+        // its checksum.
         bool Valid = false;
     };
 

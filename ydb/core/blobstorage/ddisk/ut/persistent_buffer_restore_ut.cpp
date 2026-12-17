@@ -2,6 +2,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/string/join.h>
+
 #include <algorithm>
 
 namespace NKikimr::NDDisk {
@@ -49,14 +51,6 @@ namespace {
         return labels;
     }
 
-    TString Join(const std::vector<TString>& labels) {
-        TStringBuilder result;
-        for (const auto& label : labels) {
-            result << label << ' ';
-        }
-        return result;
-    }
-
     ui32 HeaderSector(const TLabeledCandidate& labeled) {
         return labeled.Candidate.Record.Sectors[0].SectorIdx;
     }
@@ -78,7 +72,7 @@ namespace {
                 order.insert(order.end(), records.begin(), records.end());
             }
             const auto kept = Select(labeled, order);
-            UNIT_ASSERT_VALUES_EQUAL_C(Join(kept), Join(expected), "scan order " << Join([&] {
+            UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq(" ", kept), JoinSeq(" ", expected), "scan order " << JoinSeq(" ", [&] {
                 std::vector<TString> names;
                 for (size_t i : order) {
                     names.push_back(labeled[i].Label);
@@ -205,8 +199,8 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
             Candidate("live-copy", 1, 0, 20, {21}, true),
             Candidate("reuser", 2, 5, 12, {11}, true),
         };
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(copies, {0, 1, 2})), "conflict:dead-copy live-copy reuser ");
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(copies, {1, 0, 2})), "live-copy reuser ");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(copies, {0, 1, 2})), "conflict:dead-copy live-copy reuser");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(copies, {1, 0, 2})), "live-copy reuser");
     }
 
     // An intact but superseded sequenced copy is dead and does not hide a legacy record: neither by key...
@@ -229,14 +223,16 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
 
     // Headers without a sequence: a batch record was erased, and a later record took its sectors, so that
     // the header of the later record sits in a data sector of the batch. That proves which header is older,
-    // although both records are intact because they have identical bytes.
+    // although both records are intact because they have identical bytes. Neither the reused data sector
+    // nor the record that reused it has to be the first one.
     Y_UNIT_TEST(LegacyReuserOwnsSectorOfErasedBatchRecord) {
         CheckEveryScanOrder({
-            Candidate("overwritten", 1, 0, 10, {11}, false),
-            Candidate("revalidated", 2, 0, 10, {12}, true),
-            Candidate("sibling", 3, 0, 10, {13}, true),
-            Candidate("reuser", 4, 0, 11, {12}, true),
-        }, {"reuser", "sibling"});
+            Candidate("overwritten", 1, 0, 10, {11, 12}, false),
+            Candidate("revalidated", 2, 0, 10, {13}, true),
+            Candidate("sibling", 3, 0, 10, {14}, true),
+            Candidate("reuser-sibling", 4, 0, 12, {15}, true),
+            Candidate("reuser", 5, 0, 12, {13}, true),
+        }, {"reuser", "reuser-sibling", "sibling"});
     }
 
     // The same when the erased record was written again: the rewrite is kept, not the old copy.
@@ -288,8 +284,8 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
             Candidate("first", 1, 0, 10, {11}, true),
             Candidate("second", 1, 0, 20, {21}, true),
         };
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(bothValid, {0, 1})), "first ");
-        UNIT_ASSERT_VALUES_EQUAL(Join(Select(bothValid, {1, 0})), "second ");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(bothValid, {0, 1})), "first");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(bothValid, {1, 0})), "second");
     }
 }
 

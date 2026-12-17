@@ -760,6 +760,7 @@ namespace NKikimr::NDDisk {
                     && !PersistentBufferBarriersManager.IsErased(id)
                     && isRestoredRecordValid(candidate.Record);
             }
+            PersistentBufferDataSectorChecksums.clear();
             const auto verdicts = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
             for (const auto verdict : verdicts) {
                 // Free the candidates on the way: with millions of records they take gigabytes.
@@ -767,24 +768,16 @@ namespace NKikimr::NDDisk {
                 PersistentBufferRestoreRecords.pop_front();
                 const auto& id = candidate.Id;
                 auto& record = candidate.Record;
-                if (verdict == EPersistentBufferRestoreVerdict::Conflict) {
-                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped a record that shares a data sector with a restored one, their order is unknown",
-                        {"marker", "BSPB"},
-                        {"PBufferId", SelfId()},
-                        {"tabletId", id.TabletId},
-                        {"generation", id.Generation},
-                        {"directBlockGroupIndex", id.DirectBlockGroupIndex},
-                        {"VChunkIndex", record.VChunkIndex},
-                        {"lsn", id.Lsn},
-                        {"sequence", candidate.Sequence});
-                    continue;
-                }
-                if (verdict == EPersistentBufferRestoreVerdict::Drop) {
+                if (verdict != EPersistentBufferRestoreVerdict::Keep) {
                     if (candidate.Valid) {
-                        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer superseded record in persistent buffer",
+                        const bool conflict = verdict == EPersistentBufferRestoreVerdict::Conflict;
+                        YDB_LOG_COMP(conflict ? PRI_ERROR : PRI_DEBUG, NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped an intact record",
                             {"marker", "BSPB"},
                             {"PBufferId", SelfId()},
+                            {"reason", (conflict ? "shares a data sector with a restored record, their order is unknown" : "superseded")},
                             {"tabletId", id.TabletId},
+                            {"generation", id.Generation},
+                            {"directBlockGroupIndex", id.DirectBlockGroupIndex},
                             {"VChunkIndex", record.VChunkIndex},
                             {"lsn", id.Lsn},
                             {"sequence", candidate.Sequence});
@@ -796,7 +789,6 @@ namespace NKikimr::NDDisk {
                 const bool inserted = pb.Records.emplace(id.Lsn, std::move(record)).second;
                 Y_ABORT_UNLESS(inserted);
             }
-            PersistentBufferDataSectorChecksums.clear();
 
             for (const auto& [key, location] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {
                 const auto barrier = PersistentBufferBarriersManager.GetBarrier(key.TabletId, key.DirectBlockGroupIndex);

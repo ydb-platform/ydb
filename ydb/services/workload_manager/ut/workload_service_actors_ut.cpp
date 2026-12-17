@@ -62,7 +62,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
         auto failedResponse = FetchPool(ydb, ydb->GetSettings().PoolId_, userSID);
         UNIT_ASSERT_VALUES_EQUAL_C(failedResponse->Get()->Status, Ydb::StatusIds::UNAUTHORIZED, failedResponse->Get()->Issues.ToOneLineString());
         UNIT_ASSERT_STRING_CONTAINS(failedResponse->Get()->Issues.ToString(),
-            TStringBuilder() << "You don't have access permissions for resource pool " << ydb->GetSettings().PoolId_);
+            TStringBuilder() << "You do not have permission to use resource pool \"" << ydb->GetSettings().PoolId_ << "\".");
 
         TSampleQueries::CheckSuccess(ydb->ExecuteQuery(TStringBuilder() << R"(
             GRANT SELECT ROW ON `/Root/.metadata/workload_manager/pools/)"
@@ -78,7 +78,8 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
 
         auto response = FetchPool(ydb, "another_pool_id");
         UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::NOT_FOUND, response->Get()->Issues.ToOneLineString());
-        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Issues.ToString(), TStringBuilder() << "Resource pool another_pool_id not found");
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Issues.ToString(),
+            R"(Resource pool "another_pool_id" does not exist or you do not have permission to describe it.)");
     }
 
     Y_UNIT_TEST(TestCreateDefaultPool) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/base/defs.h>
 #include <ydb/public/api/protos/ydb_persqueue_v1.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>

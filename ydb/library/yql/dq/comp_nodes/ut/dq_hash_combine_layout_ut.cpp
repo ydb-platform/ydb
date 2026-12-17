@@ -9,6 +9,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
+#include <util/generic/size_literals.h>
+
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -243,6 +246,55 @@ Y_UNIT_TEST_SUITE(TDqHashCombineLayoutTest) {
             UNIT_ASSERT(!unpacked[0]);
             layout.Destroy(first.Data());
         }
+    }
+
+    Y_UNIT_TEST(NativeStringSecondCopyFailure) {
+        TLayoutTestEnv env;
+        auto* string = env.Data<char*>();
+        std::vector<TType*> keys(3, string);
+        std::vector<TType*> states = {string};
+        TDqHashCombineLayout layout(keys, states, {false, true, true});
+        TStorage storage(layout.GetRecordSize());
+        const TString bytes(128_KB, 'x');
+        const TUnboxedValue owner = MakeString(NUdf::TStringRef(bytes));
+        auto& alloc = *TlsAllocState;
+        const auto allocated = alloc.GetAllocated();
+        const auto limit = alloc.GetLimit();
+        Y_DEFER { alloc.SetLimit(limit); };
+        alloc.SetLimit(allocated + 192_KB);
+
+        const auto& keyLayout = layout.GetKeyLayout();
+        const auto copies = alloc.GetOffloadedAllocCount();
+        std::vector<TUnboxedValuePod> borrowed(3, owner);
+        UNIT_ASSERT_EXCEPTION(keyLayout.PackWithRefs(borrowed, storage.Data()), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 1);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
+
+        std::vector<TUnboxedValue> values(4, owner);
+        UNIT_ASSERT_EXCEPTION((void)layout.PackForInsert(values, storage.Data()), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetOffloadedAllocCount(), copies + 2);
+        UNIT_ASSERT_VALUES_EQUAL(alloc.GetAllocated(), allocated);
+        UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 1).HasValue());
+        UNIT_ASSERT(!keyLayout.GetString(storage.Data(), 2).HasValue());
+        UNIT_ASSERT(values.back());
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
+    }
+
+    Y_UNIT_TEST(DiscardRestoredRecordBeforeInsert) {
+        TLayoutTestEnv env;
+        std::vector<TType*> types = {env.Data<char*>()};
+        TDqHashCombineLayout layout(types, types, {true});
+        TStorage storage(layout.GetRecordSize());
+        const TUnboxedValue owner = MakeString("a long string used for both key and state");
+        std::vector<TUnboxedValue> values(2, owner);
+        {
+            auto rollback = layout.PackForInsert(values, storage.Data());
+            UNIT_ASSERT(layout.GetKeyLayout().GetString(storage.Data(), 0).IsExternal());
+            UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 2);
+        }
+        UNIT_ASSERT(!layout.GetKeyLayout().GetString(storage.Data(), 0).HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(owner.RefCount(), 1);
     }
 
     Y_UNIT_TEST(NativeStringPartialMove) {

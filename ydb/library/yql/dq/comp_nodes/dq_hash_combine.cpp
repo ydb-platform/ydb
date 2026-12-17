@@ -43,6 +43,7 @@ bool SpillingTime() {
     return !HasMemoryForProcessing() || TlsAllocState->GetMaximumLimitValueReached();
 }
 
+// Keeping the function around for debugging
 [[maybe_unused]] void DebugPrintUV(TUnboxedValuePod& uv) {
     Cerr << "----- UV at " << (size_t)(&uv) << Endl;
     Cerr << "Refcount: " << uv.RefCount() << Endl;
@@ -129,7 +130,7 @@ struct TSegmentedArena
     {
     }
 
-    void* Alloc(const ui32 tag) {
+    TPageEntry* GetPageForAlloc(const ui32 tag) {
         MKQL_ENSURE(AllocSize > 0, "Allocation size must be specified via Format(...)");
 
         auto& prevPtr = PagesByTag.at(tag);
@@ -152,22 +153,22 @@ struct TSegmentedArena
                 pagePtr->Tag = tag;
                 pagePtr->Used = 0;
             }
-            NeedNewPages = (LastUsedPage == Pages.end() && PageCapacity == 1);
             PagesByTag[tag] = pagePtr;
         } else {
             pagePtr = prevPtr;
-            NeedNewPages = (LastUsedPage == Pages.end() && (PageCapacity - 1) == pagePtr->Used);
         }
-
-        UsedMem += AllocSize;
-        return static_cast<void*>(static_cast<char*>(pagePtr->Page) + (AllocSize * pagePtr->Used++));
+        return pagePtr;
     }
 
-    void CancelAlloc(const ui32 tag) {
-        auto& prevPtr = PagesByTag.at(tag);
-        MKQL_ENSURE(prevPtr != nullptr && prevPtr->Used, "CancelAlloc doesn't match Alloc");
-        --prevPtr->Used;
-        UsedMem -= AllocSize;
+    template <typename T = char, typename TInit>
+    T* Alloc(const ui32 tag, TInit&& init) {
+        auto* page = GetPageForAlloc(tag);
+        auto* record = reinterpret_cast<T*>(static_cast<char*>(page->Page) + AllocSize * page->Used);
+        init(record);
+        ++page->Used;
+        UsedMem += AllocSize;
+        NeedNewPages = LastUsedPage == Pages.end() && page->Used == PageCapacity;
+        return record;
     }
 
     // Iterate all entries ignoring tags
@@ -206,6 +207,22 @@ struct TSegmentedArena
     }
 };
 
+template <typename TGetValue>
+void FillWithRefs(TUnboxedValuePod* values, size_t count, TGetValue&& getValue) {
+    size_t filled = 0;
+    TDeferredOnceFunction rollback([&]() noexcept {
+        for (size_t i = 0; i < filled; ++i) {
+            values[i].UnRef();
+        }
+    });
+    for (; filled < count; ++filled) {
+        const auto value = getValue(filled);
+        value.Ref();
+        values[filled] = value;
+    }
+    std::move(rollback).Drop();
+}
+
 std::optional<size_t> EstimateUvPackSize(const TArrayRef<const TUnboxedValuePod> items, const TArrayRef<TType* const> types) {
     size_t sizeSum = 0;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -224,11 +241,9 @@ std::optional<size_t> EstimateUvPackSize(const TArrayRef<const TUnboxedValuePod>
 class IAggregation
 {
 public:
-    virtual size_t GetStateSize() const = 0; // in bytes
     virtual void InitState(void* rawState, TUnboxedValue* const* row) = 0;
     virtual void UpdateState(void* rawState, TUnboxedValue* const* row) = 0;
     virtual void ExtractState(void* rawState, TUnboxedValue* const* output) = 0;
-    virtual void ForgetState(void* rawState) = 0;
 
     virtual ~IAggregation() {
     }
@@ -254,10 +269,6 @@ public:
     {
     }
 
-    size_t GetStateSize() const override {
-        return Layout.GetSize();
-    }
-
     // Assumes the key part of the Finish lambda input has been initialized
     void ExtractState(void* rawState, TUnboxedValue* const* output) override {
         Layout.UnpackMoveTo(rawState, [&](size_t index, TUnboxedValue&& value) {
@@ -271,11 +282,6 @@ public:
                 *out = node->GetValue(Ctx);
             }
         }
-
-    }
-
-    void ForgetState(void* rawState) override {
-        Layout.Destroy(rawState);
     }
 };
 
@@ -834,21 +840,11 @@ protected:
     // (inverse of ExtractPassthroughKey)
     void ExtractKey(TUnboxedValuePod* keyBuffer)
     {
-        auto keys = keyBuffer;
-        try {
-            for (ui32 i = 0U; i < Nodes.KeyNodes.size(); ++i) {
-                auto& keyField = Nodes.KeyNodes[i]->RefValue(Ctx);
-                keyField = Nodes.KeyResultNodes[i]->GetValue(Ctx);
-                *keys = keyField;
-                keys->Ref();
-                keys++;
-            }
-        } catch (...) {
-            for (auto* key = keyBuffer; key != keys; ++key) {
-                key->UnRef();
-            }
-            throw;
-        }
+        FillWithRefs(keyBuffer, Nodes.KeyNodes.size(), [&](size_t i) -> TUnboxedValuePod {
+            auto& keyField = Nodes.KeyNodes[i]->RefValue(Ctx);
+            keyField = Nodes.KeyResultNodes[i]->GetValue(Ctx);
+            return keyField;
+        });
     }
 
     struct TPerBucketSpillage {
@@ -1023,18 +1019,13 @@ protected:
         StoreContainsPackedRecords = true;
         Store->Format(1, RecordLayout.GetRecordSize());
 
-        const ui32 keysCount = KeyTypes.size();
-        const ui32 keyAndStatesCount = KeysAndStatesWidth;
-
         {
             TWideUnboxedValuesSpillerAdapter& stateSpiller = *currentSpill.Spillage[bucket].SpilledState;
             [[maybe_unused]] size_t readStateItems = 0;
-            TUnboxedValueVector logicalTuple(keyAndStatesCount);
+            TUnboxedValueVector logicalTuple(KeysAndStatesWidth);
             TArrayRef<TUnboxedValue> keyAndStateArr(logicalTuple);
 
             while (!stateSpiller.Empty()) {
-                char* record = static_cast<char*>(Store->Alloc(0));
-                RecordLayout.Clear(record);
                 for (auto& uv : keyAndStateArr) {
                     uv = TUnboxedValue{};
                 }
@@ -1048,21 +1039,18 @@ protected:
                     auto stuff = readFuture->ExtractValue();
                     MKQL_ENSURE(stuff.has_value(), "A spilled blob is missing while reading back the aggregation state");
                     stateSpiller.AsyncReadCompleted(std::move(stuff.value()), Ctx.HolderFactory);
-                    Store->CancelAlloc(0);
                     continue;
                 }
                 ++readStateItems;
 
                 const ui64 hash = Hasher(reinterpret_cast<TUnboxedValuePod*>(logicalTuple.data()));
-                RecordLayout.GetKeyLayout().PackMove(
-                    TArrayRef<TUnboxedValue>(logicalTuple.data(), keysCount), record);
-                RecordLayout.GetStateLayout().PackMove(
-                    TArrayRef<TUnboxedValue>(logicalTuple.data() + keysCount, keyAndStatesCount - keysCount),
-                    record + StatesOffset);
-                bool isNew = false;
-                Map->Insert(record, GlobalHashToRhItemHash(hash), isNew);
-
-                MKQL_ENSURE(isNew, "Every key in the spilled state must be unique");
+                Store->Alloc(0, [&](char* record) {
+                    auto rollback = RecordLayout.PackForInsert(keyAndStateArr, record);
+                    bool isNew = false;
+                    Map->Insert(record, GlobalHashToRhItemHash(hash), isNew);
+                    MKQL_ENSURE(isNew, "Every key in the spilled state must be unique");
+                    std::move(rollback).Drop();
+                });
             }
         }
 
@@ -1196,15 +1184,10 @@ protected:
 
     Y_NO_INLINE char* CreateRecord(TArrayRef<TUnboxedValuePod> keyBuf, ui32 bucketId,
         TArrayRef<const TDqHashCombineString> strings) {
-        auto* record = static_cast<char*>(Store->Alloc(bucketId));
-        RecordLayout.GetStateLayout().Clear(record + StatesOffset);
-        try {
+        return Store->Alloc(bucketId, [&](char* record) {
+            RecordLayout.GetStateLayout().Clear(record + StatesOffset);
             RecordLayout.GetKeyLayout().PackWithRefs(keyBuf, record, strings);
-        } catch (...) {
-            Store->CancelAlloc(bucketId);
-            throw;
-        }
-        return record;
+        });
     }
 
     Y_FORCE_INLINE char* FindOrInsertRecord(TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash, ui32 bucketId, bool& isNew,
@@ -1262,17 +1245,14 @@ protected:
         }
 
         if (!SpillingStack.empty()) {
-            auto rowBuffer = static_cast<TUnboxedValuePod*>(Store->Alloc(bucketId));
-            std::fill_n(rowBuffer, InputUnpackedWidth, TUnboxedValuePod{});
-            for (size_t i = 0; i < InputUnpackedWidth; ++i) {
-                if (!strings.empty() && NativeInputKeys[i]) {
-                    auto value = strings[*NativeInputKeys[i]].ToValue();
-                    rowBuffer[i] = value.Release();
-                } else {
-                    rowBuffer[i] = *input[i];
-                }
-                rowBuffer[i].Ref();
-            }
+            auto* rowBuffer = Store->Alloc<TUnboxedValuePod>(bucketId, [&](TUnboxedValuePod* row) {
+                FillWithRefs(row, InputUnpackedWidth, [&](size_t i) -> TUnboxedValuePod {
+                    if (!strings.empty() && NativeInputKeys[i]) {
+                        return strings[*NativeInputKeys[i]].ToValue().Release();
+                    }
+                    return *input[i];
+                });
+            });
             if (SampleSpillingInput) {
                 auto estimated = EstimateUvPackSize(
                     TArrayRef<const TUnboxedValuePod>(rowBuffer, InputUnpackedWidth),
@@ -1775,8 +1755,7 @@ protected:
                 DrainArenaIterator = Store->Iterator();
             }
             while (void* tuple = DrainArenaIterator.Next()) {
-                RecordLayout.GetStateLayout().Destroy(static_cast<char*>(tuple) + StatesOffset);
-                RecordLayout.GetKeyLayout().Destroy(tuple);
+                RecordLayout.Destroy(tuple);
             }
         } else if (!SpillingStack.empty()) {
             // Release input tuples not yet flushed to disk
@@ -2369,24 +2348,21 @@ public:
                 break;
             }
 
-            try {
-                FinalizeRecord(tuple, OutputBufferPointers.data(), false);
+            TDeferredOnceFunction rollback([&]() noexcept { RecordLayout.Destroy(tuple); });
+            FinalizeRecord(tuple, OutputBufferPointers.data(), false);
 
-                for (size_t i = 0; i < OutputColumns; ++i) {
-                    if constexpr (NativeStrings) {
-                        if (const auto key = NativeOutputKeys[i]) {
-                            blockBuilders[i]->Add(MakeStringBlockItem(RecordLayout.GetKeyLayout().GetString(tuple, *key)));
-                            continue;
-                        }
+            for (size_t i = 0; i < OutputColumns; ++i) {
+                if constexpr (NativeStrings) {
+                    if (const auto key = NativeOutputKeys[i]) {
+                        blockBuilders[i]->Add(MakeStringBlockItem(RecordLayout.GetKeyLayout().GetString(tuple, *key)));
+                        continue;
                     }
-                    blockBuilders[i]->Add(OutputItemConverters[i]->MakeItem(OutputBuffer[i]));
-                    OutputBuffer[i] = TUnboxedValuePod();
                 }
-            } catch (...) {
-                RecordLayout.GetKeyLayout().Destroy(tuple);
-                RecordLayout.GetStateLayout().Destroy(static_cast<char*>(tuple) + StatesOffset);
-                throw;
+                blockBuilders[i]->Add(OutputItemConverters[i]->MakeItem(OutputBuffer[i]));
+                OutputBuffer[i] = TUnboxedValuePod();
             }
+            std::move(rollback).Drop();
+
             // FinalizeRecord moves out all owned values except native string keys
             if constexpr (NativeStrings) {
                 RecordLayout.GetKeyLayout().Destroy(tuple);

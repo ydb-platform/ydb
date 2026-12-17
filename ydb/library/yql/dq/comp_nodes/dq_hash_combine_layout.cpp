@@ -240,17 +240,16 @@ void TDqHashCombineTupleLayout::CopyWithRefs(const void* source, void* destinati
 void TDqHashCombineTupleLayout::AcquireReferences(void* storage) const {
     auto* strings = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + UnboxedCount * sizeof(TUnboxedValuePod));
     size_t copied = 0;
-    try {
-        for (; copied < StringCount; ++copied) {
-            strings[copied] = strings[copied].Copy();
-        }
-    } catch (...) {
+    TDeferredOnceFunction rollback([&]() noexcept {
         for (size_t i = 0; i < copied; ++i) {
             strings[i].Destroy();
         }
         Clear(storage);
-        throw;
+    });
+    for (; copied < StringCount; ++copied) {
+        strings[copied] = strings[copied].Copy();
     }
+    std::move(rollback).Drop();
     auto* values = static_cast<TUnboxedValuePod*>(storage);
     for (size_t i = 0; i < UnboxedCount; ++i) {
         values[i].Ref();

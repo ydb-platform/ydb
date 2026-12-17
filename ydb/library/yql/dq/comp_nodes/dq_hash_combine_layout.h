@@ -6,6 +6,7 @@
 #include <yql/essentials/public/udf/udf_value.h>
 
 #include <util/generic/array_ref.h>
+#include <util/generic/scope.h>
 #include <util/system/compiler.h>
 #include <util/system/types.h>
 
@@ -122,9 +123,23 @@ public:
     size_t GetStateOffset() const noexcept { return StateOffset; }
     size_t GetRecordSize() const noexcept { return RecordSize; }
 
-    void Clear(void* record) const {
+    void Clear(void* record) const noexcept {
         KeyLayout.Clear(record);
         StateLayout.Clear(static_cast<char*>(record) + StateOffset);
+    }
+
+    void Destroy(void* record) const noexcept {
+        StateLayout.Destroy(static_cast<char*>(record) + StateOffset);
+        KeyLayout.Destroy(record);
+    }
+
+    [[nodiscard]] auto PackForInsert(TArrayRef<NUdf::TUnboxedValue> values, void* record) const {
+        Clear(record);
+        TDeferredOnceFunction rollback([this, record]() noexcept { Destroy(record); });
+        const auto keyCount = KeyLayout.GetItems().size();
+        KeyLayout.PackMove(values.first(keyCount), record);
+        StateLayout.PackMove(values.subspan(keyCount), static_cast<char*>(record) + StateOffset);
+        return rollback;
     }
 
     std::optional<size_t> GetStaticMemorySize() const {

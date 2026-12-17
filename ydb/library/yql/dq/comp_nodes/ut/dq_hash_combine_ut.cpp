@@ -1776,7 +1776,7 @@ void RunDqAggregateZeroWidthTest(TDqSetup<UseLLVM, Spilling>& setup, const bool 
 }
 
 
-enum class EStringKeyUse { None, Repeated, InitKey, InitItem, UpdateKey, UpdateItem, Finish };
+enum class EStringKeyUse { None, Direct, Repeated, InitKey, InitItem, UpdateKey, UpdateItem, Finish };
 
 using TStringKeyReference = std::map<std::optional<std::string>, std::pair<ui64, ui64>>;
 
@@ -1843,6 +1843,7 @@ private:
 
 template <bool LLVM>
 void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = false, bool earlyStop = false) {
+    const bool fastFinalize = use == EStringKeyUse::Direct;
     TDqSetup<LLVM, true> setup(GetHashCombineNodeFactory());
     setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
     auto& pb = setup.GetDqProgramBuilder();
@@ -1873,12 +1874,15 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
             return {pb.AggrAdd(state[0], items[1]), pb.Increment(state[1]), string};
         },
         [&](TRuntimeNode::TList keys, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+            if (fastFinalize) {
+                return {keys[0], state[0], keys[1], state[1]};
+            }
             return {keys[0], pb.Div(pb.Convert(state[0], doubleType), pb.Convert(state[1], doubleType)),
-                use == EStringKeyUse::Repeated ? keys[2] : keys[0], state[1],
+                keys[1], state[1],
                 use == EStringKeyUse::Finish
                     ? pb.Coalesce(keys[0], pb.template NewDataLiteral<NUdf::EDataSlot::String>("null"))
                     : pb.template NewDataLiteral<NUdf::EDataSlot::String>("constant"),
-                keys[1]};
+                use == EStringKeyUse::Repeated ? keys[2] : keys[0]};
         });
     if (useFlow) root = pb.FromFlow(root);
     root = pb.WideFromBlocks(root);
@@ -1888,8 +1892,8 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
     size_t callbacks = 0, bucketsRead = 0;
     SetTestStateCallback(graph, [&](const TDqHashCombineTestState& state) {
         ++callbacks;
-        UNIT_ASSERT_VALUES_EQUAL(state.NativeStringKeyCount, use == EStringKeyUse::None ? 2 : 1);
-        UNIT_ASSERT(!state.FastFinalizeEnabled);
+        UNIT_ASSERT_VALUES_EQUAL(state.NativeStringKeyCount, fastFinalize || use == EStringKeyUse::None ? 2 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(state.FastFinalizeEnabled, fastFinalize);
         bucketsRead = state.SpillingBucketsRead;
     });
     TStringKeyReference reference;
@@ -1898,7 +1902,7 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
             if (spilling && row == 49) setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
         })));
     auto stream = graph->GetValue();
-    std::vector<NUdf::TUnboxedValue> output(6);
+    std::vector<NUdf::TUnboxedValue> output(fastFinalize ? 4 : 6);
     std::vector<std::vector<NUdf::TUnboxedValue>> rows;
     for (;;) {
         const auto status = stream.WideFetch(output.data(), output.size());
@@ -1923,20 +1927,29 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
     for (const auto& row : rows) {
         const auto key = row[0] ? std::optional{std::string(row[0].AsStringRef())} : std::nullopt;
         UNIT_ASSERT(seen.insert(key).second);
-        UNIT_ASSERT_VALUES_EQUAL(bool(row[2]), key.has_value());
-        if (key) UNIT_ASSERT_VALUES_EQUAL(std::string(row[2].AsStringRef()), *key);
         const auto expected = reference.at(key);
-        UNIT_ASSERT_DOUBLES_EQUAL(row[1].Get<double>(), double(expected.first) / expected.second, 1e-12);
+        UNIT_ASSERT_VALUES_EQUAL(std::string(row[2].AsStringRef()), "another long string key");
         UNIT_ASSERT_VALUES_EQUAL(row[3].Get<ui64>(), expected.second);
+        if (fastFinalize) {
+            UNIT_ASSERT_VALUES_EQUAL(row[1].Get<ui64>(), expected.first);
+            continue;
+        }
+        UNIT_ASSERT_DOUBLES_EQUAL(row[1].Get<double>(), double(expected.first) / expected.second, 1e-12);
         UNIT_ASSERT_VALUES_EQUAL(std::string(row[4].AsStringRef()),
             use == EStringKeyUse::Finish ? key.value_or("null") : "constant");
-        UNIT_ASSERT_VALUES_EQUAL(std::string(row[5].AsStringRef()), "another long string key");
+        UNIT_ASSERT_VALUES_EQUAL(bool(row[5]), key.has_value());
+        if (key) UNIT_ASSERT_VALUES_EQUAL(std::string(row[5].AsStringRef()), *key);
     }
 }
 
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
+    Y_UNIT_TEST_QUAD(TestNativeStringKeysWithFastFinalize, UseLLVM, UseFlow) {
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct, true);
+    }
+
     Y_UNIT_TEST_QUAD(TestNativeStringKeysWithGenericFinalize, UseLLVM, UseFlow) {
         for (auto use : {EStringKeyUse::None, EStringKeyUse::Repeated, EStringKeyUse::InitKey, EStringKeyUse::InitItem,
             EStringKeyUse::UpdateKey, EStringKeyUse::UpdateItem, EStringKeyUse::Finish}) {

@@ -325,11 +325,12 @@ namespace NActors {
         TMonotonic GetCurrentMonotonicTime() const;
         /**
          * When `rewind` is true allows time to go backwards. This is unsafe,
-         * since both wallclock and monotonic times are currently linked and
-         * both go backwards, but it may be necessary for testing wallclock
-         * time oddities.
+         * since both wallclock and monotonic times go backwards, but it may
+         * be necessary for testing wallclock time oddities.
          */
         void UpdateCurrentTime(TInstant newTime, bool rewind = false);
+        void UpdateCurrentWallTime(TInstant newTime);
+        void UpdateCurrentMonotonicTime(TMonotonic newTime);
         void AdvanceCurrentTime(TDuration duration);
         void AddLocalService(const TActorId& actorId, TActorSetupCmd cmd, ui32 nodeIndex = 0);
         virtual void Initialize();
@@ -874,6 +875,7 @@ namespace NActors {
         TProgramShouldContinue ShouldContinue;
         TMap<ui32, TIntrusivePtr<TNodeDataBase>> Nodes;
         ui64 CurrentTimestamp;
+        ui64 CurrentMonotonicTimestamp;
         TSet<TActorId> EdgeActors;
         THashMap<TEventMailboxId, TActorId, TEventMailboxId::THash> EdgeActorByMailbox;
         TDuration DispatchTimeout;

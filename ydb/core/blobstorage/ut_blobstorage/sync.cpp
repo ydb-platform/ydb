@@ -6,10 +6,60 @@
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_public_events.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogkeeper_committer.h>
 #include <util/random/random.h>
+#include <util/generic/scope.h>
 #include <deque>
 #include <utility>
 
 Y_UNIT_TEST_SUITE(BlobStorageSync) {
+
+    Y_UNIT_TEST(ClockStepBackDoesNotPausePeerSync) {
+        TEnvironmentSetup env({
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const TVDiskID peerVDisk = info->GetVDiskId(0);
+        const TVDiskID receiverVDisk = info->GetVDiskId(6);
+
+        class TWallClockProvider : public ITimeProvider {
+        public:
+            explicit TWallClockProvider(TInstant now)
+                : Current(now)
+            {}
+
+            TInstant Now() override {
+                return Current;
+            }
+
+            TInstant Current;
+        };
+
+        const auto originalTimeProvider = TAppData::TimeProvider;
+        auto wallClock = MakeIntrusive<TWallClockProvider>(originalTimeProvider->Now());
+        TAppData::TimeProvider = wallClock;
+        Y_DEFER {
+            TAppData::TimeProvider = originalTimeProvider;
+        };
+        wallClock->Current = TInstant::Zero();
+
+        const TLogoBlobID blobId(1, 1, 1, 0, 16, 0, 1);
+        env.PutBlob(peerVDisk, blobId, TString(16, 'S'));
+        const auto barrier = env.Runtime->AllocateEdgeActor(info->GetActorId(6).NodeId());
+        env.Runtime->Schedule(TDuration::Seconds(10),
+            new IEventHandle(barrier, barrier, new TEvents::TEvWakeup()), nullptr, barrier.NodeId());
+        env.Runtime->WaitForEdgeActorEvent<TEvents::TEvWakeup>(barrier);
+
+        const auto result = env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(info->GetActorId(6), [&] {
+            return TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(receiverVDisk, TInstant::Max(),
+                NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals,
+                {}, {blobId.FullID()});
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.ResultSize(), 1);
+        UNIT_ASSERT(result->Record.GetResult(0).HasIngress());
+    }
 
     Y_UNIT_TEST(RejectedLocalSyncDataDoesNotAdvanceCheckpoint) {
         TEnvironmentSetup env({

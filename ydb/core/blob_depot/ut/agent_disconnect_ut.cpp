@@ -1,4 +1,5 @@
 #include "../blob_depot.h"
+#include "../blob_depot_tablet.h"
 #include "../blob_limits.h"
 #include "../agent/agent.h"
 #include "../agent/agent_impl.h"
@@ -428,7 +429,7 @@ void CheckQueryBlocksCommit(bool reboot) {
     }
 }
 
-void CheckExpiredCommit(bool pinGarbageCollection) {
+void CheckExpiredCommit(bool pinGarbageCollection, bool rewindWallClock = false) {
     TTestEnv env(TLocalMode{});
     const auto otherAgent = env.Connect(1);
     const auto otherId = pinGarbageCollection ? std::make_optional(env.AllocateBlobSeqId(otherAgent)) : std::nullopt;
@@ -457,8 +458,24 @@ void CheckExpiredCommit(bool pinGarbageCollection) {
         env.Commit(otherAgent, keptId, NKikimrProto::OK);
         env.CollectGarbage(otherAgent, expiredId.Step, false, keptId);
     }
-    env.Disconnect(agent);
-    env.Runtime.SimulateSleep(TDuration::Minutes(2));
+    if (rewindWallClock) {
+        TActorId tabletActor;
+        auto disconnectObserver = env.Runtime.AddObserver<TEvTabletPipe::TEvServerDisconnected>(
+            [&](TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
+                tabletActor = ev->Recipient;
+            });
+        env.Disconnect(agent);
+        UNIT_ASSERT(tabletActor);
+
+        const TMonotonic deadline = env.Runtime.GetCurrentMonotonicTime() + TBlobDepot::ExpirationTimeout;
+        env.Runtime.UpdateCurrentWallTime(TInstant::Zero());
+        env.Runtime.UpdateCurrentMonotonicTime(deadline);
+        env.Runtime.Send(new IEventHandle(EventSpaceBegin(TEvents::ES_PRIVATE), 0, tabletActor, {}, nullptr, 0),
+            agent.NodeIndex);
+    } else {
+        env.Disconnect(agent);
+        env.Runtime.SimulateSleep(TDuration::Minutes(2));
+    }
     if (!pinGarbageCollection) {
         env.Runtime.WaitFor("soft barrier covering the expired id", [&] { return softBarrierIssued; },
             TDuration::Seconds(1));
@@ -1027,6 +1044,10 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
 
     Y_UNIT_TEST(ExpiredCommitAfterGarbageCollection) {
         CheckExpiredCommit(false);
+    }
+
+    Y_UNIT_TEST(ExpiredCommitAfterWallClockStepBack) {
+        CheckExpiredCommit(true, true);
     }
 
     Y_UNIT_TEST(PutCompletesBeforeReconnectRegistration) {

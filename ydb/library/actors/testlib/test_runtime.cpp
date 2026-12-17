@@ -530,6 +530,7 @@ namespace NActors {
         , MonotonicTimeProvider(new TMonotonicTimeProvider(*this))
         , ShouldContinue()
         , CurrentTimestamp(0)
+        , CurrentMonotonicTimestamp(0)
         , DispatchTimeout(DEFAULT_DISPATCH_TIMEOUT)
         , ReschedulingDelay(TDuration::MicroSeconds(0))
         , ObserverFunc(&TTestActorRuntimeBase::DefaultObserverFunc)
@@ -871,7 +872,7 @@ namespace NActors {
     TMonotonic TTestActorRuntimeBase::GetCurrentMonotonicTime() const {
         TGuard<TMutex> guard(Mutex);
         Y_ABORT_UNLESS(!UseRealThreads);
-        return TMonotonic::MicroSeconds(CurrentTimestamp);
+        return TMonotonic::MicroSeconds(CurrentMonotonicTimestamp);
     }
 
     void TTestActorRuntimeBase::UpdateCurrentTime(TInstant newTime, bool rewind) {
@@ -884,10 +885,30 @@ namespace NActors {
         Y_ABORT_UNLESS(!UseRealThreads);
         if (rewind || newTime.MicroSeconds() > CurrentTimestamp) {
             CurrentTimestamp = newTime.MicroSeconds();
+            CurrentMonotonicTimestamp = CurrentTimestamp;
             for (auto& kv : Nodes) {
                 AtomicStore(kv.second->ActorSystemTimestamp, CurrentTimestamp);
-                AtomicStore(kv.second->ActorSystemMonotonic, CurrentTimestamp);
+                AtomicStore(kv.second->ActorSystemMonotonic, CurrentMonotonicTimestamp);
             }
+        }
+    }
+
+    void TTestActorRuntimeBase::UpdateCurrentWallTime(TInstant newTime) {
+        TGuard<TMutex> guard(Mutex);
+        Y_ABORT_UNLESS(!UseRealThreads);
+        CurrentTimestamp = newTime.MicroSeconds();
+        for (auto& kv : Nodes) {
+            AtomicStore(kv.second->ActorSystemTimestamp, CurrentTimestamp);
+        }
+    }
+
+    void TTestActorRuntimeBase::UpdateCurrentMonotonicTime(TMonotonic newTime) {
+        TGuard<TMutex> guard(Mutex);
+        Y_ABORT_UNLESS(!UseRealThreads);
+        Y_ABORT_UNLESS(newTime.MicroSeconds() >= CurrentMonotonicTimestamp);
+        CurrentMonotonicTimestamp = newTime.MicroSeconds();
+        for (auto& kv : Nodes) {
+            AtomicStore(kv.second->ActorSystemMonotonic, CurrentMonotonicTimestamp);
         }
     }
 

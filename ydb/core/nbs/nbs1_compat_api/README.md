@@ -29,10 +29,18 @@ the NBS2 volume tablet answers (`TEvVolume::AddClient`, `RemoveClient`,
 with the NBS1 field numbers.
 
 The volume's client registrations are in memory and scoped to each tablet
-pipe. They do not mount the separate frontend session or enforce access modes,
-mount flags or sequence numbers. `WaitReady` checks stored volume metadata,
-without waiting for the partition. Tablet I/O replies with `E_NOT_IMPLEMENTED`:
-the frontend/fast path backend is not connected to this tablet interface yet.
+pipe. They do not create the partition's I/O session. The frontend forwards
+session commands to the partition, which owns that session.
+
+`AddClient` and `MountVolume` validate the supported MVP access/mount modes,
+flags and sequence/generation numbers, rejecting unsupported values. Full
+writer generation handling and fencing are not implemented.
+
+`WaitReady` and `StatVolume` validate stored volume metadata and return the
+disk description or an error without waiting for partition readiness.
+`StatVolume` does not report partition statistics or active partition sessions.
+Tablet I/O replies with `E_NOT_IMPLEMENTED`: the partition backend is not
+connected to this tablet interface.
 
 `ReadBlocksLocal` and `WriteBlocksLocal` are process-local buffer operations,
 not tablet-pipe messages. NBS1 converts them to serializable `ReadBlocks` and

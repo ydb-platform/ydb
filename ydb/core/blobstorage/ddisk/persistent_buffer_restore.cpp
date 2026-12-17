@@ -60,7 +60,10 @@ namespace NKikimr::NDDisk {
         // did not complete and was never acknowledged. Y took its sectors after their previous owner freed
         // them, so a record of X that shares a data sector with Y is dead even if its data looks intact. This
         // is proven by the disk itself and holds whatever sequences the headers have.
-        std::vector<bool> FindLiveCandidates(const TPersistentBufferRestoreCandidates& candidates, TSectorUsageMap& sectors) {
+        std::vector<bool> FindLiveCandidates(
+            const TPersistentBufferRestoreCandidates& candidates,
+            TSectorUsageMap& sectors)
+        {
             std::vector<bool> live(candidates.size());
             for (size_t begin = 0, end; begin < candidates.size(); begin = end) {
                 end = HeaderEnd(candidates, begin);
@@ -114,8 +117,8 @@ namespace NKikimr::NDDisk {
     // carry 0, so the sequence does not tell their place in the log. They lose only to a kept candidate: one
     // that shares the key or a data sector. Losing a data sector is a conflict, because such a record may be
     // the live one. The choice is then a guess. A header with a sequence wins: it is newer after an upgrade,
-    // but older if the other one was written during a rollback. Of two headers without a sequence, the one
-    // with the greater LSN wins.
+    // but may be older if the other one was written during a rollback. Of two headers without a sequence, the
+    // one with the greater LSN wins.
     std::vector<EPersistentBufferRestoreVerdict> SelectRestoredPersistentBufferRecords(
         const TPersistentBufferRestoreCandidates& candidates)
     {

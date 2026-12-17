@@ -18,10 +18,10 @@ namespace {
     };
 
     TLabeledCandidate Candidate(TString label, ui64 lsn, ui64 sequence, ui32 headerSector,
-            std::vector<ui32> dataSectors, bool valid)
+            std::vector<ui32> dataSectors, bool valid, ui32 generation = 1)
     {
         TPersistentBufferRestoreCandidate candidate{
-            .Id = {.TabletId = 1, .Generation = 1, .Lsn = lsn},
+            .Id = {.TabletId = 1, .Generation = generation, .Lsn = lsn},
             .Sequence = sequence,
             .Valid = valid,
         };
@@ -261,8 +261,13 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
     Y_UNIT_TEST(UnorderedLegacyRecordsNeverShareDataSector) {
         CheckEveryScanOrder({
             Candidate("smaller-lsn", 1, 0, 10, {11}, true),
-            Candidate("greater-lsn", 2, 0, 20, {11}, true),
+            Candidate("greater-lsn", 2, 0, 20, {21, 11}, true),
         }, {"conflict:smaller-lsn", "greater-lsn"});
+        // LSNs of different generations are not comparable.
+        CheckEveryScanOrder({
+            Candidate("older-generation", 2, 0, 10, {11}, true, 1),
+            Candidate("newer-generation", 1, 0, 20, {11}, true, 2),
+        }, {"conflict:older-generation", "newer-generation"});
     }
 
     // After a rollback the header without a sequence may be the newer one. Nothing tells, so it is reported.

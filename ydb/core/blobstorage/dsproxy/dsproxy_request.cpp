@@ -869,8 +869,13 @@ namespace NKikimr {
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
-                setRaceToError = true;
-                return false;
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {

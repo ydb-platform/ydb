@@ -10,6 +10,7 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/scope.h>
@@ -47,10 +48,11 @@ TRpcResult Rpc(EYdbMethod method = EYdbMethod::PlainState) {
 
 NYdb::NBridge::TGetClusterStateResult State(
     std::vector<NYdb::NBridge::TPileStateUpdate> piles = {{"a", NYdb::NBridge::EPileState::PRIMARY}, {"b", NYdb::NBridge::EPileState::SYNCHRONIZED}},
-    std::optional<NYdb::NBridge::TPileConnectivityReport> connectivity = std::nullopt)
+    std::optional<NYdb::NBridge::TPileConnectivityReport> connectivity = std::nullopt,
+    NYdb::NBridge::TPendingPileOperation::EKind pendingKind = NYdb::NBridge::TPendingPileOperation::EKind::REMOVE)
 {
     return NYdb::NBridge::TGetClusterStateResult(Status(), std::move(piles), 42, true,
-        NYdb::NBridge::TPendingPileOperation{"", NYdb::NBridge::TPendingPileOperation::EKind::REMOVE, "retry"},
+        NYdb::NBridge::TPendingPileOperation{"", pendingKind, "retry"},
         std::move(connectivity));
 }
 
@@ -583,6 +585,7 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         };
         const auto result = decode();
         UNIT_ASSERT_VALUES_EQUAL(result.Error, "");
+        UNIT_ASSERT_VALUES_EQUAL(result.Endpoints.size(), 3);
         std::set<TString> addresses;
         for (const auto& item : result.Endpoints) {
             addresses.insert(item.Endpoint.Uri);
@@ -765,6 +768,22 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Kind, "REMOVE");
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Error, "retry");
         UNIT_ASSERT(!result.Connectivity);
+    }
+
+    Y_UNIT_TEST(StateApiReportsPendingRollback) {
+        using EKind = NYdb::NBridge::TPendingPileOperation::EKind;
+        const auto result = DecodeStateResult(
+            State({{"a", NYdb::NBridge::EPileState::PRIMARY}}, std::nullopt, EKind::ROLLBACK),
+            Rpc(), TRedactor(TLoadedCredentials{}));
+        UNIT_ASSERT_C(result.View, result.Error);
+
+        TSkipperSnapshot snapshot;
+        snapshot.Selection.View = result.View;
+        const auto response = RouteHttpRequest("GET", "/api/state", snapshot, TMonotonic::Now(), TInstant::Now());
+        UNIT_ASSERT_VALUES_EQUAL(response.Status, 200);
+        NJson::TJsonValue body;
+        UNIT_ASSERT(NJson::ReadJsonTree(response.Body, &body, true));
+        UNIT_ASSERT_VALUES_EQUAL(body["view"]["pending_operation"]["kind"].GetString(), "ROLLBACK");
     }
 
     Y_UNIT_TEST(WireStateWithHotStandbyPreservesClusterView) {

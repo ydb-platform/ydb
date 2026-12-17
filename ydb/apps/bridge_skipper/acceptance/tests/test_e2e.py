@@ -474,8 +474,23 @@ class ExecutableTest(ExecutableCase):
         e = await self.make(timing={"selfcheck_operation_timeout_seconds": 6, "evidence_ttl_seconds": 10})
         await e.all_control("/control", op="delay", all=True, seconds=5, methods=["SelfCheck"])
         await e.all_control("/control", op="binding_flap", all=True, on=True, duty=1.0)
-        await e.controller.until(lambda state: state["piles"] and all(
-            pile["verdict"] == "HEALTHY" for pile in state["piles"]), "warm-up with slow SelfCheck", timeout=60)
+        warmup_started_ns = time.monotonic_ns()
+
+        async def healthy_with_fresh_selfcheck():
+            request_started_ns = time.monotonic_ns()
+            state = await e.controller.state()
+            # The server measures age after the request starts and truncates it
+            # to milliseconds. Use the request start and round the age up.
+            elapsed_ns = request_started_ns - warmup_started_ns
+            return state and state["piles"] and all(
+                pile["verdict"] == "HEALTHY"
+                and (age_ms := pile["evidence"]["age_ms"]) is not None
+                and not pile["evidence"]["expired"]
+                and (age_ms + 1) * 1_000_000 < elapsed_ns
+                for pile in state["piles"]
+            )
+
+        await wait(healthy_with_fresh_selfcheck, "warm-up with slow SelfCheck", timeout=60)
         generation = await e.generation()
         await e.control("b", "/control", op="down", all=True)
         # The settled reports sent before b went down stay current until their TTL.

@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 a Uint64,
                 b String,
                 PRIMARY KEY (a)
-            );
+            ) WITH (PARTITION_AT_KEYS = (2, 4));
         )").GetValueSync();
         UNIT_ASSERT_C(schemeRes.IsSuccess(), schemeRes.GetIssues().ToString());
 
@@ -531,6 +531,37 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 "Expected a read in the reverse key order, AST: " << ast);
             UNIT_ASSERT_C(!ast.Contains("WideTopSort"), "The reverse row read needs no sort, AST: " << ast);
             UNIT_ASSERT_C(ast.Contains("DqCnMerge"), "Expected a merge connection out of the read stage, AST: " << ast);
+        }
+
+        // The last shard has one row. OFFSET can skip it and continue on the previous shard.
+        {
+            const TString query = R"(
+                DECLARE $n AS Uint64;
+                DECLARE $skip AS Uint64;
+                SELECT a FROM `/Root/t1` ORDER BY a DESC LIMIT $n OFFSET $skip;
+            )";
+            const auto ast = explainAst(query);
+            UNIT_ASSERT_C(ast.Contains("'\"Reverse\"") && ast.Contains("'\"ItemsLimit\""), ast);
+            auto check = [&](ui64 n, ui64 skip, const TString& expected, ui64 reads) {
+                auto params = db.GetParamsBuilder()
+                    .AddParam("$n").Uint64(n).Build()
+                    .AddParam("$skip").Uint64(skip).Build()
+                    .Build();
+                auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                    TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+                AssertTableReads(result, "/Root/t1", reads);
+            };
+            check(2, 1, "[[[3u]];[[2u]]]", 3);
+            check(1, 0, "[[[4u]]]", 1);
+            check(Max<ui64>(), 2, "[[[2u]];[[1u]];[[0u]]]", 5);
+        }
+
+        // A residual predicate can reject the first rows, so it must run before the limit.
+        {
+            auto ast = explainAst("DECLARE $n AS Uint64; SELECT a FROM `/Root/t1` WHERE b != 'v0' ORDER BY a LIMIT $n;");
+            UNIT_ASSERT_C(ast.Contains("'\"Sorted\"") && !ast.Contains("'\"ItemsLimit\""), ast);
         }
 
         // Negative control: ORDER BY b (non-PK) LIMIT 3 -> no pushdown, WideTopSort stays,
@@ -1690,6 +1721,103 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             if (testCase.LookupRows) {
                 AssertTableStats(result, "/Root/t", {.ExpectedReads = testCase.LookupRows});
                 AssertTableStats(result, "/Root/" + testCase.Table, {.ExpectedReads = testCase.LookupRows});
+            }
+        }
+    }
+
+    // A top-N sort over a non-covering index read whose single range pins the leading index columns reads the index
+    // in the order of the sort after that prefix and stops at the limit before the lookup into the main table,
+    // e.g. the last line of one document. Otherwise every line of the document is looked up.
+    Y_UNIT_TEST(TopSortAfterPointPrefixBoundsIndexLookup) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/moves` (
+                id Int64 NOT NULL,
+                doc Int64,
+                line Int64,
+                payload String,
+                PRIMARY KEY (id)
+            ) WITH (PARTITION_AT_KEYS = (20, 40));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        // Document 1 has lines 1..50, document 2 has lines 1..5. The primary key does not follow the line order.
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        i64 id = 0;
+        for (const auto& [doc, lines] : std::vector<std::pair<i64, i64>>{{1, 50}, {2, 5}}) {
+            for (i64 line = 1; line <= lines; ++line) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int64((id++ * 37) % 55)
+                    .AddMember("doc").OptionalInt64(doc)
+                    .AddMember("line").OptionalInt64(line)
+                    .AddMember("payload").OptionalString("p" + std::to_string(line))
+                .EndStruct();
+            }
+        }
+        rows.EndList();
+        const auto rowsResult = db.BulkUpsert("/Root/moves", rows.Build()).GetValueSync();
+        UNIT_ASSERT_C(rowsResult.IsSuccess(), rowsResult.GetIssues().ToString());
+
+        for (const auto* index : {"ALTER TABLE `/Root/moves` ADD INDEX idx_doc_line GLOBAL UNIQUE ON (doc, line)",
+                                  "ALTER TABLE `/Root/moves` ADD INDEX idx_doc_line_async GLOBAL ASYNC ON (doc, line)"}) {
+            schemeResult = session.ExecuteSchemeQuery(index).GetValueSync();
+            UNIT_ASSERT_C(schemeResult.IsSuccess(), index << ": " << schemeResult.GetIssues().ToString());
+        }
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            // Whether the index read takes the order and the limit of the sort.
+            bool Bounded;
+            bool Reverse = false;
+            // Rows read from the index and looked up in the main table, when bounded.
+            ui64 Rows = 0;
+            TString Index = "idx_doc_line";
+        };
+
+        const std::vector<TCase> cases = {
+            {"select line, payload from `/Root/moves` where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1},
+            {"select line, payload from `/Root/moves` where doc = 1 order by line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
+            {"select line, payload from `/Root/moves` where doc = 2 order by line desc limit 2 offset 1", "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            // A filter on the fetched rows must run before the limit.
+            {"select line from `/Root/moves` view idx_doc_line where doc = 1 and payload != 'p50' order by line desc limit 1", "[[[49]]]", false},
+            // Several ranges do not return the rows in the order of the sort.
+            {"select line from `/Root/moves` where doc in (1, 2) order by line desc limit 1", "[[[50]]]", false},
+            // As in the old optimizer, an asynchronous index is bounded as well: StaleRO gives no consistency guarantee either way.
+            {"select line, payload from `/Root/moves` view idx_doc_line_async where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1, "idx_doc_line_async"},
+        };
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& testCase : cases) {
+            const TString query = "PRAGMA YqlSelect = 'force'; " + testCase.Query + ";";
+            auto explain = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(explain.IsSuccess(), query << ": " << explain.GetIssues().ToString());
+            const TString ast{*explain.GetStats()->GetAst()};
+            const TString indexTable = "/Root/moves/" + testCase.Index + "/indexImplTable";
+            UNIT_ASSERT_C(ast.Contains(indexTable), query << ": expected a read of " << indexTable << ", ast: " << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("'\"ItemsLimit\""), testCase.Bounded, query << ", ast: " << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("'\"Reverse\""), testCase.Reverse, query << ", ast: " << ast);
+
+            // An asynchronous index is read only in StaleRO.
+            const auto tx = testCase.Index.EndsWith("_async")
+                ? NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx()
+                : NYdb::NQuery::TTxControl::NoTx();
+            auto result = querySession.ExecuteQuery(query, tx,
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+            if (testCase.Bounded) {
+                AssertTableStats(result, "/Root/moves", {.ExpectedReads = testCase.Rows});
+                AssertTableStats(result, indexTable, {.ExpectedReads = testCase.Rows});
             }
         }
     }

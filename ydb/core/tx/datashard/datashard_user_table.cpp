@@ -1,5 +1,7 @@
 #include "datashard_user_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
+
 #include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
@@ -75,7 +77,7 @@ TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDes
 {
     Y_ENSURE(Name == descr.GetName(), "Name: " << Name << " descr.Name: " << descr.GetName());
     ParseProto(descr);
-    AlterSchema();
+    AlterSchema(&descr);
 }
 
 void TUserTable::SetPath(const TString &path)
@@ -111,26 +113,74 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
+void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
+    Y_ENSURE(buildIndexId);
+    auto& column = Columns.at(columnId);
+    Y_ENSURE(column.IsBuildInProgress);
+    Y_ENSURE(!column.BuildIndexId || column.BuildIndexId == buildIndexId);
+    column.BuildIndexId = buildIndexId;
+
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetId() == columnId) {
+            columnDescription.SetBuildIndexId(buildIndexId);
+        }
+    }
+    SetSchema(schema);
+}
+
 bool TUserTable::FinishColumnBuilding() {
+    return FinishColumnBuilding(EColumnBuildSelection::AllColumns, 0, 0, EColumnBuildOutcome::Apply);
+}
+
+bool TUserTable::FinishUnownedColumnBuilding() {
+    return FinishColumnBuilding(EColumnBuildSelection::ColumnsWithoutBuildOwner, 0, 0, EColumnBuildOutcome::Apply);
+}
+
+bool TUserTable::FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
+    return FinishColumnBuilding(EColumnBuildSelection::OwnersColumn, columnId, buildIndexId, outcome);
+}
+
+bool TUserTable::FinishColumnBuilding(
+    EColumnBuildSelection selection, ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome)
+{
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
-    bool changed = false;
-    for (auto& column : *schema.MutableColumns()) {
-        if (column.GetIsBuildInProgress()) {
-            auto& userColumn = Columns.at(column.GetId());
-            userColumn.IsBuildInProgress = false;
-            userColumn.BuildIndexId = 0;
-            column.SetIsBuildInProgress(false);
-            column.ClearBuildIndexId();
-            changed = true;
+    bool metadataChanged = false;
+    bool columnPublishedForCdc = false;
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (selection == EColumnBuildSelection::ColumnsWithoutBuildOwner && columnDescription.GetBuildIndexId()) {
+            continue;
+        }
+        if (selection == EColumnBuildSelection::OwnersColumn
+            && (columnDescription.GetId() != columnId || columnDescription.GetBuildIndexId() != buildIndexId))
+        {
+            continue;
+        }
+        const bool publish = outcome == EColumnBuildOutcome::Apply && columnDescription.GetIsBuildInProgress();
+        if (publish || selection == EColumnBuildSelection::OwnersColumn) {
+            auto& column = Columns.at(columnDescription.GetId());
+            if (publish) {
+                column.IsBuildInProgress = false;
+                columnDescription.SetIsBuildInProgress(false);
+                columnPublishedForCdc = true;
+                metadataChanged = true;
+            }
+            // Cancellation releases ownership without publishing the column.
+            column.BuildIndexId = 0;
+            if (columnDescription.HasBuildIndexId()) {
+                columnDescription.ClearBuildIndexId();
+                metadataChanged = true;
+            }
         }
     }
 
-    if (changed) {
+    if (metadataChanged) {
         SetSchema(schema);
     }
-    return changed;
+    return columnPublishedForCdc;
 }
 
 void TUserTable::UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description) {
@@ -367,10 +417,16 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
             column.BuildIndexId = col.GetBuildIndexId();
         }
         switch (col.GetDefaultValueCase()) {
+            case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression:
+                column.IsStoredGenerated = col.GetDefaultFromExpression().GetStored()
+                    && !col.GetDefaultFromExpression().GetWritable();
+                break;
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
+                column.IsStoredGenerated = false;
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
                 break;
             case NKikimrSchemeOp::TColumnDescription::kEmptyDefault:
+                column.IsStoredGenerated = false;
                 column.DefaultFromSequence.clear();
                 break;
             default:
@@ -475,7 +531,7 @@ void TUserTable::CheckSpecialColumns() {
     }
 }
 
-void TUserTable::AlterSchema() {
+void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
@@ -513,7 +569,23 @@ void TUserTable::AlterSchema() {
         columnFamily->SetRoom(family.GetRoomId());
     }
 
-    schema.ClearColumns();
+    // Keep stored generated metadata for the upload fence across alters,
+    // tablet restarts and partition movement.
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> oldColumns;
+    oldColumns.Swap(schema.MutableColumns());
+    THashMap<ui32, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+    for (const auto& column : oldColumns) {
+        if (column.HasDefaultFromExpression()) {
+            expressions.emplace(column.GetId(), &column.GetDefaultFromExpression());
+        }
+    }
+    if (delta) {
+        for (const auto& column : delta->GetColumns()) {
+            if (column.HasDefaultFromExpression()) {
+                expressions[column.GetId()] = &column.GetDefaultFromExpression();
+            }
+        }
+    }
     for (const auto& col : Columns) {
         const TUserColumn& column = col.second;
 
@@ -531,7 +603,9 @@ void TUserTable::AlterSchema() {
         if (column.BuildIndexId) {
             descr->SetBuildIndexId(column.BuildIndexId);
         }
-        if (column.DefaultFromSequence) {
+        if (column.IsStoredGenerated) {
+            *descr->MutableDefaultFromExpression() = *expressions.at(col.first);
+        } else if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }
     }

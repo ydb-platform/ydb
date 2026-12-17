@@ -116,10 +116,10 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
 
         auto result = firstRequest.GetResult();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-            TStringBuilder() << "Request was rejected, number of local pending requests is 2, number of global delayed/running requests is 1, "
-                                "sum of them is larger than allowed limit 1 (including concurrent query limit 1) for pool "
-                             << ydb->GetSettings().PoolId_);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder()
+                                                                       << "Request rejected for pool " << ydb->GetSettings().PoolId_
+                                                                       << ". Local pending requests: 2. Global running/queued requests: 1. "
+                                                                       << "Total limit: 2 (CONCURRENT_QUERY_LIMIT = 1, QUEUE_SIZE = 1).");
 
         return secondRequest;
     }
@@ -168,10 +168,10 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
 
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().ExecutionExpected(false));
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-            TStringBuilder() << "Request was rejected, number of local pending requests is 1, number of global delayed/running requests is 1, "
-                                "sum of them is larger than allowed limit 0 (including concurrent query limit 1) for pool "
-                             << ydb->GetSettings().PoolId_);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder()
+                                                                       << "Request rejected for pool " << ydb->GetSettings().PoolId_
+                                                                       << ". Local pending requests: 1. Global running/queued requests: 1. "
+                                                                       << "Total limit: 1 (CONCURRENT_QUERY_LIMIT = 1, QUEUE_SIZE = 0).");
 
         ydb->ContinueQueryExecution(hangingRequest);
         TSampleQueries::TSelect42::CheckResult(hangingRequest.GetResult());
@@ -195,9 +195,9 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().ExecutionExpected(false));
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-            TStringBuilder() << "Request was rejected, number of local pending requests is 1, number of global delayed/running requests is "
-                             << inFlight << ", sum of them is larger than allowed limit 0 (including concurrent query limit " << inFlight
-                             << ") for pool " << ydb->GetSettings().PoolId_);
+            TStringBuilder() << "Request rejected for pool " << ydb->GetSettings().PoolId_
+                             << ". Local pending requests: 1. Global running/queued requests: " << inFlight << ". Total limit: " << inFlight
+                             << " (CONCURRENT_QUERY_LIMIT = " << inFlight << ", QUEUE_SIZE = 0).");
 
         for (const auto& asyncResult : asyncResults) {
             ydb->ContinueQueryExecution(asyncResult);
@@ -419,10 +419,10 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceDistributed) {
         // Check distributed queue size
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().NodeIndex(0));
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-            TStringBuilder() << "Request was rejected, number of local pending requests is 1, number of global delayed/running requests is 2, "
-                                "sum of them is larger than allowed limit 1 (including concurrent query limit 1) for pool "
-                             << ydb->GetSettings().PoolId_);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder()
+                                                                       << "Request rejected for pool " << ydb->GetSettings().PoolId_
+                                                                       << ". Local pending requests: 1. Global running/queued requests: 2. "
+                                                                       << "Total limit: 2 (CONCURRENT_QUERY_LIMIT = 1, QUEUE_SIZE = 1).");
 
         ydb->ContinueQueryExecution(delayedRequest);
         ydb->ContinueQueryExecution(hangingRequest);
@@ -482,9 +482,8 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().PoolId(poolId));
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-            TStringBuilder() << "Request was rejected, number of local pending requests is 1, number of global delayed/running requests is 1, "
-                                "sum of them is larger than allowed limit 0 (including concurrent query limit 1) for pool "
-                             << poolId);
+            TStringBuilder() << "Request rejected for pool " << poolId << ". Local pending requests: 1. Global running/queued requests: 1. "
+                             << "Total limit: 1 (CONCURRENT_QUERY_LIMIT = 1, QUEUE_SIZE = 0).");
 
         ydb->ContinueQueryExecution(hangingRequest);
         TSampleQueries::TSelect42::CheckResult(hangingRequest.GetResult());
@@ -514,9 +513,8 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
             auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings.PoolId(poolId));
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-                TStringBuilder() << "Request was rejected, number of local pending requests is 1, number of global delayed/running requests is "
-                                    "1, sum of them is larger than allowed limit 0 (including concurrent query limit 1) for pool "
-                                 << poolId);
+                TStringBuilder() << "Request rejected for pool " << poolId << ". Local pending requests: 1. Global running/queued requests: 1. "
+                                 << "Total limit: 1 (CONCURRENT_QUERY_LIMIT = 1, QUEUE_SIZE = 0).");
         }
 
         {   // Check tables
@@ -721,8 +719,8 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
             auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::OVERLOADED, result.GetIssues().ToOneLineString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-                TStringBuilder() << "Request was rejected, number of local pending requests is 1, number of global delayed/running requests is "
-                                    "1, sum of them is larger than allowed limit 0 (including concurrent query limit 1) for pool default");
+                "Request rejected for pool default. Local pending requests: 1. Global running/queued requests: 1. "
+                "Total limit: 1 (CONCURRENT_QUERY_LIMIT = 1, QUEUE_SIZE = 0).");
         }
 
         {   // Check tables

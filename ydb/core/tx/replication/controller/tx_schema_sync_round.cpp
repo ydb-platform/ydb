@@ -15,6 +15,7 @@ class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TInstant Now;
     bool WalkAgain = false;
     bool FellBack = false;
+    TVector<std::pair<ui64, ui64>> FailedTargets;
 
 public:
     explicit TTxSchemaSyncRoundResult(TController* self, TEvPrivate::TEvSchemaRoundResult::TPtr& ev)
@@ -48,7 +49,7 @@ public:
 
         const auto now = ctx.Now();
         Now = now;
-        Replication->FinishSchemaRound(now, result.Success);
+        Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
@@ -81,6 +82,7 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
         state.RoundIssue.clear();
@@ -104,6 +106,9 @@ public:
         if (Replication) {
             if (FellBack) {
                 Replication->ReportSchemaSyncFallback(ctx);
+            }
+            for (const auto& key : FailedTargets) {
+                Self->StopIndexedTableWorkers(key);
             }
             Replication->Progress(ctx);
             Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
@@ -186,6 +191,7 @@ private:
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(*error);
             Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, tid);
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
@@ -202,6 +208,13 @@ private:
         if (!target || target->GetDstState() == TReplication::EDstState::Error
             || target->GetDstState() == TReplication::EDstState::Removing)
         {
+            return;
+        }
+        if (target->GetDstState() == TReplication::EDstState::Creating
+            || (target->GetDstState() == TReplication::EDstState::Alter && !target->GetDstPathId()))
+        {
+            // Stopping the create could leave a proposed mirror topic that no target refers to.
+            WalkAgain = true;
             return;
         }
         const auto rid = Replication->GetId();
@@ -255,8 +268,10 @@ private:
     {
         if (IsDstPathHeld(row)) {
             row.Issue = "Destination path is held by an earlier object";
-        } else if (row.State == ESchemaObjectState::Blocked && Now < row.RetryAfter) {
+        } else if (row.State == ESchemaObjectState::Blocked && !IsBlockedRetryDue(row, Now)) {
             return;
+        } else if (!seen.Targets && seen.Issue) {
+            row.Issue = seen.Issue;
         } else if (CanJoin(state) && seen.Targets) {
             Join(db, row, seen, ctx);
         }
@@ -293,7 +308,11 @@ private:
                 leaving.push_back(id);
             }
         }
+        const auto failedRemovals = leaving.empty() ? THashSet<ui64>() : Replication->CollectFailedRemovalTables();
         for (const auto id : leaving) {
+            if (IsRemovalBackingOff(state.Objects.at(id), Now, failedRemovals)) {
+                continue; // DONE and DROP retry a failed removal at once; rounds wait out its backoff
+            }
             if (state.Objects.at(id).State == ESchemaObjectState::Dropping) {
                 Self->StartSchemaObjectRemoval(db, *Replication, id);
             } else {
@@ -321,7 +340,8 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (seen->Issue) {
+                } else if (seen->Issue && object.Kind == TReplication::ETargetKind::Topic) {
+                    // A table's issue only explains a deferred join.
                     FailTopicTarget(db, object, seen->Issue, ctx);
                 } else {
                     FollowPartitions(db, object, *seen, ctx);
@@ -420,13 +440,14 @@ TVector<ui64> TController::CollectSchemaObjectTargets(TReplication& replication,
 }
 
 // Starts the removal of every target of the object that is not in the middle of a create; idempotent, retried.
-void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId) {
+void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, bool retryFailed) {
     const auto rid = replication.GetId();
     auto* object = replication.GetSchemaSync().Objects.FindPtr(objectId);
     if (!object) {
         return;
     }
     const auto targets = CollectSchemaObjectTargets(replication, *object);
+    bool retried = false;
     for (const auto tid : targets) {
         if (replication.ReleaseHeldTarget(tid)) {
             db.Table<Schema::Targets>().Key(rid, tid).UpdateToNull<Schema::Targets::HeldError>();
@@ -439,9 +460,10 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
             continue;
         }
 
-        if (IsParkedTable(*target)) {
+        if (IsParkedTable(*target) || (!retryFailed && IsFailedTargetRemoval(*target))) {
             continue;
         }
+        retried |= IsFailedTargetRemoval(*target);
 
         const auto stream = target->GetStreamState();
         const auto dst = target->GetDstState();
@@ -476,12 +498,21 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()));
     }
+
+    // Retrying failed targets starts a new attempt: its first failure advances the delay again.
+    object = replication.GetSchemaSync().Objects.FindPtr(objectId);
+    if (retried && object && object->RemovalAttemptDelayed) {
+        object->RemovalAttemptDelayed = false;
+        PersistSchemaObject(db, rid, *object);
+    }
 }
 
-void TController::ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target) {
+void TController::ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target,
+        std::optional<TInstant> now)
+{
     auto* object = FindSchemaObject(replication, target);
     if (object && object->TargetId && object->State != ESchemaObjectState::Active) {
-        RemoveSchemaObjectTargets(db, replication, object->Id);
+        RemoveSchemaObjectTargets(db, replication, object->Id, !now || IsRemovalRetryDue(*object, *now));
     }
 }
 
@@ -499,7 +530,7 @@ void TController::BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replicati
     }
     object->Issue = issue;
     PersistSchemaObject(db, replication.GetId(), *object);
-    RemoveSchemaObjectTargets(db, replication, objectId);
+    RemoveSchemaObjectTargets(db, replication, objectId, IsRemovalRetryDue(*object, now));
 }
 
 void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId) {
@@ -539,21 +570,16 @@ bool TController::IsSchemaSyncRemoval(TReplication& replication, const TReplicat
     return object && (object->State == ESchemaObjectState::Dropping || object->State == ESchemaObjectState::Blocked);
 }
 
-// A failed drop of our destination or of the source stream, with no stream work left;
-// a failed join still cleaning up its stream is not.
+// A failed join still cleaning up its stream is not a failed removal.
 bool TController::IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const {
-    const auto stream = target.GetStreamState();
-    return target.GetDstState() == TReplication::EDstState::Error
-        && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)
-        && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing
-        && IsSchemaSyncRemoval(replication, target);
+    return IsFailedTargetRemoval(target) && IsSchemaSyncRemoval(replication, target);
 }
 
 bool TController::RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication) {
     bool retried = false;
     for (auto* target : replication.GetTargets()) {
         if (IsFailedSchemaSyncRemoval(replication, *target)) {
-            ResumeSchemaObjectRemoval(db, replication, *target);
+            ResumeSchemaObjectRemoval(db, replication, *target, std::nullopt);
             retried = true;
         }
     }

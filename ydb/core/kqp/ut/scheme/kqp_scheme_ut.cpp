@@ -11438,7 +11438,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST_QUAD(AsyncReplicationYson, Global, BinaryInitial) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableCdcKeyRangePartitioning(Global));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto service = runtime.Register(NReplication::CreateReplicationService());
         runtime.RegisterService(NReplication::MakeReplicationServiceId(runtime.GetNodeId(0)), service);
@@ -11952,7 +11952,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST_TWIN(AsyncReplicationCommitInterval, UseQueryService) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableCdcKeyRangePartitioning(true));
         auto queryClient = kikimr.GetQueryClient();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -11999,7 +11999,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST_TWIN(AsyncReplicationCommitIntervalBoundary, UseQueryService) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableCdcKeyRangePartitioning(true));
         auto queryClient = kikimr.GetQueryClient();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();

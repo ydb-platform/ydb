@@ -1477,6 +1477,7 @@ async function freshEvidenceExpiresOnClock(browser) {
   const data = fixtures(await (await fetch(url + '/api/state')).json(), 2);
   const card = data.cards[1];
   card.evidence = { ...card.evidence, age_ms: 29500, ttl_ms: 30000, expired: false, expired_for_ms: 0 };
+  card.state_evidence = { ...card.evidence, age_ms: 1000 };
   card.assessment = 'available';
   card.verdict = 'HEALTHY';
   card.health_text = 'Healthy';
@@ -1499,6 +1500,8 @@ async function freshEvidenceExpiresOnClock(browser) {
   await page.clock.runFor(1000);
   assert.match(await target.locator('.health').textContent(), /Health unknown.*Expired just now/);
   assert.equal(await target.locator('[data-action="switchover"]').first().isDisabled(), true);
+  assert.equal(await target.locator('[data-action="switchover"]').first().locator('..')
+    .locator('.action-reason').textContent(), 'Fresh target assessment required');
   await page.clock.fastForward(60000);
   assert.match(await target.locator('.health').textContent(), /Health unknown.*expired 1 min ago/);
   await context.close();

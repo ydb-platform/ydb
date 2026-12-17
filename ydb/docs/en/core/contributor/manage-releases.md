@@ -25,6 +25,9 @@ Thus, {{ ydb-short-name }} server major version is a combination of the first tw
 
 Given the above compatibility target, major releases go in pairs: odd numbered releases add new functionality switched off by [feature flags](../reference/configuration/feature_flags.md), and even numbered releases enable that functionality by default.
 
+* In odd-numbered versions, new functionality is added, disabled via [feature flags](../reference/configuration/feature_flags.md).
+* In even versions, this functionality is enabled by default.
+
 For instance, release `23.1` comes with the new functionality switched off. It can be incrementally rolled out to a cluster running `22.4`, without downtime. As soon as the whole cluster runs `23.1` nodes, you can manually toggle feature flags to test new functionality and later further upgrade it to `23.2` to fully leverage this new functionality.
 
 ### Release Branches and Tags {#server-branches-tags}

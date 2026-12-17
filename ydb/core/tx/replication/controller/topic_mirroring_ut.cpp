@@ -173,7 +173,7 @@ public:
 
     // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
-            TMirrorReaderFactory* mirrorReaderFactory = nullptr,
+            TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
             EStart start = EStart::Immediate, ui32 partitionCount = 1)
         : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
@@ -197,6 +197,9 @@ public:
                 runtime.GetActorSystem(0), appData.PQConfig.GetMirrorConfig().GetPQLibSettings());
         }
 
+        if (!sourceWriteMode.empty()) {
+            SetSourceWriteMode(sourceWriteMode);
+        }
         if (start == EStart::Immediate) {
             Start(sourceHost, stopBeforeCreateResult);
         }
@@ -371,6 +374,15 @@ public:
     void ReplicateFirstMessage() {
         Write({"first"});
         WaitForOffsets(1, 0);
+    }
+
+    void SetSourceWriteMode(const TString& mode) {
+        NYdb::NTopic::TTopicClient client(Source.GetDriver());
+        const auto result = Source.RunCall([&] {
+            return client.AlterTopic("/Root/src/topic", NYdb::NTopic::TAlterTopicSettings()
+                .BeginAlterAttributes().Add("_write_mode", mode).EndAlterAttributes()).GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
     void CheckBacklog(ui64 before, ui64 end) {
@@ -676,7 +688,7 @@ private:
 Y_UNIT_TEST_SUITE(TopicMirroring) {
     Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
         // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
-        TTopicMirroringFixture test("localhost", true, nullptr,
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
             TTopicMirroringFixture::EStart::Deferred, 3);
         NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
 
@@ -753,7 +765,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
-        TTopicMirroringFixture test("localhost", false, nullptr, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
             new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested"));
         UNIT_ASSERT_VALUES_EQUAL(parent->Get()->GetRecord().GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
@@ -770,6 +782,23 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
                 && record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig()
                     .GetPartitionConfig().HasMirrorFrom();
         }, "nested destination topic creation and mirroring setup");
+    }
+
+    Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
+        for (const auto* mode : {"unavailable", "prohibited"}) {
+            TTopicMirroringFixture test("localhost", false, nullptr, mode);
+            const auto config = test.Config();
+            UNIT_ASSERT(!config.HasWriteMode());
+            UNIT_ASSERT(config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
+
+            NYdb::NTopic::TTopicClient client(test.Destination.GetDriver());
+            const auto description = client.DescribeTopic("/Root/topic").GetValueSync();
+            UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+            UNIT_ASSERT(!description.GetTopicDescription().GetAttributes().contains("_write_mode"));
+
+            test.SetSourceWriteMode("available");
+            test.WriteAndReadBack("after-reopening-source", 0);
+        }
     }
 
     Y_UNIT_TEST(ConsumerCleanupRetriesUnauthorizedAndAcceptsMissing) {
@@ -837,7 +866,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST(MissingPartitionConsumerStats) {
-        TTopicMirroringFixture test("localhost", true, nullptr, TTopicMirroringFixture::EStart::Deferred, 2);
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred, 2);
         test.Start("localhost");
         auto& env = test.Destination;
         test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
@@ -858,7 +887,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
-        TTopicMirroringFixture test("localhost", true, nullptr, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         test.Start("localhost");
         auto& env = test.Destination;
         auto& runtime = env.GetRuntime();
@@ -925,7 +954,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
     Y_UNIT_TEST(TopicFailoverDrainsBacklogWithClientModificationsDisabled) {
         TMirrorReaderFactory mirrorReader;
-        TTopicMirroringFixture test("[::1]", false, &mirrorReader, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader, {}, TTopicMirroringFixture::EStart::Deferred);
 
         const TVector<TString> consumed = {"first", "second"};
         TVector<TString> unread;

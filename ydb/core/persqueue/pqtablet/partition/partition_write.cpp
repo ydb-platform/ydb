@@ -768,20 +768,12 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         return;
     }
 
-<<<<<<< HEAD
-    const auto& mirrorer = ev->Get()->MirrorerActor;
-    if (mirrorer && mirrorer != GetActiveMirrorer()) {
-        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
-        return;
-    }
-
-    const bool mirroredPartition = MirroringEnabled(Config);
-=======
     const bool replicatedPartition = ReplicationEnabled(Config);
     const bool replicationDisabled = replicatedPartition
         && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled();
 
-    if (ev->Get()->FromMirrorer && replicationDisabled) {
+    const auto& mirrorer = ev->Get()->MirrorerActor;
+    if (mirrorer && replicationDisabled) {
         DestroyMirrorer();
 
         ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR,
@@ -789,8 +781,12 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
         return;
     }
 
+    if (mirrorer && mirrorer != GetActiveMirrorer()) {
+        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR, "Mirroring has stopped");
+        return;
+    }
+
     const bool mirroredPartition = MirroringEnabled(Config) && !replicationDisabled;
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 
     if (ShouldUseDeduplicationQueue() && ev->Get()->ExternalDeduplicationStatus == TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked) {
         LOG_D("Forwarding TPartition::TEvWrite to DeduplicationQueueActor");

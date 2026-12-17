@@ -234,11 +234,8 @@ private:
                                NPersQueue::NErrorCode::EErrorCode errorCode);
     void CreateMirrorerActor();
     void DestroyMirrorer();
-<<<<<<< HEAD
     TActorId GetActiveMirrorer() const;
     void NotifyMirrorerPersistDone();
-=======
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     void DoRead(TEvPQ::TEvRead::TPtr&& ev, TDuration waitQuotaTime, const TActorContext& ctx);
     void FillReadFromTimestamps(const TActorContext& ctx);
     void FilterDeadlinedWrites(const TActorContext& ctx);

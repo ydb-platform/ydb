@@ -422,7 +422,6 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTopicReplication) {
-<<<<<<< HEAD
     Y_UNIT_TEST(ReplicateSchemaWhileWritingReadingAndCommitting) {
         using NYdb::NTopic::ECodec;
         using NYdb::NTopic::TAlterTopicSettings;
@@ -829,7 +828,8 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         const auto disabled = env.Client.CommitOffset(destination, 0, "reader", 3).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(disabled.GetStatus(), NYdb::EStatus::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(disabled.GetIssues().ToString(), "Commits for consumer are disabled");
-=======
+    }
+
     Y_UNIT_TEST(WriteWithDisabledReplicationAndRetainedMirrorRule) {
         TTopicReplicationEnv env;
         auto& runtime = env.Setup.GetRuntime();
@@ -856,7 +856,6 @@ Y_UNIT_TEST_SUITE(TTopicReplication) {
         env.Write(destination, 0, 2);
         env.Read(destination, 1, 1, 2);
         env.WaitForOffsets(destination, 2, 2);
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     }
 
     Y_UNIT_TEST(RejectInvalidReplicationAttributes) {

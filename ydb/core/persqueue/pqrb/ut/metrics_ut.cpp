@@ -1,18 +1,12 @@
-<<<<<<< HEAD
 #include <ydb/core/base/counters.h>
 #include <ydb/core/persqueue/common/percentiles.h>
-=======
->>>>>>> 7942b67555b (LOGBROKER-10828 Disable metrics in pqrb by flag (#60205))
 #include <ydb/core/persqueue/pqrb/read_balancer.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__metrics.h>
 #include <ydb/core/persqueue/pqrb/read_balancer__sqs_metrics.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
-<<<<<<< HEAD
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
-=======
->>>>>>> 7942b67555b (LOGBROKER-10828 Disable metrics in pqrb by flag (#60205))
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -47,7 +41,6 @@ private:
     std::function<void(const TActorContext&)> Test;
 };
 
-<<<<<<< HEAD
 NKikimrPQ::TPQTabletConfig MakeSqsTopicConfig() {
     NKikimrPQ::TPQTabletConfig config;
     config.SetEnableCompactification(true);
@@ -121,7 +114,7 @@ ui64 HistogramTotal(const NMonitoring::THistogramPtr& histogram) {
     }
     return total;
 }
-=======
+
 struct TExportedMetrics : NMonitoring::ICountableConsumer {
     THashMap<TString, ui64> Counters;
     size_t Histograms = 0;
@@ -137,7 +130,6 @@ struct TExportedMetrics : NMonitoring::ICountableConsumer {
     void OnGroupBegin(const TString&, const TString&, const NMonitoring::TDynamicCounters*) override {}
     void OnGroupEnd(const TString&, const TString&, const NMonitoring::TDynamicCounters*) override {}
 };
->>>>>>> 7942b67555b (LOGBROKER-10828 Disable metrics in pqrb by flag (#60205))
 
 } // namespace
 

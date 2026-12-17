@@ -386,10 +386,6 @@ bool TPersQueue::IsTopicMutateDisabled(const TActorContext& ctx) const {
     return AppData(ctx)->FeatureFlags.GetEnableSourceTopicMutateRestricted();
 }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
->>>>>>> f7ce26b1a22 (LOGBROKER-10811 Reject prohibited topic writes before partition selection and MLP tablet calls (#60527))
 bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const {
     if (!ReplicationEnabled(Config) || AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
         return false;
@@ -398,13 +394,7 @@ bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, con
     return !consumer || consumer->GetReplicateOffsets();
 }
 
-<<<<<<< HEAD
-=======
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
-void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error)
-=======
 void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession)
->>>>>>> 757fe0a7a1a (forbid read & set client offset when using write mode (#60645))
 {
     ReplyPersQueueError(
         ctx.SelfID, ctx, TabletID(), TopicName, Nothing(), *Counters, NKikimrServices::PERSQUEUE,
@@ -1698,11 +1688,7 @@ void TPersQueue::FillBatchInfo(
 
 void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
                                     const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-<<<<<<< HEAD
                                     const TActorId& mirrorer)
-=======
-                                    bool fromMirrorer)
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 {
     auto& pqConfig = AppData(ctx)->PQConfig;
 
@@ -1715,7 +1701,7 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
     TVector<TEvPQ::TEvWrite::TMsg> msgs;
 
     const bool clientWriteAllowed = ReplicationEnabled(Config)
-        && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled() && !fromMirrorer;
+        && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled() && !mirrorer;
     const bool isPlainMirroring = MirroringEnabled(Config) && !clientWriteAllowed;
 
     if (!req.GetIsDirectWrite()) {
@@ -2008,11 +1994,7 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             initialSeqNo,
             TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked
         );
-<<<<<<< HEAD
     event->MirrorerActor = mirrorer;
-=======
-    event->FromMirrorer = fromMirrorer;
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
 }
 
@@ -2737,13 +2719,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         return;
     }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-    // Write sessions and MLP reject earlier, but late requests and protocols without
-    // that check (e.g. kafka_proxy) must still be stopped here.
-    if (req.CmdWriteSize() > 0) {
-=======
     // Enforce the topic mode for reads and writes, including late writes and
     // protocols without an earlier check (e.g. kafka_proxy).
     // MLP consumer operations fetch and enrich messages through CmdRead.
@@ -2753,29 +2728,20 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         return consumer && consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP;
     }();
     if (req.CmdWriteSize() > 0 || (req.HasCmdRead() && !mlpRead)) {
->>>>>>> 757fe0a7a1a (forbid read & set client offset when using write mode (#60645))
         if (const auto error = GetWriteModeError(Config)) {
             ReplyError(ctx, responseCookie, error->Code, error->Reason, /*closeSession=*/true);
             return;
         }
     }
 
->>>>>>> f7ce26b1a22 (LOGBROKER-10811 Reject prohibited topic writes before partition selection and MLP tablet calls (#60527))
     if (IsTopicMutateDisabled(ctx)
-<<<<<<< HEAD
         && req.CmdWriteSize() > 0)
     {
         ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
-=======
-        && (req.CmdWriteSize() > 0 || req.HasCmdSetClientOffset()))
-    {
-        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::OVERLOAD,
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
                    "Topic mutations are temporarily disabled");
         return;
     }
 
-<<<<<<< HEAD
     if (req.HasCmdSetClientOffset()
         && IsConsumerOffsetCommitDisabled(req.GetCmdSetClientOffset().GetClientId(), ctx)) {
         ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
@@ -2795,8 +2761,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         }
     }
 
-=======
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     if (req.HasWriteId()) {
         HandleEventForSupportivePartition(responseCookie, ev, ev->Sender, ctx);
         return;
@@ -2814,12 +2778,8 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     } else if (req.HasCmdGetClientOffset()) {
         HandleGetClientOffsetRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.CmdWriteSize()) {
-<<<<<<< HEAD
         const auto mirrorer = ev->Get()->FromMirrorer ? ev->Sender : TActorId{};
         HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, mirrorer);
-=======
-        HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, ev->Get()->FromMirrorer);
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     } else if (req.HasCmdUpdateWriteTimestamp()) {
         HandleUpdateWriteTimestampRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.HasCmdRead()) {

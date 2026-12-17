@@ -353,11 +353,7 @@ struct TEvPQ {
         bool IsDirectWrite;
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
-<<<<<<< HEAD
         TActorId MirrorerActor;
-=======
-        bool FromMirrorer = false;
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {

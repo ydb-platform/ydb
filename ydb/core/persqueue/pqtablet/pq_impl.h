@@ -44,13 +44,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     bool HandleHook(STFUNC_SIG) override;
 
     bool IsTopicMutateDisabled(const TActorContext& ctx) const;
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
->>>>>>> f7ce26b1a22 (LOGBROKER-10811 Reject prohibited topic writes before partition selection and MLP tablet calls (#60527))
     bool IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const;
-=======
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 
     void ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession = false);
 
@@ -177,11 +171,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
 
     void HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
                             const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-<<<<<<< HEAD
                             const TActorId& mirrorer = {});
-=======
-                            bool fromMirrorer = false);
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 
 #define DESCRIBE_HANDLE_WITH_SENDER(A) void A(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor, \
                                   const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,\

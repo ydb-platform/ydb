@@ -83,11 +83,7 @@ struct TEvPQProxy {
         EvAlterTopicResponse,
         EvParentCommitedToFinish,
         EvUpdateReadMetrics,
-<<<<<<< HEAD
-=======
-        EvReadWindowExhausted,
         EvDieIfAccountDisabled,
->>>>>>> 47216f813f2 (LOGBROKER-10896 per account cluster disabling (#62236))
         EvEnd,
     };
 

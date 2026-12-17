@@ -477,23 +477,7 @@ public:
         iterDbLabeled->Apply(tabletId, labeledCounters);
     }
 
-<<<<<<< HEAD
-    void ForgetTablet(ui64 tabletId, TTabletTypes::EType tabletType, TPathId tenantPathId, ui32 followerId) {
-        AllTypes->Forget(tabletId);
-        // and now erase from every other path
-        auto iterTabletType = CountersByTabletType.find(tabletType);
-        if (iterTabletType != CountersByTabletType.end()) {
-            iterTabletType->second->Forget(tabletId);
-        }
-        // from db counters
-        if (auto itPath = CountersByPathId.find(tenantPathId); itPath != CountersByPathId.end()) {
-            itPath->second->Forget(tabletId, tabletType);
-        }
-        ForgetTabletDetailedMetrics(tabletId, followerId, tenantPathId);
-
-=======
     void ForgetLabeledCounters(ui64 tabletId, TTabletTypes::EType tabletType) {
->>>>>>> 54048f570f9 (turn off labeled counters & simple pq counters (#61258))
         for (auto iter = LabeledDbCounters.begin(); iter != LabeledDbCounters.end(); ++iter) {
             iter->second->ForgetTablet(tabletId);
         }
@@ -512,15 +496,15 @@ public:
     }
 
     void ForgetTablet(ui64 tabletId, TTabletTypes::EType tabletType, TPathId tenantPathId, ui32 followerId) {
-        AllTypes->Forget(tabletId, followerId);
+        AllTypes->Forget(tabletId);
         // and now erase from every other path
         auto iterTabletType = CountersByTabletType.find(tabletType);
         if (iterTabletType != CountersByTabletType.end()) {
-            iterTabletType->second->Forget(tabletId, followerId);
+            iterTabletType->second->Forget(tabletId);
         }
         // from db counters
         if (auto itPath = CountersByPathId.find(tenantPathId); itPath != CountersByPathId.end()) {
-            itPath->second->Forget(tabletId, followerId, tabletType);
+            itPath->second->Forget(tabletId, tabletType);
         }
         ForgetTabletDetailedMetrics(tabletId, followerId, tenantPathId);
 

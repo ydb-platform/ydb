@@ -5332,17 +5332,13 @@ void TPartition::CreateMirrorerActor() {
 
 void TPartition::DestroyMirrorer() {
     if (Mirrorer) {
-<<<<<<< HEAD
         PendingReplicationData.reset();
         ReplicationDataNeedsApply = false;
-=======
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
         Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
         Mirrorer.Reset();
     }
 }
 
-<<<<<<< HEAD
 void TPartition::NotifyMirrorerPersistDone() {
     if (Mirrorer) {
         Send(Mirrorer->Actor, new TEvPQ::TEvPersistDone(GetEndOffset()));
@@ -5355,8 +5351,6 @@ void TPartition::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContex
     }
 }
 
-=======
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 bool TPartition::IsQuotingEnabled() const
 {
     return NPQ::IsQuotingEnabled(AppData()->PQConfig,

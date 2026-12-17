@@ -394,11 +394,7 @@ protected:
     void SendReserveBytes(const ui64 cookie, const ui32 size, const TString& ownerCookie, const ui64 messageNo, bool lastRequest = false);
     void SendChangeOwner(const ui64 cookie, const TString& owner, const TActorId& pipeClient, const bool force = true);
     void SendWrite(const ui64 cookie, const ui64 messageNo, const TString& ownerCookie, const TMaybe<ui64> offset, const TString& data,
-<<<<<<< HEAD
                    bool ignoreQuotaDeadline = false, ui64 seqNo = 0, bool isDirectWrite = false, const TActorId& mirrorer = {});
-=======
-                   bool ignoreQuotaDeadline = false, ui64 seqNo = 0, bool isDirectWrite = false, bool fromMirrorer = false);
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     void SendGetWriteInfo(bool skipSrcIdInfo);
     void ShadowPartitionCountersTest(bool isFirstClass);
     void TestRestoreReadSessionActor(bool hasDataRequest);
@@ -855,11 +851,7 @@ void TPartitionFixture::SendReserveBytes(const ui64 cookie, const ui32 size, con
 
 void TPartitionFixture::SendWrite
         (const ui64 cookie, const ui64 messageNo, const TString& ownerCookie, const TMaybe<ui64> offset, const TString& data,
-<<<<<<< HEAD
         bool ignoreQuotaDeadline, ui64 seqNo, bool isDirectWrite, const TActorId& mirrorer
-=======
-        bool ignoreQuotaDeadline, ui64 seqNo, bool isDirectWrite, bool fromMirrorer
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
 ) {
     TEvPQ::TEvWrite::TMsg msg;
     msg.SourceId = "SourceId";
@@ -870,11 +862,7 @@ void TPartitionFixture::SendWrite
     msg.CreateTimestamp = TMonotonic::Now().Seconds();
     msg.WriteTimestamp = TMonotonic::Now().Seconds();
     msg.ReceiveTimestamp = TMonotonic::Now().Seconds();
-<<<<<<< HEAD
     msg.DisableDeduplication = !!mirrorer;
-=======
-    msg.DisableDeduplication = fromMirrorer;
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     msg.Data = data;
     msg.UncompressedSize = data.size();
     msg.PartitionKey = "PartitionKey";
@@ -886,11 +874,7 @@ void TPartitionFixture::SendWrite
     msgs.push_back(msg);
 
     auto event = MakeHolder<TEvPQ::TEvWrite>(cookie, messageNo, ownerCookie, offset, std::move(msgs), isDirectWrite, std::nullopt, TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked);
-<<<<<<< HEAD
     event->MirrorerActor = mirrorer;
-=======
-    event->FromMirrorer = fromMirrorer;
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
     Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
@@ -3500,7 +3484,6 @@ THolder<TEvPQ::TEvRead> MakeTestRead(
 
 } // namespace
 
-<<<<<<< HEAD
 TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
     TActorId mirrorer;
     auto observer = Ctx->Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
@@ -3517,15 +3500,13 @@ TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
     return mirrorer;
 }
 
-Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)
-=======
 Y_UNIT_TEST_F(DisabledReplicationRejectsMirrorerButAllowsClientWrites, TPartitionFixture)
 {
     auto* partition = CreatePartition({.Partition=TPartitionId{0}, .Begin=0, .End=10});
-    TPartitionTestWrapper::SetMirrorConsumerOffsets(*partition, true);
+    const auto mirrorer = StartMirrorer();
     Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableDstTopicReplicationDisabled(true);
 
-    SendWrite(101, 0, "", 10, "mirrored", false, 1, false, true);
+    SendWrite(101, 0, "", 10, "mirrored", false, 1, false, mirrorer);
     WaitErrorResponse({.Cookie=101, .ErrorCode=NPersQueue::NErrorCode::ERROR,
                        .Error="Topic replication is temporarily disabled"});
     UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 10);
@@ -3540,18 +3521,17 @@ Y_UNIT_TEST_F(DisabledReplicationRejectsMirrorerButAllowsClientWrites, TPartitio
 Y_UNIT_TEST_F(DisabledReplicationAllowsMirroringWithoutConsumerOffsets, TPartitionFixture)
 {
     auto* partition = CreatePartition({.Partition=TPartitionId{0}, .Begin=0, .End=10});
-    TPartitionTestWrapper::SetMirrorConsumerOffsets(*partition, false);
+    const auto mirrorer = StartMirrorer(false);
     Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableDstTopicReplicationDisabled(true);
 
-    SendWrite(101, 0, "", 10, "mirrored", false, 1, false, true);
+    SendWrite(101, 0, "", 10, "mirrored", false, 1, false, mirrorer);
     WaitCmdWrite();
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitProxyResponse({.Cookie=101, .Status=NMsgBusProxy::MSTATUS_OK, .SeqNo=1});
     UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 11);
 }
 
-Y_UNIT_TEST_F(WriteAssignsOffsetAfterMirroredOffset, TPartitionFixture)
->>>>>>> 78fb704933f (add feature flags for source & dst topics (#58035))
+Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)
 {
     Ctx->Runtime->UpdateCurrentTime(TInstant::Days(1));
     auto* partition = CreatePartition({.Partition = TPartitionId{0}});

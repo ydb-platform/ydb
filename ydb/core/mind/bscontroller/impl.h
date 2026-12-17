@@ -1331,6 +1331,10 @@ public:
             TMaybe<Schema::BoxStoragePoolPDiskFilter::Kind::Type> Kind;
             TMaybe<TString> Location; // set only through SetLocation
             std::shared_ptr<const TNodeLocation> RequiredLocation; // parsed Location, kept for matching
+            // Authoritative protobuf for V2 filters; the fields above are its matching cache. On load, this is
+            // the exact stored key, not a reserialization. Only BoxId/StoragePoolId may change without reparsing.
+            TMaybe<TString> SerializedFilter;
+            bool IsUnsupported = false;
 
             void SetLocation(const TString& serialized) {
                 Location = serialized;
@@ -1338,7 +1342,8 @@ public:
             }
 
             static TPDiskFilter ParseProperties(const NKikimrBlobStorage::TPDiskFilter& proto);
-            static TPDiskFilter Parse(ui64 boxId, ui64 storagePoolId, const NKikimrBlobStorage::TPDiskFilter& proto);
+            static TPDiskFilter Parse(ui64 boxId, ui64 storagePoolId, const NKikimrBlobStorage::TPDiskFilter& proto,
+                const TString* serialized = nullptr);
 
             template<typename TRowset>
             static TPDiskFilter CreateFromRowset(const TRowset &rowset) {
@@ -1348,6 +1353,9 @@ public:
                 result.StoragePoolId = rowset.template GetValue<T::StoragePoolId>();
                 if (rowset.template HaveValue<T::TypeCol>()) {
                     result.Type = rowset.template GetValue<T::TypeCol>();
+                    // A newer version may have stored a device type this binary does not know: the branch matches
+                    // no disk, but its row is kept and can still be deleted by its key.
+                    result.IsUnsupported = !NKikimrBlobStorage::EPDiskType_IsValid(*result.Type);
                 }
                 if (rowset.template HaveValue<T::SharedWithOs>()) {
                     result.SharedWithOs = rowset.template GetValue<T::SharedWithOs>();
@@ -1388,6 +1396,9 @@ public:
                 if (Location) {
                     s << comma() << "Location:" << TNodeLocation::ParseLocation(*Location).ShortDebugString();
                 }
+                if (IsUnsupported) {
+                    s << comma() << "UnsupportedFilter";
+                }
                 if (first) {
                     s << "*";
                 }
@@ -1409,7 +1420,7 @@ public:
             }
 
             auto GetKey() const {
-                return std::tuple_cat(GetLegacyKey(), std::tie(Location));
+                return std::tuple_cat(GetLegacyKey(), std::tie(Location, SerializedFilter));
             }
 
             friend bool operator <(const TPDiskFilter &x, const TPDiskFilter &y) {
@@ -1417,12 +1428,15 @@ public:
             }
 
             void Save(IOutputStream* s) const {
+                // Legacy sysview statistics format; unsupported filters are omitted by the producer.
                 ::SaveMany(s, Type, SharedWithOs, ReadCentric, Kind, Location);
             }
 
             void Load(IInputStream* s) {
                 TMaybe<TString> location;
                 ::LoadMany(s, Type, SharedWithOs, ReadCentric, Kind, location);
+                SerializedFilter.Clear();
+                IsUnsupported = false;
                 Location.Clear();
                 RequiredLocation.reset();
                 if (location) {
@@ -1586,7 +1600,16 @@ public:
         };
 
         TPlacementFilters GetPlacementFilters() const;
-        static TPlacementFilters GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool);
+        using TFilterErrorHandler = std::function<void(const NKikimrBlobStorage::TPDiskFilter&, const yexception&)>;
+        static TPlacementFilters GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool,
+            const TFilterErrorHandler& onError = {});
+
+        // Matching identity excludes opaque OR branches and persisted protobuf encodings.
+        static TPDiskFilters GetMatchingFilters(const TPDiskFilters& filters);
+        TPDiskFilters GetMatchingFilters() const { return GetMatchingFilters(PDiskFilters); }
+        static TPDiskFilters ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
+            const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
+            const TPDiskFilters* previous);
         bool LoadPDiskFilters(NIceDb::TNiceDb& db, const TBoxStoragePoolId& id);
         static void UpdatePDiskFilters(NTable::TDatabase& db, const TPDiskFilters* previous,
             const TPDiskFilters* current);
@@ -1951,6 +1974,7 @@ private:
             EvRetryBridgePileOperation,
             EvRetryBridgeGroupModes,
             EvCheckBridgeGroupModes,
+            EvProcessSyncers,
             EvRetrySyncers,
             EvReconcileDataCenterStates,
         };
@@ -2024,7 +2048,7 @@ private:
     void FillInSelfHealGroups(TEvControllerUpdateSelfHealInfo& msg, TConfigState *state);
     void PushStaticGroupsToSelfHeal();
     THashSet<TGroupId> StaticGroupsInSelfHeal; // the ones last pushed, to delete them when they go away
-    void ProcessVDiskStatus(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
+    void ProcessVDiskStatus(TNodeId nodeId, const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
 
     void UpdateSelfHealCounters();
 
@@ -2545,6 +2569,7 @@ private:
     ui64 NextStaticSyncerCommitCookie = 0;
     std::set<std::tuple<TNodeId, TSyncerState*>> NodeToSyncerState;
     TIntrusiveList<TSyncerState, TSyncersRequiringAction> SyncersRequiringAction; // filled by EnqueueSyncer only
+    bool SyncersScheduled = false;
     TMonotonic SyncersRetryAt = TMonotonic::Max(); // when ProcessSyncers is scheduled to start the syncers that failed
     // syncers beyond this number wait for their turn, which comes after each stage; those of static groups only count, as
     // there are few of them and they matter the most; 0 means no limit
@@ -2764,6 +2789,8 @@ private:
     void CheckSyncerDisconnectedNodes();
 
     void EnqueueSyncer(TSyncerState& syncerState);
+    void ScheduleSyncers();
+    void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
     void OnBackupPileMemberReady(TGroupId groupId, TBridgePileId pileId);
     void SendSyncersToNodes(const THashSet<TNodeId>& nodeIds);
@@ -3018,6 +3045,7 @@ public:
         }
         Loaded = true;
         LoadedAt = TActivationContext::Monotonic();
+        ScheduleSyncers();
         UpdateBackupPileConfigs();
         UpdatePileOverrides();
         ApplyStorageConfig();

@@ -230,6 +230,49 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_VALUES_EQUAL(json["tablets"][0]["barrier"].GetString(), "2");
     }
 
+    Y_UNIT_TEST(TabletsApiIdentifiesDirectBlockGroups) {
+        const auto checkPage = [](ui32 pageSize, ui32 page, ui32 expectedRows) {
+            TMonTest test;
+            test.Request("action=tablets&" + test.PBParam() + "&pageSize=" + ToString(pageSize) + "&page=" + ToString(page));
+            test.ListBuffers();
+            auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsLimit, pageSize);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsOffset, page * pageSize);
+
+            auto reply = std::make_unique<NDDisk::TEvPersistentBufferInfo>();
+            reply->TabletsTotal = 2;
+            reply->TabletsOffset = request->Get()->TabletsOffset;
+            reply->PerTabletStorageLimit = 4096;
+            reply->EraseBarriers[{41, 0}] = 5;
+            reply->EraseBarriers[{41, 2}] = 0;
+            for (ui32 i = 0; i < expectedRows; ++i) {
+                const auto group = static_cast<ui8>(2 * (reply->TabletsOffset + i));
+                reply->TabletInfos.emplace_back(41, 1, 10, 10, TInstant::Now(), TInstant::Now(), 1, 1024, 0, group);
+            }
+            test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+
+            const auto response = test.Response();
+            UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(response.find("\r\n\r\n") + 4), &json));
+            UNIT_ASSERT_VALUES_EQUAL(json["page"].GetUInteger(), page);
+            UNIT_ASSERT_VALUES_EQUAL(json["pages"].GetUInteger(), 2 / pageSize);
+            UNIT_ASSERT_VALUES_EQUAL(json["tablets"].GetArray().size(), expectedRows);
+            for (ui32 i = 0; i < expectedRows; ++i) {
+                const auto& row = json["tablets"][i];
+                const bool second = page * pageSize + i == 1;
+                UNIT_ASSERT_VALUES_EQUAL(row["tabletId"].GetString(), "41");
+                UNIT_ASSERT_VALUES_EQUAL(row["generation"].GetString(), "1");
+                UNIT_ASSERT_VALUES_EQUAL(row["directBlockGroupIndex"].GetString(), second ? "2" : "0");
+                UNIT_ASSERT_VALUES_EQUAL(row["barrier"].GetString(), second ? "0" : "5");
+            }
+        };
+
+        checkPage(2, 0, 2);
+        checkPage(1, 0, 1);
+        checkPage(1, 1, 1);
+    }
+
     Y_UNIT_TEST(TabletsApiCustomPageSizeAndFilter) {
         TMonTest test;
         test.Request("action=tablets&" + test.PBParam() + "&page=2&pageSize=7&tabletId=" + ToString(Max<ui64>()));

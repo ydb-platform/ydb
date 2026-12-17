@@ -45,7 +45,7 @@ void TGranuleMeta::AppendPortion(const std::shared_ptr<TPortionDataAccessor>& in
     DataAccessorsManager->AddPortion(info);
 }
 
-bool TGranuleMeta::ErasePortion(const ui64 portion) {
+bool TGranuleMeta::ErasePortionOnComplete(const ui64 portion) {
     auto it = Portions.find(portion);
     if (it == Portions.end()) {
         YDB_LOG_WARN("",
@@ -65,6 +65,7 @@ bool TGranuleMeta::ErasePortion(const ui64 portion) {
     DataAccessorsManager->RemovePortion(it->second);
     OnRemoveCommittedPortion(it->second);
     Portions.erase(it);
+    ErasingPortions.erase(portion);
     return true;
 }
 
@@ -371,9 +372,10 @@ void TGranuleMeta::AppendPortionOnExecute(IDbWrapper& db, const TPortionDataAcce
     DataStats->AddPortionOnExecute(portion.GetPortionInfo());
 }
 
-void TGranuleMeta::ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion) const {
+void TGranuleMeta::ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion) {
     portion.RemoveFromDatabase(db);
     DataStats->RemovePortionOnExecute(portion.GetPortionInfo());
+    YDB_LOG_VERIFY(ErasingPortions.emplace(portion.GetPortionInfo().GetPortionId()).second);
 }
 
 }   // namespace NKikimr::NOlap

@@ -681,6 +681,41 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
         }
     }
 
+    Y_UNIT_TEST(SwitchoverAvailabilityExpiresWithTargetAssessment) {
+        auto snapshot = Startup();
+        snapshot.Mode = EMode::Manual;
+        snapshot.ControllerReady = true;
+        snapshot.EvidenceTtl = TDuration::Seconds(30);
+        snapshot.Selection.Blocker.reset();
+
+        TClusterView view;
+        view.Generation = 1;
+        view.Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
+        view.SentAt = TMonotonic::Seconds(99);
+        snapshot.Selection.View = view;
+        const auto targetSentAt = TMonotonic::Seconds(70);
+        snapshot.Piles["a"].Verdict = {EPileVerdict::Healthy, {}, false, true, view.SentAt};
+        snapshot.Piles["b"].Verdict = {EPileVerdict::Healthy, {}, false, true, targetSentAt};
+
+        auto& switchover = snapshot.Actions["b"][EOperationKind::Switchover];
+        switchover.Kind = EDecisionKind::Ready;
+        switchover.Plan = TPlan{view.Generation, {{"b", EPileState::Promoted}}, view.Endpoint};
+        switchover.Reason = "Ready";
+
+        for (const ui64 ageMs : {29999, 30000, 30001}) {
+            const bool fresh = ageMs < snapshot.EvidenceTtl.MilliSeconds();
+            const auto now = targetSentAt + TDuration::MilliSeconds(ageMs);
+            const auto state = Json(RenderStateJson(snapshot, now, TInstant::Seconds(100)));
+            const auto& target = state["cards"][1];
+            UNIT_ASSERT_VALUES_EQUAL(target["name"].GetString(), "b");
+            UNIT_ASSERT(target["state_current"].GetBoolean());
+            UNIT_ASSERT_VALUES_EQUAL(target["assessment"].GetString(), fresh ? "available" : "expired");
+            const auto& action = target["actions"]["switchover"];
+            UNIT_ASSERT_VALUES_EQUAL(action["available"].GetBoolean(), fresh);
+            UNIT_ASSERT_VALUES_EQUAL(action["reason"].GetString(), fresh ? "Ready" : "Fresh target assessment required");
+        }
+    }
+
     Y_UNIT_TEST(ParticipationProofExpiresWithoutControllerTick) {
         for (const bool participates : {false, true}) {
             auto snapshot = Full();

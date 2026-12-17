@@ -1006,6 +1006,11 @@ private:
                 ctx);
         }
 
+        if (Batch && !Batch->num_rows()) {
+            // Empty batches still need validation, but there is no write to start a LongTx for.
+            return PrepareAndWriteColumnBatch(ctx);
+        }
+
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Starting LongTx");
 
         // Begin Long Tx for writing a batch into OLAP table
@@ -1040,6 +1045,10 @@ private:
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Started LongTx",
             {"txId", LongTxId});
 
+        PrepareAndWriteColumnBatch(ctx);
+    }
+
+    void PrepareAndWriteColumnBatch(const TActorContext& ctx) {
         auto outputColumns = GetOutputColumns(ctx);
         if (!outputColumns.empty()) {
             if (!Batch) {
@@ -1068,8 +1077,13 @@ private:
 #endif
 
             Batch = batch;
+        } else {
+            return; // GetOutputColumns has already replied with an error.
         }
 
+        if (!Batch->num_rows()) {
+            return ReplyIfDone(ctx);
+        }
         WriteBatchInLongTx(ctx);
     }
 

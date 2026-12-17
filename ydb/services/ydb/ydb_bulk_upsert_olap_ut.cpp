@@ -1,5 +1,6 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -179,6 +180,31 @@ void CreateExtTable(const TServerSettings& settings, ui32 shards = 2,
 }
 
 Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
+
+    Y_UNIT_TEST(UpsertArrowEmptyBatch) {
+        TKikimrWithGrpcAndRootSchema server(GetAppConfig());
+        TTestOlap::CreateTable(*server.ServerSettings);
+
+        ui16 grpc = server.GetPort();
+        auto connection = NYdb::TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << grpc));
+        NYdb::NTable::TTableClient client(connection);
+
+        auto batch = TTestOlap::SampleBatch(false, 0);
+        auto strSchema = NArrow::SerializeSchema(*batch->schema());
+        auto strBatch = NArrow::SerializeBatchNoCompression(batch);
+        auto result = client.BulkUpsert(TTestOlap::TablePath,
+            NYdb::NTable::EDataFormat::ApacheArrow, strBatch, strSchema).GetValueSync();
+
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        auto scan = client.StreamExecuteScanQuery(Sprintf("SELECT * FROM `%s`", TTestOlap::TablePath)).GetValueSync();
+        UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
+        NKqp::CompareYson("[]", NKqp::StreamResultToYson(scan));
+
+        auto missingKey = batch->RemoveColumn(0).ValueOrDie();
+        auto invalid = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
+            NArrow::SerializeBatchNoCompression(missingKey), NArrow::SerializeSchema(*missingKey->schema())).GetValueSync();
+        UNIT_ASSERT_EQUAL_C(invalid.GetStatus(), EStatus::SCHEME_ERROR, invalid.GetIssues().ToString());
+    }
 
     Y_UNIT_TEST(UpsertArrowBatch) {
         TKikimrWithGrpcAndRootSchema server(GetAppConfig());
@@ -849,6 +875,13 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
         TString strSchema = NArrow::SerializeSchema(*schema);
         TString strBatch = NArrow::SerializeBatchNoCompression(srcBatch);
         ui32 numRows = srcBatch->num_rows();
+
+        {
+            auto emptyBatch = NArrow::SerializeBatchNoCompression(srcBatch->Slice(0, 0));
+            auto res = client.BulkUpsert(tablePath,
+                NYdb::NTable::EDataFormat::ApacheArrow, emptyBatch, strSchema).GetValueSync();
+            UNIT_ASSERT_EQUAL_C(res.GetStatus(), EStatus::SUCCESS, res.GetIssues().ToString());
+        }
 
         TInstant start = TInstant::Now();
         {

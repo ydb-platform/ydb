@@ -246,7 +246,7 @@ THashMap<ui64, std::shared_ptr<arrow::RecordBatch>> IShardingBase::SplitByShards
     THashMap<ui64, std::shared_ptr<arrow::RecordBatch>> chunks;
     if (sharding.size() == 1) {
         YDB_LOG_VERIFY(chunks.emplace(sharding.begin()->first, batch).second);
-    } else {
+    } else if (!sharding.empty()) {
         chunks = NArrow::ShardingSplit(batch, sharding, memoryPool);
     }
     YDB_LOG_VERIFY(chunks.size() == sharding.size());
@@ -255,6 +255,9 @@ THashMap<ui64, std::shared_ptr<arrow::RecordBatch>> IShardingBase::SplitByShards
 
 TConclusion<THashMap<ui64, std::vector<NArrow::TSerializedBatch>>> IShardingBase::SplitByShards(const std::shared_ptr<arrow::RecordBatch>& batch, const ui64 chunkBytesLimit) {
     auto splitted = SplitByShardsToArrowBatches(batch);
+    if (splitted.empty() && batch->num_rows()) {
+        return TConclusionStatus::Fail("No shards found for Arrow batch");
+    }
     NArrow::TBatchSplittingContext context(chunkBytesLimit);
     THashMap<ui64, std::vector<NArrow::TSerializedBatch>> result;
     for (auto&& [tabletId, chunk] : splitted) {

@@ -468,10 +468,10 @@ class ExecutableTest(ExecutableCase):
         self.assertEqual(e.mutations(), [])
 
     async def test_e17_black_holed_pile_with_slow_selfcheck(self):
-        # SelfCheck answers 5 s after the call (operation timeout 6 s, client deadline 8 s, round 1 s,
-        # TTL 10 s), so the slot is busy at four of every five round boundaries and the deferred start
-        # keeps the sends 5 s apart. Every connectivity report says binding while b lacks its static quorum.
-        e = await self.make(timing={"selfcheck_operation_timeout_seconds": 6, "evidence_ttl_seconds": 10})
+        # A 5 s reply holds the SelfCheck slot across several 1 s rounds. Evidence ages from the
+        # request start, so allow for two replies plus scheduling overhead.
+        e = await self.make(mode="observe",
+                            timing={"selfcheck_operation_timeout_seconds": 6, "evidence_ttl_seconds": 15})
         await e.all_control("/control", op="delay", all=True, seconds=5, methods=["SelfCheck"])
         await e.all_control("/control", op="binding_flap", all=True, on=True, duty=1.0)
         warmup_started_ns = time.monotonic_ns()
@@ -497,8 +497,11 @@ class ExecutableTest(ExecutableCase):
         await e.controller.until(
             lambda state: piles(state).get("b", {}).get("verdict") == "FAILED"
             and piles(state)["a"]["connectivity"]
-            and all(item["binding_in_progress"] for item in piles(state)["a"]["connectivity"]),
-            "b failed with only binding reports")
+            and all(item["binding_in_progress"] for item in piles(state)["a"]["connectivity"])
+            and state["decision"]["kind"] == "READY",
+            "b failed with only binding reports and failover ready")
+        self.assertEqual(e.mutations(), [])
+        await e.controller.set_mode("auto")
         events = await e.mutation(generation, {"b": "DISCONNECTED"})
         self.assertEqual(events[0]["pile"], "a")
         await e.controller.until(lambda state: state["pending_mutation"] is None and state["last_mutation"]

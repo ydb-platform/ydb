@@ -26,6 +26,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_export_tablet_request.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
@@ -56,6 +57,9 @@
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 #include <util/system/env.h>
+
+#include <exception>
+#include <stdexcept>
 
 using namespace NSchemeShardUT_Private;
 using namespace NKikimr::NWrappers::NTestHelpers;
@@ -2700,6 +2704,105 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         Env().TestWaitNotification(Runtime(), exportId);
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         CheckNoSuchS3Files({"/backup/table/data_complete.json", "/backup/table/export_complete.json"});
+    }
+
+    Y_UNIT_TEST(PacedBatchClientRetriesCreateAfterException) {
+        using namespace NKikimr::NSchemeShard;
+        using TResult = NKikimr::NSchemeShard::TEvPrivate::TEvPreparedTabletsResult;
+
+        struct TFailOnCreateReply : TTestDecorator {
+            using TTestDecorator::TTestDecorator;
+
+            bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+                if (ev->GetTypeRewrite() != TEvHive::TEvCreateTabletReply::EventType) {
+                    return true;
+                }
+                const auto failure = std::make_exception_ptr(std::runtime_error("test reply failure"));
+                UNIT_ASSERT(Actor->OnUnhandledException(failure));
+                return false;
+            }
+        };
+
+        Env();
+        const auto edge = Runtime().AllocateEdgeActor();
+        NKikimrHive::TEvCreateTablet range;
+        range.SetOwner(0x7aed0003);
+        range.SetOwnerIdx(100);
+        range.SetCount(1);
+        range.SetObjectId(23);
+        range.SetIsBackup(true);
+        range.SetTabletType(TTabletTypes::DataShard);
+        range.AddBindedChannels()->SetStoragePoolName("pool");
+        const TVector<ui32> offsets{0};
+        auto create = [&]() {
+            return NExportPrepare::CreateTabletBatchRequest(edge, TTestTxConfig::Hive, range, offsets, false);
+        };
+        THolder<IActor> inner(create());
+        UNIT_ASSERT_C(inner->HasExceptionHandler(), "Backup worker must opt in to exception handling");
+        const auto worker = Runtime().Register(new TFailOnCreateReply(std::move(inner)));
+        const auto failed = Runtime().GrabEdgeEventRethrow<TResult>(edge);
+        UNIT_ASSERT(failed->Get()->Status == TResult::EStatus::Retry);
+        UNIT_ASSERT_C(failed->Get()->Error.Contains("test reply failure"), failed->Get()->Error);
+        UNIT_ASSERT(!Runtime().FindActor(worker));
+
+        Runtime().Register(create());
+        const auto retried = Runtime().GrabEdgeEventRethrow<TResult>(edge);
+        UNIT_ASSERT(retried->Get()->Status == TResult::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(retried->Get()->Reply.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(retried->Get()->Reply.GetResults(0).GetOwnerIdx(), 100);
+        UNIT_ASSERT(retried->Get()->Reply.GetResults(0).GetTabletID());
+    }
+
+    Y_UNIT_TEST(PacedBatchClientChecksResultsAndResolvesLostCreate) {
+        using namespace NKikimr::NSchemeShard;
+        Env();
+        const auto edge = Runtime().AllocateEdgeActor();
+        const ui64 hive = TTestTxConfig::Hive;
+        NKikimrHive::TEvCreateTablet range;
+        range.SetOwner(0x7aed0002);
+        range.SetOwnerIdx(100);
+        range.SetCount(2);
+        range.SetObjectId(23);
+        range.SetIsBackup(true);
+        range.SetTabletType(TTabletTypes::DataShard);
+        range.AddBindedChannels()->SetStoragePoolName("pool");
+        using TResult = NKikimr::NSchemeShard::TEvPrivate::TEvPreparedTabletsResult;
+        const TVector<ui32> offsets{0, 1};
+        auto create = [&](const TVector<ui32>& subset, bool sparse) {
+            Runtime().Register(NExportPrepare::CreateTabletBatchRequest(edge, hive, range, subset, sparse));
+            return Runtime().GrabEdgeEventRethrow<TResult>(edge);
+        };
+        auto corrupt = Runtime().AddObserver<TEvHive::TEvCreateTabletReply>([](auto& ev) {
+            auto& reply = ev->Get()->Record;
+            if (reply.ResultsSize() == 2) {
+                reply.MutableResults(1)->SetTabletID(reply.GetResults(0).GetTabletID());
+            }
+        });
+        UNIT_ASSERT(create(offsets, false)->Get()->Status == TResult::EStatus::Error);
+        corrupt.Remove();
+        const auto sparse = create({1}, true);
+        UNIT_ASSERT(sparse->Get()->Status == TResult::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(sparse->Get()->Reply.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sparse->Get()->Reply.GetResults(0).GetOwnerIdx(), 101);
+        const auto& tablets = Env().GetHiveState()->Tablets;
+        auto wrongId = Runtime().AddObserver<TEvHive::TEvResponseHiveInfo>([](auto& ev) {
+            auto& reply = ev->Get()->Record;
+            if (reply.TabletsSize() == 1) {
+                reply.MutableTablets(0)->SetTabletID(1);
+            }
+        });
+        Runtime().Register(NExportPrepare::CreateTabletCleanupRequest(edge, hive, {
+            .ShardOwner = range.GetOwner(), .OwnerIdx = 100, .ObjectId = 23, .TabletId = 0, .CurrentHive = hive}));
+        UNIT_ASSERT(Runtime().GrabEdgeEventRethrow<TResult>(edge)->Get()->Status == TResult::EStatus::Retry);
+        wrongId.Remove();
+        for (const ui64 objectId : {24, 23}) {
+            Runtime().Register(NExportPrepare::CreateTabletCleanupRequest(edge, hive, {
+                .ShardOwner = range.GetOwner(), .OwnerIdx = 100, .ObjectId = objectId, .TabletId = 0, .CurrentHive = hive}));
+            const auto cleanup = Runtime().GrabEdgeEventRethrow<TResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(cleanup->Get()->DeleteReply.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(tablets.contains(std::pair<ui64, ui64>{range.GetOwner(), 100}), objectId != 23);
+            UNIT_ASSERT(tablets.contains(std::pair<ui64, ui64>{range.GetOwner(), 101}));
+        }
     }
 
     Y_UNIT_TEST(ShouldSucceedOnSingleShardTable) {

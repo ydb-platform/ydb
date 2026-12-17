@@ -15096,6 +15096,7 @@ struct TIndexBackupOptions {
     bool LegacyDataShard = false;
     EIndexExportEvent ExportEvent = EIndexExportEvent::None;
     EIndexImportScenario ImportScenario = EIndexImportScenario::RoundTrip;
+    bool EnableTableChecksum = false;
 };
 
 enum class EIncompleteIndexStage {
@@ -15236,13 +15237,14 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
 
 class TMaterializedIndexBackup {
 public:
-    TMaterializedIndexBackup(bool isFs, bool encrypted, const TString& algorithm, std::optional<bool> changefeedsExport)
-        : Storage(isFs, encrypted ? algorithm : TString())
+    TMaterializedIndexBackup(bool isFs, bool encrypted, const TIndexBackupOptions& options)
+        : Storage(isFs, encrypted ? options.Algorithm : TString())
         , Env(Runtime, TTestEnvOptions().EnableIndexMaterialization(true))
         , Encrypted(encrypted)
-        , ChangefeedsExport(changefeedsExport)
+        , ChangefeedsExport(options.ChangefeedsExport)
     {
         ConfigureIndexBackup(Runtime, isFs, encrypted);
+        Runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(options.EnableTableChecksum);
     }
 
     void CreateTables();
@@ -15429,7 +15431,13 @@ NBackup::TMetadata TMaterializedIndexBackup::CheckBackup(bool legacyChangefeedsD
         physicalPrefixes.emplace(index.ImplTablePrefix, physicalPrefix);
         const TString prefix = TString("backup/") + physicalPrefix;
         checkSchema(prefix);
-        readMetadata(prefix);
+        const auto indexMetadata = readMetadata(prefix);
+        if (metadata.IsTableChecksumEnabled()) {
+            UNIT_ASSERT(indexMetadata.IsTableChecksumEnabled());
+            const auto checksum = NBackup::ParseTableChecksumFile(
+                readBackupFile(prefix + "/" + NBackup::TableChecksumFileName));
+            UNIT_ASSERT_VALUES_EQUAL(checksum.Count, 3);
+        }
         if (Encrypted) {
             UNIT_ASSERT_VALUES_EQUAL(index.ExportPrefix, Sprintf("%03u", expectedIndexPrefixNumber - (legacyChangefeedsDisabled ? 1 : 0)));
             ++expectedIndexPrefixNumber;
@@ -15584,9 +15592,10 @@ void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::
 void ExportImportMaterializedIndexes(bool isFs, bool encrypted,
         Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode,
         const TIndexBackupOptions& options = {}) {
-    TMaterializedIndexBackup backup(isFs, encrypted, options.Algorithm, options.ChangefeedsExport);
+    TMaterializedIndexBackup backup(isFs, encrypted, options);
     backup.CreateTables();
     const auto metadata = backup.ExportTables(options.ExportEvent, options.LegacyDataShard);
+    UNIT_ASSERT_VALUES_EQUAL(metadata.IsTableChecksumEnabled(), options.EnableTableChecksum);
     if (options.ImportScenario == EIndexImportScenario::NoIndexIVsInMapping
             || options.ImportScenario == EIndexImportScenario::OneIndexIVMissing
             || options.ImportScenario == EIndexImportScenario::LegacyMappingWithoutIndexPrefixes) {
@@ -16123,7 +16132,9 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
     }
 
     Y_UNIT_TEST_FLAG(ImportAes, IsFs) {
-        ExportImportMaterializedIndexes(IsFs, true, Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT, {.Algorithm = "AES-128-GCM"});
+        ExportImportMaterializedIndexes(
+            IsFs, true, Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT,
+            {.Algorithm = "AES-128-GCM", .EnableTableChecksum = true});
     }
 
     Y_UNIT_TEST_QUAD(RejectSwappedIndexFiles, IsFs, Data) {

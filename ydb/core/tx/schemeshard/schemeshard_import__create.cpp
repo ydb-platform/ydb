@@ -1686,7 +1686,7 @@ private:
         TTxId restoreTxId) const
     {
         const auto& expected = item.Metadata.GetTableChecksum();
-        if (!importInfo.ShouldValidateTableChecksum() || item.ParentIdx != Max<ui32>() || !expected) {
+        if (!importInfo.ShouldValidateTableChecksum() || !expected) {
             return {};
         }
         const auto* result = FindRestoreResult(item, restoreTxId);
@@ -2114,7 +2114,7 @@ private:
                 THashSet<TString> warned;
                 THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
                 for (auto it = item.MaterializedIndexes.begin(); it != item.MaterializedIndexes.end(); ) {
-                    const auto& prefix = it->first.ImplTablePrefix;
+                    const auto& prefix = it->Index.ImplTablePrefix;
                     const auto pos = prefix.find('/');
                     const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
                     if (toBuild.contains(indexName)) {
@@ -2163,7 +2163,7 @@ private:
         item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
         importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
 
-        for (auto& [indexMetadata, scheme] : materializedIndexes) {
+        for (auto& [indexMetadata, scheme, metadata] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
             auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
 
@@ -2177,6 +2177,7 @@ private:
             childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
             childItem.ExportItemIV = indexMetadata.IV;
+            childItem.Metadata = std::move(metadata);
 
             Self->PersistNewImportItem(db, *importInfo, childIdx);
             Self->PersistImportItemScheme(db, *importInfo, childIdx);

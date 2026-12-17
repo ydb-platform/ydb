@@ -388,8 +388,8 @@ message TKqpPhyCnVectorSearch {
     // Zero disables one-level adaptive routing. The ratio applies to squared L2,
     // L1 or cosine distance. For inner product, ratio minus one is the minimum
     // relative gap between the scores, scaled by their larger absolute value.
-    double HnswAdaptiveProbeRatio = 19;
-    uint32 HnswAdaptiveOneProbeEfSearch = 20;
+    double HnswAdaptiveProbeRatio = 17;
+    uint32 HnswAdaptiveOneProbeEfSearch = 18;
 }
 
 message TKqpPhyCnSequencer {

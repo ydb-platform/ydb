@@ -417,7 +417,7 @@ IActor* CreateBlobStorageGroupRangeRequest(TBlobStorageGroupRangeParameters para
 
 struct TMirror3dcPutOptions {
     bool EnableRequestMod3x3ForMinLatency = false;
-    bool Enable3x3ForDegradedMinLatency = false;
+    bool Enable3Plus3ForMinLatency = false;
 };
 
 struct TBlobStorageGroupPutParameters {

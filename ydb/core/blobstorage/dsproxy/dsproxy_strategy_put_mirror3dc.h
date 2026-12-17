@@ -109,10 +109,12 @@ class TMirror3dcPutStrategy : public TStrategyBase {
                 target[realm] = std::max(target[realm], layout[realm]);
             }
         }
-        // Preserve the legacy 2+2 target in NORMAL unless spare writes are enabled.
-        const bool degradedNormal = info.IsInNormalState() && CountRealms(target) == 2;
-        if ((!degradedNormal || Options.Enable3x3ForDegradedMinLatency)
-                && std::find(layouts.begin(), layouts.end(), target) != layouts.end()) {
+        if (info.IsInNormalState() && CountRealms(target) == 2) {
+            // Only 2+2 remains. Optionally use the third disk in each surviving realm.
+            return MakePlan(Options.Enable3Plus3ForMinLatency ? capacity : target, realmPlans);
+        }
+        // If the union is itself a minimal quorum, add one available copy per participating realm.
+        if (std::find(layouts.begin(), layouts.end(), target) != layouts.end()) {
             for (ui32 realm = 0; realm < 3; ++realm) {
                 if (target[realm]) {
                     target[realm] = std::min(target[realm] + 1, capacity[realm]);

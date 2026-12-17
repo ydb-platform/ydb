@@ -8,7 +8,7 @@ namespace NKikimr {
         const auto& flags = NKikimr::AppData(TActivationContext::AsActorContext())->FeatureFlags;
         return {
             .EnableRequestMod3x3ForMinLatency = flags.GetEnable3x3RequestsForMirror3DCMinLatencyPut(),
-            .Enable3x3ForDegradedMinLatency = flags.GetEnable3x3RequestsForDegradedMirror3DCMinLatencyPut(),
+            .Enable3Plus3ForMinLatency = flags.GetEnable3Plus3RequestsForMirror3DCMinLatencyPut(),
         };
     }
 

@@ -7093,10 +7093,9 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
     Y_UNIT_TEST(ShouldStartColumnBarrierWhenIndexBuildIsCancelling) {
         // given
-        constexpr ui32 VerifyingPhase = 5;
         TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
         CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
-        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base), VerifyingPhase);
         auto schema = MakeSchemaChange(400, 20, 3);
         schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
 
@@ -7104,9 +7103,11 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
 
         // then
-        UNIT_ASSERT_C(WaitFor([&] {
-            return ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base) != VerifyingPhase;
-        }), "A column change that keeps the index waited for the index build cancellation");
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "A column change that keeps the index waited for the index build cancellation");
+        WaitForColumnCount(env, "/Root/replica1", 3);
+        const auto state = DescribeReplication(env, env.Info)->Get()->Record.GetState();
+        UNIT_ASSERT_C(!state.HasError(), state.DebugString());
         env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
     }
 
@@ -7183,6 +7184,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         const auto dropped = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(env.GetSender(),
             TDuration::Seconds(30));
         UNIT_ASSERT_C(dropped, "DROP did not remove the replication");
+        UNIT_ASSERT(dropped->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS);
         UNIT_ASSERT_C(WaitFor([&] {
             return !runtime.FindActor(env.Cancel->Sender);
         }), "Index build cancellation outlived its removed target");

@@ -120,10 +120,6 @@ namespace NKikimr {
             return CurSegIt.GetDiskData(extr);
         }
 
-        const TDiskPart *GetOutbound() const {
-            return CurSegIt.GetOutbound();
-        }
-
     private:
         template <bool Forward>
         void AdjustSegment() {

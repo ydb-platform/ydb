@@ -138,11 +138,13 @@ public:
     {
         Y_ENSURE(room < PageCollections.size());
 
-        auto total = PageCollections[room]->PageCollection->Total();
-
-        TVector<TPageId> pages(total);
-        for (size_t i : xrange(total)) {
-            pages[i] = i;
+        const auto& collection = PageCollections[room];
+        const auto total = collection->PageCollection->Total();
+        TVector<TPageId> pages(::Reserve(total));
+        for (TPageId pageId : xrange(total)) {
+            if (collection->GetPageType(pageId) != EPage::Globs) {
+                pages.push_back(pageId);
+            }
         }
 
         return pages;

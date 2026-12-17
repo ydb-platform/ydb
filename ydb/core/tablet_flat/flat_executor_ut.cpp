@@ -3812,6 +3812,78 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         UNIT_ASSERT_C(!blockedSnapshot.empty(), "expected tablet to make a log snapshot after part switch");
     }
 
+    Y_UNIT_TEST(FollowerPromotionIgnoresStaleMetadataReply) {
+        TMyEnvBase env;
+        TRowsModel rows;
+        const auto timeout = TDuration::Seconds(5);
+        const auto makeTablet = [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+            return new TTestFlatTablet(env.Edge, tablet, info);
+        };
+        env.FireTablet(env.Edge, env.Tablet, makeTablet);
+        env.WaitForWakeUp();
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
+        env.SendSync(rows.MakeRows(10, 0, 10));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+
+        TActorId followerSysActor;
+        auto followerBootObserver = env->AddObserver<TEvTablet::TEvFBoot>([&](const auto& ev) {
+            followerSysActor = ev->Sender;
+        });
+        const auto bootCookie = ui64(NSharedCache::ERequestTypeCookie::BootLogic);
+        const auto isBootMetadataReply = [bootCookie](const auto& ev) {
+            return ev->Cookie == bootCookie && !ev->Get()->SharedCollections.empty();
+        };
+        TBlockEvents<NSharedCache::TEvResult> staleMetadata(env.Env, isBootMetadataReply);
+        env.FireFollower(env.Edge, env.Tablet, makeTablet, 1);
+        env->WaitFor(
+            "follower metadata reply",
+            [&] {
+                return !staleMetadata.empty();
+            },
+            timeout);
+        UNIT_ASSERT(followerSysActor);
+        const auto executor = staleMetadata.front()->GetRecipientRewrite();
+        const auto staleCookie = staleMetadata.front()->Get()->Cookie;
+
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+        staleMetadata.Stop();
+        TBlockEvents<NSharedCache::TEvResult> promotedMetadata(env.Env, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == executor && isBootMetadataReply(ev);
+        });
+        TBlockEvents<NSharedCache::TEvRequest> promotedPages(env.Env, [&](const auto& ev) {
+            return ev->Sender == executor && ev->Cookie == bootCookie && !ev->Get()->Pages.empty();
+        });
+        NFake::TStarter starter;
+        auto* info = starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount);
+        env->Send(
+            new IEventHandle(
+                followerSysActor, followerSysActor, new TEvTablet::TEvPromoteToLeader(0, info)),
+            0, true);
+        env->WaitFor(
+            "promoted metadata reply",
+            [&] {
+                return !promotedMetadata.empty();
+            },
+            timeout);
+        UNIT_ASSERT(promotedMetadata.front()->Get()->Cookie != staleCookie);
+
+        staleMetadata.Unblock();
+        env->SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_C(promotedPages.empty(), "A stale metadata reply advanced the promoted boot");
+
+        promotedMetadata.Stop().Unblock();
+        env->WaitFor(
+            "promoted boot requests pages",
+            [&] {
+                return !promotedPages.empty();
+            },
+            timeout);
+        promotedPages.Stop().Unblock();
+        env.WaitForWakeUp();
+    }
+
     Y_UNIT_TEST(FollowerPromoteToLeaderWhileLoadingPages) {
         TMyEnvBase env;
         TRowsModel rows;
@@ -3840,7 +3912,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             followerSysActor = ev->Sender;
             Cerr << "... observed TEvTablet::TEvFBoot" << Endl;
         });
-        TBlockEvents<NSharedCache::TEvRequest> blockedFollowerRequests(env.Env);
+        const auto isPageRequest = [](const auto& ev) {
+            return !ev->Get()->Pages.empty();
+        };
+        TBlockEvents<NSharedCache::TEvRequest> blockedFollowerRequests(env.Env, isPageRequest);
         env.FireFollower(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
             return new TTestFlatTablet(env.Edge, tablet, info);
         }, /* followerId */ 1);
@@ -3851,7 +3926,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.WaitForGone();
 
         blockedFollowerRequests.Stop();
-        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env);
+        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env, isPageRequest);
 
         TActorId leaderSysActor;
         auto leaderBootObserver = env->AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
@@ -4241,10 +4316,115 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         Cerr << "...checking table only has cold parts" << Endl;
         env.SendSync(new NFake::TEvExecute{ new TTxCheckOnlyColdParts });
 
-        // We must see all 100 rows
-        Cerr << "...starting scan" << Endl;
-        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
-        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+        {
+            const auto timeout = TDuration::Seconds(5);
+            const auto loanedTablet = env.Tablet - 1;
+            auto counters = GetSharedPageCounters(env);
+            const auto ownersBefore = counters->PageCollectionOwners->Val();
+            TBlockEvents<NSharedCache::TEvResult> metadataReplies(
+                env.Env, [loanedTablet](const auto& ev) {
+                    return ev->Cookie == 0
+                        && !ev->Get()->SharedCollections.empty()
+                        && ev->Get()->PageCollection->Label().TabletID() == loanedTablet;
+                });
+            env.SendAsync(
+                new TEvTestFlatTablet::TEvQueueScan(0, false, false, NTable::EStatus::Term));
+            env->WaitFor(
+                "cold scan has registered its metadata",
+                [&] {
+                    return !metadataReplies.empty();
+                },
+                timeout);
+            const auto loader = metadataReplies.front()->GetRecipientRewrite();
+            UNIT_ASSERT_VALUES_EQUAL(counters->PageCollectionOwners->Val(), ownersBefore + 1);
+
+            bool unregistered = false;
+            auto unregisterObserver =
+                env->AddObserver<NSharedCache::TEvUnregister>([&](const auto& ev) {
+                    if (ev->Sender == loader) {
+                        unregistered = true;
+                    }
+                });
+            env.SendSync(new TEvTestFlatTablet::TEvCancelScan);
+            env->WaitFor(
+                "canceled cold loader releases its metadata",
+                [&] {
+                    return unregistered && counters->PageCollectionOwners->Val() == ownersBefore;
+                },
+                timeout);
+
+            metadataReplies.Stop().Unblock();
+            env->SimulateSleep(TDuration::MilliSeconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(counters->PageCollectionOwners->Val(), ownersBefore);
+        }
+
+        {
+            const auto timeout = TDuration::Seconds(5);
+            WakeupSharedCache(env);
+            const auto counters = GetSharedPageCounters(env);
+            const auto ownersBefore = counters->Owners->Val();
+            THashMap<TActorId, THashSet<TLogoBlobID>> loaderCollections;
+            THashSet<TLogoBlobID> scanCollections;
+            THashSet<TActorId> unregistered;
+            TActorId driver;
+            auto observeMetadata =
+                env->AddObserver<NSharedCache::TEvRequest>([&](const auto& event) {
+                    for (const auto& collection : event->Get()->MetadataCollections) {
+                        if (event->Sender == driver) {
+                            scanCollections.insert(collection->Label());
+                        } else {
+                            loaderCollections[event->Sender].insert(collection->Label());
+                        }
+                    }
+                });
+            auto observeUnregister =
+                env->AddObserver<NSharedCache::TEvUnregister>([&](const auto& event) {
+                    if (const auto* collections = loaderCollections.FindPtr(event->Sender)) {
+                        for (const auto& id : *collections) {
+                            UNIT_ASSERT_C(
+                                scanCollections.contains(id),
+                                "Scan must retain " << id << " before loader unregisters");
+                        }
+                    }
+                    unregistered.insert(event->Sender);
+                });
+            TBlockEvents<IEventHandle> completions(*env, [&](const auto& event) {
+                return loaderCollections.contains(event->Sender)
+                    && event->GetTypeRewrite() >= EventSpaceBegin(TKikimrEvents::ES_PRIVATE)
+                    && event->GetTypeRewrite() < EventSpaceEnd(TKikimrEvents::ES_PRIVATE);
+            });
+
+            env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
+            env->WaitFor(
+                "cold part completion awaiting scan ownership",
+                [&] {
+                    return !completions.empty();
+                },
+                timeout);
+            const auto loader = completions.front()->Sender;
+            driver = completions.front()->GetRecipientRewrite();
+            env->SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!unregistered.contains(loader));
+
+            TWaitForFirstEvent<NSharedCache::TEvUpdated> updated(*env, [&](const auto& event) {
+                return event->GetRecipientRewrite() == loader;
+            });
+            env->Send(loader, env.Edge, new NSharedCache::TEvUpdated(), 0, true);
+            updated.Wait(timeout);
+
+            completions.Stop().Unblock();
+            env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+            env->WaitFor(
+                "cold loader and scan release their ownership",
+                [&] {
+                    return unregistered.contains(driver)
+                        && AllOf(loaderCollections, [&](const auto& item) {
+                               return unregistered.contains(item.first);
+                           });
+                },
+                timeout);
+            UNIT_ASSERT_VALUES_EQUAL(counters->Owners->Val(), ownersBefore);
+        }
 
         for (ui32 attempt = 1; attempt <= 3; ++attempt) {
             // Restart tablet, so cold tables are loaded at boot time

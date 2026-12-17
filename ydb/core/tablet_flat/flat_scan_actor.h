@@ -190,20 +190,23 @@ namespace NOps {
             }
 
             void RunLoader() {
-                if (auto fetch = Loader->Run({.PreloadIndex = false, .PreloadData = false})) {
-                    Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(ReadPriority, std::move(fetch.PageCollection), std::move(fetch.Pages)));
+                if (auto fetch = Loader->Run(
+                        { .PreloadIndex = false, .PreloadData = false, .ShareMetadata = true })) {
+                    Send(MakeSharedPageCacheId(), std::move(fetch).MakeRequest(ReadPriority, 0));
                     ++ReadsLeft;
                 }
 
                 if (!ReadsLeft) {
                     TPartView partView = Loader->Result();
+                    Loader.reset();
                     Send(Owner, new TEvPrivate::TEvPartLoaded(std::move(partView)));
-                    return PassAway();
+                    // The parent releases this loader after acquiring collection ownership
                 }
             }
 
             STRICT_STFUNC(StateLoadPart, {
                 sFunc(TEvents::TEvPoison, PassAway);
+                IgnoreFunc(NSharedCache::TEvUpdated);
                 hFunc(NSharedCache::TEvResult, Handle);
                 hFunc(NBlockIO::TEvStat, Handle);
             });
@@ -220,7 +223,7 @@ namespace NOps {
 
                 Y_ENSURE(Loader);
                 Y_ENSURE(msg->Cookie == 0);
-                Loader->Save(std::move(msg->Pages));
+                Loader->Save(*msg);
 
                 if (ReadsLeft == 0) {
                     RunLoader();
@@ -586,7 +589,6 @@ namespace NOps {
             auto* msg = ev->Get();
 
             const auto label = msg->Part->Label;
-            ColdPartLoaders.erase(label);
 
             auto& partView = ColdPartLoaded[label];
             partView = std::move(msg->Part);
@@ -595,6 +597,21 @@ namespace NOps {
             Y_ENSURE(partStore);
 
             Cache->AddCold(partView);
+
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> collections(
+                Reserve(partStore->PageCollections.size() + bool(partStore->Pseudo)));
+            for (const auto& collection : partStore->PageCollections) {
+                collections.push_back(collection->PageCollection);
+            }
+            if (const auto& pseudo = partStore->Pseudo) {
+                collections.push_back(pseudo->PageCollection);
+            }
+            Send(
+                MakeSharedPageCacheId(),
+                new NSharedCache::TEvRequest(Args.ReadPrio, std::move(collections), 0));
+            // Register the scan's ownership before the loader unregisters from the shared cache
+            Send(ev->Sender, new TEvents::TEvPoison);
+            ColdPartLoaders.erase(label);
 
             if (MayProgress()) {
                 Spent->Alter(true /* resource available again */);
@@ -615,6 +632,10 @@ namespace NOps {
         void Handle(NSharedCache::TEvResult::TPtr& ev)
         {
             auto& msg = *ev->Get();
+            if (msg.SharedCollections) {
+                Y_ENSURE(msg.Pages.empty());
+                return;
+            }
 
             auto lvl = msg.Status ? ELnLev::Error : ELnLev::Debug;
 

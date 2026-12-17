@@ -42,12 +42,17 @@ namespace NBoot {
             Metadata.resize(LargeGlobIds.size());
 
             for (auto slot: xrange(LargeGlobIds.size())) {
-                Metadata[slot].LargeGlobId = LargeGlobIds[slot];
-                if (auto *pageCollection = Back->PageCollections.FindPtr(LargeGlobIds[slot].Lead)) {
-                    PageCollections[slot] = *pageCollection;
-                } else {
-                    LeftMetas += Spawn<TLoadBlobs>(LargeGlobIds[slot], slot);
+                const auto& id = LargeGlobIds[slot];
+                Metadata[slot].LargeGlobId = id;
+                if (auto* cached = Back->PageCollections.FindPtr(id.Lead)) {
+                    const auto* descriptor = dynamic_cast<const NPageCollection::TPageCollection*>(
+                        (*cached)->PageCollection.Get());
+                    if (descriptor && descriptor->LargeGlobId == id) {
+                        PageCollections[slot] = *cached;
+                        continue;
+                    }
                 }
+                LeftMetas += Spawn<TLoadBlobs>(id, slot);
             }
 
             TryLoad();
@@ -60,7 +65,7 @@ namespace NBoot {
             LeftReads -= 1;
 
             if (msg.Status == NKikimrProto::OK) {
-                Loader->Save(std::move(msg.Pages));
+                Loader->Save(msg);
 
                 TryFinalize();
 
@@ -111,7 +116,8 @@ namespace NBoot {
         void TryFinalize()
         {
             if (!LeftReads) {
-                if (auto fetch = Loader->Run({.PreloadIndex = true, .PreloadData = false})) {
+                if (auto fetch = Loader->Run(
+                        { .PreloadIndex = true, .PreloadData = false, .ShareMetadata = true })) {
                     LeftReads += Logic->LoadPages(this, std::move(fetch));
                 }
             }

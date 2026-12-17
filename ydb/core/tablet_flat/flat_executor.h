@@ -121,7 +121,7 @@ struct TPendingPartSwitch {
 
     struct TLoaderStage {
         NTable::TLoader Loader;
-        const NPageCollection::IPageCollection* Fetching = nullptr;
+        ui64 FetchCookie = 0;
 
         explicit TLoaderStage(NTable::TPartComponents&& pc)
             : Loader(std::move(pc))
@@ -450,7 +450,8 @@ class TExecutor
 
     TWaitingSnaps WaitingSnapshots;
 
-    ui64 BootAttempt = 0;
+    ui64 LastPartLoadCookie = 0;
+    THashSet<TLogoBlobID> PendingMetadataCollections;
     THolder<TExecutorBootLogic> BootLogic;
     THolder<TPrivatePageCache> PrivatePageCache;
     THolder<TExecutorCounters> Counters;
@@ -542,6 +543,7 @@ class TExecutor
     bool ApplyReadyPartSwitches();
 
     TExecutorCaches CleanupState();
+    void ReleasePendingMetadata(const TExecutorCaches* caches);
     bool CanExecuteTransaction() const;
 
     void TranscriptBootOpResult(ui32 res, const TActorContext &ctx);

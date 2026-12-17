@@ -25,7 +25,7 @@ TPrivatePageCache::TPageCollection::TPageCollection(TIntrusiveConstPtr<NPageColl
     PageMap.resize(PageCollection->Total());
 }
 
-TPrivatePageCache::TPageCollection::TPageCollection(const TPageCollection &pageCollection)
+TPrivatePageCache::TPageCollection::TPageCollection(const TPageCollection& pageCollection)
     : Id(pageCollection.Id)
     , PageCollection(pageCollection.PageCollection)
     , StickyPages(pageCollection.StickyPages)

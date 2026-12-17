@@ -19,6 +19,7 @@
 #include <util/stream/output.h>
 
 #include <algorithm>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -95,6 +96,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void Handle(TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved::TPtr& ev) {
+        if (ReplacedTxId && ev->Get()->TxId == ReplacedTxId) {
+            return Error(NKikimrScheme::StatusSchemeError, "recovered transaction id was not replaced");
+        }
         TxId = ev->Get()->TxId;
         ProposeAlter();
     }
@@ -408,7 +412,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
             if (index->GetType() == "GlobalSync") {
                 // schema sync skips a sync index this consistency cannot build
-                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name))) {
+                // after a recovered tx its deferral is unknown: keep a recorded index deferred
+                const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name);
+                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name) || recorded)) {
                     NotReplicatedIndexes.push_back(name);
                     continue;
                 }
@@ -577,7 +583,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // before all destination shards finish ProposedWaitParts. The
             // persisted TxId may still own an in-flight DDL after recovery.
             // A fresh TxId that was never proposed has nothing to wait for.
-            if (!AlterCompletionConfirmed && (StartedWithTxId || MayHaveProposedTxId)) {
+            if (!AlterCompletionConfirmed && !RecoveredTxWaited && (StartedWithTxId || MayHaveProposedTxId)) {
                 return SubscribeTx(TxId);
             }
 
@@ -596,11 +602,20 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return PassAway();
         }
 
-        if (!TxId) {
+        if (StartedWithTxId && !MayHaveProposedTxId && !RecoveredTxWaited && Alter.HasInitiateIndexBuild()
+            && SchemaSync && !FailsReplicationOnObjectError())
+        {
+            // never propose an index build under a recovered id that may still own another DDL
+            WaitingRecoveredTx = true;
+            return SubscribeTx(TxId);
+        }
+
+        if (!TxId || (RecoveredTxWaited && !MayHaveProposedTxId && Alter.HasInitiateIndexBuild())) {
             // A no-op description must not leave an unproposed transaction id
             // in durable barrier state: recovery would wait for it forever.
-            TxId = AllocatedTxId;
-            Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxId(ReplicationId, TargetId, TxId));
+            auto ev = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterTxId>(ReplicationId, TargetId, AllocatedTxId);
+            ev->ReplacedTxId = ReplacedTxId = TxId; // the build gets a fresh id, never the recovered one
+            Send(Parent, ev.Release());
             Become(&TThis::StatePersistTxId);
             return;
         }
@@ -671,6 +686,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         if (ev->Get()->Record.GetTxId() != TxId) {
             return Error(NKikimrScheme::StatusSchemeError,
                 "SchemeShard completed an unexpected transaction id");
+        }
+
+        if (std::exchange(WaitingRecoveredTx, false)) {
+            RecoveredTxWaited = true;
+            return DescribeDst();
         }
 
         AlterCompletionConfirmed = true;
@@ -753,6 +773,7 @@ public:
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
         , CancelledIndexes(settings.CancelledIndexes)
+        , RecordedNotReplicatedIndexes(settings.NotReplicatedIndexes)
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -791,9 +812,13 @@ private:
     const ui64 SnapshotTxId;
     const bool CancelIndex;
     const THashSet<TString> CancelledIndexes;
+    const THashSet<TString> RecordedNotReplicatedIndexes;
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
+    bool WaitingRecoveredTx = false;
+    bool RecoveredTxWaited = false;
+    ui64 ReplacedTxId = 0;
     TVector<TString> NotReplicatedIndexes;
     THashSet<TString> DeferredSyncIndexes; // left out of this alter, also on its re-describes
     TActorId PipeCache;

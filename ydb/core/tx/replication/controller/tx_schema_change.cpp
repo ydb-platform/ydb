@@ -1014,6 +1014,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         .GlobalConsistency = global,
         .SchemaSync = IsSchemaSync(replication->GetConfig()),
         .CancelledIndexes = std::move(cancelledIndexes),
+        .NotReplicatedIndexes = {target->GetNotReplicatedIndexes().begin(), target->GetNotReplicatedIndexes().end()},
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1058,7 +1059,7 @@ public:
         }
 
         TxId = it->second.DstAlterTxId;
-        if (!TxId) {
+        if (!TxId || TxId == Event->Get()->ReplacedTxId) {
             TxId = Event->Get()->TxId;
             it->second.DstAlterTxId = TxId;
             NIceDb::TNiceDb db(txc.DB);

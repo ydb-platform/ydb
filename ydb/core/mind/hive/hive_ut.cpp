@@ -13435,7 +13435,11 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         };
         UNIT_ASSERT_VALUES_EQUAL(count(rows, "<tr>"), 4);
         for (const NHive::TTabletInfo* tablet : TVector<const NHive::TTabletInfo*>{
-                &leader, &follower, &secondFollower, &withoutFollowers}) {
+                &leader,
+                &follower,
+                &secondFollower,
+                &withoutFollowers,
+        }) {
             const auto [id, followerId] = tablet->GetFullTabletId();
             const TString fullId = ToString(id) + (followerId ? "." + ToString(followerId) : TString());
             const TString rowStart = "<tr><td data-text='" + fullId + "'>";

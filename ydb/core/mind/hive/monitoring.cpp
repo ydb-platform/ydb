@@ -2011,7 +2011,8 @@ public:
         auto resetType = ParseTabletType(cgi.Get("resettype"));
         if ((cgi.Has("changetype") && (changeType == TTabletTypes::TypeInvalid || !maxCount))
             || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
-            || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid)) {
+            || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
+        {
             return true;
         }
 

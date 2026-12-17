@@ -475,6 +475,22 @@ TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const
     return SetDictionaryOnlyOnFetch(columnId);
 }
 
+bool TGraph::CanUseIndexDenyAsFalse(const TGraphNode* node) const {
+    if (node->GetOutputEdges().size() != 1) {
+        return false;
+    }
+    const auto* consumer = node->GetOutputEdges().begin()->second;
+    if (consumer->Is(EProcessorType::Filter)) {
+        return true;
+    }
+    if (!consumer->Is(EProcessorType::ShortCircuitLogic)) {
+        return false;
+    }
+    const auto operation = consumer->GetProcessorAs<TShortCircuitLogicProcessor>()->GetOperation();
+    return (operation == NKernels::EOperation::And || operation == NKernels::EOperation::Or) &&
+        CanUseIndexDenyAsFalse(consumer);
+}
+
 std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode) const {
     if (condNode->GetProcessor()->GetProcessorType() == EProcessorType::AssembleOriginalData) {
         const auto proc = condNode->GetProcessorAs<TOriginalColumnAccessorProcessor>();
@@ -525,10 +541,8 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
     }
 }
 
-// ANDs one index check per hint into the kernel result. A check yields a constant column: all false
-// when the index denies the probe, all true otherwise. A deny means no row of the portion contains
-// the probe, and the kernel is false on every such row, so the AND changes no value. The rewrite
-// moves the kernel's only output edge, hence the single-consumer requirement.
+// ANDs one index check per hint into the kernel result when false and NULL are equivalent
+// for the filter. The rewrite moves the kernel's only output edge.
 TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
         return false;
@@ -538,7 +552,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
         return false;
     }
     const auto& hints = calc->GetKernelLogic()->GetIndexHints();
-    if (hints.empty() || condNode->GetOutputEdges().size() != 1) {
+    if (hints.empty() || !CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
     if (IndexesConstructed.contains(condNode->GetIdentifier())) {
@@ -623,7 +637,7 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetInput().size() != 2) {
         return false;
     }
-    if (condNode->GetOutputEdges().size() != 1) {
+    if (!CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
     auto dataNode = GetProducerVerified(calc->GetInput().front().GetColumnId());

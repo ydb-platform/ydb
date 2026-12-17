@@ -165,6 +165,7 @@ private:
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
+    bool CanUseIndexDenyAsFalse(const TGraphNode* node) const;
 
     void MergeFilters();
     void AddDeduplicationFilter();

@@ -1,5 +1,6 @@
 """Executable failover scenarios against the real C++ binary and SDK."""
 import asyncio
+from datetime import datetime, timezone
 import fcntl
 import json
 from pathlib import Path
@@ -474,8 +475,18 @@ class ExecutableTest(ExecutableCase):
         e = await self.make(timing={"selfcheck_operation_timeout_seconds": 6, "evidence_ttl_seconds": 10})
         await e.all_control("/control", op="delay", all=True, seconds=5, methods=["SelfCheck"])
         await e.all_control("/control", op="binding_flap", all=True, on=True, duty=1.0)
-        await e.controller.until(lambda state: state["piles"] and all(
-            pile["verdict"] == "HEALTHY" for pile in state["piles"]), "warm-up with slow SelfCheck", timeout=60)
+        warmup_started = datetime.now(timezone.utc)
+
+        def healthy_with_fresh_selfcheck(state):
+            return state["piles"] and all(
+                pile["verdict"] == "HEALTHY"
+                and (sample_at := pile["evidence"]["sample_at"]) is not None
+                and not pile["evidence"]["expired"]
+                and datetime.fromisoformat(sample_at.replace("Z", "+00:00")) > warmup_started
+                for pile in state["piles"]
+            )
+
+        await e.controller.until(healthy_with_fresh_selfcheck, "warm-up with slow SelfCheck", timeout=60)
         generation = await e.generation()
         await e.control("b", "/control", op="down", all=True)
         # The settled reports sent before b went down stay current until their TTL.

@@ -64,6 +64,7 @@ public:
 
     bool IsExpectedDstCreator(const TActorId& actorId) const override;
     bool IsExpectedDstAlterer(const TActorId& actorId) const override;
+    bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;
 
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
@@ -94,6 +95,9 @@ public:
 
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
+    void ResetWorkerRegistar() override;
+    void MarkWorkerRunRejected() override { WorkerRunRejected = true; }
+    bool IsWorkerRunRejected() const override { return WorkerRunRejected; }
     void Reset(TActorId& actorId);
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
@@ -120,6 +124,7 @@ private:
     TActorId DstRemover;
     TActorId WorkerRegistar;
     TActorId WorkerRegistarProxy;
+    bool WorkerRunRejected = false;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

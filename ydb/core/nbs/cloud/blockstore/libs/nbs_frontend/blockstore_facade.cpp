@@ -56,7 +56,8 @@ NProto::TError ValidateMountParameters(
             E_NOT_IMPLEMENTED,
             "Unsupported NBS2 mount parameters");
     }
-    // request.GetForceDisableEncryption() is skipped for now
+    // Cells clients handle encryption before forwarding and disable it on the
+    // backend. Either ForceDisableEncryption value is valid without encryption.
 
     // MVP simplification: for a given disk, only ClientId identifies the
     // session owner. InstanceId, IPC/version information and ForceRemoteBinding

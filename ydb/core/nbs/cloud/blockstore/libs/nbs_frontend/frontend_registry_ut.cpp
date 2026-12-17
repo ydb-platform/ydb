@@ -382,6 +382,19 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
             first.GetSessionId());
     }
 
+    Y_UNIT_TEST(ShouldMountWithForceDisableEncryption)
+    {
+        TFrontendTestEnv env;
+        UNIT_ASSERT(!HasError(RegisterTestVolume(env, MakeTestVolumeConfig())));
+        env.Facade->Start();
+        auto request = MakeTestMountRequest();
+        request.SetForceDisableEncryption(true);
+        request.MutableEncryptionSpec()->SetMode(NCompatProto::NO_ENCRYPTION);
+        UNIT_ASSERT_VALUES_EQUAL(
+            Mount(env.Facade, request).GetError().GetCode(),
+            S_OK);
+    }
+
     Y_UNIT_TEST(ShouldRejectUnsupportedMountParametersWithoutChangingSession)
     {
         TVector<NCompatProto::TMountVolumeRequest> invalid;
@@ -408,8 +421,7 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         invalid.back().SetThrottlingDisabled(true);
         invalid.push_back(MakeTestMountRequest());
         invalid.back().SetToken("token");
-        invalid.push_back(MakeTestMountRequest());
-        invalid.back().SetForceDisableEncryption(true);
+        const auto firstEncryptionCase = invalid.size();
         invalid.push_back(MakeTestMountRequest());
         invalid.back().MutableEncryptionSpec()->SetMode(
             NCompatProto::ENCRYPTION_AES_XTS);
@@ -421,6 +433,12 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         // Even an explicitly supplied empty key parameter is unsupported.
         invalid.push_back(MakeTestMountRequest());
         invalid.back().MutableEncryptionSpec()->SetKeyHash("");
+        const auto encryptionCasesEnd = invalid.size();
+        for (auto i = firstEncryptionCase; i < encryptionCasesEnd; ++i) {
+            auto request = invalid[i];
+            request.SetForceDisableEncryption(true);
+            invalid.push_back(std::move(request));
+        }
         for (const auto& request: invalid) {
             TFrontendTestEnv env;
             UNIT_ASSERT(

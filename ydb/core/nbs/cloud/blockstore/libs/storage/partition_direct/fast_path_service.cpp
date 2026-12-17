@@ -590,6 +590,10 @@ void TFastPathService::SetNodeChaosMode(
             case TChaosConfig::TChaosNodeConfig::EChaosMode::Partial: {
                 break;
             }
+            case TChaosConfig::TChaosNodeConfig::EChaosMode::WriteRepliesLost: {
+                controller->LoseWriteRepliesFromNode(nodeId);
+                break;
+            }
         }
     };
 

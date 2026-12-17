@@ -45,7 +45,7 @@ EPDISK_TYPE_SSD = 1
 class NbsCluster:
     """Running KiKiMR cluster with NBS enabled and one DDisk pool defined."""
 
-    def __init__(self, use_in_memory_pdisks=True, enable_frontend=False):
+    def __init__(self, use_in_memory_pdisks=True, enable_frontend=False, write_mode=None):
         self.cluster = None
         self.slots = []
         self.ddisk_pool_name = DDISK_POOL_NAME
@@ -53,6 +53,9 @@ class NbsCluster:
         # File-backed PDisks survive node.stop(); in-memory SectorMap does not.
         self.use_in_memory_pdisks = use_in_memory_pdisks
         self.enable_frontend = enable_frontend
+        # 'IndirectWrite' or 'DirectWrite' pins the write mode. None keeps the
+        # default: the mode follows the number of in-flight writes.
+        self.write_mode = write_mode
         # Set when a node or slot is restarted so recover() waits for the tenant.
         self._restarted = False
 
@@ -103,6 +106,11 @@ class NbsCluster:
             'max_duration_before_going_offline': 2000,
             'min_errors_count_before_going_offline': 3,
         }
+        if self.write_mode is not None:
+            storage_config = configurator.yaml_config['nbs_config']['nbs_storage_config']
+            storage_config['write_mode'] = self.write_mode
+            # 0 turns the adaptive choice off, so write_mode is always used.
+            storage_config['oracle_config']['max_inflight_writes_for_direct_write'] = 0
         # KikimrConfigGenerator picks vchunk_size from the PDisk backing, but the
         # chunk size follows the PDisk size: FormatPDisk falls back to a 32 MB chunk
         # on any disk below SmallDiskSizeBoundary, so the file-backed branch's 128 MB
@@ -288,8 +296,8 @@ class NbsCluster:
         )
 
 
-def _run_nbs_cluster(use_in_memory_pdisks):
-    handle = NbsCluster(use_in_memory_pdisks=use_in_memory_pdisks)
+def _run_nbs_cluster(use_in_memory_pdisks, write_mode=None):
+    handle = NbsCluster(use_in_memory_pdisks=use_in_memory_pdisks, write_mode=write_mode)
     handle.start()
     try:
         yield handle
@@ -311,3 +319,9 @@ def nbs_cluster_file_pdisks():
     wipe a stopped node's PDisk and poison later cases.
     """
     yield from _run_nbs_cluster(use_in_memory_pdisks=False)
+
+
+@pytest.fixture(scope='session')
+def nbs_cluster_indirect_write():
+    """One file-backed-PDisk cluster where every write goes through a coordinator PBuffer."""
+    yield from _run_nbs_cluster(use_in_memory_pdisks=False, write_mode='IndirectWrite')

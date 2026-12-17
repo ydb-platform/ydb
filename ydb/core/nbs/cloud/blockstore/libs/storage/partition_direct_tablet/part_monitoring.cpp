@@ -48,6 +48,9 @@ std::optional<EChaosMode> ParseChaosMode(TStringBuf action)
     if (action == "enable") {
         return EChaosMode::Enabled;
     }
+    if (action == "lose_write_replies") {
+        return EChaosMode::WriteRepliesLost;
+    }
     return std::nullopt;
 }
 

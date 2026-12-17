@@ -1190,7 +1190,9 @@ Y_UNIT_TEST(MigrationPhase2_LocalHitUpdatesAndRefreshesOnlyLocalRow) {
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 2);
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Tx, "/Root/local-tx");
     env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
-    env.Runtime.DispatchEvents();
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back(NKqp::TEvKqp::TEvQueryResponse::EventType);
+    UNIT_ASSERT(env.Runtime.DispatchEvents(options, TDuration::Seconds(1)));
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 3);
     UNIT_ASSERT(queries[2].Tx.empty());
     for (const auto& query : queries) {

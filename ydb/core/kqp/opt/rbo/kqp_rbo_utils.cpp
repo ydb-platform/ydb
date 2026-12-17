@@ -129,9 +129,9 @@ bool CanEvaluateRowReadLimit(const TExpression& limit) {
     return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
 }
 
-bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
     if (sortColumns.empty() || pointPrefixLen > keyColumns.size()) {
-        return false;
+        return std::nullopt;
     }
 
     const THashSet<TString> pointKeys(keyColumns.begin(), keyColumns.begin() + pointPrefixLen);
@@ -139,20 +139,24 @@ bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TStr
     for (const auto& sortColumn : sortColumns) {
         // The key is unique, so sort columns after the full key cannot change the order.
         if (next == keyColumns.size()) {
-            return true;
+            break;
         }
         if (sortColumn.empty()) {
-            return false;
+            return std::nullopt;
         }
         if (pointKeys.contains(sortColumn)) {
             continue;
         }
         if (keyColumns[next] != sortColumn) {
-            return false;
+            return std::nullopt;
         }
         ++next;
     }
-    return true;
+    return next - pointPrefixLen;
+}
+
+bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+    return MatchSortToKey(sortColumns, keyColumns, pointPrefixLen).has_value();
 }
 
 std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements) {

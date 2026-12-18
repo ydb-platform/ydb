@@ -513,7 +513,7 @@ Y_UNIT_TEST_SUITE(Charge) {
         TLayoutCook layout;
         layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
         NPage::TConf conf;
-        conf.WriteBTreeIndexV1 = true;
+        conf.WriteBTreeIndex = true;
         conf.Group(0).PageRows = 1;
         const TString value(8192, 'x');
         auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();

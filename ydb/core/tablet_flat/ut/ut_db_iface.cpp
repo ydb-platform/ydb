@@ -129,14 +129,12 @@ Y_UNIT_TEST_SUITE(DBase) {
         UNIT_ASSERT(subset->Flatten.size() == 3 && subset->Frozen.size() == 3);
     }
 
-<<<<<<< HEAD
-=======
     Y_UNIT_TEST(PrechargeOverlappingLevels)
     {
         TDbExec db;
         db.Begin().Apply(*MakeAlter().Flush()).Commit();
         NPage::TConf conf;
-        conf.WriteBTreeIndexV1 = false;
+        conf.WriteBTreeIndex = false;
         conf.Group(0).PageRows = 1;
         const TString value(8192, 'x');
         for (ui32 i : {1u, 2u}) {
@@ -187,12 +185,12 @@ Y_UNIT_TEST_SUITE(DBase) {
                 return TTestEnv::Locate(part, ref, lob);
             }
 
-            const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override {
+            const TSharedData* TryGetPage(const TPart* part, TPageId pageId, TGroupId groupId) override {
                 if (groupId.Index == ValueGroup && !ValuePageLoaded) {
                     ValuePageRequested = true;
                     return nullptr;
                 }
-                return TTestEnv::TryGetPage(part, location, groupId);
+                return TTestEnv::TryGetPage(part, pageId, groupId);
             }
 
             TVector<ELargeObj> Located;
@@ -252,7 +250,6 @@ Y_UNIT_TEST_SUITE(DBase) {
         db->Commit(stamp, false);
     }
 
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
     Y_UNIT_TEST(Defaults)
     {
         TDbExec me;

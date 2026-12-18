@@ -242,7 +242,6 @@ public:
     {
         auto& flags = Env.GetAppData().FeatureFlags;
         flags.SetEnableLocalDBBtreeIndex(btree);
-        flags.SetEnableLocalDBBtreeIndexV2(false);
         flags.SetEnableLocalDBFlatIndex(true);
     }
 
@@ -465,6 +464,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             UNIT_ASSERT_STRING_CONTAINS(html, "Restart browsing");
             UNIT_ASSERT(!html.Contains("<tbody>"));
         }
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("KeyPart=%ED%A0%80", 107), "Invalid or unsupported key value.");
         auto html = env.Request("RowsOffset=00");
         UNIT_ASSERT_VALUES_EQUAL(CountSubstrings(html, "<tr>"), 1 + 100);
         UNIT_ASSERT_STRING_CONTAINS(html, "Live data.");
@@ -530,10 +530,10 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             NHttp::THttpIncomingRequestPtr req = new NHttp::THttpIncomingRequest(
                 raw, std::make_shared<NHttp::THttpEndpointInfo>(), std::make_shared<TSockAddrInet>("127.0.0.1", 12345));
             env.Env.Send(registration->Get()->Handler, env.Edge, new THttp::TEvHttpIncomingRequest(req));
-            auto auth = env.GrabEdgeEvent<NGRpcService::TEvHttpRequestAuthAndCheck>();
+            auto auth = env.GrabEdgeEvent<NGRpcService::TEvRequestAuthAndCheck>();
             UNIT_ASSERT_VALUES_EQUAL(auth->Get()->GetYdbToken().GetRef(), "Login session");
             env.Env.Send(auth->Sender, env.Edge, new NGRpcService::TEvRequestAuthAndCheckResult(
-                status, {}, {}, NGRpcService::EHttpDatabaseAccessVerdict::Ok));
+                status, NYql::TIssues{}, {}));
             auto response = env.GrabEdgeEvent<THttp::TEvHttpOutgoingResponse>()->Get()->Response;
             UNIT_ASSERT_VALUES_EQUAL(response->Status, status == Ydb::StatusIds::SUCCESS ? "200" : "403");
             return response;

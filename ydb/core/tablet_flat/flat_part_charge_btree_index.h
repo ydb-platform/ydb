@@ -88,7 +88,7 @@ public:
         TPageId key2PageId = key2 ? meta.GetPageId() : Max<TPageId>();
         TChildState firstChild = BuildRootChildState(meta);
 
-        const auto iterateLevel = [&](const auto& tryHandleChild) {
+        const auto iterateLevel = [&](const auto& tryHandleChild, bool isLeafLevel) {
             // tryHandleChild may update them, copy for simplicity
             const TRowId levelBeginRowId = beginRowId, levelEndRowId = endRowId;
 
@@ -110,20 +110,15 @@ public:
                 }
 
                 for (TRecIdx pos : xrange(from, to)) {
-<<<<<<< HEAD
                     auto child = node.GetChild(pos);
                     auto prevChild = pos ? node.GetChildRef(pos - 1) : nullptr;
                     auto childState = BuildChildState(node, child, prevChild);
-                    if (LimitExceeded(firstChild.Items, childState.PrevItems, itemsLimit) || LimitExceeded(firstChild.Bytes, childState.PrevBytes, bytesLimit)) {
-=======
-                    auto childState = BuildChildState(node, pos, isLeafLevel);
                     // Count both ends of a speculative read, but always allow the seek page.
                     const bool speculative = FirstSliceOnly && isLeafLevel && childState.BeginRowId > firstChild.BeginRowId;
                     const bool overLimit = speculative
                         ? LimitExceeded(firstChild.PrevItems, childState.PrevItems, itemsLimit) || LimitExceeded(firstChild.PrevBytes, childState.Bytes, bytesLimit)
                         : LimitExceeded(firstChild.Items, childState.PrevItems, itemsLimit) || LimitExceeded(firstChild.Bytes, childState.PrevBytes, bytesLimit);
                     if (overLimit) {
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
                         endRowId = Min(endRowId, childState.BeginRowId);
                         return;
                     }
@@ -148,16 +143,10 @@ public:
             if (child.PageId == firstChild.PageId || child.PageId == key1PageId || child.PageId == key2PageId) {
                 if (TryLoadNode(child, nextLevel)) {
                     const auto& node = nextLevel.back();
-<<<<<<< HEAD
                     if (child.PageId == key1PageId) {
-                        TRecIdx pos = node.Seek(ESeek::Lower, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
+                        TRecIdx pos = node.Seek(StartSeek, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
                         auto& key1Child = node.GetChild(pos);
                         key1PageId = key1Child.GetPageId();
-=======
-                    if (child.Ref == key1Ref) {
-                        TRecIdx pos = node.Seek(StartSeek, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
-                        key1Ref = node.GetChild( pos, isDataBelow);
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
                         if (pos) {
                             beginRowId = Max(beginRowId, node.GetChild(pos - 1).GetRowCount()); // move beginRowId to the first key >= key1
                         }
@@ -194,13 +183,8 @@ public:
                 const auto page = TryGetDataPage(child.PageId, { });
                 if (page) {
                     auto data = NPage::TDataPage(page);
-<<<<<<< HEAD
                     if (child.PageId == key1PageId) {
-                        TRowId key1RowId = data.BaseRow() + data.LookupKey(key1, Scheme.Groups[0], ESeek::Lower, &keyDefaults).Off();
-=======
-                    if (child.Ref == key1Ref) {
                         TRowId key1RowId = data.BaseRow() + data.LookupKey(key1, Scheme.Groups[0], StartSeek, &keyDefaults).Off();
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
                         beginRowId = Max(beginRowId, key1RowId);
                     }
                     if (child.PageId == key2PageId) {
@@ -221,7 +205,7 @@ public:
             if (height == 0) {
                 ready &= tryHandleNode(BuildRootChildState(meta));
             } else {
-                iterateLevel(tryHandleNode);
+                iterateLevel(tryHandleNode, /*isLeafLevel=*/false);
             }
             level.swap(nextLevel);
             nextLevel.clear();
@@ -238,7 +222,7 @@ public:
         if (meta.LevelCount == 0) {
             ready &= tryHandleDataPage(BuildRootChildState(meta));
         } else {
-            iterateLevel(tryHandleDataPage);
+            iterateLevel(tryHandleDataPage, /*isLeafLevel=*/true);
         }
 
         // NOTE: Column groups are precharged for the same set of rows, but the overall
@@ -282,7 +266,7 @@ public:
         TPageId key2PageId = key2 ? meta.GetPageId() : Max<TPageId>();
         TChildState lastChild = BuildRootChildState(meta);
 
-        const auto iterateLevel = [&](const auto& tryHandleChild) {
+        const auto iterateLevel = [&](const auto& tryHandleChild, bool isLeafLevel) {
             // tryHandleChild may update them, copy for simplicity
             const TRowId levelBeginRowId = beginRowId, levelEndRowId = endRowId;
 
@@ -304,19 +288,14 @@ public:
                 }
 
                 for (TRecIdx posExt = to + 1; posExt > from; posExt--) {
-<<<<<<< HEAD
                     auto& child = node.GetChild(posExt - 1);
                     auto prevChild = posExt - 1 ? node.GetChildRef(posExt - 2) : nullptr;
                     auto childState = BuildChildState(node, child, prevChild);
-                    if (LimitExceeded(childState.Items, lastChild.PrevItems, itemsLimit) || LimitExceeded(childState.Bytes, lastChild.PrevBytes, bytesLimit)) {
-=======
-                    auto childState = BuildChildState(node, posExt - 1, isLeafLevel);
                     const bool speculative = FirstSliceOnly && isLeafLevel && childState.EndRowId < lastChild.EndRowId;
                     const bool overLimit = speculative
                         ? LimitExceeded(childState.Items, lastChild.Items, itemsLimit) || LimitExceeded(childState.PrevBytes, lastChild.Bytes, bytesLimit)
                         : LimitExceeded(childState.Items, lastChild.PrevItems, itemsLimit) || LimitExceeded(childState.Bytes, lastChild.PrevBytes, bytesLimit);
                     if (overLimit) {
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
                         beginRowId = Max(beginRowId, childState.EndRowId);
                         return;
                     }
@@ -341,18 +320,11 @@ public:
             if (child.PageId == lastChild.PageId || child.PageId == key1PageId || child.PageId == key2PageId) {
                 if (TryLoadNode(child, nextLevel)) {
                     const auto& node = nextLevel.back();
-<<<<<<< HEAD
                     if (child.PageId == key1PageId) {
-                        TRecIdx pos = node.SeekReverse(ESeek::Lower, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
+                        TRecIdx pos = node.SeekReverse(StartSeek, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
                         auto& key1Child = node.GetChild(pos);
                         key1PageId = key1Child.GetPageId();
                         endRowId = Min(endRowId, key1Child.GetRowCount()); // move endRowId - 1 to the last key <= key1
-=======
-                    if (child.Ref == key1Ref) {
-                        TRecIdx pos = node.SeekReverse(StartSeek, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
-                        key1Ref = node.GetChild( pos, isDataBelow);
-                        endRowId = Min(endRowId, node.GetChildRowCount(pos)); // move endRowId - 1 to the last key <= key1
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
                     }
                     if (child.PageId == key2PageId) {
                         TRecIdx pos = node.Seek(ESeek::Lower, key2, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
@@ -388,13 +360,8 @@ public:
                 const auto page = TryGetDataPage(child.PageId, { });
                 if (page) {
                     auto data = NPage::TDataPage(page);
-<<<<<<< HEAD
                     if (child.PageId == key1PageId) {
-                        auto iter = data.LookupKeyReverse(key1, Scheme.Groups[0], ESeek::Lower, &keyDefaults);
-=======
-                    if (child.Ref == key1Ref) {
                         auto iter = data.LookupKeyReverse(key1, Scheme.Groups[0], StartSeek, &keyDefaults);
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
                         if (iter) {
                             TRowId key1RowId = data.BaseRow() + iter.Off();
                             endRowId = Min(endRowId, key1RowId + 1);
@@ -425,7 +392,7 @@ public:
             if (height == 0) {
                 ready &= tryHandleNode(BuildRootChildState(meta));
             } else {
-                iterateLevel(tryHandleNode);
+                iterateLevel(tryHandleNode, /*isLeafLevel=*/false);
             }
             level.swap(nextLevel);
             nextLevel.clear();
@@ -442,7 +409,7 @@ public:
         if (meta.LevelCount == 0) {
             ready &= tryHandleDataPage(BuildRootChildState(meta));
         } else {
-            iterateLevel(tryHandleDataPage);
+            iterateLevel(tryHandleDataPage, /*isLeafLevel=*/true);
         }
 
         // NOTE: Column groups are precharged for the same set of rows, but the overall

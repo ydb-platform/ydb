@@ -233,7 +233,15 @@ class ExecutableTest(ExecutableCase):
         await e.control("a", "/failpoints", all=True, method=BRIDGE_UPDATE,
                         stage="after_commit", action="unavailable", once=True)
         await e.blame("b")
-        await e.mutation(generation, {"b": "DISCONNECTED"})
+        mutations = await e.mutation(generation, {"b": "DISCONNECTED"})
+        await wait(lambda: any(
+            event["kind"] == "failpoint.hit"
+            and event["rpc_id"] == mutations[0]["rpc_id"]
+            and event["method"] == BRIDGE_UPDATE
+            and event["stage"] == "after_commit"
+            and event["action"] == "unavailable"
+            for event in e.events()
+        ), "lost UpdateClusterState reply after commit")
         state = await e.controller.until(
             lambda state: state["pending_mutation"] is None
             and state["view"] and int(state["view"]["generation"]) > generation, "pending cleared at G+1")

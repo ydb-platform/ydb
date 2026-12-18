@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         TCpuLimitFixture f;
         f.AddPool("a", 50, 50);
         f.AddPool("b", 50, 50);
-        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(1000_MB)));
+        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(NMemory::EMemoryConsumerKind::QueryExecution, 1000_MB)));
         auto a = f.AddDemand("a", 1, 8);
         auto b = f.AddDemand("b", 2, 8);
         for (ui64 cpu : {8, 4, 2, 8}) {
@@ -232,7 +232,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         f.Tick(8);
         UNIT_ASSERT(!a->GetConfiguredAttributes().CpuGuarantee);
         UNIT_ASSERT_VALUES_EQUAL(a->GetConfiguredAttributes().GetCpuLimit(), 8);
-        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(500_MB)));
+        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(NMemory::EMemoryConsumerKind::QueryExecution, 500_MB)));
         UNIT_ASSERT_VALUES_EQUAL(a->GetConfiguredAttributes().GetMemoryLimit(), 150_MB);
         for (int i = 0; i < 2; ++i) {
             f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender,
@@ -286,7 +286,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         runtime.Send(IEventHandle::Create(service, sender,
             NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", "pool", settings, std::nullopt)));
         UNIT_ASSERT(scheduler->GetStaticTree() == accepted);
-        runtime.Send(IEventHandle::Create(service, memory, NActors::NewEvent<NMemory::TEvConsumerLimit>(1000_MB)));
+        runtime.Send(IEventHandle::Create(service, memory, NActors::NewEvent<NMemory::TEvConsumerLimit>(NMemory::EMemoryConsumerKind::QueryExecution, 1000_MB)));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), 300_MB);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetReadLimit(), TDuration::MilliSeconds(500));
     }
@@ -681,7 +681,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         };
 
         auto recorder = MakeIntrusive<TRecorder>();
-        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerRegistered>(recorder)));
+        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerRegistered>(NMemory::EMemoryConsumerKind::QueryExecution, recorder)));
 
         NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("db", ""));
 
@@ -735,7 +735,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_LT(pool->GetConfiguredAttributes().GetCpuLimit(), NScheduler::NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetReadLimit(), TDuration::MilliSeconds(500));
 
-        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerLimit>(500_MB)));
+        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerLimit>(NMemory::EMemoryConsumerKind::QueryExecution, 500_MB)));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryLimit(), 500_MB);
@@ -756,7 +756,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetCpuLimit(), NScheduler::NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetReadLimit(), TDuration::Seconds(1));
 
-        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerLimit>(400_MB)));
+        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerLimit>(NMemory::EMemoryConsumerKind::QueryExecution, 400_MB)));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryLimit(), 400_MB);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), NScheduler::NHdrf::Infinity());

@@ -4467,6 +4467,13 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         )", "[[1];[2];[3]]", true);
     }
 
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalseAndWithNullComparison) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (COALESCE(a = 1, false) AND b = 0) ORDER BY key;
+        )", "[[1];[3]]", false);
+    }
+
     Y_UNIT_TEST(MinMaxIndexUnderCoalesceFalseOr) {
         AssertMinMaxIndexQueryWithNulls(R"(
             SELECT key FROM `/Root/minMaxNullUnderNot`

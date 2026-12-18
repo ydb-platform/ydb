@@ -585,6 +585,9 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
         return false;
     }
+    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
+        return false;
+    }
     auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
     if (!calc->GetKernelLogic()) {
         return false;
@@ -593,10 +596,6 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
     if (hints.empty() || !CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
-    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
-        return false;
-    }
-
     struct TResolved {
         TResourceAddress Addr;
         TIndexCheckOperation Operation;
@@ -668,11 +667,18 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
         return false;
     }
+    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
+        return false;
+    }
     auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
     if (!calc->GetKernelLogic()) {
         return false;
     }
-    if (condNode->GetProcessor()->GetInput().size() != 2) {
+    if (condNode->GetProcessor()->GetInput().size() != 2 || !calc->GetKernelLogic()->IsBoolInResult()) {
+        return false;
+    }
+    auto indexChecker = calc->GetKernelLogic()->GetIndexCheckerOperation();
+    if (!indexChecker) {
         return false;
     }
     if (!CanUseIndexDenyAsFalse(condNode)) {
@@ -683,19 +689,12 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     if (constNode->GetProcessor()->GetProcessorType() != EProcessorType::Const) {
         return false;
     }
-    if (!calc->GetKernelLogic()->IsBoolInResult()) {
-        return false;
-    }
     std::optional<TResourceAddress> dataAddr = GetOriginalAddress(dataNode);
     if (!dataAddr) {
         return false;
     }
     auto* dest = condNode->GetOutputEdges().begin()->second;
     const ui32 destResourceId = condNode->GetOutputEdges().begin()->first.GetResourceId();
-    auto indexChecker = calc->GetKernelLogic()->GetIndexCheckerOperation();
-    if (!indexChecker) {
-        return false;
-    }
     if (!IndexesConstructed.emplace(condNode->GetIdentifier()).second) {
         return false;
     }

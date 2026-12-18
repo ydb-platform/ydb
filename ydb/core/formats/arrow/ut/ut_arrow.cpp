@@ -636,6 +636,12 @@ Y_UNIT_TEST_SUITE(ArrowTest) {
         const auto single = arrow::RecordBatch::Make(arrow::schema({field}), 1, {values});
         const auto singleResult = NArrow::InplaceConvertColumns(single, types);
         UNIT_ASSERT_C(singleResult.ok(), singleResult.status().ToString());
+        const auto& converted = *singleResult;
+        UNIT_ASSERT(converted->schema()->field(0)->Equals(arrow::field("ts", arrow::timestamp(arrow::TimeUnit::MICRO), false)));
+        const auto timestamps = std::static_pointer_cast<arrow::TimestampArray>(converted->column(0));
+        UNIT_ASSERT_VALUES_EQUAL(timestamps->length(), 1);
+        UNIT_ASSERT(!timestamps->IsNull(0));
+        UNIT_ASSERT_VALUES_EQUAL(timestamps->Value(0), 1);
 
         const auto key = arrow::field("key", arrow::int64(), false);
         const auto batch = arrow::RecordBatch::Make(arrow::schema({key, field, field}), 1, {values, values, values});

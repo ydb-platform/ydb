@@ -379,6 +379,8 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
         default:
             Y_ENSURE(false, InvalidIndexType(info.IndexType));
         }
+    } else if (info.IsBuildGeneratedColumn()) {
+        info.SerializeToProto(Self, settings.mutable_column_build_operation());
     } else if (info.IsBuildColumns()) {
         for (const auto& column : info.BuildColumns) {
             auto* columnProto = settings.mutable_column_build_operation()->add_column();

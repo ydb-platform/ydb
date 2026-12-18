@@ -289,6 +289,9 @@ void TIndexBuildInfo::SerializeToProto(TSchemeShard* ss, NKikimrIndexBuilder::TC
     Y_ENSURE(IsBuildColumns());
     Y_ASSERT(!TargetName.empty());
     result->SetTable(TargetName);
+    if (IsBuildGeneratedColumn()) {
+        result->SetBuildIndexId(ui64(Id));
+    }
     const TString tablePath = TPath::Init(TablePathId, ss).PathString();
     for(const auto& column : BuildColumns) {
         column.SerializeToProto(result->add_column(), tablePath);

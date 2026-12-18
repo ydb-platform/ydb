@@ -81,7 +81,7 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TDataCenterStates& command) {
         auto states = ParseDataCenterStates(command);
         Y_ENSURE(states, states.error());
-        auto previous = ParseDataCenterStates(config->GetDataCenterStates());
+        std::expected<TDataCenterStates, TString> previous = ParseDataCenterStates(config->GetDataCenterStates());
         Y_ENSURE(previous, previous.error());
         return ApplyStaticDataCenterStates(config, *previous, *states);
     }
@@ -93,7 +93,7 @@ namespace NKikimr::NStorage {
             dataCenters.emplace(node.GetNodeId(), node.GetLocation().GetDataCenter());
         }
         auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
-        const bool dcQuorum = std::ranges::any_of(nextStates, [](const auto& item) {
+        bool dcQuorum = std::ranges::any_of(nextStates, [](const auto& item) {
             return item.second == NKikimrBlobStorage::TDataCenterState::EXCLUDED;
         });
         Y_ENSURE(!dcQuorum || serviceSet->GroupsSize(), "DC failover requires static mirror-3-dc groups");
@@ -144,7 +144,7 @@ namespace NKikimr::NStorage {
             }
         }
         UpdateStaticVDiskGenerations(serviceSet, generations);
-        const bool changed = !generations.empty() || !config->HasDataCenterStates() || previous != nextStates;
+        bool changed = !generations.empty() || !config->HasDataCenterStates() || previous != nextStates;
         if (changed) {
             *config->MutableDataCenterStates() = SerializeDataCenterStates(nextStates);
         }

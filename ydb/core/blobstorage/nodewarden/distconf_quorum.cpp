@@ -34,8 +34,8 @@ namespace NKikimr::NStorage {
 
     EDataCenterTransition ClassifyDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
-        const auto before = GetExcludedDataCenters(current);
-        const auto after = GetExcludedDataCenters(proposed);
+        std::set<TString> before = GetExcludedDataCenters(current);
+        std::set<TString> after = GetExcludedDataCenters(proposed);
         if (before.size() > 2 || after.size() > 2) {
             return EDataCenterTransition::Invalid;
         }
@@ -164,7 +164,7 @@ namespace NKikimr::NStorage {
                 disks.emplace_back(nodeId, drive.GetPath(), std::nullopt /*guid*/);
             }
         });
-        const auto storage = HasStorageQuorum(config, disks, singleBridgePileId, nwConfig, true, out, "config");
+        std::optional<bool> storage = HasStorageQuorum(config, disks, singleBridgePileId, nwConfig, true, out, "config");
         if (allowConfigQuorum && !UsesDataCenterQuorum(config) && storage) {
             return *storage;
         }
@@ -200,7 +200,7 @@ namespace NKikimr::NStorage {
         const auto registry = config.HasClusterState()
             ? GetPileRegistry(config, nwConfig.BridgeConfig.get())
             : std::nullopt;
-        const auto excluded = UsesDataCenterQuorum(config) ? GetExcludedDataCenters(config) : std::set<TString>{};
+        std::set<TString> excluded = UsesDataCenterQuorum(config) ? GetExcludedDataCenters(config) : std::set<TString>{};
 
         THashMap<std::tuple<size_t, TString>, size_t> cellIndexes; // (pile index, datacenter) -> cell index
         EnumerateConfigDrives(config, 0, [&](const NKikimrBlobStorage::TNodeIdentifier& node, const auto& drive) {
@@ -421,7 +421,7 @@ namespace NKikimr::NStorage {
             }
             const bool hasOwnVDisks = !info->IsBridged() || info->IsInlinePile(); // bridge proxy group doesn't have them
             if (hasOwnVDisks) {
-                const bool quorum = UsesDataCenterQuorum(config)
+                bool quorum = UsesDataCenterQuorum(config)
                     ? info->CheckQuorumForConfiguredGroup(group.Confirmed)
                     : TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(group.Confirmed);
                 if (!quorum) {

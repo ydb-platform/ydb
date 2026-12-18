@@ -921,8 +921,8 @@ namespace NKikimr::NStorage {
         if (msg.ErrorReason) {
             const bool voting = Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig);
             const auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-            const bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
-            const auto status = (voting || failover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
+            bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
+            TResult::EStatus status = (voting || failover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
         } else if (PropositionMode == EPropositionMode::Recovery && msg.BallotCommitted) {
             PropositionMode = EPropositionMode::Normal;
@@ -1456,12 +1456,12 @@ namespace NKikimr::NStorage {
         if (group) {
             group->ActorId = actorId;
         }
-        const TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
+        TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
         const bool start = !deferExecution && queue.empty();
         auto pos = queue.end();
         if (operation.IsFailover() && !queue.empty()) {
             pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
-                [](const auto& item) { return !item.IsFailover(); });
+                [](const TInvokeOperation& item) { return !item.IsFailover(); });
         }
         queue.insert(pos, operation);
         if (start) {

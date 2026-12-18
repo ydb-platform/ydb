@@ -27,7 +27,7 @@ namespace NKikimr::NStorage {
 
             THashSet<TString> dataCenters;
             for (const auto& node : base.GetAllNodes()) {
-                const auto& dc = node.GetLocation().GetDataCenter();
+                const TString& dc = node.GetLocation().GetDataCenter();
                 Y_ENSURE(!dc.empty(), "Missing data center for node " << node.GetNodeId());
                 dataCenters.insert(dc);
             }
@@ -37,10 +37,10 @@ namespace NKikimr::NStorage {
         }
 
         TDataCenterChange MakeDataCenterChange(const TStorageConfig& base, const TChange& command) {
-            auto active = GetStaticDataCenters(base, command);
-            const auto previous = ParseDataCenterStates(base.GetDataCenterStates());
+            THashSet<TString> active = GetStaticDataCenters(base, command);
+            std::expected<TDataCenterStates, TString> previous = ParseDataCenterStates(base.GetDataCenterStates());
             Y_ENSURE(previous, previous.error());
-            auto states = *previous;
+            TDataCenterStates states = *previous;
             for (const auto& [dc, state] : states) {
                 if (state == TState::EXCLUDED) {
                     active.erase(dc);
@@ -98,7 +98,7 @@ namespace NKikimr::NStorage {
         }
         THashMap<TString, std::pair<ui32, ui32>> drivesByDc;
         EnumerateConfigDrives(next, 0, [&](const auto& node, const auto&) {
-            const auto& dc = node.GetLocation().GetDataCenter();
+            const TString& dc = node.GetLocation().GetDataCenter();
             if (activeDataCenters.contains(dc)) {
                 auto& [supported, total] = drivesByDc[dc];
                 supported += capable.contains(TNodeIdentifier(node));
@@ -127,7 +127,7 @@ namespace NKikimr::NStorage {
 
         TEvScatter task;
         task.MutableCollectConfigs();
-        const auto recoveryGeneration = Self->ConfigRecoveryGeneration;
+        ui64 recoveryGeneration = Self->ConfigRecoveryGeneration;
         IssueScatterTask(std::move(task), [this, command, recoveryGeneration](TEvGather *res) {
             if (recoveryGeneration != Self->ConfigRecoveryGeneration) {
                 throw TExRace() << "Configuration changed during data center recovery";
@@ -135,12 +135,12 @@ namespace NKikimr::NStorage {
             if (!res->HasCollectConfigs() || res->GetCollectConfigs().GetMetadataOnly()) {
                 throw TExError() << "Configuration bodies are required for data center recovery";
             }
-            auto *collected = res->MutableCollectConfigs();
+            TEvGather::TCollectConfigs *collected = res->MutableCollectConfigs();
             // The local config may predate the first exclusion.
-            const auto *base = Self->StorageConfig.get();
+            const TStorageConfig *base = Self->StorageConfig.get();
             THashSet<const TStorageConfig*> verifiedCommittedConfigs;
             for (const auto& item : collected->GetCommittedConfigs()) {
-                const auto& config = item.GetConfig();
+                const TStorageConfig& config = item.GetConfig();
                 if (!item.DisksSize() || !config.GetGeneration()) {
                     continue;
                 }
@@ -161,16 +161,16 @@ namespace NKikimr::NStorage {
                 throw TExError() << ex.what();
             }
 
-            const auto transition = ClassifyDataCenterTransition(*base, change.Next);
+            EDataCenterTransition transition = ClassifyDataCenterTransition(*base, change.Next);
             if (transition == EDataCenterTransition::Invalid) {
                 throw TExError() << "Invalid data center transition";
             }
-            const bool emergency = transition == EDataCenterTransition::ToSingle;
+            bool emergency = transition == EDataCenterTransition::ToSingle;
             if (!Self->Scepter && !emergency && change.Changed) {
                 throw TExNoQuorum() << "No working root or previously prepared two-data-center configuration";
             }
-            auto result = Self->ProcessCollectConfigs(collected, std::nullopt, true, false, emergency ? &change.Next : base,
-                /*bridgeFailover=*/false, &verifiedCommittedConfigs);
+            TProcessCollectConfigsResult result = Self->ProcessCollectConfigs(collected, std::nullopt, true, false,
+                emergency ? &change.Next : base, /*bridgeFailover=*/false, &verifiedCommittedConfigs);
             if (result.ErrorReason || result.IsDistconfDisabledQuorum || !result.RecoveredConfig) {
                 throw TExNoQuorum() << result.ErrorReason.value_or("No recoverable data center configuration");
             }
@@ -178,13 +178,13 @@ namespace NKikimr::NStorage {
                 return StartRecoveryProposition(result);
             }
             if (result.RequiresRecoveryProposition) {
-                const auto& pending = *result.ConfigToPropose;
+                const TStorageConfig& pending = *result.ConfigToPropose;
                 if (!emergency || pending.GetGeneration() <= base->GetGeneration() ||
                         TStorageConfigMeta(pending.GetPrevConfig()) != TStorageConfigMeta(*base)) {
                     throw TExNoQuorum() << "Cannot complete an unrelated proposal on the surviving quorum";
                 }
                 change.Next.SetGeneration(pending.GetGeneration());
-                if (auto error = Self->PrepareProposition(change.Next, *base)) {
+                if (std::optional<TString> error = Self->PrepareProposition(change.Next, *base)) {
                     throw TExError() << *error;
                 }
                 if (change.Next.GetFingerprint() != pending.GetFingerprint()) {
@@ -193,12 +193,12 @@ namespace NKikimr::NStorage {
                 PropositionMode = EPropositionMode::ResumeDataCenterFailover;
                 return StartPropositionImpl(&*result.ConfigToPropose, /*mindPrev=*/false, base, false);
             }
-            const auto& recovered = *result.RecoveredConfig;
+            const TStorageConfig& recovered = *result.RecoveredConfig;
             if (recovered.GetGeneration() < base->GetGeneration() || (recovered.GetGeneration() == base->GetGeneration()
                     && recovered.GetFingerprint() != base->GetFingerprint())) {
                 throw TExNoQuorum() << "The latest data center configuration was not recovered";
             }
-            if (auto error = ValidateConfig(recovered)) {
+            if (std::optional<TString> error = ValidateConfig(recovered)) {
                 throw TExError() << *error;
             }
             if (TStorageConfigMeta(recovered) != TStorageConfigMeta(*Self->StorageConfig)) {

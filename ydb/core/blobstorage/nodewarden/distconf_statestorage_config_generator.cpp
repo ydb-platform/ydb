@@ -23,7 +23,7 @@ namespace NKikimr::NStorage {
             for (const auto& ring : group.Rings) {
                 TString dc;
                 for (const auto& replica : ring.Replicas) {
-                    const auto* location = dcByNode.FindPtr(replica.NodeId());
+                    const TString *location = dcByNode.FindPtr(replica.NodeId());
                     if (!location || location->empty()) {
                         return TStringBuilder() << "Missing data center for State Storage node " << replica.NodeId();
                     }
@@ -32,7 +32,7 @@ namespace NKikimr::NStorage {
                     }
                     dc = *location;
                 }
-                auto& counts = ringsPerDc[dc];
+                TRingCounts& counts = ringsPerDc[dc];
                 ++counts.Total;
                 if (!ring.IsDisabled) {
                     ++counts.Enabled;
@@ -47,9 +47,9 @@ namespace NKikimr::NStorage {
 
             // Rings are frozen during failover. Either DC may return first, and a quorum in every
             // pair also guarantees a local majority in each equally sized DC.
-            const ui32 quorum = group.NToSelect / 2 + 1;
+            ui32 quorum = group.NToSelect / 2 + 1;
             for (const auto& [dc, counts] : ringsPerDc) {
-                const ui32 votes = enabled - counts.Enabled;
+                ui32 votes = enabled - counts.Enabled;
                 if (votes < quorum) {
                     return TStringBuilder() << "Only " << votes << " enabled ring" << (votes == 1 ? "" : "s")
                         << " outside " << dc << ", need " << quorum << " for quorum";
@@ -66,7 +66,7 @@ namespace NKikimr::NStorage {
         THashMap<ui32, TString> dcByNode;
         THashSet<TString> activeDataCenters;
         for (const auto& node : config.GetAllNodes()) {
-            const auto& dc = node.GetLocation().GetDataCenter();
+            const TString& dc = node.GetLocation().GetDataCenter();
             dcByNode.emplace(node.GetNodeId(), dc);
             activeDataCenters.insert(dc);
         }
@@ -84,12 +84,12 @@ namespace NKikimr::NStorage {
         for (const auto& [name, ss] : {std::pair{"StateStorage", &config.GetStateStorageConfig()},
                                       std::pair{"StateStorageBoard", &config.GetStateStorageBoardConfig()},
                                       std::pair{"SchemeBoard", &config.GetSchemeBoardConfig()}}) {
-            if (auto error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
+            if (TString error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
                 return error;
             }
-            const auto info = BuildStateStorageInfo(*ss);
+            TIntrusivePtr<TStateStorageInfo> info = BuildStateStorageInfo(*ss);
             for (const auto& group : info->RingGroups) {
-                if (auto error = ValidateDataCenterRingGroup(group, dcByNode)) {
+                if (std::optional<TString> error = ValidateDataCenterRingGroup(group, dcByNode)) {
                     return TStringBuilder() << name << ": " << *error;
                 }
             }

@@ -881,7 +881,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
         using EKind = TInvokeOperation::EKind;
-        const auto failover = Self->QueuedFailover(SelfId());
+        std::optional<EKind> failover = Self->QueuedFailover(SelfId());
         if (!failover) {
             return;
         }

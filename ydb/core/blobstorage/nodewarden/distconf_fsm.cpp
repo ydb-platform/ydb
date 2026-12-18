@@ -27,7 +27,7 @@ namespace NKikimr::NStorage {
 
     static EDataCenterTransition RecoverDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& proposal,
             const NKikimrBlobStorage::TStorageConfig *base) {
-        const auto& parent = proposal.GetPrevConfig();
+        const NKikimrBlobStorage::TStorageConfig& parent = proposal.GetPrevConfig();
         if (!base || TStorageConfigMeta(*base) != TStorageConfigMeta(parent)
                 || ClassifyDataCenterTransition(*base, parent) != EDataCenterTransition::Unchanged) {
             return EDataCenterTransition::Invalid;
@@ -402,10 +402,10 @@ namespace NKikimr::NStorage {
         THashSet<std::tuple<TNodeIdentifier, TString, ui64>> readDrivesWithGuid;
         ui64 maxSeenGeneration = 0;
         bool bootstrapProposalSeen = false;
-        const auto needsCapableVoters = [](const auto& item) {
+        auto needsCapableVoters = [](const TEvGather::TCollectConfigs::TPersistentConfig& item) {
             return item.DisksSize() && RequiresDataCenterQuorumSupport(item.GetConfig());
         };
-        const bool checkCapabilities = std::ranges::any_of(res->GetProposedConfigs(), needsCapableVoters);
+        bool checkCapabilities = std::ranges::any_of(res->GetProposedConfigs(), needsCapableVoters);
         THashSet<TNodeIdentifier> capableNodes;
         std::vector<TNodeIdentifier> successfulNodes;
         for (const auto& item : res->GetNodes()) {
@@ -422,7 +422,7 @@ namespace NKikimr::NStorage {
                 }) {
             for (const TEvGather::TCollectConfigs::TPersistentConfig& item : *field) {
                 const NKikimrBlobStorage::TStorageConfig& config = item.GetConfig();
-                const bool alreadyVerified = isCommitted && verifiedCommittedConfigs && verifiedCommittedConfigs->contains(&config);
+                bool alreadyVerified = isCommitted && verifiedCommittedConfigs && verifiedCommittedConfigs->contains(&config);
                 if (!alreadyVerified && !ObserveConfigGeneration(config)) {
                     continue;
                 }
@@ -431,7 +431,7 @@ namespace NKikimr::NStorage {
                         && std::ranges::any_of(item.GetDisks(), [&](const auto& disk) {
                         return !capableNodes.contains(TNodeIdentifier(disk.GetNodeId()));
                     })) {
-                    const auto it = persistentConfigs.find(config);
+                    auto it = persistentConfigs.find(config);
                     if (config.GetGeneration() >= maxSeenGeneration &&
                             (it == persistentConfigs.end() || it->second.HavingDisksCommitted.empty())) {
                         return {.ErrorReason = "A data center proposal was reported by a node without data center quorum support"};
@@ -610,16 +610,16 @@ namespace NKikimr::NStorage {
         // (when in bridge mode) and for every unsynced pile
 
         // Recovery must enforce the original proposal quorum.
-        auto hasProposalQuorum = [&](const auto& config, std::span<TSuccessfulDisk> disks) {
+        auto hasProposalQuorum = [&](const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> disks) {
             const NKikimrBlobStorage::TStorageConfig *parent = nullptr;
             if (RequiresDataCenterQuorumSupport(config)) {
-                const TStorageConfigMeta parentMeta(config.GetPrevConfig());
-                if (const auto it = persistentConfigs.find(parentMeta); it != persistentConfigs.end()) {
+                TStorageConfigMeta parentMeta(config.GetPrevConfig());
+                if (auto it = persistentConfigs.find(parentMeta); it != persistentConfigs.end()) {
                     parent = &it->second.Config;
                 } else if (StorageConfig && TStorageConfigMeta(*StorageConfig) == parentMeta) {
                     parent = StorageConfig.get();
                 }
-                const auto transition = RecoverDataCenterTransition(config, parent);
+                EDataCenterTransition transition = RecoverDataCenterTransition(config, parent);
                 if (transition == EDataCenterTransition::Invalid) {
                     return false;
                 }
@@ -989,7 +989,7 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TStorageConfig& config, bool commit) {
         std::vector<TSuccessfulDisk> disks;
         TConfigVoteDisks counted;
-        const bool requireDcSupport = RequiresDataCenterQuorumSupport(config);
+        bool requireDcSupport = RequiresDataCenterQuorumSupport(config);
         for (const auto& item : response.GetStatus()) {
             if (item.GetCommit() != commit || item.GetStatus() != TEvGather::TProposeStorageConfig::ACCEPTED
                     || (requireDcSupport && !item.GetSupportsDataCenterQuorum())) {
@@ -1275,7 +1275,7 @@ namespace NKikimr::NStorage {
             const auto& proposed = request.GetConfig();
             if (!request.GetSupportsDataCenterQuorum() && (HasExcludedDataCenters(*StorageConfig)
                     || RequiresDataCenterQuorumSupport(proposed))) {
-                auto *status = task.Response.MutableProposeStorageConfig()->AddStatus();
+                TEvGather::TProposeStorageConfig::TStatus *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                 SelfNode.Serialize(status->MutableNodeId());
                 status->SetStatus(TEvGather::TProposeStorageConfig::ERROR);
                 return;
@@ -1776,7 +1776,7 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> TDistributedConfigKeeper::PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
             const NKikimrBlobStorage::TStorageConfig& parent) {
-        if (auto error = TransformConfigBeforeCommit(&config, parent)) {
+        if (std::optional<TString> error = TransformConfigBeforeCommit(&config, parent)) {
             return error;
         }
         SetStorageConfigParent(config, parent);
@@ -1790,7 +1790,7 @@ namespace NKikimr::NStorage {
         // ensure we are not proposing any other config right now
         Y_ABORT_UNLESS(!CurrentProposition);
 
-        const bool recoveryProposition = mode != EPropositionMode::Normal;
+        bool recoveryProposition = mode != EPropositionMode::Normal;
         const bool voting = UsesConfigBallot(*StorageConfig);
         if (!voting && ((propositionBase && UsesConfigBallot(*propositionBase))
                 || (!propositionBase && !IsBridged() && !configToPropose->HasClusterState()
@@ -1807,7 +1807,7 @@ namespace NKikimr::NStorage {
                 return "Recovery proposition fingerprint is incorrect";
             }
             if (RequiresDataCenterQuorumSupport(*configToPropose)) {
-                const auto transition = RecoverDataCenterTransition(*configToPropose, propositionBase.get());
+                EDataCenterTransition transition = RecoverDataCenterTransition(*configToPropose, propositionBase.get());
                 if (transition == EDataCenterTransition::Invalid) {
                     return "Cannot recover the previous data center quorum of this proposal";
                 }
@@ -1827,7 +1827,7 @@ namespace NKikimr::NStorage {
                 configToPropose->SetGeneration(Max(configToPropose->GetGeneration(), observedGeneration + 1));
             }
 
-            if (auto error = PrepareProposition(*configToPropose, *propositionBase)) {
+            if (std::optional<TString> error = PrepareProposition(*configToPropose, *propositionBase)) {
                 return error;
             }
         }

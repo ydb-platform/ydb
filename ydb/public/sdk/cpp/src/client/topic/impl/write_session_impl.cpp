@@ -927,7 +927,7 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
                 std::move(writeContext)
         );
         if (WriterMetrics) {
-            WriterMetrics->OnAccepted(message);
+            WriterMetrics->OnAccepted(message, Settings.Codec_);
         }
 
         ContinuationTokenIssued = false;
@@ -1706,6 +1706,7 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    level = Settings.CompressionLevel_,
                    baseSequence,
                    isSyncCompression = !CompressionExecutor->IsAsync(),
+                   timing = TWriterMetrics::TimeCompression(WriterMetrics, blockPtr->MessageCount),
                    blockPtr]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
@@ -1722,9 +1723,18 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
             .BatchInnerCodec = batchInnerCodec,
             .CompressionLevel = level,
         };
+        if (timing) {
+            timing->OnStarted();
+        }
         codecImpl->CompressWriteBlock(compression);
+        if (timing) {
+            timing->OnFinished();
+        }
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
+            if (timing) {
+                timing->OnReady();
+            }
         }
     };
 

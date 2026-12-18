@@ -7,7 +7,9 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
@@ -22,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -49,6 +52,8 @@ const std::string BufferLimit = "ydb.topic.writer.buffer.limit.bytes";
 const std::string BufferWait = "ydb.topic.writer.buffer.wait.duration";
 const std::string AckDuration = "ydb.topic.writer.message.ack.duration";
 const std::string OldestAge = "ydb.topic.writer.sending.oldest_age";
+const std::string ProcessingDuration = "ydb.topic.writer.message.processing.duration";
+const std::string CompressionDuration = "ydb.topic.writer.compression.duration";
 
 NMetrics::TLabels WriterLabels(const std::string& topic, const std::string& name) {
     return {{"topic", topic}, {"writer.name", name}};
@@ -61,6 +66,17 @@ NMetrics::TLabels ErrorLabels(const std::string& topic, const std::string& name,
     labels.emplace("retry_decision", decision);
     labels.emplace("status_code", status);
     labels.emplace("error.type", errorType);
+    return labels;
+}
+
+// The labels of a writer duration series; outcome=error when `errorType` is set.
+NMetrics::TLabels DurationLabels(const std::string& name, const std::string& codec, const std::string& errorType = {}) {
+    auto labels = WriterLabels(Topic, name);
+    labels.emplace("codec", codec);
+    labels.emplace("outcome", errorType.empty() ? "ok" : "error");
+    if (!errorType.empty()) {
+        labels.emplace("error.type", errorType);
+    }
     return labels;
 }
 
@@ -77,17 +93,20 @@ public:
         const std::string& description, const std::string& unit) override
     {
         auto counter = TFakeMetricRegistry::Counter(name, labels, description, unit);
-        if (!name.starts_with("ydb.topic.writer.")) {
-            return counter;
-        }
-        {
-            std::lock_guard guard(Lock);
-            Registrations.push_back({name, labels, unit, std::this_thread::get_id()});
-        }
-        if (OnCounter) {
+        if (Register(name, labels, unit) && OnCounter) {
             return OnCounter(name, std::move(counter));
         }
         return counter;
+    }
+
+    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
+        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        auto histogram = TFakeMetricRegistry::Histogram(name, buckets, labels, description, unit);
+        if (Register(name, labels, unit) && OnHistogram) {
+            return OnHistogram(name, std::move(histogram));
+        }
+        return histogram;
     }
 
     std::vector<TRegistration> GetRegistrations() {
@@ -104,8 +123,19 @@ public:
     }
 
     std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
+    std::function<std::shared_ptr<NMetrics::IHistogram>(const std::string&, std::shared_ptr<NMetrics::IHistogram>)> OnHistogram;
 
 private:
+    // Records the registration of a writer instrument; false for any other instrument.
+    bool Register(const std::string& name, const NMetrics::TLabels& labels, const std::string& unit) {
+        if (!name.starts_with("ydb.topic.writer.")) {
+            return false;
+        }
+        std::lock_guard guard(Lock);
+        Registrations.push_back({name, labels, unit, std::this_thread::get_id()});
+        return true;
+    }
+
     std::mutex Lock;
     std::vector<TRegistration> Registrations;
 };
@@ -243,10 +273,15 @@ public:
                 }
                 auto* ack = response.mutable_write_response()->add_acks();
                 ack->set_seq_no(seqNo);
+                if (request.write_request().codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
+                    // As the server does: a Kafka batch record is acknowledged by its first sequence number.
+                    if (const auto header = NKafka::ReadKafkaBatchHeader(message.data())) {
+                        ack->set_seq_no(header->BaseSequence);
+                    }
+                }
                 if (producerId == "kafka-packed") {
-                    // One wire record carries both writes (seqNo 7 and 8); its ACK names the first.
+                    // One wire record carries both writes (seqNo 7 and 8).
                     ++WireAcks;
-                    ack->set_seq_no(7);
                     ack->mutable_written()->set_offset(0);
                 } else if (request.write_request().has_tx()) {
                     ack->mutable_written_in_tx();
@@ -572,6 +607,66 @@ void WaitForRetry(TFakeMetricRegistry& registry, const std::string& name) {
 
 TWriteSessionSettings ReconnectSettings(const std::string& producerId, const std::string& name) {
     return WriteSettings(producerId, name).RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(1)));
+}
+
+// Forwards to a histogram; its first RecordMany throws after recording, as a backend that applied a part may.
+class TThrowOnceHistogram final : public NMetrics::IHistogram {
+public:
+    explicit TThrowOnceHistogram(std::shared_ptr<NMetrics::IHistogram> histogram)
+        : Histogram(std::move(histogram))
+    {}
+
+    void Record(double value) override {
+        RecordMany({value});
+    }
+
+    void RecordMany(const std::vector<double>& values) override {
+        Histogram->RecordMany(values);
+        if (!Thrown.exchange(true)) {
+            throw std::runtime_error("RecordMany failed");
+        }
+    }
+
+private:
+    const std::shared_ptr<NMetrics::IHistogram> Histogram;
+    std::atomic<bool> Thrown = false;
+};
+
+// A writer whose messages the SDK compresses.
+TWriteSessionSettings CompressingSettings(const std::string& name) {
+    auto settings = WriteSettings("direct", name);
+    settings.Codec(ECodec::GZIP);
+    return settings;
+}
+
+// A writer that puts two messages into one block. Of the SDK codecs only KAFKA_BATCH frames such a block as
+// separate records, which the server acknowledges by the first sequence number the SDK expects.
+TWriteSessionSettings BatchingSettings(const std::string& name) {
+    auto settings = WriteSettings("direct", name);
+    settings.Codec(ECodec::KAFKA_BATCH).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1));
+    return settings;
+}
+
+double Seconds(std::chrono::steady_clock::duration duration) {
+    return std::chrono::duration<double>(duration).count();
+}
+
+// The values of a writer duration histogram in hand-over order, once it holds at least `count` of them.
+std::vector<double> WaitDurations(const TFakeMetricRegistry& registry, const std::string& name,
+    const NMetrics::TLabels& labels, size_t count)
+{
+    UNIT_ASSERT(registry.WaitUntil([&] {
+        const auto histogram = registry.GetHistogram(name, labels);
+        return histogram && histogram->Count() >= count;
+    }));
+    return registry.GetHistogram(name, labels)->GetValues();
+}
+
+// Seconds between two test clock stamps around a real RPC round trip.
+double RpcGap(TTopicClient& client) {
+    const auto from = std::chrono::steady_clock::now();
+    UNIT_ASSERT(client.DescribeTopic(Topic).GetValueSync().IsSuccess());
+    return Seconds(std::chrono::steady_clock::now() - from);
 }
 
 } // namespace
@@ -1575,6 +1670,269 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT(registry->WaitBuffer(labels, 3, 500));
         server.Service.ReleaseAcks.SetValue(); // the child stream ends with BAD_REQUEST: the producer closes itself
         UNIT_ASSERT(registry->WaitBuffer(labels, 0, std::nullopt)); // the producer object is still alive
+    }
+
+    Y_UNIT_TEST(ProcessingIncludesBatchWait) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto executor = CreateThreadPoolManagedExecutor(1);
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = BatchingSettings("batch");
+        settings.CompressionExecutor(executor);
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        UNIT_ASSERT_VALUES_EQUAL(executor->GetFuncsCount(), 0u);
+        const double gap = RpcGap(client);
+        writer->Write(WaitForToken(*writer), TWriteMessage("b"));
+        UNIT_ASSERT_VALUES_EQUAL(executor->GetFuncsCount(), 1u);
+        executor->RunAllTasks();
+        const auto labels = DurationLabels("batch", "kafka_batch");
+        const auto processing = WaitDurations(*registry, ProcessingDuration, labels, 2);
+        const auto compression = WaitDurations(*registry, CompressionDuration, labels, 1);
+        writer->Close(TDuration::Zero());
+        driver.Stop(true);
+        executor->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(processing.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(compression.size(), 1u);
+        UNIT_ASSERT_GE(processing[0] - processing[1], gap);
+        UNIT_ASSERT_GE(processing[1], compression[0]);
+        size_t durations = 0;
+        for (const auto& registration : registry->GetRegistrations()) {
+            if (registration.Name == ProcessingDuration || registration.Name == CompressionDuration) {
+                ++durations;
+                UNIT_ASSERT(registration.Labels == labels);
+                UNIT_ASSERT_VALUES_EQUAL(registration.Unit, "s");
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(durations, 2u);
+    }
+
+    Y_UNIT_TEST(CompressionExcludesExecutorQueue) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto executor = CreateThreadPoolManagedExecutor(1);
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = CompressingSettings("queue");
+        settings.CompressionExecutor(executor);
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        UNIT_ASSERT_VALUES_EQUAL(executor->GetFuncsCount(), 1u);
+        const double gap = RpcGap(client);
+        executor->RunAllTasks();
+        const auto labels = DurationLabels("queue", "gzip");
+        const auto processing = WaitDurations(*registry, ProcessingDuration, labels, 1);
+        const auto compression = WaitDurations(*registry, CompressionDuration, labels, 1);
+        writer->Close(TDuration::Zero());
+        driver.Stop(true);
+        executor->Stop();
+
+        UNIT_ASSERT_GE(processing[0] - compression[0], gap);
+    }
+
+    Y_UNIT_TEST(KafkaBatchWithDefaultBatchingIsTimedUnderItsCodec) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto settings = WriteSettings("direct", "kafka");
+        settings.Codec(ECodec::KAFKA_BATCH);
+        auto writer = client.CreateWriteSession(settings);
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        const auto labels = DurationLabels("kafka", "kafka_batch");
+        WaitDurations(*registry, ProcessingDuration, labels, 1);
+        WaitDurations(*registry, CompressionDuration, labels, 1);
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 1u);
+    }
+
+    Y_UNIT_TEST(CompressionTimingRecordsEachOutcome) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        const auto metrics = TWriterMetrics::Create(CreateInternalInterface(driver), CompressingSettings("timing"),
+            /* bufferLimit */ 1000);
+        UNIT_ASSERT(metrics);
+        for (int i = 0; i < 4; ++i) {
+            metrics->OnAccepted(TWriteMessage("a"), ECodec::GZIP);
+        }
+
+        auto dropped = TWriterMetrics::TimeCompression(metrics, 1); // the task never ran
+        auto closed = TWriterMetrics::TimeCompression(metrics, 1); // the session was gone after the codec call
+        closed->OnStarted();
+        closed->OnFinished();
+        auto failed = TWriterMetrics::TimeCompression(metrics, 2); // the codec call threw
+        failed->OnStarted();
+        dropped.reset();
+        closed.reset();
+        failed.reset();
+        driver.Stop(true);
+
+        const auto ok = DurationLabels("timing", "gzip");
+        const auto error = DurationLabels("timing", "gzip", "compression_error");
+        UNIT_ASSERT_VALUES_EQUAL(WaitDurations(*registry, CompressionDuration, ok, 1).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(WaitDurations(*registry, CompressionDuration, error, 1).size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(WaitDurations(*registry, ProcessingDuration, error, 2).size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 1u);
+    }
+
+    Y_UNIT_TEST(RawCodecRecordsNoDurations) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(WriteSettings("direct", "raw"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, WriterLabels(Topic, "raw")), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 0u);
+    }
+
+    Y_UNIT_TEST(PreEncodedMessageIsNotTimed) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(BatchingSettings("encoded"));
+
+        writer->WriteEncoded(WaitForToken(*writer), TWriteMessage::CompressedMessage("encoded", ECodec::GZIP, 3));
+        UNIT_ASSERT(client.DescribeTopic(Topic).GetValueSync().IsSuccess());
+        const auto from = std::chrono::steady_clock::now();
+        writer->Write(WaitForToken(*writer), TWriteMessage("b"));
+        writer->Write(WaitForToken(*writer), TWriteMessage("c"));
+        const double written = Seconds(std::chrono::steady_clock::now() - from);
+        const auto labels = DurationLabels("encoded", "kafka_batch");
+        WaitDurations(*registry, ProcessingDuration, labels, 2);
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        const auto processing = registry->GetHistogram(ProcessingDuration, labels)->GetValues();
+        UNIT_ASSERT_VALUES_EQUAL(processing.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetHistogram(CompressionDuration, labels)->Count(), 1u);
+        UNIT_ASSERT_LE(processing[0] - processing[1], written);
+    }
+
+    Y_UNIT_TEST(RefusedHistogramIsNotAskedAgain) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto refused = NThreading::NewPromise();
+        registry->OnHistogram = [refused](const std::string& name, std::shared_ptr<NMetrics::IHistogram> histogram) mutable
+            -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != ProcessingDuration) {
+                return histogram;
+            }
+            refused.TrySetValue();
+            return nullptr;
+        };
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(CompressingSettings("refused"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        UNIT_ASSERT(refused.GetFuture().Wait(Timeout));
+        writer->Write(WaitForToken(*writer), TWriteMessage("b"));
+        const auto labels = DurationLabels("refused", "gzip");
+        WaitDurations(*registry, CompressionDuration, labels, 2);
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetHistogram(CompressionDuration, labels)->Count(), 2u);
+    }
+
+    Y_UNIT_TEST(ThrowingRegistrationRetriesNextCycle) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        auto thrown = std::make_shared<std::atomic<bool>>(false);
+        registry->OnHistogram = [thrown](const std::string& name, std::shared_ptr<NMetrics::IHistogram> histogram)
+            -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name == CompressionDuration && !thrown->exchange(true)) {
+                throw std::runtime_error("registration failed");
+            }
+            return histogram;
+        };
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(CompressingSettings("throwing"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        const auto labels = DurationLabels("throwing", "gzip");
+        WaitDurations(*registry, CompressionDuration, labels, 1);
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetHistogram(CompressionDuration, labels)->Count(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 2u);
+    }
+
+    Y_UNIT_TEST(ThrowingRecordManyIsNotReplayed) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        registry->OnHistogram = [](const std::string& name, std::shared_ptr<NMetrics::IHistogram> histogram)
+            -> std::shared_ptr<NMetrics::IHistogram>
+        {
+            if (name != CompressionDuration) {
+                return histogram;
+            }
+            return std::make_shared<TThrowOnceHistogram>(std::move(histogram));
+        };
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(CompressingSettings("replay"));
+
+        const auto labels = DurationLabels("replay", "gzip");
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        WaitDurations(*registry, CompressionDuration, labels, 1);
+        writer->Write(WaitForToken(*writer), TWriteMessage("b"));
+        WaitDurations(*registry, CompressionDuration, labels, 2);
+        Flush(*writer);
+        UNIT_ASSERT(writer->Close(Timeout));
+        driver.Stop(true);
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetHistogram(CompressionDuration, labels)->Count(), 2u);
+    }
+
+    Y_UNIT_TEST(DriverStopReleasesHistogramHandles) {
+        TWriterMetricServer server;
+        auto registry = std::make_shared<TWriterRegistry>();
+        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        auto writer = client.CreateWriteSession(CompressingSettings("release"));
+
+        writer->Write(WaitForToken(*writer), TWriteMessage("a"));
+        Flush(*writer);
+        // The task records the processing sample after the session took the block, which can follow the ACK.
+        const auto labels = DurationLabels("release", "gzip");
+        WaitDurations(*registry, ProcessingDuration, labels, 1);
+        WaitDurations(*registry, CompressionDuration, labels, 1);
+        driver.Stop(true);
+
+        for (const auto& name : {ProcessingDuration, CompressionDuration}) {
+            const auto histogram = registry->GetHistogram(name, labels);
+            UNIT_ASSERT(histogram);
+            UNIT_ASSERT_VALUES_EQUAL(histogram->Count(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(histogram.use_count(), 2L); // the registry's map and this copy
+        }
     }
 }
 

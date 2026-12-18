@@ -84,6 +84,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! A producer counts its partition-inactive retries and its terminal stop in session errors, not the
     //! retries of its internal sessions. Federated write sessions export no writer metrics.
     //! A producer's message acknowledgement time ends when the producer completes the message in write order.
+    //! Producers export no message processing or compression durations.
     FLUENT_SETTING(std::string, WriterName);
 
     //! ProducerId (aka SourceId) to use.

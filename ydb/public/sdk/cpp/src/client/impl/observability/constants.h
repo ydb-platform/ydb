@@ -155,6 +155,8 @@ inline constexpr std::string_view kTopicWriterBufferLimitBytes   = "ydb.topic.wr
 inline constexpr std::string_view kTopicWriterBufferWaitDuration = "ydb.topic.writer.buffer.wait.duration";
 inline constexpr std::string_view kTopicWriterMessageAckDuration = "ydb.topic.writer.message.ack.duration";
 inline constexpr std::string_view kTopicWriterSendingOldestAge    = "ydb.topic.writer.sending.oldest_age";
+inline constexpr std::string_view kTopicWriterCompressionDuration = "ydb.topic.writer.compression.duration";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration = "ydb.topic.writer.message.processing.duration";
 
 } // namespace MetricName
 
@@ -198,6 +200,10 @@ inline constexpr std::string_view kTopicWriterMessageAckDuration =
     "Time from the first send of a Topic writer message to its acknowledgement";
 inline constexpr std::string_view kTopicWriterSendingOldestAge =
     "Age of the oldest message accepted by the Topic writer and not yet acknowledged";
+inline constexpr std::string_view kTopicWriterMessageProcessingDuration =
+    "Seconds from Topic writer admission until the message's compressed block is ready to send or its codec call fails, for each message written with Write when the writer's codec is not RAW.";
+inline constexpr std::string_view kTopicWriterCompressionDuration =
+    "Seconds inside one Topic writer codec call, excluding compression executor queue wait.";
 
 } // namespace MetricDescription
 

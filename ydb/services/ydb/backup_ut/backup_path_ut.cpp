@@ -29,6 +29,12 @@ public:
         auto* alias = AppConfig().MutableResourcePathPrefixMapping()->AddRules();
         alias->SetSrc(Table0Path);
         alias->SetDst("/Root/RecursiveFolderProcessing/Table0");
+        alias = AppConfig().MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/Root/export-base-alias");
+        alias->SetDst("/Root/RecursiveFolderProcessing");
+        alias = AppConfig().MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/Root/import-base-alias");
+        alias->SetDst("/Root/RestorePrefix");
     }
 };
 
@@ -429,14 +435,15 @@ void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory) {
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
-void ImportFilterByYdbObjectPathImpl(TBackupTestFixture& f, bool isOlap) {
+void ImportFilterByYdbObjectPathImpl(TBackupTestFixture& f, bool isOlap, bool enableRelativePaths = false) {
+    f.Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
     TBackupTraits<TExportSettings> traits;
     const TString prefix = traits.FilePrefix();
 
     f.Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableFsBackups(true);
 
     {
-        auto exportSettings = traits.MakeExportSettings(f, "/Root/RecursiveFolderProcessing");
+        auto exportSettings = traits.MakeExportSettings(f, enableRelativePaths ? "RecursiveFolderProcessing" : "/Root/RecursiveFolderProcessing");
         exportSettings
                 .AppendItem(typename TExportSettings::TItem{.Src = "Table0", .Dst = "Table0_Prefix"})
                 .AppendItem(typename TExportSettings::TItem{.Src = "dir1/Table1", .Dst = "Table1_Prefix"})
@@ -485,15 +492,15 @@ void ImportFilterByYdbObjectPathImpl(TBackupTestFixture& f, bool isOlap) {
     }
 
     {
-        auto importSettings = traits.MakeImportSettings(f, "/Root/RestorePrefix");
+        auto importSettings = traits.MakeImportSettings(f, enableRelativePaths ? "RestorePrefix/" : "/Root/RestorePrefix");
         importSettings
-                .AppendItem(traits.MakeImportItem("/Root/RestorePrefix/Table123", "dir1/dir2//Table2"))
+                .AppendItem(traits.MakeImportItem(enableRelativePaths ? "nested//Table123" : "/Root/RestorePrefix/Table123", "dir1/dir2//Table2"))
                 .AppendItem(traits.MakeImportItem("/Root/RestorePrefix/Table321", "Table0"));
         auto res = traits.Import(f, importSettings);
         f.WaitOpSuccess(res);
 
         f.ValidateHasYdbPaths({
-            TBackupTestFixture::TEntryPath::TablePath("/Root/RestorePrefix/Table123", isOlap),
+            TBackupTestFixture::TEntryPath::TablePath(enableRelativePaths ? "/Root/RestorePrefix/nested/Table123" : "/Root/RestorePrefix/Table123", isOlap),
             TBackupTestFixture::TEntryPath::TablePath("/Root/RestorePrefix/Table321", isOlap),
         });
         f.ValidateDoesNotHaveYdbTables({
@@ -528,6 +535,7 @@ void ImportFilterByYdbObjectPathImpl(TBackupTestFixture& f, bool isOlap) {
 
 template <typename TExportSettings, typename TBackupTestFixture>
 void ExplicitDuplicatedItemsImpl(TBackupTestFixture& f, bool /*isOlap*/) {
+    f.Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(false);
     TBackupTraits<TExportSettings> traits;
     auto exportSettings = traits.MakeExportSettings(f, "/Root/RecursiveFolderProcessing/dir1");
     exportSettings
@@ -536,6 +544,7 @@ void ExplicitDuplicatedItemsImpl(TBackupTestFixture& f, bool /*isOlap*/) {
         .AppendItem(typename TExportSettings::TItem{.Src = "dir2/"});
     auto res = traits.Export(f, exportSettings);
     f.WaitOpStatus(res, EStatus::BAD_REQUEST);
+    UNIT_ASSERT_STRING_CONTAINS(res.Status().GetIssues().ToString(), "Duplicate export item source path");
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
@@ -546,6 +555,23 @@ void ExportUnexistingExplicitPathImpl(TBackupTestFixture& f, bool /*isOlap*/) {
         .AppendItem(typename TExportSettings::TItem{.Src = "unexisting"});
     auto res = traits.Export(f, exportSettings);
     f.WaitOpStatus(res, EStatus::SCHEME_ERROR);
+
+    f.Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+    for (const auto& paths : TVector<TVector<TString>>{
+        {"Root/RecursiveFolderProcessing/dir1/unexisting"},
+        {"/Root/RecursiveFolderProcessing/dir1/unexisting"},
+        {"unexisting"},
+        {"Root/RecursiveFolderProcessing/dir1/unexisting", "/Root/RecursiveFolderProcessing/dir1/unexisting"},
+        {"Root/RecursiveFolderProcessing/dir1/unexisting", "unexisting"},
+    }) {
+        auto settings = traits.MakeExportSettings(f, "RecursiveFolderProcessing/dir1");
+        for (ui32 i = 0; i < paths.size(); ++i) {
+            settings.AppendItem(typename TExportSettings::TItem{.Src = paths[i], .Dst = ToString(i)});
+        }
+        const auto result = traits.Export(f, settings);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status().GetStatus(), EStatus::SCHEME_ERROR,
+            result.Status().GetIssues().ToString());
+    }
 }
 
 template <typename TExportSettings, typename TBackupTestFixture>
@@ -1183,7 +1209,7 @@ void EmptyDirectoryIsOkImpl(TBackupTestFixture& f, bool isOlap) {
     {
         auto exportSettings = traits.MakeExportSettings(f, "/Root/RecursiveFolderProcessing/dir1/dir2");
         exportSettings
-            .AppendItem(typename TExportSettings::TItem{.Src = "/Table2"})
+            .AppendItem(typename TExportSettings::TItem{.Src = "Table2"})
             .AppendItem(typename TExportSettings::TItem{.Src = "/Root/RecursiveFolderProcessing/dir1/dir2/dir3"});
         auto res = traits.Export(f, exportSettings);
         f.WaitOpSuccess(res);
@@ -1401,7 +1427,7 @@ void FilterByPathFailsWhenNoSchemaMappingImpl(TBackupTestFixture& f, bool /*isOl
     {
         auto exportSettings = traits.MakeExportSettingsNoPrefix(f, "/Root/RecursiveFolderProcessing/dir1");
         exportSettings
-            .AppendItem(typename TExportSettings::TItem{.Src = "/Table1", .Dst = "Prefix/t1"});
+            .AppendItem(typename TExportSettings::TItem{.Src = "Table1", .Dst = "Prefix/t1"});
         auto res = traits.Export(f, exportSettings);
         f.WaitOpSuccess(res);
 
@@ -2254,6 +2280,23 @@ void CancelWhileProcessingImpl(TBackupTestFixture& f, bool isOlap) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE_F(PathAliasingExplicitExport, TPathAliasExplicitExportFixture) {
+    Y_UNIT_TEST(RelativeExportAndImportItemsUseAliases) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto exportSettings = MakeExportSettings("export-base-alias/");
+        exportSettings.AppendItem(NExport::TExportToFsSettings::TItem{.Src = "dir1//Table1", .Dst = "archive"});
+        auto exportFuture = YdbExportClient().ExportToFs(exportSettings);
+        UNIT_ASSERT_C(exportFuture.Wait(TDuration::Seconds(60)), "Export request did not complete");
+        WaitOpSuccess(exportFuture.ExtractValueSync());
+        UNIT_ASSERT((TFsPath(GetTempDir().Path()) / "archive" / "scheme.pb").Exists());
+
+        auto importSettings = MakeImportSettings("import-base-alias/");
+        importSettings.AppendItem(NImport::TImportFromFsSettings::TItem{.Src = "archive", .Dst = "nested//Table1"});
+        auto importFuture = YdbImportClient().ImportFromFs(importSettings);
+        UNIT_ASSERT_C(importFuture.Wait(TDuration::Seconds(60)), "Import request did not complete");
+        WaitOpSuccess(importFuture.ExtractValueSync());
+        ValidateHasYdbTables({"/Root/RestorePrefix/nested/Table1"});
+    }
+
     Y_UNIT_TEST(ExplicitItemSourceAliasIsRewritten) {
         auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing");
         settings.AppendItem(NExport::TExportToFsSettings::TItem{.Src = "/export-alias", .Dst = "archive"});
@@ -2275,6 +2318,9 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
 
     Y_UNIT_TEST(ImportFilterByYdbObjectPath) {
         ImportFilterByYdbObjectPathImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false);
+    }
+    Y_UNIT_TEST(ImportFilterByYdbObjectPathRelative) {
+        ImportFilterByYdbObjectPathImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false, true);
     }
     Y_UNIT_TEST(ExplicitDuplicatedItems) {
         ExplicitDuplicatedItemsImpl<NExport::TExportToFsSettings, TFsBackupTestFixture>(*this, false);
@@ -2474,6 +2520,9 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
     Y_UNIT_TEST_TWIN(ImportFilterByYdbObjectPath, IsOlap) {
         ImportFilterByYdbObjectPathImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
     }
+    Y_UNIT_TEST_TWIN(ImportFilterByYdbObjectPathRelative, IsOlap) {
+        ImportFilterByYdbObjectPathImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap, true);
+    }
 
     Y_UNIT_TEST_TWIN(EncryptedImportWithoutCommonPrefix, IsOlap) {
         EncryptedImportWithoutCommonPrefixImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
@@ -2481,6 +2530,56 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
 
     Y_UNIT_TEST_TWIN(ExplicitDuplicatedItems, IsOlap) {
         ExplicitDuplicatedItemsImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
+    }
+
+    Y_UNIT_TEST(EquivalentSourcePathsWithSameDestinationExportOneItem) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendItem({.Src = "Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "./Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        const auto& items = operation.Metadata().Settings.Item_;
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/Table0");
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Dst, "Prefix/Selected");
+    }
+
+    Y_UNIT_TEST(EquivalentSourcePathsWithDifferentDestinationsAreRejected) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendItem({.Src = "Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Other"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status().GetStatus(), EStatus::BAD_REQUEST, result.Status().GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Duplicate export item source path");
+    }
+
+    Y_UNIT_TEST(ExcludedEquivalentSourcePathsStayExcluded) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendExcludeRegexp("^Table0$")
+            .AppendItem({.Src = "Table0", .Dst = "Excluded"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "OtherExcluded"})
+            .AppendItem({.Src = "dir1/Table1", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        const auto& items = operation.Metadata().Settings.Item_;
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/dir1/Table1");
     }
 
     Y_UNIT_TEST_TWIN(ExportUnexistingExplicitPath, IsOlap) {

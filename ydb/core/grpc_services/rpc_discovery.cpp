@@ -3,7 +3,9 @@
 #include "rpc_calls.h"
 #include "rpc_kqp_base.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/location.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/discovery/discovery.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -43,9 +45,11 @@ public:
     {}
 
     void Bootstrap() {
-        const TString database = Request->NormalizePath(Request->GetProtoRequest()->database());
         // request endpoints
         const auto& request = *Request->GetProtoRequest();
+        const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
+            ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, request.database())
+            : request.database();
         const bool longPolling = IsDiscoveryLongPollingEnabled();
         const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
         NDiscovery::TDiscoveryPoll poll;
@@ -56,7 +60,7 @@ public:
             });
         }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            database,
+            Request->NormalizePath(resolvedDatabase),
             unfiltered && (Request->AllowLongPolling || !longPolling), SelfId(), CacheId, std::move(poll)));
 
         // request self node info

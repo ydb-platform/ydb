@@ -1901,8 +1901,7 @@ private:
             GetDerived()->WriteAuthorizeMethods(html);
             html << "</table>";
             if (canClearTicketCache) {
-                html << R"html(<form method="post" onsubmit="this.elements.csrf_token.value = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || ''">
-                    <input type="hidden" name="csrf_token">
+                html << R"html(<form method="post">
                     <button type="submit" name="action" value="clear_cache" class="btn btn-warning">Clear cached ticket errors on this node</button>
                 </form>)html";
             }

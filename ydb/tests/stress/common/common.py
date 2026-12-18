@@ -3,14 +3,17 @@ import ydb
 import os
 import threading
 import multiprocessing
-import queue
 import time
 import logging
 from typing import Optional
 
+from .instrumented_pools import worker_stop
+
 ydb.interceptor.monkey_patch_event_handler()
 
 logger = logging.getLogger(__name__)
+
+_WORKER_SHUTDOWN_TIMEOUT = 90
 
 
 class YdbClient:
@@ -116,19 +119,23 @@ class WorkloadBase:
         entity_factory = multiprocessing.Process if self.use_multiprocessing else threading.Thread
         for f in funcs:
             p = entity_factory(target=lambda f=f: self.run_with_fatal_handler(f))
+            if thread_errors is not None and not use_multiprocessing:
+                p.daemon = True
             p.start()
             self.workload_entities.append(p)
 
         return True
 
     def run_with_fatal_handler(self, f):
+        if self._thread_errors is not None:
+            worker_stop.set(self.stop)
         try:
             f()
         except Exception as e:
             logger.exception(f"FATAL: {e}")
             if self._thread_errors is None:
                 os._exit(1)
-            self._thread_errors.put(e)
+            self._thread_errors.append(e)
             self.stop.set()
 
     def join(self, timeout: Optional[float] = None):
@@ -154,7 +161,7 @@ class WorkloadBase:
 
 def run_thread_workloads(workloads, stop, duration):
     """Stop peers on the first worker error and let the owner clean its schema after they exit."""
-    errors = queue.SimpleQueue()
+    errors = []
     try:
         for workload in workloads:
             if stop.is_set():
@@ -169,7 +176,11 @@ def run_thread_workloads(workloads, stop, duration):
             stop.wait(min(remaining, 10))
     finally:
         stop.set()
+        shutdown_deadline = time.monotonic() + _WORKER_SHUTDOWN_TIMEOUT
         for workload in workloads:
-            workload.join()
-    if not errors.empty():
-        raise errors.get()
+            for thread in workload.workload_entities:
+                thread.join(max(0, shutdown_deadline - time.monotonic()))
+    if errors:
+        raise errors[0]
+    if any(workload.is_alive() for workload in workloads):
+        raise TimeoutError("Stress workers did not stop before the cleanup deadline")

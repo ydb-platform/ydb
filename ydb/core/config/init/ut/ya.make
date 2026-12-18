@@ -6,7 +6,10 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/grpc
     ydb/core/config/init
+    ydb/public/api/grpc
+    ydb/public/sdk/cpp/src/client/resources
     yql/essentials/sql/pg_dummy
     yql/essentials/public/udf/service/stub
 )

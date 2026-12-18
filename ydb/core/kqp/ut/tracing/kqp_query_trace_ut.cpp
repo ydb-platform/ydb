@@ -1854,6 +1854,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT(read);
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*read, "ydb.read_retries")->value().int_value(), 1);
             AssertDescendant(*uploader, "Datashard.Read", "Read shard");
+            AssertDescendant(*uploader, "Datashard.Read", read->name());
             bool shardRetried = false;
             for (const auto& event : read->events()) {
                 shardRetried |= event.name() == "Shard read statistics"
@@ -2026,8 +2027,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             const auto* purpose = FindAttribute(span, "ydb.compile_dependency.purpose");
             return purpose && purpose->value().string_value() == "index_implementation";
         }));
-        const auto* lookup = FindSpan(*uploader, "Check rows");
-        UNIT_ASSERT(lookup);
+        AssertStatus(*uploader, "Check rows", NTraceProto::Status::STATUS_CODE_OK);
         UNIT_ASSERT(retriedLookup);
         UNIT_ASSERT_C(std::ranges::any_of(resolveParents, [&](const auto& parent) {
             return std::ranges::any_of(uploader->Spans, [&](const auto& span) {
@@ -2083,6 +2083,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             const auto lockResults = runtime.AddObserver<NEvents::TDataEvents::TEvLockRowsResult>(
                 [&](NEvents::TDataEvents::TEvLockRowsResult::TPtr& ev) {
                     if (!retriedLock && runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_BUFFER_LOCK_ACTOR") {
+                        UNIT_ASSERT(ev->TraceId.IsSameTrace(queryParent));
                         ev->Get()->Record.SetStatus(NKikimrDataEvents::TEvLockRowsResult::STATUS_WRONG_SHARD_STATE);
                         retriedLock = true;
                     }
@@ -2092,16 +2093,64 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_read_committed_read_write();
             ExecRequest(runtime, sender, std::move(request));
             UNIT_ASSERT_C(locks > 0, sql);
+            if (sql.StartsWith("UPDATE")) {
+                // UPDATE locks the selected keys in StreamLookup before writing through the buffer.
+                UNIT_ASSERT_C(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+                    if (span.name() != "Datashard.LockRows") {
+                        return false;
+                    }
+                    const auto* parent = FindParent(*uploader, span);
+                    return parent && parent->name() == "Lookup rows";
+                }), uploader->PrintTraces());
+            }
             if (sql.StartsWith("UPSERT")) {
                 UNIT_ASSERT(retriedLock);
                 const auto* lock = FindSpan(*uploader, "Lock rows");
                 UNIT_ASSERT_C(lock, uploader->PrintTraces());
+                AssertStatus(*uploader, "Lock rows", NTraceProto::Status::STATUS_CODE_OK);
+                AssertStatus(*uploader, "Datashard.LockRows", NTraceProto::Status::STATUS_CODE_OK);
+                const auto* shardLock = FindSpan(*uploader, "Datashard.LockRows");
+                UNIT_ASSERT_C(FindParent(*uploader, *shardLock) == lock, uploader->PrintTraces());
+                UNIT_ASSERT_C(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+                    return span.name() == "Tablet.Transaction" && span.trace_id() == shardLock->trace_id()
+                        && span.parent_span_id() == shardLock->span_id();
+                }), uploader->PrintTraces());
+                UNIT_ASSERT_VALUES_EQUAL(std::ranges::count_if(uploader->Spans, [](const auto& span) {
+                    return span.name() == "Lock rows";
+                }), 1);
                 UNIT_ASSERT(std::ranges::any_of(resolveParents, [&](const auto& parent) {
                     return TString(static_cast<const char*>(parent.GetTraceIdPtr()), parent.GetTraceIdSize()) == lock->trace_id()
                         && TString(static_cast<const char*>(parent.GetSpanIdPtr()), parent.GetSpanIdSize()) == lock->span_id();
                 }));
             }
         }
+    }
+
+    Y_UNIT_TEST(BufferLockAndLookupTraceIntervals) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        config.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        auto [runtime, server, sender] = CreateServer(1, config);
+        ExecSQL(runtime, sender, R"(
+            CREATE TABLE `/Root/T` (k Uint32, v Uint32, p Uint32, PRIMARY KEY (k));
+        )", 0, Ydb::StatusIds::SUCCESS, {}, 0, NKikimrKqp::QUERY_TYPE_SQL_DDL);
+        ExecSQL(runtime, sender, "UPSERT INTO `/Root/T` (k, v, p) VALUES (1u, 10u, 42u);", 0);
+        auto* uploader = RegisterUploader(runtime);
+
+        // Read Committed locks the key before looking up the omitted RETURNING column.
+        auto request = MakeSQLRequest("UPSERT INTO `/Root/T` (k, v) VALUES (1u, 20u) RETURNING p;");
+        request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+        request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_read_committed_read_write();
+        ExecRequest(runtime, sender, std::move(request));
+
+        const auto* lock = FindSpan(*uploader, "Lock rows");
+        const auto* lookup = FindSpan(*uploader, "Check rows");
+        const auto* write = FindSpan(*uploader, "Datashard.WriteTransaction");
+        UNIT_ASSERT_C(lock && lookup && write, uploader->PrintTraces());
+        AssertDescendant(*uploader, "Lock rows", "Buffer lock actor");
+        AssertDescendant(*uploader, "Check rows", "Buffer lookup actor");
+        UNIT_ASSERT_C(lock->end_time_unix_nano() <= lookup->start_time_unix_nano(), uploader->PrintTraces());
+        UNIT_ASSERT_C(lookup->end_time_unix_nano() <= write->start_time_unix_nano(), uploader->PrintTraces());
     }
 
     Y_UNIT_TEST(SnapshotTraceEndsWithCancelledQuery) {

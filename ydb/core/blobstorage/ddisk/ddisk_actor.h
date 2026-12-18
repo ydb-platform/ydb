@@ -1502,7 +1502,7 @@ namespace NKikimr::NDDisk {
         struct TPersistentBufferRemoval {
             enum class EStage { Drain, Close, Wait, Remove };
             EStage Stage = EStage::Drain;
-            TInstant Deadline;
+            TMonotonic Deadline;
             TAutoPtr<IEventHandle> Request;
         };
         std::map<TPersistentBufferTabletKey, TPersistentBufferRemoval> PersistentBufferRemovals;

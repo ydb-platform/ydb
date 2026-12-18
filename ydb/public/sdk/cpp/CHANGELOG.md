@@ -10,6 +10,8 @@
 
 * Added `TListEndpointsResult::GetSelfLocation()` to expose the location of the node that handled discovery.
 
+* Added draft `TRunningState::GetIssues()`: warnings of a running replication, such as degraded schema sync.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 * The C++ SDK now reports `SkipChecksumValidation` in the S3 import response metadata when the server returns the setting as `true`. `SkipChecksumValidation(true)` also skips table checksum validation for S3 and filesystem imports.

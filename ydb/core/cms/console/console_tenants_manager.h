@@ -3,7 +3,6 @@
 #include "defs.h"
 
 #include "console.h"
-#include "console_database_read_only.h"
 #include "console__scheme.h"
 #include "tx_processor.h"
 
@@ -28,6 +27,8 @@
 
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/generic/set.h>
+
 namespace NKikimr::NConsole {
 
 using NTabletFlatExecutor::TTabletExecutedFlat;
@@ -43,8 +44,6 @@ class TConsole;
 
 class TTenantsManager : public TActorBootstrapped<TTenantsManager> {
 private:
-    friend class TDatabaseReadOnlyOperations;
-
     using TBase = TActorBootstrapped<TTenantsManager>;
 
 public:
@@ -469,7 +468,6 @@ public:
         enum EAction {
             CREATE = 1,
             REMOVE,
-            SET_DATA_READ_ONLY,
         };
 
         TTenant(const TString &path,
@@ -486,7 +484,6 @@ public:
         bool IsCreating() const;
         bool IsRemoving() const;
         bool IsRunning() const;
-        ui64 DataReadOnlyEpoch = 0;
         bool HasPoolsToCreate() const;
         bool HasPoolsToDelete() const;
         bool HasSubDomainKey() const;
@@ -748,9 +745,6 @@ public:
 
 public:
     class TTxAlterTenant;
-    class TTxSetTenantDataReadOnly;
-    ITransaction* CreateTxSetTenantDataReadOnly(TEvConsole::TEvAlterTenantRequest::TPtr& ev);
-    void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     class TTxCreateTenant;
     class TTxRemoveComputationalUnits;
     class TTxRemoveTenant;
@@ -855,8 +849,7 @@ public:
     void CreateTenantSubDomain(TTenant::TPtr tenant, const TActorContext &ctx);
     void DeleteTenantSubDomain(TTenant::TPtr tenant, const TActorContext &ctx);
     void ProcessTenantActions(TTenant::TPtr tenant, const TActorContext &ctx);
-    TTenant::TPtr FillOperationStatus(const TString &id, const TString &token,
-                                      Ydb::Operations::Operation &operation, const TActorContext &ctx);
+    TTenant::TPtr FillOperationStatus(const TString &id, Ydb::Operations::Operation &operation);
     void SendTenantNotifications(TTenant::TPtr tenant, TTenant::EAction action,
                                  Ydb::StatusIds::StatusCode code, const TActorContext &ctx);
     void DumpStateHTML(IOutputStream &os);
@@ -1003,7 +996,6 @@ public:
         TRACE_EVENT(NKikimrServices::CMS_TENANTS);
         switch (ev->GetTypeRewrite()) {
             HFuncTraced(TEvConsole::TEvAlterTenantRequest, Handle);
-            HFuncTraced(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
             HFuncTraced(TEvConsole::TEvCreateTenantRequest, Handle);
             HFuncTraced(TEvConsole::TEvDescribeTenantOptionsRequest, Handle);
             HFuncTraced(TEvConsole::TEvGetOperationRequest, Handle);
@@ -1043,7 +1035,6 @@ public:
                     NKikimrConfig::TFeatureFlags featureFlags)
         : Self(self)
         , Domain(domain)
-        , ReadOnlyOperations(*this)
         , Counters(counters)
         , FeatureFlags(std::move(featureFlags))
     {
@@ -1076,7 +1067,6 @@ private:
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;
-    TDatabaseReadOnlyOperations ReadOnlyOperations;
     TTenantsConfig Config;
     TTxProcessor::TPtr TxProcessor;
     TQueue<THolder<ITransaction>> DelayedTxs;

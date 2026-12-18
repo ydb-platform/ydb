@@ -298,7 +298,10 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
 
 bool TTiersManagerInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     NIceDb::TNiceDb db(txc.DB);
-    return Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme());
+    return (int)Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDelete>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDeleteWT>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsDraft>(db, txc.DB.GetScheme());
 }
 
 }   // namespace NKikimr::NColumnShard::NLoading

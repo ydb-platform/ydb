@@ -13,6 +13,7 @@
 #include <ydb/core/tx/tx_processing.h>
 
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
@@ -796,7 +797,7 @@ Y_UNIT_TEST(KafkaBatchReadWithoutBatchSupportIsCut) {
 
     TPQCmdReadSettings readSettings{"", 0, 0, static_cast<ui32>(values.size()), 16_MB, static_cast<ui32>(values.size()), false, {0, 1, 2}, 0, 0, "user1"};
 
-    for (const THashSet<i32>& supportedCodecs : {THashSet<i32>{}, THashSet<i32>{MIN_BATCH_CODEC_ID + 1}}) {
+    for (const THashSet<i32>& supportedCodecs : {THashSet<i32>{}, THashSet<i32>{NYdb::NTopic::MinBatchCodecId + 1}}) {
         readSettings.SupportedBatchCodecs = supportedCodecs;
         const auto readResult = CmdReadAndGetResult(readSettings, tc);
         UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), values.size());

@@ -6,6 +6,7 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -879,7 +880,7 @@ void TReadSessionActor<Protocol>::Handle(typename TEvReadInit::TPtr& ev, const T
         ReadOnlyLocal = true;
         DirectRead = init.direct_read();
         for (const auto codec : init.client_codecs().codecs()) {
-            if (codec >= NPQ::MIN_BATCH_CODEC_ID && codec <= NPQ::MAX_BATCH_CODEC_ID) {
+            if (NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(codec))) {
                 SupportedBatchCodecs.insert(codec);
             }
         }

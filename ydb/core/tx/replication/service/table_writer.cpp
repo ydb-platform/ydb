@@ -17,12 +17,17 @@ public:
     }
 
     TChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) override {
-        return TChangeRecordBuilder()
+        auto record = TChangeRecordBuilder()
             .WithSourceId(source)
             .WithOrder(id)
             .WithBody(std::move(body))
             .WithSchema(Schema)
             .Build();
+        // Newer sources can publish checksums to the same feed as row changes.
+        if (record->IsChecksumControl()) {
+            return nullptr;
+        }
+        return record;
     }
 };
 

@@ -18,6 +18,7 @@ class IChangeRecordParser {
 public:
     virtual ~IChangeRecordParser() = default;
     virtual void SetSchema(TLightweightSchema::TCPtr schema) = 0;
+    // Return nullptr to consume a control record without applying a row change.
     virtual NChangeExchange::IChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) = 0;
 };
 

@@ -1129,7 +1129,7 @@ bool TPartitionConfigMerger::ApplyChanges(
     NKikimrSchemeOp::TPartitionConfig &result,
     const NKikimrSchemeOp::TPartitionConfig &src, const NKikimrSchemeOp::TPartitionConfig &changes,
     const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-    const TAppData *appData, const bool isServerlessDomain, TString &errDescr)
+    const TAppData *appData, const bool isServerlessDomain, TString &errDescr, bool allowDisabledKeyWithPrefixes)
 {
     result.CopyFrom(src); // inherit all data from src
 
@@ -1292,7 +1292,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutablePipelineConfig()->CopyFrom(changes.GetPipelineConfig());
     }
 
-    if (changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
+    // A fresh table can declare physical prefixes independently of the full-key filter.
+    if (!allowDisabledKeyWithPrefixes && changes.HasEnableFilterByKey() && !changes.GetEnableFilterByKey() &&
         changes.ByKeyFilterPrefixesSize() > 0) {
         errDescr = "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation";
         return false;
@@ -1311,7 +1312,7 @@ bool TPartitionConfigMerger::ApplyChanges(
         TMap<ui32, double> prefixMap;
         for (const auto& p : result.GetByKeyFilterPrefixes()) {
             if (p.GetPrefixLength() > 0) {
-                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
+                const double fpp = NTable::GetBloomFilterFpp(p);
                 if (fpp <= 0.0 || fpp >= 1.0) {
                     errDescr = TStringBuilder() << "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)";
                     return false;
@@ -1321,8 +1322,8 @@ bool TPartitionConfigMerger::ApplyChanges(
         }
         for (const auto& p : changes.GetByKeyFilterPrefixes()) {
             if (p.GetPrefixLength() > 0) {
-                double fpp = p.HasFalsePositiveProbability() ? p.GetFalsePositiveProbability() : NTable::DefaultBloomFilterFpp;
-                if (fpp <= 0.0 || fpp >= 1.0) {
+                const double fpp = NTable::GetBloomFilterFpp(p);
+                if (!NTable::IsValidBloomFilterFpp(fpp)) {
                     errDescr = TStringBuilder() << "Bloom filter FalsePositiveProbability " << fpp << " out of range (0, 1)";
                     return false;
                 }

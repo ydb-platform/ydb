@@ -113,7 +113,6 @@ ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
-ydb/public/sdk/cpp/tests/integration/bulk_upsert BulkUpsert.RetryOverheadOnHappyPath
 ydb/public/sdk/cpp/tests/integration/topic TxUsageTable.WriteToTopic_Invalid_Session
 ydb/public/sdk/cpp/tests/integration/topic/with_direct_read TxUsageTable.DirectRead_WriteToTopic_Invalid_Session
 ydb/services/datastreams/ut DataStreams.TestReservedResourcesMetering

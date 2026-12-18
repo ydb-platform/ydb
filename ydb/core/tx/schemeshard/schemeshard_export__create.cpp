@@ -665,21 +665,6 @@ private:
         }
     }
 
-    bool RequiresSavedBackupTxId(TExportInfo& exportInfo, ui32 itemIdx) {
-        if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
-            return true;
-        }
-        return DispatchByExportKind([&]<typename TSettings>() {
-            if constexpr (requires(const TSettings& settings) { settings.has_encryption_settings(); }) {
-                TSettings settings;
-                return !settings.ParseFromString(exportInfo.Settings)
-                    || !settings.compression().empty()
-                    || settings.has_encryption_settings();
-            }
-            return false;
-        }, exportInfo);
-    }
-
     bool FillExportMetadata(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
         return DispatchByExportKind([&]<typename TSettings>() {
             return FillExportMetadata<TSettings>(exportInfo, metadataBudget, issues);
@@ -1465,7 +1450,8 @@ private:
                 break;
             }
             exportInfo->State = EState::Cancelled;
-            // will be switched back to Cancellation if there is any active backup tx
+            // Only a backup saved with this item belongs to the export. Cleanup
+            // will wait for any other backup holding the table.
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
                 auto& item = exportInfo->Items.at(itemIdx);
 
@@ -1474,15 +1460,7 @@ private:
                 }
 
                 if (!CancelTransferring(*exportInfo, itemIdx)) {
-                    const TTxId txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-
-                    if (txId == InvalidTxId) {
-                        item.State = EState::Cancelled;
-                    } else {
-                        item.WaitTxId = txId;
-                        CancelTransferring(*exportInfo, itemIdx);
-                    }
-
+                    item.State = EState::Cancelled;
                     Self->PersistExportItemState(db, *exportInfo, itemIdx);
                 }
             }
@@ -1659,6 +1637,11 @@ private:
         TExportInfo::TPtr exportInfo = Self->Exports.at(id);
         NIceDb::TNiceDb db(txc.DB);
 
+        // Cleanup subscribes only to Backup completion. Ignore delayed proposal replies.
+        if (itemIdx < exportInfo->Items.size() && exportInfo->Items[itemIdx].SubState == ESubState::WaitingForBackup) {
+            return;
+        }
+
         if (record.GetStatus() != NKikimrScheme::StatusAccepted) {
             Self->TxIdToExport.erase(txId);
             txId = InvalidTxId;
@@ -1669,9 +1652,10 @@ private:
             const bool isNotExist = status == NKikimrScheme::StatusPathDoesNotExist;
 
             switch (exportInfo->State) {
+            case EState::Transferring:
             case EState::Cancellation:
                 if (itemIdx < exportInfo->Items.size()) {
-                    // A different backup may be holding the table. Only cancel our proposal.
+                    // A different backup may be holding the table. Only follow our proposal.
                     const TTxId proposedTxId(record.GetTxId());
                     if (isMultipleMods && GetActiveBackupTxId(*exportInfo, itemIdx) == proposedTxId) {
                         txId = proposedTxId;
@@ -1686,17 +1670,6 @@ private:
                         txId = TTxId(record.GetPathCreateTxId());
                     } else {
                         txId = GetActiveCopyingTxId(*exportInfo);
-                    }
-                }
-                break;
-
-            case EState::Transferring:
-                if (isMultipleMods) {
-                    txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-                    if (RequiresSavedBackupTxId(*exportInfo, itemIdx)
-                        && txId != exportInfo->Items.at(itemIdx).WaitTxId)
-                    {
-                        txId = InvalidTxId;
                     }
                 }
                 break;

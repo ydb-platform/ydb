@@ -242,6 +242,13 @@ THttpExecutor::TResponse THttpExecutor::ExecuteRequestAsync(
         onStartWaiting();
     }
 
+    if (IsInterrupted()) {
+        Cerr << "<INTERRUPTED>" << Endl;
+        TResponse response;
+        response.Interrupted = true;
+        return response;
+    }
+
     if (!HttpClient) {
         HttpClient = CreateHttpClient(*Context, Timeout);
     }

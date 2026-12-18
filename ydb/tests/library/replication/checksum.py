@@ -20,8 +20,9 @@ TRANSIENT_ERRORS = (ydb.Unavailable, ydb.Overloaded, ydb.Timeout, ydb.Connection
                     ydb.ConnectionFailure, ydb.DeadlineExceed)
 
 
-def wait_for(description, observe, ready=None, *, allow_missing=False):
-    deadline = time.monotonic() + TIMEOUT
+def wait_for(description, observe, ready=None, *, allow_missing=False, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + TIMEOUT
     last = None
     while time.monotonic() < deadline:
         try:
@@ -32,7 +33,7 @@ def wait_for(description, observe, ready=None, *, allow_missing=False):
             if not allow_missing:
                 raise
             last = error
-        except TRANSIENT_ERRORS as error:
+        except (*TRANSIENT_ERRORS, ydb.issues.SessionPoolEmpty) as error:
             last = error
         time.sleep(0.2)
     raise AssertionError(f"Timed out waiting for {description}, last observation: {last}")
@@ -71,22 +72,21 @@ class Checksum:
     hash: str
 
 
-def checksum(pool, path, algorithm="CityHash64", feed=None):
-    options = f"ALGORITHM = '{algorithm}'"
-    if feed is not None:
-        options += f", PUBLISH_TO_CHANGEFEEDS = ('{feed}')"
-    # Local checksums are read-only. Retrying publication could create another checkpoint.
-    result, = pool.execute_with_retries(
-        f"CHECKSUM TABLE `{path}` WITH ({options})",
-        retry_settings=ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=10) if feed is not None else None,
-        settings=ydb.BaseRequestSettings().with_timeout(TIMEOUT),
-    )
+def _parse_checksum(result, algorithm):
     row, = result.rows
     digest = row["hash"].decode("ascii")
     if (row["version"] != 1 or row["algorithm"] != algorithm
             or not re.fullmatch(f"[0-9A-F]{{{HASH_LENGTHS[algorithm]}}}", digest)):
         raise AssertionError(f"Invalid {algorithm} checksum: {row}")
     return Checksum(algorithm, row["count"], digest)
+
+
+def checksum(pool, path, algorithm="CityHash64"):
+    result, = pool.execute_with_retries(
+        f"CHECKSUM TABLE `{path}` WITH (ALGORITHM = '{algorithm}')",
+        settings=ydb.BaseRequestSettings().with_timeout(TIMEOUT),
+    )
+    return _parse_checksum(result, algorithm)
 
 
 def source_snapshot(result):
@@ -128,19 +128,25 @@ class ReplicationTarget:
                                    for feed in table.changefeeds))
         wait_for(self.destination, lambda: describe_table(self.driver, self.destination), bool, allow_missing=True)
 
-    def status(self):
-        desc = wait_for(self.replication, self.describe)
+    def status(self, *, deadline=None):
+        desc = wait_for(self.replication, self.describe, deadline=deadline)
         item = self.item(desc)
         if item is None or item.source_changefeed_name != self.feed:
             raise AssertionError(f"Replication target changed for {self.source}: {desc}")
         return item.checksum_status
 
-    def publish_checksum(self, pool, algorithm):
+    def publish_checksum(self, session, algorithm, *, timeout=TIMEOUT):
         if not self.feed:
             raise RuntimeError("Wait for the replication changefeed before publishing")
-        return checksum(pool, self.source, algorithm, self.feed)
+        # Send once on an acquired session. Retrying the query could create a second checkpoint.
+        parts = session.execute(
+            f"CHECKSUM TABLE `{self.source}` WITH (ALGORITHM = '{algorithm}', PUBLISH_TO_CHANGEFEEDS = ('{self.feed}'))",
+            settings=ydb.BaseRequestSettings().with_timeout(timeout),
+        )
+        result, = ydb.convert.aggregate_result_sets_by_index(parts)
+        return _parse_checksum(result, algorithm)
 
-    def wait_attempt(self, previous):
+    def wait_attempt(self, previous, *, deadline=None):
         # A pending attempt can still show the last completed comparison.
         def finished(desc):
             item = self.item(desc)
@@ -158,11 +164,11 @@ class ReplicationTarget:
                     raise AssertionError(f"Stale comparison: {desc}")
             return True
 
-        desc = wait_for(f"new checksum for {self.source}", self.describe, finished)
+        desc = wait_for(f"new checksum for {self.source}", self.describe, finished, deadline=deadline)
         return self.item(desc).checksum_status
 
-    def wait_comparison(self, previous, algorithm, *, matches=True):
-        status = self.wait_attempt(previous)
+    def wait_comparison(self, previous, algorithm, *, matches=True, deadline=None):
+        status = self.wait_attempt(previous, deadline=deadline)
         if status.status != StatusIds.SUCCESS or status.issues:
             raise AssertionError(f"Checksum failed for {self.source}: {status}")
         result = status.last_results[0]
@@ -173,12 +179,14 @@ class ReplicationTarget:
             raise AssertionError(f"Unexpected {algorithm} comparison for {self.source}: {status}")
         return result
 
-    def wait_result(self, previous, published, *, matches=True):
-        result = self.wait_comparison(previous, published.algorithm, matches=matches)
+    def wait_result(self, previous, published, *, matches=True, deadline=None):
+        result = self.wait_comparison(previous, published.algorithm, matches=matches, deadline=deadline)
         if result.source.row_count != published.count or result.source.hash != published.hash:
             raise AssertionError(f"Unexpected source checksum for {self.source}, published {published}: {result}")
         return result
 
     def check(self, pool, algorithm="CityHash64", *, matches=True):
         previous = self.status()
-        return self.wait_result(previous, self.publish_checksum(pool, algorithm), matches=matches)
+        with pool.checkout(timeout=10) as session:
+            published = self.publish_checksum(session, algorithm)
+        return self.wait_result(previous, published, matches=matches)

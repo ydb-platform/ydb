@@ -19,6 +19,8 @@ from ydb.tests.stress.common.instrumented_pools import extended_retries_enabled
 logger = logging.getLogger(__name__)
 ROWS = 50_000
 WRITERS = 2
+# Leave room for an in-flight Describe RPC and session checkout within the 90s worker join.
+RACE_TIMEOUT = 75
 SCHEMA_ERRORS = {
     StatusIds.PRECONDITION_FAILED: (
         "Checksum table schema changed",
@@ -29,6 +31,13 @@ SCHEMA_ERRORS = {
     # A shard can reject the scan itself before the publisher revalidates the schema.
     StatusIds.ABORTED: ("Wrong schemaversion", "schema version changed at"),
 }
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Replication checksum deadline expired")
+    return seconds
 
 
 class Workload(WorkloadBase):
@@ -71,88 +80,102 @@ class Workload(WorkloadBase):
             self.src.query(f"{declarations} {statement}", False, parameters=params, operation_name="write")
             self.writes[worker] += 1
 
-    def publish_checksum(self, algorithm):
-        try:
-            return self.target.publish_checksum(self.src.session_pool, algorithm)
-        except TRANSIENT_ERRORS as error:
-            if not extended_retries_enabled():
-                raise
-            # A request interrupted by a fault may already have published a checkpoint.
-            # Never resubmit it. Only a fresh successful comparison can resolve the ambiguity.
-            logger.warning("Lost %s publication response, checking replication status: %s", algorithm, error)
-            return None
+    def publish_checksum(self, algorithm, deadline):
+        retry = extended_retries_enabled()
+        with ExitStack() as stack:
+            def checkout():
+                return stack.enter_context(self.src.session_pool.checkout(timeout=min(5, remaining(deadline))))
 
-    def check_result(self, start, previous, algorithm, published):
+            session = wait_for("checksum session", checkout, deadline=deadline) if retry else checkout()
+            try:
+                return self.target.publish_checksum(session, algorithm, timeout=remaining(deadline))
+            except TRANSIENT_ERRORS as error:
+                if not retry:
+                    raise
+                # Once the RPC starts, only a new comparison can resolve a lost reply.
+                logger.warning("Lost %s publication response, checking replication status: %s", algorithm, error)
+                return None
+
+    def check_result(self, start, previous, algorithm, published, deadline):
         if published is None:
-            result = self.target.wait_comparison(previous, algorithm)
+            result = self.target.wait_comparison(previous, algorithm, deadline=deadline)
         else:
-            result = self.target.wait_result(previous, published)
+            result = self.target.wait_result(previous, published, deadline=deadline)
         self.check_seconds += time.monotonic() - start
         self.matches += 1
         return result
 
-    def stable_check(self):
+    def stable_check(self, *, deadline=None):
         start = time.monotonic()
+        if deadline is None:
+            deadline = start + TIMEOUT
         self.attempts += 1
-        previous = self.target.status()
+        previous = self.target.status(deadline=deadline)
         algorithm = next(self.algorithms)
-        return self.check_result(start, previous, algorithm, self.publish_checksum(algorithm))
+        published = self.publish_checksum(algorithm, deadline)
+        return self.check_result(start, previous, algorithm, published, deadline)
 
     def race(self, executor, add):
-        previous = self.target.status()
         start = time.monotonic()
+        deadline = start + RACE_TIMEOUT
+        previous = self.target.status(deadline=deadline)
         self.attempts += 1
         algorithm = next(self.algorithms)
-        future = executor.submit(self.publish_checksum, algorithm)
+        future = executor.submit(self.publish_checksum, algorithm, deadline)
         # Wait until the checkpoint has crossed CDC. The scan can finish before we see
         # the pending state, in which case the comparison still has to match.
         poll_interval = 0.01
         while True:
-            status = self.target.status()
+            status = self.target.status(deadline=deadline)
             if status != previous:
                 self.pending += int(status.status == StatusIds.STATUS_CODE_UNSPECIFIED)
                 break
             if future.done():
                 future.result()
-            remaining = start + TIMEOUT - time.monotonic()
-            if remaining <= 0:
-                raise AssertionError(f"Checkpoint did not arrive: {self.target.describe()}")
-            time.sleep(min(poll_interval, remaining))
+            time.sleep(min(poll_interval, remaining(deadline)))
             poll_interval = min(poll_interval * 2, 1.0)
 
         alter = "ADD COLUMN extra Uint64" if add else "DROP COLUMN extra"
-        self.src.query(f"ALTER TABLE `{self.target.source}` {alter}", True, operation_name="alter")
+        self.race_query(f"ALTER TABLE `{self.target.source}` {alter}", deadline)
         self.alters += 1
         try:
-            published = future.result()
+            published = future.result(timeout=remaining(deadline))
         except (ydb.PreconditionFailed, ydb.Aborted) as error:
             # The shard diagnostic can be nested. Replication only keeps top-level messages.
             reason = next((issue.message for issue in error.issues
                            if any(text in str(issue) for text in SCHEMA_ERRORS[error.status])), None)
             if not reason:
                 raise
-            failed = self.target.wait_attempt(previous)
+            failed = self.target.wait_attempt(previous, deadline=deadline)
             if (failed.status != error.status or reason not in [issue.message for issue in failed.issues]
                     or failed.last_results != previous.last_results):
                 raise AssertionError(f"Unexpected result after {alter}: {failed}") from error
             self.conflicts += 1
         else:
-            self.check_result(start, previous, algorithm, published)
+            self.check_result(start, previous, algorithm, published, deadline)
 
         if add:
-            self.src.query(f"UPSERT INTO `{self.target.source}` (id, extra) VALUES (0, {self.alters})", False)
+            self.race_query(f"UPSERT INTO `{self.target.source}` (id, extra) VALUES (0, {self.alters})", deadline)
         wait_for(f"destination {alter}", lambda: describe_table(self.dst.driver, self.target.destination),
-                 lambda table: any(c.name == "extra" for c in table.columns) == add)
-        self.stable_check()
+                 lambda table: any(c.name == "extra" for c in table.columns) == add, deadline=deadline)
+        self.stable_check(deadline=deadline)
+
+    def race_query(self, query, deadline):
+        # Recompute the request timeout on each SDK retry.
+        def execute(session):
+            list(session.execute(query, settings=ydb.BaseRequestSettings().with_timeout(remaining(deadline))))
+
+        self.src.session_pool.retry_operation_sync(execute)
 
     def check_loop(self):
         # A previous process may have stopped between ADD and DROP during fault injection.
-        source = wait_for(self.target.source, lambda: describe_table(self.src.driver, self.target.source))
-        add_first = not any(c.name == "extra" for c in source.columns)
+        source = wait_for(self.target.source, lambda: describe_table(self.src.driver, self.target.source),
+                          deadline=time.monotonic() + RACE_TIMEOUT)
+        add = not any(c.name == "extra" for c in source.columns)
         with ThreadPoolExecutor(max_workers=1) as executor:
             while not self.is_stop_requested():
-                self.race(executor, add=add_first)
-                self.race(executor, add=not add_first)
+                self.race(executor, add=add)
+                add = not add
 
     def drop_replication(self):
         self.dst.query(f"DROP ASYNC REPLICATION `{self.target.replication}` CASCADE", True)
@@ -209,8 +232,13 @@ class Workload(WorkloadBase):
                     self.src.drop_table(self.target.source)
                     return
 
-            run_thread_workloads([self], self.stop, duration)
-            if not all(self.writes) or self.alters < 2 or not self.pending:
+            try:
+                run_thread_workloads([self], self.stop, duration)
+            finally:
+                if self.is_alive():
+                    # The runner timed out. Never drop tables under a live worker.
+                    cleanup.pop_all()
+            if not all(self.writes) or self.alters < 2:
                 raise AssertionError(f"Insufficient progress: {self.get_stat()}")
             # The runner records the run exit code but only logs failures of post-Nemesis commands.
             self.verify()

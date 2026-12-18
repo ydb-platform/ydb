@@ -1,13 +1,16 @@
 import os
+import threading
+import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yatest.common
 import ydb
 
-from ydb.tests.library.replication.checksum import FEATURE_FLAGS
+from ydb.tests.library.replication.checksum import FEATURE_FLAGS, StatusIds
 from ydb.tests.library.stress.fixtures import StressFixture
+from ydb.tests.stress.replication_checksum import workload as workload_module
 from ydb.tests.stress.replication_checksum.workload import Workload
 
 
@@ -46,8 +49,15 @@ class TestReplicationChecksumWorkload(StressFixture):
             workload.target.wait_ready(self.driver)
             publish_checksum = workload.target.publish_checksum
 
-            def lose_response(*args):
-                publish_checksum(*args)
+            with (
+                patch.object(pool, "acquire", side_effect=[ydb.ConnectionLost("No connection"), pool.acquire(5)]),
+                patch.object(workload.target, "publish_checksum", wraps=publish_checksum) as request,
+            ):
+                assert workload.stable_check().matches
+                request.assert_called_once()
+
+            def lose_response(*args, **kwargs):
+                publish_checksum(*args, **kwargs)
                 raise ydb.ConnectionLost("Response lost after publication")
 
             with patch.object(workload.target, "publish_checksum", side_effect=lose_response) as request:
@@ -62,3 +72,53 @@ class TestReplicationChecksumWorkload(StressFixture):
         phase("clean")
         entries = self.driver.scheme_client.list_directory(self.database).children
         assert not any(entry.name.startswith(path) for entry in entries)
+
+
+@pytest.fixture
+def workload():
+    return Workload(Mock(database="/Source"), Mock(database="/Destination"), "localhost:2135", "test")
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_stop_after_race(workload, monkeypatch, pending):
+    # Hold a publication open until ALTER, or let every check complete between polls.
+    published = threading.Event()
+    altered = threading.Event()
+    previous = SimpleNamespace(status=StatusIds.SUCCESS)
+    observed = SimpleNamespace(status=StatusIds.STATUS_CODE_UNSPECIFIED if pending else StatusIds.SUCCESS, new=True)
+    workload.target.status = lambda **kwargs: observed if published.is_set() else previous
+    workload.target.wait_result = Mock()
+    workload.prepare = Mock()
+    workload.verify = Mock()
+    workload.writes = [1, 1]
+
+    def publish_checksum(algorithm, deadline):
+        assert 0 < deadline - time.monotonic() < 90
+        published.set()
+        if pending:
+            assert altered.wait(5)
+        return Mock()
+
+    def execute(query, deadline):
+        if "ALTER TABLE" in query:
+            altered.set()
+            if workload.alters == 2:
+                workload.stop.set()
+
+    def stable_check(*, deadline):
+        published.clear()
+        altered.clear()
+
+    def describe_table(driver, path):
+        columns = [SimpleNamespace(name="extra")] if workload.alters % 2 else []
+        return SimpleNamespace(columns=columns)
+
+    workload.stable_check = Mock(side_effect=stable_check)
+    workload.publish_checksum = publish_checksum
+    workload.race_query = execute
+    monkeypatch.setattr(workload_module, "describe_table", describe_table)
+    monkeypatch.setattr(workload_module, "run_thread_workloads", lambda *_: workload.check_loop())
+    workload.run(1)
+    assert workload.alters == workload.stable_check.call_count == 3
+    assert workload.pending == (3 if pending else 0)
+    workload.verify.assert_called_once()

@@ -19,6 +19,9 @@ struct TJsonParserConfig {
     ui64 BufferCellCount = 1000000;   // Target cells per batch; all rows of a message are delivered together.
     bool SkipErrors = false;
     bool StructuredParsing = true;
+    // Internal comparison switch; not exposed as a query or service setting.
+    bool UseSharedProjections = true;
+    bool UseMixedProjections = true;   // Benchmark comparison with Struct/List-only plans.
     std::shared_ptr<NYql::NDq::IMemoryQuotaManager> MemoryQuotaManager;
 };
 

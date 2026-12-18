@@ -108,7 +108,7 @@ void TReaderBufferMetrics::Receive(const TInfo& info, TClock::time_point receive
         const auto& batches = info.GetServerMessage().batches();
         try {
             for (int batch = 0; batch < batches.size(); ++batch) {
-                if (batches[batch].codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
+                if (batches[batch].codec() == Ydb::Topic::CODEC_BATCH_KAFKA) {
                     for (int message = 0; message < batches[batch].message_data_size(); ++message) {
                         kafkaBatches.push_back(info.GetMessageMeta(
                             static_cast<std::size_t>(batch), static_cast<std::size_t>(message)).Get());

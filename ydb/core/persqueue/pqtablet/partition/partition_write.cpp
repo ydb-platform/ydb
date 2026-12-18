@@ -25,6 +25,7 @@
 #include <library/cpp/time_provider/time_provider.h>
 
 #include <util/folder/path.h>
+#include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 #include <util/system/byteorder.h>
 #include <ydb/library/actors/core/log.h>
@@ -1349,12 +1350,27 @@ void TPartition::TryCorrectStartOffset(TMaybe<ui64> offset)
 }
 
 void TPartition::SendInfoToAutopartitioningManager(const TWriteMsg& p) {
-    if (!p.Msg.PartitionKeys.empty()) {
-        for (const auto& [partitionKey, size] : p.Msg.PartitionKeys) {
-            AutopartitioningManager->OnWrite(p.Msg.SourceId, size, 1, partitionKey);
-        }
-    } else {
-        AutopartitioningManager->OnWrite(p.Msg.SourceId, p.Msg.Data.size(), 1, p.Msg.ChoosePartitionKey);
+    const auto& msg = p.Msg;
+    const bool isBatch = msg.IsBatch || msg.LogicalMessageCount > 1;
+    // Account for the entire batch on its first part.
+    if (isBatch && msg.PartNo > 0) {
+        return;
+    }
+
+    const ui64 totalSize = isBatch && msg.TotalParts > 1 ? msg.TotalSize : msg.Data.size();
+    const ui64 messageCount = msg.LogicalMessageCount;
+    if (msg.PartitionKeys.empty()) {
+        AutopartitioningManager->OnWrite(msg.SourceId, totalSize, messageCount, msg.ChoosePartitionKey);
+        return;
+    }
+
+    const ui64 keyCount = msg.PartitionKeys.size();
+    const bool hasKeySizes = AnyOf(msg.PartitionKeys, [](const auto& key) { return key.second != 0; });
+    for (ui64 i = 0; i < keyCount; ++i) {
+        const auto& [partitionKey, size] = msg.PartitionKeys[i];
+        const ui64 keySize = hasKeySizes ? size : totalSize / keyCount + (i < totalSize % keyCount);
+        const ui64 keyMessageCount = messageCount / keyCount + (i < messageCount % keyCount);
+        AutopartitioningManager->OnWrite(msg.SourceId, keySize, keyMessageCount, partitionKey);
     }
 }
 

@@ -72,7 +72,7 @@ void TDeferredCommit::Commit() {
 
 void TDeferredCommit::TImpl::Add(const TReadSessionEvent::TDataReceivedEvent::TMessage& message) {
     Y_ASSERT(message.GetPartitionSession());
-    Add(message.GetPartitionSession(), message.GetOffset());
+    Add(message.GetPartitionSession(), message.GetCommitOffset(), message.GetOffset() + message.GetLogicalMessageCount());
 }
 
 void TDeferredCommit::TImpl::Add(const TPartitionSession::TPtr& partitionStream, TDisjointIntervalTree<ui64>& offsetSet, ui64 startOffset, ui64 endOffset) {

@@ -1259,7 +1259,7 @@ void CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(const std::s
     const auto decompression = CreateSyncManagedExecutor();
     TMockedTopicReader reader({}, [&](TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
     reader.StartPartition(1, "TestTopic", 0);
-    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, batch}, {Ydb::Topic::CODEC_RAW, records, "message"}}));
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_BATCH_KAFKA, 0, batch}, {Ydb::Topic::CODEC_RAW, records, "message"}}));
     UNIT_ASSERT(WaitBuffered(reader, records + 1));
     decompression->RunAllTasks();
     UNIT_ASSERT(WaitBuffered(reader, 2));
@@ -1283,7 +1283,7 @@ void CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(bool rawFirst) {
         settings.EventHandlers_.MaxMessagesBytes(1);
     });
     reader.StartPartition(1, "TestTopic", 0);
-    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_BATCH_KAFKA, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
     UNIT_ASSERT(WaitBuffered(reader, 11));
     UNIT_ASSERT_VALUES_EQUAL(reader.Executor->GetFuncsCount(), 2u);
     const std::size_t first = rawFirst ? 1 : 0;
@@ -1752,7 +1752,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
         reader.StartPartition(1, "TestTopic", 0);
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_BATCH_KAFKA, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
         UNIT_ASSERT(WaitBuffered(reader, 11));
 
         // A byte budget of 1 takes the Kafka blob alone.
@@ -1801,7 +1801,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
         reader.StartPartition(1, "TestTopic", 0);
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(0)}, {Ydb::Topic::CODEC_RAW, 0, "message"}}));
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_BATCH_KAFKA, 0, KafkaBatch(0)}, {Ydb::Topic::CODEC_RAW, 0, "message"}}));
         UNIT_ASSERT(WaitBuffered(reader, 1));
         // A byte budget of 1 takes the Kafka blob alone. The age reads the oldest receipt at once, so a release of the
         // RAW message would show here without a pass.
@@ -1820,7 +1820,7 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         using namespace NTopic::NTests;
         TMockedTopicReader reader;
         reader.StartPartition(1, "TestTopic", 5);
-        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_KAFKA_BATCH, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
+        reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_BATCH_KAFKA, 0, KafkaBatch(10)}, {Ydb::Topic::CODEC_RAW, 10, "message"}}));
         UNIT_ASSERT(WaitBuffered(reader, 11));
         // A byte budget of 1 takes the Kafka blob alone, so the response stays alive with the RAW message.
         const auto event = reader.Events->GetEvent(false, 1);

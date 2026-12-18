@@ -732,7 +732,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
         SendStoredGeneratedBuildRequest(runtime, runtime.AllocateEdgeActor(), std::move(request));
         runtime.WaitFor("second upload buffer full while first request is held", [&] {
-            return uploads.size() == 1 && bufferBytes->Val() == 4 * rowBytes;
+            return uploads.size() == 1 && bufferBytes->Val() == static_cast<i64>(4 * rowBytes);
         }, TDuration::Seconds(30));
         UNIT_ASSERT(ackedKeys.empty());
         auto release = [&](ui32 firstKey, ui32 count) {

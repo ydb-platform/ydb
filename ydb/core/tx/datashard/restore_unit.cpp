@@ -82,6 +82,14 @@ protected:
         schemeOp->Error = std::move(result->Error);
         schemeOp->BytesProcessed = result->BytesWritten;
         schemeOp->RowsProcessed = result->RowsWritten;
+        if (result->Success && tx->GetSchemeTx().GetRestore().HasTableChecksumAlgorithm()) {
+            if (const auto* download = DataShard.FindS3Download(op->GetTxId()); download
+                && download->WrittenRows == result->RowsWritten
+                && download->DownloadState.HasDataDigest())
+            {
+                schemeOp->DataDigest.SetConfirmed(download->DownloadState.GetDataDigest());
+            }
+        }
 
         op->SetAsyncJobResult(nullptr);
         DataShard.CancelS3DirectWrite(op->GetTxId());

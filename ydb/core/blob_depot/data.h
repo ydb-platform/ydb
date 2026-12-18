@@ -432,6 +432,7 @@ namespace NKikimr::NBlobDepot {
             TKey End;
             TScanFlags Flags = {};
             ui64 MaxKeys = 0;
+            bool RequireValueChain = false;
             ui32 PrechargeRows = 0;
             ui64 PrechargeBytes = 0;
 #ifndef NDEBUG
@@ -526,6 +527,18 @@ namespace NKikimr::NBlobDepot {
         bool AccountValueChain(const TKey& key, const TValueChain& chain, ES3ReferenceAction action,
             TLocal&& accountLocal, std::vector<TS3ObjectKey>* unreferenced = nullptr);
         void UpdateS3Counters();
+
+        struct TReferenceUpdate {
+            std::vector<TLogoBlobID> BlobTrashCandidates;
+            std::vector<TS3ObjectKey> S3TrashCandidates;
+            bool HasS3References = false;
+        };
+
+        void RemoveValueChainReferences(const TKey& key, const TValueChain& chain, TReferenceUpdate& update);
+        void AccountNewValueChain(const TKey& key, const TValueChain& chain, bool discard, TReferenceUpdate& update);
+        void ProcessTrashCandidates(const TKey& key, TReferenceUpdate& update,
+            NTabletFlatExecutor::TTransactionContext& txc, void *cookie);
+
         THashMap<std::tuple<ui8, ui32>, TRecordsPerChannelGroup> RecordsPerChannelGroup;
         std::optional<TLogoBlobID> LastAssimilatedBlobId;
         THashSet<std::tuple<ui8, ui32>> AlreadyCutHistory;
@@ -688,6 +701,9 @@ namespace NKikimr::NBlobDepot {
 #ifndef NDEBUG
                 Y_ABORT_UNLESS(range.KeysInRange.insert(key).second); // ensure that the generated key is unique
 #endif
+                if (range.RequireValueChain && value.ValueChain.empty()) {
+                    return true;
+                }
                 if (!callback(key, value) || !--range.MaxKeys) {
                     return false; // scan aborted by user or finished scanning the required range
                 } else {
@@ -882,7 +898,7 @@ namespace NKikimr::NBlobDepot {
         template<typename TRecord>
         bool LoadMissingKeys(const TRecord& record, NTabletFlatExecutor::TTransactionContext& txc);
 
-        std::optional<TString> CheckKeyAgainstBarrier(const TKey& key);
+        std::optional<TString> CheckKeyAgainstBarrier(const TKey& key, bool issueKeep = false);
 
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////

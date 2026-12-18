@@ -67,7 +67,7 @@ class TRuntimeTypeSaver: public TSaver<TRuntimeTypeSaver<TSaver>> {
 
 public:
     explicit TRuntimeTypeSaver(typename TBase::TConsumer& consumer)
-        : TBase(consumer, /*extendedForm=*/false)
+        : TBase(consumer, /*extendedForm=*/false, {})
     {
     }
 

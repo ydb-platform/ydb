@@ -255,6 +255,14 @@ class TestBridgePileOps(BridgeKiKiMRTest):
                                     self.synchronization_timeout)
         self.wait_kv_works("synchronized")
 
+        # A fresh dynamic node can still join the original pile without --bridge-pile-name.
+        database = "/Root/dynamic"
+        self.cluster.create_database(database, storage_pool_units_count={"rot": 1})
+        self.configurator.write_proto_configs(self.cluster.config_path)
+        slots = self.cluster.register_and_start_slots(database)
+        self.cluster.wait_tenant_up(database)
+        self.cluster.unregister_and_stop_slots(slots)
+
         # the added pile takes over, then the original one is taken down; clients go through the added pile from now on
         self.update([(ADDED_PILE, PileState.PROMOTED)])
         self.wait_for_cluster_state(self.bridge_client, {ORIGINAL_PILE: SYNC, ADDED_PILE: PRIMARY}, 120)

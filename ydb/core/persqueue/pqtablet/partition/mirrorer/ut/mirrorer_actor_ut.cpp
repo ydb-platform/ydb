@@ -298,10 +298,8 @@ TReadSessionEvent::TDataReceivedEvent MakeDataEvent(
 }
 
 TReadSessionEvent::TDataReceivedEvent MakeReplicationDataEvent(
-    const TIntrusivePtr<TMockPartitionSession>& partition, ui64 consumerOffset)
+    const TIntrusivePtr<TMockPartitionSession>& partition, const NKikimrPQ::TReplicationDataPayload& payload)
 {
-    NKikimrPQ::TReplicationDataPayload payload;
-    (*payload.MutableOffsetsByConsumers())["consumer"] = consumerOffset;
     auto message = MakeCompressed(partition, 0, payload.SerializeAsString());
     message.GetMessageMeta()->Fields.emplace_back("_ydb_service_replication_message", "true");
     std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> messages;
@@ -428,6 +426,7 @@ struct TMirrorerEnv {
             app.PQConfig.MutableMirrorConfig()->SetRewindCommitDelaySeconds(*options.RewindCommitDelaySeconds);
         }
         app.FeatureFlags.SetEnableMirroredTopicSplitMerge(options.EnableSplitMerge);
+        app.FeatureFlags.SetEnableTopicSchemaReplication(true);
         if (!app.Counters) {
             app.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         }
@@ -632,10 +631,18 @@ struct TMirrorerEnv {
         Dispatch();
     }
 
-    void PushReplicationData(ui64 consumerOffset = 0) {
-        Factory.Session(0).PushEvent(MakeReplicationDataEvent(
-            Factory.Session(0).Partition, consumerOffset));
+    void PushReplicationData(const NKikimrPQ::TReplicationDataPayload& payload) {
+        Factory.Session(0).PushEvent(MakeReplicationDataEvent(Factory.Session(0).Partition, payload));
         Dispatch();
+    }
+
+    void PushReplicationData(ui64 consumerOffset = 0, const NKikimrPQ::TPQTabletConfig* config = nullptr) {
+        NKikimrPQ::TReplicationDataPayload payload;
+        (*payload.MutableOffsetsByConsumers())["consumer"] = consumerOffset;
+        if (config) {
+            *payload.MutableConfig() = *config;
+        }
+        PushReplicationData(payload);
     }
 
     void SendPersistDone(ui64 endOffset) {
@@ -643,8 +650,11 @@ struct TMirrorerEnv {
         Dispatch();
     }
 
-    void SendChangeConfig(const NKikimrPQ::TMirrorPartitionConfig& mirrorFrom) {
+    void SendChangeConfig(const NKikimrPQ::TMirrorPartitionConfig& mirrorFrom, TMaybe<ui64> replicatedConfigVersion = Nothing()) {
         NKikimrPQ::TPQTabletConfig config;
+        if (replicatedConfigVersion) {
+            config.SetReplicatedConfigVersion(*replicatedConfigVersion);
+        }
         config.SetYdbDatabasePath(Database);
         config.SetTopicPath(TopicPath);
         *config.MutablePartitionConfig()->MutableMirrorFrom() = mirrorFrom;
@@ -708,7 +718,13 @@ Y_UNIT_TEST(DecodesProducerIdAndKafkaBatch) {
         ECodec::RAW, "abc", std::move(info), partition
     );
     UNIT_ASSERT(AppendToWriteRequest(request, msg, incorrect, nextOffset));
+    UNIT_ASSERT(request.GetCmdWrite(0).HasSourceId());
     UNIT_ASSERT_VALUES_EQUAL(request.GetCmdWrite(0).GetSeqNo(), 7u);
+
+    NKikimrClient::TPersQueuePartitionRequest anonymousRequest;
+    UNIT_ASSERT(AppendToWriteRequest(anonymousRequest, msg, incorrect, nextOffset, false));
+    UNIT_ASSERT(!anonymousRequest.GetCmdWrite(0).HasSourceId());
+    UNIT_ASSERT_VALUES_EQUAL(anonymousRequest.GetCmdWrite(0).GetSeqNo(), 7u);
 
     NKikimrClient::TPersQueuePartitionRequest kafkaRequest;
     nextOffset = 0;
@@ -895,6 +911,253 @@ Y_UNIT_TEST(StatusWrongSessionIgnored) {
     UNIT_ASSERT(env.Factory.CommitPromises.empty());
 }
 
+Y_UNIT_TEST(ReplicationConfigIsSentOncePerVersion) {
+    for (const ui64 version : {0, 10}) {
+        TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+        env.Advance(TDuration::Seconds(1));
+        env.StartSession(0, 10, 10);
+
+        NKikimrPQ::TPQTabletConfig config;
+        config.AddConsumers()->SetName("consumer");
+        config.SetVersion(version);
+        env.PushReplicationData(5, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+        UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+
+        env.SendPersistDone(10);
+        env.PushReplicationData(5, &config);
+        env.Advance(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+        env.PushReplicationData(6, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 6u);
+
+        auto mirrorFrom = MakeMirrorConfig();
+        mirrorFrom.SetMirrorConsumerOffsets(true);
+        env.SendChangeConfig(mirrorFrom, version);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
+        env.PushReplicationData(6, &config);
+        env.SendPersistDone(10);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
+
+        config.SetVersion(version + 1);
+        env.PushReplicationData(6, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 4u);
+        UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), version + 1);
+    }
+}
+
+Y_UNIT_TEST(EnablingSchemaReplicationSendsRetainedConfig) {
+    for (const ui64 version : {0, 10}) {
+        TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+        auto& flags = env.Runtime.GetAppData(0).FeatureFlags;
+        flags.SetEnableTopicSchemaReplication(false);
+        env.Advance(TDuration::Seconds(1));
+        env.StartSession(0, 10, 10);
+
+        NKikimrPQ::TPQTabletConfig config;
+        config.AddConsumers()->SetName("consumer");
+        config.SetVersion(version);
+        env.PushReplicationData(5, &config);
+        // Offsets keep flowing while schema replication is disabled.
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+        UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
+        env.Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+        flags.SetEnableTopicSchemaReplication(true);
+        // No new source message or read-balancer restart is needed.
+        env.Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        const auto& resent = env.CapturedReplicationData.back();
+        UNIT_ASSERT(resent->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(resent->TabletConfig->SerializeAsString(), config.SerializeAsString());
+        UNIT_ASSERT(resent->OffsetsByConsumers.empty());
+
+        env.Advance(TDuration::Seconds(5));
+        env.PushReplicationData(5, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    }
+}
+
+Y_UNIT_TEST(ReenablingSchemaReplicationResendsOnlyUnappliedConfig) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+
+    NKikimrPQ::TPQTabletConfig config;
+    config.AddConsumers()->SetName("consumer");
+    config.SetVersion(10);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+
+    auto& flags = env.Runtime.GetAppData(0).FeatureFlags;
+    flags.SetEnableTopicSchemaReplication(false);
+    env.Advance(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    flags.SetEnableTopicSchemaReplication(true);
+    env.Advance(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 10);
+
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom, 10);
+    const auto countAfterApply = env.CapturedReplicationData.size();
+    flags.SetEnableTopicSchemaReplication(false);
+    env.Advance(TDuration::Seconds(5));
+    flags.SetEnableTopicSchemaReplication(true);
+    env.Advance(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), countAfterApply);
+}
+
+Y_UNIT_TEST(ReadBalancerChangedResendsLatestConfig) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+
+    const auto notifyReadBalancerChanged = [&] {
+        env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+            new TEvPQ::TEvReadBalancerChanged()), 0, true);
+        env.Dispatch();
+    };
+    notifyReadBalancerChanged();
+    UNIT_ASSERT(env.CapturedReplicationData.empty());
+
+    NKikimrPQ::TPQTabletConfig config;
+    config.AddConsumers()->SetName("consumer");
+    config.SetVersion(10);
+    env.PushReplicationData(5, &config);
+    config.SetVersion(15);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+
+    for (size_t i = 0; i < 2; ++i) {
+        notifyReadBalancerChanged();
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u + i);
+        const auto& resent = env.CapturedReplicationData.back();
+        UNIT_ASSERT(resent->TabletConfig);
+        UNIT_ASSERT_VALUES_EQUAL(resent->TabletConfig->SerializeAsString(), config.SerializeAsString());
+        UNIT_ASSERT(resent->OffsetsByConsumers.empty());
+        env.SendPersistDone(10);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u + i);
+    }
+}
+
+Y_UNIT_TEST(ConfigChangeClearsOnlyAppliedReplicationConfig) {
+    for (const ui64 appliedVersion : {14, 15, 16}) {
+        TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+        env.Advance(TDuration::Seconds(1));
+        env.StartSession(0, 10, 10);
+
+        NKikimrPQ::TPQTabletConfig config;
+        config.AddConsumers()->SetName("consumer");
+        config.SetVersion(15);
+        env.PushReplicationData(5, &config);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+        auto mirrorFrom = MakeMirrorConfig();
+        mirrorFrom.SetMirrorConsumerOffsets(true);
+        env.SendChangeConfig(mirrorFrom, appliedVersion);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
+        UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+        env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+            new TEvPQ::TEvReadBalancerChanged()), 0, true);
+        env.Dispatch();
+
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), appliedVersion < 15 ? 3u : 2u);
+        if (appliedVersion < 15) {
+            UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+            UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 15);
+        }
+    }
+}
+
+Y_UNIT_TEST(InitialConfigIsRetainedUntilVersionZeroIsApplied) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+
+    NKikimrPQ::TPQTabletConfig config;
+    config.AddConsumers()->SetName("consumer");
+    config.SetVersion(0);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+        new TEvPQ::TEvReadBalancerChanged()), 0, true);
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetVersion(), 0);
+
+    env.SendChangeConfig(mirrorFrom, ui64(0));
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition,
+        new TEvPQ::TEvReadBalancerChanged()), 0, true);
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 4u);
+    UNIT_ASSERT(!env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("consumer"), 5u);
+}
+
+Y_UNIT_TEST(DroppedConsumersDoNotReplayOffsetsAfterRecreation) {
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+
+    NKikimrPQ::TReplicationDataPayload payload;
+    (*payload.MutableOffsetsByConsumers())["reader"] = 3;
+    (*payload.MutableOffsetsByConsumers())["pending"] = 11;
+    (*payload.MutableOffsetsByConsumers())["retained"] = 5;
+    env.PushReplicationData(payload);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("reader"), 3u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("pending"), 10u);
+
+    // The DROP snapshot may still carry an offset for the removed reader.
+    payload.MutableConfig()->SetVersion(10);
+    payload.MutableConfig()->AddConsumers()->SetName("retained");
+    payload.MutableOffsetsByConsumers()->erase("pending");
+    const auto applyConfig = [&] {
+        env.CapturedReplicationData.clear();
+        env.PushReplicationData(payload);
+        env.SendChangeConfig(mirrorFrom, payload.GetConfig().GetVersion());
+        UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+        UNIT_ASSERT(env.CapturedReplicationData.front()->TabletConfig);
+        UNIT_ASSERT(env.CapturedReplicationData.front()->OffsetsByConsumers.empty());
+        const auto& replayed = env.CapturedReplicationData.back()->OffsetsByConsumers;
+        UNIT_ASSERT_VALUES_EQUAL(replayed.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(replayed.at("retained"), 5u);
+    };
+    applyConfig();
+
+    payload.MutableConfig()->SetVersion(11);
+    payload.MutableConfig()->AddConsumers()->SetName("reader");
+    payload.MutableConfig()->AddConsumers()->SetName("pending");
+    payload.MutableOffsetsByConsumers()->clear();
+    applyConfig();
+    env.SendPersistDone(11);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+
+    payload.ClearConfig();
+    (*payload.MutableOffsetsByConsumers())["reader"] = 1;
+    env.PushReplicationData(payload);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->OffsetsByConsumers.at("reader"), 1u);
+}
+
 Y_UNIT_TEST(ReplicationDataSendsConsumerOffsetsWithoutAck) {
     TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
     env.Advance(TDuration::Seconds(1));
@@ -965,13 +1228,7 @@ Y_UNIT_TEST(ReplicationDataClampsConsumerOffsetsToEndOffset) {
     NKikimrPQ::TReplicationDataPayload payload;
     (*payload.MutableOffsetsByConsumers())["available-consumer"] = 10;
     (*payload.MutableOffsetsByConsumers())["future-consumer"] = 11;
-    auto message = MakeCompressed(env.Factory.Session(0).Partition, 0, payload.SerializeAsString());
-    message.GetMessageMeta()->Fields.emplace_back("_ydb_service_replication_message", "true");
-    std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> messages;
-    messages.push_back(std::move(message));
-    env.Factory.Session(0).PushEvent(TReadSessionEvent::TDataReceivedEvent(
-        {}, std::move(messages), env.Factory.Session(0).Partition));
-    env.Dispatch();
+    env.PushReplicationData(payload);
 
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
     const auto& offsets = env.CapturedReplicationData.back()->OffsetsByConsumers;
@@ -979,10 +1236,23 @@ Y_UNIT_TEST(ReplicationDataClampsConsumerOffsetsToEndOffset) {
     UNIT_ASSERT_VALUES_EQUAL(offsets.at("available-consumer"), 10u);
     UNIT_ASSERT_VALUES_EQUAL(offsets.at("future-consumer"), 10u);
 
+    // Installing a schema replays every cached consumer, even if MirrorFrom is unchanged.
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    const auto& replayed = env.CapturedReplicationData.back()->OffsetsByConsumers;
+    UNIT_ASSERT_VALUES_EQUAL(replayed.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(replayed.at("available-consumer"), 10u);
+    UNIT_ASSERT_VALUES_EQUAL(replayed.at("future-consumer"), 10u);
+    env.SendPersistDone(10);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+
+    // Replaying the clamped offset must retain the newer upstream offset waiting for data.
     env.Factory.Session(0).PushEvent(MakeDataEvent(env.Factory.Session(0).Partition, 10));
     env.Dispatch();
     env.AckWrite(10);
-    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 3u);
     const auto& updatedOffsets = env.CapturedReplicationData.back()->OffsetsByConsumers;
     UNIT_ASSERT_VALUES_EQUAL(updatedOffsets.size(), 1u);
     UNIT_ASSERT_VALUES_EQUAL(updatedOffsets.at("future-consumer"), 11u);
@@ -1078,6 +1348,7 @@ Y_UNIT_TEST(SplitMergeChildrenSendsNeedSplit) {
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale.size(), 1u);
     UNIT_ASSERT(env.CapturedScale[0]->Record.GetScaleStatus() == NKikimrPQ::EScaleStatus::NEED_SPLIT);
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale[0]->Record.GetParticipatingPartitions().ChildPartitionIdsSize(), 2u);
+    UNIT_ASSERT(!env.CapturedScale[0]->Record.HasSplitBoundary());
 
     env.Factory.Session(0).PushEvent(TReadSessionEvent::TEndPartitionSessionEvent(
         env.Factory.Session(0).Partition, {}, {3}
@@ -1117,6 +1388,21 @@ Y_UNIT_TEST(SplitMergeDisabledAndUnsupportedShapes) {
     UNIT_ASSERT(emptyChildren.CapturedScale.empty());
 }
 
+Y_UNIT_TEST(SplitUsesCommonChildBound) {
+    TMirrorerEnv env;
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 0, 10);
+    env.Factory.Session(0).PushEvent(TReadSessionEvent::TEndPartitionSessionEvent(
+        env.Factory.Session(0).Partition, {}, {2, 1}, {{"a", "b"}, {"b", "z"}}
+    ));
+    env.Dispatch();
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale.size(), 1u);
+    const auto& split = env.CapturedScale.front()->Record;
+    UNIT_ASSERT_VALUES_EQUAL(split.GetSplitBoundary(), "b");
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(0), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(1), 1u);
+}
+
 Y_UNIT_TEST(SplitMergePostponedWhileWriteInFlight) {
     TMirrorerEnv env;
     env.Advance(TDuration::Seconds(1));
@@ -1125,8 +1411,9 @@ Y_UNIT_TEST(SplitMergePostponedWhileWriteInFlight) {
     env.Dispatch();
     UNIT_ASSERT(env.FindRequest(1));
 
+    const std::string boundary("\xA0\x00", 2);
     env.Factory.Session(0).PushEvent(TReadSessionEvent::TEndPartitionSessionEvent(
-        env.Factory.Session(0).Partition, {}, {1}
+        env.Factory.Session(0).Partition, {}, {1, 2}, {{boundary, std::nullopt}, {std::nullopt, boundary}}
     ));
     env.Dispatch();
     UNIT_ASSERT(env.CapturedScale.empty());
@@ -1134,6 +1421,10 @@ Y_UNIT_TEST(SplitMergePostponedWhileWriteInFlight) {
     env.AckWrite(0);
     env.Dispatch();
     UNIT_ASSERT_VALUES_EQUAL(env.CapturedScale.size(), 1u);
+    const auto& split = env.CapturedScale.front()->Record;
+    UNIT_ASSERT_VALUES_EQUAL(split.GetSplitBoundary(), TString{boundary});
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(0), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetParticipatingPartitions().GetChildPartitionIds(1), 1u);
 }
 
 Y_UNIT_TEST(RewindOnCommitLagAndFailedResult) {

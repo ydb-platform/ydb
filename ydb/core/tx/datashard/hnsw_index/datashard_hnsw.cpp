@@ -2,7 +2,9 @@
 #include "hnsw_index_build_actor.h"
 #include <ydb/core/tx/datashard/build_index/kmeans_helper.h>
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tablet_flat/flat_scan_iface.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 
 namespace NKikimr::NDataShard {
 
@@ -32,6 +34,7 @@ namespace NKikimr::NDataShard {
                     Reservation->Bytes = ScanMetadataBytes;
                 } else {
                     Failed = true;
+                    MemoryExhausted = true;
                 }
             }
 
@@ -81,6 +84,7 @@ namespace NKikimr::NDataShard {
                     const ui64 additional = required - Reservation->Bytes;
                     if (!Reservation->Tracker->TryAcquire(additional, Reservation->Owner)) {
                         Failed = true;
+                        MemoryExhausted = true;
                         return EScan::Final;
                     }
                     Reservation->Bytes += additional;
@@ -95,14 +99,31 @@ namespace NKikimr::NDataShard {
 
             TAutoPtr<IDestructable> Finish(EStatus status) override {
                 THnswSnapshotScanResult result;
+                result.MemoryExhausted = MemoryExhausted;
                 result.Success = !Failed && status == EStatus::Done
                     && (!Cancelled || !Cancelled->load(std::memory_order_relaxed));
                 result.BelowMinRows = result.Success && !Rebuilding && (Rows.empty() || Rows.size() < GetHnswMinRows(Settings));
                 result.Success &= !result.BelowMinRows;
                 if (result.Success) {
+                    const auto connectivity = Settings.has_m() ? Settings.m() : DefaultHnswM;
+                    const auto dimension = Settings.vector_dimension();
+                    // Set aside the graph budget separately from the scan inputs,
+                    // which are still live when the worker enables byte L2.
+                    result.ReservedBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes);
+                    if (Settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN) {
+                        const ui64 withBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes, true);
+                        const ui64 extra = withBytes - result.ReservedBytes;
+                        if (extra) {
+                            auto byteReservation = std::make_shared<TReservation>(Reservation->Tracker, Reservation->Owner);
+                            if (byteReservation->Tracker->TryAcquireOptional(extra, byteReservation->Owner)) {
+                                byteReservation->Bytes = extra;
+                                result.ByteL2Reservation = std::move(byteReservation);
+                                result.ReservedBytes = withBytes;
+                            }
+                        }
+                    }
                     result.Rows = std::move(Rows);
                     result.MemoryReservation = Reservation;
-                    result.ReservedBytes = Reservation->Bytes;
                     result.AllowEmpty = Rebuilding;
                     result.ReduceReservation = [reservation = Reservation](ui64 bytes) { reservation->ReduceTo(bytes); };
                 }
@@ -143,6 +164,7 @@ namespace NKikimr::NDataShard {
             std::vector<std::pair<TString, TString>> Rows;
             size_t KeyBytes = 0;
             bool Failed = false;
+            bool MemoryExhausted = false;
             bool Rebuilding;
             std::shared_ptr<std::atomic<bool>> Cancelled;
         };
@@ -250,6 +272,7 @@ namespace NKikimr::NDataShard {
         TTxType GetTxType() const override {
             return TXTYPE_READ;
         }
+        bool IsKeyedOperation() const override { return false; }
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
             if (auto* entry = Self->FindHnswIndexEntry(LocalTid, IndexId)) {
@@ -265,7 +288,7 @@ namespace NKikimr::NDataShard {
                     table = candidate; break;
                 }
             }
-            if (!table || table->ShadowTid) {
+            if (!table || table->ShadowTid || Self->IsHnswInitialBuildDeferred(*table, IndexId)) {
                  return true;
             }
             const auto* metadata = table->HnswIndexes.FindPtr(IndexId);
@@ -299,8 +322,8 @@ namespace NKikimr::NDataShard {
                 return true;
             }
             Self->GetHnswCacheMemoryLimit();
-            Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
-            if (!Self->GetHnswCacheMemoryLimit()) {
+            if (!Self->HnswCacheMemoryTracker->GetLimit()) {
+                Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
                 // Keep a bounded demand while waiting for the first grant.
                 if (entry.InitialBuildAttemptsLeft) {
                     --entry.InitialBuildAttemptsLeft;
@@ -313,9 +336,7 @@ namespace NKikimr::NDataShard {
                 return true;
             }
             if (entry.EvictedMemoryBytes) {
-                const ui64 used = Self->HnswCacheMemoryTracker->GetUsed();
-                const ui64 limit = Self->GetHnswCacheMemoryLimit();
-                if (used > limit || entry.EvictedMemoryBytes > limit - used) {
+                if (!Self->HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)) {
                     Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
                     if (entry.InitialBuildAttemptsLeft) {
                         --entry.InitialBuildAttemptsLeft;
@@ -329,6 +350,7 @@ namespace NKikimr::NDataShard {
                     return true;
                 }
             }
+            Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
             Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
             if (!entry.Changes->Valid || !entry.UntrackedTransactions.empty()) {
                 Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
@@ -435,6 +457,9 @@ namespace NKikimr::NDataShard {
         if (!entry || entry->Building || entry->RebuildScheduled || entry->Index) {
             return;
         }
+        if (HnswCacheMemoryTracker) {
+            RearmHnswBuildAfterEviction(*entry);
+        }
         const bool changedThreshold = entry->VectorColumnTag && GetHnswMinRows(entry->Settings) != GetHnswMinRows(settings);
         if (entry->NextScanAttemptAt == TInstant::Max() && !changedThreshold) {
             return;
@@ -470,9 +495,7 @@ namespace NKikimr::NDataShard {
             return false;
         }
         if (entry.EvictedMemoryBytes) {
-            const ui64 used = HnswCacheMemoryTracker->GetUsed();
-            const ui64 limit = GetHnswCacheMemoryLimit();
-            if (used > limit || entry.EvictedMemoryBytes > limit - used) {
+            if (!HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)) {
                 return false;
             }
         }
@@ -524,7 +547,6 @@ namespace NKikimr::NDataShard {
         entry.BuildToken = ++NextHnswBuildToken;
         entry.CancelBuild = std::make_shared<std::atomic<bool>>(false);
         entry.EvictedMemoryBytes = 0;
-        HnswRetiringMemoryOwners.erase(entry.MemoryOwner);
         HnswBuildsInFlight.insert(entry.BuildToken);
         return true;
     }
@@ -601,7 +623,6 @@ namespace NKikimr::NDataShard {
     }
 
     void TDataShard::InvalidateHnswIndexEntry(THnswIndexCacheEntry& entry) {
-        HnswRetiringMemoryOwners.insert(entry.MemoryOwner);
         if (entry.CancelBuild) {
             entry.CancelBuild->store(true, std::memory_order_relaxed);
         }
@@ -618,12 +639,17 @@ namespace NKikimr::NDataShard {
         entry.SnapshotReadPins.clear();
         entry.OpenTransactionsTracked = false;
         if (HnswCacheMemoryTracker) {
+            HnswCacheMemoryTracker->Retire(entry.MemoryOwner);
             HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
+        }
+        entry.MemoryOwner = THnswCacheMemoryTracker::AllocateOwner();
+        if (!entry.GraphKey.empty()) {
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::exchange(entry.GraphKey, TString{})));
         }
         // Readers may still own a graph. They must stop using it if its journal
         // no longer receives every write (including eviction on memory pressure).
         entry.Changes->Valid = false;
-        entry.Changes = std::make_shared<THnswIndexChanges>();
+        entry.Changes = CreateTabletHnswChanges();
         entry.Changes->Valid = false;
         entry.Index.reset();
         entry.Retained.clear();
@@ -637,44 +663,50 @@ namespace NKikimr::NDataShard {
     }
 
     void TDataShard::InvalidateHnswIndexes() {
-        if (HnswCacheMemoryTracker) {
-            HnswCacheMemoryTracker->ResetAllDemand();
-        }
         HnswBuildQueue.clear();
         ForEachHnswIndexEntry([&](ui32, const TPathId&, auto& entry) { InvalidateHnswIndexEntry(entry); });
     }
 
-    void TDataShard::EvictHnswIndexesToLimit(ui64 limit) {
-        const auto usage = HnswCacheMemoryTracker->GetUsageByOwner();
-        for (auto it = HnswRetiringMemoryOwners.begin(); it != HnswRetiringMemoryOwners.end();) {
-            const auto* bytes = usage.FindPtr(*it);
-            if (!bytes || !*bytes) {
-                HnswRetiringMemoryOwners.erase(it++);
-            } else {
-                ++it;
-            }
-        }
-        ui64 projectedUsed = 0;
-        for (const auto& [owner, bytes] : usage) {
-            if (!HnswRetiringMemoryOwners.contains(owner)) {
-                projectedUsed += bytes;
-            }
-        }
-        ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
-            if (projectedUsed <= limit || HnswRetiringMemoryOwners.contains(entry.MemoryOwner)) {
-                return;
-            }
-            const auto* bytes = usage.FindPtr(entry.MemoryOwner);
-            if (!bytes || !*bytes) {
-                return;
-            }
-            // Count the entire retired reservation now, while keeping the real
-            // memory charged until every reader and background worker releases it.
-            projectedUsed -= *bytes;
-            InvalidateHnswIndex(localTid, indexId);
-            entry.EvictedMemoryBytes = *bytes;
+    bool TDataShard::RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry) {
+        if (entry.EvictedMemoryBytes && entry.NextScanAttemptAt == TInstant::Max()
+                && HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)) {
+            entry.NextScanAttemptAt = TInstant::Zero();
             entry.InitialBuildAttemptsLeft = 30;
-            entry.NextScanAttemptAt = AppData()->TimeProvider->Now() + TDuration::Seconds(1);
+            return true;
+        }
+        return false;
+    }
+
+    void TDataShard::EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes) {
+        InvalidateHnswIndex(localTid, indexId);
+        entry.EvictedMemoryBytes = bytes;
+        entry.InitialBuildAttemptsLeft = 30;
+        entry.NextScanAttemptAt = AppData()->TimeProvider->Now() + TDuration::Seconds(1);
+    }
+
+    void TDataShard::Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&) {
+        const auto& request = *ev->Get();
+        auto* entry = FindHnswIndexEntry(request.LocalTid, request.IndexId);
+        if (!entry || entry->GraphKey != request.Key || entry->Building || !entry->Index
+                || entry->Index.use_count() != 1 || entry->Index->GraphUseCount() != 2) {
+            return;
+        }
+        // Older generations can also have readers holding the shared journal.
+        for (const auto& generation : entry->Retained) {
+            if (generation.use_count() != 1 || generation->GraphUseCount() != 1) {
+                return;
+            }
+        }
+        if (const ui64 bytes = HnswCacheMemoryTracker->RetireForAdmission(entry->MemoryOwner)) {
+            EvictHnswIndex(request.LocalTid, request.IndexId, *entry, bytes);
+        }
+    }
+
+    void TDataShard::EvictHnswIndexesToLimit() {
+        ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
+            if (const ui64 bytes = HnswCacheMemoryTracker->RetireIfOverLimit(entry.MemoryOwner)) {
+                EvictHnswIndex(localTid, indexId, entry, bytes);
+            }
         });
     }
 
@@ -706,12 +738,9 @@ namespace NKikimr::NDataShard {
         }
         index->SetSnapshot(baseVersion, entry.Changes);
         Y_ENSURE(memoryReservation, "HNSW index installed without a memory reservation");
-        struct TOwnedIndex {
-            std::shared_ptr<void> Reservation;
-            std::shared_ptr<THnswIndex> Index;
-        };
-        auto owned = std::make_shared<TOwnedIndex>(TOwnedIndex{std::move(memoryReservation), std::move(index)});
-        index = std::shared_ptr<THnswIndex>(owned, owned->Index.get());
+        if (!index->HasGraphReservation()) {
+            index->SetGraphReservation(std::move(memoryReservation));
+        }
         entry.Generations.push_back(index);
         if (entry.Index && entry.Index->GetBaseVersion() != baseVersion) {
             entry.Retained.push_back(std::move(entry.Index));
@@ -729,8 +758,26 @@ namespace NKikimr::NDataShard {
         entry.BuildReadPin.reset();
         entry.NextScanAttemptAt = TInstant::Zero();
         HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
+        PublishHnswGraph(localTid, indexId);
         PruneHnswIndexes();
         ScheduleHnswRebuild(localTid, indexId);
+    }
+
+    void TDataShard::PublishHnswGraph(ui32 localTid, const TPathId& indexId) {
+        auto& entry = *FindHnswIndexEntry(localTid, indexId);
+        if (!entry.GraphKey.empty()) {
+            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::move(entry.GraphKey)));
+        }
+        entry.GraphKey = TStringBuilder() << SelfId() << ':' << localTid << ':' << ++NextHnswGraphId;
+        auto event = MakeHolder<TEvHnswCache::TEvPublish>();
+        event->Key = entry.GraphKey;
+        const auto base = entry.Index->GetBaseVersion();
+        event->Graph = entry.Index->CreateView(base, std::make_shared<THnswIndexChanges>(), base);
+        event->Settings = entry.Settings;
+        event->MemoryOwner = entry.MemoryOwner;
+        event->LocalTid = localTid;
+        event->IndexId = indexId;
+        Send(MakeHnswCacheId(), event.Release());
     }
 
     void TDataShard::RefreshHnswSnapshotPins(THnswIndexCacheEntry& entry) {
@@ -753,7 +800,7 @@ namespace NKikimr::NDataShard {
     void TDataShard::ResetHnswIndexChanges(THnswIndexCacheEntry& entry) {
         entry.BuildReadPin.reset();
         entry.SnapshotReadPins.clear();
-        entry.Changes = std::make_shared<THnswIndexChanges>();
+        entry.Changes = CreateTabletHnswChanges();
         RefreshHnswSnapshotPins(entry);
     }
 
@@ -1045,6 +1092,29 @@ namespace NKikimr::NDataShard {
             entry->UnsupportedReads, entry->RangeFallbacks, entry->CandidateFallbacks};
     }
 
+    bool TDataShard::IsHnswInitialBuildDeferred(const TUserTable& table, TPathId indexId) const {
+        if (!table.HnswInitialBuildId || AppData()->TimeProvider->Now() >= table.HnswInitialBuildDeadline) {
+            return false;
+        }
+        const auto* entry = FindHnswIndexEntry(table.LocalTid, indexId);
+        return !entry || entry->CoordinatedBuildId != table.HnswInitialBuildId;
+    }
+
+    void TDataShard::CheckHnswBuildGates(const TActorContext& ctx) {
+        if (IsFollower() || State != TShardState::Ready || !PathOwnerId ||
+                !AppData(ctx)->FeatureFlags.GetEnableHnswIndex() || ctx.Now() < NextHnswBuildGateCheck) {
+            return;
+        }
+        NextHnswBuildGateCheck = ctx.Now() + TDuration::Seconds(30);
+        for (const auto& [tableId, table] : TableInfos) {
+            if (table->HnswInitialBuildId && ctx.Now() < table->HnswInitialBuildDeadline) {
+                auto request = MakeHolder<NSchemeShard::TEvIndexBuilder::TEvCheckHnswBuildGate>(
+                    table->HnswInitialBuildId, tableId);
+                ctx.Send(PersistentPipeCache, new TEvPipeCache::TEvForward(request.Release(), PathOwnerId, false));
+            }
+        }
+    }
+
     void TDataShard::ScheduleHnswInitialBuilds() {
         if (!AppData()->FeatureFlags.GetEnableHnswIndex() || IsFollower() || State != TShardState::Ready) {
             return;
@@ -1056,7 +1126,8 @@ namespace NKikimr::NDataShard {
             for (const auto& [indexId, metadata] : table->HnswIndexes) {
                 // Reconciliation erases changed definitions. Existing entries
                 // retain their thresholds, disabled state and retry budgets.
-                if (!metadata.VectorColumnTag || FindHnswIndexEntry(table->LocalTid, indexId)) {
+                if (!metadata.VectorColumnTag || IsHnswInitialBuildDeferred(*table, indexId)
+                        || FindHnswIndexEntry(table->LocalTid, indexId)) {
                     continue;
                 }
                 auto* entry = GetOrCreateHnswIndexEntry(table->LocalTid, indexId);

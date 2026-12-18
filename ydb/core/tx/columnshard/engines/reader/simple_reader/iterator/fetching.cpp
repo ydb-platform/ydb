@@ -2,6 +2,8 @@
 #include "plain_read_data.h"
 #include "source.h"
 
+#include <ydb/core/formats/arrow/program/deduplication.h>
+#include <ydb/core/formats/arrow/program/visitor.h>
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/duplicates/events.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
@@ -420,11 +422,22 @@ void TDuplicateFilter::TFilterSubscriber::OnFilterReady(NArrow::TColumnFilter&& 
 
     ReportTracing(source);
 
-    if (const std::shared_ptr<NArrow::TColumnFilter> appliedFilter = source.GetStageData().GetAppliedFilter()) {
-        filter = filter.ApplyFilterFrom(*appliedFilter);
+    if (OutputResourceId) {
+        auto& resources = source.GetExecutionContext().GetExecutionVisitorVerified()->MutableContext().MutableResources();
+        const auto status = NArrow::NSSA::TDeduplicationProcessor::SetResult(resources, *OutputResourceId, std::move(filter));
+        if (status.IsFail()) {
+            OnFailure(status.GetErrorMessage());
+            return;
+        }
+        // Resume the same fetching-script step. TProgramStep advances the
+        // completed SSA node and evaluates the remaining AND/filter/projection.
+    } else {
+        if (const auto appliedFilter = source.GetStageData().GetAppliedFilter()) {
+            filter = filter.ApplyFilterFrom(*appliedFilter);
+        }
+        source.MutableStageData().AddFilter(std::move(filter));
+        Step.Next();
     }
-    source.MutableStageData().AddFilter(std::move(filter));
-    Step.Next();
     const auto& commonContext = *source.GetContext()->GetCommonContext();
     const auto scanActorId = commonContext.GetScanActorId();
     auto task = std::make_shared<TStepAction>(std::move(SourceLease), std::move(Step), scanActorId, false);
@@ -435,27 +448,38 @@ void TDuplicateFilter::TFilterSubscriber::OnFailure(const TString& reason) {
     SourceLease->GetSource().GetContext()->GetCommonContext()->AbortWithError("cannot build duplicate filter: " + reason);
 }
 
-TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step)
+TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(
+    std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId)
     : SourceLease(std::move(sourceLease))
     , Step(step)
+    , OutputResourceId(outputResourceId)
     , TaskGuard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetFilterFetchingGuard())
 {
 }
 
 void TDuplicateFilter::TFilterSubscriber::TStartJob::Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) {
     const auto& portionSource = *sourceLease->GetSource().GetAs<TPortionDataSource>();
-    auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), Step);
+    auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), Step, OutputResourceId);
     NActors::TActivationContext::AsActorContext().Send(DuplicatesManager, new NDuplicateFiltering::TEvRequestFilter(portionSource, subscriber));
 }
 
 TConclusion<TExecutionResult> TDuplicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
+    return Start(source, step, std::nullopt);
+}
+
+TConclusion<TExecutionResult> TDuplicateFilter::StartInProgram(NCommon::IDataSource& source, const ui32 outputResourceId) {
+    return Start(source, source.GetExecutionContext().GetCursorStep(), outputResourceId);
+}
+
+TConclusion<TExecutionResult> TDuplicateFilter::Start(
+    NCommon::IDataSource& source, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId) {
     const auto context = std::static_pointer_cast<TSpecialReadContext>(source.GetContext());
     const auto duplicatesManager = context->GetDuplicatesManager();
     if (!duplicatesManager) {
         YDB_LOG_VERIFY(!context->IsActive());
         return TConclusionStatus::Fail("duplicates manager is unregistered by scan abort");
     }
-    return TExecutionResult::Pending(std::make_shared<TFilterSubscriber::TStartJob>(duplicatesManager, step));
+    return TExecutionResult::Pending(std::make_shared<TFilterSubscriber::TStartJob>(duplicatesManager, step, outputResourceId));
 }
 
 }   // namespace NKikimr::NOlap::NReader::NSimple

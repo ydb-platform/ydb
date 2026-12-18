@@ -222,6 +222,19 @@ bool ChangefeedSettingsEntry(const TRule_changefeed_settings_entry& node, TSqlEx
             return false;
         }
         settings.Format = exprNode;
+    } else if (to_lower(id.Name) == "compression") {
+        if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "String") {
+            ctx.Context().Error() << "Literal of String type is expected for " << id.Name;
+            return false;
+        }
+
+        settings.Compression = exprNode;
+    } else if (to_lower(id.Name) == "compression_level") {
+        if (!exprNode->IsIntegerLiteral()) {
+            ctx.Context().Error() << "Literal of integer type is expected for " << id.Name;
+            return false;
+        }
+        settings.CompressionLevel = exprNode;
     } else if (to_lower(id.Name) == "initial_scan") {
         if (!exprNode->IsLiteral() || exprNode->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << id.Name;
@@ -2270,9 +2283,10 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     Token(alt.GetToken2());
 
-    if (alt.HasBlock3()) {
+    const bool isCompact = alt.HasBlock3();
+    if (isCompact) {
         Token(alt.GetBlock3().GetToken1());
-        return UnsupportedYqlSelect(Ctx_, "COMPACT");
+        Ctx_.IncrementMonCounter("sql_features", "IsCompactHint");
     }
 
     TNodeResult rhs = [&]() {
@@ -2289,9 +2303,14 @@ TNodeResult TSqlExpression::YqlXorSubExpr(
 
     TNodePtr expr;
     if (auto source = GetYqlSource(*rhs)) {
-        expr = BuildYqlInSubquery(std::move(source), std::move(lhs));
+        expr = BuildYqlInSubquery(std::move(source), std::move(lhs), isCompact);
     } else {
-        TNodePtr hints = BuildTuple(Ctx_.Pos(), {});
+        const auto pos = Ctx_.Pos();
+        TNodePtr hints = BuildTuple(pos, {});
+        if (isCompact) {
+            auto sizeHint = BuildTuple(pos, {BuildQuotedAtom(pos, "isCompact", NYql::TNodeFlags::Default)});
+            hints = BuildTuple(pos, {sizeHint});
+        }
         TVector<TNodePtr> args = {
             std::move(lhs),
             std::move(*rhs),

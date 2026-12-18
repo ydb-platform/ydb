@@ -324,6 +324,7 @@ namespace NRuntimeEvents {
 enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
+    TRIGGER_REDISCOVERY,
 };
 
 } // NRuntimeEvents
@@ -1065,6 +1066,10 @@ public:
         return Ctx_->GetPeerName();
     }
 
+    TString GetAuthority() const override {
+        return Ctx_->GetAuthority();
+    }
+
     bool Validate(TString&) override {
         return true;
     }
@@ -1166,7 +1171,7 @@ public:
     // IRequestCtxBase
     //
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
     const TAuditLogParts& GetAuditLogParts() const override {
         return AuditLogParts;
@@ -1603,7 +1608,7 @@ public:
     // IRequestCtxBase
     //
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
     const TAuditLogParts& GetAuditLogParts() const override {
         return AuditLogParts;
@@ -2101,7 +2106,7 @@ public:
     }
 
     void AddAuditLogPart(const TStringBuf& name, const TString& value) override {
-        AuditLogParts.emplace_back(name, value);
+        AuditLogParts[name] = value;
     }
 
     const TAuditLogParts& GetAuditLogParts() const override {

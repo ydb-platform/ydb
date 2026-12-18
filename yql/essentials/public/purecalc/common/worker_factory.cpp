@@ -16,6 +16,7 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_type_helpers.h>
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/langver/yql_core_langver.h>
 #include <yql/essentials/core/sql_types/yql_callable_names.h>
@@ -186,6 +187,7 @@ TIntrusivePtr<TTypeAnnotationContext> TWorkerFactory<TBase>::PrepareTypeContext(
 
     IModuleResolver::TPtr moduleResolver = factoryModuleResolver ? factoryModuleResolver->CreateMutableChild() : nullptr;
     auto typeContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
     typeContext->LangVer = LangVer_;
     typeContext->UseTypeDiffForConvertToError = true;
     typeContext->RandomProvider = CreateDefaultRandomProvider();
@@ -593,8 +595,8 @@ TString TWorkerFactory<TBase>::GetCompiledProgram() {
 }
 
 template <typename TBase>
-void TWorkerFactory<TBase>::ReturnWorker(IWorker* worker) {
-    THolder<IWorker> tmp(worker);
+void TWorkerFactory<TBase>::ReturnWorker(TWorker* worker) {
+    THolder<TWorker, TDestroyWorker> tmp(worker);
     if (UseWorkerPool_) {
         WorkerPool_.push_back(std::move(tmp));
     }
@@ -607,7 +609,7 @@ void TWorkerFactory<TBase>::ReturnWorker(IWorker* worker) {
             WorkerPool_.pop_back();                                                 \
             return TWorkerHolder<I##MODE##Worker>((I##MODE##Worker*)res.Release()); \
         }                                                                           \
-        return TWorkerHolder<I##MODE##Worker>(new T##MODE##Worker(                  \
+        auto worker = MakeHolder<T##MODE##Worker>(                                  \
             weak_from_this(),                                                       \
             ExprRoot_,                                                              \
             ExprContext_,                                                           \
@@ -624,7 +626,9 @@ void TWorkerFactory<TBase>::ReturnWorker(IWorker* worker) {
             NativeYtTypeFlags_,                                                     \
             DeterministicTimeProviderSeed_,                                         \
             LangVer_,                                                               \
-            RuntimeSettings_));                                                     \
+            RuntimeSettings_);                                                      \
+        worker->InitializeAbi();                                                    \
+        return TWorkerHolder<I##MODE##Worker>(worker.Release());                    \
     }
 
 DEFINE_WORKER_MAKER(PullStream)

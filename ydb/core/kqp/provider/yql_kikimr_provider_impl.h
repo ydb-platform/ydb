@@ -338,6 +338,9 @@ const TTypeAnnotationNode* GetReadTableRowType(TExprContext& ctx, const TKikimrT
     const TString& cluster, const TString& table, TPositionHandle pos, bool withSystemColumns);
 
 TYdbOperation GetTableOp(const NNodes::TKiWriteTable& write);
+// insertOnlyColumns lists non-key columns omitted from the UPSERT whose values are supplied
+// only for new rows. These include defaults and may include NULL placeholders for RETURNING.
+bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const NNodes::TCoAtomList& insertOnlyColumns, bool hasReturning);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TCoNameValueTupleList& operations,
     TExprContext& ctx);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TKiOperationList& operations, TExprContext& ctx);
@@ -353,6 +356,9 @@ Ydb::Table::VectorIndexSettings_VectorType VectorIndexSettingsParseVectorType(st
 
 bool IsPgNullExprNode(const NNodes::TExprBase& maybeLiteral);
 bool IsYqlNullExprNode(const NNodes::TExprBase& literal);
+// True when FillLiteralProto can turn the node into a Ydb::TypedValue, i.e. the DEFAULT is a
+// literal rather than an expression to evaluate per row
+bool IsLiteralDefaultValue(NNodes::TExprBase maybeLiteral);
 std::optional<TString> FillLiteralProto(NNodes::TExprBase maybeLiteral, const TTypeAnnotationNode* valueType, Ydb::TypedValue& proto);
 void FillLiteralProto(const NNodes::TCoDataCtor& literal, Ydb::TypedValue& proto);
 void FillLiteralProto(const NNodes::TCoPgConst& literal, Ydb::TypedValue& proto);

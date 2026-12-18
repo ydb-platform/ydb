@@ -14,10 +14,6 @@ from itertools import chain, islice
 
 import random
 
-# TODO:
-# Mostly identical to yqv1 test ydb/tests/fq/generic/streaming/test_json.py
-# Keep in sync (until yqv1 will be decomissioned)
-
 USER_TOKEN = "root@builtin"
 
 MAX_WRITE_STREAM_SIZE = 500

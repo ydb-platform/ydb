@@ -472,6 +472,28 @@ void TSensorSet::DumpCube(NProto::TCube *cube, const std::vector<TTagIdList>& ex
     RateHistogramsCube_.DumpCube(cube, extraProjections);
 }
 
+void TSensorSet::ReconfigureWindowSize(int newWindowSize)
+{
+    auto reconfigure = [&] (auto& cube, const auto& sensors) {
+        using TCube = std::remove_reference_t<decltype(cube)>;
+
+        cube.ReconfigureWindowSize(newWindowSize);
+        for (const auto& sensor : sensors) {
+            cube.RebindProjectionCookie(&GetProjectionCookie<TCube>(*sensor));
+        }
+    };
+
+    // The exporter holds its writer lock through both migration and rebinding.
+    reconfigure(CountersCube_, Counters_);
+    reconfigure(TimeCountersCube_, TimeCounters_);
+    reconfigure(GaugesCube_, Gauges_);
+    reconfigure(SummariesCube_, Summaries_);
+    reconfigure(TimersCube_, Timers_);
+    reconfigure(TimeHistogramsCube_, TimeHistograms_);
+    reconfigure(GaugeHistogramsCube_, GaugeHistograms_);
+    reconfigure(RateHistogramsCube_, RateHistograms_);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NProfiling

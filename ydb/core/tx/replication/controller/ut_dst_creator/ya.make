@@ -8,6 +8,7 @@ IF (SANITIZER_TYPE)
 ENDIF()
 
 PEERDIR(
+    ydb/core/persqueue/events
     ydb/core/tx/replication/ut_helpers
     library/cpp/testing/unittest
 )

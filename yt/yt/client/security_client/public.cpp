@@ -9,7 +9,6 @@ const NYPath::TYPath RootAccountCypressPath("//sys/account_tree");
 const std::string TmpAccountName("tmp");
 const std::string SysAccountName("sys");
 const std::string IntermediateAccountName("intermediate");
-const std::string ChunkWiseAccountingMigrationAccountName("chunk_wise_accounting_migration");
 const std::string SequoiaAccountName("sequoia");
 
 const std::string GuestUserName("guest");

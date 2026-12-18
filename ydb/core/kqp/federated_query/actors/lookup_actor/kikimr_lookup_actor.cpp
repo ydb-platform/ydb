@@ -16,6 +16,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/dq/runtime/dq_arrow_helpers.h>
@@ -27,6 +28,7 @@
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
 #include <yql/essentials/public/udf/arrow/util.h>
 #include <yql/essentials/public/udf/udf_type_printer.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -53,20 +55,6 @@ NYql::TIssues IssuesFromProtoMessage(const TProto& message) {
     return issues;
 }
 
-void Backtick(IOutputStream& os, const std::string_view s) {
-    os << '`';
-    for (auto c : s) {
-        switch (c) {
-            case '`':
-            case '\\':
-                os << '\\';
-                [[fallthrough]];
-            default:
-                os << c;
-        }
-    }
-    os << '`';
-}
 }   // namespace
 
 namespace NYql::NDq {
@@ -228,8 +216,10 @@ public:
             TRANSLATE(Profile, FULL);   // TRACE logging will remap to `STATS_MODE_PROFILE` (see below)
 #undef TRANSLATE
         }
-        if (auto token = LookupSource.GetToken(); !token.empty()) {
-            Token.emplace(token);
+        if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
+            auto parser = NYql::CreateStructuredTokenParser(it->second);
+            Y_ENSURE(parser.HasTransientToken());
+            Token.emplace(parser.GetTransientToken());
         }
         InitMonCounters(args.TaskCounters);
         auto guard = Guard(*Alloc);
@@ -906,12 +896,10 @@ private:
         out << "SELECT";
         char sep = ' ';
         for (ui32 i = 0; i != SelectResultType->GetMembersCount(); ++i) {
-            out << sep;
-            Backtick(out.Out, SelectResultType->GetMemberName(i));
+            out << sep << QuoteYqlIdentifier(SelectResultType->GetMemberName(i));
             sep = ',';
         }
-        out << "\n  FROM ";
-        Backtick(out.Out, LookupSource.GetPath());
+        out << "\n  FROM " << QuoteYqlIdentifier(LookupSource.GetPath());
         return std::move(out);
     }
 
@@ -945,8 +933,7 @@ private:
         }
         sep = ' ';
         for (ui32 c = 0; c != columnsCount; ++c) {
-            out << sep;
-            Backtick(out.Out, KeyType->GetMemberName(c));
+            out << sep << QuoteYqlIdentifier(KeyType->GetMemberName(c));
             sep = ',';
         }
         if (columnsCount != 1) {

@@ -1,5 +1,6 @@
 #include "constructor.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/tx/program/program.h>
 
@@ -9,13 +10,17 @@ namespace NKikimr::NOlap::NReader {
 
 TConclusionStatus IScannerConstructor::ParseProgram(const TProgramParsingContext& context, const NKikimrSchemeOp::EOlapProgramType programType,
     const TString& serializedProgram, TReadDescription& read, const NArrow::NSSA::IColumnResolver& columnResolver) const {
-    std::set<TString> namesChecker;
+    const bool deduplicationInSSA = HasAppData() && AppData()->FeatureFlags.GetEnableCsDeduplicationInSsa() &&
+                                    GetReaderClass() == EReaderClass::Trivial && read.NeedDuplicateFiltering();
     if (serializedProgram.empty()) {
         if (!read.ColumnIds.size()) {
             auto schema = read.GetTableMetadataAccessor()->GetSnapshotSchemaVerified(context.GetVersionedSchemas(), read.GetSnapshot());
             read.ColumnIds = std::vector<ui32>(schema->GetColumnIds().begin(), schema->GetColumnIds().end());
         }
         TProgramContainer container;
+        if (deduplicationInSSA) {
+            container.EnableDeduplication();
+        }
         YDB_LOG_DEBUG("",
             {"event", "overriden_columns"},
             {"ids", JoinSeq(",", read.ColumnIds)});
@@ -35,6 +40,9 @@ TConclusionStatus IScannerConstructor::ParseProgram(const TProgramParsingContext
         return TConclusionStatus::Success();
     } else {
         TProgramContainer ssaProgram;
+        if (deduplicationInSSA) {
+            ssaProgram.EnableDeduplication();
+        }
         auto statusInit = ssaProgram.Init(columnResolver, programType, serializedProgram);
         if (statusInit.IsFail()) {
             return TConclusionStatus::Fail(TStringBuilder() << "Can't parse SsaProgram: " << statusInit.GetErrorMessage());

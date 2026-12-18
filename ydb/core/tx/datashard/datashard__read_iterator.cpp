@@ -17,6 +17,7 @@
 #include <ydb/core/tablet_flat/flat_table_key_blocks.h>
 
 #include <ydb/library/actors/core/monotonic_provider.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/system/hp_timer.h>
 #include <util/generic/scope.h>
@@ -73,6 +74,13 @@ struct TReadIteratorVectorTopItem {
 };
 
 struct TReadIteratorVectorTop {
+    struct THnswCandidates {
+        TRowVersion Version;
+        ui64 QueryIndex;
+        TVector<TSerializedCellVec> Keys;
+        bool FilteredByRange = false;
+    };
+
     ui32 Column = 0;
     ui32 Limit = 0;
     TString Target;
@@ -85,8 +93,7 @@ struct TReadIteratorVectorTop {
     std::shared_ptr<NDataShard::THnswIndex> HnswIndex;
     TPathId HnswIndexId;
     std::shared_ptr<void> HnswReadPin;
-    std::optional<THnswSearchResult> HnswCandidates;
-    TRowVersion HnswCandidatesVersion = TRowVersion::Max();
+    std::optional<THnswCandidates> HnswCandidates;
 
     std::unordered_set<TString> UniqueKeys;
     std::vector<TReadIteratorVectorTopItem> Rows;
@@ -349,23 +356,6 @@ struct TShortTableInfo {
             result.emplace_back(it->second.Name, it->second.Type);
         }
         return result;
-    }
-
-    bool CoversFullShard(const TTableRange& range) const {
-        if (range.Point) {
-            return false;
-        }
-        if (range.IsFullRange(KeyColumnCount)) {
-            return true;
-        }
-        if (!HnswTable) {
-            return false;
-        }
-        const auto shardRange = HnswTable->Range.ToTableRange();
-        return CompareBorders<false, false>(range.From, shardRange.From,
-                   range.InclusiveFrom, shardRange.InclusiveFrom, KeyColumnTypes) <= 0
-            && CompareBorders<true, true>(range.To, shardRange.To,
-                   range.InclusiveTo, shardRange.InclusiveTo, KeyColumnTypes) >= 0;
     }
 
     ui32 LocalTid = 0;
@@ -1385,20 +1375,18 @@ private:
                             State.ReadVersion);
     }
 
-    // Distinct posting-table keys may refer to the same base row. Allow one
-    // candidate expansion, then fall back to the exact scan. Each Search scans
-    // the change journal, so low-cardinality distinct keys must not cause an
-    // unbounded number of graph searches and journal distance calculations.
-    // Non-key distinct values require the exact table path.
-    THnswSearchResult SearchHnswDistinct() const {
+    TReadIteratorVectorTop::THnswCandidates SearchHnswRange(const TTableRange& range) const {
         const auto& topK = *State.VectorTopK;
+        TReadIteratorVectorTop::THnswCandidates result{.Version = State.ReadVersion, .QueryIndex = FirstUnprocessedQuery};
         const auto& keyColumnIds = TableInfo.HnswTable->KeyColumnIds;
+        const auto& keyTypes = TableInfo.KeyColumnTypes;
         TVector<size_t> positions;
         for (ui32 columnIndex : topK.DistinctColumns) {
             const auto tag = State.Columns[columnIndex];
             const auto it = Find(keyColumnIds.begin(), keyColumnIds.end(), tag);
             if (it == keyColumnIds.end()) {
-                return THnswSearchResult{.Covered = false};
+                // Non-key distinct values require the exact scan.
+                return result;
             }
             positions.push_back(it - keyColumnIds.begin());
         }
@@ -1407,43 +1395,54 @@ private:
         constexpr size_t MaxSearchAttempts = 2;
         for (size_t attempt = 0; attempt < MaxSearchAttempts; ++attempt) {
             auto candidates = topK.HnswIndex->Search(topK.Target, requested, State.ReadVersion, topK.HnswEfSearch);
-            if (!candidates.Covered || positions.empty()) {
-                return candidates;
+            if (!candidates.Covered) {
+                break;
             }
-            THnswSearchResult unique;
+            result.Keys.clear();
             THashSet<TString> seen;
             for (auto& candidate : candidates.Results) {
-                const TSerializedCellVec key(candidate.first);
-                TVector<TCell> cells;
-                for (size_t position : positions) {
-                    cells.push_back(key.GetCells().at(position));
+                TSerializedCellVec key(std::move(candidate.first));
+                const auto cells = key.GetCells();
+                // Use the range iterator's border semantics: a missing lower
+                // bound is unbounded, and a short exclusive lower key skips
+                // its entire prefix, as in the posting range (parent-1, parent].
+                if ((!range.From.empty() && CompareBorders<true, false>(cells, range.From, true, range.InclusiveFrom, keyTypes) < 0)
+                        || (!range.To.empty() && CompareBorders<false, true>(cells, range.To, true, range.InclusiveTo, keyTypes) > 0)) {
+                    result.FilteredByRange = true;
+                    continue;
                 }
-                if (seen.insert(TSerializedCellVec::Serialize(cells)).second) {
-                    unique.Results.push_back(std::move(candidate));
-                    if (unique.Results.size() == topK.Limit) {
-                        return unique;
+                if (!positions.empty()) {
+                    TVector<TCell> distinctKey;
+                    for (size_t position : positions) {
+                        distinctKey.push_back(cells.at(position));
                     }
+                    if (!seen.insert(TSerializedCellVec::Serialize(distinctKey)).second) {
+                        continue;
+                    }
+                }
+                result.Keys.push_back(std::move(key));
+                if (result.Keys.size() == topK.Limit) {
+                    return result;
                 }
             }
             if (requested == available) {
-                return unique;
+                break;
             }
+            // Each search scans the change journal. Expand once, using the
+            // configured traversal width as a candidate budget for range filtering.
             requested += Min(requested, available - requested);
+            if (result.FilteredByRange) {
+                requested = Min(available, Max<size_t>(requested, topK.HnswEfSearch));
+            }
         }
-        return THnswSearchResult{.Covered = false};
+        return result;
     }
 
     std::optional<EReadStatus> MaterializeHnswResults(
-        const THnswSearchResult& results,
+        const TVector<TSerializedCellVec>& keys,
         TTransactionContext& txc)
     {
         auto& topK = *State.VectorTopK;
-
-        TVector<TSerializedCellVec> keys;
-        keys.reserve(results.Results.size());
-        for (const auto& [serializedKey, _] : results.Results) {
-            keys.emplace_back(serializedKey);
-        }
 
         bool ready = true;
         for (const auto& keyCells : keys) {
@@ -1505,29 +1504,29 @@ private:
         const TTableRange& tableRange,
         TTransactionContext& txc)
     {
-        // ANN replaces only reads covering the complete local partition.
-        // Restricted ranges retain their exact table-scan semantics.
-        if (State.VectorTopK && State.VectorTopK->HnswIndex
+        // A range that has already started an exact scan continues from its cursor.
+        if (!LastProcessedKey && State.VectorTopK && State.VectorTopK->HnswIndex
                 && CanUseHnsw(*Self, State, State.VectorTopK->HnswIndexId)
                 && State.VectorTopK->HnswIndex->CanRead(State.ReadVersion)) {
-            if (TableInfo.CoversFullShard(tableRange)) {
-                auto& topK = *State.VectorTopK;
-                if (!topK.HnswCandidates || topK.HnswCandidatesVersion != State.ReadVersion) {
-                    topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
-                    topK.HnswCandidates = SearchHnswDistinct();
-                    topK.HnswCandidatesVersion = State.ReadVersion;
-                }
-                const auto& results = *topK.HnswCandidates;
-                // Filtering may exhaust NMSLIB's bounded candidate set. Preserve
-                // the exact path when it cannot supply enough visible neighbors.
-                if (results.Covered && results.Results.size() >= State.VectorTopK->Limit) {
-                    if (const auto status = MaterializeHnswResults(results, txc)) {
-                        return *status;
+            auto& topK = *State.VectorTopK;
+            if (!topK.HnswCandidates || topK.HnswCandidates->Version != State.ReadVersion
+                    || topK.HnswCandidates->QueryIndex != FirstUnprocessedQuery) {
+                topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
+                topK.HnswCandidates = SearchHnswRange(tableRange);
+            }
+            const auto& candidates = *topK.HnswCandidates;
+            const bool enoughCandidates = candidates.Keys.size() == topK.Limit;
+            if (enoughCandidates) {
+                if (const auto status = MaterializeHnswResults(candidates.Keys, txc)) {
+                    if (*status == EReadStatus::NeedData && FirstUnprocessedQuery != State.FirstUnprocessedQuery) {
+                        // Commit the progress from preceding ranges before retrying this one.
+                        return EReadStatus::NeedContinue;
                     }
+                    return *status;
                 }
             }
-            Self->RegisterHnswFallback(TableInfo.LocalTid, TableInfo.CoversFullShard(tableRange)
-                ? TDataShard::EHnswFallback::Candidates : TDataShard::EHnswFallback::PartialRange, State.VectorTopK->HnswIndexId);
+            Self->RegisterHnswFallback(TableInfo.LocalTid, !enoughCandidates && candidates.FilteredByRange
+                ? TDataShard::EHnswFallback::PartialRange : TDataShard::EHnswFallback::Candidates, topK.HnswIndexId);
         }
 
         auto keyAccessSampler = Self->GetKeyAccessSampler();
@@ -1853,8 +1852,7 @@ void TReadIteratorState::ForwardScanEvent(std::unique_ptr<IEventHandle>&& ev, ui
 }
 
 class TDataShard::TReadScan
-    : public TActor<TReadScan>
-    , public IActorExceptionHandler
+    : public NActors::TActorWithExceptionHandler<TActor<TReadScan>>
     , public NTable::IScan
 {
 public:
@@ -1866,7 +1864,7 @@ public:
     TReadScan(const TActorId& ownerId, ui64 tabletId,
             TShortTableInfo&& tableInfo,
             TReadIteratorState& state)
-        : TActor(&TReadScan::StateWork)
+        : TActorWithExceptionHandler(&TReadScan::StateWork)
         , OwnerId(ownerId)
         , TabletId(tabletId)
         , LocalReadId(state.LocalReadId)
@@ -2198,10 +2196,11 @@ class TDataShard::TReadOperation : public TOperation, public IReadOperation {
     static constexpr ui32 Flags = NTxDataShard::TTxFlags::ReadOnly | NTxDataShard::TTxFlags::Immediate;
 
 public:
-    TReadOperation(TDataShard* ds, TInstant receivedAt, ui64 localReadId)
-        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, localReadId))
+    TReadOperation(TDataShard* ds, TInstant receivedAt, const TReadIteratorState& state)
+        : TOperation(TBasicOpInfo(EOperationKind::ReadTx, Flags, 0, receivedAt, state.LocalReadId),
+                     state.PathId.OwnerId != ds->TabletID())
         , Self(ds)
-        , LocalReadId(localReadId)
+        , LocalReadId(state.LocalReadId)
     {}
 
     void BuildExecutionPlan(bool loaded) override
@@ -2216,6 +2215,10 @@ public:
         plan.push_back(EExecutionUnitKind::CompletedOperations);
 
         RewriteExecutionPlan(plan);
+    }
+
+    bool HasKeysInfo() const override {
+        return ValidationInfo.Loaded;
     }
 
     const NMiniKQL::IEngineFlat::TValidationInfo& GetKeysInfo() const override {
@@ -2731,7 +2734,7 @@ public:
         if (Self->Pipeline.HasDrop()) {
             // We already checked this in the event handler, but the drop could have been added while
             // this request was in the low priority queue.
-            SetStatusError(
+            auto* issue = SetStatusError(
                 Result->Record,
                 Ydb::StatusIds::INTERNAL_ERROR,
                 TStringBuilder() << "Request " << record.GetReadId()
@@ -2740,6 +2743,7 @@ public:
                     << " node# " << Self->SelfId().NodeId()
                     << " state# " << DatashardStateName(Self->State) << ")"
             );
+            issue->set_issue_code(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
             return;
         }
 
@@ -3522,6 +3526,7 @@ private:
 
             addLock->SetLockId(lock.LockId);
             addLock->SetDataShard(lock.DataShard);
+            addLock->SetCreatedOn(lock.CreatedOn);
             addLock->SetGeneration(lock.Generation);
             addLock->SetCounter(lock.Counter);
             addLock->SetSchemeShard(lock.SchemeShard);
@@ -3547,6 +3552,7 @@ class TDataShard::TTxReadViaPipeline : public NTabletFlatExecutor::TTransactionB
 
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
+    bool KeyedOperation = false;
     bool WaitComplete = false;
 
 public:
@@ -3556,6 +3562,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_READ; }
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline execute",
@@ -3812,7 +3819,7 @@ public:
                 state.SnapshotAcquired = Self->GetSnapshotManager().IsSnapshotRetentionEnabled();
             }
 
-            Op = new TReadOperation(Self, ctx.Now(), LocalReadId);
+            Op = new TReadOperation(Self, ctx.Now(), state);
 
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
@@ -3832,6 +3839,7 @@ public:
         Y_ENSURE(Op && Op->IsInProgress() && !Op->GetExecutionPlan().empty());
 
         auto status = Self->Pipeline.RunExecutionPlan(Op, CompleteList, txc, ctx);
+        KeyedOperation = Op->HasUserTableKeys();
 
         YDB_LOG_TRACE_CTX(ctx, "TTxReadViaPipeline Execute",
             {"txType", GetTxType()},
@@ -3930,6 +3938,7 @@ class TDataShard::TTxReadContinue : public NTabletFlatExecutor::TTransactionBase
     TShortTableInfo TableInfo;
     std::unique_ptr<TReader> Reader;
     bool DelayedResult = false;
+    bool KeyedOperation = false;
 
 public:
     TTxReadContinue(TDataShard* ds, ui64 localReadId, NWilson::TTraceId &&traceId)
@@ -3939,6 +3948,8 @@ public:
 
     // note that intentionally the same as TEvRead
     TTxType GetTxType() const override { return TXTYPE_READ; }
+
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // note that we don't need to check shard state here:
@@ -3966,6 +3977,9 @@ public:
         }
 
         auto& state = *it->second;
+
+        // Same as in TReadOperation: reads of system tables have no keys
+        KeyedOperation = state.PathId.OwnerId != Self->TabletID();
 
         if (state.IsExhausted()) {
             // iterator quota reduced and exhausted while ReadContinue was inflight
@@ -4396,13 +4410,16 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         return;
     }
 
-    auto replyWithError = [&] (auto code, const auto& msg) {
+    auto replyWithError = [&] (auto code, const auto& msg, ui32 issueCode = 0) {
         auto result = MakeEvReadResult(ctx.SelfID.NodeId());
 
-        SetStatusError(
+        auto* issue = SetStatusError(
             result->Record,
             code,
             msg);
+        if (issueCode) {
+            issue->set_issue_code(issueCode);
+        }
         result->Record.SetReadId(readId.ReadId);
         if (record.HasSampling() && (code == Ydb::StatusIds::OVERLOADED || code == Ydb::StatusIds::NOT_FOUND)) {
             // The request was rejected before creating a reader, so it has no
@@ -4465,7 +4482,8 @@ void TDataShard::Handle(TEvDataShard::TEvRead::TPtr& ev, const TActorContext& ct
         replyWithError(
             Ydb::StatusIds::INTERNAL_ERROR,
             TStringBuilder() << "Request " << readId.ReadId << " rejected, because pipeline is in process of drop"
-                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")");
+                << " (shard# " << TabletID() << " node# " << SelfId().NodeId() << " state# " << DatashardStateName(State) << ")",
+            NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED);
         return;
     }
 

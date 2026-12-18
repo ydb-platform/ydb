@@ -54,27 +54,18 @@ def wait_topic_messages(logbrokers, path, expected_count, timeout=120):
         time.sleep(0.2)
 
 
+@pytest.mark.parametrize("kikimr", [{"pq_read_actor_retry_policy_max_time_ms": "5000"}], indirect=["kikimr"])
 class TestLogbroker(StreamingTestBase):
+    ONE_CLUSTER = ("cluster_a",)
+    TWO_CLUSTERS = ("cluster_a", "cluster_b")
+    THREE_CLUSTERS = ("cluster_a", "cluster_b", "cluster_c")
+
     def init(self, kikimr, logbroker_federation, cleanup, query_name="sledge_hammer"):
         database = "/logbroker-federation/admin"
         self.input_topic = f"{query_name}-input"
         self.output_topic = f"{query_name}-output"
         self.consumer = "admin/consumer"
         self.query_name = query_name
-        federation_consumer = f"/logbroker-federation/{self.consumer}"
-
-        with ydb.Driver(
-            endpoint=f"grpc://{logbroker_federation.cm_endpoint}",
-            database=database,
-        ) as driver:
-            driver.wait(timeout=10, fail_fast=True)
-            for topic in (self.input_topic, self.output_topic):
-                driver.topic_client.create_topic(
-                    topic,
-                    min_active_partitions=4,
-                    consumers=[federation_consumer],
-                )
-
         for cluster_name, endpoint in logbroker_federation.ydb_cluster_endpoints.items():
             with ydb.Driver(
                 endpoint=f"grpc://{endpoint}",
@@ -109,7 +100,7 @@ class TestLogbroker(StreamingTestBase):
         self.wait_completed_checkpoints(kikimr, self.query_name)
         logging.info("Streaming query %s started and completed checkpoints", self.query_name)
 
-    def test_read_write(self, kikimr, logbroker_federation):
+    def check_read_write(self, kikimr, logbroker_federation):
         with ExitStack() as cleanup:
             self.init(kikimr, logbroker_federation, cleanup)
             self.start_query(kikimr, cleanup)
@@ -166,16 +157,33 @@ class TestLogbroker(StreamingTestBase):
             time.sleep(1)
 
     @pytest.mark.parametrize(
-        "logbroker_federation",
-        [("cluster_a",), ("cluster_a", "cluster_b"), ("cluster_a", "cluster_b", "cluster_c")],
-        ids=["one_cluster", "two_clusters", "three_clusters"],
+        ("logbroker_federation", "use_partition_balancing"),
+        [
+            (ONE_CLUSTER, False),
+            (ONE_CLUSTER, True),
+            (TWO_CLUSTERS, False),
+            (TWO_CLUSTERS, True),
+            (THREE_CLUSTERS, None),
+            (THREE_CLUSTERS, False),
+            (THREE_CLUSTERS, True),
+        ],
+        ids=[
+            "one_cluster-no_partition_balancing",
+            "one_cluster-partition_balancing",
+            "two_clusters-no_partition_balancing",
+            "two_clusters-partition_balancing",
+            "three_clusters-read_write",
+            "three_clusters-no_partition_balancing",
+            "three_clusters-partition_balancing",
+        ],
         indirect=["logbroker_federation"],
+        scope="module",
     )
-    @pytest.mark.parametrize(
-        "use_partition_balancing", [False, True], ids=["no_partition_balancing", "partition_balancing"]
-    )
-    @pytest.mark.parametrize("kikimr", [{"pq_read_actor_retry_policy_max_time_ms": "5000"}], indirect=["kikimr"])
-    def test_stop_cluster(self, kikimr, logbroker_federation, use_partition_balancing):
+    def test_federation(self, kikimr, logbroker_federation, use_partition_balancing):
+        if use_partition_balancing is None:
+            self.check_read_write(kikimr, logbroker_federation)
+            return
+
         with ExitStack() as cleanup:
             cluster_names = list(logbroker_federation.ydb_cluster_endpoints)
             mode = "balanced" if use_partition_balancing else "unbalanced"

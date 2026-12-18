@@ -26,6 +26,7 @@ namespace NKikimr::NBlobDepot {
         XX(EvCollectGarbage) \
         XX(EvStatus) \
         XX(EvPatch) \
+        XX(EvAssimilate) \
         XX(EvCheckIntegrity) \
         // END
 
@@ -45,6 +46,7 @@ namespace NKikimr::NBlobDepot {
     };
 
     struct TTabletDisconnected {};
+    struct TBridgeGenerationCheck : TRequestContext {};
 
     struct TS3PutResult {
         std::optional<TString> Error;
@@ -147,6 +149,7 @@ namespace NKikimr::NBlobDepot {
             TEvBlobDepot::TEvQueryBlocksResult*,
             TEvBlobDepot::TEvCollectGarbageResult*,
             TEvBlobDepot::TEvCommitBlobSeqResult*,
+            TEvBlobDepot::TEvBridgeScanResult*,
             TEvBlobDepot::TEvResolveResult*,
             TEvBlobDepot::TEvPrepareWriteS3Result*,
 
@@ -323,6 +326,7 @@ namespace NKikimr::NBlobDepot {
                 hFunc(TEvBlobDepot::TEvQueryBlocksResult, HandleTabletResponse);
                 hFunc(TEvBlobDepot::TEvCollectGarbageResult, HandleTabletResponse);
                 hFunc(TEvBlobDepot::TEvCommitBlobSeqResult, HandleTabletResponse);
+                hFunc(TEvBlobDepot::TEvBridgeScanResult, HandleTabletResponse);
                 hFunc(TEvBlobDepot::TEvResolveResult, HandleTabletResponse);
                 hFunc(TEvBlobDepot::TEvPrepareWriteS3Result, HandleTabletResponse);
                 hFunc(NStorage::TEvNodeWardenBlobDepotS3RouterReady, Handle);
@@ -332,7 +336,7 @@ namespace NKikimr::NBlobDepot {
                 hFunc(TEvBlobStorage::TEvCheckIntegrityResult, HandleOtherResponse);
 
                 ENUMERATE_INCOMING_EVENTS(FORWARD_STORAGE_PROXY)
-                fFunc(TEvBlobStorage::EvAssimilate, HandleAssimilate);
+
                 hFunc(TEvBlobStorage::TEvBunchOfEvents, Handle);
                 cFunc(TEvPrivate::EvProcessPendingEvent, HandleProcessPendingEvent);
                 fFunc(TEvPrivate::EvPendingEventQueueWatchdog, HandlePendingEventQueueWatchdog);
@@ -379,7 +383,8 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr ev) {
             bool done = false;
-            if (const auto& info = ev->Get()->Info) {
+            GroupInfo = ev->Get()->Info;
+            if (const auto& info = GroupInfo) {
                 Y_ABORT_UNLESS(info->BlobDepotId);
                 if (TabletId != *info->BlobDepotId) {
                     ReleaseS3Wrapper();
@@ -448,6 +453,8 @@ namespace NKikimr::NBlobDepot {
             const ui64 QueryId;
         };
 
+        TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
+        bool ManagedBridgeChild = false;
         ui32 BlobDepotGeneration = 0;
         std::optional<ui32> DecommitGroupId;
         NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColor = {};
@@ -509,18 +516,24 @@ namespace NKikimr::NBlobDepot {
             , public TRequestSender
         {
         protected:
+            TIntrusivePtr<TBlobStorageGroupInfo> EncryptionInfo;
             std::unique_ptr<IEventHandle> Event; // original query event
+            size_t ChargedBytes = 0;
             const TMonotonic Received;
             const ui64 QueryId;
             mutable TString QueryIdString;
             const TMonotonic StartTime;
-            const TInstant Deadline;
+            TInstant Deadline;
             TMonotonic DeadlineMonotonic;
             std::multimap<TMonotonic, TQuery*>::iterator QueryWatchdogMapIter;
             NLog::EPriority WatchdogPriority = NLog::PRI_WARN;
             bool Destroyed = false;
             bool SkipBridgeAccountingForSubrequests = false;
             std::shared_ptr<TEvBlobStorage::TExecutionRelay> ExecutionRelay;
+            std::unique_ptr<IEventBase> PendingBridgeRead;
+            bool CheckLocalBridgeGeneration();
+            void IssueGenerationCheck();
+            void SendSuccess(std::unique_ptr<IEventBase> response);
             ui32 BlockChecksRemain = 3;
             NWilson::TSpan Span;
 
@@ -530,8 +543,15 @@ namespace NKikimr::NBlobDepot {
             TQuery(TBlobDepotAgent& agent, std::unique_ptr<IEventHandle> event, TMonotonic received);
             virtual ~TQuery();
 
+            std::optional<ui32> GetBridgeGroupGeneration() const;
+            TRope CryptPayload(const TRope& buffer, TLogoBlobID id, ui32 offset) const;
+            bool TryCharge(size_t bytes);
+            void Start();
+            void HandleGenerationCheck(const NKikimrBlobDepot::TEvBridgeScanResult& result);
+            ui32 RacingGeneration = 0;
             ui64 GetQueryNumber() const { return QueryId; }
             TInstant GetDeadline() const { return Deadline; }
+            void LimitHotWriteCreditWait();
             ui64 HotWriteCreditNeeded = 0;
             bool HotWriteCreditFailOnSlowDown = false;
             virtual void OnHotWriteCredit() { Y_ABORT(); }
@@ -612,14 +632,12 @@ namespace NKikimr::NBlobDepot {
 
         ui64 HotWriteCreditEpoch = 0;
         ui64 HotWriteCreditAvailable = 0;
-        // Include fixed request storage so tiny writes also stay bounded during an outage.
-        static constexpr ui64 HotWriteCreditWaiterOverhead = sizeof(TQuery) + sizeof(TEvBlobStorage::TEvPut) + sizeof(IEventHandle);
-        ui64 HotWriteCreditQueueBytes = 0;
+        bool SupportsHotWriteCreditRefill = false;
         bool HotWriteCreditInFlight = false;
         bool HotWriteCreditReturnScheduled = false;
         TIntrusiveList<TQuery, TPendingHotWriteCredit> QueriesWaitingForHotWriteCredit;
 
-        bool EnsureHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown);
+        bool ReserveHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown);
         bool RemoveHotWriteCreditWaiter(TQuery *query);
         void ProcessHotWriteCreditQueue();
         void ScheduleReturnIdleHotWriteCredits();
@@ -658,8 +676,9 @@ namespace NKikimr::NBlobDepot {
         // Dispatch stays FIFO, while deadlines can expire in a different order.
         TPendingEventExpirations PendingEventExpirations;
         TWakeupTimer PendingEventQueueTimer;
-        size_t PendingEventBytes = 0;
-        static constexpr size_t MaxPendingEventBytes = 32'000'000; // ~32 MB
+        // Queued events and executing queries share one budget, including their S3 read requests.
+        size_t RequestBytes = 0;
+        static constexpr size_t MaxRequestBytes = 32'000'000;
         static constexpr TDuration EventExpirationTime = TDuration::Seconds(60);
         // A query cancellation can unlink pending reads during agent destruction.
         std::list<ui64> PendingS3Reads;
@@ -671,13 +690,13 @@ namespace NKikimr::NBlobDepot {
 
         template<ui32 EventType> TQuery *CreateQuery(std::unique_ptr<IEventHandle> ev, TMonotonic received);
         void HandleStorageProxy(TAutoPtr<IEventHandle> ev);
-        void HandleAssimilate(TAutoPtr<IEventHandle> ev);
+
         void HandlePendingEvent();
         void HandleProcessPendingEvent();
         TPendingEvent ExtractPendingEvent(TPendingEventQueue::iterator it);
         void ExpirePendingEvent(TPendingEventQueue::iterator it);
         void ClearPendingEventQueue(const TString& reason);
-        void ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received);
+        void ProcessStorageEvent(std::unique_ptr<IEventHandle> ev, TMonotonic received, size_t size);
         void SchedulePendingEventQueueWatchdog();
         void HandlePendingEventQueueWatchdog(const TAutoPtr<IEventHandle>& ev);
         void Handle(TEvBlobStorage::TEvBunchOfEvents::TPtr ev);

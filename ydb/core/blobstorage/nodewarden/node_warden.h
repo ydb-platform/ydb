@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/base/bridge_failover_on_startup.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
@@ -37,6 +38,7 @@ namespace NKikimr {
         std::unique_ptr<NKikimrConfig::TDomainsConfig> DomainsConfig;
         std::unique_ptr<NKikimrConfig::TSelfManagementConfig> SelfManagementConfig;
         std::unique_ptr<NKikimrConfig::TBridgeConfig> BridgeConfig;
+        std::optional<TBridgeFailoverOnStartup> BridgeFailoverOnStartup;
         std::unique_ptr<NKikimrConfig::TDynamicNodeConfig> DynamicNodeConfig;
         TString ConfigDirPath;
         std::optional<NKikimrBlobStorage::TYamlConfig> YamlConfig;

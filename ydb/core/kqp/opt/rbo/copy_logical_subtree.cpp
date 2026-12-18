@@ -4,7 +4,6 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 
 namespace NKikimr::NKqp {
-namespace {
 
 bool IsRepeatable(const TExprNode::TPtr& expression) {
     return !expression || !FindNode(expression, [](const TExprNode::TPtr& node) {
@@ -12,6 +11,11 @@ bool IsRepeatable(const TExprNode::TPtr& expression) {
             || node->IsCallable({"Udf", "ScriptUdf", "SqlCall"});
     });
 }
+
+namespace {
+
+// Without it the operator overload below would hide the expression overload from the calls in this namespace.
+using NKikimr::NKqp::IsRepeatable;
 
 bool CanDuplicateAggregation(const TOpAggregate& aggregate) {
     // Deliberately ignore input types and reduction-order differences.
@@ -45,7 +49,9 @@ bool IsRepeatable(const IOperator& op) {
             return !read.Limit && (!read.RangeInfo ||
                 (IsRepeatable(read.RangeInfo->ComputeNode) &&
                  std::all_of(read.RangeInfo->PointPrefixes.begin(), read.RangeInfo->PointPrefixes.end(),
-                             [](const TOpRead::TPointPrefix& prefix) { return IsRepeatable(prefix.Points); })));
+                             [](const TOpRead::TPointPrefix& prefix) {
+                                 return IsRepeatable(prefix.Points) && IsRepeatable(prefix.Predicate);
+                             })));
         }
         case EOperator::EmptySource:
             return IsRepeatable(CastOperator<TOpEmptySource>(op).Input);
@@ -288,7 +294,12 @@ TIntrusivePtr<IOperator> TOpFilter::CopyImpl(TInfoUnitRegistry&, TSubstitutions&
     return MakeIntrusive<TOpFilter>(GetInput(), Pos, TPhysicalOpProps{}, FilterExpr, PartiallyPushedDown);
 }
 
-TIntrusivePtr<IOperator> TOpJoin::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
+TIntrusivePtr<IOperator> TOpJoin::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
+    if (IsMarkJoin()) {
+        // The mark is the one column a join defines.
+        return MakeIntrusive<TOpJoin>(GetLeftInput(), GetRightInput(), Pos, JoinKeys, MarkKeys,
+            CopyDefinition(*MarkOutput, registry, renames));
+    }
     return MakeIntrusive<TOpJoin>(GetLeftInput(), GetRightInput(), Pos, JoinKind, JoinKeys, JoinFilters);
 }
 

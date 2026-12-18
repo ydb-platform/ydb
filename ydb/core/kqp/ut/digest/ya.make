@@ -13,6 +13,7 @@ PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/ut/common
     ydb/core/scheme/table_digest
+    ydb/core/sys_view/common
     ydb/library/table_digest
     ydb/library/yql/udfs/digest
     contrib/libs/openssl

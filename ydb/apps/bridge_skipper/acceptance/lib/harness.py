@@ -152,6 +152,7 @@ class Controller:
 
     async def execute(self, plan, request_id=None):
         return await self.post("/api/operations", {
+            "acknowledge_database_risk": plan["database_impact"]["requires_acknowledgement"],
             "plan_id": plan["plan_id"], "request_id": request_id or uuid.uuid4().hex}, expected=202)
 
     async def until(self, predicate, message, timeout=40):
@@ -183,7 +184,7 @@ class Controller:
 
 
 class Environment:
-    def __init__(self, binary, root, names=("a", "b"), mode="auto", initial=None, timing=None, mock_heartbeat_timeout=0.4):
+    def __init__(self, binary, root, names=("a", "b"), mode="auto", initial=None, timing=None, mock_heartbeat_timeout=1.0):
         self.root = Path(root)
         self.ports = PortManager()
         topology = Topology(
@@ -228,8 +229,10 @@ class Environment:
             try:
                 await self.controller.stop()
             finally:
-                (self.root / "requestlog.json").write_text(json.dumps(self.events(), indent=2))
-                await self.cluster.stop()
+                try:
+                    (self.root / "requestlog.json").write_text(json.dumps(self.events(), indent=2))
+                finally:
+                    await self.cluster.stop()
         finally:
             self.ports.release()
 

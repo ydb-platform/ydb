@@ -1,7 +1,10 @@
 #pragma once
 
+#include "database_status.h"
+
 #include <ydb/apps/bridge_skipper/config/config.h>
 #include <ydb/apps/bridge_skipper/domain/health.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/settings.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_bridge.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/monitoring/monitoring.h>
@@ -19,8 +22,14 @@
 
 namespace NBridgeSkipper {
 
+inline constexpr auto DatabaseRpcDeadlineSlack = TDuration::Seconds(2);
+
 // The two GetClusterState variants have independent outstanding-call slots.
-enum class EYdbMethod { PlainState, ConnectivityState, SelfCheck, Update, Inventory };
+enum class EYdbMethod {
+    PlainState, ConnectivityState, SelfCheck, Update, Inventory,
+    DatabaseStorage, DatabaseRecheck, DatabaseList, DatabaseListRecheck, DatabaseOwner, DatabaseOwnerRecheck
+};
+EYdbMethod WireMethod(EYdbMethod method);
 
 // The metric and log name of a method.
 TString ToString(EYdbMethod method);
@@ -71,6 +80,14 @@ struct TInventoryResult {
     TString Error;
 };
 
+struct TDatabaseResult {
+    TRpcResult Rpc;
+    std::shared_ptr<TDatabaseStorage> Storage;
+    std::vector<std::string> Paths;
+    TString Database;
+    TString Owner;
+};
+
 class TRedactor;
 
 // Raw MainConfig/StorageConfig supply the discovery database with main-first merging;
@@ -112,6 +129,7 @@ private:
     std::vector<TString> RedactionTokens(const std::shared_ptr<TTokenVersion>& first) const;
     TMaybe<TString> File;
     mutable std::mutex Mutex;
+    ui64 ReloadGeneration = 0;
     std::shared_ptr<TTokenVersion> Current;
     mutable std::map<const TTokenVersion*, std::weak_ptr<TTokenVersion>> Active;
     TTokenLoader Loader;
@@ -140,6 +158,11 @@ TString SdkStatusName(NYdb::EStatus status);
 // The A5 table; any other status, including an unknown value, is Ambiguous.
 EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status);
 
+TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
+    TRpcResult rpc, const TRedactor& redactor);
+// A serverless database is owned by its shared database. A reply for another path leaves Owner empty.
+TDatabaseResult DecodeDatabaseOwner(const NYdb::NCms::TGetDatabaseStatusResult& result,
+    TRpcResult rpc, const TRedactor& redactor, const TString& database);
 // Decode before constructing name-keyed maps; an invalid response retains Error.
 TStateResult DecodeStateResult(
     const NYdb::NBridge::TGetClusterStateResult& result,
@@ -167,6 +190,8 @@ public:
     // True: an attempt was accepted and completed owns its eventual result.
     virtual bool Update(TRpcRequest request, TPlan plan, TUpdateAuthorization authorization,
         std::function<void(TUpdateResult)> completed) = 0;
+    virtual void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) = 0;
     virtual void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) = 0;
     // Owning actor only; removal requires all endpoint invocations to settle.
     virtual void AddEndpoint(const TEndpoint& endpoint, const TString& pile) = 0;

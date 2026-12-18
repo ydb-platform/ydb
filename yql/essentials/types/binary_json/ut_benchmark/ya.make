@@ -1,14 +1,10 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 # Fails on Windows.
 NO_BUILD_IF(OS_WINDOWS)
 
 G_BENCHMARK()
 
 TAG(ya:fat)
-
 SIZE(LARGE)
-
 TIMEOUT(600)
 
 IF (BENCHMARK_MAKE_LARGE_PART)
@@ -33,5 +29,8 @@ PEERDIR(
 )
 
 YQL_LAST_ABI_VERSION()
+
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

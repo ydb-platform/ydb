@@ -146,6 +146,8 @@ using TAccessors = std::tuple<
         TProto* (NKikimrConfig::TAppConfig::*)()
     >;
 
+bool ReadConfigPartFromFile(TConfigRefs refs, const char* optname, google::protobuf::Message* config);
+
 template <class TFieldTag>
 auto MutableConfigPart(
         TConfigRefs refs,
@@ -159,7 +161,6 @@ auto MutableConfigPart(
     ui32 kind = NKikimrConfig::TAppConfig::GetFieldIdByFieldTag(tag);
 
     auto& configUpdateTracer = refs.Tracer;
-    auto& errorCollector = refs.ErrorCollector;
     auto& protoConfigFileProvider = refs.ProtoConfigFileProvider;
 
     if ((appConfig.*hasConfig)()) {
@@ -169,18 +170,7 @@ auto MutableConfigPart(
     if (optname && protoConfigFileProvider.Has(optname)) {
         auto *res = (appConfig.*mutableConfig)();
 
-        TString path = protoConfigFileProvider.Get(optname);
-        const TString protoString = protoConfigFileProvider.GetProtoFromFile(path, errorCollector);
-        // TODO(Enjeciton): CFG-UX-0 handle error collector errors
-        TString parseError;
-        const bool result = ParsePBFromString(protoString, res, &parseError);
-        if (!result) {
-            TStringBuilder message;
-            message << "Failed to parse protobuf file " << path.Quote();
-            if (parseError) {
-                message << ": " << parseError;
-            }
-            errorCollector.Fatal(message, "YDBE-10024");
+        if (!ReadConfigPartFromFile(refs, optname, res)) {
             return nullptr;
         }
 
@@ -199,48 +189,12 @@ auto MutableConfigPart(
     return nullptr;
 }
 
-template<typename TFieldTag>
-auto MutableConfigPartMerge(
-    TConfigRefs refs,
-    const char *optname,
-    TFieldTag tag,
-    NKikimrConfig::TAppConfig& appConfig,
-    TCallContext callCtx) -> decltype((appConfig.*std::get<2>(NKikimrConfig::TAppConfig::GetFieldAccessorsByFieldTag(tag)))())
-{
-    auto mutableConfig = std::get<2>(NKikimrConfig::TAppConfig::GetFieldAccessorsByFieldTag(tag));
-    ui32 kind = NKikimrConfig::TAppConfig::GetFieldIdByFieldTag(tag);
-
-    auto& configUpdateTracer = refs.Tracer;
-    auto& errorCollector = refs.ErrorCollector;
-    auto& protoConfigFileProvider = refs.ProtoConfigFileProvider;
-
-    if (protoConfigFileProvider.Has(optname)) {
-        typename std::remove_reference<decltype(*(appConfig.*mutableConfig)())>::type cfg;
-
-        TString path = protoConfigFileProvider.Get(optname);
-        const TString protoString = protoConfigFileProvider.GetProtoFromFile(path, errorCollector);
-        // TODO(Enjection): CFG-UX-0 handle error collector errors
-        TString parseError;
-        const bool result = ParsePBFromString(protoString, &cfg, &parseError);
-        if (!result) {
-            TStringBuilder message;
-            message << "Failed to parse protobuf file " << path.Quote();
-            if (parseError) {
-                message << ": " << parseError;
-            }
-            errorCollector.Fatal(message, "YDBE-10024");
-            return nullptr;
-        }
-
-        auto *res = (appConfig.*mutableConfig)();
-        res->MergeFrom(cfg);
-
-        configUpdateTracer.AddUpdate(kind, TConfigItemInfo::EUpdateKind::MutableConfigPartFromFile, callCtx);
-
-        return res;
+inline std::optional<TString> GetSeedNodeRegistrationToken(const NKikimrProto::TAuthConfig& auth) {
+    // The protobuf default would override client certificate authentication.
+    if (!auth.HasNodeRegistrationToken() || auth.GetNodeRegistrationToken().empty()) {
+        return std::nullopt;
     }
-
-    return nullptr;
+    return auth.GetNodeRegistrationToken();
 }
 
 void AddProtoConfigOptions(IProtoConfigFileProvider& out);
@@ -446,6 +400,20 @@ struct TCommonAppOptions {
             .RequiredArgument("ADDR").StoreResult(&NodeAddress);
         opts.AddLongOption("bridge-pile-name", "pile name for bridged mode")
             .RequiredArgument("PILE").StoreResult(&BridgePileName);
+        // The configs dispatcher replays the startup arguments when rebuilding its candidate configuration.
+        // Only the server command acts on these options.
+        opts.AddLongOption("bridge-failover-pile", "Disconnect this primary pile once at startup after it has been stopped or fenced")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-new-primary", "Make this synchronized pile the new primary by starting a node in it")
+            .RequiredArgument("PILE");
+        opts.AddLongOption("bridge-failover-expected-generation",
+            "Latest committed bridge cluster-state generation. Independently verify the generation and that the new "
+            "primary was SYNCHRONIZED in that state before attempting failover. The starting pile's local state can be stale")
+            .RequiredArgument("GENERATION");
+        opts.AddLongOption("bridge-failover-attempt-file",
+            "Unused absolute path in a trusted directory on persistent local storage. The server creates this file "
+            "before attempting startup failover. Keep the file and remove the startup failover options after the attempt")
+            .RequiredArgument("PATH");
         opts.AddLongOption("node-host", "hostname for dynamic node")
             .RequiredArgument("NAME").StoreResult(&NodeHost);
         opts.AddLongOption("node-resolve-host", "resolve hostname for dynamic node")
@@ -1213,6 +1181,9 @@ public:
 
     void ValidateOptions(const NLastGetopt::TOpts& opts, const NLastGetopt::TOptsParseResult& parseResult) override {
         MbusAppOptions.ValidateCliOptions(opts, parseResult);
+        if (parseResult.Has("bridge-failover-pile") && !CommonAppOptions.IsStaticNode()) {
+            throw TMisuseException() << "Startup bridge failover requires a static storage node";
+        }
     }
 
     void Parse(const TVector<TString>& freeArgs, NYamlConfig::IConfigSwissKnife* csk) override {
@@ -1264,9 +1235,18 @@ public:
             ParseSeedNodes(CommonAppOptions);
         }
 
+        // Read the token before bootstrap, but merge it only after YAML has supplied its auth config.
+        std::optional<NKikimrProto::TAuthConfig> authTokens;
+        if (ProtoConfigFileProvider.Has(AUTH_TOKEN_FILE)) {
+            if (!ReadConfigPartFromFile(refs, AUTH_TOKEN_FILE, &authTokens.emplace())) {
+                return;
+            }
+        }
+
         if (CommonAppOptions.IsStaticNode() && !yamlConfigs.Main && CommonAppOptions.NodeKind != NODE_KIND_YQ) {
             if (CommonAppOptions.SeedNodesFile) {
-                InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage);
+                const auto& auth = authTokens && authTokens->HasNodeRegistrationToken() ? *authTokens : AppConfig.GetAuthConfig();
+                InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage, auth);
                 Y_ABORT_UNLESS(yamlConfigs.Main);
                 yamlConfigs.MainSource = "main YAML config fetched from seed nodes";
                 yamlConfigs.AllowUnknownFields = true;
@@ -1284,7 +1264,7 @@ public:
             ApplyMainYamlConfig(refs, yamlConfigs, AppConfig);
         }
 
-        OptionMerge(AUTH_TOKEN_FILE, TCfg::TAuthConfigFieldTag{});
+        MergeAuthTokens(authTokens);
 
         // start memorylog as soon as possible
         Option("memorylog-file", TCfg::TMemoryLogConfigFieldTag{}, &TInitialConfiguratorImpl::InitMemLog);
@@ -1337,7 +1317,7 @@ public:
         Option("pqcd-file", TCfg::TPQClusterDiscoveryConfigFieldTag{});
         Option("netclassifier-file", TCfg::TNetClassifierConfigFieldTag{});
         Option(AUTH_FILE, TCfg::TAuthConfigFieldTag{});
-        OptionMerge(AUTH_TOKEN_FILE, TCfg::TAuthConfigFieldTag{});
+        MergeAuthTokens(authTokens);
         Option("key-file", TCfg::TKeyConfigFieldTag{});
         Option("pdisk-key-file", TCfg::TPDiskKeyConfigFieldTag{});
         Option("sqs-file", TCfg::TSqsConfigFieldTag{});
@@ -1445,10 +1425,14 @@ public:
         }
     }
 
-    template <class TTag>
-    void OptionMerge(const char* optname, TTag tag, const NCompat::TSourceLocation location = NCompat::TSourceLocation::current()) {
-        NConfig::TConfigRefs refs{ConfigUpdateTracer, ErrorCollector, ProtoConfigFileProvider};
-        MutableConfigPartMerge(refs, optname, tag, AppConfig, TCallContext::From(location));
+    void MergeAuthTokens(const std::optional<NKikimrProto::TAuthConfig>& authTokens,
+            const NCompat::TSourceLocation location = NCompat::TSourceLocation::current()) {
+        if (authTokens) {
+            AppConfig.MutableAuthConfig()->MergeFrom(*authTokens);
+            using TCfg = NKikimrConfig::TAppConfig;
+            ConfigUpdateTracer.AddUpdate(TCfg::GetFieldIdByFieldTag(TCfg::TAuthConfigFieldTag{}),
+                TConfigItemInfo::EUpdateKind::MutableConfigPartFromFile, location);
+        }
     }
 
     void PreFillLabels(const NConfig::TCommonAppOptions& cf) {
@@ -1710,7 +1694,8 @@ public:
         }
     }
 
-    void InitConfigFromSeedNodes(TString& mainYamlConfigString, std::optional<TString>& storageYamlConfigString) {
+    void InitConfigFromSeedNodes(TString& mainYamlConfigString, std::optional<TString>& storageYamlConfigString,
+            const NKikimrProto::TAuthConfig& auth) {
         if (!AppConfig.GetConfigDirPath()) {
             throw TInitializationException("YDBE-10019") << "Seed nodes file provided, but config dir path is not set";
         }
@@ -1723,8 +1708,11 @@ public:
         std::ranges::sort(hostOptions);
         auto [begin, end] = std::ranges::unique(hostOptions);
         hostOptions.erase(begin, end);
-        auto result = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger,
-            hostOptions, CommonAppOptions.InterconnectPort);
+        auto result = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger, {
+            .HostOptions = std::move(hostOptions),
+            .InterconnectPort = CommonAppOptions.InterconnectPort,
+            .NodeRegistrationToken = GetSeedNodeRegistrationToken(auth),
+        });
         if (!result || !result->IsSuccess()) {
             throw TInitializationException("YDBE-10020")
                 << (result
@@ -1807,7 +1795,9 @@ public:
             throw TInitializationException("YDBE-10023") << "No seed nodes provided";
         }
 
-        auto cfgResult = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger, {}, 0);
+        auto cfgResult = ConfigClient.FetchConfig(CommonAppOptions.GrpcSslSettings, CommonAppOptions.SeedNodes, Env, Logger, {
+            .NodeRegistrationToken = GetSeedNodeRegistrationToken(AppConfig.GetAuthConfig()),
+        });
         if (!cfgResult || !cfgResult->IsSuccess()) {
             Logger.Out() << (cfgResult
                 ? DescribeFetchConfigFailure("from seed nodes", *cfgResult)

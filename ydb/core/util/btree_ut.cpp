@@ -102,6 +102,207 @@ Y_UNIT_TEST_SUITE(TBTreeTest) {
         UNIT_ASSERT_VALUES_EQUAL(seen[lastKey + 1], 54321);
     }
 
+    struct TStreamSplitPolicy {
+        static constexpr size_t SpareSlots = 2;
+        static constexpr ui64 StreamStride = 1u << 20;
+
+        static bool SameStream(ui64 left, ui64 right) {
+            return left / StreamStride == right / StreamStride;
+        }
+    };
+
+    using TStreamTree = TBTree<ui64, ui64, TLess<ui64>, TMemoryPool, 1024, TStreamSplitPolicy>;
+
+    Y_UNIT_TEST(StreamLeaves) {
+        constexpr ui64 streamB = TStreamSplitPolicy::StreamStride;
+        constexpr size_t capacity = TStreamTree::LeafPageCapacity;
+        constexpr size_t fillTarget = capacity - TStreamSplitPolicy::SpareSlots;
+        constexpr size_t recordsB = capacity - 3;
+
+        TMemoryPool pool(8192);
+        TStreamTree tree(pool);
+        auto insert = [&](ui64 key) {
+            UNIT_ASSERT(tree.Emplace(key, tree.Size() + 1));
+        };
+
+        for (ui64 key : {0, 2, 4}) {
+            insert(key);
+        }
+        // Fill the mixed leaf with inserts before its physical end.
+        for (size_t i = recordsB; i > 0; --i) {
+            insert(streamB + 2 * (i - 1));
+        }
+
+        // Split a mixed leaf so the next record after stream A begins stream B.
+        insert(6);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetHeight(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetLeafRecordsCopied(), capacity);
+
+        auto access = tree.SafeAccess();
+        auto left = access.Iterator();
+        UNIT_ASSERT(left.SeekFirst());
+        const auto* leftFirst = &left.GetKey();
+        auto pageRequests = tree.GetPageRequests();
+        for (size_t i = 4; i < fillTarget; ++i) {
+            insert(2 * i);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetPageRequests(), pageRequests);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetLeafRecordsCopied(), capacity);
+
+        auto forwards = access.Iterator();
+        auto backwards = access.Iterator();
+        UNIT_ASSERT(forwards.SeekFirst());
+        UNIT_ASSERT(backwards.SeekExact(streamB));
+        const auto cutoff = tree.Size();
+
+        // Rollover between two existing leaves requests one leaf and a parent copy.
+        insert(2 * fillTarget);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetPageRequests(), pageRequests + 2);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetLeafRecordsCopied(), capacity);
+        UNIT_ASSERT(left.SeekFirst());
+        UNIT_ASSERT(&left.GetKey() == leftFirst);
+
+        for (size_t i = 0; i < fillTarget; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(forwards.GetKey(), 2 * i);
+            UNIT_ASSERT(forwards.Next());
+        }
+        UNIT_ASSERT(forwards.GetValue() > cutoff);
+        UNIT_ASSERT(forwards.Next());
+        UNIT_ASSERT_VALUES_EQUAL(forwards.GetKey(), streamB);
+
+        UNIT_ASSERT(backwards.Prev());
+        UNIT_ASSERT(backwards.GetValue() > cutoff);
+        for (size_t i = fillTarget; i > 0; --i) {
+            UNIT_ASSERT(backwards.Prev());
+            UNIT_ASSERT_VALUES_EQUAL(backwards.GetKey(), 2 * (i - 1));
+        }
+        UNIT_ASSERT(!backwards.Prev());
+
+        // An older ID at the physical end has a same-stream successor.
+        pageRequests = tree.GetPageRequests();
+        insert(2 * fillTarget - 1);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetPageRequests(), pageRequests);
+        insert(1);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetPageRequests(), pageRequests + 1);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetLeafCopies(), 1u);
+        UNIT_ASSERT(!tree.Emplace(0, 999));
+        UNIT_ASSERT_VALUES_EQUAL(*tree.FindPtr(0), 1u);
+
+        // End-of-tree rollover also preserves the existing left page.
+        auto right = access.Iterator();
+        UNIT_ASSERT(right.SeekExact(streamB));
+        const auto* rightFirst = &right.GetKey();
+        pageRequests = tree.GetPageRequests();
+        insert(streamB + 2 * recordsB);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetPageRequests(), pageRequests);
+        insert(streamB + 2 * fillTarget);
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetPageRequests(), pageRequests + 2);
+        UNIT_ASSERT(right.SeekExact(streamB));
+        UNIT_ASSERT(&right.GetKey() == rightFirst);
+        UNIT_ASSERT(right.SeekLast());
+        UNIT_ASSERT_VALUES_EQUAL(right.GetKey(), streamB + 2 * fillTarget);
+        UNIT_ASSERT(!right.Next());
+    }
+
+    Y_UNIT_TEST(ParkedLeafMemoryDuringLateWrites) {
+        constexpr size_t fill = TStreamTree::LeafPageCapacity - TStreamSplitPolicy::SpareSlots;
+        constexpr ui64 gap = 4096;
+        constexpr size_t lateWrites = 512;
+        auto measure = [&](bool park) {
+            TMemoryPool pool(8192);
+            TStreamTree tree(pool);
+            for (size_t i = 0; i < 2 * fill; ++i) {
+                UNIT_ASSERT(tree.Emplace(i * gap, i + 1));
+            }
+            auto reader = tree.SafeAccess().Iterator();
+            UNIT_ASSERT(reader.SeekFirst());
+            if (!park) {
+                reader.Invalidate();
+            }
+            // Rewrite the two leaves on opposite sides of the same boundary.
+            for (size_t i = 1; i <= lateWrites; ++i) {
+                UNIT_ASSERT(tree.Emplace((fill - 2) * gap + i, 0));
+                UNIT_ASSERT(tree.Emplace(fill * gap + gap - i, 0));
+            }
+            const auto peak = pool.MemoryAllocated();
+            if (park) {
+                size_t expected = 0;
+                do {
+                    if (reader.GetValue()) {
+                        UNIT_ASSERT_VALUES_EQUAL(reader.GetKey(), expected++ * gap);
+                    }
+                } while (reader.Next());
+                UNIT_ASSERT_VALUES_EQUAL(expected, 2 * fill);
+            }
+            return peak;
+        };
+        const auto unpositioned = measure(false);
+        const auto positioned = measure(true);
+        UNIT_ADD_METRIC("unpositioned_arena_bytes", unpositioned);
+        UNIT_ADD_METRIC("positioned_arena_bytes", positioned);
+        UNIT_ASSERT_C(positioned <= unpositioned + 8 * 1024,
+            "peak arena bytes with unpositioned reader: " << unpositioned << ", positioned: " << positioned);
+    }
+
+    Y_UNIT_TEST(CopiedCursorsKeepTheirPage) {
+        constexpr size_t fillTarget = TStreamTree::LeafPageCapacity - TStreamSplitPolicy::SpareSlots;
+        constexpr size_t cutoff = 3 * fillTarget;
+
+        TMemoryPool pool(8192);
+        TStreamTree tree(pool);
+        for (size_t i = 0; i < cutoff; ++i) {
+            UNIT_ASSERT(tree.Emplace(2 * i, i + 1));
+        }
+
+        auto forwards = tree.SafeAccess().Iterator();
+        auto backwards = tree.SafeAccess().Iterator();
+        UNIT_ASSERT(forwards.SeekFirst());
+        UNIT_ASSERT(backwards.SeekLast());
+        auto forwardCopy = forwards;
+        TStreamTree::TSafeIterator backwardCopy;
+        backwardCopy = backwards;
+        UNIT_ASSERT(forwards.SeekLast());
+        backwards = {};
+
+        // Replace the parked leaves and insert enough new leaves to split the parent.
+        for (size_t i = 0; i < cutoff; ++i) {
+            UNIT_ASSERT(tree.Emplace(2 * i + 1, cutoff + 1));
+        }
+        const size_t end = 2 * cutoff + fillTarget * TStreamTree::InnerPageCapacity;
+        for (size_t key = 2 * cutoff; key < end; ++key) {
+            UNIT_ASSERT(tree.Emplace(key, cutoff + 1));
+        }
+        UNIT_ASSERT(tree.GetHeight() >= 3);
+
+        auto movingCopy = forwardCopy;
+        size_t next = 0;
+        for (; movingCopy.IsValid(); movingCopy.Next()) {
+            if (movingCopy.GetValue() <= cutoff) {
+                UNIT_ASSERT_VALUES_EQUAL(movingCopy.GetKey(), 2 * next);
+                ++next;
+                UNIT_ASSERT_VALUES_EQUAL(movingCopy.GetValue(), next);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(next, cutoff);
+        UNIT_ASSERT_VALUES_EQUAL(forwardCopy.GetKey(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(forwardCopy.GetValue(), 1u);
+
+        for (; backwardCopy.IsValid(); backwardCopy.Prev()) {
+            if (backwardCopy.GetValue() <= cutoff) {
+                UNIT_ASSERT_VALUES_EQUAL(backwardCopy.GetValue(), next);
+                --next;
+                UNIT_ASSERT_VALUES_EQUAL(backwardCopy.GetKey(), 2 * next);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(next, 0u);
+
+        forwardCopy = {};
+        movingCopy = {};
+        backwardCopy = {};
+        forwards = {};
+        UNIT_ASSERT_VALUES_EQUAL(tree.GetLiveReaders(), 0u);
+    }
+
     Y_UNIT_TEST(ClearAndReuse) {
         using TTree = TBTree<int, int>;
 

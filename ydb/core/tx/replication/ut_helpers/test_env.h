@@ -13,12 +13,15 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/async.h>
 
+#include <util/generic/scope.h>
+
 namespace NKikimr::NReplication::NTestHelpers {
 
 class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
 public:
     TFeatureFlags() {
         FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
     }
 };
 
@@ -218,6 +221,16 @@ public:
     }
 
     ~TEnv() {
+        auto& runtime = GetRuntime();
+        // gRPC shutdown progresses in wall time. Pace simulated timers while
+        // waiting for accepted RPCs, rather than fast-forwarding through them.
+        const bool wasFastSimulatedTime = !runtime.IsRealThreads() && runtime.SetFastSimulatedTime(false);
+        Y_DEFER {
+            if (wasFastSimulatedTime) {
+                runtime.SetFastSimulatedTime(true);
+            }
+        };
+
         RunCall([&] {
             Server.ShutdownGRpc();
         });

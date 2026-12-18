@@ -13,6 +13,48 @@
 
 namespace NKikimr::NStorage {
 
+    void TNodeWarden::SendBridgeReadLayouts(TGroupId groupId, bool resolveMissing) {
+        const auto proxies = BridgeProxies.find(groupId);
+        if (proxies == BridgeProxies.end() ||
+                std::ranges::none_of(proxies->second, [](const auto& proxy) { return proxy.second; })) {
+            return;
+        }
+
+        std::vector<TBridgePileReadLayout> layouts;
+        const auto parent = Groups.find(groupId.GetRawId());
+        if (parent != Groups.end() && parent->second.Info && parent->second.Info->IsBridged()) {
+            const auto& state = parent->second.Info->Group->GetBridgeGroupState();
+            layouts.resize(state.PileSize());
+            NBridge::ForEachGroupPile(state, [&](TBridgePileId pileId, const auto& part) {
+                const ui32 id = part.GetGroupId();
+                if (EjectedGroups.contains(id)) {
+                    return;
+                }
+                const auto it = Groups.find(id);
+                if (it == Groups.end() || !it->second.Info || it->second.Info->GroupGeneration < part.GetGroupGeneration()) {
+                    if (resolveMissing && (it == Groups.end() || !it->second.GroupResolver)) {
+                        RequestGroupConfig(id, Groups[id]);
+                    }
+                    return;
+                }
+                auto& child = it->second;
+                if (child.Info->GroupGeneration == part.GetGroupGeneration() &&
+                        child.Info->GetBridgeProxyGroupId() == groupId) {
+                    if (!child.NodeLayoutInfo) {
+                        child.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId],
+                            child.Info, NodeLocationMap);
+                    }
+                    layouts[pileId.GetPileIndex()] = {child.Info, child.NodeLayoutInfo};
+                }
+            });
+        }
+        for (const auto& [actor, subscribed] : proxies->second) {
+            if (subscribed) {
+                Send(actor, new TEvBridgeProxyReadLayouts(layouts));
+            }
+        }
+    }
+
     TIntrusivePtr<TBlobStorageGroupInfo> TNodeWarden::NeedGroupInfo(ui32 groupId) {
         if (EjectedGroups.count(groupId)) {
             return nullptr;
@@ -102,7 +144,7 @@ namespace NKikimr::NStorage {
     }
 
     bool TNodeWarden::ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
-            bool fromController, bool fromResolver) {
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts) {
         // if the group is marked as 'ejected', this is a race
         if (EjectedGroups.count(groupId)) {
             return false;
@@ -122,6 +164,7 @@ namespace NKikimr::NStorage {
         // obtain group record
         const auto [it, _] = Groups.try_emplace(groupId);
         TGroupRecord& group = it->second;
+        const auto previousInfo = group.Info;
         group.MaxKnownGeneration = Max(group.MaxKnownGeneration, generation);
         // forget pending queries
         if (fromController) {
@@ -147,6 +190,15 @@ namespace NKikimr::NStorage {
             // apply basic protobuf changes
             if (!currentGroup || currentGroup->GetGroupGeneration() < newGroup->GetGroupGeneration()) {
                 currentGroup.emplace(*newGroup);
+            }
+            if (fromController && TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Virtual &&
+                    currentGroup->HasBridgeProxyGroupId()) {
+                // A syncer can populate these cache entries before either proxy is started.
+                // Keep the subscriptions when registering on a new controller pipe.
+                group.MustSubscribe = true;
+                if (const ui32 parentId = currentGroup->GetBridgeProxyGroupId(); !EjectedGroups.contains(parentId)) {
+                    Groups[parentId].MustSubscribe = true;
+                }
             }
 
             // apply encryption parameters from new protobuf
@@ -251,6 +303,8 @@ namespace NKikimr::NStorage {
             group.Info = TBlobStorageGroupInfo::Parse(*currentGroup, &mainKey, &err);
             if (group.Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
                 group.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId], group.Info, NodeLocationMap);
+            } else {
+                group.NodeLayoutInfo.Reset();
             }
             Y_ABORT_UNLESS(group.EncryptionParams.HasEncryptionMode());
             if (const TString& s = err.Str()) {
@@ -333,6 +387,26 @@ namespace NKikimr::NStorage {
             group.GroupResolver = {};
         }
 
+        if (previousInfo != group.Info) {
+            auto updateLayouts = [&](TGroupId id, bool resolveMissing = false) {
+                if (!pendingLayouts) {
+                    SendBridgeReadLayouts(id, resolveMissing);
+                } else if (BridgeProxies.contains(id)) {
+                    (*pendingLayouts)[id] |= resolveMissing;
+                }
+            };
+            const auto id = TGroupId::FromValue(groupId);
+            updateLayouts(id, true);
+            const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
+            const auto previousParent = previousInfo ? previousInfo->GetBridgeProxyGroupId() : std::nullopt;
+            if (parent && *parent != id) {
+                updateLayouts(*parent);
+            }
+            if (previousParent && previousParent != parent && *previousParent != id) {
+                updateLayouts(*previousParent);
+            }
+        }
+
         bool syncersChanged = false;
         for (auto it = WorkingSyncers.lower_bound(TWorkingSyncer{.BridgeProxyGroupId = TGroupId::FromValue(groupId)});
                 it != WorkingSyncers.end() && it->BridgeProxyGroupId.GetRawId() == groupId; ++it) {
@@ -345,14 +419,18 @@ namespace NKikimr::NStorage {
         YDB_LOG_DEBUG("RequestGroupConfig",
             {"marker", "NW98"},
             {"groupId", groupId});
-        if (TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Static) {
+        const auto type = TGroupID(groupId).ConfigurationType();
+        if (type == EGroupConfigurationType::Static) {
             // do nothing, configs arrive through distributed configuration
         } else if (group.GetGroupRequestPending) {
-            Y_ABORT_UNLESS(group.GroupResolver);
+            Y_ABORT_UNLESS(type == EGroupConfigurationType::Virtual || group.GroupResolver);
         } else {
             Y_ABORT_UNLESS(!group.GroupResolver);
             SendToController(std::make_unique<TEvBlobStorage::TEvControllerGetGroup>(LocalNodeId, &groupId, &groupId + 1));
-            group.GroupResolver = RegisterWithSameMailbox(CreateGroupResolverActor(groupId));
+            // Peers can vouch for a group only when they host one of its VDisks.
+            if (type == EGroupConfigurationType::Dynamic) {
+                group.GroupResolver = RegisterWithSameMailbox(CreateGroupResolverActor(groupId));
+            }
             group.GetGroupRequestPending = true;
             Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
         }
@@ -361,6 +439,8 @@ namespace NKikimr::NStorage {
     void TNodeWarden::ApplyGroupInfoFromServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet,
             bool isStatic, bool comprehensive) {
         bool syncersChanged = false;
+        // A proxy can precede its parts in the same service set. Resolve missing layouts only after applying them all.
+        THashMap<TGroupId, bool> pendingLayouts;
         std::unordered_set<ui32> seenGroupIds;
         for (const auto& group : serviceSet.GetGroups()) {
             const ui32 groupId = group.GetGroupID();
@@ -370,8 +450,11 @@ namespace NKikimr::NStorage {
                 if (isStatic) {
                     seenGroupIds.insert(groupId);
                 }
-                syncersChanged |= ApplyGroupInfo(groupId, group.GetGroupGeneration(), &group, true, false);
+                syncersChanged |= ApplyGroupInfo(groupId, group.GetGroupGeneration(), &group, true, false, &pendingLayouts);
             }
+        }
+        for (const auto& [id, resolveMissing] : pendingLayouts) {
+            SendBridgeReadLayouts(id, resolveMissing);
         }
         if (syncersChanged) {
             UpdateSyncerCounters();
@@ -409,7 +492,11 @@ namespace NKikimr::NStorage {
                 PoisonLocalVDisk(*vdisk);
             }
             group.VDisksOfGroup.Clear();
+            const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
             Groups.erase(groupId);
+            if (parent) {
+                SendBridgeReadLayouts(*parent);
+            }
             Send(SelfId(), new TEvNodeWardenUnsubscribeFromCache(Sprintf("G%08" PRIx32, groupId)));
             CheckStandbySeals(); // no proxy of the group is started here anymore
 

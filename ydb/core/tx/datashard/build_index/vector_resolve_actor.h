@@ -70,6 +70,8 @@ struct TEvVectorResolveRequest : public NActors::TEventLocal<TEvVectorResolveReq
 
     // Prefix column values per row, in the order of Settings.PrefixColumns.
     TVector<TSerializedCellVec> Prefixes;
+
+    bool NoNewPrefixes = false;
 };
 
 // A prefix that was missing from the prefix table and got a fresh id from the

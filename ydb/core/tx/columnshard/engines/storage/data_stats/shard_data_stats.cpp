@@ -5,6 +5,7 @@
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
 #include <ydb/core/tx/columnshard/counters/tablet_counters.h>
+#include <ydb/core/tx/columnshard/engines/db_wrapper.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -17,10 +18,24 @@ const TString& GetBlobStorageId() {
     return NOlap::NBlobOperations::TGlobal::DefaultStorageId;
 }
 
-void FillPortionStats(
-    NKikimrTableStats::TTableStats& to, const NOlap::TSimplePortionsGroupInfo& from, const NOlap::TSmallBlobsStat& smallBlobs) {
-    to.SetRowCount(from.GetRecordsCount());
-    to.SetDataSize(from.GetBlobBytes());
+EPortionGroup GetPortionGroup(const NOlap::TPortionInfo& portion) {
+    if (!portion.IsCommitted()) {
+        return EPortionGroup::Uncommitted;
+    }
+    if (portion.HasRemoveSnapshot()) {
+        return EPortionGroup::Removed;
+    }
+    return portion.GetPortionType() == NOlap::EPortionType::Written ? EPortionGroup::Written : EPortionGroup::Compacted;
+}
+
+// only the blob storages are persisted; the tiers are not
+bool IsBlobStorage(const TString& storageId) {
+    return storageId == GetBlobStorageId();
+}
+
+void FillPortionStats(NKikimrTableStats::TTableStats& to, const ui64 rows, const ui64 blobBytes, const NOlap::TSmallBlobsStat& smallBlobs) {
+    to.SetRowCount(rows);
+    to.SetDataSize(blobBytes);
     to.SetSmallBlobsVolumeBytes(smallBlobs.VolumeBytes);
     to.SetSmallBlobsCount(smallBlobs.Count);
 }
@@ -44,31 +59,188 @@ TShardDataStats::TShardDataStats(const std::shared_ptr<NOlap::IStoragesManager>&
 }
 
 TShardDataStats::~TShardDataStats() {
-    AllShardsPortionsMetadataRamBytes.Sub(PortionsMetadataRamBytes);
+    Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(PortionsMetadataRamBytes));
 }
 
-void TShardDataStats::AddPortion(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
-    const ui64 smallBlobBytes = portion->GetSmallBlobBytesInBlobStorage(GetSmallBlobThreshold(GetBlobStorageId()));
-    Granules[portion->GetPathId()].AddPortion(*portion, smallBlobBytes);
-    Total.AddPortion(*portion, smallBlobBytes);
+void TShardDataStats::AddToGroup(const NOlap::TPortionInfo& portion, const EPortionGroup group) {
+    const ui64 smallBlobBytes = portion.GetSmallBlobBytesInBlobStorage(GetSmallBlobThreshold(GetBlobStorageId()));
+    Granules[portion.GetPathId()].AddPortion(portion, group, smallBlobBytes);
+    Total.AddPortion(portion, group, smallBlobBytes);
+}
 
+void TShardDataStats::RemoveFromGroup(const NOlap::TPortionInfo& portion, const EPortionGroup group) {
+    auto granuleIt = Granules.find(portion.GetPathId());
+    YDB_LOG_VERIFY(granuleIt != Granules.end(),
+        {"pathId", portion.GetPathId()});
+    auto& granule = granuleIt->second;
+    const ui64 smallBlobBytes = portion.GetSmallBlobBytesInBlobStorage(GetSmallBlobThreshold(GetBlobStorageId()));
+    granule.RemovePortion(portion, group, smallBlobBytes);
+    if (granule.IsEmpty()) {
+        Granules.erase(granuleIt);
+    }
+    Total.RemovePortion(portion, group, smallBlobBytes);
+}
+
+void TShardDataStats::ChangeEssentials(const NOlap::TPortionInfo& portion, const bool add) {
+    const TInternalPathId pathId = portion.GetPathId();
+    const TString storageId = portion.GetTierNameDef(GetBlobStorageId());
+    if (IsBlobStorage(storageId)) {
+        auto& stats = Essentials[pathId][storageId];
+        if (add) {
+            stats.AddPortion(portion);
+        } else {
+            stats.RemovePortion(portion);
+        }
+        StorageStatsToPersist.emplace(pathId, storageId);
+    }
+    if (const ui64 smallBlobBytes = portion.GetSmallBlobBytesInBlobStorage(GetSmallBlobThreshold(GetBlobStorageId()))) {
+        auto& stats = Essentials[pathId][GetBlobStorageId()];
+        if (add) {
+            stats.AddSmallBlob(smallBlobBytes);
+        } else {
+            stats.RemoveSmallBlob(smallBlobBytes);
+        }
+        StorageStatsToPersist.emplace(pathId, GetBlobStorageId());
+    }
+}
+
+void TShardDataStats::AddPortionOnExecute(const NOlap::TPortionInfo& portion) {
+    AddToGroup(portion, GetPortionGroup(portion));
+    ChangeEssentials(portion, true);
+}
+
+void TShardDataStats::RemovePortionOnExecute(const NOlap::TPortionInfo& portion) {
+    RemoveFromGroup(portion, GetPortionGroup(portion));
+    ChangeEssentials(portion, false);
+}
+
+void TShardDataStats::CommitInsertedPortionOnExecute(const NOlap::TPortionInfo& portion) {
+    YDB_LOG_VERIFY(portion.IsCommitted());
+    RemoveFromGroup(portion, EPortionGroup::Uncommitted);
+    AddToGroup(portion, GetPortionGroup(portion));
+    const TString storageId = portion.GetTierNameDef(GetBlobStorageId());
+    if (!portion.HasRemoveSnapshot() && IsBlobStorage(storageId)) {
+        Essentials[portion.GetPathId()][storageId].AddRows(portion.GetRecordsCount());
+        StorageStatsToPersist.emplace(portion.GetPathId(), storageId);
+    }
+}
+
+void TShardDataStats::AddPortionOnLoad(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
+    const auto group = GetPortionGroup(*portion);
+    AddToGroup(*portion, group);
+    DoAddPortionOnComplete(portion);
+}
+
+void TShardDataStats::AddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
+    YDB_LOG_VERIFY(StorageStatsToPersist.empty(),
+        {"error", "an Execute changed portions without PersistEssentials"});
+    DoAddPortionOnComplete(portion);
+}
+
+void TShardDataStats::RemoveCommittedPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
+    DoRemovePortionOnComplete(portion, GetPortionGroup(*portion));
+}
+
+void TShardDataStats::RemoveUncommittedPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
+    DoRemovePortionOnComplete(portion, EPortionGroup::Uncommitted);
+}
+
+void TShardDataStats::PersistEssentials(NOlap::IDbWrapper& db) {
+    for (const auto& [pathId, storageId] : StorageStatsToPersist) {
+        auto storagesIt = Essentials.find(pathId);
+        YDB_LOG_VERIFY(storagesIt != Essentials.end(),
+            {"pathId", pathId});
+        auto& storages = storagesIt->second;
+        auto statsIt = storages.find(storageId);
+        YDB_LOG_VERIFY(statsIt != storages.end(),
+            {"pathId", pathId},
+            {"storageId", storageId});
+        const TEssentialStats& stats = statsIt->second;
+        if (stats.IsEmpty()) {
+            db.EraseEssentialStats(pathId, storageId);
+            storages.erase(statsIt);
+            if (storages.empty()) {
+                Essentials.erase(storagesIt);
+            }
+        } else {
+            db.WriteEssentialStats(pathId, storageId, stats.SerializeToProto());
+        }
+    }
+    StorageStatsToPersist.clear();
+}
+
+bool TShardDataStats::LoadEssentials(NOlap::IDbWrapper& db) {
+    THashMap<TInternalPathId, THashMap<TString, TEssentialStats>> loaded;
+    if (!db.LoadEssentialStats([&](const TInternalPathId pathId, const TString& storageId, NKikimrTxColumnShard::TEssentialStats&& stats) {
+            YDB_LOG_VERIFY(loaded[pathId].emplace(storageId, TEssentialStats(stats)).second,
+                {"pathId", pathId},
+                {"storageId", storageId});
+        })) {
+        return false;
+    }
+    Essentials = std::move(loaded);
+    return true;
+}
+
+void TShardDataStats::RecalculateEssentials(NOlap::IDbWrapper& db) {
+    YDB_LOG_VERIFY(StorageStatsToPersist.empty());
+    THashMap<TInternalPathId, THashMap<TString, TEssentialStats>> recounted;
+    for (const auto& [pathId, granule] : Granules) {
+        for (const auto& [storageId, storage] : granule.GetStorages()) {
+            const TEssentialStats stats(storage);
+            if (IsBlobStorage(storageId) && !stats.IsEmpty()) {
+                recounted[pathId].emplace(storageId, stats);
+            }
+        }
+    }
+    const auto reconcile = [&](const TInternalPathId pathId, const TString& storageId, const TEssentialStats& persisted,
+                               const TEssentialStats& stats) {
+        // a missing row is not drift: shards written before the essentials and the normalizer's truncation have none
+        const bool drifted = !persisted.IsEmpty() && persisted != stats;
+        YDB_LOG_COMP(drifted ? PRI_WARN : PRI_DEBUG, NKikimrServices::TX_COLUMNSHARD, "",
+            {"event", "essential_stats_recalculated"},
+            {"pathId", pathId},
+            {"storageId", storageId},
+            {"persisted", persisted.DebugString()},
+            {"recounted", stats.DebugString()},
+            {"tabletId", TabletId});
+        if (persisted == stats) {
+            return;
+        }
+        if (stats.IsEmpty()) {
+            db.EraseEssentialStats(pathId, storageId);
+        } else {
+            db.WriteEssentialStats(pathId, storageId, stats.SerializeToProto());
+        }
+    };
+    for (const auto& [pathId, storages] : Essentials) {
+        const auto recountedStorages = recounted.find(pathId);
+        for (const auto& [storageId, persisted] : storages) {
+            if (recountedStorages == recounted.end() || !recountedStorages->second.contains(storageId)) {
+                reconcile(pathId, storageId, persisted, {});
+            }
+        }
+    }
+    for (const auto& [pathId, storages] : recounted) {
+        for (const auto& [storageId, stats] : storages) {
+            reconcile(pathId, storageId, GetEssentials(pathId, storageId), stats);
+        }
+    }
+    Essentials = std::move(recounted);
+}
+
+void TShardDataStats::DoAddPortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
     SchemaVersionsInUse[portion->GetSchemaVersionVerified()].Inc();
     PortionsMetadataRamBytes += portion->GetMetadataMemorySize();
     Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Add(portion->GetMetadataMemorySize()));
-    PortionSizeHistograms.OnNewPortion(portion);
+    if (portion->IsCommitted()) {
+        PortionSizeHistograms.OnNewPortion(portion);
+    }
 }
 
-void TShardDataStats::RemovePortion(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
-    auto granule = Granules.find(portion->GetPathId());
-    YDB_LOG_VERIFY(granule != Granules.end(),
-        {"pathId", portion->GetPathId()});
-    const ui64 smallBlobBytes = portion->GetSmallBlobBytesInBlobStorage(GetSmallBlobThreshold(GetBlobStorageId()));
-    granule->second.RemovePortion(*portion, smallBlobBytes);
-    if (granule->second.IsEmpty()) {
-        Granules.erase(granule);
-    }
-    Total.RemovePortion(*portion, smallBlobBytes);
-
+void TShardDataStats::DoRemovePortionOnComplete(const std::shared_ptr<NOlap::TPortionInfo>& portion, const EPortionGroup group) {
+    YDB_LOG_VERIFY(StorageStatsToPersist.empty(),
+        {"error", "an Execute changed portions without PersistEssentials"});
     auto schemaVersion = SchemaVersionsInUse.find(portion->GetSchemaVersionVerified());
     YDB_LOG_VERIFY(schemaVersion != SchemaVersionsInUse.end());
     if (schemaVersion->second.Dec() == 0) {
@@ -77,7 +249,9 @@ void TShardDataStats::RemovePortion(const std::shared_ptr<NOlap::TPortionInfo>& 
     PortionsMetadataRamBytes -= portion->GetMetadataMemorySize();
     YDB_LOG_VERIFY(PortionsMetadataRamBytes >= 0);
     Counters.OnIndexMetadataUsageBytes(AllShardsPortionsMetadataRamBytes.Sub(portion->GetMetadataMemorySize()));
-    PortionSizeHistograms.OnDropPortion(portion);
+    if (group != EPortionGroup::Uncommitted) {
+        PortionSizeHistograms.OnDropPortion(portion);
+    }
 }
 
 ui64 TShardDataStats::GetSmallBlobThreshold(const TString& storageId) {
@@ -100,14 +274,31 @@ bool TShardDataStats::HasSchemaVersion(const ui64 fromVersion, const ui64 versio
     return it != SchemaVersionsInUse.end() && it->first <= version;
 }
 
-void TShardDataStats::FillTableStats(const TInternalPathId pathId, NKikimrTableStats::TTableStats& tableStats) const {
-    const TDataStatsByStorage& granule = GetGranuleStats(pathId);
-    FillPortionStats(tableStats, granule.GetAll(GetBlobStorageId()), granule.GetSmallBlobs(GetBlobStorageId()));
+const TEssentialStats& TShardDataStats::GetEssentials(const TInternalPathId pathId, const TString& storageId) const {
+    static const TEssentialStats empty;
+    auto storages = Essentials.find(pathId);
+    if (storages == Essentials.end()) {
+        return empty;
+    }
+    auto stats = storages->second.find(storageId);
+    return stats == storages->second.end() ? empty : stats->second;
 }
 
-void TShardDataStats::FillTotalTableStats(NKikimrTableStats::TTableStats& tableStats) {
-    const auto& blobStorage = GetStorageStats(GetBlobStorageId());
-    FillPortionStats(tableStats, blobStorage.GetAll(), blobStorage.GetSmallBlobs());
+void TShardDataStats::FillTableEssentials(const TInternalPathId pathId, NKikimrTableStats::TTableStats& tableStats) const {
+    const TEssentialStats& essentials = GetEssentials(pathId, GetBlobStorageId());
+    FillPortionStats(tableStats, essentials.GetRows(), essentials.GetBlobBytes(), essentials.GetSmallBlobs());
+}
+
+void TShardDataStats::FillTotalEssentials(NKikimrTableStats::TTableStats& tableStats) {
+    ui64 rows = 0;
+    NOlap::TSmallBlobsStat smallBlobs;
+    for (const auto& [pathId, _] : Essentials) {
+        const TEssentialStats& essentials = GetEssentials(pathId, GetBlobStorageId());
+        rows += essentials.GetRows();
+        smallBlobs.VolumeBytes += essentials.GetSmallBlobs().VolumeBytes;
+        smallBlobs.Count += essentials.GetSmallBlobs().Count;
+    }
+    FillPortionStats(tableStats, rows, GetBlobStorageBytes(), smallBlobs);
 
     NOlap::TSmallBlobsStat toDelete;
     for (auto&& i : StoragesManager->GetStorages()) {
@@ -152,7 +343,7 @@ ui64 TShardDataStats::NormalizeSmallBlobsCount(const ui64 rawCount) {
     return rawCount * vdisks / coef;
 }
 
-void TShardDataStats::UpdateTabletCounters(const TTabletCountersHandle& counters) const {
+void TShardDataStats::PublishShardCounters(const TTabletCountersHandle& counters) const {
     counters.SetCounter(COUNTER_INDEX_TABLES, Granules.size());
 
     const auto& blobStorageStats = GetStorageStats(GetBlobStorageId());
@@ -179,7 +370,8 @@ void TShardDataStats::UpdateTabletCounters(const TTabletCountersHandle& counters
 
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "Index",
         {"tablesCount", Granules.size()},
-        {"insertedStats", written.DebugString()},
+        {"uncommittedStats", Total.GetUncommitted(GetBlobStorageId()).DebugString()},
+        {"writtenStats", written.DebugString()},
         {"splitCompactedStats", compacted.DebugString()},
         {"inactiveStats", removed.DebugString()},
         {"evictedStats", evicted.DebugString()},
@@ -187,7 +379,11 @@ void TShardDataStats::UpdateTabletCounters(const TTabletCountersHandle& counters
 }
 
 ui64 TShardDataStats::GetBlobStorageBytes() const {
-    return GetStorageStats(GetBlobStorageId()).GetAll().GetBlobBytes();
+    ui64 result = 0;
+    for (const auto& [pathId, _] : Essentials) {
+        result += GetEssentials(pathId, GetBlobStorageId()).GetBlobBytes();
+    }
+    return result;
 }
 
 }   // namespace NKikimr::NColumnShard

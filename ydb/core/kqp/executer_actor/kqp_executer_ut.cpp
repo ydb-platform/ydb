@@ -2,6 +2,7 @@
 
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/control.h>
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
@@ -402,6 +403,48 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         UNIT_ASSERT_VALUES_EQUAL(rowsWhilePaused + rowsAfterResume, totalRows);
     }
 
+    Y_UNIT_TEST(LocalCAsDelayFirstStatsReport) {
+        using NYql::NDq::TEvDqCompute::TEvState;
+
+        auto settings = RemoteTaskSettings(1);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpRuntimeStats(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+        // Keep the local compute actor waiting for input until its first stats report.
+        TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> startRequests(runtime, [](const auto& ev) {
+            return ev->Sender.NodeId() != ev->GetRecipientRewrite().NodeId();
+        });
+        THashMap<TActorId, TInstant> helloTimes;
+        THashMap<TActorId, TInstant> firstReportTimes;
+        const auto observer = runtime.AddObserver<TEvState>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetState() == NYql::NDqProto::COMPUTE_STATE_EXECUTING) {
+                auto& times = record.HasStats() ? firstReportTimes : helloTimes;
+                times.emplace(ev->Sender, runtime.GetCurrentTime());
+            }
+        });
+
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        auto query = kikimr.RunInThreadPool([&] {
+            return db.ExecuteQuery("SELECT COUNT(*) FROM `/Root/EightShard`;",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        runtime.WaitFor("remote task start request", [&] { return !startRequests.empty(); }, TDuration::Seconds(10));
+        const auto& request = startRequests.front()->Get()->Record;
+        const auto& channel = request.GetTasks(0).GetOutputs(0).GetChannels(0);
+        const auto consumer = ActorIdFromProto(channel.GetDstEndpoint().GetActorId());
+        UNIT_ASSERT_VALUES_EQUAL(consumer.NodeId(), startRequests.front()->Sender.NodeId());
+
+        runtime.WaitFor("first stats from the idle local CA", [&] { return firstReportTimes.contains(consumer); },
+            CurrentQueryStatsReportInterval + TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(firstReportTimes.at(consumer) - helloTimes.at(consumer), CurrentQueryStatsReportInterval);
+
+        startRequests.Stop().Unblock();
+        auto result = runtime.WaitFuture(query);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
     // TODO: Test shard write shuffle.
     /*
     Y_UNIT_TEST(BlindWriteDistributed) {
@@ -576,6 +619,7 @@ using namespace NYql::NDqProto;
                         UNIT_ASSERT_VALUES_EQUAL(settings.LocalReportStatsSettings->MinInterval,
                             progressPeriod ? progressPeriod : TDuration::Seconds(30));
                         UNIT_ASSERT_VALUES_EQUAL(settings.LocalReportStatsSettings->MaxInterval, TDuration::Seconds(30));
+                        UNIT_ASSERT(settings.LocalReportStatsSettings->DelayFirstReport);
                     }
                     UNIT_ASSERT_VALUES_EQUAL(settings.RemoteReportStatsSettings.Defined(), streaming);
                     if (streaming) {

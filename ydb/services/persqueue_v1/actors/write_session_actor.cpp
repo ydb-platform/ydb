@@ -201,6 +201,8 @@ TWriteSessionActor<Protocol>::TWriteSessionActor(
 {
     Y_ASSERT(Request);
 
+    Authority = Request->GetAuthority();
+
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME)) {
         UserAgent = *value;
     }
@@ -306,6 +308,10 @@ void TWriteSessionActor<Protocol>::Die(const TActorContext& ctx) {
 
     ctx.Send(GetPQWriteServiceActorID(), new TEvPQProxy::TEvSessionDead(Cookie));
 
+    if (State == ES_WAIT_WRITE_SESSION_QUOTA) {
+        ctx.Send(NPQ::MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvCancel());
+    }
+
     DestroyPartitionWriterCache(ctx);
     if (PartitionChooser) {
         ctx.Send(PartitionChooser,  new TEvents::TEvPoison());
@@ -371,7 +377,7 @@ void TWriteSessionActor<Protocol>::CheckACL(const TActorContext& ctx) {
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
         if (UpdateTokenInProgress && UpdateTokenAuthenticated) {
             UpdateTokenInProgress = false;
@@ -481,8 +487,6 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     if (!UseDeduplication) {
         LOG_D("Session request Disable deduplication for empty producer id");
     }
-    LogSession(ctx);
-
     if (Request->GetSerializedToken().empty()) { // session without auth
         if (AppData(ctx)->EnforceUserTokenRequirement || AppData(ctx)->PQConfig.GetRequireCredentialsInNewProtocol()) {
             Request->ReplyUnauthenticated("Unauthenticated access is forbidden, please provide credentials");
@@ -683,7 +687,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
         }
         YDB_LOG_ENSURE(FirstACLCheck);
         FirstACLCheck = false;
-        DiscoverPartition(ctx);
+        CheckAccountWriteAccess(ctx);
     } else {
         YDB_LOG_ENSURE(Request->GetYdbToken());
         Auth = *Request->GetYdbToken();
@@ -695,6 +699,42 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
             CheckACL(ctx);
         }
     }
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", PersQueue::ErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
+        }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
+        return;
+    }
+    DiscoverPartition(ctx);
 }
 
 template <EProtocol Protocol>
@@ -992,10 +1032,6 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
     InitSpan.End();
     InitSpan = {};
 
-    LOG_I("Session inited",
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo});
-
     if (!Request->Write(std::move(response))) {
         LOG_I("Session v1 grpc write failed");
         Die(ctx);
@@ -1013,6 +1049,8 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
         Die(ctx);
         return;
     }
+
+    LogSession(ctx);
 }
 
 template <EProtocol Protocol>
@@ -1027,7 +1065,7 @@ void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvInitResult
 
     if (!result.IsSuccess()) {
         const auto& error = result.GetError();
-        if (error.Response.HasErrorCode()) {
+        if (error.Response.HasErrorCode() && error.Response.GetErrorCode() != NPersQueue::NErrorCode::OK) {
             return CloseSession("status is not ok: " + error.Response.GetErrorReason(), ConvertOldCode(error.Response.GetErrorCode()), ctx);
         } else {
             return CloseSession("error at writer init: " + error.Reason, PersQueue::ErrorCode::ERROR, ctx);
@@ -1719,7 +1757,59 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
+            && ev->Get()->ClustersList) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(TopicsController.GetLocalCluster());
+            if (writeOverride != overrides.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
+
+    if constexpr (Protocol == EProtocol::PQv1) {
+        if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
+            // Wait for the resolved account; the service retries rebalancing on the next poll.
+            if (!FullConverter) {
+                return;
+            }
+            TString account = FullConverter->GetAccount();
+            account.to_lower();
+            if (ev->Get()->ClustersList) {
+                const auto& accounts = ev->Get()->ClustersList->Accounts;
+                const auto it = accounts.find(account);
+                if (it != accounts.end()) {
+                    const auto& overrides = it->second.ClusterClientWriteOverrides;
+                    const auto writeOverride = overrides.find(InitRequest.preferred_cluster());
+                    if (writeOverride != overrides.end() && !writeOverride->second) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
+    if (!FullConverter) {
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    if (ev->Get()->Account == account) {
+        CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+    }
 }
 
 template <EProtocol Protocol>
@@ -1734,12 +1824,18 @@ void TWriteSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
     if (DiscoveryConverter && DiscoveryConverter->IsValid()) {
         topic_path = DiscoveryConverter->GetPrintableString();
     }
-    LOG_I("Write session: userAgent=",
+    LOG_I("Write session",
         {"userAgent", UserAgent},
-        {"ip", PeerName},
+        {"ipaddress", PeerName},
         {"proto", ProtoName},
         {"user", (Token ? Token->GetUserSID() : "-")},
         {"topic", topic_path},
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Request->GetDatabaseName().GetOrElse("/Root")},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

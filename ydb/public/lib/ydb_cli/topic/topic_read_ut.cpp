@@ -12,6 +12,7 @@ namespace NYdb::NConsoleClient {
         UNIT_TEST_SUITE(TTopicReaderTests)
         UNIT_TEST(TestRun_ReadOneMessage);
         UNIT_TEST(TestRun_ReadTwoMessages_With_Limit_1);
+        UNIT_TEST(TestCloseRequiresCommitAcknowledgement);
         UNIT_TEST(TestRun_ReadMoreMessagesThanLimit_Without_Wait_NewlineDelimited);
         UNIT_TEST(TestRun_ReadMoreMessagesThanLimit_Without_Wait_NoDelimiter);
         UNIT_TEST(TestRun_ReadMessages_Output_Base64);
@@ -43,6 +44,27 @@ namespace NYdb::NConsoleClient {
                         "message1",
                     },
                     "", TTopicReaderSettings(1, false, false, {}, EMessagingFormat::SingleMessage, {}, ETransformBody::None, TDuration::Seconds(1)));
+        }
+
+        void TestCloseRequiresCommitAcknowledgement() {
+            TPersQueueV1TestServer server;
+            auto driver = server.Server->AnnoyingClient->GetDriver();
+            const TString topicPath = server.GetTopic();
+            WriteTestData(driver, topicPath, {"first", "second"});
+
+            auto settings = PrepareReadSessionSettings(topicPath);
+            // Consume acknowledgements outside the reader so it cannot observe a successful commit.
+            settings.EventHandlers_.CommitOffsetAcknowledgementHandler(
+                [](NTopic::TReadSessionEvent::TCommitOffsetAcknowledgementEvent&) {});
+            TTopicReader reader(CreateTopicReader(*driver, settings), TTopicReaderSettings(
+                1, true, false, {}, EMessagingFormat::SingleMessage, {}, ETransformBody::None, TDuration::Seconds(1)));
+            reader.Init();
+
+            TStringStream output;
+            UNIT_ASSERT_VALUES_EQUAL(reader.Run(output), EXIT_SUCCESS);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(reader.Close(output, TDuration::MilliSeconds(100)), yexception,
+                                           "Timed out waiting for topic offset commit acknowledgements");
+            UNIT_ASSERT_VALUES_EQUAL(output.Str(), "first");
         }
 
         void TestRun_ReadMoreMessagesThanLimit_Without_Wait_NewlineDelimited() {

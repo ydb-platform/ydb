@@ -402,6 +402,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             Self->SchemaBarriers.erase(it);
             it = Self->SchemaBarriers.end();
@@ -438,6 +439,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString())
             );
 
@@ -810,11 +812,13 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 // its id so the replacement waits for its completion.
                 if (!oldAlterMayBeActive) {
                     barrier.DstAlterTxId = 0;
+                    barrier.DstAlterBuildIndex.clear();
                 }
 
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
+                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(barrier.DstAlterBuildIndex)
                 );
                 RestartAlter = true;
             }
@@ -1099,6 +1103,7 @@ void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, 
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
         NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
     if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
         Send(alterer->second, new TEvents::TEvPoison());

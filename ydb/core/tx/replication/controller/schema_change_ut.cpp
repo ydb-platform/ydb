@@ -5469,6 +5469,67 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
+    // A previous barrier's build name without a saved tx id must not defer a new sync index.
+    Y_UNIT_TEST(StaleRecoveredBuildIndexWithoutTxIdDoesNotDeferNewSyncIndex) {
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        for (const TString name : {"by_value", "by_other"}) {
+            auto* index = schema.MutableIndexes()->AddItems();
+            index->SetName(name);
+            index->SetType("GlobalSync");
+            index->AddIndexColumns("value");
+        }
+        TSchemaAltererTestEnv env(schema, 0, false, false, true, false, {}, "by_value");
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
+        env.ReplyMatchingDescription(false, true);
+
+        TAutoPtr<IEventHandle> handle;
+        const auto [save, early] = env.Runtime.GrabEdgeEvents<TEvPrivate::TEvSchemaChangeDstAlterTxId,
+            TEvPrivate::TEvSchemaChangeDstAlterResult>(handle);
+        UNIT_ASSERT_C(!early, "barrier finished without the index, not replicated: "
+            << JoinSeq(",", early->NotReplicatedIndexes));
+        UNIT_ASSERT_VALUES_EQUAL(save->BuildIndex, "by_other");
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(save->TxId));
+        const auto transaction = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(transaction.GetOperationType()),
+            static_cast<int>(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+        UNIT_ASSERT_VALUES_EQUAL(transaction.GetInitiateIndexBuild().GetIndex().GetName(), "by_other");
+    }
+
+    // A new barrier clears the previous barrier's persisted build index name.
+    Y_UNIT_TEST(NewBarrierClearsPersistedBuildIndex) {
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env);
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        DescribeReplication(env, info);
+
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, info.ControllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets key '('('DstAlterBuildIndex (Utf8 '"by_stale"))))))
+        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
+
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto pipeCache = runtime.GetLocalServiceId(pipeService);
+        const auto gate = runtime.Register(new TSchemaDescribeGate(
+            pipeCache, env.GetSender(), env.GetPathId("/Root/replica1")));
+        runtime.RegisterService(pipeService, gate);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, MakeSchemaChange()));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
+            TSchemaDescribeGate::Blocked);
+
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, info.ControllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('DstAlterBuildIndex)))))
+        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetValue().GetStruct(0).GetOptional().GetOptional()
+            .GetStruct(0).GetOptional().GetText(), "");
+        runtime.RegisterService(pipeService, pipeCache);
+        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);

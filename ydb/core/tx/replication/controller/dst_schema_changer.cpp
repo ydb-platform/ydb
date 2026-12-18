@@ -781,7 +781,7 @@ public:
         , CancelIndex(settings.CancelIndex)
         , CancelledIndexes(settings.CancelledIndexes)
         , RecordedNotReplicatedIndexes(settings.NotReplicatedIndexes)
-        , RecoveredBuildIndex(settings.RecoveredBuildIndex)
+        , RecoveredBuildIndex(settings.TxId ? settings.RecoveredBuildIndex : TString()) // a name without its tx id is stale
         , StartedWithTxId(settings.TxId != 0)
     {
     }

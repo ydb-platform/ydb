@@ -1,3 +1,4 @@
+#include "schemeshard_row_tiers.h"
 #include "schemeshard__operation.h"
 
 #include "schemeshard__dispatch_op.h"
@@ -316,6 +317,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
             return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
                 NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database is frozen for schema changes");
         }
+        // The original proposal consumed the quota before waiting for BlobDepot.
+        if (!request.ReadyRowTierPools.empty()) {
+            continue;
+        }
         auto quotaResult = operation->ConsumeQuota(transaction, context);
         if (quotaResult.Status != NKikimrScheme::StatusSuccess) {
             response.Reset(new TEvSchemeShard::TEvModifySchemeTransactionResult(quotaResult.Status, ui64(txId), ui64(selfId)));
@@ -489,6 +494,8 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     TSideEffects OnComplete;
 
+    TRowTierProvisioning RowTierProvisioning;
+
     TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request)
         : TBase(self)
         , Request(request)
@@ -522,10 +529,19 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         }
         PeerName = record.GetPeerName();
 
+        if (const auto& error = Request->Get()->RowTierProvisioningError; error) {
+            Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                NKikimrScheme::StatusNotAvailable, ui64(txId), ui64(selfId), error);
+            return true;
+        }
+
         TMemoryChanges memChanges;
         TStorageChanges dbChanges;
         TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
         context.PeerName = PeerName;
+        RowTierProvisioning.Ready = &Request->Get()->ReadyRowTierPools;
+        RowTierProvisioning.Target = Request->Get()->RowTierTarget;
+        context.RowTierProvisioning = &RowTierProvisioning;
 
         //NOTE: Successful IgniteOperation will leave created operation in Self->Operations and accumulated changes in the context.
         // Unsuccessful IgniteOperation will leave no operation and context will also be clean.
@@ -585,6 +601,20 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             {"response", Response->Record.ShortDebugString()},
             {"schemeshard", Self->TabletID()},
         );
+
+        if (RowTierProvisioning.Deferred) {
+            // Propose stopped before materializing the table or modifying it.
+            // AbortOperationPropose already undid any earlier suboperations.
+            // Revalidate the original request on this SchemeShard incarnation
+            // only, including the EDS path id and version encoded in the pool.
+            for (const auto& route : RowTierProvisioning.Pending) {
+                Request->Get()->ReadyRowTierPools.insert(route.PoolName);
+            }
+            Request->Get()->RowTierTarget = RowTierProvisioning.Target;
+            ctx.Register(CreateRowTierProvisioner(std::move(RowTierProvisioning.Pending),
+                std::unique_ptr<IEventHandle>(Request.Release()), Self->SelfId()));
+            return;
+        }
 
         AuditLogModifySchemeTransaction(record, Response->Record, Self, PeerName, UserSID, SanitizedToken);
         SendTopicCloudEventIfNeeded(record, Response->Record, Self, PeerName, UserSID);

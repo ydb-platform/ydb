@@ -1137,10 +1137,10 @@ bool TSchemeShard::GetBindingsRooms(
 
     THashMap<ChannelsKey, ui32, decltype(keyHasher)> roomByChannels;
 
-    auto bindRoom = [&](ui32 familyId, const NKikimrSchemeOp::TStorageConfig& storage) {
+    auto bindRoom = [&](ui32 familyId, const NKikimrSchemeOp::TStorageConfig& storage, const TStoragePools& pools) {
         TStorageRoom newRoom(rooms.size());
         if (!ApplyStorageConfig(
-                storagePools,
+                pools,
                 storage,
                 channelsBinding,
                 reverseBinding,
@@ -1180,13 +1180,21 @@ bool TSchemeShard::GetBindingsRooms(
 
     for (const auto& family : partitionConfig.GetColumnFamilies()) {
         if (family.GetId() != 0 && family.HasStorageConfig() &&
-            !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            !bindRoom(family.GetId(), family.GetStorageConfig(), storagePools)) {
             return false;
         }
     }
     for (const auto& tier : partitionConfig.GetTiers()) {
         const auto& family = tier.GetFamily();
-        if (family.HasStorageConfig() && !bindRoom(family.GetId(), family.GetStorageConfig())) {
+        if (tier.HasExternalDataSourceId()) {
+            // Only this tier may resolve its dedicated pool. Never fall back to a
+            // domain pool or expose the S3 pool to unrelated column families.
+            const auto& storage = family.GetStorageConfig();
+            const auto& pool = storage.GetData().GetPreferredPoolKind();
+            if (!bindRoom(family.GetId(), storage, TStoragePools{{pool, pool}})) {
+                return false;
+            }
+        } else if (family.HasStorageConfig() && !bindRoom(family.GetId(), family.GetStorageConfig(), storagePools)) {
             return false;
         }
     }
@@ -5269,6 +5277,19 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         return;
     }
     const TTableInfo::TPtr tableInfo = Tables.at(pathId);
+
+    auto tierSources = GetTierDataSourceIds(tableInfo->PartitionConfig());
+    if (tableInfo->AlterData) {
+        // A forced drop can interrupt an ALTER after it reserved new sources.
+        const auto pending = GetTierDataSourceIds(tableInfo->AlterData->PartitionConfigCompatible());
+        tierSources.insert(pending.begin(), pending.end());
+    }
+    for (const auto& sourceId : tierSources) {
+        // A forced domain drop may already have removed the source.
+        if (ExternalDataSources.contains(sourceId)) {
+            PersistRemoveExternalDataSourceReference(db, sourceId, pathId);
+        }
+    }
 
     ClearBackupRestoreHistory(db, pathId, tableInfo->BackupHistory);
     ClearBackupRestoreHistory(db, pathId, tableInfo->RestoreHistory);

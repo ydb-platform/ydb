@@ -4,6 +4,7 @@
 #include "schemeshard__operation_copy_table.h"  // for TShardProposal and TShardProposalInputs
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_row_tiers.h"
 #include "schemeshard_tx_infly.h"
 #include "schemeshard__tenant_shred_manager.h"
 
@@ -313,7 +314,7 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription* schema, const TString& na
     completedSchema.MutablePartitionConfig()->CopyFrom(schema->GetPartitionConfig());
     const auto& sourceTtl = srcTableInfo->TTLSettings();
     if (tieringPolicySpecified && AnyOf(sourceTtl.GetEnabled().GetTiers(),
-            [](const auto& tier) { return tier.HasMoveToTier(); })) {
+            [](const auto& tier) { return tier.HasMoveToTier() || tier.HasEvictToExternalStorage(); })) {
         // The destination policy replaces inherited cooling actions while DELETE
         // retains its source column, unit and threshold.
         auto* ttl = completedSchema.MutableTTLSettings();
@@ -321,7 +322,7 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription* schema, const TString& na
         auto* settings = ttl->MutableEnabled();
         settings->ClearTiers();
         for (const auto& tier : sourceTtl.GetEnabled().GetTiers()) {
-            if (!tier.HasMoveToTier()) {
+            if (tier.HasDelete()) {
                 settings->AddTiers()->CopyFrom(tier);
             }
         }
@@ -1031,6 +1032,7 @@ public:
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, srcTableInfo->PartitionConfig(),
                 schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+            || !CheckRowTierCopy(srcPath, dstPath, compilationPartitionConfig, context, errStr)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
@@ -1164,6 +1166,11 @@ public:
         Y_ABORT_UNLESS(tableInfo->GetPartitions().back()->EndOfRange.empty(), "End of last range must be +INF");
 
         context.SS->Tables.Set(newTable->PathId, tableInfo);
+        for (const auto& sourceId : GetTierDataSourceIds(tableInfo->PartitionConfig())) {
+            context.MemChanges.GrabExternalDataSource(context.SS, sourceId);
+            context.SS->AddExternalDataSourceReference(sourceId, dstPath);
+            context.DbChanges.PersistExternalDataSource(sourceId);
+        }
 
         if (parent.Base()->HasActiveChanges()) {
             TTxId parentTxId = parent.Base()->PlannedToCreate() ? parent.Base()->CreateTxId : parent.Base()->LastTxId;

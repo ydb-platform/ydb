@@ -87,7 +87,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
                 errStr = "Data tiering is not enabled";
                 return false;
             }
-            if (tier.HasEvictToExternalStorage()) {
+            if (tier.HasEvictToExternalStorage() && !enableDataTiering) {
                 errStr = "Only DELETE via TTL is allowed for row-oriented tables";
                 return false;
             }

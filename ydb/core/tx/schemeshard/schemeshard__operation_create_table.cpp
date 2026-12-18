@@ -1,3 +1,4 @@
+#include "schemeshard_row_tiers.h"
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
@@ -654,6 +655,7 @@ public:
         const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
                 schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+            || !PrepareRowExternalTiers(dstPath, schema, compilationPartitionConfig, context, errStr)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
@@ -779,6 +781,11 @@ public:
             return result;
         }
 
+        if (DeferRowTierProvisioning(context)) {
+            result->SetError(NKikimrScheme::StatusNotAvailable, "Preparing external tier storage");
+            return result;
+        }
+
         dstPath.MaterializeLeaf(owner);
         result->SetPathId(dstPath.Base()->PathId.LocalPathId);
 
@@ -823,6 +830,9 @@ public:
         }
         context.SS->PersistPath(db, newTable->PathId);
         context.SS->PersistTable(db, newTable->PathId);
+        for (const auto& sourceId : GetTierDataSourceIds(tableInfo->PartitionConfig())) {
+            context.SS->PersistExternalDataSourceReference(db, sourceId, dstPath);
+        }
         context.SS->PersistTxState(db, OperationId);
 
         context.SS->PersistUpdateNextPathId(db);

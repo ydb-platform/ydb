@@ -187,6 +187,7 @@ public:
 // of the base context makes such improper uses a compilation error.
 struct TProposeContext : TOperationContext {
     TMemoryChanges& MemChanges;
+    struct TRowTierProvisioning* RowTierProvisioning = nullptr;
 
     TProposeContext(
             TSchemeShard* ss,

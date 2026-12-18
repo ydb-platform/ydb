@@ -302,6 +302,7 @@ bool ValidateDefaultTierIndexPlacement(const TSettings& settings, TString& errDe
 
 struct TPartitionConfigMerger {
     static constexpr ui32 MaxFollowersCount = 3;
+    static void AddMissingTierGenerations(NKikimrSchemeOp::TPartitionConfig& config, size_t firstTier);
 
     static NKikimrSchemeOp::TPartitionConfig DefaultConfig(const TAppData* appData, const std::optional<TString>& defaultPoolKind);
     static bool ApplyChanges(
@@ -4998,6 +4999,8 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
         : AlterVersion(alterVersion)
     {}
 };
+
+THashSet<TPathId> GetTierDataSourceIds(const NKikimrSchemeOp::TPartitionConfig& config);
 
 // Resolve request names and validate the policy against the final table schema.
 // tieringPolicySpecified distinguishes an explicit replacement from inheritance.

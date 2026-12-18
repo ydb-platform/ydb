@@ -177,6 +177,9 @@ message TFamilyDescription {
 message TTierDescription {
     // The family owns the tier's identity and storage settings.
     optional TFamilyDescription Family = 9;
+    // Set by SchemeShard for implicit tiers created by TO EXTERNAL DATA SOURCE.
+    // Keep the reference while parts may still reside in this tier.
+    optional NKikimrProto.TPathID ExternalDataSourceId = 10;
 }
 
 message TFastSplitSettings {

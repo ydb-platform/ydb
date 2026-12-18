@@ -6,7 +6,7 @@ from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 import yatest
 from ydb.tests.library.common.delayed import wait_tablets_are_active
 from ydb.tests.library.common.wait_for import retry_assertions
-from ydb.tests.library.common.types import Erasure, TabletStates
+from ydb.tests.library.common.types import Erasure, TabletStates, TabletTypes
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
@@ -82,6 +82,14 @@ class TestHive(object):
         assert response.operation.result.Unpack(result)
         assert result.value == self.value
 
+    def get_hive_node_id(self):
+        hive_id = TabletTypes.FLAT_HIVE.tablet_id_for(0)
+        tablets = self.swagger_client.tablet_info('Hive').get('TabletStateInfo', [])
+        for tablet in tablets:
+            if int(tablet['TabletId']) == hive_id and tablet.get('State') == TabletStates.Active:
+                return tablet['NodeId']
+        raise AssertionError('Root Hive is not active')
+
     def test_drain_tablets(self):
         path = '/Root/mydb'
         table_path = '/Root/mydb/mytable'
@@ -129,11 +137,16 @@ class TestHive(object):
             if node_id == 1:
                 continue
 
-            logger.info(f"Stopping node {node_id}")
+            hive_node_id = retry_assertions(self.get_hive_node_id)
+            logger.info("Stopping node %s (Hive is on node %s)", node_id, hive_node_id)
 
             node.stop()
 
-            if not node.killed:
+            if node_id == hive_node_id:
+                # During Hive failover, a KV tablet may be absent from the state response
+                # after its old generation stops and before the new one starts.
+                wait_tablets_are_active(self.cluster.client, all_tablet_ids)
+            elif not node.killed:
                 wait_tablets_are_active(
                     self.cluster.client,
                     all_tablet_ids,

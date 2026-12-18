@@ -228,15 +228,14 @@ class TestDataReadOnlyReplication(unittest.TestCase):
         assert rows(self.destination) == expected_rows([*confirmed_keys, last_key])
         assert rows(self.source) == expected
 
-        # TODO: Re-enable the destination topic checks after https://github.com/ydb-platform/ydb/pull/63069.
-        # load_payloads = [
-        #     f"load-{key}".encode()
-        #     for written in (first_written, second_written)
-        #     for key in written[:MIN_COMMITTED_KEYS]
-        # ]
-        # with self.destination_driver.topic_client.writer(f"{DESTINATION}/events", partition_id=0) as writer:
-        #     writer.write_with_ack(b"destination-promoted", timeout=RPC_TIMEOUT)
-        # with self.destination_driver.topic_client.reader(f"{DESTINATION}/events", consumer="app") as reader:
-        #     for offset, payload in enumerate([b"initial", *load_payloads, b"destination-promoted"]):
-        #         message = reader.receive_message(timeout=RPC_TIMEOUT)
-        #         assert (message.partition_id, message.offset, message.data) == (0, offset, payload)
+        load_payloads = [
+            f"load-{key}".encode()
+            for written in (first_written, second_written)
+            for key in written[:MIN_COMMITTED_KEYS]
+        ]
+        with self.destination_driver.topic_client.writer(f"{DESTINATION}/events", partition_id=0) as writer:
+            writer.write_with_ack(b"destination-promoted", timeout=RPC_TIMEOUT)
+        with self.destination_driver.topic_client.reader(f"{DESTINATION}/events", consumer="app") as reader:
+            for offset, payload in enumerate([b"initial", *load_payloads, b"destination-promoted"]):
+                message = reader.receive_message(timeout=RPC_TIMEOUT)
+                assert (message.partition_id, message.offset, message.data) == (0, offset, payload)

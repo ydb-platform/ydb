@@ -4,6 +4,7 @@
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/common/snapshot.h>
 #include <ydb/core/tx/columnshard/counters/columnshard.h>
+#include <ydb/core/tx/data_events/common/modification_type.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/message_seqno.h>
 
@@ -567,7 +568,7 @@ public:
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
     std::optional<TNextTx> GetNextTxToExecute() const override;
-    bool MustQueueNoTxWrite() const;
+    bool MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrite::EModificationType modificationType) const;
     void ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot);
     void QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write);
 

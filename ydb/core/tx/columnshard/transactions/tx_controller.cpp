@@ -246,8 +246,29 @@ void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(PlanQueue.insert(snapshot).second, {"snapshot", snapshot});
 }
 
-bool TTxController::MustQueueNoTxWrite() const {
-    return GetFirstPendingSnapshot().has_value();
+bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrite::EModificationType modificationType) const {
+    // Letting a DELETE bypass an older write can make a deleted row reappear:
+    // 1. An UPSERT of K at (10, 50) waits for a peer vote. DELETE K commits at (10, 51).
+    // 2. Compaction sees no committed row for K and decides to discard the DELETE.
+    // 3. The UPSERT commits. The newer DELETE still hides K from readers.
+    // 4. Compaction publishes its result without the DELETE. Readers see K again.
+    if (modificationType == NEvWrite::EModificationType::Delete) {
+        return GetFirstPendingSnapshot().has_value();
+    }
+
+    // An earlier schema change can still invalidate the write until it completes.
+    for (const auto* queue : { &RunningPlannedTxs, &PlanQueue }) {
+        for (const auto& planned : *queue) {
+            if (planned >= snapshot) {
+                break;
+            }
+            const auto tx = GetTxOperator(planned.GetTxId(), ETxOperatorStatus::Any);
+            if (tx->GetTxInfo().TxKind == NKikimrTxColumnShard::TX_KIND_SCHEMA) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void TTxController::ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot) {

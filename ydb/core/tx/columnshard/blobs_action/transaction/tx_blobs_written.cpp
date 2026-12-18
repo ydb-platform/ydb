@@ -217,7 +217,9 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
         if (!Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), CommitSnapshot)) {
             return FailOnUnavailableTable(txc, ctx);
         }
-        if (controller.MustQueueNoTxWrite()) {
+        // The write buffer groups requests by modification type, so the first result represents the whole batch.
+        const auto modificationType = PortionsToInsert.GetWriteResults().front().GetWriteMeta().GetModificationType();
+        if (controller.MustQueueNoTxWrite(CommitSnapshot, modificationType)) {
             return PrepareForQueue(txc);
         }
 

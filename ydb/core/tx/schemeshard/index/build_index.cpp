@@ -135,6 +135,12 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
         NIceDb::TUpdate<Schema::IndexBuild::BuildKind>(ui32(info.BuildKind)),
         NIceDb::TUpdate<Schema::IndexBuild::StartTime>(info.StartTime.Seconds())
     );
+    if (info.ExpectedTableSchemaVersion) {
+        persistedBuildIndex.Update(
+            NIceDb::TUpdate<Schema::IndexBuild::ExpectedTableSchemaVersion>(info.ExpectedTableSchemaVersion),
+            NIceDb::TUpdate<Schema::IndexBuild::ColumnBuildTargetName>(info.TargetName)
+        );
+    }
     if (info.UserSID) {
         persistedBuildIndex.Update(
             NIceDb::TUpdate<Schema::IndexBuild::UserSID>(*info.UserSID)

@@ -1,6 +1,7 @@
 #include "kqp_executer_stats.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 
 namespace NKikimr::NKqp {
@@ -1356,9 +1357,16 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
                     nodeStats.UpdateStats(taskStats, state, stats.GetMemoryUsage(), stats.GetMaxMemoryUsage());
                 }
 
-                /* if (CollectProfileStats(StatsMode)) {
-                    stageStats.ComputeActors[taskId].CopyFrom(stats);
-                } else */ {
+                if (CollectProfileStats(StatsMode)) {
+                    if (stats.HasExtra()) {
+                        NKqpProto::TKqpComputeActorExtraStats extra;
+                        if (stats.GetExtra().UnpackTo(&extra) && extra.HasCsScanStats()) {
+                            stageStats.CsScanStatsByTask[taskId] = std::move(*extra.MutableCsScanStats());
+                        }
+                    }
+                }
+
+                {
                     auto taskDuration = TDuration::MilliSeconds(
                         taskStats.GetStartTimeMs() != 0 && taskStats.GetFinishTimeMs() >= taskStats.GetStartTimeMs()
                         ? taskStats.GetFinishTimeMs() - taskStats.GetStartTimeMs()
@@ -1761,14 +1769,19 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                 }
 
                 if (CollectProfileStats(StatsMode)) {
+                    NKqpProto::TKqpStageExtraStats extraStats;
                     auto it = ShardsCountByNode.find(stageId.StageId);
                     if (it != ShardsCountByNode.end()) {
-                        NKqpProto::TKqpStageExtraStats extraStats;
                         for (auto&& n : it->second) {
                             auto& nodeStat = *extraStats.AddNodeStats();
                             nodeStat.SetNodeId(n.first);
                             nodeStat.SetShardsCount(n.second);
                         }
+                    }
+                    for (const auto& [taskId, snapshot] : stageStat.CsScanStatsByTask) {
+                        MergeScanStats(*extraStats.MutableCsScanStats(), snapshot);
+                    }
+                    if (extraStats.NodeStatsSize() || extraStats.HasCsScanStats()) {
                         stageStats.MutableExtra()->PackFrom(extraStats);
                     }
                 }

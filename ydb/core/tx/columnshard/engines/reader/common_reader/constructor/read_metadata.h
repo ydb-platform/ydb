@@ -125,6 +125,9 @@ private:
     mutable std::unique_ptr<ISourcesConstructor> SourcesConstructor;
     bool DuplicateFilteringNeeded = false;
 
+protected:
+    void InitStats(NYql::NDqProto::EDqStatsMode mode, EReaderClass readerClass, bool enableColumnShardStats);
+
 public:
     using TConstPtr = std::shared_ptr<const TReadMetadata>;
 
@@ -183,6 +186,7 @@ public:
     }
 
     YDB_READONLY(NYql::NDqProto::EDqStatsMode, StatsMode, NYql::NDqProto::DQ_STATS_MODE_NONE);
+    YDB_READONLY(bool, CollectStepStats, false);
 
 public:
     std::shared_ptr<ITableMetadataAccessor> TableMetadataAccessor;

@@ -110,6 +110,12 @@ public:
     };
 
 private:
+    struct TPendingStepWait {
+        TMonotonic StartedAt;
+        TString Name;
+        NColumnShard::EMetastepKind Kind;
+    };
+
     TAtomic SyncSectionFlag = 1;
     YDB_READONLY(EType, Type, EType::Undefined);
     ui32 SourceIdx = 0;
@@ -119,6 +125,8 @@ private:
     YDB_READONLY(TSnapshot, RecordSnapshotMin, TSnapshot::Zero());
     YDB_READONLY(TSnapshot, RecordSnapshotMax, TSnapshot::Zero());
     YDB_READONLY_DEF(std::shared_ptr<TSpecialReadContext>, Context);
+    YDB_READONLY_DEF(std::unique_ptr<NColumnShard::TMetastepCounters>, StepCounters);
+    std::optional<TPendingStepWait> PendingStepWait;
     std::optional<ui32> RecordsCountImpl;
     YDB_READONLY_DEF(std::optional<ui64>, ShardingVersionOptional);
     YDB_READONLY(bool, HasDeletions, false);
@@ -154,7 +162,8 @@ private:
         const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& fetchersExt) override final;
 
     virtual TExecutionResult DoStartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) = 0;
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) = 0;
+    virtual void DoAssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential, NColumnShard::TAssembleDetails* assemblerStats) = 0;
 
     std::optional<NEvLog::TLogsThread> Events;
     std::unique_ptr<TFetchedData> StageData;
@@ -175,6 +184,11 @@ protected:
     virtual ui32 GetRecordsCountVirtual() const;
 
 public:
+    void StartStepWait(const IFetchingStep& step);
+    void FinishStepWait();
+    void FlushStepStats();
+    std::optional<NColumnShard::TScanStats> TakeResultStats();
+
     ui64 GetReservedMemory() const;
 
     TDuration GetAndResetWaitDuration() {
@@ -385,7 +399,8 @@ public:
     static ui64 GetAbsentColumnsRawBytes(const TPortionDataAccessor& accessor, const ISnapshotSchema& sourceSchema,
         const ISnapshotSchema& resultSchema, const std::set<ui32>& columnIds);
 
-    void AssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential = false);
+    void AssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential = false, NColumnShard::TAssembleDetails* assemblerStats = nullptr);
 
     TExecutionResult StartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) {
         return DoStartFetchingColumns(step, columns);

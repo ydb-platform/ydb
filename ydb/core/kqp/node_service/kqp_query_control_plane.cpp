@@ -1063,7 +1063,7 @@ public:
         for (auto&& i : computesByStage) {
             for (auto&& m : i.second.MutableMetaInfo()) {
                 Register(CreateKqpScanFetcher(msg.GetSnapshot(), std::move(m.MutableActorIds()),
-                    m.GetMeta(), NYql::NDq::TComputeRuntimeSettings(), msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
+                    m.GetMeta(), {.StatsMode = runtimeSettings.GetStatsMode()}, msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
                     CaFactory_->GetShardsScanningPolicy(), Counters_, NWilson::TTraceId(m.TraceId), cpuLimits,
                     msg.GetUseBatchPool()));
             }

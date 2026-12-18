@@ -154,6 +154,8 @@ void TKqpScanComputeActor::FillExtraStats(NDqProto::TDqComputeActorStats* dst, b
             //                auto scanTaskExtraStats = taskExtraStats.MutableScanTaskExtraStats();
             //                scanTaskExtraStats->SetRetriesCount(TotalRetries);
             taskStats->MutableExtra()->PackFrom(taskExtraStats);
+
+            ScanData->FillCsScanStats(*dst);
         }
     }
 }
@@ -246,6 +248,10 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
         ScanData->Finish();
         DoExecute();
     }
+}
+
+void TKqpScanComputeActor::Handle(TEvScanExchange::TEvSendScanStats::TPtr& ev) {
+    ScanData->AddCsScanStats(std::move(ev->Get()->Stats));
 }
 
 void TKqpScanComputeActor::PollSources(ui64 prevFreeSpace) {

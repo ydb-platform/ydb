@@ -24,6 +24,7 @@ using TFetchingScript = NCommon::TFetchingScript;
 class TSpecialReadContext: public NCommon::TSpecialReadContext, TNonCopyable {
 private:
     using TBase = NCommon::TSpecialReadContext;
+
     mutable TSpinLock DuplicatesManagerLock;
     NActors::TActorId DuplicatesManager = NActors::TActorId();
     const std::shared_ptr<TAtomicCounter> DuplicatesAbortionFlag = std::make_shared<TAtomicCounter>(0);
@@ -67,8 +68,8 @@ public:
     std::shared_ptr<TFetchingScript> GetRestoreResultScript() const {
         if (!RestoreResultScript) {
             NCommon::TFetchingScriptBuilder builder(*this);
-            builder.AddStep(std::make_shared<NCommon::TBuildStageResultStep>());
-            builder.AddStep(std::make_shared<TPrepareResultStep>(true));
+            builder.AddStep(std::make_shared<NCommon::TBuildStageResultStep>(NColumnShard::BUILD_RESULT));
+            builder.AddStep(std::make_shared<TPrepareResultStep>(true, NColumnShard::BUILD_RESULT));
             RestoreResultScript = std::move(builder).Build();
         }
         return *RestoreResultScript;

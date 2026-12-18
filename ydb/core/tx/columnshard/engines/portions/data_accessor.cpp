@@ -7,6 +7,7 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sparsed/accessor.h>
 #include <ydb/core/formats/arrow/container/container.h>
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
 #include <ydb/core/tx/columnshard/data_sharing/protos/data.pb.h>
 #include <ydb/core/tx/columnshard/engines/db_wrapper.h>
@@ -17,12 +18,56 @@
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
+#include <ydb/library/formats/arrow/size_calcer.h>
+
+#include <contrib/libs/apache/arrow/cpp/src/arrow/util/compression.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap {
 
 namespace {
+
+using TColumnAssemblerInfo = NColumnShard::TAssembleDetails::TColumnAssemblerInfo;
+
+TColumnAssemblerInfo* InitColumnStats(NColumnShard::TAssembleDetails* assemblerStats, const TColumnLoader& loader) {
+    if (!assemblerStats) {
+        return nullptr;
+    }
+    auto& column = (*assemblerStats->MutableColumns())[loader.GetColumnId()];
+    const auto codec = loader.GetSerializer()->GetCompressionCodec();
+    auto& info = (*column.MutableByCodec())[codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED"];
+    info.AddEncodings(loader.GetAccessorConstructor()->GetClassName());
+    info.MutableInputBytes()->SetCount(1);
+    info.MutableOutputBytes()->SetCount(1);
+    return &info;
+}
+
+void ReportChunkMetrics(TColumnAssemblerInfo& column, ui64 inputBytes, const NArrow::NAccessor::IChunkedArray& accessor) {
+    auto& input = *column.MutableInputBytes();
+    input.SetSum(input.GetSum() + inputBytes);
+    // A single unknown chunk size makes the column's total output size unknown.
+    if (!column.HasOutputBytes()) {
+        return;
+    }
+    using EAccessorType = NArrow::NAccessor::IChunkedArray::EType;
+    const auto type = accessor.GetType();
+    std::optional<ui64> outputBytes;
+    if (type == EAccessorType::SparsedArray) {
+        const auto& sparse = static_cast<const NArrow::NAccessor::TSparsedArray&>(accessor);
+        outputBytes = NArrow::GetBatchDataSize(sparse.GetRecordBatchVerified());
+    } else if (type == EAccessorType::Array || type == EAccessorType::ChunkedArray || type == EAccessorType::Dictionary) {
+        outputBytes = accessor.GetRawSize();
+    }
+    if (outputBytes) {
+        auto& output = *column.MutableOutputBytes();
+        output.SetSum(output.GetSum() + *outputBytes);
+    } else {
+        column.ClearOutputBytes();
+    }
+}
 
 template <class TExternalBlobInfo>
 TPortionDataAccessor::TAssembleBlobInfo MakeAssembleBlobInfoWithMeta(THashMap<TChunkAddress, TExternalBlobInfo>& /*blobsData*/,
@@ -823,28 +868,38 @@ NAssembling::TPreparedColumn NAssembling::TColumnAssemblingInfo::Compile() {
     }
 }
 
-TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> TPortionDataAccessor::TPreparedColumn::AssembleAccessor() const {
+TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> TPortionDataAccessor::TPreparedColumn::AssembleAccessor(
+    NColumnShard::TAssembleDetails* assemblerStats) const {
     Y_ABORT_UNLESS(!Blobs.empty());
 
+    auto* columnStats = InitColumnStats(assemblerStats, *Loader);
     NArrow::NAccessor::TCompositeChunkedArray::TBuilder builder(GetField()->type());
     for (auto& blob : Blobs) {
         auto chunkedArray = blob.BuildRecordBatch(*Loader);
         if (chunkedArray.IsFail()) {
             return chunkedArray.AddMessageInfo("field: " + GetField()->name());
         }
+        if (columnStats) {
+            ReportChunkMetrics(*columnStats, blob.GetData().size(), *chunkedArray.GetResult());
+        }
         builder.AddChunk(chunkedArray.DetachResult());
     }
     return builder.Finish();
 }
 
-std::shared_ptr<NArrow::NAccessor::IChunkedArray> TPortionDataAccessor::TPreparedColumn::AssembleForSeqAccess() const {
+std::shared_ptr<NArrow::NAccessor::IChunkedArray> TPortionDataAccessor::TPreparedColumn::AssembleForSeqAccess(
+    NColumnShard::TAssembleDetails* assemblerStats) const {
     Y_ABORT_UNLESS(!Blobs.empty());
 
+    auto* columnStats = InitColumnStats(assemblerStats, *Loader);
     std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> chunks;
     chunks.reserve(Blobs.size());
     ui64 recordsCount = 0;
     for (auto& blob : Blobs) {
         chunks.push_back(blob.BuildDeserializeChunk(Loader));
+        if (columnStats) {
+            ReportChunkMetrics(*columnStats, blob.GetData().size(), *chunks.back());
+        }
         if (!!blob.GetData()) {
             recordsCount += blob.GetExpectedRowsCountVerified();
         } else {
@@ -886,7 +941,7 @@ TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> TPortionDataAcces
 }
 
 TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> TPortionDataAccessor::TPreparedBatchData::AssembleToGeneralContainer(
-    const std::set<ui32>& sequentialColumnIds) const {
+    const std::set<ui32>& sequentialColumnIds, NColumnShard::TAssembleDetails* assemblerStats) const {
     std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> columns;
     std::vector<std::shared_ptr<arrow::Field>> fields;
     for (auto&& i : Columns) {
@@ -894,9 +949,9 @@ TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> TPortionDataAccessor::TP
         //              {"column", i.GetField()->ToString()},
         //              {"columnId", i.GetColumnId()});
         if (sequentialColumnIds.contains(i.GetColumnId())) {
-            columns.emplace_back(i.AssembleForSeqAccess());
+            columns.emplace_back(i.AssembleForSeqAccess(assemblerStats));
         } else {
-            auto conclusion = i.AssembleAccessor();
+            auto conclusion = i.AssembleAccessor(assemblerStats);
             if (conclusion.IsFail()) {
                 return TConclusionStatus::Fail(conclusion.GetErrorMessage() + ";" + i.GetName());
             }

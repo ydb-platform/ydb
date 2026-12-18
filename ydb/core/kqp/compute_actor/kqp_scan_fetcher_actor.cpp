@@ -23,6 +23,7 @@ using namespace NKikimr::NKqp::NComputeActor;
 
 constexpr TDuration REGISTRATION_TIMEOUT = TDuration::Seconds(60);
 constexpr TDuration PING_PERIOD = TDuration::Seconds(30);
+constexpr size_t CS_STATS_RECIPIENT_INDEX = 0;
 
 }   // anonymous namespace
 
@@ -512,8 +513,8 @@ bool TKqpScanFetcherActor::SendGlobalFail(
 
 bool TKqpScanFetcherActor::SendScanFinished() {
     EndQueryTraceSpan(ScanSpan, Ydb::StatusIds::SUCCESS);
-    for (auto&& i : ComputeActorIds) {
-        Sender<TEvScanExchange::TEvFetcherFinished>().SendTo(i);
+    for (const auto& actorId : ComputeActorIds) {
+        Send(actorId, new TEvScanExchange::TEvFetcherFinished());
     }
     return true;
 }
@@ -549,7 +550,7 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TKqpScanFetcherActor::BuildEv
     if (RuntimeSettings.Timeout) {
         ev->Record.SetTimeoutMs(RuntimeSettings.Timeout.Get()->MilliSeconds());
     }
-    ev->Record.SetStatsMode(RuntimeSettings.StatsMode);
+    ev->Record.SetStatsMode(TableKind == ETableKind::Olap ? RuntimeSettings.StatsMode : NDqProto::DQ_STATS_MODE_NONE);
     ev->Record.SetScanId(scanId);
     ev->Record.SetTxId(std::get<ui64>(TxId));
     if (LockTxId) {
@@ -633,6 +634,10 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
 
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
+    if (msg.CsScanStats && TableKind == ETableKind::Olap &&
+        RuntimeSettings.StatsMode >= NDqProto::DQ_STATS_MODE_PROFILE) {
+        Send(ComputeActorIds[CS_STATS_RECIPIENT_INDEX], new TEvScanExchange::TEvSendScanStats(std::move(*msg.CsScanStats)));
+    }
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;
     if (msg.ArrowBatch) {

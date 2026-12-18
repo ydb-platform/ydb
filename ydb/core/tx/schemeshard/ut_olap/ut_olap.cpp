@@ -5349,6 +5349,63 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_max"), {NLs::PathNotExist});
     }
 
+    Y_UNIT_TEST(DropIndexedStoreColumnRequiresDroppingItsIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", defaultStoreSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema {
+                    UpsertIndexes {
+                        Name: "data_max" ClassName: "MIN_MAX"
+                        StorageId: "__LOCAL_METADATA" InheritPortionStorage: false
+                        MinMaxIndex { ColumnName: "data" }
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto before = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription().GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(before.IndexesSize(), 1);
+
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema { DropColumns { Name: "data" } }
+            }
+        )", {{NKikimrScheme::StatusSchemeError, "Cannot drop column 'data' used by index 'data_max'"}});
+        const auto afterRejected = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription().GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(afterRejected.SerializeAsString(), before.SerializeAsString());
+
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema {
+                    DropColumns { Name: "data" }
+                    DropIndexes: "data_max"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto after = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription().GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(after.ColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetColumns(0).GetName(), "timestamp");
+        UNIT_ASSERT_VALUES_EQUAL(after.IndexesSize(), 0);
+    }
+
     Y_UNIT_TEST_TWIN(DropLocalIndexWithoutSchemeObject, IsMinMax) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

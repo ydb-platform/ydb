@@ -1,0 +1,1 @@
+In `ydb export s3` and `ydb export nfs`, `--exclude` now matches objects under the export root by their root-relative paths. For `--root-path /Root/db/backup`, replace `--exclude '^/Root/db/backup/archive/'` with `--exclude '^archive/'` to keep excluding that directory. With an absolute database path, objects selected by `--item` still use full-path matching.

@@ -367,6 +367,10 @@ public:
             if (tablet->IsBootingSuppressed()) {
                 // Tablet will never boot, so will notify about creation right after commit
                 tablet->NotifyTabletCreated(txc, SideEffects);
+                // // Initial assignment skips BlockStorage, so no block result will wake the recovery actor.
+                if (!needToBlockStorage) {
+                    tablet->NotifyOnRestart("external restart", SideEffects);
+                }
             }
         } else {
             YDB_LOG_WARN("THive::TTxUpdateTabletGroups::Execute tablet not changed",

@@ -1075,14 +1075,15 @@ Y_UNIT_TEST(MemTableCompactionContinuesWhileItsIncreaseWaits) {
     auto observer = fixture.Runtime.AddObserver<TEvMemTableCompact>([&](TEvMemTableCompact::TPtr& ev) {
         if (ev->Recipient == owner) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Table, 7);
-            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ExpectedSize, 40_MB);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ExpectedSize, 9_MB);
             compactionRequested = true;
         }
     });
-    // Capacity recovers, but unfreed usage still blocks the desired limit increase.
+    // The 9 MiB memtable exceeds its retained grant. Its 10 MiB minimum still needs
+    // new capacity while the cache holds 105 MiB and fixed grants remain reserved.
     fixture.Provider->ProcessMemoryInfo.CGroupLimit = 120_MB;
-    cacheConsumer->SetConsumption(90_MB);
-    memTable->SetConsumption(40_MB);
+    cacheConsumer->SetConsumption(105_MB);
+    memTable->SetConsumption(9_MB);
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), previousLimit);
     UNIT_ASSERT_GT(fixture.Counter("Stats/ConsumersBudgetDeficit"), 0);

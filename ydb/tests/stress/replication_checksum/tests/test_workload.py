@@ -64,8 +64,10 @@ class TestReplicationChecksumWorkload(StressFixture):
                 assert workload.stable_check().matches
                 request.assert_called_once()
 
-            # Simulate a previous run interrupted between ADD and DROP.
+            # Interrupt a run between ADD and DROP without waiting for its last comparison.
             pool.execute_with_retries(f"ALTER TABLE `{workload.target.source}` ADD COLUMN extra Uint64")
+            with pool.checkout(timeout=5) as session:
+                publish_checksum(session, "Sha256")
 
         phase("run")
         phase("run")  # The recovery pass reuses the prepared tables.
@@ -77,6 +79,22 @@ class TestReplicationChecksumWorkload(StressFixture):
 @pytest.fixture
 def workload():
     return Workload(Mock(database="/Source"), Mock(database="/Destination"), "localhost:2135", "test")
+
+
+def test_resume_drains_checkpoint_still_in_cdc(workload, monkeypatch):
+    monkeypatch.setattr(workload_module.uuid, "uuid4", lambda: SimpleNamespace(hex="new"))
+    pending = SimpleNamespace(status=StatusIds.STATUS_CODE_UNSPECIFIED)
+    completed = SimpleNamespace(status=StatusIds.SUCCESS, last_results=[SimpleNamespace(matches=True)])
+    workload.target.wait_ready = Mock()
+    workload.target.wait_attempt = Mock(return_value=completed)
+    # Until the fresh marker arrives the old process's checkpoint is invisible.
+    read = workload.dst.session_pool.execute_with_retries
+    read.side_effect = [(SimpleNamespace(rows=[SimpleNamespace(value=value)]),) for value in ("old", "new")]
+    workload.target.status = lambda: pending if read.call_count == 2 else completed
+    workload.verify = Mock()
+    workload.resume()
+    workload.target.wait_attempt.assert_called_once_with(pending)
+    workload.verify.assert_called_once()
 
 
 @pytest.mark.parametrize("pending", [False, True])

@@ -2,6 +2,7 @@ import logging
 import random
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from itertools import cycle
@@ -210,7 +211,20 @@ class Workload(WorkloadBase):
 
     def resume(self):
         self.target.wait_ready(self.src.driver)
-        # A terminated process can leave a checkpoint in flight. Drain it before publishing again.
+        # A checkpoint may still be in CDC, invisible to DescribeReplication. Every partition
+        # reports the checkpoint before applying later writes. Use a fresh value outside the
+        # writers' key range so an interrupted resume cannot satisfy this wait.
+        marker = uuid.uuid4().hex
+        self.src.session_pool.execute_with_retries(
+            f"UPSERT INTO `{self.target.source}` (id, value) VALUES ({ROWS}, '{marker}')")
+
+        def read_marker():
+            result, = self.dst.session_pool.execute_with_retries(
+                f"SELECT value FROM `{self.target.destination}` WHERE id = {ROWS}")
+            return result.rows[0].value if result.rows else None
+
+        wait_for("replicated recovery marker", read_marker, lambda value: value == marker)
+        self.src.session_pool.execute_with_retries(f"DELETE FROM `{self.target.source}` WHERE id = {ROWS}")
         status = self.target.status()
         if status.status == StatusIds.STATUS_CODE_UNSPECIFIED:
             status = self.target.wait_attempt(status)

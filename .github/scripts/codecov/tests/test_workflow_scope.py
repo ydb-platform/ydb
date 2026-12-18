@@ -94,6 +94,59 @@ class WorkflowScopeTest(unittest.TestCase):
             )
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
+    def test_detection_uses_the_source_branch_but_only_at_the_authorized_sha(self) -> None:
+        step = next(s for s in self.product["jobs"]["detect"]["steps"] if s.get("id") == "inputs")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream, fork, runner = root / "upstream", root / "author/ydb.git", root / "runner"
+
+            def git(repo, *args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+                    cwd=repo, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git(root, "init", "-q", str(upstream))
+            git(upstream, "commit", "--allow-empty", "-qm", "base")
+            base = git(upstream, "rev-parse", "HEAD")
+            git(upstream, "update-ref", "refs/pull/42/head", base)  # GitHub's PR ref is stale.
+            git(root, "clone", "-q", str(upstream), str(runner))
+            git(root, "clone", "-q", str(upstream), str(fork))
+            git(fork, "checkout", "-qb", "feature/tablet")
+            path = "ydb/apps/ydb/main.cpp"
+            (fork / path).parent.mkdir(parents=True)
+            (fork / path).write_text("int main() {}\n")
+            git(fork, "add", path)
+            git(fork, "commit", "-qm", "CLI change")
+            head = git(fork, "rev-parse", "HEAD")
+            (runner / ".github").symlink_to(REPO_ROOT / ".github", target_is_directory=True)
+
+            def collect(expected):
+                return subprocess.run(
+                    ["bash", "-c", step["run"]], cwd=runner, text=True, capture_output=True,
+                    env={**os.environ, "GITHUB_SERVER_URL": root.as_uri(), "PR_REPOSITORY": "author/ydb",
+                         "PR_HEAD_REF": "feature/tablet", "PR_NUMBER": "42", "PR_HEAD_SHA": expected,
+                         "PR_BASE_SHA": base, "GITHUB_OUTPUT": str(root / "output"),
+                         "RUNNER_TEMP": directory, "TMPDIR": directory},
+                )
+
+            # A real push after authorization must stop detection before emitting a patch.
+            stale = collect(base)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn(head, stale.stdout)
+            self.assertFalse((root / "output").exists())
+            self.assertFalse((root / "codecov-patch.json").exists())
+
+            current = collect(head)
+            self.assertEqual(current.returncode, 0, current.stderr)
+            self.assertEqual(git(runner, "rev-parse", "HEAD"), base)
+            changed = Path((root / "output").read_text().strip().split("=", 1)[1])
+            self.assertEqual(changed.read_text().splitlines(), [path])
+            patch = json.loads((root / "codecov-patch.json").read_text())
+            self.assertEqual(patch["head_sha"], head)
+            self.assertEqual(patch["files"], {path: [[1, 1]]})
+
     def test_product_events_have_exact_main_only_path_filters(self) -> None:
         events = self.product["on"]
         self.assertEqual(set(events), {"pull_request_target", "push"})
@@ -113,7 +166,7 @@ class WorkflowScopeTest(unittest.TestCase):
 
     def test_retry_reconciler_runs_only_for_coverage_pr_retries_and_reads_trusted_code(self) -> None:
         self.assertEqual(self.retry["on"], {"workflow_run": {
-            "workflows": ["Codecov C++", "Codecov C++ (SDK / CLI / workload)"],
+            "workflows": [r"Codecov C\+\+", r"Codecov C\+\+ (SDK / CLI / workload)"],
             "types": ["in_progress", "completed"],
         }})
         self.assertEqual(self.retry["permissions"], {})

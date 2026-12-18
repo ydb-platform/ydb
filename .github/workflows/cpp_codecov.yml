@@ -177,6 +177,7 @@ jobs:
               ? pr.head.ref
               : pr.head.label;
             core.setOutput('repository', pr.head.repo.full_name);
+            core.setOutput('head_ref', pr.head.ref);
             core.setOutput('sha', pr.head.sha);
             core.setOutput('base_sha', eventPr.base.sha);
             core.setOutput('branch', branch);
@@ -206,20 +207,22 @@ jobs:
           github.event_name == 'pull_request_target' &&
           steps.authorization.outputs.allowed == 'true'
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_REPOSITORY: ${{ steps.pr.outputs.repository }}
+          PR_HEAD_REF: ${{ steps.pr.outputs.head_ref }}
           PR_HEAD_SHA: ${{ steps.pr.outputs.sha }}
           PR_BASE_SHA: ${{ steps.pr.outputs.base_sha }}
         run: |
           set -euo pipefail
-          changed_file=$(mktemp)
-          local_head_ref="refs/remotes/origin/codecov-pr-${PR_NUMBER}-head"
-          git fetch --no-tags --no-recurse-submodules origin \
-            "+refs/pull/${PR_NUMBER}/head:${local_head_ref}"
-          fetched_head=$(git rev-parse --verify "${local_head_ref}^{commit}")
+          # GitHub's refs/pull/<number>/head can lag behind the source branch.
+          # Fetch without checking out PR code and reject a push since authorization.
+          git fetch --no-tags --no-recurse-submodules \
+            "${GITHUB_SERVER_URL}/${PR_REPOSITORY}.git" "refs/heads/${PR_HEAD_REF}"
+          fetched_head=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
           if [ "$fetched_head" != "$PR_HEAD_SHA" ]; then
-            echo "The PR head changed while collecting files. Please use the latest run." >&2
+            echo "::error::Expected PR head $PR_HEAD_SHA, but the source branch returned $fetched_head. Please use the latest run."
             exit 1
           fi
+          changed_file=$(mktemp)
           git -c core.quotePath=false diff --name-only --no-renames \
             "$PR_BASE_SHA...$PR_HEAD_SHA" -- \
             > "$changed_file"

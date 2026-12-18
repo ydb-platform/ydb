@@ -15053,12 +15053,14 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
             Ydb::Table::CreateTableRequest scheme;
             UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
             UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+
             const auto& index = scheme.indexes(0);
             UNIT_ASSERT_VALUES_EQUAL(index.name(), "vector_idx");
             const auto& vector = index.global_vector_kmeans_tree_index();
             UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
             UNIT_ASSERT(vector.has_level_table_settings());
             UNIT_ASSERT(vector.has_posting_table_settings());
+
             if (includeIndexData) {
                 const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
                 UNIT_ASSERT(metadata.GetIndexes());

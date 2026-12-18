@@ -1,6 +1,7 @@
 #include "schemeshard__operation_backup_restore_common.h"
 #include "schemeshard_billing_helpers.h"
 #include "schemeshard_export_flow_proposals.h"
+#include "schemeshard_table_scheme_snapshot.h"
 
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/library/table_digest/aggregate.h>
@@ -387,45 +388,38 @@ struct TBackup {
     }
 
     static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TProposeContext& context) {
-        const TPath path = TPath::Init(pathId, context.SS);
-        if (path->IsColumnTable()) {
-            context.MemChanges.GrabColumnTable(context.SS, pathId);
-            context.SS->ColumnTables.GetVerified(pathId).GetPtr()->BackupSettings = tx.GetBackup();
-        } else {
-            context.MemChanges.GrabTable(context.SS, pathId);
-            context.SS->Tables.at(pathId)->BackupSettings = tx.GetBackup();
-        }
+        auto& settings = GetTableBackupSettings(context.SS, pathId);
+        context.MemChanges.GrabBackupSettings(pathId, settings);
+        settings = tx.GetBackup();
         context.DbChanges.PersistBackupSettings(pathId);
-        if (!path->IsColumnTable() || tx.GetBackup().HasS3Settings()) {
+
+        const TPath path = TPath::Init(pathId, context.SS);
+        if (!path->IsColumnTable() || settings.HasS3Settings()) {
             PersistExportBackupTxId(pathId, tx, context);
         }
     }
 
-    static void PersistExportBackupTxId(
-        const TPathId& pathId,
-        const TTxTransaction& tx,
-        TProposeContext& context)
-    {
+    static void PersistExportBackupTxId(const TPathId& pathId, const TTxTransaction& tx, TProposeContext& context) {
         const auto& backup = tx.GetBackup();
-        if (!tx.GetInternal()
-            || (!backup.GetComputeTableChecksum()
-                && !backup.HasCompression()
-                && !backup.HasEncryptionSettings()))
-        {
+        const bool requiresSavedTxId = backup.GetComputeTableChecksum() || backup.HasCompression() || backup.HasEncryptionSettings();
+        if (!tx.GetInternal() || !requiresSavedTxId) {
             return;
         }
+
         // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
         const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
         const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
         if (!exportItem || !MatchesExportBackupKind(*exportItem->first, backup)) {
             return;
         }
+
         const auto& [info, itemIdx] = *exportItem;
         auto& item = info->Items.at(itemIdx);
         if (item.WaitTxId != InvalidTxId) {
             return;
         }
-        context.MemChanges.GrabExportItemWaitTxId(item.WaitTxId);
+
+        context.MemChanges.GrabExportItemWaitTxId(info->Id, itemIdx, item.WaitTxId);
         item.WaitTxId = backupTxId;
         context.DbChanges.PersistExportItemState(info->Id, itemIdx);
     }

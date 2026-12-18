@@ -2,6 +2,7 @@
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
 
 #include <ydb/core/base/path.h>
@@ -952,6 +953,87 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
 
         return true;
+    }
+
+    static TString ParseTableSchemeSnapshot(const TString& tableDesc, const TString& changefeedUnderlyingTopics,
+            NKikimrSchemeOp::TPathDescription& description, NKikimrSchemeOp::TChangefeedUnderlyingTopics& topics) {
+        if (!ParseFromStringNoSizeLimit(description, tableDesc)) {
+            return "Cannot parse persisted table scheme snapshot";
+        }
+        if (changefeedUnderlyingTopics && !ParseFromStringNoSizeLimit(topics, changefeedUnderlyingTopics)) {
+            return "Cannot parse changefeed topics in persisted table scheme snapshot";
+        }
+        return {};
+    }
+
+    bool RestoreTableSchemeSnapshots(NIceDb::TNiceDb& db, const TActorContext& ctx, THashMap<TPathId, TString>& errors) {
+        TTableSchemeSnapshotRows snapshots;
+        if (!LoadTableSchemeSnapshots(db, snapshots)) {
+            return false;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "TTxInit for TableSchemeSnapshots",
+            {"read_records", snapshots.size()},
+            {"schemeshard", Self->TabletID()},
+        );
+
+        for (const auto& [pathId, tableDesc, changefeedUnderlyingTopics] : snapshots) {
+            auto* backupSettings = FindTableBackupSettings(Self, pathId);
+            if (!backupSettings) {
+                // Old binaries may remove the private copy and leave its snapshot behind.
+                Self->RemoveTableSchemeSnapshot(db, pathId);
+                YDB_LOG_WARN_CTX(ctx, "Removed obsolete table scheme snapshot", {"pathId", pathId});
+                continue;
+            }
+
+            NKikimrSchemeOp::TPathDescription description;
+            NKikimrSchemeOp::TChangefeedUnderlyingTopics topics;
+            if (auto error = ParseTableSchemeSnapshot(tableDesc, changefeedUnderlyingTopics, description, topics)) {
+                errors.emplace(pathId, error);
+                YDB_LOG_ERROR_CTX(ctx, "Cannot restore table scheme snapshot", {"pathId", pathId}, {"error", error});
+                continue;
+            }
+
+            const bool restored = !backupSettings->HasTable();
+            if (restored) {
+                *backupSettings->MutableTable() = std::move(description);
+                *backupSettings->MutableChangefeedUnderlyingTopics() = std::move(*topics.MutableChangefeedUnderlyingTopics());
+            }
+
+            YDB_LOG_DEBUG_CTX(ctx, (restored ? "Loaded table scheme snapshot" : "Retained table scheme snapshot"), {"pathId", pathId});
+        }
+
+        return true;
+    }
+
+    void MarkExportsWithSnapshotErrors(const THashMap<TPathId, TString>& errors) {
+        if (errors.empty()) {
+            return;
+        }
+
+        THashMap<TPathId, TExportInfo::TPtr> exportsByPath;
+        for (const auto& [id, exportInfo] : Self->Exports) {
+            if (exportInfo->IsPreparing() || (exportInfo->IsWorking() && !AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone))) {
+                exportsByPath.emplace(exportInfo->ExportPathId, exportInfo);
+            }
+        }
+
+        for (const auto& [pathId, error] : errors) {
+            auto currentPathId = pathId;
+            while (currentPathId) {
+                if (auto* exportInfo = exportsByPath.FindPtr(currentPathId)) {
+                    (*exportInfo)->RecoveryError = TStringBuilder() << error << ": " << pathId;
+                    break;
+                }
+
+                const auto* path = Self->PathsById.FindPtr(currentPathId);
+                if (!path || (*path)->ParentPathId == currentPathId) {
+                    break;
+                }
+
+                currentPathId = (*path)->ParentPathId;
+            }
+        }
     }
 
     typedef std::tuple<TPathId, TTxId, ui64, ui32, ui32, ui64, ui64, ui8, TString>
@@ -4683,65 +4765,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
 
         THashMap<TPathId, TString> tableSchemeSnapshotErrors;
-
-        // Read structural table scheme snapshots captured together with table copies
-        {
-            TTableSchemeSnapshotRows snapshots;
-            if (!LoadTableSchemeSnapshots(db, snapshots)) {
-                return false;
-            }
-
-            YDB_LOG_NOTICE_CTX(ctx, "TTxInit for TableSchemeSnapshots",
-                {"read_records", snapshots.size()},
-                {"schemeshard", Self->TabletID()},
-            );
-
-            for (auto& [pathId, tableDesc, changefeedUnderlyingTopics] : snapshots) {
-                NKikimrSchemeOp::TBackupTask* backupSettings = nullptr;
-                if (auto it = Self->Tables.find(pathId); it != Self->Tables.end()) {
-                    backupSettings = &it->second->BackupSettings;
-                } else if (Self->ColumnTables.contains(pathId)) {
-                    backupSettings = &Self->ColumnTables.at(pathId).GetPtr()->BackupSettings;
-                }
-
-                if (!backupSettings) {
-                    // Old binaries ignore this additive table and may remove the private copy
-                    // while leaving its snapshot behind
-                    Self->RemoveTableSchemeSnapshot(db, pathId);
-                    YDB_LOG_WARN_CTX(ctx, "Removed obsolete table scheme snapshot",
-                        {"pathId", pathId},
-                    );
-                    continue;
-                }
-
-                NKikimrSchemeOp::TPathDescription description;
-                NKikimrSchemeOp::TChangefeedUnderlyingTopics topics;
-                TString error;
-                if (!ParseFromStringNoSizeLimit(description, tableDesc)) {
-                    error = "Cannot parse persisted table scheme snapshot";
-                } else if (changefeedUnderlyingTopics && !ParseFromStringNoSizeLimit(topics, changefeedUnderlyingTopics)) {
-                    error = "Cannot parse changefeed topics in persisted table scheme snapshot";
-                }
-
-                if (error) {
-                    tableSchemeSnapshotErrors.emplace(pathId, error);
-                    YDB_LOG_ERROR_CTX(ctx, "Cannot restore table scheme snapshot",
-                        {"pathId", pathId},
-                        {"error", error},
-                    );
-                    continue;
-                }
-
-                const bool restored = !backupSettings->HasTable();
-                if (restored) {
-                    *backupSettings->MutableTable() = std::move(description);
-                    *backupSettings->MutableChangefeedUnderlyingTopics() = std::move(*topics.MutableChangefeedUnderlyingTopics());
-                }
-
-                YDB_LOG_DEBUG_CTX(ctx, (restored ? "Loaded table scheme snapshot" : "Retained table scheme snapshot"),
-                    {"pathId", pathId},
-                );
-            }
+        if (!RestoreTableSchemeSnapshots(db, ctx, tableSchemeSnapshotErrors)) {
+            return false;
         }
 
         // Read restore tasks
@@ -5326,31 +5351,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
-        if (!tableSchemeSnapshotErrors.empty()) {
-            THashMap<TPathId, TExportInfo::TPtr> exportsByPath;
-            for (const auto& [id, exportInfo] : Self->Exports) {
-                if (exportInfo->IsPreparing() || (exportInfo->IsWorking() && !AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone))) {
-                    exportsByPath.emplace(exportInfo->ExportPathId, exportInfo);
-                }
-            }
-
-            for (const auto& [pathId, error] : tableSchemeSnapshotErrors) {
-                auto currentPathId = pathId;
-                while (currentPathId) {
-                    if (auto* exportInfo = exportsByPath.FindPtr(currentPathId)) {
-                        (*exportInfo)->RecoveryError = TStringBuilder() << error << ": " << pathId;
-                        break;
-                    }
-
-                    const auto* path = Self->PathsById.FindPtr(currentPathId);
-                    if (!path || (*path)->ParentPathId == currentPathId) {
-                        break;
-                    }
-
-                    currentPathId = (*path)->ParentPathId;
-                }
-            }
-        }
+        MarkExportsWithSnapshotErrors(tableSchemeSnapshotErrors);
 
         // Read imports
         {

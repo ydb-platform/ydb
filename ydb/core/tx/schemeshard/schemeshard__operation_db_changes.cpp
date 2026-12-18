@@ -1,6 +1,7 @@
 #include "schemeshard__operation_db_changes.h"
 
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 
 namespace NKikimr::NSchemeShard {
 
@@ -111,12 +112,8 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
     }
 
     for (const auto& pathId : BackupSettings) {
-        const auto* table = ss->Tables.FindPtr(pathId);
-        const auto& settings = table ? (*table)->BackupSettings
-            : ss->ColumnTables.GetVerified(pathId)->BackupSettings;
-        ss->PersistBackupSettings(db, pathId, settings);
+        ss->PersistBackupSettings(db, pathId, GetTableBackupSettings(ss, pathId));
     }
-
 
     for (const auto& [exportId, itemIdx] : ExportItems) {
         ss->PersistExportItemState(db, *ss->Exports.at(exportId), itemIdx);
@@ -187,10 +184,7 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
     }
 
     for (const auto& pathId : TableSchemeSnapshots) {
-        const auto* table = ss->Tables.FindPtr(pathId);
-        const auto& settings = table ? (*table)->BackupSettings
-            : ss->ColumnTables.GetVerified(pathId)->BackupSettings;
-        ss->PersistTableSchemeSnapshot(db, pathId, settings);
+        ss->PersistTableSchemeSnapshot(db, pathId, GetTableBackupSettings(ss, pathId));
     }
 }
 

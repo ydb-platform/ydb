@@ -1,6 +1,7 @@
 #include "schemeshard__operation_memory_changes.h"
 
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 
 namespace NKikimr::NSchemeShard {
 
@@ -39,7 +40,7 @@ void TMemoryChanges::GrabNewTable(TSchemeShard* ss, const TPathId& pathId) {
 }
 
 void TMemoryChanges::GrabTable(TSchemeShard* ss, const TPathId& pathId) {
-    Tables.emplace(pathId, TTableInfo::DeepCopy(*ss->Tables.at(pathId)));
+    Grab<TTableInfo>(pathId, ss->Tables, Tables);
 }
 
 void TMemoryChanges::GrabNewColumnTable(TSchemeShard* ss, const TPathId& pathId) {
@@ -229,11 +230,26 @@ void TMemoryChanges::GrabTestShardSet(TSchemeShard* ss, const TPathId& pathId) {
     Grab<TTestShardSetInfo>(pathId, ss->TestShardSets, TestShardSets);
 }
 
+void TMemoryChanges::GrabBackupSettings(const TPathId& pathId, const NKikimrSchemeOp::TBackupTask& settings) {
+    BackupSettings.emplace(pathId, settings);
+}
+
+void TMemoryChanges::GrabExportItemWaitTxId(ui64 exportId, ui32 itemIdx, TTxId waitTxId) {
+    ExportItemWaitTxIds.emplace(exportId, itemIdx, waitTxId);
+}
+
 void TMemoryChanges::UnDo(TSchemeShard* ss) {
-    while (!ExportItemWaitTxIds.empty()) {
-        auto [waitTxId, previous] = ExportItemWaitTxIds.top();
+    while (ExportItemWaitTxIds) {
+        const auto& [exportId, itemIdx, waitTxId] = ExportItemWaitTxIds.top();
+        ss->Exports.at(exportId)->Items.at(itemIdx).WaitTxId = waitTxId;
         ExportItemWaitTxIds.pop();
-        *waitTxId = previous;
+    }
+
+    // Restore the backup task before undoing table creation or replacement.
+    while (BackupSettings) {
+        auto& [pathId, settings] = BackupSettings.top();
+        GetTableBackupSettings(ss, pathId).Swap(&settings);
+        BackupSettings.pop();
     }
 
     // be aware of the order of grab & undo ops
@@ -343,7 +359,7 @@ void TMemoryChanges::UnDo(TSchemeShard* ss) {
     while (TxStates) {
         const auto& [id, elem] = TxStates.top();
         if (!elem) {
-            // The path counters have already been restored above.
+            // Path references have already been restored above; also undo CreateTx's in-flight counter.
             if (auto* txState = ss->TxInFlight.FindPtr(id)) {
                 ss->TabletCounters->Simple()[TxTypeInFlightCounter(txState->TxType)].Sub(1);
                 txState->DisarmPathRefs();

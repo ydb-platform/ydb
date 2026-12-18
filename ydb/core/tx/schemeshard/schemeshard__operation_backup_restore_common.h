@@ -639,10 +639,13 @@ public:
     }
 
     void PrepareChanges(TPathElement::TPtr path, TProposeContext& context) {
+        // A backup task with a full schema can exceed the commit redo limit.
+        // Save the proposal's memory changes so it can be rejected safely.
         if (TxType == TTxState::TxBackup) {
             context.MemChanges.GrabPath(context.SS, path->PathId);
             context.MemChanges.GrabNewTxState(context.SS, OperationId);
         }
+
         if (path->IsColumnTable()) {
             PrepareColumnTableChanges(path, context);
         } else {
@@ -657,6 +660,7 @@ public:
             NIceDb::TNiceDb db(context.GetDB());
             context.SS->PersistTxState(db, OperationId);
         }
+
         TKind::PersistTask(pathId, Transaction, context);
     }
 
@@ -797,8 +801,7 @@ public:
             }
         }
 
-        if (TxType == TTxState::TxBackup && path->IsColumnTable()
-            && !context.SS->ColumnTables.GetVerified(path.Base()->PathId)->IsStandalone()) {
+        if (TxType == TTxState::TxBackup && path->IsColumnTable() && !context.SS->ColumnTables.GetVerified(path.Base()->PathId)->IsStandalone()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, "Backup requires a standalone column table");
             return result;
         }

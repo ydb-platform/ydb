@@ -36,7 +36,9 @@ class TStorageChanges: public TSimpleRefCount<TStorageChanges> {
     TDeque<TPathId> ApplyCdcStreams;
 
     TDeque<TOperationId> TxStates;
+
     TDeque<TPathId> BackupSettings;
+    TDeque<TPathId> TableSchemeSnapshots;
     TDeque<std::pair<ui64, ui32>> ExportItems;
 
     TDeque<TPathId> AlterSubDomains;
@@ -73,8 +75,6 @@ class TStorageChanges: public TSimpleRefCount<TStorageChanges> {
     TDeque<std::tuple<TPathId, TShardIdx, TTopicTabletInfo::TTopicPartitionInfo>> PersQueue;
     TDeque<std::pair<TPathId, TTopicInfo::TPtr>> PersQueueGroup;
     TDeque<std::pair<TPathId, TTopicInfo::TPtr>> AddPersQueueGroupAlter;
-
-    TDeque<TPathId> TableSchemeSnapshots;
 
 public:
     ~TStorageChanges() = default;
@@ -159,6 +159,14 @@ public:
         BackupSettings.push_back(pathId);
     }
 
+    void PersistTableSchemeSnapshot(TPathId pathId) {
+        TableSchemeSnapshots.push_back(pathId);
+    }
+
+    void PersistExportItemState(ui64 exportId, ui32 itemIdx) {
+        ExportItems.emplace_back(exportId, itemIdx);
+    }
+
     void PersistShard(const TShardIdx& shardIdx) {
         Shards.push_back(shardIdx);
     }
@@ -225,14 +233,6 @@ public:
 
     void PersistTestShardSet(const TPathId& pathId) {
         TestShardSets.emplace_back(pathId);
-    }
-
-    void PersistTableSchemeSnapshot(TPathId pathId) {
-        TableSchemeSnapshots.push_back(pathId);
-    }
-
-    void PersistExportItemState(ui64 exportId, ui32 itemIdx) {
-        ExportItems.emplace_back(exportId, itemIdx);
     }
 
     void Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx);

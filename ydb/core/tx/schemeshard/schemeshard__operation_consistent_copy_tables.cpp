@@ -205,9 +205,9 @@ bool CreateConsistentCopyTables(
         if (descr.HasExpectedSourcePathId() && srcPath.IsResolved()) {
             const auto expectedPathId = TPathId::FromProto(descr.GetExpectedSourcePathId());
             if (srcPath.Base()->PathId != expectedPathId) {
-                result = {CreateReject(nextId, NKikimrScheme::EStatus::StatusPreconditionFailed, TStringBuilder()
-                    << "Cannot copy " << srcStr << ": source table path changed from "
-                    << expectedPathId << " to " << srcPath.Base()->PathId)};
+                const TString error = TStringBuilder() << "Cannot copy " << srcStr << ": source table path changed from "
+                    << expectedPathId << " to " << srcPath.Base()->PathId;
+                result = {CreateReject(nextId, NKikimrScheme::EStatus::StatusPreconditionFailed, error)};
                 return false;
             }
         }
@@ -350,9 +350,10 @@ bool CreateConsistentCopyTables(
 
             Y_ABORT_UNLESS(srcIndexPath.Base()->PathId == pathId);
             TTableIndexInfo::TPtr indexInfo = context.SS->Indexes.at(pathId);
-            if (indexInfo->State != NKikimrSchemeOp::EIndexState::EIndexStateReady
-                || (descr.GetCaptureTableSchemeSnapshot()
-                    && !IsIndexReadyForExport(context.SS, srcPath.Base()->PathId, pathId, name))) {
+            const bool indexReady = descr.GetCaptureTableSchemeSnapshot()
+                ? IsIndexReadyForExport(context.SS, srcPath.Base()->PathId, pathId, name)
+                : indexInfo->State == NKikimrSchemeOp::EIndexState::EIndexStateReady;
+            if (!indexReady) {
                 YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping a non-ready index",
                     {"name", name},
                     {"state", indexInfo->State},
@@ -385,8 +386,7 @@ bool CreateConsistentCopyTables(
 
             for (const auto& [srcImplTableName, srcImplTablePathId] : srcIndexPath.Base()->GetChildren()) {
                 TPath srcImplTable = srcIndexPath.Child(srcImplTableName);
-                if (srcImplTable.IsDeleted()
-                    || (descr.GetCaptureTableSchemeSnapshot() && NTableIndex::IsBuildImplTable(srcImplTableName))) {
+                if (srcImplTable.IsDeleted() || (descr.GetCaptureTableSchemeSnapshot() && NTableIndex::IsBuildImplTable(srcImplTableName))) {
                     YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping deleted index impl child",
                         {"name", srcImplTableName},
                     );

@@ -22,8 +22,6 @@
 #include <algorithm>
 #include <type_traits>
 
-#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::EXPORT
-
 namespace NKikimr {
 namespace NSchemeShard {
 
@@ -90,10 +88,8 @@ static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const 
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
 
-    auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
-    auto record = desc->GetRecord();
-
-    return record.GetPathDescription();
+    const auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
+    return desc->GetRecord().GetPathDescription();
 }
 
 static const NKikimrSchemeOp::TBackupTask* FindTableSchemeSnapshot(TSchemeShard* ss, const TPath& path) {
@@ -101,14 +97,12 @@ static const NKikimrSchemeOp::TBackupTask* FindTableSchemeSnapshot(TSchemeShard*
         return nullptr;
     }
 
-    const TPathId pathId = path.Base()->PathId;
-    if (path->IsColumnTable() && ss->ColumnTables.contains(pathId)) {
-        return &ss->ColumnTables.at(pathId).GetPtr()->BackupSettings;
+    if (!path->IsTable() && !path->IsColumnTable()) {
+        return nullptr;
     }
-    if (path->IsTable() && ss->Tables.contains(pathId)) {
-        return &ss->Tables.at(pathId)->BackupSettings;
-    }
-    return nullptr;
+
+    const auto* settings = FindTableBackupSettings(ss, path.Base()->PathId);
+    return settings && settings->HasTable() ? settings : nullptr;
 }
 
 static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
@@ -120,9 +114,7 @@ static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableD
     return true;
 }
 
-static TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(
-    const NKikimrSchemeOp::TTableDescription& table, bool encrypted
-) {
+static TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(const NKikimrSchemeOp::TTableDescription& table, bool encrypted) {
     TString error;
     if (!ValidateMaterializedIndexDescriptions(table, error)) {
         return TConclusionStatus::Fail(error);
@@ -155,6 +147,56 @@ TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TScheme
     return PrepareIndexExportMetadata(table, encrypted);
 }
 
+static const NKikimrSchemeOp::TIndexExportPrefixes* GetPersistedIndexExportPrefixes(const TExportInfo& exportInfo, ui32 itemIdx) {
+    if (itemIdx >= exportInfo.ExportMetadata.SchemaMappingSize()) {
+        return nullptr;
+    }
+
+    const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
+    return mapping.HasIndexExportPrefixes() ? &mapping.GetIndexExportPrefixes() : nullptr;
+}
+
+static bool HasExportPrefix(const NKikimrSchemeOp::TIndexExportPrefixes& prefixes, TStringBuf implTablePrefix) {
+    return AnyOf(prefixes.GetIndexes(), [&](const auto& entry) {
+        return entry.GetImplTablePrefix() == implTablePrefix && !entry.GetExportPrefix().empty();
+    });
+}
+
+static TString CheckTableIndexCopies(const TPath& copy, TStringBuf sourcePath, const NKikimrSchemeOp::TTableDescription& table,
+        const THashSet<TStringBuf>* planned, const NKikimrSchemeOp::TIndexExportPrefixes* prefixes) {
+    TString error;
+    if (!ValidateMaterializedIndexDescriptions(table, error)) {
+        return error;
+    }
+
+    const TString changed = TStringBuilder() << "Materialized indexes changed before copying " << sourcePath;
+    size_t expectedCount = 0;
+
+    for (const auto& index : table.GetTableIndexes()) {
+        if (TTableIndexInfo::IsLocalIndex(index.GetType()) || NBackup::RequiresIndexRebuild(index.GetType())) {
+            continue;
+        }
+
+        const TVector<TString> keys(index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
+        for (const auto& implTable : NTableIndex::GetImplTables(index.GetType(), keys)) {
+            ++expectedCount;
+            const TString prefix = TStringBuilder() << index.GetName() << "/" << implTable;
+            const auto implCopy = copy.Child(index.GetName()).Child(TString(implTable));
+            if (!planned || !planned->contains(prefix) || !implCopy.IsResolved() || implCopy.IsDeleted()) {
+                return TStringBuilder() << changed << ": missing export item or copy for " << prefix;
+            }
+            if (prefixes && !HasExportPrefix(*prefixes, prefix)) {
+                return TStringBuilder() << changed << ": missing export prefix for " << prefix;
+            }
+        }
+    }
+
+    if (planned && planned->size() != expectedCount) {
+        return changed;
+    }
+    return {};
+}
+
 TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& exportInfo) {
     if (!exportInfo.IncludeIndexData) {
         return {};
@@ -166,64 +208,31 @@ TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& export
             itemsByTable[item.ParentIdx].insert(item.SourcePathName);
         }
     }
+
     for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
         const auto& item = exportInfo.Items[itemIdx];
         if (item.SourcePathType != NKikimrSchemeOp::EPathTypeTable) {
             continue;
         }
+
         const auto copy = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
         const auto* snapshot = FindTableSchemeSnapshot(ss, copy);
-        if (!snapshot || !snapshot->HasTable()) {
+        if (!snapshot) {
             continue; // An older SchemeShard created this copy.
         }
 
-        const auto& table = snapshot->GetTable().GetTable();
-        TString error;
-        if (!ValidateMaterializedIndexDescriptions(table, error)) {
+        const auto* planned = itemsByTable.FindPtr(itemIdx);
+        const auto* prefixes = GetPersistedIndexExportPrefixes(exportInfo, itemIdx);
+        if (auto error = CheckTableIndexCopies(copy, item.SourcePathName, snapshot->GetTable().GetTable(), planned, prefixes)) {
             return error;
         }
-
-        size_t expectedCount = 0;
-        const auto* planned = itemsByTable.FindPtr(itemIdx);
-        const auto* mapping = itemIdx < exportInfo.ExportMetadata.SchemaMappingSize()
-            ? &exportInfo.ExportMetadata.GetSchemaMapping(itemIdx)
-            : nullptr;
-        for (const auto& index : table.GetTableIndexes()) {
-            if (TTableIndexInfo::IsLocalIndex(index.GetType()) || NBackup::RequiresIndexRebuild(index.GetType())) {
-                continue;
-            }
-            const TVector<TString> keys(index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
-            for (const auto& implTable : NTableIndex::GetImplTables(index.GetType(), keys)) {
-                ++expectedCount;
-                const TString prefix = TStringBuilder() << index.GetName() << "/" << implTable;
-                const auto implCopy = copy.Child(index.GetName()).Child(TString(implTable));
-                if (!planned || !planned->contains(prefix) || !implCopy.IsResolved() || implCopy.IsDeleted()) {
-                    return TStringBuilder() << "Materialized indexes changed before copying " << item.SourcePathName
-                        << ": missing export item or copy for " << prefix;
-                }
-                if (mapping && mapping->HasIndexExportPrefixes()
-                    && !AnyOf(mapping->GetIndexExportPrefixes().GetIndexes(), [&](const auto& entry) {
-                        return entry.GetImplTablePrefix() == prefix && !entry.GetExportPrefix().empty();
-                    })) {
-                    return TStringBuilder() << "Materialized indexes changed before copying " << item.SourcePathName
-                        << ": missing export prefix for " << prefix;
-                }
-            }
-        }
-        if (planned && planned->size() != expectedCount) {
-            return TStringBuilder() << "Materialized indexes changed before copying " << item.SourcePathName;
-        }
     }
+
     return {};
 }
 
-static TConclusion<TString> ComputeIndexItemSuffix(
-    TSchemeShard* ss,
-    const TExportInfo& exportInfo,
-    const TExportInfo::TItem& item,
-    ui32 itemIdx,
-    bool encrypted)
-{
+static TConclusion<TString> ComputeIndexItemSuffix(TSchemeShard* ss, const TExportInfo& exportInfo, const TExportInfo::TItem& item,
+        ui32 itemIdx, bool encrypted) {
     if (!encrypted) {
         return item.SourcePathName;
     }
@@ -231,41 +240,39 @@ static TConclusion<TString> ComputeIndexItemSuffix(
     Y_ABORT_UNLESS(item.ParentIdx < exportInfo.Items.size());
     const TString unlistedPrefix = TStringBuilder() << "unlisted_" << itemIdx;
 
-    if (item.ParentIdx < exportInfo.ExportMetadata.SchemaMappingSize()) {
-        const auto& parentMapping = exportInfo.ExportMetadata.GetSchemaMapping(item.ParentIdx);
-        if (parentMapping.HasIndexExportPrefixes()) {
-            // Fixed by FillExportMetadata, DataShard lists the same prefixes in the table metadata
-            for (const auto& index : parentMapping.GetIndexExportPrefixes().GetIndexes()) {
-                if (index.GetImplTablePrefix() == item.SourcePathName) {
-                    return index.GetExportPrefix();
-                }
+    if (const auto* prefixes = GetPersistedIndexExportPrefixes(exportInfo, item.ParentIdx)) {
+        // Fixed by FillExportMetadata; DataShard lists the same prefixes in the table metadata.
+        for (const auto& index : prefixes->GetIndexes()) {
+            if (index.GetImplTablePrefix() == item.SourcePathName) {
+                return index.GetExportPrefix();
             }
-            // Never referenced by the table metadata
-            return unlistedPrefix;
         }
+        return unlistedPrefix;
     }
 
-    // Older exports do not have a persisted prefix mapping. Use the same
-    // description that supplies the parent table's backup metadata.
+    // Older exports lack a persisted prefix mapping. Use the same description as the parent table's backup.
     const auto& parentItem = exportInfo.Items[item.ParentIdx];
     const auto parentCopy = TPath::Resolve(ExportItemPathName(ss, exportInfo, item.ParentIdx), ss);
     const auto* snapshot = FindTableSchemeSnapshot(ss, parentCopy);
     const auto parentPath = TPath::Init(parentItem.SourcePathId, ss);
-    if ((snapshot && snapshot->HasTable()) || (parentPath.IsResolved() && !parentPath.IsDeleted())) {
-        const auto indexes = snapshot && snapshot->HasTable()
-            ? PrepareIndexExportMetadata(snapshot->GetTable().GetTable(), encrypted)
-            : PrepareIndexExportMetadata(ss, parentPath.Base()->PathId, encrypted);
-        if (!indexes) {
-            return indexes.GetError();
-        }
-        for (const auto& index : indexes.GetResult()) {
-            if (index.ImplTablePrefix == item.SourcePathName) {
-                return index.ExportPrefix;
-            }
+    if (!snapshot && (!parentPath.IsResolved() || parentPath.IsDeleted())) {
+        return unlistedPrefix;
+    }
+
+    const auto indexes = snapshot
+        ? PrepareIndexExportMetadata(snapshot->GetTable().GetTable(), encrypted)
+        : PrepareIndexExportMetadata(ss, parentPath.Base()->PathId, encrypted);
+    if (!indexes) {
+        return indexes.GetError();
+    }
+
+    for (const auto& index : indexes.GetResult()) {
+        if (index.ImplTablePrefix == item.SourcePathName) {
+            return index.ExportPrefix;
         }
     }
 
-    // Upload to a unique prefix that is never referenced by the table metadata
+    // Upload to a unique prefix that is never referenced by the table metadata.
     return unlistedPrefix;
 }
 
@@ -411,11 +418,8 @@ TString RestoreExportBackupEncoding(
         : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
 }
 
-static bool FillSetValForSequences(
-    TSchemeShard* ss,
-    NKikimrSchemeOp::TTableDescription& description,
-    const TPathId& exportItemPathId, TString& error)
-{
+static bool FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description, const TPathId& exportItemPathId,
+        TString& error) {
     NKikimrSchemeOp::TDescribeOptions opts;
     opts.SetReturnSetVal(true);
     opts.SetShowPrivateTable(true);
@@ -423,8 +427,7 @@ static bool FillSetValForSequences(
     auto pathDescription = DescribePath(ss, TlsActivationContext->AsActorContext(), exportItemPathId, opts);
     const auto& record = pathDescription->GetRecord();
     if (record.GetStatus() != NKikimrScheme::StatusSuccess || !record.GetPathDescription().HasTable()) {
-        error = TStringBuilder() << "Cannot describe backup table sequences: " << exportItemPathId
-            << ", reason: " << record.GetReason();
+        error = TStringBuilder() << "Cannot describe backup table sequences: " << exportItemPathId << ", reason: " << record.GetReason();
         return false;
     }
     const auto& tableDescription = record.GetPathDescription().GetTable();
@@ -450,8 +453,7 @@ template <typename TSchema>
 static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
     const auto& sourceKey = source.GetKeyColumnNames();
     const auto& copyKey = copy.GetKeyColumnNames();
-    if (source.ColumnsSize() != copy.ColumnsSize()
-        || !std::equal(sourceKey.begin(), sourceKey.end(), copyKey.begin(), copyKey.end())) {
+    if (source.ColumnsSize() != copy.ColumnsSize() || !std::equal(sourceKey.begin(), sourceKey.end(), copyKey.begin(), copyKey.end())) {
         return false;
     }
 
@@ -467,6 +469,7 @@ static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
         if (it == copiedColumns.end()) {
             return false;
         }
+
         const auto& copiedColumn = *it->second;
         if (column.GetId() != copiedColumn.GetId()
             || column.GetType() != copiedColumn.GetType()
@@ -479,81 +482,111 @@ static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
     return true;
 }
 
-static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task,
-        const TPath& sourcePath, const TPath& exportItemPath, const TExportInfo& exportInfo, TString& error) {
+static bool PrepareRowTableDescription(TSchemeShard* ss, const TPathId& copyPathId, const NKikimrSchemeOp::TBackupTask& snapshot,
+        NKikimrSchemeOp::TPathDescription& description, const char* layoutMismatchError, TString& error) {
+    if (!description.HasTable() || !description.GetTable().ColumnsSize()) {
+        error = "Table scheme snapshot does not contain a row table description";
+        return false;
+    }
+    if (description.GetTable().GetCdcStreams().size() != snapshot.GetChangefeedUnderlyingTopics().size()) {
+        error = "Table scheme snapshot does not contain all changefeed topics";
+        return false;
+    }
+
+    const auto copiedPath = GetDescription(ss, copyPathId);
+    if (!copiedPath.HasTable()) {
+        error = "Consistent copy does not contain a row table description";
+        return false;
+    }
+
+    auto& table = *description.MutableTable();
+    const auto& copiedTable = copiedPath.GetTable();
+    if (layoutMismatchError && !HasSameTableLayout(table, copiedTable)) {
+        error = layoutMismatchError;
+        return false;
+    }
+
+    if (!FillSetValForSequences(ss, table, copyPathId, error)) {
+        return false;
+    }
+    *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
+    *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+
+    return true;
+}
+
+static bool ValidateColumnTableDescription(TSchemeShard* ss, const TPathId& copyPathId, const NKikimrSchemeOp::TPathDescription& description,
+        const char* layoutMismatchError, TString& error) {
+    if (!description.HasColumnTableDescription() || !description.GetColumnTableDescription().GetSchema().ColumnsSize()) {
+        error = "Table scheme snapshot does not contain a column table description";
+        return false;
+    }
+    if (!layoutMismatchError) {
+        return true;
+    }
+
+    const auto copiedPath = GetDescription(ss, copyPathId);
+    const auto& copiedTable = copiedPath.GetColumnTableDescription();
+    const auto& sourceSchema = description.GetColumnTableDescription().GetSchema();
+    if (!copiedTable.HasSchema() || !HasSameTableLayout(sourceSchema, copiedTable.GetSchema())) {
+        error = layoutMismatchError;
+        return false;
+    }
+
+    return true;
+}
+
+static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, const TPath& sourcePath, const TPath& exportItemPath,
+        const TExportInfo& exportInfo, TString& error) {
     error.clear();
-    const bool allowMissingSource = exportInfo.Kind == TExportInfo::EKind::YT;
+    const bool isYt = exportInfo.Kind == TExportInfo::EKind::YT;
     const auto* snapshot = FindTableSchemeSnapshot(ss, exportItemPath);
-    const bool validateCopyLayout = !allowMissingSource;
-    const bool hasCapturedSnapshot = snapshot && snapshot->HasTable();
-    const char* layoutError = hasCapturedSnapshot
-        ? "Table scheme snapshot does not match the copied table layout"
-        : "Live source scheme does not match the copied table layout";
+    const bool hasCapturedSnapshot = snapshot != nullptr;
+
     NKikimrSchemeOp::TBackupTask legacySnapshot;
-    if (!hasCapturedSnapshot) {
-        // Preserve recovery of exports whose copies predate scheme snapshots.
-        if (allowMissingSource && (!sourcePath.IsResolved() || sourcePath.IsDeleted())) {
-            return true;
-        }
+    if (!snapshot) {
+        // Preserve recovery of exports whose copies predate schema snapshots.
         if (!sourcePath.IsResolved() || sourcePath.IsDeleted()) {
+            if (isYt) {
+                return true;
+            }
             error = "Source table is not available and the table scheme snapshot is missing";
             return false;
         }
-        if (!allowMissingSource) {
-            YDB_LOG_WARN("TExport: table scheme snapshot is missing, using live source scheme as legacy fallback",
+        if (!isYt) {
+            YDB_LOG_WARN_COMP(NKikimrServices::EXPORT, "TExport: table scheme snapshot is missing, using live source scheme as legacy fallback",
                 {"sourcePath", sourcePath.PathString()},
                 {"exportItemPath", exportItemPath.PathString()},
             );
         }
-        if (!MakeTableSchemeSnapshot(ss, TlsActivationContext->AsActorContext(), sourcePath.Base()->PathId,
-                exportInfo.IncludeIndexData, legacySnapshot, error)) {
+
+        const auto& ctx = TlsActivationContext->AsActorContext();
+        if (!MakeTableSchemeSnapshot(ss, ctx, sourcePath.Base()->PathId, exportInfo.IncludeIndexData, legacySnapshot, error)) {
             return false;
         }
         snapshot = &legacySnapshot;
     }
+
     if (!exportItemPath.IsResolved() || exportItemPath.IsDeleted()) {
         error = "Export table path is not resolved";
         return false;
     }
 
+    // YT keeps its legacy behavior without validating the copied table layout.
+    const char* layoutMismatchError = nullptr;
+    if (!isYt) {
+        layoutMismatchError = hasCapturedSnapshot ? "Table scheme snapshot does not match the copied table layout"
+                                                  : "Live source scheme does not match the copied table layout";
+    }
+
     auto description = snapshot->GetTable();
+    const auto copyPathId = exportItemPath.Base()->PathId;
     if (exportItemPath->IsTable()) {
-        if (!description.HasTable() || !description.GetTable().ColumnsSize()) {
-            error = "Table scheme snapshot does not contain a row table description";
+        if (!PrepareRowTableDescription(ss, copyPathId, *snapshot, description, layoutMismatchError, error)) {
             return false;
         }
-        if (description.GetTable().GetCdcStreams().size() != snapshot->GetChangefeedUnderlyingTopics().size()) {
-            error = "Table scheme snapshot does not contain all changefeed topics";
-            return false;
-        }
-        const auto copiedPath = GetDescription(ss, exportItemPath.Base()->PathId);
-        if (!copiedPath.HasTable()) {
-            error = "Consistent copy does not contain a row table description";
-            return false;
-        }
-        const auto& copiedTable = copiedPath.GetTable();
-        if (validateCopyLayout && !HasSameTableLayout(description.GetTable(), copiedTable)) {
-            error = layoutError;
-            return false;
-        }
-        auto& table = *description.MutableTable();
-        if (!FillSetValForSequences(ss, table, exportItemPath.Base()->PathId, error)) {
-            return false;
-        }
-        *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
-        *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
-    } else if (!description.HasColumnTableDescription()
-        || !description.GetColumnTableDescription().GetSchema().ColumnsSize()) {
-        error = "Table scheme snapshot does not contain a column table description";
+    } else if (!ValidateColumnTableDescription(ss, copyPathId, description, layoutMismatchError, error)) {
         return false;
-    } else if (validateCopyLayout) {
-        const auto copiedPath = GetDescription(ss, exportItemPath.Base()->PathId);
-        const auto& copiedTable = copiedPath.GetColumnTableDescription();
-        const auto& sourceSchema = description.GetColumnTableDescription().GetSchema();
-        if (!copiedTable.HasSchema() || !HasSameTableLayout(sourceSchema, copiedTable.GetSchema())) {
-            error = layoutError;
-            return false;
-        }
     }
 
     task.MutableTable()->Swap(&description);
@@ -585,8 +618,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         modifyScheme.SetWorkingDir(exportPath.PathString());
         task.SetTableName(ToString(itemIdx));
 
-        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss),
-                exportPath.Child(ToString(itemIdx)), exportInfo, error)) {
+        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)), exportInfo, error)) {
             return nullptr;
         }
     } else {
@@ -605,8 +637,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         modifyScheme.SetWorkingDir(parentPath.PathString());
         task.SetTableName(childName);
 
-        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss),
-                parentPath.Child(childName), exportInfo, error)) {
+        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName), exportInfo, error)) {
             return nullptr;
         }
     }
@@ -844,5 +875,3 @@ void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb&
 
 } // NSchemeShard
 } // NKikimr
-
-#undef YDB_LOG_THIS_FILE_COMPONENT

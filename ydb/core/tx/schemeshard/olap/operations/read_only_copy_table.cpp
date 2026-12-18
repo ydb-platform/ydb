@@ -522,9 +522,8 @@ public:
         }
 
         NKikimrSchemeOp::TBackupTask tableSchemeSnapshot;
-        if (captureTableSchemeSnapshot && !MakeTableSchemeSnapshot(
-                context.SS, context.Ctx, srcPath.Base()->PathId, /*includeIndexData=*/ false, tableSchemeSnapshot, errStr))
-        {
+        if (captureTableSchemeSnapshot && !MakeTableSchemeSnapshot(context.SS, context.Ctx, srcPath.Base()->PathId,
+                /*includeIndexData=*/ false, tableSchemeSnapshot, errStr)) {
             result->SetError(NKikimrScheme::StatusSchemeError, errStr);
             return result;
         }
@@ -576,13 +575,13 @@ public:
             tableInfo->AlterVersion += 1;
             tableInfo->IsReadOnly = true;
             tableInfo->Stats = {};
+
             if (captureTableSchemeSnapshot) {
                 tableInfo->BackupSettings.Swap(&tableSchemeSnapshot);
+                context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
             }
+
             context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
-        }
-        if (captureTableSchemeSnapshot) {
-            context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
         }
         context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "copy table info");
 

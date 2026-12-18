@@ -16786,6 +16786,8 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
         };
         auto two = exclude("1");
         auto solo = exclude("0");
+        UNIT_ASSERT_VALUES_EQUAL(two->RingGroups.front().MinQuorum, 5);
+        UNIT_ASSERT_VALUES_EQUAL(solo->RingGroups.front().MinQuorum, 2);
         for (ui64 tabletId : xrange(32)) {
             TStateStorageInfo::TSelection original, dual, single;
             all->SelectReplicas(tabletId, &original, 0);
@@ -16801,6 +16803,12 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
                 UNIT_ASSERT_VALUES_EQUAL(single.SelectedReplicas[i], original.SelectedReplicas[3 * i + 2]);
             }
         }
+        group.MutableRing()->DeleteSubrange(6, 3);
+        group.SetNToSelect(6);
+        auto pair = BuildStateStorageInfo(ss);
+        UNIT_ASSERT(!NStorage::ApplyDataCenterStateStorage(config, {pair}));
+        UNIT_ASSERT_VALUES_EQUAL(pair->RingGroups.front().Rings.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pair->RingGroups.front().MinQuorum, 2);
         group.SetNToSelect(5);
         auto invalid = BuildStateStorageInfo(ss);
         UNIT_ASSERT(NStorage::ApplyDataCenterStateStorage(config, {invalid}));

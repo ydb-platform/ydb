@@ -659,6 +659,9 @@ private:
 
     void RelinkSubscribers(TDescription* fromDesc, const TString& path) {
         for (const auto& [subscriber, info] : fromDesc->GetSubscribers(SUBSCRIPTION_BY_PATH)) {
+            if (auto cookie = fromDesc->GetSubscriberInfo(subscriber).ProcessSyncRequest()) {
+                Send(subscriber, new NInternalEvents::TEvSyncVersionResponse(0), 0, *cookie);
+            }
             fromDesc->Unsubscribe(subscriber);
             Subscribers.erase(subscriber);
             SubscribeBy(subscriber, path, info.GetDomainOwnerId(), info.GetCapabilities(), false);
@@ -752,43 +755,15 @@ private:
             return;
         }
 
+        if (Info && Info->SchemeBoardReplicaGroup && !desc->GetPublisher()) {
+            return EnqueueAbsenceCheck(subscriber, path, domainOwnerId, session, desc->GetSubscriberInfo(subscriber));
+        }
+
         ui32 flags = 0;
         if ((Info && Info->SchemeBoardReplicaGroup) || IsSingleSubscriberOnNode(subscriber)) {
             flags = IEventHandle::FlagSubscribeOnSession;
         }
 
-        if (Info && Info->SchemeBoardReplicaGroup && !desc->GetPublisher()) {
-            auto& info = desc->GetSubscriberInfo(subscriber);
-            if (info.AbsenceCheckCookie) {
-                return;
-            }
-            const TAbsenceKey key{path, domainOwnerId};
-            if (AbsenceBatches.size() >= 128 && !AbsenceBatches.contains(key)) {
-                UnsubscribeBy(subscriber, path);
-                Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
-                return;
-            }
-            auto& batches = AbsenceBatches[key];
-            // Subscribers that arrived after Describe need a fresh read.
-            const bool start = !batches.Active;
-            ui64& cookie = start ? batches.Active : batches.Pending;
-            const ui64 waiterCookie = ++LastAbsenceCookie;
-            if (!cookie) {
-                cookie = waiterCookie;
-                AbsenceChecks.emplace(cookie, TAbsenceCheck{key, {domainOwnerId}, {}});
-                Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup(cookie));
-                if (start) {
-                    DescribeMissingPath(path, domainOwnerId, cookie);
-                }
-            }
-            info.AbsenceCheckCookie = cookie;
-            AbsenceChecks.at(cookie).Waiters.emplace(subscriber, waiterCookie);
-            if (session) {
-                PendingSessionSubscriptions.emplace(waiterCookie, subscriber);
-                Send(session, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery, waiterCookie);
-            }
-            return;
-        }
         auto notify = desc->BuildNotify(IsPopulatorCommited(domainOwnerId));
 
         if (!notify->Record.GetStrong()) {
@@ -812,6 +787,38 @@ private:
         TVector<ui64> Owners;
         THashMap<TActorId, ui64> Waiters;
     };
+
+    template <typename TPath>
+    void EnqueueAbsenceCheck(const TActorId& subscriber, const TPath& path, ui64 domainOwnerId, TActorId session, TSubscriberInfo& info) {
+        if (info.AbsenceCheckCookie) {
+            return;
+        }
+        const TAbsenceKey key{path, domainOwnerId};
+        if (AbsenceBatches.size() >= 128 && !AbsenceBatches.contains(key)) {
+            UnsubscribeBy(subscriber, path);
+            Send(subscriber, new TEvStateStorage::TEvReplicaShutdown());
+            return;
+        }
+        auto& batches = AbsenceBatches[key];
+        // Subscribers that arrived after Describe need a fresh read.
+        const bool start = !batches.Active;
+        ui64& cookie = start ? batches.Active : batches.Pending;
+        const ui64 waiterCookie = ++LastAbsenceCookie;
+        if (!cookie) {
+            cookie = waiterCookie;
+            AbsenceChecks.emplace(cookie, TAbsenceCheck{key, {domainOwnerId}, {}});
+            Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup(cookie));
+            if (start) {
+                DescribeMissingPath(path, domainOwnerId, cookie);
+            }
+        }
+        info.AbsenceCheckCookie = cookie;
+        AbsenceChecks.at(cookie).Waiters.emplace(subscriber, waiterCookie);
+        if (session) {
+            PendingSessionSubscriptions.emplace(waiterCookie, subscriber);
+            Send(session, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery, waiterCookie);
+        }
+    }
 
     void RemoveAbsenceWaiter(ui64 cookie, const TActorId& subscriber) {
         auto& check = AbsenceChecks.at(cookie);
@@ -897,7 +904,8 @@ private:
             const auto* name = std::get_if<TString>(&path);
             if (!owner && name && prefix && TStringBuf(*name).StartsWith(prefix + "/") && domain.HasProcessingParams() &&
                     entry.GetPathType() == NKikimrSchemeOp::EPathTypeExtSubDomain && entry.HasPathId() && entry.HasSchemeshardId() &&
-                    entry.GetPathId() == domain.GetDomainKey().GetPathId() && entry.GetSchemeshardId() == domain.GetDomainKey().GetSchemeShard()) {
+                    entry.GetPathId() == domain.GetDomainKey().GetPathId() &&
+                    entry.GetSchemeshardId() == domain.GetDomainKey().GetSchemeShard()) {
                 return FinishAbsenceCheck(ev->Cookie, true);
             }
         }
@@ -1321,7 +1329,8 @@ private:
             SubscribeBy(ev->Sender, record.GetPath(), domainOwnerId, capabilities, true, ev->InterconnectSession);
         } else {
             Y_ABORT_UNLESS(record.HasPathOwnerId() && record.HasLocalPathId());
-            SubscribeBy(ev->Sender, TPathId(record.GetPathOwnerId(), record.GetLocalPathId()), domainOwnerId, capabilities, true, ev->InterconnectSession);
+            TPathId pathId(record.GetPathOwnerId(), record.GetLocalPathId());
+            SubscribeBy(ev->Sender, pathId, domainOwnerId, capabilities, true, ev->InterconnectSession);
         }
     }
 

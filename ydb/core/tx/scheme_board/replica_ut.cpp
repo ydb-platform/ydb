@@ -736,8 +736,13 @@ void TReplicaTest::AckNotificationsUponPathRecreation() {
         UNIT_ASSERT_VALUES_EQUAL(3, ev->Get()->GetRecord().GetVersion());
     }
 
+    // The sync waits for the missing acknowledgement of version 3.
+    Context->Send(Replica, subscriber, new NInternalEvents::TEvSyncVersionRequest("path"), 0, 7);
     // recreate path with version 1
     Context->Send(Replica, populator, GenerateUpdate(GenerateDescribe("path", TPathId(1, 2), 1)));
+    auto sync = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(subscriber, TDuration::Seconds(10));
+    UNIT_ASSERT(sync && sync->Cookie == 7);
+    UNIT_ASSERT(sync->Get()->Record.GetPartial());
     // ack previous version
     Context->Send(Replica, subscriber, new NInternalEvents::TEvNotifyAck(3));
     // should receive notification about recreated path

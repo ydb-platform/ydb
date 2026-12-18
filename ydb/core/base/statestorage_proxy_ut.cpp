@@ -54,8 +54,8 @@ public:
     TEvStateStorage::TSignature Signatures;
     TVector<TEvStateStorage::TEvInfo::TFollowerInfo> Followers;
 
-    static TLookupFixture ForLayout(ui32 replicasPerGroup, ui32 minQuorum) {
-        return TLookupFixture(TOptions::SigNone, 1, {}, false, 0, 0, ERequest::Lookup, replicasPerGroup, minQuorum);
+    static TLookupFixture ForLayout(ui32 replicasPerGroup, ui32 minQuorum, ERequest kind = ERequest::Lookup) {
+        return TLookupFixture(TOptions::SigNone, 1, {}, false, 0, 0, kind, replicasPerGroup, minQuorum);
     }
 
     explicit TLookupFixture(TOptions::ESigWaitMode mode = TOptions::SigNone, ui32 ringGroupCount = 1,
@@ -516,6 +516,46 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
                 UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
                 UNIT_ASSERT_VALUES_EQUAL(f.ReplyGeneration, 100);
                 UNIT_ASSERT(f.Signatures.Size() >= quorum);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SingleDataCenterLeaderRecoveryWithOneMissingReplica) {
+        for (ui32 known : {0u, 1u}) {
+            auto f = TLookupFixture::ForLayout(3, 2);
+            for (ui32 i = 0; i < 2; ++i) {
+                if (known == i) {
+                    f.KnownLeader(i);
+                } else {
+                    f.Empty(i);
+                }
+            }
+            f.ExpectPending();
+            f.Fail(2);
+            f.ExpectReply(NKikimrProto::RACE);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
+            UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 2);
+        }
+    }
+
+    Y_UNIT_TEST(RaisedQuorumRequiresFiveVotesForLockAndUpdate) {
+        using ERequest = TLookupFixture::ERequest;
+        for (ERequest kind : {ERequest::Lock, ERequest::Update}) {
+            for (bool reachable : {false, true}) {
+                auto f = TLookupFixture::ForLayout(6, 5, kind);
+                for (ui32 i = 0; i < 4; ++i) {
+                    f.KnownLeader(i);
+                }
+                f.ExpectPending();
+                f.Fail(4);
+                f.ExpectPending();
+                if (reachable) {
+                    f.KnownLeader(5);
+                    f.ExpectReply(NKikimrProto::OK);
+                } else {
+                    f.Fail(5);
+                    f.ExpectReply(NKikimrProto::ERROR);
+                }
             }
         }
     }
@@ -1154,8 +1194,9 @@ public:
     }
 
     void CheckDelete(NKikimrProto::EReplyStatus expectedStatus, ui32 expectedReplies,
-            ui32 unavailableGroup = 0, ui32 unavailableSelectedCount = 0) {
+            ui32 unavailableGroup = 0, ui32 unavailableSelectedCount = 0, ui32 minQuorum = 0) {
         auto info = BuildStateStorageInfo(Config);
+        info->RingGroups[unavailableGroup].MinQuorum = minQuorum;
         TStateStorageInfo::TSelection selection;
         info->SelectReplicas(TabletId, &selection, unavailableGroup);
         UNIT_ASSERT(unavailableSelectedCount <= selection.Sz);
@@ -1197,6 +1238,37 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetCookie(), 0);
             UNIT_ASSERT(!ev->Sender.IsService());
         });
+    }
+
+    void CheckStaleDataCenterRequests() {
+        AddGroup(0, 1, 1);
+        Config.SetClusterStateGuid(3);
+        auto original = BuildStateStorageInfo(Config);
+        RegisterReplicas(original);
+        TActorId oldProxy = Runtime.Register(CreateStateStorageProxy(original, nullptr, nullptr));
+        TActorId edge = Runtime.AllocateEdgeActor();
+        SeedTablet(oldProxy, edge);
+        auto mode = TEvStateStorage::TProxyOptions::SigSync;
+        auto before = RequestInfo(oldProxy, edge, new TEvStateStorage::TEvLookup(TabletId, 0, mode), NKikimrProto::OK);
+
+        Config.SetClusterStateGuid(4);
+        auto current = BuildStateStorageInfo(Config);
+        TActorId replica = current->SelectAllReplicas().front();
+        Runtime.SendAsync(new IEventHandle(replica, {}, new TEvStateStorage::TEvUpdateGroupConfig(current, nullptr, nullptr)));
+        TActorId proxy = Runtime.Register(CreateStateStorageProxy(current, nullptr, nullptr));
+        auto checkLeader = [&] {
+            auto result = RequestInfo(proxy, edge, new TEvStateStorage::TEvLookup(TabletId, 0, mode), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->CurrentGeneration, 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->CurrentLeader, edge);
+        };
+        checkLeader();
+        const auto& signatures = before->Get()->Signature;
+        RequestInfo(oldProxy, edge, new TEvStateStorage::TEvLock(TabletId, 0, edge, 2, signatures, mode), NKikimrProto::ERROR);
+        checkLeader();
+        RequestInfo(oldProxy, edge, new TEvStateStorage::TEvUpdate(TabletId, 0, edge, edge, 3, 0, signatures, mode), NKikimrProto::ERROR);
+        checkLeader();
+        Delete(oldProxy, edge, NKikimrProto::ERROR);
+        checkLeader();
     }
 
     void CheckDeleteBeforeRejoin() {
@@ -1305,6 +1377,19 @@ void CheckDeleteConfigMismatch(bool newerGeneration) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TStateStorageProxyDelete) {
+    Y_UNIT_TEST(StaleDataCenterRequestsCannotChangeLeaderOrDeleteTablet) {
+        TDeleteFixture f(1);
+        f.CheckStaleDataCenterRequests();
+    }
+
+    Y_UNIT_TEST(RaisedQuorumRequiresFiveVotesForDelete) {
+        for (ui32 failures : {1u, 2u}) {
+            TDeleteFixture f(6);
+            f.AddGroup(0, 6, 6);
+            f.CheckDelete(failures == 1 ? NKikimrProto::OK : NKikimrProto::ERROR, 6 - failures, 0, failures, 5);
+        }
+    }
+
     Y_UNIT_TEST(DeleteNeedsMajorityOfEachRingGroup) {
         TDeleteFixture f(6);
         f.AddGroup(0, 3, 3);

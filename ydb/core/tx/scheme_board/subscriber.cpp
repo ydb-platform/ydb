@@ -791,28 +791,33 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         return newest;
     }
 
-    enum class ENotificationQuorum { Pending, Ready, Unavailable };
+    enum class EQuorum { Pending, Ready, Unavailable };
 
-    ENotificationQuorum GetNotificationQuorum(const TPathId* pathId = nullptr) const {
+    template<typename TResponse, typename TAccept>
+    EQuorum CheckQuorum(const TMap<TActorId, TResponse>& responses, TAccept accept) const {
         bool ready = true;
         for (const auto& group : ProxyGroups) {
             ui32 successes = 0;
             ui32 failures = 0;
             for (const auto& proxy : group.Proxies) {
-                if (const auto* state = States.FindPtr(proxy.Proxy)) {
-                    if (IsEligible(*state, pathId)) {
+                if (const TResponse* response = responses.FindPtr(proxy.Proxy)) {
+                    if (accept(*response)) {
                         ++successes;
                     } else {
                         ++failures;
                     }
                 }
             }
-            if (SchemeBoardReplicaGroup && group.Proxies.size() - failures < group.Quorum) {
-                return ENotificationQuorum::Unavailable;
+            if (group.Proxies.size() - failures < group.Quorum) {
+                return EQuorum::Unavailable;
             }
             ready &= successes >= group.Quorum;
         }
-        return ready ? ENotificationQuorum::Ready : ENotificationQuorum::Pending;
+        return ready ? EQuorum::Ready : EQuorum::Pending;
+    }
+
+    EQuorum GetNotificationQuorum(const TPathId* pathId = nullptr) const {
+        return CheckQuorum(States, [&](const TState& state) { return IsEligible(state, pathId); });
     }
 
     TMap<TActorId, TState>::const_iterator SelectConfirmedIncarnation() const {
@@ -822,7 +827,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             if (const auto* state = States.FindPtr(proxy.Proxy); state && state->Strong) {
                 const TPathId id = state->PresentPathId();
                 if (++votes[id] == group.Quorum) {
-                    if (GetNotificationQuorum(&id) == ENotificationQuorum::Ready) {
+                    if (GetNotificationQuorum(&id) == EQuorum::Ready) {
                         return SelectStateImpl(&id);
                     }
                     break;
@@ -916,20 +921,20 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         TNotifyResponse notifyResponse = TNotifyResponse::FromNotify(std::move(*ev->Get()->MutableRecord()));
         TNotifyResponse* selectedNotify = &notifyResponse;
 
-        const bool collectResponses = SchemeBoardReplicaGroup || GetNotificationQuorum() != ENotificationQuorum::Ready;
+        const bool collectResponses = SchemeBoardReplicaGroup || GetNotificationQuorum() != EQuorum::Ready;
         States[ev->Sender] = TState::FromNotify(notifyResponse);
         if (collectResponses) {
             Responses[ev->Sender] = std::move(notifyResponse);
             switch (GetNotificationQuorum()) {
-            case ENotificationQuorum::Pending:
+            case EQuorum::Pending:
                 if (SchemeBoardReplicaGroup && State && State->Strong) {
                     ReportUnavailable();
                 }
                 return;
-            case ENotificationQuorum::Unavailable:
+            case EQuorum::Unavailable:
                 ReportUnavailable();
                 return;
-            case ENotificationQuorum::Ready:
+            case EQuorum::Ready:
                 break;
             }
         }
@@ -1054,13 +1059,13 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             return;
         }
         switch (GetNotificationQuorum()) {
-        case ENotificationQuorum::Unavailable:
+        case EQuorum::Unavailable:
             ReportUnavailable();
             return;
-        case ENotificationQuorum::Pending:
+        case EQuorum::Pending:
             StartQuorumWaitTimeout();
             return;
-        case ENotificationQuorum::Ready:
+        case EQuorum::Ready:
             break;
         }
 
@@ -1111,44 +1116,12 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         // Treat both partial syncs and configuration mismatches as sync failures.
         ReceivedSync[ev->Sender] = record.GetPartial() || !clusterStatesMatch;
 
-        TVector<ui32> successesByGroup(ProxyGroups.size(), 0);
-        TVector<ui32> failuresByGroup(ProxyGroups.size(), 0);
-        for (const auto& [proxy, partial] : ReceivedSync) {
-            const auto* groupIdx = ProxyToGroupMap.FindPtr(proxy);
-            if (!groupIdx) {
-                YDB_LOG_NOTICE("Previously received sync sender is currently unknown",
-                    {"sender", proxy});
-                continue;
-            }
-            if (!partial) {
-                ++successesByGroup[*groupIdx];
-            } else {
-                ++failuresByGroup[*groupIdx];
-            }
-        }
-        bool syncIsComplete = true;
-        bool syncFailed = false;
-        for (size_t groupIdx : xrange(ProxyGroups.size())) {
-            const ui32 size = ProxyGroups[groupIdx].Proxies.size();
-            const ui32 quorum = ProxyGroups[groupIdx].Quorum;
-            if (size - failuresByGroup[groupIdx] < quorum) {
-                YDB_LOG_NOTICE("Sync quorum is unreachable",
-                    {"cookie", ev->Cookie},
-                    {"group", groupIdx},
-                    {"size", size},
-                    {"quorum", quorum},
-                    {"successes", successesByGroup[groupIdx]},
-                    {"failures", failuresByGroup[groupIdx]});
-                syncFailed = true;
-                break;
-            }
-            syncIsComplete &= successesByGroup[groupIdx] >= quorum;
-        }
-        if (!syncFailed && !syncIsComplete) {
+        EQuorum quorum = CheckQuorum(ReceivedSync, [](bool partial) { return !partial; });
+        if (quorum == EQuorum::Pending) {
             return;
         }
 
-        this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, syncFailed), 0, ev->Cookie);
+        this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, quorum == EQuorum::Unavailable), 0, ev->Cookie);
 
         CurrentSyncRequest = 0;
         PendingSync.clear();

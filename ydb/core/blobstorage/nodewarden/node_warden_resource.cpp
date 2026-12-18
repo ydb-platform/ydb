@@ -354,7 +354,13 @@ void TNodeWarden::ApplyStateStorageConfig() {
     FETCH_CONFIG(stateStorage, StateStorage)
     FETCH_CONFIG(board, StateStorageBoard)
     Y_ABORT_UNLESS(StorageConfig->HasSchemeBoardConfig());
-    auto schemeBoardInfo = BuildSchemeBoardInfoForReplicaGroup(StorageConfig->GetSchemeBoardConfig(), StorageConfig->GetSchemeBoardReplicaGroup());
+    ui32 replicaGroup = StorageConfig->GetSchemeBoardReplicaGroup();
+    TIntrusivePtr<TStateStorageInfo> schemeBoardInfo = BuildSchemeBoardInfoForReplicaGroup(StorageConfig->GetSchemeBoardConfig(), replicaGroup);
+    if (replicaGroup && !StorageConfig->HasClusterState()) {
+        // Outside Bridge, generation zero and the DC transition number fence requests sent using the previous ring set.
+        stateStorageInfo->ClusterStateGeneration = 0;
+        stateStorageInfo->ClusterStateGuid = replicaGroup;
+    }
 
     if (auto error = ApplyDataCenterStateStorage(*StorageConfig, {stateStorageInfo, boardInfo, schemeBoardInfo})) {
         YDB_LOG_ERROR("Invalid State Storage data center layout", {"error", *error});

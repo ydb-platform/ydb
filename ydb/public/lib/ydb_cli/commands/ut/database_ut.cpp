@@ -1,5 +1,6 @@
 #include <ydb/public/lib/ydb_cli/commands/ydb_admin.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_database.h>
+#include <ydb/public/lib/ydb_cli/common/scheme_path_completer.h>
 #include <ydb/public/api/grpc/ydb_cms_v1.grpc.pb.h>
 
 #include <library/cpp/getopt/small/completer.h>
@@ -77,8 +78,13 @@ public:
     grpc::Status AlterDatabase(grpc::ServerContext*, const Ydb::Cms::AlterDatabaseRequest* request,
         Ydb::Cms::AlterDatabaseResponse* response) override
     {
-        Alter = *request;
-        Success(response);
+        auto* operation = Success(response);
+        if (request->generation() && request->generation() != Status.generation()) {
+            operation->set_status(Ydb::StatusIds::PRECONDITION_FAILED);
+            operation->add_issues()->set_message("Database generation changed");
+        } else {
+            Alter = *request;
+        }
         return grpc::Status::OK;
     }
 
@@ -150,7 +156,25 @@ struct TDatabaseFixture {
         static_cast<TClientCommand&>(command).PropagateFlags({});
         command.Prepare(config);
         UNIT_ASSERT(config.AllowEmptyDatabase);
+        return CaptureOutput([&] {
+            UNIT_ASSERT_VALUES_EQUAL(command.ValidateAndRun(config), expectedExit);
+        });
+    }
 
+    TString Complete(const char* name, const char* prefix) {
+        const char* argv[] = {"ydb", "---CUSTOM-COMPLETION---", name, "1", prefix, ""};
+        int argc = 6;
+        const auto ctx = DetectSchemeCompletion(argc, argv);
+        UNIT_ASSERT(ctx);
+        TDriver driver(TDriverConfig().SetEndpoint("127.0.0.1:" + std::to_string(Port))
+            .SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Off));
+        return CaptureOutput([&] {
+            RunSchemeCompletion(driver, "/Root", *ctx);
+        });
+    }
+
+    template <typename TCallback>
+    static TString CaptureOutput(TCallback callback) {
         Cout.Flush();
         TFile saved = Duplicate(stdout);
         TTempFileHandle captured;
@@ -159,7 +183,7 @@ struct TDatabaseFixture {
             RedirectDescriptor(saved, 1);
         };
         RedirectDescriptor(captured, 1);
-        UNIT_ASSERT_VALUES_EQUAL(command.ValidateAndRun(config), expectedExit);
+        callback();
         Cout.Flush();
         return TFileInput(captured.Name()).ReadAll();
     }
@@ -212,6 +236,13 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
             UNIT_ASSERT(opts.GetFreeArgSpecs().at(0).Completer_);
             UNIT_ASSERT(opts.GetTrailingArgSpec().Completer_);
         }
+    }
+
+    Y_UNIT_TEST(CompleteAbsoluteDatabasePaths) {
+        TDatabaseFixture f;
+        UNIT_ASSERT_VALUES_EQUAL(f.Complete("DatabasePathCompleter", ""), "\n/\n/Root/orders\n/Root/sales\n");
+        UNIT_ASSERT_VALUES_EQUAL(f.Complete("DatabasePathCompleter", "/Root/or"), "/Root/\n/\n/Root/orders\n");
+        UNIT_ASSERT_VALUES_EQUAL(f.Complete("DatabaseParentCompleter", ""), "\n/\n/Root/\n");
     }
 
     Y_UNIT_TEST(ClusterCommands) {
@@ -305,6 +336,21 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT(f.Service.Create.path().empty());
     }
 
+    Y_UNIT_TEST(CheckQuotasBeforeSendingChanges) {
+        TDatabaseFixture f;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"create", "serverless", "--database-path", "/Root/new",
+            "--shared-database-path", "/Root/shared", "--data-size-hard-quota", "100", "--data-size-soft-quota", "200"}),
+            TMisuseException, "soft quota");
+        UNIT_ASSERT(f.Service.Create.path().empty());
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"quotas", "set", "--data-size-soft-quota", "101"}), TMisuseException, "soft quota");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"quotas", "set", "--data-size-hard-quota", "49"}), TMisuseException, "soft quota");
+        UNIT_ASSERT(f.Service.Alter.path().empty());
+        f.Run({"quotas", "set", "--data-size-hard-quota", "0"});
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.database_quotas().data_size_hard_quota(), 0);
+        f.Run({"quotas", "set", "--data-size-hard-quota", "50"});
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.database_quotas().data_size_hard_quota(), 50);
+    }
+
     Y_UNIT_TEST(Quotas) {
         TDatabaseFixture f;
         UNIT_ASSERT_STRING_CONTAINS(f.Run({"quotas", "get"}), "Data size soft quota (bytes): 50");
@@ -346,7 +392,7 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_add(0).unit_kind(), "ssd");
         UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_add(1).count(), 1);
         UNIT_ASSERT_VALUES_EQUAL(request.generation(), 5);
-        UNIT_ASSERT(f.Service.StatusPath.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.StatusPath, "/Root/orders");
         f.Run({"storage-units", "remove", "ssd:2"});
         UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_remove_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(request.storage_units_to_remove(0).count(), 2);
@@ -363,6 +409,47 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT(f.Service.Alter.path().empty());
     }
 
+    Y_UNIT_TEST(RetryStorageChangeWithOriginalGeneration) {
+        for (const TString& action : {TString("add"), TString("remove")}) {
+            TDatabaseFixture f;
+            TVector<TString> args = {"storage-units", action, "ssd:2", "--idempotency-key", "change-1"};
+            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(args), TMisuseException, "--expected-generation");
+            UNIT_ASSERT(f.Service.Alter.path().empty());
+            args.insert(args.end(), {"--expected-generation", "5"});
+            f.Run(args);
+            UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.generation(), 5);
+            UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.idempotency_key(), "change-1");
+
+            // An intervening alteration replaced the last key and advanced the generation.
+            f.Service.Alter.Clear();
+            f.Service.Status.set_generation(7);
+            UNIT_ASSERT_EXCEPTION(f.Run(args), std::exception);
+            UNIT_ASSERT(f.Service.Alter.path().empty());
+        }
+    }
+
+    Y_UNIT_TEST(StorageGroupCountLimitPerKind) {
+        TDatabaseFixture f;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"create", "dedicated", "--database-path", "/Root/new",
+            "--storage-units", "ssd:4294967296"}), TMisuseException, "cannot exceed");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"create", "shared", "--database-path", "/Root/shared",
+            "--storage-units", "ssd:4294967295", "--storage-units", "ssd:1"}), TMisuseException, "cannot exceed");
+        UNIT_ASSERT(f.Service.Create.path().empty());
+        f.Run({"create", "dedicated", "--database-path", "/Root/new",
+            "--storage-units", "ssd:4294967295", "--storage-units", "rot:1"});
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Create.resources().storage_units(0).count(), std::numeric_limits<ui32>::max());
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "ssd:4294967295"}), TMisuseException, "cannot exceed");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "ssd:4294967288", "ssd:1"}), TMisuseException, "cannot exceed");
+        auto* shared = f.Service.Status.mutable_required_shared_resources()->add_storage_units();
+        shared->set_unit_kind("ssd");
+        shared->set_count(7);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "ssd:4294967289"}), TMisuseException, "cannot exceed");
+        UNIT_ASSERT(f.Service.Alter.path().empty());
+        f.Run({"storage-units", "add", "ssd:4294967288"});
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.generation(), 5);
+    }
+
     Y_UNIT_TEST(VerifyStorageReduction) {
         TDatabaseFixture f;
         const auto check = [&](TString units, ui64 generation, TStringBuf message) {
@@ -377,6 +464,16 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         f.Service.Alter.Clear();
         f.Service.FailVerification = true;
         UNIT_ASSERT_EXCEPTION(f.Run({"storage-units", "remove", "ssd:2"}), std::exception);
+    }
+
+    Y_UNIT_TEST(AttributeTargetFromRelativeConnectionDatabase) {
+        TDatabaseFixture f;
+        f.Run({"attribute", "get"}, "orders");
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.StatusPath, "orders");
+        f.Run({"attribute", "set", "team=a"}, "orders");
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.path(), "orders");
+        f.Run({"attribute", "delete", "team"}, "sales");
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.path(), "sales");
     }
 
     Y_UNIT_TEST(AttributeTarget) {

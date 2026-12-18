@@ -9,6 +9,7 @@ public:
     enum class EScope {
         TargetFromConnection,
         ExplicitTarget,
+        NewDatabase,
         Cluster,
     };
 

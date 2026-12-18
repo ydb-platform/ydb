@@ -6,6 +6,7 @@
 #include <util/string/cast.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace NYdb::NConsoleClient::NDatabase {
 
@@ -15,6 +16,9 @@ void TQuotaPatch::Apply(Ydb::Cms::DatabaseQuotas& quotas) const {
     }
     if (Soft) {
         quotas.set_data_size_soft_quota(*Soft);
+    }
+    if (quotas.data_size_hard_quota() && quotas.data_size_soft_quota() > quotas.data_size_hard_quota()) {
+        throw TMisuseException() << "Data size soft quota cannot exceed a nonzero hard quota.";
     }
 }
 
@@ -37,6 +41,23 @@ void ParseStorageUnits(const TVector<TString>& values, google::protobuf::Repeate
         auto& unit = *units.Add();
         unit.set_unit_kind(TString(kind));
         unit.set_count(size);
+    }
+}
+
+void ValidateStorageCounts(const google::protobuf::RepeatedPtrField<Ydb::Cms::StorageUnits>& units,
+    const google::protobuf::RepeatedPtrField<Ydb::Cms::StorageUnits>& existing) {
+    // The CMS request uses uint64, but each storage pool stores its group count as uint32.
+    constexpr ui64 maxGroups = std::numeric_limits<ui32>::max();
+    TMap<TString, ui64> counts;
+    for (const auto* group : {&existing, &units}) {
+        for (const auto& unit : *group) {
+            auto& count = counts[TString(unit.unit_kind())];
+            if (unit.count() > maxGroups - count) {
+                throw TMisuseException() << "Total storage group count for '" << unit.unit_kind()
+                    << "' cannot exceed " << maxGroups << ".";
+            }
+            count += unit.count();
+        }
     }
 }
 

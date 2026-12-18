@@ -4,6 +4,7 @@
 #include <ydb/public/lib/ydb_cli/common/format.h>
 #include <ydb/public/lib/ydb_cli/common/interactive.h>
 #include <ydb/public/lib/ydb_cli/common/print_utils.h>
+#include <ydb/public/lib/ydb_cli/common/scheme_path_completer.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 
 #include <library/cpp/getopt/small/completer.h>
@@ -24,12 +25,14 @@ void TDatabaseCommand::Config(TConfig& config) {
     config.SetFreeArgsNum(0);
     config.AllowEmptyDatabase = true;
     if (Scope != EScope::Cluster) {
-        auto& option = config.Opts->AddLongOption("database-path", Scope == EScope::ExplicitTarget
+        const bool required = Scope != EScope::TargetFromConnection;
+        auto& option = config.Opts->AddLongOption("database-path", required
             ? "Absolute path to the target database."
             : "Absolute path to the target database. Defaults to the database selected by -d or the profile.");
         option.RequiredArgument("PATH").StoreResult(&DatabasePath)
-            .SchemePathCompletionForDir();
-        if (Scope == EScope::ExplicitTarget) {
+            .CompletionArgHelp("Absolute database path")
+            .Completer(Scope == EScope::NewDatabase ? DatabaseParentCompleter() : DatabasePathCompleter());
+        if (required) {
             option.Required();
         }
     }
@@ -45,8 +48,8 @@ void TDatabaseCommand::Validate(TConfig& config) {
         }
     } else {
         const auto& path = TargetDatabase(config);
-        if (!path.StartsWith('/')) {
-            throw TMisuseException() << "Specify an absolute database path using --database-path, -d, or a profile.";
+        if (path.empty() || (config.ParseResult->Has("database-path") && !path.StartsWith('/'))) {
+            throw TMisuseException() << "Specify an absolute database path using --database-path, or select a database using -d or a profile.";
         }
     }
 }
@@ -304,7 +307,7 @@ public:
     };
 
     TDatabaseCreate(EType type, const TString& name, const TString& description)
-        : TIdempotentDatabaseCommand(name, {}, description, EScope::ExplicitTarget)
+        : TIdempotentDatabaseCommand(name, {}, description, EScope::NewDatabase)
         , Type(type)
     {}
 
@@ -313,7 +316,8 @@ public:
         if (Type == EType::Serverless) {
             config.Opts->AddLongOption("shared-database-path", "Absolute path to the running shared database providing resources.")
                 .Required().RequiredArgument("PATH").StoreResult(&SharedDatabasePath)
-                .SchemePathCompletionForDir();
+                .CompletionArgHelp("Absolute path to a shared database")
+                .Completer(DatabasePathCompleter());
         } else {
             config.Opts->AddLongOption("storage-units", "Number of storage groups to allocate, e.g. ssd:2. Repeat for different kinds.")
                 .Required().RequiredArgument("KIND:COUNT").AppendTo(&Storage)
@@ -339,6 +343,7 @@ public:
         } else {
             auto* resources = Type == EType::Shared ? request.mutable_shared_resources() : request.mutable_resources();
             ParseStorageUnits(Storage, *resources->mutable_storage_units());
+            ValidateStorageCounts(resources->storage_units());
         }
         for (const auto& attribute : Attributes) {
             TStringBuf key, value;
@@ -420,23 +425,24 @@ protected:
         const auto& path = TargetDatabase(config);
         const bool removing = request.storage_units_to_remove_size() != 0;
         Ydb::Cms::GetDatabaseStatusResult before;
-        if (quotas || removing) {
-            const auto status = client.GetDatabaseStatus(path, FillSettings(NCms::TGetDatabaseStatusSettings())).GetValueSync();
-            NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
-            if (!status.GetGeneration()) {
-                throw yexception() << "The server did not report a database generation. Cannot safely update the database.";
-            }
-            if (Generation && *Generation > status.GetGeneration()) {
-                throw yexception() << "Database generation is " << status.GetGeneration() << ", expected " << *Generation << ".";
-            }
-            status.SerializeTo(before);
-            request.set_generation(Generation.value_or(before.generation()));
-            if (quotas) {
-                request.mutable_database_quotas()->CopyFrom(before.database_quotas());
-                quotas.Apply(*request.mutable_database_quotas());
-            }
-        } else if (Generation) {
-            request.set_generation(*Generation);
+        const auto initial = client.GetDatabaseStatus(path, FillSettings(NCms::TGetDatabaseStatusSettings())).GetValueSync();
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(initial);
+        if (!initial.GetGeneration()) {
+            throw yexception() << "The server did not report a database generation. Cannot safely update the database.";
+        }
+        // A lower generation may be a replay. CMS checks the last key before the generation.
+        if (Generation && *Generation > initial.GetGeneration()) {
+            throw yexception() << "Database generation is " << initial.GetGeneration() << ", expected " << *Generation << ".";
+        }
+        initial.SerializeTo(before);
+        request.set_generation(Generation.value_or(before.generation()));
+        if (quotas) {
+            request.mutable_database_quotas()->CopyFrom(before.database_quotas());
+            quotas.Apply(*request.mutable_database_quotas());
+        } else if (!removing) {
+            const auto& resources = before.has_required_shared_resources()
+                ? before.required_shared_resources() : before.required_resources();
+            ValidateStorageCounts(request.storage_units_to_add(), resources.storage_units());
         }
         request.set_idempotency_key(GetIdempotencyKey());
         const auto status = client.AlterDatabase(path, FillSettings(NCms::TAlterDatabaseSettings(request))).GetValueSync();
@@ -507,6 +513,8 @@ public:
             ? "Storage groups to add, e.g. ssd:2 hdd:1. Shared databases can only expand existing pools."
             : "Storage groups to remove, e.g. ssd:2 hdd:1. At least one group must remain in each pool.");
         auto& opts = config.Opts->GetOpts();
+        opts.GetLongOption("idempotency-key").Help("Requires --expected-generation. Retry with the same key and original "
+            "generation. A new key is generated if omitted.");
         for (auto* spec : {&opts.GetFreeArgSpec(0), &opts.GetTrailingArgSpec()}) {
             spec->CompletionArgHelp("Storage kind and group count, e.g. ssd:2")
                 .Completer(NLastGetopt::NComp::Choice({}));
@@ -514,6 +522,10 @@ public:
     }
 
     int Run(TConfig& config) override {
+        if (config.ParseResult->Has("idempotency-key") && !config.ParseResult->Has("expected-generation")) {
+            throw TMisuseException() << "--idempotency-key requires --expected-generation for storage changes."
+                << " Use the original generation when retrying.";
+        }
         Ydb::Cms::AlterDatabaseRequest request;
         auto* units = Action == EAction::Add ? request.mutable_storage_units_to_add() : request.mutable_storage_units_to_remove();
         ParseStorageUnits(config.ParseResult->GetFreeArgs(), *units);

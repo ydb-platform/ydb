@@ -3544,6 +3544,19 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(std::move(td), BlockJoin);
     }
 
+    Y_UNIT_TEST_TWIN(TestAnyJoinRejectsFilters, BlockJoin) {
+        auto td = LeftFilterInnerTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Right;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(std::move(td), BlockJoin), yexception,
+                                       "ANY join does not support join filters");
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinRejectsMark, BlockJoin) {
+        auto td = MarkJoinTwoValuedTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Right;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(std::move(td), BlockJoin), yexception, "mark join does not support ANY");
+    }
+
     Y_UNIT_TEST(TestSerializedListKeySpilling) {
         Test(SerializedListKeySpillingTestData(), false);
     }

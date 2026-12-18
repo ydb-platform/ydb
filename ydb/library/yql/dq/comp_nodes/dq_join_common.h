@@ -1608,6 +1608,7 @@ inline void ValidateMarkJoin(const TBlockHashJoinSettings& settings, EJoinKind k
     MKQL_ENSURE(!settings.LeftIsBuild(), "mark join requires the right side to be the build side");
     MKQL_ENSURE(keyCount > 0, "mark join requires join keys");
     MKQL_ENSURE(!filters, "mark join does not support join filters");
+    MKQL_ENSURE(settings.Any == EAnyJoinSettings::None, "mark join does not support ANY");
     MKQL_ENSURE(settings.MarkKeys.size() <= MaxMarkKeys, "too many mark keys");
     for (ui32 key : settings.MarkKeys) {
         MKQL_ENSURE(key < keyCount, "mark key index is out of range");

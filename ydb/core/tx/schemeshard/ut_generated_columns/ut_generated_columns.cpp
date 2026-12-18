@@ -1686,7 +1686,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(1);
         const auto sender = runtime.AllocateEdgeActor();
         billingSender = sender;
-        ForwardToTablet(runtime, owner, sender, request.release());
+        ForwardStoredGeneratedBuildRequest(runtime, owner, sender, std::move(request));
         const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         runtime.WaitFor("first upload response", [&] { return !responses.empty(); });
@@ -2718,7 +2718,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TBlockEvents<TEvTxUserProxy::TEvUploadRowsResponse> laterUploads(runtime, [&](const auto&) {
             return ++uploadResponses > 1;
         });
-        ForwardToTablet(runtime, owner, sender, request.release());
+        ForwardStoredGeneratedBuildRequest(runtime, owner, sender, std::move(request));
         const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         env.TestWaitNotification(runtime, buildId, owner);

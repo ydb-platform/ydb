@@ -5,6 +5,7 @@
 
 #include <ydb/public/api/protos/ydb_import.pb.h>
 
+#include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -14,6 +15,7 @@
 #include <ydb/core/io_formats/ydb_dump/csv_ydb_dump.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/scheduler_cookie.h>
 
 #include <yql/essentials/public/udf/udf_types.h>
 
@@ -35,12 +37,22 @@ using TEvImportDataRequest = TGrpcRequestOperationCall<Ydb::Import::ImportDataRe
     Ydb::Import::ImportDataResponse>;
 
 class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true> {
+    using TBase = TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>;
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
     using TResolve = NSchemeCache::TSchemeCacheRequest;
     using TEvResolve = TEvTxProxySchemeCache::TEvResolveKeySet;
+    using TColumnInfo = TSysTables::TTableColumnInfo;
 
     static constexpr TDuration MAX_TIMEOUT = TDuration::Minutes(5);
+    static constexpr TDuration SCHEMA_REFRESH_DELAY = TDuration::MilliSeconds(100);
+    static constexpr ui64 SCHEMA_REFRESH_WAKEUP = 1;
+
+    enum class ESchemaRefreshReason {
+        None,
+        ColumnBuild,
+        SchemaMismatch,
+    };
 
     static TVector<NScheme::TTypeInfo> MakeKeyColumnTypes(const TNavigate::TEntry& entry) {
         TVector<NScheme::TTypeInfo> result;
@@ -108,6 +120,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     STATEFN(StateGetProxyServices) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxUserProxy::TEvGetProxyServicesResponse, Handle);
+            sFunc(TEvents::TEvWakeup, ReplyTimeout);
         }
     }
 
@@ -124,16 +137,31 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = TNavigate::OpTable;
+        entry.SyncVersion = SchemaRefreshReason != ESchemaRefreshReason::None;
         entry.Path = NKikimr::SplitPath(Request->NormalizePath(GetProtoRequest()->path()));
 
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()));
         Become(&TThis::StateResolvePath);
     }
 
+    void RefreshSchema(ESchemaRefreshReason reason, TString error) {
+        SchemaRefreshReason = reason;
+        SchemaRefreshError = std::move(error);
+        ResolvePath();
+    }
+
     STATEFN(StateResolvePath) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvents::TEvWakeup, HandleResolvePathWakeup);
         }
+    }
+
+    void HandleResolvePathWakeup(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag != SCHEMA_REFRESH_WAKEUP || AppData()->TimeProvider->Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+        ResolvePath();
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -167,12 +195,113 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
                 "Table should not have global secondary indexes");
         }
 
+        const auto buildingColumn = FindIf(entry.Columns.begin(), entry.Columns.end(), [](const auto& item) {
+            return item.second.IsBuildInProgress;
+        });
+        if (buildingColumn != entry.Columns.end()) {
+            const TString error = TStringBuilder() << "ImportData is unavailable while column "
+                << buildingColumn->second.Name << " is being built";
+            if (SchemaRefreshReason == ESchemaRefreshReason::None) {
+                SaveSchema(entry);
+                return RefreshSchema(ESchemaRefreshReason::ColumnBuild, error);
+            }
+            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, error);
+        }
+
+        if (SchemaRefreshReason == ESchemaRefreshReason::SchemaMismatch
+                && entry.TableId.HasSamePath(KeyDesc->TableId)
+                && entry.TableId.SchemaVersion <= KeyDesc->TableId.SchemaVersion) {
+            // DataShard may apply the schema before it is published to SchemeBoard.
+            // Keep the original schema for compatibility checks until publication catches up.
+            Schedule(SCHEMA_REFRESH_DELAY, new TEvents::TEvWakeup(SCHEMA_REFRESH_WAKEUP));
+            return;
+        }
+
+        if (SchemaRefreshReason != ESchemaRefreshReason::None && !HasCompatibleSchema(entry)) {
+            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, SchemaRefreshError);
+        }
+
+        SaveSchema(entry);
+        ResolveKeys();
+    }
+
+    void SaveSchema(const TNavigate::TEntry& entry) {
+        Columns.clear();
         for (const auto& [_, column] : entry.Columns) {
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
-
         KeyDesc = MakeKeyDesc(entry);
-        ResolveKeys();
+    }
+
+    static bool HasSameDefault(const TColumnInfo& oldColumn, const TColumnInfo& newColumn) {
+        if (oldColumn.DefaultKind != newColumn.DefaultKind) {
+            return false;
+        }
+        switch (oldColumn.DefaultKind) {
+        case TColumnInfo::DEFAULT_UNDEFINED:
+            return true;
+        case TColumnInfo::DEFAULT_SEQUENCE:
+            return oldColumn.DefaultFromSequence == newColumn.DefaultFromSequence;
+        case TColumnInfo::DEFAULT_LITERAL:
+            return oldColumn.DefaultFromLiteral.SerializeAsString() == newColumn.DefaultFromLiteral.SerializeAsString();
+        case TColumnInfo::DEFAULT_EXPRESSION: {
+            const auto& oldExpr = *oldColumn.DefaultExpression;
+            const auto& newExpr = *newColumn.DefaultExpression;
+            return oldExpr.ExprText == newExpr.ExprText && oldExpr.ExprTextVersion == newExpr.ExprTextVersion
+                && oldExpr.Dependencies == newExpr.Dependencies && oldExpr.Stored == newExpr.Stored
+                && oldExpr.Writable == newExpr.Writable;
+        }
+        }
+        return false;
+    }
+
+    static bool HasCompatibleColumn(const TColumnInfo& oldColumn, const TColumnInfo& column) {
+        return column.Name == oldColumn.Name && column.KeyOrder == oldColumn.KeyOrder
+            && column.PType == oldColumn.PType && column.PTypeMod == oldColumn.PTypeMod
+            && column.IsNotNullColumn == oldColumn.IsNotNullColumn
+            && !column.SetNotNullInProgress && !oldColumn.SetNotNullInProgress
+            && HasSameDefault(oldColumn, column);
+    }
+
+    static bool CanOmitColumn(const TColumnInfo& column) {
+        return column.KeyOrder < 0 && !column.IsNotNullColumn && !column.SetNotNullInProgress
+            && column.DefaultKind == TColumnInfo::DEFAULT_UNDEFINED;
+    }
+
+    bool HasCompatibleSchema(const TNavigate::TEntry& entry) const {
+        if (!entry.TableId.HasSamePath(KeyDesc->TableId) || entry.TableId.SchemaVersion <= KeyDesc->TableId.SchemaVersion) {
+            return false;
+        }
+
+        const auto& columnNames = GetProtoRequest()->ydb_dump().columns();
+        for (const auto& [_, oldColumn] : Columns) {
+            const auto* column = entry.Columns.FindPtr(oldColumn.Id);
+            if (oldColumn.IsBuildInProgress && Find(columnNames.begin(), columnNames.end(), oldColumn.Name) == columnNames.end()) {
+                // The build may have been canceled. If it completed, the import must supply
+                // any column that cannot be left unset by a raw upload.
+                if (!column) {
+                    continue;
+                }
+                if (!CanOmitColumn(*column)) {
+                    return false;
+                }
+            }
+            if (!column || !HasCompatibleColumn(oldColumn, *column)) {
+                return false;
+            }
+        }
+
+        // A replay can leave newly added columns unset only if they allow NULL and have no default.
+        for (const auto& [_, column] : entry.Columns) {
+            const auto* oldColumn = Columns.FindPtr(column.Name);
+            if (oldColumn && oldColumn->Id == column.Id) {
+                continue;
+            }
+            if (!CanOmitColumn(column)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// Resolve keys
@@ -191,6 +320,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     STATEFN(StateResolveKeys) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvResolveKeySetResult, Handle);
+            sFunc(TEvents::TEvWakeup, ReplyTimeout);
         }
     }
 
@@ -228,20 +358,21 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     void ProcessData() {
         const auto& request = *GetProtoRequest();
 
+        if (AppData()->TimeProvider->Now() >= Deadline) {
+            return ReplyTimeout();
+        }
         if (request.data().empty()) {
             return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Empty data");
         }
 
         auto ev = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
         ev->Record.SetTableId(KeyDesc->TableId.PathId.LocalPathId);
+        ev->Record.SetSchemaVersion(KeyDesc->TableId.SchemaVersion);
+        ev->Record.SetRequireNoActiveColumnBuild(true);
+        ev->Record.SetCancelDeadlineMs(Deadline.MilliSeconds());
         if (Request != nullptr && Request->GetInternalToken() != nullptr) {
             ev->Record.SetUserSID(Request->GetInternalToken()->GetUserSID());
         }
-
-        const auto timeout = request.operation_params().has_operation_timeout()
-            ? Min(GetDuration(request.operation_params().operation_timeout()), MAX_TIMEOUT)
-            : MAX_TIMEOUT;
-        ev->Record.SetCancelDeadlineMs((AppData()->TimeProvider->Now() + timeout).MilliSeconds());
 
         TMaybe<ui64> shardId;
         switch (request.format_case()) {
@@ -259,7 +390,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             return;
         }
 
-        Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), *shardId, true), IEventHandle::FlagTrackDelivery);
+        Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), *shardId, true, ++UploadCookie), IEventHandle::FlagTrackDelivery);
         Become(&TThis::StateProcessData);
     }
 
@@ -401,6 +532,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             hFunc(TEvDataShard::TEvUploadRowsResponse, Handle);
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
+            sFunc(TEvents::TEvWakeup, ReplyTimeout);
         }
     }
 
@@ -410,6 +542,11 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         switch (record.GetStatus()) {
         case NKikimrTxDataShard::TError::OK:
             return Reply(MakeOperation(StatusIds::SUCCESS));
+        case NKikimrTxDataShard::TError::SCHEME_CHANGED:
+            if (SchemaRefreshReason == ESchemaRefreshReason::None) {
+                return RefreshSchema(ESchemaRefreshReason::SchemaMismatch, record.GetErrorDescription());
+            }
+            [[fallthrough]];
         case NKikimrTxDataShard::TError::SCHEME_ERROR:
             return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         case NKikimrTxDataShard::TError::BAD_ARGUMENT:
@@ -424,6 +561,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        // A delivery problem from the previous upload may arrive after a schema refresh.
+        if (ev->Cookie != UploadCookie) {
+            return;
+        }
         Reply(StatusIds::UNAVAILABLE, TIssuesIds::SHARD_NOT_AVAILABLE,
             TStringBuilder() << "Failed to connect to shard: " << ev->Get()->TabletId);
     }
@@ -432,10 +573,14 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         Reply(StatusIds::INTERNAL_ERROR, TIssuesIds::DEFAULT_ERROR, "Pipe cache is not available");
     }
 
-public:
-    using TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>::TRpcRequestActor;
+    void ReplyTimeout() {
+        Reply(StatusIds::TIMEOUT, TIssuesIds::DEFAULT_ERROR, "Deadline exceeded");
+    }
 
-    void Bootstrap() {
+public:
+    using TBase::TBase;
+
+    void Bootstrap(const TActorContext& ctx) {
         if (!AppData()->FeatureFlags.GetEnableClientModifications()) {
             return Reply(StatusIds::PRECONDITION_FAILED, TIssuesIds::DEFAULT_ERROR,
                 "Client data writes are disabled");
@@ -447,13 +592,36 @@ public:
             return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Unknown format");
         }
 
+        const auto& params = GetProtoRequest()->operation_params();
+        const auto timeout = params.has_operation_timeout() ? Min(GetDuration(params.operation_timeout()), MAX_TIMEOUT) : MAX_TIMEOUT;
+        Deadline = AppData()->TimeProvider->Now() + timeout;
+        TimeoutCookie.Reset(ISchedulerCookie::Make2Way());
+        TimeoutTimer = CreateLongTimer(ctx, timeout,
+            new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup()), AppData(ctx)->UserPoolId, TimeoutCookie.Get());
         GetProxyServices();
+    }
+
+    void PassAway() override {
+        if (LeaderPipeCache) {
+            Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        }
+        TimeoutCookie.Detach();
+        if (TimeoutTimer) {
+            Send(TimeoutTimer, new TEvents::TEvPoisonPill());
+        }
+        TBase::PassAway();
     }
 
 private:
     TActorId LeaderPipeCache;
-    THashMap<TString, TSysTables::TTableColumnInfo> Columns;
+    THashMap<TString, TColumnInfo> Columns;
     THolder<TKeyDesc> KeyDesc;
+    TInstant Deadline;
+    TActorId TimeoutTimer;
+    TSchedulerCookieHolder TimeoutCookie;
+    ui64 UploadCookie = 0;
+    ESchemaRefreshReason SchemaRefreshReason = ESchemaRefreshReason::None;
+    TString SchemaRefreshError;
 
 }; // TImportDataRPC
 

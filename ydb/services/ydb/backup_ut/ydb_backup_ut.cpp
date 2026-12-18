@@ -42,6 +42,7 @@
 
 #include <util/string/subst.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <limits>
@@ -2462,7 +2463,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/Root/orders` (DecoyKey Uint32, PRIMARY KEY (DecoyKey));");
         ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/renamed` (AliasKey Uint32, PRIMARY KEY (AliasKey));");
         const auto acl = scheme.ModifyPermissions("/Root/renamed",
-            TModifyPermissionsSettings().AddInterruptInheritance(true)).ExtractValueSync();
+            TModifyPermissionsSettings().AddGrantPermissions(TPermissions("dump@builtin", {"ydb.granular.describe_schema"}))).ExtractValueSync();
         UNIT_ASSERT_C(acl.IsSuccess(), acl.GetIssues().ToString());
 
         NDump::TClient client(driver);
@@ -2487,7 +2488,10 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             Ydb::Scheme::ModifyPermissionsRequest permissions;
             UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
                 TFileInput(table.Child(NDump::NFiles::Permissions().FileName)).ReadAll(), &permissions));
-            UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), throughAlias);
+            const auto& actions = permissions.actions();
+            UNIT_ASSERT_VALUES_EQUAL(std::any_of(actions.begin(), actions.end(), [](const auto& action) {
+                return action.has_grant() && action.grant().subject() == "dump@builtin";
+            }), throughAlias);
         }
 
         TTempDir excluded;

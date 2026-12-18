@@ -295,6 +295,7 @@ namespace NActors {
         }
 
     public:
+        // Keep all constructors private so callers cannot bypass the reserved envelope.
         // Takes ownership of ev. Forwarding a detached payload may require another
         // envelope because the original handle can still be in use.
         static IEventHandle* Create(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
@@ -326,13 +327,12 @@ namespace NActors {
             return THolder<IEventHandle>(Create(std::forward<TArgs>(args)...));
         }
 
-        IEventHandle(const TActorId& recipient, const TActorId& sender, IEventBase* ev, TEventFlags flags = 0, ui64 cookie = 0,
-                     const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {})
-            : IEventHandle(recipient, sender, THolder<IEventBase>(ev), flags, cookie, forwardOnNondelivery,
-                std::move(traceId), false)
-        {
+        // A queue sentinel has no payload and lives inside the queue itself.
+        static IEventHandle MakeQueueStub() {
+            return IEventHandle(0, 0, {}, {}, nullptr, 0);
         }
 
+    private:
         IEventHandle(ui32 type,
                      TEventFlags flags,
                      const TActorId& recipient,
@@ -385,6 +385,7 @@ namespace NActors {
         {
         }
 
+    public:
         TIntrusivePtr<TEventSerializedData> GetChainBuffer();
         TIntrusivePtr<TEventSerializedData> ReleaseChainBuffer();
 
@@ -433,7 +434,7 @@ namespace NActors {
             if (Event)
                 return Create(dest, Sender, Event.Release(), Flags, Cookie, nullptr, std::move(TraceId));
             else
-                return new IEventHandle(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
+                return Create(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
         }
 
         TString GetTypeName() const;

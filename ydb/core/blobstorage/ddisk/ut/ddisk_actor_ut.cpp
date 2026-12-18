@@ -16527,7 +16527,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // Delivers a TEvConnect to the service as if it arrived over the given interconnect session.
     void SendConnectOverSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session,
             const NDDisk::TQueryCredentials& creds) {
-        auto serialized = IEventHandle(serviceId, session, new NDDisk::TEvConnect(creds)).GetChainBuffer();
+        auto serialized = IEventHandle::CreateUnique(serviceId, session, new NDDisk::TEvConnect(creds))->GetChainBuffer();
         ctx.Runtime.Send(IEventHandle::Create(session, NDDisk::TEvConnect::EventType, IEventHandle::TEventFlags(0),
             serviceId, session, std::move(serialized), 0, TScopeId(), NWilson::TTraceId()), NodeId);
     }

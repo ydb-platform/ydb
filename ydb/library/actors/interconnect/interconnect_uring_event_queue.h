@@ -5,7 +5,7 @@
 namespace NActors {
 
     class TIncomingEventQueue {
-        IEventHandle Stub{0, 0, {}, {}, nullptr, 0};
+        IEventHandle Stub = IEventHandle::MakeQueueStub();
         std::atomic<IEventHandle*> Head{&Stub};
         std::atomic<IEventHandle*> Tail{&Stub};
 

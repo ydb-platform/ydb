@@ -243,7 +243,7 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
     });
 }
 
-bool TController::HasPendingAlter(ui64 replicationId) const {
+bool TController::HasWorkBeforeAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
     }) || AnyOf(TargetsWithDeferredSchemaReport, [this, replicationId](const auto& key) {
@@ -273,6 +273,19 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     return AnyOf(replication->GetTargets(), [&](const auto* target) {
         return IsSchemaSyncRemoval(*replication, *target) && !IsFailedSchemaSyncRemoval(*replication, *target);
     });
+}
+
+bool TController::HasPendingAlter(ui64 replicationId) const {
+    if (HasWorkBeforeAlter(replicationId)) {
+        return true;
+    }
+
+    const auto replication = Find(replicationId);
+    return CommittingTxId && replication && replication->GetDesiredState() == TReplication::EState::Done;
+}
+
+bool TController::StopsGlobalCommits(const TReplication& replication) const {
+    return replication.GetDesiredState() == TReplication::EState::Done && !HasWorkBeforeAlter(replication.GetId());
 }
 
 void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {

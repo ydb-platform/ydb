@@ -243,6 +243,10 @@ public:
             return true;
         }
 
+        if (Self->StopsGlobalCommits(*replication)) {
+            return true;
+        }
+
         Self->CommittingTxId = nextWriteTx->WriteTxId;
         if (Self->ReplicationsWithProposedFirstCommit.insert(replication->GetId()).second) {
             db.Table<Schema::Replications>().Key(replication->GetId()).Update(
@@ -340,7 +344,9 @@ public:
                 {"issues", NYql::IssuesFromMessageAsString(record.GetIssues())});
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
-            if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+            if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
+                && !Self->StopsGlobalCommits(*replication))
+            {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
                 Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
@@ -395,6 +401,10 @@ public:
         }
 
         if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
+            return true;
+        }
+
+        if (Self->StopsGlobalCommits(*replication)) {
             return true;
         }
 

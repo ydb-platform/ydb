@@ -390,7 +390,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         const TString& content,
         std::function<void()> nextStep)
     {
-        if (ImportInfo->ShouldValidateFileChecksum(CurrentMetadata())) {
+        if (NeedValidateChecksums || ImportInfo->ShouldValidateFileChecksum(CurrentMetadata())) {
             StartValidatingChecksum(key, content, std::move(nextStep));
         } else {
             nextStep();
@@ -1044,12 +1044,16 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
         Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
         const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
         item.MaterializedIndexes.emplace_back(indexImplTablePrefix, std::move(request));
 =======
         item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {} });
 >>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
+=======
+        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {}, {} });
+>>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)
 
         auto nextStep = [this]() {
             ++IndexCheckedMaterializedIndexImplTable;
@@ -1215,6 +1219,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             {"success", success},
             {"error", error},
         );
+
+        if (!success && DownloadingIndexMetadataIdx) {
+            auto& indexes = ImportInfo->Items.at(ItemIdx).MaterializedIndexes;
+            indexes.at(*DownloadingIndexMetadataIdx).ChecksumIssue = error;
+            return ContinueAfterIndexMetadata();
+        }
 
         Send(ReplyTo, new TEvPrivate::TEvImportSchemeReady(ImportInfo->Id, ItemIdx, success, error));
         PassAway();

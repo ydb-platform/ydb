@@ -122,7 +122,7 @@ bool CheckIndexMaterializationCompatible(
     }
 
     const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
-    for (const auto& [metadata, scheme, tableMetadata] : item.MaterializedIndexes) {
+    for (const auto& [metadata, scheme, tableMetadata, checksumIssue] : item.MaterializedIndexes) {
         if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
             continue;
         }
@@ -267,9 +267,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                 indexes->DeleteSubrange(i, 1);
             } else {
 <<<<<<< HEAD
+<<<<<<< HEAD
                 ++i;
 =======
                 for (const auto& [metadata, scheme, tableMetadata] : item.MaterializedIndexes) {
+=======
+                for (const auto& [metadata, scheme, tableMetadata, checksumIssue] :
+                     item.MaterializedIndexes)
+                {
+>>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)
                     auto pos = metadata.ImplTablePrefix.find('/');
                     materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
                 }

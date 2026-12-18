@@ -12,28 +12,29 @@
 #include <library/cpp/threading/chunk_queue/queue.h>
 
 #include <util/generic/algorithm.h>
-#include <library/cpp/deprecated/atomic/atomic.h>
 #include <util/system/rwlock.h>
 #include <util/system/hp_timer.h>
+
+#include <atomic>
 #include <vector>
 
 namespace NActors::NTests {
 
 struct TTestEndDecorator : TDecorator {
     TThreadParkPad* Pad;
-    TAtomic* ActorsAlive;
+    std::atomic<i64>* ActorsAlive;
 
-    TTestEndDecorator(THolder<IActor>&& actor, TThreadParkPad* pad, TAtomic* actorsAlive)
+    TTestEndDecorator(THolder<IActor>&& actor, TThreadParkPad* pad, std::atomic<i64>* actorsAlive)
         : TDecorator(std::move(actor))
         , Pad(pad)
         , ActorsAlive(actorsAlive)
     {
-        auto x = AtomicIncrement(*ActorsAlive);
-        ACTORLIB_DEBUG(EDebugLevel::Test, "TTestEndDecorator::TTestEndDecorator: alive ", x);
+        i64 alive = ++(*ActorsAlive);
+        ACTORLIB_DEBUG(EDebugLevel::Test, "TTestEndDecorator::TTestEndDecorator: alive ", alive);
     }
 
     virtual ~TTestEndDecorator() {
-        auto alive = AtomicDecrement(*ActorsAlive);
+        i64 alive = --(*ActorsAlive);
         ACTORLIB_DEBUG(EDebugLevel::Test, "TTestEndDecorator::~TTestEndDecorator: alive ", alive);
         if (alive == 0) {
             Pad->Unpark();
@@ -83,8 +84,9 @@ struct TActorBenchmark {
     };
 
     struct TEventSharedCounters {
-        TEventSharedCounters(ui32 count)
-            : NotStarted(count)
+        TEventSharedCounters(ui32 count, bool measureWholeRun = false)
+            : MeasureWholeRun(measureWholeRun)
+            , NotStarted(count)
             , Finished(0)
             , Counters(count)
             , StartedCounters(count)
@@ -97,6 +99,7 @@ struct TActorBenchmark {
             }
         }
 
+        const bool MeasureWholeRun;
         std::atomic<ui64> NotStarted = 0;
         std::atomic<ui64> Finished = 0;
         std::vector<NThreading::TPadded<std::atomic<ui64>>> Counters;
@@ -159,8 +162,11 @@ struct TActorBenchmark {
         void Bootstrap(const TActorContext &ctx) {
             ACTORLIB_DEBUG(EDebugLevel::Test, "TSendReceiveActor::Bootstrap: ", this->SelfId());
             if (SharedCounters && IsLeader) {
-                ui32 count = --SharedCounters->NotStarted;
-                if (!count) {
+                if (SharedCounters->MeasureWholeRun) {
+                    // Finite leaders need not overlap. Start before any of them sends work.
+                    ui64 unset = 0;
+                    SharedCounters->StartTimeTs.compare_exchange_strong(unset, GetCycleCountFast());
+                } else if (!--SharedCounters->NotStarted) {
                     SharedCounters->StartTimeTs = GetCycleCountFast();
                     StoreCounters(SharedCounters->StartedCounters);
                 }
@@ -178,6 +184,9 @@ struct TActorBenchmark {
                     TAutoPtr<IEventHandle> ev = new IEventHandle(receiver, this->SelfId(), new TEvOwnedPing(this->SelfId()));
                     SpecialSend(ev, ctx, true);
                 }
+            }
+            if (IsLeader && !OwnEventsCounter) {
+                CheckWorkIsDone();
             }
         }
 
@@ -201,7 +210,12 @@ struct TActorBenchmark {
         void Stop() {
             ACTORLIB_DEBUG(EDebugLevel::Test, "TSendReceiveActor::Stop: ", this->SelfId());
             if (SharedCounters && IsLeader) {
-                if (!SharedCounters->NotStarted++) {
+                if (SharedCounters->MeasureWholeRun) {
+                    SharedCounters->EndedCounters[PairIdx].store(EventsCounter);
+                    if (++SharedCounters->Finished == SharedCounters->EndedCounters.size()) {
+                        SharedCounters->EndTimeTs = GetCycleCountFast();
+                    }
+                } else if (!SharedCounters->NotStarted++) {
                     StoreCounters(SharedCounters->EndedCounters);
                     SharedCounters->EndTimeTs = GetCycleCountFast();
                 }
@@ -273,7 +287,7 @@ struct TActorBenchmark {
         bool AllocatesMemory;
         ESendingType SendingType;
         ui32 MailboxNeighboursCount;
-        ui32 EventsCounter = 0;
+        ui64 EventsCounter = 0;
         TEventSharedCounters *SharedCounters;
         ui32 PairIdx = 0;
         bool EndlessSending = false;
@@ -328,7 +342,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         double elapsedTime = 0;
         THolder<IActor> endActor{new TTestEndDecorator(
             THolder(new TSendReceiveActor(
@@ -358,7 +372,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         double elapsedTime = 0;
         ui32 followerPoolId = 0;
 
@@ -401,7 +415,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         double elapsedTime = 0;
 
         ui64 eventsPerPair = TSettings::TotalEventsAmountPerThread;
@@ -455,7 +469,7 @@ struct TActorBenchmark {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
 
         TEventSharedCounters sharedCounters(actorsPairsCount);
 
@@ -524,28 +538,39 @@ struct TActorBenchmark {
         };
     }
 
+    static ui64 StarFollowerBudget(ui64 leaderBudget, ui32 followers, ui32 index) {
+        return leaderBudget / followers + (index < leaderBudget % followers);
+    }
+
     static auto BenchStarContentedThreads(ui32 threads, ui32 actorsPairsCount, EPoolType poolType, ESendingType sendingType, TDuration testDuration = TDuration::Zero(), ui32 starMultiply=10) {
         THolder<TActorSystemSetup> setup = InitActorSystemSetup(poolType, 1, threads, true);
         TActorSystem actorSystem(setup);
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        // Keep registration itself alive: a short-lived leader may finish before the next one is registered.
+        std::atomic<i64> actorsAlive = 1;
 
-        TEventSharedCounters sharedCounters(actorsPairsCount);
+        TEventSharedCounters sharedCounters(actorsPairsCount, !testDuration);
 
         ui64 totalEvents = TSettings::TotalEventsAmountPerThread * threads;
         ui64 eventsPerPair = totalEvents / actorsPairsCount;
+        ui64 leaderBudget = eventsPerPair / 2;
+        Y_ENSURE(testDuration || (leaderBudget && starMultiply), "Finite star benchmark needs a positive message budget and at least one follower");
 
         for (ui32 i = 0; i < actorsPairsCount; ++i) {
             ui32 followerPoolId = 0;
             ui32 leaderPoolId = 0;
             std::vector<TActorId> receivers;
             for (ui32 idx = 0; idx < starMultiply; ++idx) {
+                ui64 budget = StarFollowerBudget(leaderBudget, starMultiply, idx);
+                if (!testDuration && !budget) {
+                    break; // No initial ping for followers with no work.
+                }
                 TActorId followerId = actorSystem.Register(
                     new TSendReceiveActor(
                         TSendReceiveActorParams{
-                            .OtherEvents = eventsPerPair / 2 / starMultiply,
+                            .OtherEvents = budget,
                             .EndlessSending = bool(testDuration),
                             .Allocation = false,
                             .SharedCounters = &sharedCounters,
@@ -559,7 +584,7 @@ struct TActorBenchmark {
             THolder<IActor> leader{
                 new TTestEndDecorator(
                     THolder(new TSendReceiveActor(TSendReceiveActorParams{
-                        .OwnEvents = eventsPerPair / 2,
+                        .OwnEvents = leaderBudget,
                         .EndlessSending = bool(testDuration),
                         .Receivers=receivers,
                         .Allocation = false,
@@ -573,13 +598,14 @@ struct TActorBenchmark {
             actorSystem.Register(leader.Release(), TMailboxType::HTSwap, leaderPoolId);
         }
 
+        i64 remaining = --actorsAlive;
         if (testDuration) {
             Sleep(testDuration);
             for (ui32 idx = 0; idx < actorsPairsCount; ++idx) {
                 sharedCounters.EndedCounters[idx].store(sharedCounters.Counters[idx]);
             }
             sharedCounters.EndTimeTs = GetCycleCountFast();
-        } else {
+        } else if (remaining) {
             pad.Park();
         }
         actorSystem.Stop();

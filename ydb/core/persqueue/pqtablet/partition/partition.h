@@ -1215,6 +1215,7 @@ private:
 
     TRowVersion LastEmittedHeartbeat;
     TRowVersion LastEmittedSchemaChange;
+    bool SchemaChangeEmittedInCurrentWrite = false;
     TMessageQueue PendingSchemaChangeResponses;
 
     const NKikimrPQ::TPQTabletConfig::TPartition* GetPartitionConfig(const NKikimrPQ::TPQTabletConfig& config);

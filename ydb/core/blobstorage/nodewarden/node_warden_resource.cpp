@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/library/pdisk_io/file_params.h>
 #include <ydb/library/pdisk_io/wcache.h>
-#include <library/cpp/streams/zstd/zstd.h>
 #include <util/string/split.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
@@ -308,17 +307,9 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
                 {"marker", "NW49"},
                 {"Error", error});
         } else if (mainConfigYaml) {
-            std::optional<TString> storageConfigYaml = GetStorageYaml(*StorageConfig);
-            std::optional<ui64> storageConfigYamlVersion = storageConfigYaml
-                ? std::make_optional(NYamlConfig::GetStorageMetadata(*storageConfigYaml).Version.value_or(0))
-                : std::nullopt;
-
             // TODO(alexvru): make this blocker for confirmation?
-            PersistConfig(std::move(mainConfigYaml), mainConfigYamlVersion, std::move(storageConfigYaml),
-                storageConfigYamlVersion);
+            PersistConfig(std::move(mainConfigYaml), mainConfigYamlVersion);
         }
-    } else {
-        Y_DEBUG_ABORT_UNLESS(!StorageConfig->HasCompressedStorageYaml());
     }
 
     TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),

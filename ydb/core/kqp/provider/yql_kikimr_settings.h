@@ -74,6 +74,7 @@ public:
     NCommon::TConfSetting<bool, Static> EnableBlockHashJoinMark;
     NCommon::TConfSetting<bool, Static> UseScalarHashJoin;
     NCommon::TConfSetting<bool, Static> UseScalarHashJoinForMap;
+    NCommon::TConfSetting<bool, Static> EnableHashJoinAny;
     NCommon::TConfSetting<bool, Static> EnableLookupJoinPointPrefixes;
     NCommon::TConfSetting<bool, Static> EnableOrderPreservingLookupJoin;
     NCommon::TConfSetting<bool, Static> OptEnableParallelUnionAllConnectionsForExtend;
@@ -138,6 +139,9 @@ public:
 
     NCommon::TConfSetting<ui32, Static> KMeansTreeSearchTopSize;
     NCommon::TConfSetting<ui32, Static> HNSWEfSearch;
+    NCommon::TConfSetting<double, Static> HNSWAdaptiveProbeRatio;
+    NCommon::TConfSetting<ui32, Static> HNSWAdaptiveOneProbeEfSearch;
+    NCommon::TConfSetting<bool, Static> HNSWFuseTopSort;
     NCommon::TConfSetting<ui64, Static> HybridSearchFactor;
     NCommon::TConfSetting<double, Static> HybridSearchK;
     NCommon::TConfSetting<bool, Static> DisableCheckpoints;
@@ -287,6 +291,7 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
     bool GetEnableBlockHashJoinMark() const;
     bool GetUseScalarHashJoin() const;
     bool GetUseScalarHashJoinForMap() const;
+    bool GetEnableHashJoinAny() const;
     bool GetEnableLookupJoinPointPrefixes() const;
     bool GetEnableNewRBOPhysicalStagePeephole() const;
     bool GetUseKqpTasksGraphV2() const;

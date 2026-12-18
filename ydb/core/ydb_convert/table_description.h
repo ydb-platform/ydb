@@ -22,6 +22,7 @@ namespace NKikimrSchemeOp {
     class TCdcStreamDescription;
     class TColumnDescription;
     class TColumnTableDescription;
+    class TIndexDescription;
     class TIndexedTableCreationConfig;
     class TModifyScheme;
     class TMultiColumnStatisticsDescription;
@@ -173,13 +174,17 @@ void FillTableBoundary(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, const NKikimrMiniKQL::TType& splitKeyType);
 
 // out
+// DescribeTableIndex may omit impl tables while an index is being rebuilt.
+bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error = nullptr);
+
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
-    const NKikimrSchemeOp::TTableDescription& in);
+    const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
-    const NKikimrSchemeOp::TTableDescription& in);
+    const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 // in
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
-    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error);
+    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
+    bool physicalBloomOnly = false);
 
 // out
 void FillMultiColumnStatisticsDescription(Ydb::Table::DescribeTableResult& out,
@@ -274,6 +279,9 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
     Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false,
     const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr);
+// Restore physical Bloom prefixes from a row-table snapshot without creating index objects.
+void RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TTableDescription& out,
+    const Ydb::Table::CreateTableRequest& in);
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
     const TString& sourceDatabase = {}, const TString& targetDatabase = {});

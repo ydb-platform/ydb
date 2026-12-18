@@ -13,11 +13,11 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
-#include <library/cpp/deprecated/atomic/atomic.h>
 #include <util/system/rwlock.h>
 #include <util/system/hp_timer.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 
 using namespace NActors;
@@ -209,7 +209,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
 
         TThreadParkPad startPad;
         TThreadParkPad stopPad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         std::atomic<bool> stop = false;
 
         THolder<IActor> longRunningActor{
@@ -266,7 +266,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 1000;
@@ -320,7 +320,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 1000;
@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 1000;
@@ -416,7 +416,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 100000 * 4 / 60;
@@ -496,7 +496,7 @@ Y_UNIT_TEST_SUITE(ActorBenchmark) {
         actorSystem.Start();
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
         THPTimer Timer;
 
         ui64 eventsPerPair = 100000 * 4 / 60;
@@ -793,7 +793,7 @@ Y_UNIT_TEST_SUITE(TestDecorator) {
         THolder<IActor> pingActor = MakeHolder<TPingDecorator>(std::move(pongActor), &pingCounter);
 
         TThreadParkPad pad;
-        TAtomic actorsAlive = 0;
+        std::atomic<i64> actorsAlive = 0;
 
         THolder<IActor> endActor = MakeHolder<TTestEndDecorator>(std::move(pingActor), &pad, &actorsAlive);
         actorSystem.Register(endActor.Release(), TMailboxType::HTSwap);

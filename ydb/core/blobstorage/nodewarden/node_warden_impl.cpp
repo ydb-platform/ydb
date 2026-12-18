@@ -963,8 +963,7 @@ void TNodeWarden::ProcessShredStatus(ui64 cookie, ui64 generation, std::optional
     }
 }
 
-void TNodeWarden::PersistConfig(std::optional<TString> mainYaml, ui64 mainYamlVersion, std::optional<TString> storageYaml,
-        std::optional<ui64> storageYamlVersion) {
+void TNodeWarden::PersistConfig(TString mainYaml, ui64 mainYamlVersion) {
     if (!Cfg->ConfigDirPath) {
         // no storage directory specified
         return;
@@ -974,134 +973,55 @@ void TNodeWarden::PersistConfig(std::optional<TString> mainYaml, ui64 mainYamlVe
         return;
     }
 
-    auto escape = [&](auto& value) { return value ? std::make_optional('"' + EscapeC(*value) + '"') : std::nullopt; };
-
-    YDB_LOG_DEBUG_COMP(BS_NODE, "Persisting new configurations",
-        {"marker", "NW63"},
-        {"mainYaml", escape(mainYaml)},
-        {"mainYamlVersion", mainYamlVersion},
-        {"storageYaml", escape(storageYaml)},
-        {"storageYamlVersion", storageYamlVersion},
-        {"yamlConfig", YamlConfig});
-
-    const bool updateMain = mainYaml && (!YamlConfig || !YamlConfig->HasMainConfigVersion() ||
-        YamlConfig->GetMainConfigVersion() < mainYamlVersion);
-
-    const bool updateStorage = !storageYamlVersion || // delete storage config file in single-config mode
-        storageYaml && (!YamlConfig || !YamlConfig->HasStorageConfigVersion() ||
-        YamlConfig->GetStorageConfigVersion() < storageYamlVersion);
-
-    if (!updateMain && !updateStorage) {
-        return; // nothing to do
+    if (YamlConfig && YamlConfig->HasMainConfigVersion() && YamlConfig->GetMainConfigVersion() >= mainYamlVersion) {
+        return;
     }
 
-    struct TSaveContext {
-        TString ConfigDirPath;
-        std::optional<TString> MainYaml;
-        ui64 MainYamlVersion;
-        std::optional<TString> StorageYaml;
-        std::optional<ui64> StorageYamlVersion;
-        bool UpdateMain;
-        bool UpdateStorage;
-        bool DeleteStorage;
-    };
+    YDB_LOG_DEBUG_COMP(BS_NODE, "Persisting new configuration",
+        {"marker", "NW63"},
+        {"mainYaml", EscapeC(mainYaml)},
+        {"mainYamlVersion", mainYamlVersion},
+        {"yamlConfig", YamlConfig});
 
-    auto saveCtx = std::make_shared<TSaveContext>(TSaveContext{
-        .ConfigDirPath = Cfg->ConfigDirPath,
-        .MainYaml = std::move(mainYaml),
-        .MainYamlVersion = mainYamlVersion,
-        .StorageYaml = std::move(storageYaml),
-        .StorageYamlVersion = storageYamlVersion,
-        .UpdateMain = updateMain,
-        .UpdateStorage = updateStorage,
-        .DeleteStorage = !storageYamlVersion,
-    });
-
-    EnqueueSyncOp([this, saveCtx](const TActorContext&) {
-        bool success = true;
+    EnqueueSyncOp([this, dir = Cfg->ConfigDirPath, mainYaml = std::move(mainYaml), mainYamlVersion](const TActorContext&) mutable {
+        bool success = false;
         try {
-            MakePathIfNotExist(saveCtx->ConfigDirPath.c_str());
-        } catch (const yexception& e) {
-            YDB_LOG_ERROR_COMP(BS_NODE, "Failed to create config store path",
-                {"marker", "NW91"},
-                {"error", e.what()});
-            success = false;
-        }
-
-        auto saveConfig = [&](const TString& yaml, const TString& configFileName) -> bool {
-            try {
-                TString tempPath = TStringBuilder() << saveCtx->ConfigDirPath << "/temp_" << configFileName;
-                TString configPath = TStringBuilder() << saveCtx->ConfigDirPath << "/" << configFileName;
-
-                {
-                    TFileOutput tempFile(tempPath);
-                    tempFile << yaml;
-                    tempFile.Flush();
-                    if (Chmod(tempPath.c_str(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
-                        YDB_LOG_ERROR_COMP(BS_NODE, "Failed to set permissions for temporary file",
-                            {"marker", "NW92"},
-                            {"error", LastSystemErrorText()});
-                        success = false;
-                        return false;
-                    }
-                }
-
-                if (!NFs::Rename(tempPath, configPath)) {
-                    YDB_LOG_ERROR_COMP(BS_NODE, "Failed to rename temporary file",
-                        {"marker", "NW53"},
-                        {"error", LastSystemErrorText()});
-                    success = false;
-                    return false;
-                }
-                return true;
-            } catch (const std::exception& e) {
-                YDB_LOG_ERROR_COMP(BS_NODE, "Failed to save config file",
-                    {"marker", "NW93"},
-                    {"error", e.what()});
-                success = false;
-                return false;
+            MakePathIfNotExist(dir.c_str());
+            const TString tempPath = TStringBuilder() << dir << "/temp_" << YamlConfigFileName;
+            const TString configPath = TStringBuilder() << dir << "/" << YamlConfigFileName;
+            {
+                TFileOutput tempFile(tempPath);
+                tempFile << mainYaml;
+                tempFile.Flush();
             }
-        };
-
-        if (success && saveCtx->UpdateMain) {
-            success = saveConfig(*saveCtx->MainYaml, YamlConfigFileName);
-            if (success) {
+            if (Chmod(tempPath.c_str(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
+                YDB_LOG_ERROR_COMP(BS_NODE, "Failed to set permissions for temporary file",
+                    {"marker", "NW92"},
+                    {"error", LastSystemErrorText()});
+            } else if (!NFs::Rename(tempPath, configPath)) {
+                YDB_LOG_ERROR_COMP(BS_NODE, "Failed to rename temporary file",
+                    {"marker", "NW53"},
+                    {"error", LastSystemErrorText()});
+            } else {
+                success = true;
                 YDB_LOG_INFO_COMP(BS_NODE, "Yaml config saved",
                     {"marker", "NW94"});
             }
+        } catch (const std::exception& e) {
+            YDB_LOG_ERROR_COMP(BS_NODE, "Failed to save config file",
+                {"marker", "NW93"},
+                {"error", e.what()});
         }
 
-        if (saveCtx->DeleteStorage) {
-            std::filesystem::remove(std::filesystem::path(saveCtx->ConfigDirPath.c_str()) / StorageConfigFileName);
-        } else if (success && saveCtx->UpdateStorage) {
-            success = saveConfig(*saveCtx->StorageYaml, StorageConfigFileName);
+        return [this, mainYaml = std::move(mainYaml), mainYamlVersion, success]() mutable {
             if (success) {
-                YDB_LOG_INFO_COMP(BS_NODE, "Storage config saved",
-                    {"marker", "NW95"});
-            }
-        }
-
-        return [this, saveCtx, success]() {
-            if (success) {
-                if (!YamlConfig) {
-                    YamlConfig.emplace();
-                }
-                if (saveCtx->UpdateMain) {
-                    YamlConfig->SetMainConfig(*saveCtx->MainYaml);
-                    YamlConfig->SetMainConfigVersion(saveCtx->MainYamlVersion);
-                }
-                if (saveCtx->DeleteStorage) {
-                    YamlConfig->ClearStorageConfig();
-                    YamlConfig->ClearStorageConfigVersion();
-                } else if (saveCtx->UpdateStorage) {
-                    YamlConfig->SetStorageConfig(*saveCtx->StorageYaml);
-                    YamlConfig->SetStorageConfigVersion(*saveCtx->StorageYamlVersion);
-                }
+                YamlConfig.emplace();
+                YamlConfig->SetMainConfig(std::move(mainYaml));
+                YamlConfig->SetMainConfigVersion(mainYamlVersion);
                 ConfigSaveTimer.Reset();
             } else {
-                TActivationContext::Schedule(ConfigSaveTimer.Next(), new IEventHandle(
-                    SelfId(), {}, new TEvPrivate::TEvRetrySaveConfig(std::move(saveCtx->MainYaml), saveCtx->MainYamlVersion,
-                    std::move(saveCtx->StorageYaml), saveCtx->StorageYamlVersion), 0, ExpectedSaveConfigCookie));
+                TActivationContext::Schedule(ConfigSaveTimer.Next(), new IEventHandle(SelfId(), {},
+                    new TEvPrivate::TEvRetrySaveConfig(std::move(mainYaml), mainYamlVersion), 0, ExpectedSaveConfigCookie));
             }
         };
     });
@@ -1214,25 +1134,17 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
     }
 
     if (record.HasYamlConfig()) {
-        auto& yaml = *record.MutableYamlConfig();
-
-        if (yaml.HasCompressedMainConfig()) {
+        const auto& yaml = record.GetYamlConfig();
+        if (yaml.HasStorageConfigVersion() || yaml.HasStorageConfig() || yaml.HasCompressedStorageConfig()) {
+            YDB_LOG_ERROR_COMP(BS_NODE, "Refusing to persist a dedicated storage configuration. "
+                "Switch to a single config.yaml with the previous version before upgrading.",
+                {"marker", "NW128"});
+        } else if (yaml.HasCompressedMainConfig()) {
             Y_DEBUG_ABORT_UNLESS(!yaml.HasMainConfig());
-            yaml.SetMainConfig(NYamlConfig::DecompressYamlString(yaml.GetCompressedMainConfig()));
-            yaml.ClearCompressedMainConfig();
+            PersistConfig(NYamlConfig::DecompressYamlString(yaml.GetCompressedMainConfig()), yaml.GetMainConfigVersion());
+        } else if (yaml.HasMainConfig()) {
+            PersistConfig(yaml.GetMainConfig(), yaml.GetMainConfigVersion());
         }
-
-        if (yaml.HasCompressedStorageConfig()) {
-            Y_DEBUG_ABORT_UNLESS(!yaml.HasStorageConfig());
-            yaml.SetStorageConfig(NYamlConfig::DecompressYamlString(yaml.GetCompressedStorageConfig()));
-            yaml.ClearCompressedStorageConfig();
-        }
-
-        PersistConfig(yaml.HasMainConfig() ? std::make_optional(yaml.GetMainConfig()) : std::nullopt,
-            yaml.GetMainConfigVersion(),
-            yaml.HasStorageConfig() ? std::make_optional(yaml.GetStorageConfig()) : std::nullopt,
-            yaml.HasStorageConfigVersion() ? std::make_optional(yaml.GetStorageConfigVersion()) : std::nullopt);
-
         ExpectedSaveConfigCookie++;
     }
 
@@ -1547,7 +1459,7 @@ void TNodeWarden::Handle(TEvPrivate::TEvRetrySaveConfig::TPtr& ev) {
         {"marker", "NW97"});
     if (ev->Cookie == ExpectedSaveConfigCookie) {
         auto *msg = ev->Get();
-        PersistConfig(std::move(msg->MainYaml), msg->MainYamlVersion, std::move(msg->StorageYaml), msg->StorageYamlVersion);
+        PersistConfig(std::move(msg->MainYaml), msg->MainYamlVersion);
         ExpectedSaveConfigCookie++;
     }
 }

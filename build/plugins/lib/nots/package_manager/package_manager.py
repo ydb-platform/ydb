@@ -1,15 +1,9 @@
 import os
 
+from .constants import PACKAGE_JSON_FILENAME, PNPM_LOCKFILE_FILENAME
 from .lockfile import Lockfile
 from .package_json import PackageJson
 from .timeit import timeit
-from .utils import (
-    b_rooted,
-    build_lockfile_path,
-    build_pj_path,
-    build_ws_config_path,
-    s_rooted,
-)
 
 
 class PackageManagerError(RuntimeError):
@@ -17,18 +11,9 @@ class PackageManagerError(RuntimeError):
 
 
 class PackageManager(object):
-    def __init__(
-        self,
-        build_root,
-        build_path,
-        sources_path,
-        module_path=None,
-        sources_root=None,
-    ):
-        self.module_path = build_path[len(build_root) + 1 :] if module_path is None else module_path
-        self.build_path = build_path
+    def __init__(self, sources_path, module_path, sources_root=None):
+        self.module_path = module_path
         self.sources_path = sources_path
-        self.build_root = build_root
         self.sources_root = sources_path[: -len(self.module_path) - 1] if sources_root is None else sources_root
 
     @classmethod
@@ -47,7 +32,7 @@ class PackageManager(object):
         :type dir_path: str
         :rtype: PackageJson
         """
-        pj_path = build_pj_path(dir_path)
+        pj_path = os.path.join(dir_path, PACKAGE_JSON_FILENAME)
         if empty_if_missing and not os.path.exists(pj_path):
             pj = PackageJson(pj_path)
             pj.data = {}
@@ -70,32 +55,9 @@ class PackageManager(object):
         :type dir_path: str
         :rtype: Lockfile
         """
-        return cls.load_lockfile(build_lockfile_path(dir_path))
+        return cls.load_lockfile(os.path.join(dir_path, PNPM_LOCKFILE_FILENAME))
 
-    def get_local_peers_from_package_json(self, pj=None, settings=None):
-        """
-        Returns paths of direct workspace dependencies (source root related).
-        :rtype: list of str
-        """
-        from .common_config import load_effective_pnpm_config, workspace_settings_paths
-
-        if pj is None:
-            pj = self.load_package_json_from_dir(self.sources_path)
-        if settings is None:
-            _, _, settings = load_effective_pnpm_config(pj, self.sources_root, self.sources_path)
-        peers = pj.get_workspace_dep_paths(base_path=self.module_path)
-        candidates = workspace_settings_paths(settings)
-        candidates.extend(spec[len("file:") :] for _, spec in pj.dependencies_iter() if spec.startswith("file:"))
-        for relative in candidates:
-            if os.path.isabs(relative):
-                continue
-            source_peer = os.path.normpath(os.path.join(self.sources_path, relative))
-            build_peer = os.path.normpath(os.path.join(self.build_path, relative))
-            if os.path.isfile(os.path.join(source_peer, "ya.make")) or os.path.isfile(build_ws_config_path(build_peer)):
-                peers.append(os.path.normpath(os.path.join(self.module_path, relative)))
-        return sorted(set(peers))
-
-    def get_workspace_package_paths(self, pj=None, settings=None):
+    def get_local_peers(self, pj=None, settings=None):
         """Return source-root-relative paths of workspace packages from the project lockfile."""
         if pj is None:
             pj = self.load_package_json_from_dir(self.sources_path)
@@ -112,25 +74,7 @@ class PackageManager(object):
             for package in lockfile.data.get("packages", {}).values()
             if (resolution := package.get("resolution", {})).get("type") == "directory"
         }
-        # Linked workspace packages have an importer entry but no package snapshot.
-        importer = lockfile.get_importers().get(".", {})
-        for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
-            for dependency in importer.get(section, {}).values():
-                if not isinstance(dependency, dict):
-                    continue
-                specifier = dependency.get("specifier")
-                version = dependency.get("version")
-                if (
-                    isinstance(specifier, str)
-                    and specifier.startswith("workspace:")
-                    and isinstance(version, str)
-                    and version.startswith("link:")
-                ):
-                    directories.add(version.removeprefix("link:"))
         return sorted({os.path.normpath(os.path.join(self.module_path, directory)) for directory in directories})
-
-    def _tarballs_store_path(self, pkg, store_path):
-        return os.path.join(self.module_path, store_path, pkg.tarball_path)
 
     @timeit
     def calc_prepare_deps_inouts_and_resources(
@@ -141,11 +85,11 @@ class PackageManager(object):
         platform=None,
         supported_architectures=None,
     ) -> tuple[list[str], list[str], list[str]]:
-        ins = [s_rooted(build_pj_path(self.module_path))]
-        lockfile_path = build_lockfile_path(self.sources_path)
+        ins = [os.path.join("$S", self.module_path, PACKAGE_JSON_FILENAME)]
+        lockfile_path = os.path.join(self.sources_path, PNPM_LOCKFILE_FILENAME)
         has_lockfile = has_deps or os.path.exists(lockfile_path)
         if has_lockfile:
-            ins.append(s_rooted(build_lockfile_path(self.module_path)))
+            ins.append(os.path.join("$S", self.module_path, PNPM_LOCKFILE_FILENAME))
         outs = []
         resources = []
 
@@ -156,7 +100,7 @@ class PackageManager(object):
                 supported_architectures=supported_architectures,
             ):
                 resources.append(pkg.to_uri())
-                outs.append(b_rooted(self._tarballs_store_path(pkg, store_path)))
+                outs.append(os.path.join("$B", self.module_path, store_path, pkg.tarball_path))
         elif has_lockfile:
             self.load_lockfile(lockfile_path)
 

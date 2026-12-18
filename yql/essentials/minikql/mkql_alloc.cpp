@@ -9,8 +9,6 @@
 #include <util/system/align.h>
 #include <util/generic/scope.h>
 
-#include <tuple>
-
 namespace NKikimr {
 
 namespace {
@@ -71,16 +69,24 @@ Y_POD_THREAD(TAllocState*) TlsAllocState;
 TAllocPageHeader TAllocState::EmptyPageHeader = {.Capacity = 0, .Offset = 0, .UseCount = 0, .Deallocated = 0, .MyAlloc = nullptr, .Link = nullptr};
 TAllocState::TCurrentPages TAllocState::EmptyCurrentPages = {&TAllocState::EmptyPageHeader, &TAllocState::EmptyPageHeader};
 
-void TAllocState::TListEntry::Link(TAllocState::TListEntry* root) noexcept {
-    Left = root;
-    Right = root->Right;
-    Right->Left = Left->Right = this;
+template <bool TagLeft>
+void TAllocState::TListEntryImpl<TagLeft>::Link(TListEntryImpl* root) noexcept {
+    SetLeft(root);
+    Right_ = root->Right_;
+    Right_->SetLeft(this);
+    root->Right_ = this;
 }
 
-void TAllocState::TListEntry::Unlink() noexcept {
-    std::tie(Right->Left, Left->Right) = std::make_pair(Left, Right);
+template <bool TagLeft>
+void TAllocState::TListEntryImpl<TagLeft>::Unlink() noexcept {
+    auto* left = GetLeft();
+    Right_->SetLeft(left);
+    left->Right_ = Right_;
     Clear();
 }
+
+template class TAllocState::TListEntryImpl<false>;
+template class TAllocState::TListEntryImpl<true>;
 
 TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAlignedPagePoolCounters& counters,
                          const TAllocatorApiV1* allocatorApi)
@@ -100,9 +106,9 @@ TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAligne
     ArrowBlocksRoot.InitLinks();
 }
 
-void TAllocState::CleanupPAllocList(TListEntry* root) {
-    for (auto curr = root->Right; curr != root;) {
-        auto next = curr->Right;
+void TAllocState::CleanupPAllocList(TPAllocListEntry* root) {
+    for (auto curr = root->GetRight(); curr != root;) {
+        auto next = curr->GetRight();
         auto size = ((TMkqlPAllocHeader*)curr)->Size;
         auto fullSize = size + sizeof(TMkqlPAllocHeader);
         MKQLFreeWithSize(curr, fullSize, EMemorySubPool::Default); // may free items from OffloadedBlocksRoot
@@ -113,8 +119,8 @@ void TAllocState::CleanupPAllocList(TListEntry* root) {
 }
 
 void TAllocState::CleanupArrowList(TListEntry* root) {
-    for (auto curr = root->Right; curr != root;) {
-        auto next = curr->Right;
+    for (auto curr = root->GetRight(); curr != root;) {
+        auto next = curr->GetRight();
         auto* header = (TMkqlArrowHeader*)curr;
         const auto fullSize = header->Size + sizeof(TMkqlArrowHeader);
 
@@ -165,8 +171,8 @@ void TAllocState::KillAllBoxed() {
 
     {
         const auto root = &OffloadedBlocksRoot;
-        for (auto curr = root->Right; curr != root;) {
-            auto next = curr->Right;
+        for (auto curr = root->GetRight(); curr != root;) {
+            auto next = curr->GetRight();
             free(curr);
             curr = next;
         }

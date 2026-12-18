@@ -125,6 +125,7 @@ namespace NKikimr::NBlobDepot {
             // Retained after disconnect to reject delayed registrations from older pipe servers.
             ui64 LastConnectionSequence = 0;
             TInstant ExpirationTimestamp;
+            TMonotonic ExpirationDeadline;
             std::optional<ui64> AgentInstanceId;
             bool SupportsIdRangeExpiry = false;
             ui64 HotWriteCreditBytes = 0;

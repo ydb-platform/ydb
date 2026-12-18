@@ -522,7 +522,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             bool sentUpload = false;
             auto unversionedUpload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
                 auto& record = ev->Get()->Record;
-                UNIT_ASSERT(record.GetRejectIfColumnBuildInProgress());
+                UNIT_ASSERT(record.GetRequireNoActiveColumnBuild());
                 record.ClearSchemaVersion();
                 sentUpload = true;
             });

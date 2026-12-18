@@ -305,7 +305,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         auto ev = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
         ev->Record.SetTableId(KeyDesc->TableId.PathId.LocalPathId);
         ev->Record.SetSchemaVersion(KeyDesc->TableId.SchemaVersion);
-        ev->Record.SetRejectIfColumnBuildInProgress(true);
+        ev->Record.SetRequireNoActiveColumnBuild(true);
         ev->Record.SetCancelDeadlineMs(Deadline.MilliSeconds());
         if (Request != nullptr && Request->GetInternalToken() != nullptr) {
             ev->Record.SetUserSID(Request->GetInternalToken()->GetUserSID());

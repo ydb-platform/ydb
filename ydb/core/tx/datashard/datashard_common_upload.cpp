@@ -76,7 +76,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         return true;
     }
 
-    if (record.GetRejectIfColumnBuildInProgress()) {
+    if (record.GetRequireNoActiveColumnBuild()) {
         for (const auto& [_, column] : tableInfo.Columns) {
             if (column.IsBuildInProgress) {
                 SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,

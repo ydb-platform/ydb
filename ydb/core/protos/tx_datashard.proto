@@ -1169,7 +1169,8 @@ message TEvUploadRowsRequest {
     optional bool UpsertIfExists = 8 [ default = false ];
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
-    optional bool RejectIfColumnBuildInProgress = 17;
+    // Reject the upload while any column of the target table is being built.
+    optional bool RequireNoActiveColumnBuild = 17;
     optional bool DisableChangeCollection = 11 [ default = false ];
 }
 

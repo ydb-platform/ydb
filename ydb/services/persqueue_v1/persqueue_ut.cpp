@@ -2521,6 +2521,8 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             batch->set_messages_count(5);
             batch->set_data(codec == 29999 ? TString(1_MB, 'x') : TString("opaque encoded batch"));
             batch->set_uncompressed_size(batch->data().size());
+            batch->mutable_created_at()->set_seconds(1234);
+            batch->mutable_created_at()->set_nanos(567000000);
             batch->add_partition_keys_sample("a");
             batch->add_partition_keys_sample("a");
             batch->add_partition_keys_sample("b");
@@ -2541,6 +2543,66 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         UNIT_ASSERT(sawSmallBatch.load());
         UNIT_ASSERT(sawLargeBatch.load());
         UNIT_ASSERT(sawContinuation.load());
+
+        grpc::ClientContext readContext;
+        readContext.AddMetadata("x-ydb-database", "/Root");
+        readContext.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+        auto readStream = stub->StreamRead(&readContext);
+
+        Ydb::Topic::StreamReadMessage::FromClient readRequest;
+        Ydb::Topic::StreamReadMessage::FromServer readResponse;
+        auto* readInit = readRequest.mutable_init_request();
+        auto* topicSettings = readInit->add_topics_read_settings();
+        topicSettings->set_path(topic);
+        topicSettings->add_partition_ids(0);
+        readInit->mutable_client_codecs()->add_codecs(20001);
+        readInit->mutable_client_codecs()->add_codecs(29999);
+
+        UNIT_ASSERT(readStream->Write(readRequest));
+        UNIT_ASSERT(readStream->Read(&readResponse));
+        UNIT_ASSERT_VALUES_EQUAL_C(readResponse.status(), Ydb::StatusIds::SUCCESS, readResponse.ShortDebugString());
+        UNIT_ASSERT(readResponse.has_init_response());
+
+        UNIT_ASSERT(readStream->Read(&readResponse));
+        UNIT_ASSERT(readResponse.has_start_partition_session_request());
+        const auto partitionSessionId = readResponse.start_partition_session_request().partition_session().partition_session_id();
+        readRequest.Clear();
+        auto* start = readRequest.mutable_start_partition_session_response();
+        start->set_partition_session_id(partitionSessionId);
+        start->set_read_offset(2);
+        UNIT_ASSERT(readStream->Write(readRequest));
+
+        readRequest.Clear();
+        readRequest.mutable_read_request()->set_bytes_size(2_MB);
+        UNIT_ASSERT(readStream->Write(readRequest));
+
+        ui64 received = 0;
+        while (received < 2) {
+            UNIT_ASSERT(readStream->Read(&readResponse));
+            UNIT_ASSERT_VALUES_EQUAL_C(readResponse.status(), Ydb::StatusIds::SUCCESS, readResponse.ShortDebugString());
+            UNIT_ASSERT(readResponse.has_read_response());
+            for (const auto& partitionData : readResponse.read_response().partition_data()) {
+                UNIT_ASSERT_VALUES_EQUAL(partitionData.partition_session_id(), partitionSessionId);
+                for (const auto& batch : partitionData.batches()) {
+                    UNIT_ASSERT_VALUES_EQUAL(batch.message_data_size(), 0);
+                    for (const auto& encodedBatch : batch.encoded_batch()) {
+                        UNIT_ASSERT(received < 2);
+                        UNIT_ASSERT_VALUES_EQUAL(batch.codec(), received == 0 ? 20001 : 29999);
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.messages_count(), 5);
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.offsets().start(), received * 5);
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.offsets().end(), (received + 1) * 5);
+                        UNIT_ASSERT(encodedBatch.has_created_at());
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.created_at().seconds(), 1234);
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.created_at().nanos(), 567000000);
+                        const TString expectedPayload = received == 0 ? TString("opaque encoded batch") : TString(1_MB, 'x');
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.data(), expectedPayload);
+                        UNIT_ASSERT_VALUES_EQUAL(encodedBatch.uncompressed_size(), expectedPayload.size());
+                        ++received;
+                    }
+                }
+            }
+        }
+        readContext.TryCancel();
     }
 
     Y_UNIT_TEST_QUAD(ClientModificationsStreamOffsets, enableClientModifications, topicProtocol) {

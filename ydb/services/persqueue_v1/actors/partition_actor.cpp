@@ -657,13 +657,12 @@ bool FillBatchedData(
             }
         }
 
-        auto* message = currentBatch->add_message_data();
-
-        message->set_seq_no(r.GetSeqNo());
-        message->set_offset(r.GetOffset());
-        message->set_data(proto.GetData());
-        message->set_uncompressed_size(r.GetUncompressedSize());
         if constexpr (Protocol == EProtocol::PQv1) {
+            auto* message = currentBatch->add_message_data();
+            message->set_seq_no(r.GetSeqNo());
+            message->set_offset(r.GetOffset());
+            message->set_data(proto.GetData());
+            message->set_uncompressed_size(r.GetUncompressedSize());
             message->set_create_timestamp_ms(r.GetCreateTimestampMS());
 
             message->set_explicit_hash(r.GetExplicitHash());
@@ -673,12 +672,7 @@ bool FillBatchedData(
                 message->set_codec(NPQ::ToV1Codec((NPersQueueCommon::ECodec)proto.GetCodec()));
             }
         } else {
-            *message->mutable_created_at() =
-                ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(r.GetCreateTimestampMS());
-
-            message->set_message_group_id(GetBatchSourceId(currentBatch));
-            auto* msgMeta = message->mutable_metadata_items();
-            *msgMeta = (proto.GetMessageMeta());
+            AddTopicReadResult(currentBatch, r, proto);
         }
         hasData = true;
     }

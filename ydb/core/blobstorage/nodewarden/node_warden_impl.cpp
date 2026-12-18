@@ -1116,6 +1116,12 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
         {"marker", "NW52"},
         {"record", record});
 
+    // BSC replies directly to NodeWarden. A snapshot from an old pipe can replace newer disk services.
+    const bool comprehensive = record.GetComprehensive();
+    if (comprehensive && ev->Cookie != RegisterNodeCookie) {
+        return;
+    }
+
     if (record.HasAvailDomain() && record.GetAvailDomain() != AvailDomainId) {
         // AvailDomain may arrive unset
         YDB_LOG_DEBUG_FAIL("unexpected AvailDomain from BS_CONTROLLER",
@@ -1135,12 +1141,11 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
         InstanceId.emplace(record.GetInstanceId());
     }
 
-    if (record.GetComprehensive() && !RegisteredAtController) { // this is the response to RegisterNode
+    if (comprehensive && !RegisteredAtController) {
         OnRegisteredAtController();
     }
 
-    if (record.HasServiceSet() || record.GetComprehensive()) {
-        const bool comprehensive = record.GetComprehensive();
+    if (record.HasServiceSet() || comprehensive) {
         IgnoreCache |= comprehensive;
         YDB_LOG_DEBUG_COMP(BS_NODE, "Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate)",
             {"marker", "NW17"},
@@ -1247,7 +1252,7 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
     if (record.HasBridgeSyncNodeRateBytesPerSecond()) {
         SyncRateControllerLimit = record.GetBridgeSyncNodeRateBytesPerSecond();
         UpdateSyncRateQuoter();
-    } else if (record.GetComprehensive() && !record.GetKeepBridgeSyncNodeRate() && SyncRateControllerLimit) {
+    } else if (comprehensive && !record.GetKeepBridgeSyncNodeRate() && SyncRateControllerLimit) {
         // this BSC doesn't support shares and won't ever update the one got from a newer instance
         SyncRateControllerLimit = 0;
         UpdateSyncRateQuoter();

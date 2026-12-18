@@ -57,6 +57,9 @@ namespace NKikimr::NStorage {
 
             TDataCenterChange change{.Next = base, .ActiveDataCenters = std::move(active)};
             change.Changed = ApplyStaticDataCenterStates(&change.Next, *previous, states);
+            const ui64 replicaGroup = ExpectedSchemeBoardReplicaGroup(base, change.Next);
+            Y_ENSURE(replicaGroup <= Max<ui32>(), "SchemeBoard replica group number exhausted");
+            change.Next.SetSchemeBoardReplicaGroup(static_cast<ui32>(replicaGroup));
             return change;
         }
     }

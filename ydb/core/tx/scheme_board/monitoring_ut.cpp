@@ -1,3 +1,4 @@
+#include "backup.h"
 #include "mon_events.h"
 #include "monitoring.h"
 #include "ut_helpers.h"
@@ -7,13 +8,92 @@
 #include <ydb/library/actors/core/mon.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/stream/file.h>
 #include <util/string/printf.h>
+#include <util/system/tempfile.h>
 
 namespace NKikimr {
 namespace NSchemeBoard {
 
 Y_UNIT_TEST_SUITE(TMonitoringTests) {
     static constexpr char HTTPUNAVAILABLE[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: Close\r\n\r\nService Unavailable\r\n";
+
+    Y_UNIT_TEST(BackupRequiresPublishedTenantRoot) {
+        TTestContext runtime;
+        SetupMinimalRuntime(runtime);
+        const TVector<ui64> tablets;
+        const auto domain = TDomainsInfo::TDomain::ConstructDomainWithExplicitTabletIds("Root", 0, 1, 500, tablets, tablets, tablets);
+        runtime.GetAppData().DomainsInfo->AddDomain(domain.Get());
+        const auto info = MakeIntrusive<TStateStorageInfo>(*GetStateStorageInfo(runtime));
+        info->SchemeBoardReplicaGroup = 2;
+        const auto allReplicas = info->SelectAllReplicas();
+        const TVector<TActorId> replicas(allReplicas.begin(), allReplicas.end());
+        UNIT_ASSERT_VALUES_EQUAL(replicas.size(), 3);
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Send(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+
+        const TPathId databaseId(1, 2);
+        const TPathId tenantRootId(42, 1);
+        const TString database = "/Root/Tenant";
+        const TString tablePath = database + "/Table";
+        auto root = GenerateDescribe("/Root", TPathId(1, 1), 1);
+        root.MutablePathDescription()->AddChildren()->SetName("Tenant");
+        auto stub = GenerateDescribe(database, databaseId, 10, databaseId);
+        stub.MutablePathDescription()->MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeExtSubDomain);
+        stub.MutablePathDescription()->MutableDomainDescription()->MutableProcessingParams()->SetSchemeShard(tenantRootId.OwnerId);
+        auto tenant = GenerateDescribe(database, tenantRootId, 1, databaseId);
+        tenant.MutablePathDescription()->MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeSubDomain);
+        tenant.MutablePathDescription()->AddChildren()->SetName("Table");
+        auto table = GenerateDescribe(tablePath, TPathId(tenantRootId.OwnerId, 2), 1, databaseId);
+        for (auto* description : {&root, &stub, &tenant, &table}) {
+            description->SetStatus(NKikimrScheme::StatusSuccess);
+        }
+
+        auto commit = [&](const TActorId& replica, ui64 owner) {
+            runtime.CommitReplica(replica, edge, owner, 1);
+            UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, TDuration::Seconds(10)));
+        };
+        for (const auto& replica : replicas) {
+            runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+            runtime.HandshakeReplica(replica, edge, databaseId.OwnerId, 1);
+            runtime.Send(replica, edge, GenerateUpdate(root, databaseId.OwnerId, 1));
+            runtime.Send(replica, edge, GenerateUpdate(stub, databaseId.OwnerId, 1));
+            commit(replica, databaseId.OwnerId);
+        }
+        runtime.Send(replicas.front(), edge, new TSchemeBoardMonEvents::TEvDescribeRequest(database));
+        const auto raw = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvDescribeResponse>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(raw && raw->Get()->Record.GetJson().Contains(database));
+
+        TTempFile file(MakeTempName());
+        auto backup = [&](bool requireMajority) {
+            const auto actor = runtime.Register(CreateSchemeBoardBackuper(file.Name(), 1, requireMajority, edge));
+            runtime.EnableScheduleForActor(actor, true);
+            const auto result = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvBackupResult>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(result && !result->Get()->Error);
+            return result->Get()->Warning;
+        };
+        auto expectMissingTenant = [&] {
+            for (const bool requireMajority : {false, true}) {
+                const auto warning = backup(requireMajority);
+                UNIT_ASSERT(warning && warning->Contains(database));
+            }
+        };
+        expectMissingTenant();
+
+        for (const auto& replica : replicas) {
+            runtime.HandshakeReplica(replica, edge, tenantRootId.OwnerId, 1);
+            runtime.Send(replica, edge, GenerateUpdate(tenant, tenantRootId.OwnerId, 1));
+            runtime.Send(replica, edge, GenerateUpdate(table, tenantRootId.OwnerId, 1));
+        }
+        expectMissingTenant();
+        commit(replicas[0], tenantRootId.OwnerId);
+        commit(replicas[1], tenantRootId.OwnerId);
+        UNIT_ASSERT(!backup(true));
+        UNIT_ASSERT_STRING_CONTAINS(TFileInput(file.Name()).ReadAll(), tablePath);
+        commit(replicas[2], tenantRootId.OwnerId);
+        UNIT_ASSERT(!backup(false));
+        UNIT_ASSERT_STRING_CONTAINS(TFileInput(file.Name()).ReadAll(), tablePath);
+    }
 
     struct TMockMonRequest: public NMonitoring::IMonHttpRequest {
         explicit TMockMonRequest(const TString& pathInfo = {}, const TCgiParameters& params = {})

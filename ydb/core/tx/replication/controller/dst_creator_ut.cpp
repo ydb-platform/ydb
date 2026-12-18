@@ -12,8 +12,10 @@
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -1572,6 +1574,42 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     Y_UNIT_TEST(RecoverAttachmentWithDestinationSchemaDrift) {
         RecoverAttachment(EAttachmentSchemaChange::Destination);
+    }
+
+    Y_UNIT_TEST_TWIN(TransferDestinationNotifications, StrongDelete) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        env.CreateTable("/Root", *MakeTableDescription(PlainTable("Dst")));
+        NActors::TTestActorRuntime& runtime = env.GetRuntime();
+        TActorId creator = runtime.Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Kind = TReplication::ETargetKind::Transfer,
+            .SrcPath = "/Root/Topic",
+            .DstPath = "/Root/Dst",
+        }));
+        NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, [creator](const auto& ev) {
+            return ev->Recipient == creator;
+        });
+        runtime.WaitFor("destination update", [&] { return !updates.empty(); }, TDuration::Seconds(10));
+        runtime.Send(creator, updates.front()->Sender, new TSchemeBoardEvents::TEvNotifyDelete("/Root/Dst", StrongDelete));
+        if (!StrongDelete) {
+            updates.Stop().Unblock();
+        }
+
+        TEvPrivate::TEvCreateDstResult::TPtr result =
+            runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender(), TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        if (StrongDelete) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusPathDoesNotExist);
+        } else {
+            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, env.GetPathId("/Root/Dst"));
+        }
     }
 
     Y_UNIT_TEST(MissingAttachmentTable) {

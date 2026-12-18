@@ -195,6 +195,13 @@ namespace NKikimr::NStorage {
         return {};
     }
 
+    ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed) {
+        if (ClassifyDataCenterTransition(current, proposed) != EDataCenterTransition::Unchanged) {
+            return Max<ui64>(1, current.GetSchemeBoardReplicaGroup()) + 1;
+        }
+        return current.GetSchemeBoardReplicaGroup();
+    }
+
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
@@ -233,6 +240,9 @@ namespace NKikimr::NStorage {
                     || !MessageDifferencer::Equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
                 return "Cannot replace State Storage rings during data center failover";
             }
+        }
+        if (proposed.GetSchemeBoardReplicaGroup() != ExpectedSchemeBoardReplicaGroup(current, proposed)) {
+            return "Incorrect SchemeBoard replica group for the data center quorum transition";
         }
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
@@ -580,6 +590,9 @@ namespace NKikimr::NStorage {
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (config.HasCompressedStorageYaml()) {
             return UnsupportedStorageYaml;
+        }
+        if (config.GetSchemeBoardReplicaGroup() == 1) {
+            return "The original SchemeBoard replica group must use the default identifier";
         }
         if (config.HasDataCenterStates()) {
             std::expected<TDataCenterStates, TString> states = ParseDataCenterStates(config.GetDataCenterStates());

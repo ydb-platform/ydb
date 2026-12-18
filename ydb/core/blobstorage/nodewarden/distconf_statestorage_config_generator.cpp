@@ -13,12 +13,14 @@
 
 namespace NKikimr::NStorage {
     namespace {
-        std::optional<TString> ValidateDataCenterRingGroup(const TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode) {
+        std::optional<TString> ApplyDataCenterRingGroup(TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode,
+                const THashSet<TString>& activeDataCenters) {
             struct TRingCounts {
                 ui32 Total = 0;
                 ui32 Enabled = 0;
             };
             THashMap<TString, TRingCounts> ringsPerDc;
+            TVector<TString> ringDcs;
             ui32 enabled = 0;
             for (const auto& ring : group.Rings) {
                 TString dc;
@@ -33,6 +35,7 @@ namespace NKikimr::NStorage {
                     dc = *location;
                 }
                 TRingCounts& counts = ringsPerDc[dc];
+                ringDcs.emplace_back(std::move(dc));
                 ++counts.Total;
                 if (!ring.IsDisabled) {
                     ++counts.Enabled;
@@ -47,7 +50,7 @@ namespace NKikimr::NStorage {
 
             // Rings are frozen during failover. Either DC may return first, and a quorum in every
             // pair also guarantees a local majority in each equally sized DC.
-            ui32 quorum = group.NToSelect / 2 + 1;
+            ui32 quorum = group.Quorum();
             for (const auto& [dc, counts] : ringsPerDc) {
                 ui32 votes = enabled - counts.Enabled;
                 if (votes < quorum) {
@@ -55,31 +58,82 @@ namespace NKikimr::NStorage {
                         << " outside " << dc << ", need " << quorum << " for quorum";
                 }
             }
+
+            TVector<TStateStorageInfo::TRing> retained;
+            for (size_t idx : xrange(group.Rings.size())) {
+                if (activeDataCenters.contains(ringDcs[idx])) {
+                    TStateStorageInfo::TRing& ring = group.Rings[idx];
+                    if (group.UseRingIndexForNodeSelection && ring.Replicas.size() > 1) {
+                        ring.SelectionIndex = idx;
+                    }
+                    retained.emplace_back(std::move(ring));
+                }
+            }
+            group.Rings = std::move(retained);
+            group.NToSelect = group.Rings.size();
+            group.MinQuorum = activeDataCenters.size() == 2 ? quorum : group.NToSelect / 2 + 1;
             return {};
         }
+
+        struct TDataCenterLayout {
+            THashMap<ui32, TString> DcByNode;
+            THashSet<TString> Active;
+
+            std::optional<TString> Init(const NKikimrBlobStorage::TStorageConfig& config) {
+                for (const auto& node : config.GetAllNodes()) {
+                    const TString& dc = node.GetLocation().GetDataCenter();
+                    DcByNode.emplace(node.GetNodeId(), dc);
+                    Active.insert(dc);
+                }
+                if (Active.size() != 3 || Active.contains(TString())) {
+                    return "DC failover requires exactly three named data centers for static nodes";
+                }
+                for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
+                    if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED && !Active.erase(dc.GetName())) {
+                        return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
+                    }
+                }
+                if (Active.empty()) {
+                    return "DC failover requires one or two active data centers";
+                }
+                return {};
+            }
+
+            std::optional<TString> Apply(TStateStorageInfo& info) const {
+                for (auto& group : info.RingGroups) {
+                    if (std::optional<TString> error = ApplyDataCenterRingGroup(group, DcByNode, Active)) {
+                        return error;
+                    }
+                }
+                return {};
+            }
+        };
+    }
+
+    std::optional<TString> ApplyDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config,
+            std::initializer_list<TIntrusivePtr<TStateStorageInfo>> infos) {
+        if (!HasExcludedDataCenters(config)) {
+            return {};
+        }
+        TDataCenterLayout layout;
+        if (std::optional<TString> error = layout.Init(config)) {
+            return error;
+        }
+        for (const auto& info : infos) {
+            if (std::optional<TString> error = layout.Apply(*info)) {
+                return error;
+            }
+        }
+        return {};
     }
 
     std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
         if (!HasExcludedDataCenters(config)) {
             return {};
         }
-        THashMap<ui32, TString> dcByNode;
-        THashSet<TString> activeDataCenters;
-        for (const auto& node : config.GetAllNodes()) {
-            const TString& dc = node.GetLocation().GetDataCenter();
-            dcByNode.emplace(node.GetNodeId(), dc);
-            activeDataCenters.insert(dc);
-        }
-        if (activeDataCenters.size() != 3 || activeDataCenters.contains(TString())) {
-            return "DC failover requires exactly three named data centers for static nodes";
-        }
-        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
-            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED && !activeDataCenters.erase(dc.GetName())) {
-                return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
-            }
-        }
-        if (activeDataCenters.empty()) {
-            return "DC failover requires one or two active data centers";
+        TDataCenterLayout layout;
+        if (std::optional<TString> error = layout.Init(config)) {
+            return error;
         }
         for (const auto& [name, ss] : {std::pair{"StateStorage", &config.GetStateStorageConfig()},
                                       std::pair{"StateStorageBoard", &config.GetStateStorageBoardConfig()},
@@ -87,11 +141,8 @@ namespace NKikimr::NStorage {
             if (TString error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
                 return error;
             }
-            TIntrusivePtr<TStateStorageInfo> info = BuildStateStorageInfo(*ss);
-            for (const auto& group : info->RingGroups) {
-                if (std::optional<TString> error = ValidateDataCenterRingGroup(group, dcByNode)) {
-                    return TStringBuilder() << name << ": " << *error;
-                }
+            if (std::optional<TString> error = layout.Apply(*BuildStateStorageInfo(*ss))) {
+                return TStringBuilder() << name << ": " << *error;
             }
         }
         return {};

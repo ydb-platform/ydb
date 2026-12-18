@@ -1,6 +1,7 @@
 #include "node_warden.h"
 #include "node_warden_impl.h"
 #include "distconf.h"
+#include "distconf_statestorage_config_generator.h"
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/blobstorage/incrhuge/incrhuge_keeper.h>
@@ -343,7 +344,19 @@ void TNodeWarden::ApplyStateStorageConfig() {
 
     FETCH_CONFIG(stateStorage, StateStorage)
     FETCH_CONFIG(board, StateStorageBoard)
-    FETCH_CONFIG(schemeBoard, SchemeBoard)
+    Y_ABORT_UNLESS(StorageConfig->HasSchemeBoardConfig());
+    ui32 replicaGroup = StorageConfig->GetSchemeBoardReplicaGroup();
+    TIntrusivePtr<TStateStorageInfo> schemeBoardInfo = BuildSchemeBoardInfoForReplicaGroup(StorageConfig->GetSchemeBoardConfig(), replicaGroup);
+    if (replicaGroup && !StorageConfig->HasClusterState()) {
+        // Outside Bridge, generation zero and the DC transition number fence requests sent using the previous ring set.
+        stateStorageInfo->ClusterStateGeneration = 0;
+        stateStorageInfo->ClusterStateGuid = replicaGroup;
+    }
+
+    if (auto error = ApplyDataCenterStateStorage(*StorageConfig, {stateStorageInfo, boardInfo, schemeBoardInfo})) {
+        YDB_LOG_ERROR("Invalid State Storage data center layout", {"error", *error});
+        return;
+    }
 
     // Previously committed SUSPENDED configurations can still describe these rings as SYNCHRONIZED.
     // Apply the current pile state to the runtime infos without changing the persisted config or its fingerprint.

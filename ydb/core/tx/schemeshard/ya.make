@@ -286,8 +286,6 @@ SRCS(
     schemeshard_cdc_stream_scan.cpp
     schemeshard_continuous_backup_cleaner.cpp
     schemeshard_incremental_restore_scan.cpp
-    schemeshard_describe_scheme_result.cpp
-    schemeshard_describe_scheme_result.h
     schemeshard_domain_links.cpp
     schemeshard_domain_links.h
     schemeshard_effective_acl.cpp
@@ -422,6 +420,7 @@ PEERDIR(
     ydb/core/tx
     ydb/core/tx/datashard
     ydb/core/tx/schemeshard/common
+    ydb/core/tx/schemeshard/describe_result
     ydb/core/tx/schemeshard/generated
     ydb/core/tx/schemeshard/index
     ydb/core/tx/schemeshard/olap

@@ -4250,6 +4250,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     UpdateLagCounters(ctx);
     SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
     UpdateChangeExchangeLag(ctx.Now());
+    CheckChangesQueueNoOverflow();
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
 

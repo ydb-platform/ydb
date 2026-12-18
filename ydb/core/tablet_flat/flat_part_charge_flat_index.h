@@ -257,6 +257,9 @@ namespace NTable {
                     auto currentLastRowId = currentExt ? (currentExt->GetRowId() - 1) : Max<TRowId>();
 
                     auto location = Part->GetPageLocation(current->GetPageId(), {});
+                    if (current != first && SpeculativeLimitExceeded(bytes + location.Size, bytesLimit)) {
+                        break;
+                    }
                     auto page = Env->TryGetPage(Part, location, {});
                     if (bytesLimit) {
                         bytes += location.Size;
@@ -310,7 +313,7 @@ namespace NTable {
                         }
                         if (Groups) {
                             for (auto& g : Groups) {
-                                if (GroupLimitExceeded(bytes, bytesLimit)) {
+                                if (SpeculativeLimitExceeded(bytes, bytesLimit)) {
                                     break;
                                 }
                                 ready &= DoPrechargeGroup(g, prechargeCurrentFirstRowId, prechargeCurrentLastRowId, bytes, bytesLimit);
@@ -366,6 +369,9 @@ namespace NTable {
                     auto currentLastRowId = current->GetRowId();
 
                     auto location = Part->GetPageLocation(current->GetPageId(), {});
+                    if (current != first && SpeculativeLimitExceeded(bytes + location.Size, bytesLimit)) {
+                        break;
+                    }
                     auto page = Env->TryGetPage(Part, location, {});
                     if (bytesLimit) {
                         bytes += location.Size;
@@ -421,7 +427,7 @@ namespace NTable {
                         }
                         if (Groups) {
                             for (auto& g : Groups) {
-                                if (GroupLimitExceeded(bytes, bytesLimit)) {
+                                if (SpeculativeLimitExceeded(bytes, bytesLimit)) {
                                     break;
                                 }
                                 ready &= DoPrechargeGroupReverse(g, prechargeCurrentFirstRowId, prechargeCurrentLastRowId, bytes, bytesLimit);
@@ -572,7 +578,7 @@ namespace NTable {
     private:
         bool PrechargeGroupPage(const TGroupState& group, ui64& bytes, ui64 bytesLimit) const {
             auto loc = Part->GetPageLocation(group.Index->GetPageId(), group.GroupId);
-            if (GroupLimitExceeded(bytes + loc.Size, bytesLimit)) {
+            if (SpeculativeLimitExceeded(bytes + loc.Size, bytesLimit)) {
                 return true; // Leave oversized secondary pages to the iterator.
             }
             if (bytesLimit) {
@@ -681,7 +687,7 @@ namespace NTable {
 
     private:
         // Ordinary precharge must check all groups for the current main page before reporting Ready.
-        bool GroupLimitExceeded(ui64 bytes, ui64 limit) const {
+        bool SpeculativeLimitExceeded(ui64 bytes, ui64 limit) const {
             return FirstSliceOnly && LimitExceeded(bytes, limit);
         }
 

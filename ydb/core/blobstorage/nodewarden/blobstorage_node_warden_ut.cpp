@@ -5057,6 +5057,74 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             "Static group proxy should be created on-demand after a request on static node");
     }
 
+    void CheckGroupResolverClockStep(bool disconnectRetry) {
+        const ui32 nodeCount = disconnectRetry ? 3 : 4;
+        TTestActorSystem runtime(nodeCount);
+        runtime.Start();
+
+        std::set<TActorId> wardenEdges;
+        auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
+        for (ui32 nodeId = 1; nodeId <= nodeCount; ++nodeId) {
+            const auto edge = runtime.AllocateEdgeActor(nodeId);
+            runtime.RegisterService(MakeBlobStorageNodeWardenID(nodeId), edge);
+            wardenEdges.insert(edge);
+            nodes->emplace_back().NodeId = nodeId;
+        }
+        const auto nameservice = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(GetNameserviceActorId(), nameservice);
+
+        NStorage::TNodeWarden warden(MakeIntrusive<TNodeWardenConfig>());
+        const ui32 groupId = TGroupID(EGroupConfigurationType::Dynamic, 1, 100).GetRaw();
+        const auto resolverId = runtime.Register(warden.CreateGroupResolverActor(groupId), 1);
+        const auto request = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvListNodes>(nameservice, false);
+        UNIT_ASSERT_VALUES_EQUAL(request->Sender, resolverId);
+        runtime.SetWallClockOffset(TDuration::Hours(2));
+        runtime.Send(new IEventHandle(resolverId, nameservice, new TEvInterconnect::TEvNodesInfo(nodes)), 1);
+
+        auto waitQuery = [&]() -> ui32 {
+            auto query = runtime.WaitForEdgeActorEvent(wardenEdges);
+            UNIT_ASSERT_VALUES_EQUAL(query->GetTypeRewrite(), TEvNodeWardenQueryGroupInfo::EventType);
+            UNIT_ASSERT_VALUES_EQUAL(query->Get<TEvNodeWardenQueryGroupInfo>()->Record.GetGroupId(), groupId);
+            return query->Cookie;
+        };
+        std::set<ui32> initialQueries;
+        for (ui32 i = 0; i < 3; ++i) {
+            initialQueries.insert(waitQuery());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(initialQueries.size(), 3);
+
+        constexpr ui32 retriedNode = 2;
+        if (disconnectRetry) {
+            runtime.Send(new IEventHandle(resolverId, nameservice,
+                new TEvInterconnect::TEvNodeDisconnected(retriedNode)), 1);
+            runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+        }
+
+        const TDuration timeout = disconnectRetry ? TDuration::Seconds(1) : TDuration::Seconds(3);
+        const TInstant start = runtime.GetClock();
+        runtime.SetWallClockOffset(TDuration::Hours(1));
+        const ui32 nextNode = waitQuery();
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), start + timeout);
+        if (disconnectRetry) {
+            UNIT_ASSERT_VALUES_EQUAL(nextNode, retriedNode);
+        } else {
+            UNIT_ASSERT(!initialQueries.contains(nextNode));
+            // The fourth node's timeout was armed with the clocks apart. Let it start a new round.
+            runtime.SetWallClockOffset(TDuration::Hours(3));
+            waitQuery();
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), start + timeout + timeout);
+        }
+        runtime.Stop();
+    }
+
+    Y_UNIT_TEST(GroupResolverQueryTimeoutSurvivesWallClockStepBack) {
+        CheckGroupResolverClockStep(false);
+    }
+
+    Y_UNIT_TEST(GroupResolverNodeRetrySurvivesWallClockStepBack) {
+        CheckGroupResolverClockStep(true);
+    }
+
     Y_UNIT_TEST(TestUnknownStaticGroupPendingRequestsForwardedAfterConfig) {
         TStaticGroupProxyTestSetup setup(100, true);
         setup.Bootstrap();

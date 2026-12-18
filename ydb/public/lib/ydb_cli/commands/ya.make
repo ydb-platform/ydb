@@ -40,6 +40,7 @@ SRCS(
     ydb_service_table.cpp
     ydb_sql.cpp
     ydb_storage_config.cpp
+    ydb_tablet.cpp
     ydb_tools_infer.cpp
     ydb_tools.cpp
     ydb_workload.cpp
@@ -63,6 +64,7 @@ PEERDIR(
     ydb/library/workload
     ydb/library/yaml_config/public
     ydb/library/yverify_stream
+    ydb/public/lib/json_value
     ydb/public/lib/stat_visualization
     ydb/public/lib/ydb_cli/commands/command_base
     ydb/public/lib/ydb_cli/commands/interactive

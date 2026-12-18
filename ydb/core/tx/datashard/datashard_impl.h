@@ -2129,7 +2129,10 @@ public:
             entry->Building = false;
             entry->BuildReadPin.reset();
             const ui64 desired = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetDemand(entry->MemoryOwner) : 0;
-            entry->RetryMemoryBytes = Max(entry->RetryMemoryBytes, desired > Max<ui64>() / 2 ? Max<ui64>() : desired * 2);
+            const ui64 limit = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetLimit() : 0;
+            const ui64 retryLimit = limit ? limit : THnswCacheMemoryTracker::InitialBuildMemoryBytes;
+            const ui64 nextDemand = desired > retryLimit / 2 ? retryLimit : desired * 2;
+            entry->RetryMemoryBytes = Min(Max(entry->RetryMemoryBytes, nextDemand), retryLimit);
             if (HnswCacheMemoryTracker && !keepDemand) {
                 HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner);
             }
@@ -2189,6 +2192,7 @@ public:
     }
 
     void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
+    void Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&);
 
     void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
@@ -3390,7 +3394,7 @@ private:
         TActorId BuildActor;
         std::shared_ptr<std::atomic<bool>> CancelBuild;
         bool OpenTransactionsTracked = false;
-        ui64 RetryMemoryBytes = 4 * 1024 * 1024;
+        ui64 RetryMemoryBytes = THnswCacheMemoryTracker::InitialBuildMemoryBytes;
         ui64 EvictedMemoryBytes = 0;
         ui32 InitialBuildAttemptsLeft = 0;
         ui64 CoordinatedBuildId = 0;
@@ -3443,6 +3447,7 @@ private:
     }
 
     bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    static bool CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key);
     void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
     THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) {
@@ -3984,6 +3989,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -4064,6 +4070,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
@@ -4192,6 +4199,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:

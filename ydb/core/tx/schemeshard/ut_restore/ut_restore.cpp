@@ -6060,6 +6060,148 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST_QUAD(ImportWithDefaultKeyBloomFilter, IntoReplica, WithPrefix) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+
+        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto* profiles = request->Record.MutableConfig()->MutableTableProfilesConfig();
+        auto* policy = profiles->AddExecutionPolicies();
+        policy->SetName("with_key_bloom_filter");
+        policy->SetEnableFilterByKey(true);
+        auto* profile = profiles->AddTableProfiles();
+        profile->SetName("default");
+        profile->SetExecutionPolicy(policy->GetName());
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(request));
+
+        if (IntoReplica) {
+            CreateReplicaPlaceholder(runtime, env, 10);
+        }
+        TStringBuilder scheme;
+        scheme << Utf8KeyValueScheme() << R"(primary_key: "value")";
+        if (WithPrefix) {
+            scheme << R"(
+                indexes { name: "idx_bloom_1" index_columns: "key" local_bloom_filter_index { false_positive_probability: 0.05 } }
+            )";
+        }
+        const auto backup = GenerateTestData(scheme, {{"a", 1}});
+        Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
+
+        const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        Ydb::Table::DescribeTableResult publicDesc;
+        const auto& table = desc.GetPathDescription().GetTable();
+        FillKeyBloomFilter(publicDesc, table);
+        UNIT_ASSERT_C(publicDesc.key_bloom_filter() == Ydb::FeatureFlag::ENABLED, publicDesc.ShortDebugString());
+
+        const auto& prefixes = table.GetPartitionConfig().GetByKeyFilterPrefixes();
+        UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), WithPrefix ? 1 : 0);
+        if (WithPrefix) {
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetFalsePositiveProbability(), 0.05);
+        }
+    }
+
+    TString BloomImportRequest(bool autoMode) {
+        return Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%%d"
+              scheme: HTTP
+              index_population_mode: %s
+              items { source_prefix: "a" destination_path: "/MyRoot/Table" }
+            }
+        )", autoMode ? "INDEX_POPULATION_MODE_AUTO" : "INDEX_POPULATION_MODE_IMPORT");
+    }
+
+    Y_UNIT_TEST_QUAD(ShouldRestoreLocalBloomFilterPrefix, Auto, EnableDataShardDirectPartImport) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
+
+        const auto backup = GenerateTestData(TStringBuilder() << Utf8KeyValueScheme() << R"(
+            key_bloom_filter: DISABLED
+            indexes { name: "idx_bloom_1" index_columns: "key" local_bloom_filter_index { false_positive_probability: 0.05 } }
+        )", {{"a", 1}});
+        // AUTO discovers implementation tables from the schema when the backup has no index metadata.
+        Run(runtime, env, ConvertTestData({{"/a", backup}}), BloomImportRequest(Auto));
+
+        const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& table = desc.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+        const auto& config = table.GetPartitionConfig();
+        UNIT_ASSERT(config.HasEnableFilterByKey() && !config.GetEnableFilterByKey());
+        UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.05);
+        NKqp::CompareYson(backup.Data[0].YsonStr, ReadTable(runtime,
+            desc.GetPathDescription().GetTablePartitions(0).GetDatashardId(), "Table", {"key"}, {"key", "value"}));
+    }
+
+    Y_UNIT_TEST_TWIN(ImportLegacyBloomIndexes, IntoReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        if (IntoReplica) {
+            CreateReplicaPlaceholder(runtime, env, 10);
+        }
+        const auto backup = GenerateTestData(TStringBuilder() << Utf8KeyValueScheme() << R"(
+            indexes { name: "idx_bloom_0" index_columns: "key" local_bloom_filter_index { false_positive_probability: 0.01 } }
+            indexes { name: "idx_bloom_1" index_columns: "key" local_bloom_filter_index { false_positive_probability: 0.05 } }
+        )", {{"a", 1}});
+        Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
+        const auto dst = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& table = dst.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetPartitionConfig().ByKeyFilterPrefixesSize(), 0);
+        if (IntoReplica) {
+            UNIT_ASSERT_VALUES_EQUAL(table.GetReplicationConfig().GetImportState(), TTableReplicationConfig::IMPORTED);
+        }
+        NKqp::CompareYson(backup.Data[0].YsonStr, ReadTable(runtime,
+            dst.GetPathDescription().GetTablePartitions(0).GetDatashardId(), "Table", {"key"}, {"key", "value"}));
+    }
+
+    Y_UNIT_TEST_QUAD(RejectIncompatibleLegacyBloomBeforePersist, Auto, MissingName) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        runtime.GetAppData().FeatureFlags.SetEnableDataColumnForIndexTable(false);
+        CreateReplicaPlaceholder(runtime, env, 10, "Table", Auto);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+
+        TStringBuilder scheme;
+        scheme << Utf8KeyValueScheme() << (MissingName
+            ? R"(indexes { index_columns: "key" local_bloom_filter_index {} })"
+            : R"(indexes { name: "legacy" index_columns: "key" data_columns: "value" local_bloom_filter_index {} })");
+        THashMap<TString, TTestDataWithScheme> backup;
+        if (Auto) {
+            // AUTO will convert indexes on restart once the impl table is a persisted child.
+            scheme << R"( indexes { name: "by_value" index_columns: "value" global_index {} })";
+            backup.emplace("/a/by_value/indexImplTable", GenerateTestData(R"(
+                columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
+                columns { name: "key" type { optional_type { item { type_id: UTF8 } } } }
+                primary_key: ["value", "key"]
+            )"));
+        }
+        backup.emplace("/a", GenerateTestData(scheme));
+        const auto id = Run(runtime, env, ConvertTestData(backup), BloomImportRequest(Auto), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED),
+            MissingName ? "Index must have a name" : "Data column feature is not supported");
+
+        const auto stored = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "ImportItems",
+            {"ImportId", "Index"}, {"Scheme"});
+        const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+        UNIT_ASSERT(!rows.GetList(0).GetStruct(0).HasOptional());
+        const auto dst = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathId(), placeholder);
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::WAITING_IMPORT);
+    }
+
     Y_UNIT_TEST_FLAG(ShouldRestorePerAzReadReplicas, EnableDataShardDirectPartImport) {
         NKikimrHive::TFollowerGroup group;
         group.SetFollowerCount(1);

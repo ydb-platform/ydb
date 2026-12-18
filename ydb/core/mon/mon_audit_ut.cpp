@@ -205,8 +205,10 @@ Y_UNIT_TEST_SUITE(MonitoringAudit) {
 
         TStringStream responseStream;
         const auto status = env.GetHttpClient().DoRequest(
-            "POST", "/audit-no-auth/tablets/db?Key=private-query",
-            "After=private-next&Before=private-prev&KeyPart=private-part&At=private-cell", &responseStream);
+            "POST", "/audit-no-auth/tablets/db?TabletID=42&TableID=1&Key=private-query",
+            "After=private-next&Before=private-prev&KeyPart=private-part&At=private-cell"
+            "&Tablet%49D=0x2a&TabletID=99&TableID=%31&FollowerID=2&RestartTabletID=private-bad", &responseStream,
+            {{"Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"}});
         UNIT_ASSERT_VALUES_EQUAL(status, HTTP_OK);
 
         for (const TString& reason : {TString("reason=Execute"), TString("reason=200 Ok")}) {
@@ -214,6 +216,8 @@ Y_UNIT_TEST_SUITE(MonitoringAudit) {
             UNIT_ASSERT_STRING_CONTAINS(line, "operation=HTTP REQUEST");
             UNIT_ASSERT_STRING_CONTAINS(line, "method=POST");
             UNIT_ASSERT_STRING_CONTAINS(line, "url=/audit-no-auth/tablets/db");
+            UNIT_ASSERT_STRING_CONTAINS(line, "params=TabletID=42&TableID=1");
+            UNIT_ASSERT_STRING_CONTAINS(line, "body=TabletID=42&TableID=1&FollowerID=2");
             UNIT_ASSERT(line.find("private-") == std::string::npos);
         }
     }

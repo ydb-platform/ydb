@@ -991,6 +991,8 @@ NYdb::TDriverConfig CreateDriverConfig(const TGrpcSslSettings& grpcSettings, con
     if (endpoint.EnableSsl.Defined() && endpoint.EnableSsl.GetRef()) {
         if (grpcSettings.PathToGrpcCaFile) {
             config.UseSecureConnection(env.ReadFromFile(grpcSettings.PathToGrpcCaFile, "CA certificates").c_str());
+        } else {
+            config.UseSecureConnection();
         }
         if (grpcSettings.PathToGrpcCertFile && grpcSettings.PathToGrpcPrivateKeyFile) {
             auto certificate = env.ReadFromFile(grpcSettings.PathToGrpcCertFile, "Client certificates");

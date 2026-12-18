@@ -94,6 +94,12 @@ namespace NKikimr {
             void AddFreeSlotsForRack(const TString& rack, i32 freeSlots) {
                 FreeSlotsPerRack[rack] += freeSlots;
             }
+
+            void AdjustFreeSlotsOnRack(const TString& rack, i32 delta) {
+                if (const auto it = FreeSlotsPerRack.find(rack); it != FreeSlotsPerRack.end()) {
+                    it->second += delta;
+                }
+            }
         };
 
         // TGroupMapper is a helper class used to create groups from a set of PDisks with their respective locations

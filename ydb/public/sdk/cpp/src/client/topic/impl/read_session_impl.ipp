@@ -3914,7 +3914,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
                     if constexpr (!UseMigrationProtocol) {
                         if (session->ReaderMetrics) {
-                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), data.data());
+                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), *payload);
                         }
                     }
                 }

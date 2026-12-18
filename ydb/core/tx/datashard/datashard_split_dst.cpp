@@ -949,7 +949,7 @@ void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const 
         }
     } else if (ShouldTransferLockChangeRecords(*ev->Get())) {
         LockChangeRecordsTransfers[srcTabletId].Snapshot = std::move(ev);
-        RequestLockChangeRecords(srcTabletId);
+        TransferLockChangeRecords(srcTabletId);
     } else {
         ApplySplitSnapshot(std::move(ev), ctx);
     }

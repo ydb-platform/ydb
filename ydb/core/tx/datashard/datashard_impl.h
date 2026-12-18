@@ -328,7 +328,6 @@ class TDataShard
     friend class TBuildIndexScanManager;
     friend class TReplicationSourceOffsetsClient;
     friend class TReplicationSourceOffsetsServer;
-    friend class TLockChangeRecordsClient;
     friend class TMultiTxIdManager;
 
     template <class TPageCache>
@@ -415,7 +414,6 @@ class TDataShard
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
             EvIndexBuildUploadChecked,
-            EvLockChangeRecordsPage,
             EvEnd
         };
 
@@ -615,16 +613,6 @@ class TDataShard
             // Source -> SplitKey -> MaxOffset
             // Note that keys are NOT sorted in any way
             THashMap<TString, TVector<TSplitKey>> SourceOffsets;
-        };
-
-        struct TEvLockChangeRecordsPage : public TEventLocal<TEvLockChangeRecordsPage, EvLockChangeRecordsPage> {
-            TEvLockChangeRecordsPage(ui64 srcTabletId, NKikimrTxDataShard::TLockChangeRecordsPage&& page)
-                : SrcTabletId(srcTabletId)
-                , Page(std::move(page))
-            { }
-
-            const ui64 SrcTabletId;
-            const NKikimrTxDataShard::TLockChangeRecordsPage Page;
         };
 
         struct TEvMediatorRestoreBackup : public TEventLocal<TEvMediatorRestoreBackup, EvMediatorRestoreBackup> {};
@@ -1555,8 +1543,8 @@ class TDataShard
     bool ShouldTransferLockChangeRecords(const TEvDataShard::TEvSplitTransferSnapshot& snapshot) const;
     bool IsLockChangeRecordsTransferRunning(ui64 srcTabletId) const;
     bool IsLockChangeRecordsTransferFinished(ui64 srcTabletId) const;
-    void RequestLockChangeRecords(ui64 srcTabletId);
-    void Handle(TEvPrivate::TEvLockChangeRecordsPage::TPtr& ev, const TActorContext& ctx);
+    void TransferLockChangeRecords(ui64 srcTabletId);
+    async<NKikimrTxDataShard::TLockChangeRecordsPage> RequestLockChangeRecordsPage(ui64 srcTabletId);
     void SaveLockChangeRecords(
         NIceDb::TNiceDb& db,
         const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TLockChangeRecord>& records);
@@ -4065,7 +4053,6 @@ protected:
             HFunc(TEvDataShard::TEvSplit, Handle);
             HFunc(TEvDataShard::TEvSplitTransferSnapshot, Handle);
             HFunc(TEvPrivate::TEvReplicationSourceOffsets, Handle);
-            HFunc(TEvPrivate::TEvLockChangeRecordsPage, Handle);
             HFunc(TEvDataShard::TEvSplitTransferSnapshotAck, Handle);
             HFunc(TEvDataShard::TEvSplitPartitioningChanged, Handle);
             HFunc(TEvDataShard::TEvGetTableStats, Handle);
@@ -4155,6 +4142,7 @@ protected:
             HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             fFunc(TEvDataShard::EvGetReplicationSourceOffsets, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvDataShard::TEvGetLockChangeRecords, Handle);
+            IgnoreFunc(TEvDataShard::TEvLockChangeRecords);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsAck, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsCancel, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);

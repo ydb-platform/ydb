@@ -1120,10 +1120,9 @@ message TLockChangeRecordsPage {
 }
 
 message TEvGetLockChangeRecords {
-    optional uint64 ReadId = 1;
-    optional uint64 DstTabletId = 2;
-    optional TLockChangeRecordsCursor Cursor = 3;
-    optional uint64 MaxBytes = 4;
+    optional uint64 DstTabletId = 1;
+    optional TLockChangeRecordsCursor Cursor = 2;
+    optional uint64 MaxBytes = 3;
 }
 
 message TEvLockChangeRecords {
@@ -1132,9 +1131,8 @@ message TEvLockChangeRecords {
         WRONG_SHARD_STATE = 1;
     }
 
-    optional uint64 ReadId = 1;
-    optional EStatus Status = 2;
-    optional TLockChangeRecordsPage Page = 3;
+    optional EStatus Status = 1;
+    optional TLockChangeRecordsPage Page = 2;
 }
 
 message TEvSplitTransferSnapshotAck {

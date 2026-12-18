@@ -1733,13 +1733,13 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         });
         SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         const auto splitSender = runtime.AllocateEdgeActor();
-        THashMap<TActorId, ui64> clientToDstTabletId;
+        THashMap<TActorId, ui64> dstActorToTabletId;
         THashMap<ui64, TSet<ui32>> dstTabletIdToKeys;
         ui64 restarted = 0;
         bool resumed = false;
         auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
             auto& request = ev->Get()->Record;
-            clientToDstTabletId[ev->Sender] = request.GetDstTabletId();
+            dstActorToTabletId[ev->Sender] = request.GetDstTabletId();
             request.SetMaxBytes(1);
             if (Reboot && !restarted && request.GetCursor().GetRecordIndex() == 1) {
                 restarted = request.GetDstTabletId();
@@ -1750,8 +1750,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             }
         });
         auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
-            const auto dstTabletId = clientToDstTabletId.find(ev->Recipient);
-            UNIT_ASSERT(dstTabletId != clientToDstTabletId.end());
+            const auto dstTabletId = dstActorToTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != dstActorToTabletId.end());
             for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
                 dstTabletIdToKeys[dstTabletId->second].insert(ReadLockChangeRecordKey(record.GetBody()));
             }
@@ -1818,14 +1818,14 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         });
         SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         const auto splitSender = runtime.AllocateEdgeActor();
-        THashMap<TActorId, ui64> clientToDstTabletId;
+        THashMap<TActorId, ui64> dstActorToTabletId;
         THashMap<ui64, TSet<ui32>> dstTabletIdToKeys;
         auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
-            clientToDstTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
+            dstActorToTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
         });
         auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
-            const auto dstTabletId = clientToDstTabletId.find(ev->Recipient);
-            UNIT_ASSERT(dstTabletId != clientToDstTabletId.end());
+            const auto dstTabletId = dstActorToTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != dstActorToTabletId.end());
             for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
                 dstTabletIdToKeys[dstTabletId->second].insert(ReadLockChangeRecordKey(record.GetBody()));
             }
@@ -1871,14 +1871,14 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         ApplyCompositeKeyChange(server, shard, tableId, 2, 123, 6, 1, 33);
         SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         const auto splitSender = runtime.AllocateEdgeActor();
-        THashMap<TActorId, ui64> clientToDstTabletId;
+        THashMap<TActorId, ui64> dstActorToTabletId;
         THashMap<ui64, TVector<TString>> dstTabletIdToKeys;
         auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
-            clientToDstTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
+            dstActorToTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
         });
         auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
-            const auto dstTabletId = clientToDstTabletId.find(ev->Recipient);
-            UNIT_ASSERT(dstTabletId != clientToDstTabletId.end());
+            const auto dstTabletId = dstActorToTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != dstActorToTabletId.end());
             for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
                 dstTabletIdToKeys[dstTabletId->second].push_back(ReadCompositeKey(record.GetBody()));
             }

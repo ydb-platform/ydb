@@ -124,7 +124,6 @@ public:
         }
 
         Reply = MakeHolder<TEvDataShard::TEvLockChangeRecords>();
-        Reply->Record.SetReadId(request.GetReadId());
         Reply->Record.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::OK);
         *Reply->Record.MutablePage() = BuildLockChangeRecordsPage(std::move(*selected));
         YDB_LOG_DEBUG_CTX(ctx, "Sending lock change records to dstTablet",
@@ -239,7 +238,6 @@ bool TDataShard::IsSendingSplitSnapshotTo(ui64 dstTabletId) const {
 
 void TDataShard::ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx) {
     auto reply = MakeHolder<TEvDataShard::TEvLockChangeRecords>();
-    reply->Record.SetReadId(ev->Get()->Record.GetReadId());
     reply->Record.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE);
     ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
 }

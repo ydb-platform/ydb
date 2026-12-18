@@ -33,9 +33,9 @@ bool IsWriteTxOpen(
     return self.ShouldKeepStagedIndexChanges(db, table, record.GetWriteTxId());
 }
 
-bool IsKeyInRange(
+ui64 FindRecordDstTabletId(
         const NKikimrTxDataShard::TLockChangeRecord& record,
-        const TSerializedTableRange& range,
+        const NKikimrTxDataShard::TSplitMergeDescription& split,
         const TUserTable& table)
 {
     NKikimrChangeExchange::TDataChange change;
@@ -52,16 +52,23 @@ bool IsKeyInRange(
         primaryKey.push_back(cells.GetCells()[it - tags.begin()]);
     }
 
-    if (ComparePrefixBorders(table.KeyColumnTypes,
-            primaryKey, PrefixModeLeftBorderInclusive,
-            range.From.GetCells(), PrefixModeLeftBorderInclusive) < 0)
-    {
-        return false;
+    for (const auto& dst : split.GetDestinationRanges()) {
+        const TSerializedTableRange range(dst.GetKeyRangeBegin(), dst.GetKeyRangeEnd(), true, false);
+        if (ComparePrefixBorders(table.KeyColumnTypes,
+                primaryKey, PrefixModeLeftBorderInclusive,
+                range.From.GetCells(), PrefixModeLeftBorderInclusive) < 0)
+        {
+            continue;
+        }
+        if (!range.To.GetCells()
+            || ComparePrefixBorders(table.KeyColumnTypes,
+                primaryKey, PrefixModeLeftBorderInclusive,
+                range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0)
+        {
+            return dst.GetTabletID();
+        }
     }
-    return !range.To.GetCells()
-        || ComparePrefixBorders(table.KeyColumnTypes,
-            primaryKey, PrefixModeLeftBorderInclusive,
-            range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0;
+    return 0;
 }
 
 NKikimrTxDataShard::TLockChangeRecordsPage BuildLockChangeRecordsPage(TSelectedLockChangeRecords selected) {
@@ -82,17 +89,12 @@ class TDataShard::TTxReadLockChangeRecordsPage : public NTabletFlatExecutor::TTr
     using TDetails = Schema::LockChangeRecordDetails;
 
     TEvDataShard::TEvGetLockChangeRecords::TPtr Ev;
-    const TSerializedTableRange Range;
     THolder<TEvDataShard::TEvLockChangeRecords> Reply;
 
 public:
-    TTxReadLockChangeRecordsPage(
-            TDataShard* ds,
-            TEvDataShard::TEvGetLockChangeRecords::TPtr& ev,
-            const NKikimrTxDataShard::TKeyRangeToTablet& dst)
+    TTxReadLockChangeRecordsPage(TDataShard* ds, TEvDataShard::TEvGetLockChangeRecords::TPtr& ev)
         : TTransactionBase(ds)
         , Ev(ev)
-        , Range(dst.GetKeyRangeBegin(), dst.GetKeyRangeEnd(), true, false)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_REPLICATION_SOURCE_OFFSETS; }
@@ -103,7 +105,7 @@ public:
         const ui64 maxBytes = request.HasMaxBytes()
             ? Min(MaxLockChangeRecordsPageBytes, request.GetMaxBytes())
             : MaxLockChangeRecordsPageBytes;
-        auto selected = SelectLockChangeRecordsForRange(*Self, txc.DB, Range, request.GetCursor(), maxBytes);
+        auto selected = SelectLockChangeRecordsForDst(*Self, txc.DB, request.GetDstTabletId(), request.GetCursor(), maxBytes);
         if (!selected) {
             return false;
         }
@@ -125,31 +127,42 @@ public:
     }
 
 private:
-    static std::optional<TSelectedLockChangeRecords> SelectLockChangeRecordsForRange(
-            const TDataShard& self,
+    static std::optional<TSelectedLockChangeRecords> SelectLockChangeRecordsForDst(
+            TDataShard& self,
             NTable::TDatabase& txDb,
-            const TSerializedTableRange& range,
+            ui64 dstTabletId,
             const NKikimrTxDataShard::TLockChangeRecordsCursor& cursor,
             ui64 maxBytes)
     {
         const auto& table = *self.GetUserTables().begin()->second;
         NIceDb::TNiceDb db(txDb);
         auto records = db.Table<TRecords>().GreaterOrEqual(cursor.GetWriteTxId(), cursor.GetRecordIndex()).Select();
-        auto details = db.Table<TDetails>().GreaterOrEqual(cursor.GetWriteTxId(), cursor.GetRecordIndex())
-            .Select<TDetails::LockId, TDetails::LockOffset, TDetails::Kind, TDetails::Body>();
-        if (!records.IsReady() || !details.IsReady()) {
+        if (!records.IsReady()) {
             return std::nullopt;
         }
 
         TSelectedLockChangeRecords selected;
         ui64 bytes = 0;
         while (!records.EndOfSet() && bytes < maxBytes) {
-            auto record = BuildLockChangeRecord(records, details);
-            bytes += RecordBytes(record);
-            if (IsWriteTxOpen(self, txDb, table, record) && IsKeyInRange(record, range, table)) {
-                selected.Records.push_back(std::move(record));
+            const TLockChangeRecordId recordId(records.GetValue<TRecords::LockId>(), records.GetValue<TRecords::LockOffset>());
+            const ui64* knownDstTabletId = self.SplitDstTabletIdByLockChangeRecord.FindPtr(recordId);
+            if (knownDstTabletId && *knownDstTabletId != dstTabletId) {
+                bytes += sizeof(IDataShardChangeCollector::TChange);
+            } else {
+                auto details = db.Table<TDetails>().Key(recordId.first, recordId.second)
+                    .Select<TDetails::LockId, TDetails::LockOffset, TDetails::Kind, TDetails::Body>();
+                if (!details.IsReady()) {
+                    return std::nullopt;
+                }
+                auto record = BuildLockChangeRecord(records, details);
+                bytes += RecordBytes(record);
+                const ui64 recordDstTabletId = FindRecordDstTabletId(record, *self.SrcSplitDescription, table);
+                self.SplitDstTabletIdByLockChangeRecord[recordId] = recordDstTabletId;
+                if (recordDstTabletId == dstTabletId && IsWriteTxOpen(self, txDb, table, record)) {
+                    selected.Records.push_back(std::move(record));
+                }
             }
-            if (!records.Next() || !details.Next()) {
+            if (!records.Next()) {
                 return std::nullopt;
             }
         }
@@ -190,9 +203,8 @@ private:
 };
 
 void TDataShard::Handle(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx) {
-    const auto* range = FindSplitDstKeyRange(ev->Get()->Record.GetDstTabletId());
-    if (range) {
-        Execute(new TTxReadLockChangeRecordsPage(this, ev, *range), ctx);
+    if (FindSplitDstKeyRange(ev->Get()->Record.GetDstTabletId())) {
+        Execute(new TTxReadLockChangeRecordsPage(this, ev), ctx);
     } else {
         ReplyLockChangeRecordsNotReady(ev, ctx);
     }

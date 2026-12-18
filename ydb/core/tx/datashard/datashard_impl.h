@@ -3336,6 +3336,8 @@ private:
     bool DstSplitSchemaInitialized = false;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> DstSplitDescription;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> SrcSplitDescription;
+    using TLockChangeRecordId = std::pair<ui64, ui64>;
+    THashMap<TLockChangeRecordId, ui64> SplitDstTabletIdByLockChangeRecord;
     THashSet<TActorId> SrcAckSplitTo;
     THashMap<TActorId, THashSet<ui64>> SrcAckPartitioningChangedTo;
     const ui32 SysTablesToTransferAtSplit[4] = {

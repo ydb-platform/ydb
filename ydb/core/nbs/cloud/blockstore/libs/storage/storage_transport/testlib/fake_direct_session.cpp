@@ -52,17 +52,17 @@ private:
     const TActorId& newSender)
 {
     if (ev->HasEvent()) {
-        return std::unique_ptr<IEventHandle>(IEventHandle::Create(
+        return IEventHandle::CreateUnique(
             ev->Recipient,
             newSender,
             ev->ReleaseBase().Release(),
             ev->Flags,
             ev->Cookie,
             nullptr,
-            std::move(ev->TraceId)));
+            std::move(ev->TraceId));
     }
 
-    return std::unique_ptr<IEventHandle>(IEventHandle::Create(
+    return IEventHandle::CreateUnique(
         ev->Type,
         ev->Flags,
         ev->Recipient,
@@ -70,7 +70,7 @@ private:
         ev->ReleaseChainBuffer(),
         ev->Cookie,
         nullptr,
-        std::move(ev->TraceId)));
+        std::move(ev->TraceId));
 }
 
 }   // namespace

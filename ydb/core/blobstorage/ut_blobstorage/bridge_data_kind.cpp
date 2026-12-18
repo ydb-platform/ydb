@@ -109,7 +109,12 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
                     return false;
                 }
             } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvInterpilePut) {
-                UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvInterpilePut>()->Record.ItemsSize(), 2);
+                // Background writes to other groups can cross piles while the batch result is held.
+                const auto& record = ev->Get<TEvInterpilePut>()->Record;
+                if (record.GetGroupId() != groupId) {
+                    return true;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(record.ItemsSize(), 2);
                 batchActor = ev->Sender;
             } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvInterpilePutResult &&
                     ev->GetRecipientRewrite() == batchActor) {

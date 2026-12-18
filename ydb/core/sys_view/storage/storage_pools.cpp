@@ -39,6 +39,11 @@ public:
             {T::BestSpaceColor::ColumnId, {E::kInfoFieldNumber, V::kBestSpaceColorFieldNumber}},
             {T::WorstSpaceColor::ColumnId, {E::kInfoFieldNumber, V::kWorstSpaceColorFieldNumber}},
             {T::SpaceExhausted::ColumnId, {E::kInfoFieldNumber, V::kSpaceExhaustedFieldNumber}},
+            {T::DiskResourceAvailable::ColumnId, {E::kInfoFieldNumber, V::kDiskResourceAvailableFieldNumber}},
+            {T::DiskResourceConsumed::ColumnId, {E::kInfoFieldNumber, V::kDiskResourceConsumedFieldNumber}},
+            {T::BurstDurationRatio::ColumnId, {E::kInfoFieldNumber, V::kBurstDurationRatioFieldNumber}},
+            {T::ExpectedVDiskCount::ColumnId, {E::kInfoFieldNumber, V::kExpectedVDiskCountFieldNumber}},
+            {T::ReportingVDiskCount::ColumnId, {E::kInfoFieldNumber, V::kReportingVDiskCountFieldNumber}},
         };
         return fieldMap;
     }

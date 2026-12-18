@@ -182,6 +182,11 @@ std::pair<ui64, ui64> TLockFreeLightBucket::OverflowStats() {
     return {GreenNs.load(std::memory_order_relaxed), RedNs.load(std::memory_order_relaxed)};
 }
 
+std::pair<ui64, ui64> TLockFreeLightBucket::TakeOverflowStats() {
+    Take(0);
+    return {GreenNs.exchange(0, std::memory_order_relaxed), RedNs.exchange(0, std::memory_order_relaxed)};
+}
+
 void TLockFreeLightBucket::SetReplenishmentRate(ui64 volumePerSecond) {
     Take(0);
     Rate.store(volumePerSecond, std::memory_order_release);

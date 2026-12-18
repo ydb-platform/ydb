@@ -3471,6 +3471,8 @@ public:
 
     static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TGroupVDisks& failed);
 
+    static void ClearVDiskResourceMetrics(NKikimrBlobStorage::TVDiskMetrics& metrics);
+
     static bool CompareMetrics(const NKikimrBlobStorage::TPDiskMetrics& prev, const NKikimrBlobStorage::TPDiskMetrics& cur,
         bool committedAtLeastOnce);
 

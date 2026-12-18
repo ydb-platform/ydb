@@ -947,6 +947,23 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
 }
 
 Y_UNIT_TEST_SUITE(BsControllerConfig) {
+    Y_UNIT_TEST(RollingVDiskResourcesDoNotChangeDurableMetrics) {
+        NKikimrBlobStorage::TVDiskMetrics persisted;
+        persisted.SetAllocatedSize(100);
+        NKikimrBlobStorage::TVDiskMetrics updated(persisted);
+        updated.SetDiskResourceAvailable(250'000'000);
+        updated.SetDiskResourceConsumed(123);
+        updated.SetBurstDurationRatio(42);
+        updated.SetDiskResourceTimestampUs(10'000'000);
+
+        TBlobStorageController::ClearVDiskResourceMetrics(updated);
+        UNIT_ASSERT(!TBlobStorageController::CompareMetrics(persisted, updated, false));
+        UNIT_ASSERT(!TBlobStorageController::CompareMetrics(persisted, updated, true));
+
+        updated.SetAllocatedSize(200);
+        UNIT_ASSERT(TBlobStorageController::CompareMetrics(persisted, updated, true));
+    }
+
     Y_UNIT_TEST(InternalTablesPagination) {
         TEnvironmentSetup env(2, 1);
         bool activeZone;

@@ -6,11 +6,15 @@
 #include "vdisk_handle_class.h"
 #include "vdisk_mongroups.h"
 #include "vdisk_performance_params.h"
+#include "vdisk_resource_values.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/library/lockfree_bucket/light_bucket.h>
 
+#include <atomic>
 #include <concepts>
+#include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace NKikimr {
@@ -301,6 +305,14 @@ concept CDiskOperation = CReadDiskOperation<TEvent> || CWriteDiskOperation<TEven
 
 class TBsCostTracker {
 private:
+    friend class TDiskResourcePublisher;
+
+    struct TResourceCounters {
+        ui64 CostNs;
+        ui64 GreenNs;
+        ui64 RedNs;
+    };
+
     template<CReadDiskOperation TEvent>
     NMonGroup::TCostTrackerGroup::TDiskCostGroup& GetDiskCostGroup() {
         return MonGroup->ReadDiskCost;
@@ -318,10 +330,22 @@ private:
     TControlWrapper BurstThresholdNs;
     TControlWrapper DiskTimeAvailableScale;
     TLockFreeLightBucket Bucket;
+    std::atomic<ui64> PendingDiskCostNs{0};
 
-    // Only the burst-counter publisher updates these totals.
-    ui64 PublishedGreenMs = 0;
-    ui64 PublishedRedMs = 0;
+    // The space tracker publishes the effective rate only. No other state depends on observing it.
+    static constexpr ui64 UnknownDiskResourceAvailable = std::numeric_limits<ui64>::max();
+    std::atomic<ui64> DiskResourceAvailable{UnknownDiskResourceAvailable};
+
+    // The report reads these gauges independently and may span publications.
+    static_assert(std::atomic<ui64>::is_always_lock_free);
+    std::atomic<ui64> PublishedDiskResourceAvailable{0};
+    std::atomic<ui64> PublishedDiskResourceConsumed{0};
+    std::atomic<ui64> PublishedBurstDurationRatio{0};
+    std::atomic<ui64> PublishedObservationTimeUs{0};
+
+    // Only the resource publisher carries sub-millisecond remainders between samples.
+    ui64 GreenRemainderNs = 0;
+    ui64 RedRemainderNs = 0;
 
 public:
     TBsCostTracker(const TBlobStorageGroupType& groupType, NPDisk::EDeviceType diskType,
@@ -348,7 +372,8 @@ public:
 
     void CountRequest(ui64 cost);
     void UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount);
-    void PublishBurstCounters();
+    std::optional<ui64> GetDiskResourceAvailable() const;
+    std::optional<TVDiskResourceValues> GetPublishedDiskResourceValues() const;
 
 public:
     template<CDiskOperation TEvent>
@@ -400,6 +425,8 @@ public:
 
 private:
     ui64 GetBucketCapacity() const;
+    TResourceCounters TakeResourceCounters();
+    void PublishDiskResourceValues(const TVDiskResourceValues& values);
 };
 
 } // NKikimr

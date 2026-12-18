@@ -323,7 +323,8 @@ namespace NKikimr::NDataShard {
             }
             const ui64 limit = Self->GetHnswCacheMemoryLimit();
             if (!limit) {
-                Self->HnswCacheMemoryTracker->Request(Min(entry.RetryMemoryBytes, HnswInitialBuildMemoryBytes), entry.MemoryOwner);
+                Self->HnswCacheMemoryTracker->Request(Min(entry.RetryMemoryBytes, THnswCacheMemoryTracker::InitialBuildMemoryBytes),
+                    entry.MemoryOwner);
                 // Keep a bounded demand while waiting for the first grant.
                 if (entry.InitialBuildAttemptsLeft) {
                     --entry.InitialBuildAttemptsLeft;

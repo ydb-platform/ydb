@@ -12,6 +12,8 @@ namespace NKikimr::NDataShard {
     // Node-wide reservations for shared graphs, scan buffers and private journals.
     class THnswCacheMemoryTracker {
     public:
+        static constexpr ui64 InitialBuildMemoryBytes = 4 * 1024 * 1024;
+
         explicit THnswCacheMemoryTracker(bool growthHeadroom = false);
 
         static ui64 AllocateOwner() noexcept;
@@ -22,6 +24,7 @@ namespace NKikimr::NDataShard {
         ui64 RetireIfOverLimit(ui64 owner);
         void Retire(ui64 owner);
         bool IsRetiring(ui64 owner) const;
+        // Replace the owner's estimate for its next build attempt.
         void Request(ui64 bytes, ui64 owner);
         ui64 GetDemand(ui64 owner) const;
         void SetConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer);
@@ -40,19 +43,28 @@ namespace NKikimr::NDataShard {
         static ui64 SaturatingAdd(ui64 a, ui64 b);
         bool TryAcquireLocked(ui64 bytes, ui64 owner, bool requestOnFailure);
         void Report();
-        ui64 GetRequiredBytes() const;
+        ui64 CapRetryDemand(unsigned __int128 demand, unsigned __int128 reservationDemand) const;
         ui64 GetAdmissionDeficit(ui64 available, ui64 excludedOwner) const;
 
         struct TAccount {
             ui64 Used = 0;
-            ui64 Demand = 0;
+            ui64 RetryDemand = 0;
+            ui64 ReservationDemand = 0;
             ui64 FailedDemand = 0;
             bool Retiring = false;
 
-            ui64 GetExcessDemand() const {
-                return Demand > Used ? Demand - Used : 0;
+            ui64 GetDemandFromReservations() const {
+                return Max(Used, ReservationDemand);
+            }
+
+            ui64 GetDemand() const {
+                return Max(RetryDemand, GetDemandFromReservations());
             }
         };
+
+        void AddDemand(const TAccount& account);
+        void RemoveDemand(const TAccount& account);
+
         THashMap<ui64, TAccount> Accounts;
         mutable std::mutex Mutex;
         const bool GrowthHeadroom;
@@ -61,7 +73,8 @@ namespace NKikimr::NDataShard {
         ui64 Used = 0;
         ui64 Reclaimable = 0;
         ui64 RetiringBytes = 0;
-        unsigned __int128 ExcessDemand = 0;
+        unsigned __int128 TotalDemand = 0;
+        unsigned __int128 TotalReservationDemand = 0;
         TIntrusivePtr<NMemory::IMemoryConsumer> Consumer;
     };
 

@@ -2097,7 +2097,7 @@ public:
             entry->BuildReadPin.reset();
             const ui64 desired = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetDemand(entry->MemoryOwner) : 0;
             const ui64 limit = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetLimit() : 0;
-            const ui64 retryLimit = limit ? limit : HnswInitialBuildMemoryBytes;
+            const ui64 retryLimit = limit ? limit : THnswCacheMemoryTracker::InitialBuildMemoryBytes;
             const ui64 nextDemand = desired > retryLimit / 2 ? retryLimit : desired * 2;
             entry->RetryMemoryBytes = Min(Max(entry->RetryMemoryBytes, nextDemand), retryLimit);
             if (HnswCacheMemoryTracker && !keepDemand) {
@@ -3332,7 +3332,6 @@ private:
     //
     // Committed leader writes maintain versioned per-key deltas. Followers
     // retain the scan path until graph replication and readiness are implemented.
-    static constexpr ui64 HnswInitialBuildMemoryBytes = 4 * 1024 * 1024;
     struct THnswIndexCacheEntry {
         TString GraphKey;
         static constexpr ui64 PendingTransactionBytes = 256;
@@ -3357,7 +3356,7 @@ private:
         TActorId BuildActor;
         std::shared_ptr<std::atomic<bool>> CancelBuild;
         bool OpenTransactionsTracked = false;
-        ui64 RetryMemoryBytes = HnswInitialBuildMemoryBytes;
+        ui64 RetryMemoryBytes = THnswCacheMemoryTracker::InitialBuildMemoryBytes;
         ui64 EvictedMemoryBytes = 0;
         ui32 InitialBuildAttemptsLeft = 0;
         ui64 CoordinatedBuildId = 0;

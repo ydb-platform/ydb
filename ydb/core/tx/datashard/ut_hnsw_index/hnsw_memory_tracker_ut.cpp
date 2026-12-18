@@ -177,6 +177,53 @@ namespace NKikimr::NDataShard {
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 0);
         }
 
+        Y_UNIT_TEST(RetryEstimatesShareOneLimitAndCanShrink) {
+            THnswCacheMemoryTracker tracker;
+            auto consumer = MakeIntrusive<TTestMemoryConsumer>();
+            tracker.SetConsumer(consumer);
+            tracker.Request(4_MB, 1);
+            tracker.Request(4_MB, 2);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 4_MB);
+
+            tracker.SetLimit(6_MB);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 6_MB);
+            tracker.SetLimit(2_MB);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 2_MB);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetDemand(1), 2_MB);
+
+            tracker.Request(512_KB, 1);
+            tracker.Request(1_MB, 2);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 1536_KB);
+            tracker.SetLimit(8_MB);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 1536_KB);
+        }
+
+        Y_UNIT_TEST(RetryLimitPreservesFailedReservationDemand) {
+            THnswCacheMemoryTracker tracker;
+            auto consumer = MakeIntrusive<TTestMemoryConsumer>();
+            tracker.SetConsumer(consumer);
+            tracker.SetLimit(100);
+            UNIT_ASSERT(tracker.TryAcquire(30, 1));
+            UNIT_ASSERT(!tracker.TryAcquire(90, 1));
+            UNIT_ASSERT(!tracker.TryAcquire(80, 2));
+            tracker.Request(100, 2);
+            tracker.Request(100, 3);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 200);
+
+            tracker.SetLimit(60);
+            UNIT_ASSERT(!tracker.TryAcquire(85, 1));
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetDemand(1), 120);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetDemand(2), 80);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 200);
+
+            tracker.ResetDemand(1);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 110);
+            tracker.ResetDemand(2);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 60);
+            tracker.Request(0, 3);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 30);
+        }
+
         Y_UNIT_TEST(AdmissionRetirementKeepsReservationsCharged) {
             THnswCacheMemoryTracker tracker;
             tracker.SetLimit(100);

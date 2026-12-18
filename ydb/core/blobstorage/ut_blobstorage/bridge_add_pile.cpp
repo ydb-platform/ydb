@@ -496,13 +496,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         for (ui32 nodeId = regularNode; nodeId < backupNode; ++nodeId) {
             env.StartNode(nodeId);
         }
-        auto rejoining = QueryStorageConfig(env, backupNode).GetClusterState();
-        rejoining.SetPerPileState(1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
-        rejoining.SetGeneration(rejoining.GetGeneration() + 1);
-        const auto rejoin = InvokeDistconf(env, [&](auto& record) {
-            record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(rejoining);
-        }, backupNode, env.Runtime->GetClock() + TDuration::Seconds(30));
-        UNIT_ASSERT_EQUAL_C(rejoin.GetStatus(), TResult::OK, rejoin.ShortDebugString());
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, backupNode);
         WaitUntil(env, [&] {
             return QueryStorageConfig(env, backupNode).GetClusterState().GetPerPileState(1)
                 == NKikimrBridge::TClusterState::SYNCHRONIZED;

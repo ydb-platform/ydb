@@ -27,6 +27,20 @@ test('a window after a closed on-change history has no average',()=>{
  assert.equal(seriesStats(s,35,40).avg,null);
  assert.equal(seriesStats({...s,closed:false},35,40).avg,20);
 });
+for(const [before,after] of [[2,8],[8,2]]){
+ test(`step extrema at the left boundary of a ${before} to ${after} change`,()=>{
+  const s=line('state',[[0,before],[5000,after],[30000,after]],{step:true});
+  for(const [begin,min,max] of [[4999,2,8],[5000,after,after],[5001,after,after]]){
+   const stats=seriesStats(s,begin,20000);
+   assert.deepEqual([stats.min,stats.max],[String(min),String(max)],`begin=${begin}`);
+  }
+ });
+}
+test('a gap beginning at the left boundary has no step extrema',()=>{
+ const s=line('state',[[0,2],[5000,null],[30000,8]],{step:true});
+ const stats=seriesStats(s,5000,20000);
+ assert.deepEqual([stats.min,stats.max],[null,null]);
+});
 test('area thickness is the original value with separate positive and negative stacks',()=>{
  const data=prepareChartKitSeries([
   line('a',[[0,2],[10,-3]],{type:'area',step:true}),

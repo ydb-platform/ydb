@@ -272,6 +272,20 @@ public:
         return record;
     }
 
+    // Simple and cumulative controller counters by name, without the tablet type prefix.
+    THashMap<TString, ui64> Counters() {
+        const auto response = Destination.Send<TEvTablet::TEvGetCountersResponse>(ControllerId, new TEvTablet::TEvGetCounters());
+        const auto& app = response->Get()->Record.GetTabletCounters().GetAppCounters();
+        THashMap<TString, ui64> counters;
+        for (const auto& counter : app.GetSimpleCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        for (const auto& counter : app.GetCumulativeCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        return counters;
+    }
+
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
         RebootDestinationTablet(ControllerId);

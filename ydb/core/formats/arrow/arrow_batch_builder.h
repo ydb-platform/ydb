@@ -4,6 +4,7 @@
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/library/conclusion/status.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NYql::NUdf {
 class TUnboxedValue;
@@ -54,7 +55,7 @@ public:
                     return nullptr;
                 } else {
                     auto status = c->GetScalar(RecordIdx);
-                    Y_ABORT_UNLESS(status.ok());
+                    YDB_ABORT_UNLESS_OR_THROW(status.ok());
                     return *status;
                 }
             }
@@ -119,13 +120,15 @@ public:
             : Owner(owner)
             , WithCast(withCast)
         {
-            Y_ABORT_UNLESS(!Owner.InConstruction);
+            YDB_ABORT_UNLESS_OR_THROW(!Owner.InConstruction);
             CurrentBuilder = Owner.Builders.begin();
             Owner.InConstruction = true;
         }
         ~TRecordConstructor() {
             for (; CurrentBuilder != Owner.Builders.end(); ++CurrentBuilder) {
-                Y_ABORT_UNLESS((*CurrentBuilder)->AppendNull().ok());
+                // A destructor cannot report the error; the builder keeps its status for the final Finish().
+                const auto status = (*CurrentBuilder)->AppendNull();
+                Y_DEBUG_ABORT_UNLESS(status.ok(), "%s", status.ToString().c_str());
             }
             Owner.InConstruction = false;
             ++Owner.RecordsCount;
@@ -136,7 +139,7 @@ public:
     TRecordBatchConstructor& InitColumns(const std::shared_ptr<arrow::Schema>& schema);
 
     TRecordConstructor StartRecord(const bool withCast = false) {
-        Y_ABORT_UNLESS(!InConstruction);
+        YDB_ABORT_UNLESS_OR_THROW(!InConstruction);
         return TRecordConstructor(*this, withCast);
     }
 
@@ -144,7 +147,7 @@ public:
 
     void Reserve(const ui32 recordsCount) {
         for (auto&& i : Builders) {
-            Y_ABORT_UNLESS(i->Reserve(recordsCount).ok());
+            YDB_ABORT_UNLESS_OR_THROW(i->Reserve(recordsCount).ok());
         }
     }
 

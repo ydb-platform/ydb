@@ -3,6 +3,7 @@
 #include "replication.h"
 
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -58,10 +59,12 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
+    ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
+    THashMap<ui64, TString> CollectTopicIssues() const;
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 
@@ -76,6 +79,7 @@ bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashS
 // A failed drop of our destination or of the source stream, with no stream work left.
 bool IsFailedTargetRemoval(const TReplication::ITarget& target);
 
+ui64 CountFailedTargets(const TReplication& replication); // destination or source stream in error, not while dropping the stream
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);

@@ -6,6 +6,7 @@
 #include <util/generic/bitops.h>
 #include <util/generic/yexception.h>
 #include <span>
+#include <utility>
 
 #include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/utils/is_pod.h>
@@ -99,8 +100,13 @@ public:
 
     template <typename TProbeEqual>
     Y_FORCE_INLINE char* InsertWithEqual(TKey key, const ui32 hash, bool& isNew, TProbeEqual&& equal) {
+        return InsertWithEqual(key, hash, isNew, std::forward<TProbeEqual>(equal), [](TKey value) { return value; });
+    }
+
+    template <typename TProbeEqual, typename TCreateKey>
+    Y_FORCE_INLINE char* InsertWithEqual(TKey key, const ui32 hash, bool& isNew, TProbeEqual&& equal, TCreateKey&& createKey) {
         auto ptr = MakeIterator(hash, Data_, CapacityShift_);
-        auto ret = InsertImpl(key, hash, isNew, Data_, DataEnd_, ptr, equal);
+        auto ret = InsertImpl(key, hash, isNew, Data_, DataEnd_, ptr, equal, createKey);
         Size_ += isNew ? 1 : 0;
         return ret;
     }
@@ -206,8 +212,9 @@ private:
         return ptr;
     }
 
-    template <typename TProbeEqual>
-    Y_FORCE_INLINE char* InsertImpl(TKey key, const ui32 hash, bool& isNew, char* data, char* dataEnd, char* ptr, TProbeEqual& equal) {
+    template <typename TProbeEqual, typename TCreateKey>
+    Y_FORCE_INLINE char* InsertImpl(TKey key, const ui32 hash, bool& isNew, char* data, char* dataEnd, char* ptr,
+        TProbeEqual& equal, TCreateKey&& createKey) {
         isNew = false;
         TPSLStorage psl(hash);
         char* returnPtr;
@@ -216,6 +223,7 @@ private:
             TPSLStorage pslData = ReadUnaligned<TPSLStorage>(pslPtr);
             i32 pslDistance = pslData.Distance;
             if (pslDistance < 0) {
+                key = createKey(key);
                 isNew = true;
                 WriteUnaligned<TPSLStorage>(pslPtr, psl);
                 SetKeyValue(ptr, key);
@@ -228,6 +236,7 @@ private:
             }
 
             if (psl.Distance > pslDistance) {
+                key = createKey(key);
                 returnPtr = ptr;
 
                 // swap keys & states
@@ -319,7 +328,7 @@ private:
     Y_NO_INLINE void CopyBatch(std::span<TInternalBatchRequestItem> batch, char* newData, char* newDataEnd) {
         for (auto& r : batch) {
             bool isNew;
-            InsertImpl(r.GetKey(), r.Hash, isNew, newData, newDataEnd, r.InitialIterator, EqualLocal_);
+            InsertImpl(r.GetKey(), r.Hash, isNew, newData, newDataEnd, r.InitialIterator, EqualLocal_, [](TKey value) { return value; });
             Y_ASSERT(isNew);
         }
     }

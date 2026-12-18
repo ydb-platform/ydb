@@ -1727,7 +1727,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
     // A top-N sort over a non-covering index read whose single range pins the leading index columns reads the index
     // in the order of the sort after that prefix and stops at the limit before the lookup into the main table,
-    // e.g. the last line of one document. Otherwise every line of the document is looked up.
+    // e.g. the last line of one document. Other covered orders can bound the lookup after sorting the index rows.
     Y_UNIT_TEST(TopSortAfterPointPrefixBoundsIndexLookup) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1778,8 +1778,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             // Whether the index read takes the order and the limit of the sort.
             bool Bounded;
             bool Reverse = false;
-            // Rows read from the index and looked up in the main table, when bounded.
-            ui64 Rows = 0;
+            // Number of rows to fetch before OFFSET. An ordered read can also stop the index scan here.
+            ui64 LookupRows = 0;
             TString Index = "idx_doc_line";
         };
 
@@ -1787,10 +1787,23 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select line, payload from `/Root/moves` where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1},
             {"select line, payload from `/Root/moves` where doc = 1 order by line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
             {"select line, payload from `/Root/moves` where doc = 2 order by line desc limit 2 offset 1", "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            // The point range fixes doc wherever it occurs in ORDER BY.
+            {"select line, payload from `/Root/moves` where doc = 1 order by doc, line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 2 order by line desc, doc desc limit 2 offset 1",
+             "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            {"select doc, substring(payload, 0, 1) from `/Root/moves` view idx_doc_line where doc = 1 order by doc limit 2",
+             "[[[1];[\"p\"]];[[1];[\"p\"]]]", true, false, 2},
+            // The next varying key is line. Rank all 50 index entries by id and fetch only two payloads.
+            {"select id, payload from `/Root/moves` view idx_doc_line where doc = 1 order by doc, id limit 2", "[[0;[\"p1\"]];[1;[\"p4\"]]]", false, false, 2},
             // A filter on the fetched rows must run before the limit.
             {"select line from `/Root/moves` view idx_doc_line where doc = 1 and payload != 'p50' order by line desc limit 1", "[[[49]]]", false},
             // Several ranges do not return the rows in the order of the sort.
             {"select line from `/Root/moves` where doc in (1, 2) order by line desc limit 1", "[[[50]]]", false},
+            // The alias of a computed expression has the same name as an index column but the opposite order.
+            {"select payload from (select -line as line, payload from `/Root/moves` view idx_doc_line where doc = 1) as m order by line limit 1",
+             "[[[\"p50\"]]]", false},
+            // The automatically selected index can rank both ranges together before fetching the payload.
+            {"select line, payload from `/Root/moves` where doc in (1, 2) order by line desc limit 1", "[[[50];[\"p50\"]]]", false, false, 1},
             // As in the old optimizer, an asynchronous index is bounded as well: StaleRO gives no consistency guarantee either way.
             {"select line, payload from `/Root/moves` view idx_doc_line_async where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1, "idx_doc_line_async"},
         };
@@ -1815,9 +1828,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
             CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+            if (testCase.LookupRows) {
+                AssertTableStats(result, "/Root/moves", {.ExpectedReads = testCase.LookupRows});
+            }
             if (testCase.Bounded) {
-                AssertTableStats(result, "/Root/moves", {.ExpectedReads = testCase.Rows});
-                AssertTableStats(result, indexTable, {.ExpectedReads = testCase.Rows});
+                AssertTableStats(result, indexTable, {.ExpectedReads = testCase.LookupRows});
             }
         }
     }

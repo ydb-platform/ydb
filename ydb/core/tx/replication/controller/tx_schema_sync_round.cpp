@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
+#include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
 
@@ -73,6 +74,7 @@ public:
                 YDB_LOG_NOTICE_CTX(ctx, "Schema sync disabled", {"rid", rid}, {"reason", result.Error});
                 return true;
             }
+            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
             state.RoundIssue = result.Error;
             PersistSchemaSyncState(db, rid, state);
             return true;
@@ -82,6 +84,7 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            state.NotReplicatedCount = result.NotReplicated.size();
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
@@ -202,41 +205,26 @@ private:
         }
     }
 
-    // Never Block: that would remove the target and drop the destination topic.
-    void FailTopicTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
-        auto* target = Replication->FindTarget(object.TargetId);
-        if (!target || target->GetDstState() == TReplication::EDstState::Error
-            || target->GetDstState() == TReplication::EDstState::Removing)
-        {
+    void UpdateTopicIssue(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+        TString issue;
+        if (reason) {
+            issue = TStringBuilder() << "Source topic cannot be followed: " << reason;
+            TruncatedIssue(issue);
+        }
+        if (object.Issue == issue) {
             return;
         }
-        if (target->GetDstState() == TReplication::EDstState::Creating
-            || (target->GetDstState() == TReplication::EDstState::Alter && !target->GetDstPathId()))
-        {
-            // Stopping the create could leave a proposed mirror topic that no target refers to.
-            WalkAgain = true;
-            return;
+        object.Issue = std::move(issue);
+        PersistSchemaObject(db, Replication->GetId(), object);
+        if (object.Issue) {
+            YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", Replication->GetId()},
+                {"tid", object.TargetId}, {"srcPath", object.SrcPath}, {"reason", reason});
         }
-        const auto rid = Replication->GetId();
-        target->SetDstState(TReplication::EDstState::Error);
-        target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
-        Self->SetReplicationError(*Replication, *target);
-        object.Issue = target->GetIssue();
-        PersistSchemaObject(db, rid, object);
-        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
-            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
-            NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
-        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", rid}, {"tid", target->GetId()},
-            {"srcPath", object.SrcPath}, {"reason", reason});
     }
 
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
-        if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount
-            || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
+        if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
         {
             return;
         }
@@ -340,11 +328,12 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (seen->Issue && object.Kind == TReplication::ETargetKind::Topic) {
+                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
                     // A table's issue only explains a deferred join.
-                    FailTopicTarget(db, object, seen->Issue, ctx);
-                } else {
-                    FollowPartitions(db, object, *seen, ctx);
+                    UpdateTopicIssue(db, object, seen->Issue, ctx);
+                    if (!seen->Issue) {
+                        FollowPartitions(db, object, *seen, ctx);
+                    }
                 }
                 continue;
             }
@@ -592,6 +581,39 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     }
     EraseSchemaSync(db, replication.GetId(), replication.GetSchemaSync());
     replication.GetSchemaSync() = {};
+}
+
+void TController::UpdateSchemaSyncCounters(ui64 rid) {
+    auto replication = Find(rid);
+    if (!replication || !IsSchemaSync(replication->GetConfig())) {
+        SchemaSyncCounts.erase(rid);
+        return UpdateSchemaSyncCounters();
+    }
+    const auto& state = replication->GetSchemaSync();
+    TSchemaSyncCounts counts;
+    counts.FailedTargets = CountFailedTargets(*replication);
+    counts.NotReplicatedObjects = state.NotReplicatedCount;
+    for (const auto& [_, object] : state.Objects) {
+        counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
+        counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;
+        counts.PendingObjects += object.State == ESchemaObjectState::Pending;
+    }
+    SchemaSyncCounts[rid] = counts;
+    UpdateSchemaSyncCounters();
+}
+
+void TController::UpdateSchemaSyncCounters() {
+    TSchemaSyncCounts total;
+    for (const auto& [_, counts] : SchemaSyncCounts) {
+        total.FailedTargets += counts.FailedTargets;
+        total.NotReplicatedObjects += counts.NotReplicatedObjects;
+        total.BlockedObjects += counts.BlockedObjects;
+        total.PendingObjects += counts.PendingObjects;
+    }
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_FAILED_TARGETS] = total.FailedTargets;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_NOT_REPLICATED_OBJECTS] = total.NotReplicatedObjects;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_BLOCKED_OBJECTS] = total.BlockedObjects;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_PENDING_OBJECTS] = total.PendingObjects;
 }
 
 void TController::RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {

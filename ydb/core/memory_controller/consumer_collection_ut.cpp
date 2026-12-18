@@ -12,9 +12,9 @@ TActorId Registrant(ui64 localId) {
     return TActorId(1, 0, localId, 0);
 }
 
-THashMap<TActorId, ui64> AsMap(const TVector<TConsumerShare>& shares) {
+THashMap<TActorId, ui64> AsMap(const TConsumerLimitPlan& plan) {
     THashMap<TActorId, ui64> result;
-    for (const auto& share : shares) {
+    for (const auto& share : plan.Shares) {
         UNIT_ASSERT_C(result.emplace(share.Registrant, share.Bytes).second, "duplicate registrant in shares");
     }
     return result;
@@ -36,28 +36,28 @@ Y_UNIT_TEST(SumsRegistrants) {
     auto c1 = collection.Register(Registrant(1));
     auto c2 = collection.Register(Registrant(2));
     auto c3 = collection.Register(Registrant(3));
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetRegistrantsCount(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(collection.GetReport().PlanLimits(0).Shares.size(), 3);
     UNIT_ASSERT(c1.Get() != c2.Get() && c2.Get() != c3.Get() && c1.Get() != c3.Get());
-    AssertReport(collection.GetTotal(), 0, 0, 0);
+    AssertReport(collection.GetReport().GetTotal(), 0, 0, 0);
 
     c1->SetReport({.Used = 100, .Demand = 150, .Reclaimable = 40});
     c2->SetReport({.Used = 200, .Demand = 200, .Reclaimable = 0});
     c3->SetReport({.Used = 300, .Demand = 350, .Reclaimable = 300});
-    AssertReport(collection.GetTotal(), 600, 700, 340);
+    AssertReport(collection.GetReport().GetTotal(), 600, 700, 340);
 
     c1->SetReport({.Used = 50, .Demand = 60, .Reclaimable = 10});
-    AssertReport(collection.GetTotal(), 550, 610, 310);
+    AssertReport(collection.GetReport().GetTotal(), 550, 610, 310);
 
     UNIT_ASSERT(collection.Unregister(Registrant(2)));
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetRegistrantsCount(), 2);
-    AssertReport(collection.GetTotal(), 350, 410, 310);
+    UNIT_ASSERT_VALUES_EQUAL(collection.GetReport().PlanLimits(0).Shares.size(), 2);
+    AssertReport(collection.GetReport().GetTotal(), 350, 410, 310);
 
     UNIT_ASSERT(!collection.Unregister(Registrant(2)));
-    AssertReport(collection.GetTotal(), 350, 410, 310);
+    AssertReport(collection.GetReport().GetTotal(), 350, 410, 310);
 
     // A detached registrant's later reports change nothing
     c2->SetReport({.Used = 999, .Demand = 999, .Reclaimable = 999});
-    AssertReport(collection.GetTotal(), 350, 410, 310);
+    AssertReport(collection.GetReport().GetTotal(), 350, 410, 310);
 }
 
 Y_UNIT_TEST(ReRegisterHandsOutFreshObject) {
@@ -65,17 +65,17 @@ Y_UNIT_TEST(ReRegisterHandsOutFreshObject) {
 
     auto stale = collection.Register(Registrant(7));
     stale->SetConsumption(1000);
-    AssertReport(collection.GetTotal(), 1000, 1000, 0);
+    AssertReport(collection.GetReport().GetTotal(), 1000, 1000, 0);
 
     // The comeback gets a new object, so the old pointer no longer reaches the sum
     auto fresh = collection.Register(Registrant(7));
     UNIT_ASSERT(stale.Get() != fresh.Get());
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetRegistrantsCount(), 1);
-    AssertReport(collection.GetTotal(), 0, 0, 0);
+    UNIT_ASSERT_VALUES_EQUAL(collection.GetReport().PlanLimits(0).Shares.size(), 1);
+    AssertReport(collection.GetReport().GetTotal(), 0, 0, 0);
 
     fresh->SetConsumption(500);
     stale->SetConsumption(2000);
-    AssertReport(collection.GetTotal(), 500, 500, 0);
+    AssertReport(collection.GetReport().GetTotal(), 500, 500, 0);
 }
 
 Y_UNIT_TEST(ClampsEachEntry) {
@@ -89,7 +89,7 @@ Y_UNIT_TEST(ClampsEachEntry) {
 
     invalid->SetReport({.Used = 100, .Demand = 50, .Reclaimable = 200});
     AssertReport(invalid->GetReport(), 100, 100, 100);
-    AssertReport(collection.GetTotal(), 600, 600, 100);
+    AssertReport(collection.GetReport().GetTotal(), 600, 600, 100);
 }
 
 Y_UNIT_TEST(LimitShareSingleRegistrantGetsWholeLimit) {
@@ -97,17 +97,17 @@ Y_UNIT_TEST(LimitShareSingleRegistrantGetsWholeLimit) {
     auto only = collection.Register(Registrant(1));
 
     // A cold single registrant with zero demand still gets the whole limit
-    auto shares = AsMap(collection.ComputeLimitShares(1000));
+    auto shares = AsMap(collection.GetReport().PlanLimits(1000));
     UNIT_ASSERT_VALUES_EQUAL(shares.size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 1000);
 
     only->SetReport({.Used = 300, .Demand = 700, .Reclaimable = 0});
-    shares = AsMap(collection.ComputeLimitShares(1000));
+    shares = AsMap(collection.GetReport().PlanLimits(1000));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 1000);
 
     // Demand above the limit still yields exactly the limit
     only->SetReport({.Used = 300, .Demand = 5000, .Reclaimable = 0});
-    shares = AsMap(collection.ComputeLimitShares(1000));
+    shares = AsMap(collection.GetReport().PlanLimits(1000));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 1000);
 }
 
@@ -120,25 +120,25 @@ Y_UNIT_TEST(LimitShareSplitsByDemandPlusSurplus) {
     c2->SetReport({.Used = 200, .Demand = 200, .Reclaimable = 0});
 
     // Demands 300 + 200 fit into 600: proportional cut plus half of the 100 surplus each
-    auto shares = AsMap(collection.ComputeLimitShares(600));
+    auto shares = AsMap(collection.GetReport().PlanLimits(600));
     UNIT_ASSERT_VALUES_EQUAL(shares.size(), 2);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 350);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 250);
 
     // Demands exceed 400: the 25-byte bootstrap slices plus the proportional cut of the remaining 350
-    shares = AsMap(collection.ComputeLimitShares(400));
+    shares = AsMap(collection.GetReport().PlanLimits(400));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 235);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 165);
 
     // An idle registrant still receives its surplus split so it can start growing
     c1->SetReport({});
-    shares = AsMap(collection.ComputeLimitShares(600));
+    shares = AsMap(collection.GetReport().PlanLimits(600));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 200);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 400);
 
     // With no demand at all the whole limit splits equally
     c2->SetReport({});
-    shares = AsMap(collection.ComputeLimitShares(600));
+    shares = AsMap(collection.GetReport().PlanLimits(600));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 300);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 300);
 }
@@ -153,7 +153,7 @@ Y_UNIT_TEST(LimitShareColdRegistrantGrowsOutOfZero) {
     // Both obey their limits and report only Used, the way the existing caches do
     ui64 previous = 0;
     for (int tick = 0; tick < 60; ++tick) {
-        auto shares = AsMap(collection.ComputeLimitShares(Limit));
+        auto shares = AsMap(collection.GetReport().PlanLimits(Limit));
         UNIT_ASSERT_LE(shares.at(Registrant(1)) + shares.at(Registrant(2)), Limit);
         if (tick < 10) {
             UNIT_ASSERT_GT(shares.at(Registrant(2)), previous);
@@ -173,9 +173,43 @@ Y_UNIT_TEST(IdleDemandOnlyRegistrantsDoNotShrinkPageCache) {
     auto pageCache = collection.Register(Registrant(1));
     pageCache->SetConsumption(1000);
     for (ui64 i = 2; i <= 100; ++i) { collection.Register(Registrant(i), true); }
-    const auto shares = AsMap(collection.ComputeLimitShares(1000));
+    const auto shares = AsMap(collection.GetReport().PlanLimits(1000));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 1000);
     for (ui64 i = 2; i <= 100; ++i) { UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(i)), 0); }
+}
+
+Y_UNIT_TEST(ReclaimReservationIncludesMetadata) {
+    TConsumerCollection collection;
+    auto cache = collection.Register(Registrant(1));
+    cache->SetReport(
+        {
+            .Used = 1000,
+            .Demand = 1000,
+            .Reclaimable = 400,
+            .MetadataBytes = 600,
+            .ActivePagesReservationPercent = 50,
+        });
+    const auto report = collection.GetReport();
+    UNIT_ASSERT_VALUES_EQUAL(report.GetTotal().MetadataBytes, 600);
+    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(600), 600);
+}
+
+Y_UNIT_TEST(ReclaimForecastExcludesNewGrowth) {
+    constexpr ui64 MiB = 1024 * 1024;
+    constexpr ui64 KiB = 1024;
+    TConsumerCollection collection;
+    auto active = collection.Register(Registrant(1));
+    auto idle = collection.Register(Registrant(2), true);
+    active->SetConsumption(409 * MiB);
+    idle->SetReport({ .Demand = 409 * MiB });
+    const auto report = collection.GetReport();
+
+    const auto plan = report.PlanLimits(410 * MiB);
+    const auto shares = AsMap(plan);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 230 * MiB + 640 * KiB);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 179 * MiB + 384 * KiB);
+    UNIT_ASSERT_VALUES_EQUAL(plan.ReservationBytes, shares.at(Registrant(2)));
+    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(410 * MiB), 409 * MiB);
 }
 
 Y_UNIT_TEST(DemandOnlySharesAreBoundedByDemandAndRetireAfterLastRelease) {
@@ -183,23 +217,30 @@ Y_UNIT_TEST(DemandOnlySharesAreBoundedByDemandAndRetireAfterLastRelease) {
     auto pageCache = collection.Register(Registrant(1));
     auto graph = collection.Register(Registrant(2), true);
     graph->SetReport({.Used = 100, .Demand = 200});
-    auto shares = AsMap(collection.ComputeLimitShares(1000));
+    auto shares = AsMap(collection.GetReport().PlanLimits(1000));
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 800);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 200);
     // A dead actor can still have reservations owned by a background build.
     UNIT_ASSERT(collection.Unregister(Registrant(2)));
     collection.CollectRetired();
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetRegistrantsCount(), 2);
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetTotal().Used, 100);
-    UNIT_ASSERT(!AsMap(collection.ComputeLimitShares(1000)).contains(Registrant(2)));
+    const auto retiring = collection.GetReport();
+    AssertReport(retiring.GetTotal(), 100, 100, 0);
+    shares = AsMap(retiring.PlanLimits(1000));
+    UNIT_ASSERT_VALUES_EQUAL(shares.size(), 1);
+    UNIT_ASSERT(!shares.contains(Registrant(2)));
+
     graph->SetReport({});
     collection.CollectRetired();
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetRegistrantsCount(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(collection.GetTotal().Used, 0);
-    UNIT_ASSERT_VALUES_EQUAL(AsMap(collection.ComputeLimitShares(1000)).at(Registrant(1)), 1000);
+    AssertReport(collection.GetReport().GetTotal(), 0, 0, 0);
+    graph->SetConsumption(100);
+    const auto collected = collection.GetReport();
+    AssertReport(collected.GetTotal(), 0, 0, 0);
+    shares = AsMap(collected.PlanLimits(1000));
+    UNIT_ASSERT_VALUES_EQUAL(shares.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 1000);
 }
 
-Y_UNIT_TEST(ReleaseRequests) {
+Y_UNIT_TEST(ReclaimLeavesUnreclaimableUsage) {
     TConsumerCollection collection;
     auto c1 = collection.Register(Registrant(1));
     auto c2 = collection.Register(Registrant(2));
@@ -208,27 +249,59 @@ Y_UNIT_TEST(ReleaseRequests) {
     c2->SetReport({.Used = 300, .Demand = 300, .Reclaimable = 100});
     c3->SetReport({.Used = 200, .Demand = 200, .Reclaimable = 0});
 
-    UNIT_ASSERT(collection.ComputeReleaseRequests(1000).empty());
-    UNIT_ASSERT(collection.ComputeReleaseRequests(1200).empty());
+    const auto report = collection.GetReport();
+    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(0), 600);
+    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(200), 600);
 
-    auto requests = AsMap(collection.ComputeReleaseRequests(800));
-    UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
-    UNIT_ASSERT_VALUES_EQUAL(requests.at(Registrant(1)), 150);
-    UNIT_ASSERT_VALUES_EQUAL(requests.at(Registrant(2)), 50);
+    c1->SetConsumption(500);
+    c2->SetConsumption(300);
+    UNIT_ASSERT_VALUES_EQUAL(collection.GetReport().GetUsageAfterReclaim(0), 1000);
+}
 
-    requests = AsMap(collection.ComputeReleaseRequests(600));
-    UNIT_ASSERT_VALUES_EQUAL(requests.at(Registrant(1)), 300);
-    UNIT_ASSERT_VALUES_EQUAL(requests.at(Registrant(2)), 100);
+Y_UNIT_TEST(LimitSharesUseFullRegistrantDemand) {
+    TConsumerCollection collection;
+    collection.Register(Registrant(1), true)->SetReport({ .Demand = 2048 });
+    collection.Register(Registrant(2), true)->SetReport({ .Demand = 6144 });
 
-    // Excess above the total reclaimable stays capped at each registrant's own Reclaimable
-    requests = AsMap(collection.ComputeReleaseRequests(0));
-    UNIT_ASSERT_VALUES_EQUAL(requests.size(), 2);
-    UNIT_ASSERT_VALUES_EQUAL(requests.at(Registrant(1)), 300);
-    UNIT_ASSERT_VALUES_EQUAL(requests.at(Registrant(2)), 100);
+    auto shares = AsMap(collection.GetReport().PlanLimits(1024));
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 256);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 768);
 
-    c1->SetReport({.Used = 500, .Demand = 500, .Reclaimable = 0});
-    c2->SetReport({.Used = 300, .Demand = 300, .Reclaimable = 0});
-    UNIT_ASSERT(collection.ComputeReleaseRequests(0).empty());
+    collection.Register(Registrant(3))->SetReport({ .LimitCap = 0 });
+    shares = AsMap(collection.GetReport().PlanLimits(1024));
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 256);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 768);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(3)), 0);
+}
+
+Y_UNIT_TEST(LimitShareRedistributionPreservesRoundingWithLargeDemand) {
+    constexpr ui64 Limit = ui64{ 64 } << 30;
+    constexpr ui64 RecipientCount = 6;
+    TConsumerCollection collection;
+    collection.Register(Registrant(1))->SetReport({ .Demand = Limit, .LimitCap = 0 });
+    for (ui64 i = 0; i < RecipientCount; ++i) {
+        collection.Register(Registrant(i + 2), true)->SetReport({ .Demand = Limit });
+    }
+
+    const auto report = collection.GetReport();
+    UNIT_ASSERT_VALUES_EQUAL(report.GetTotal().Demand, (RecipientCount + 1) * Limit);
+    const auto plan = report.PlanLimits(Limit);
+    const auto shares = AsMap(plan);
+    const ui64 bootstrap = Limit / 8;
+    const ui64 baseShare = (Limit - bootstrap) / (RecipientCount + 1);
+    const ui64 forfeited = bootstrap + baseShare;
+    ui64 redistributed = 0;
+    ui64 total = 0;
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 0);
+    for (ui64 i = 0; i < RecipientCount; ++i) {
+        const ui64 cumulative = forfeited * (i + 1) / RecipientCount;
+        const auto share = shares.at(Registrant(i + 2));
+        UNIT_ASSERT_VALUES_EQUAL(share, baseShare + cumulative - redistributed);
+        redistributed = cumulative;
+        total += share;
+    }
+    UNIT_ASSERT_VALUES_EQUAL(total, Limit);
+    UNIT_ASSERT_VALUES_EQUAL(plan.LimitBytes, Limit);
 }
 
 Y_UNIT_TEST(ConcurrentReports) {
@@ -274,12 +347,14 @@ Y_UNIT_TEST(ConcurrentReports) {
     }
     // The writers run for the whole loop; each replacement is written to before the next round
     for (size_t round = 0; round < Rounds; ++round) {
-        auto total = collection.GetTotal();
+        const auto report = collection.GetReport();
+        const auto& total = report.GetTotal();
         UNIT_ASSERT_C(total.Used <= (ReporterCount + 1) * FinalUsed, "sum overflow, total.Used = " << total.Used);
         UNIT_ASSERT_C(total.Reclaimable <= total.Used, "clamp broken, total.Reclaimable = " << total.Reclaimable);
         UNIT_ASSERT_C(total.Demand >= total.Used, "clamp broken, total.Demand = " << total.Demand);
-        collection.ComputeLimitShares(total.Used / 2);
-        collection.ComputeReleaseRequests(total.Used / 2);
+        const auto plan = report.PlanLimits(total.Used / 2);
+        UNIT_ASSERT_VALUES_EQUAL(plan.Shares.size(), ReporterCount + 1);
+        UNIT_ASSERT_GE(report.GetUsageAfterReclaim(total.Used / 2), total.Used - total.Reclaimable);
         UNIT_ASSERT(collection.Unregister(Registrant(100)));
         victims.push_back(collection.Register(Registrant(100)));
         const ui64 writesBefore = victimWrites.load();
@@ -294,7 +369,9 @@ Y_UNIT_TEST(ConcurrentReports) {
     }
 
     // Every writer ends on a known report into its current object, so the sum is exact
-    AssertReport(collection.GetTotal(), (ReporterCount + 1) * FinalUsed, ReporterCount * (FinalUsed + 2) + FinalUsed, 0);
+    AssertReport(
+        collection.GetReport().GetTotal(), (ReporterCount + 1) * FinalUsed,
+        ReporterCount * (FinalUsed + 2) + FinalUsed, 0);
 }
 
 }

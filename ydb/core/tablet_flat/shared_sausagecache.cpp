@@ -318,16 +318,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         Counters.ActiveLimitBytes->Set(newLimit);
     }
 
-    ui64 GetActivePagesReservationBytes(ui64 cacheLimit) const {
-        if (cacheLimit == Max<ui64>()) {
-            return cacheLimit;
-        }
-        const auto bytes = static_cast<unsigned __int128>(cacheLimit)
-            * Config.GetActivePagesReservationPercent()
-            / 100;
-        return static_cast<ui64>(Min<unsigned __int128>(bytes, Max<ui64>()));
-    }
-
     bool CanEvictRegularForPreload(ui64 usageLimit, ui64 configActiveReservedBytes) const {
         // Plan preload eviction with all live metadata charged. Ordinary collection expiry
         // may release descriptors and make a later preload possible.
@@ -354,7 +344,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         ui64 evictedBytes = 0;
         ui64 evictedInMemoryBytes = 0;
         // TODO: get rid of active pages reservation
-        const ui64 configActiveReservedBytes = GetActivePagesReservationBytes(cacheLimit);
+        const ui64 configActiveReservedBytes = NMemory::GetActivePagesReservationBytes(
+            cacheLimit, Config.GetActivePagesReservationPercent());
 
         THashSet<TCollection*> recheck;
         // EvictNext selects regular pages first. Metadata occupies part of the active reservation.
@@ -2322,6 +2313,9 @@ public:
                     .Used = usedBytes,
                     .Demand = usedBytes,
                     .Reclaimable = StatActiveBytes,
+                    .MetadataBytes = StatMetadataBytes,
+                    .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
+                    .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
                 });
         }
     }

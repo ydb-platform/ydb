@@ -5487,13 +5487,6 @@ void TPQTabletFixture::SendAcquireExclusiveLock()
                        new TEvPQ::TEvAcquireExclusiveLock());
 }
 
-class TEvReadTestEventHandle: public NActors::IEventHandle {
-public:
-    TEvReadTestEventHandle(THolder<TEvPQ::TEvRead>&& event, const TActorId& sender)
-        : NActors::IEventHandle(TActorId{}, sender, event.Release())
-    {}
-};
-
 void TPQTabletFixture::SendAcquireReadQuota(ui64 cookie, const TActorId& sender) {
     EnsureReadQuoterExists();
 
@@ -5514,7 +5507,7 @@ void TPQTabletFixture::SendAcquireReadQuota(ui64 cookie, const TActorId& sender)
         false, // externalOperation
         TActorId{} // pipeClient
     );
-    auto handle = new TEvReadTestEventHandle(std::move(request), sender);
+    auto handle = NActors::IEventHandle::Create({}, sender, request.Release());
     Ctx->Runtime->Send(ReadQuoter->Quoter,
                        Ctx->Edge,
                        new TEvPQ::TEvRequestQuota(cookie, handle));

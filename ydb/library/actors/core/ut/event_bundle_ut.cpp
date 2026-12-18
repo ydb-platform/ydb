@@ -92,18 +92,15 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }
 
-    Y_UNIT_TEST(EnvelopePreservesExternalPayloadOwnership) {
-        std::atomic<unsigned> destroyed = 0;
-        auto* original = new TEvTracked(destroyed);
-        auto handle = std::make_unique<IEventHandle>(TActorId{}, TActorId{}, original, 0, 37);
-        UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, 37);
-        auto payload = handle->ReleaseBase();
-        UNIT_ASSERT_VALUES_EQUAL(payload.Get(), static_cast<IEventBase*>(original));
-        handle.reset();
-        payload.Reset();
-        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+    static_assert(!std::is_constructible_v<IEventHandle, TActorId, TActorId, IEventBase*>);
+    static_assert(!std::is_constructible_v<IEventHandle, ui32, ui32, TActorId, TActorId,
+        TIntrusivePtr<TEventSerializedData>, ui64>);
+    static_assert(!std::is_constructible_v<IEventHandle, TActorId, ui32, ui32, TActorId, TActorId,
+        TIntrusivePtr<TEventSerializedData>, ui64, TScopeId, NWilson::TTraceId>);
+
+    Y_UNIT_TEST(HandleConstructionFailureReleasesOrdinaryPayload) {
         unsigned failed = 0;
-        UNIT_ASSERT_EXCEPTION(THolder<IEventHandle>(new IEventHandle({}, {}, new TEvThrowing(failed, false))), yexception);
+        UNIT_ASSERT_EXCEPTION(IEventHandle::CreateUnique(TActorId{}, TActorId{}, new TEvThrowing(failed, false)), yexception);
         UNIT_ASSERT_VALUES_EQUAL(failed, 1);
     }
 

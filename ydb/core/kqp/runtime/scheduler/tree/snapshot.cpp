@@ -30,7 +30,11 @@ TTreeElement::TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin
     : TTreeElementBase(GetOriginId(origin))
     , TStaticAttributes(attrs)
     , Origin(origin)
-{}
+{
+    AllMemoryUsage = origin->AllMemoryUsage;
+    ElasticMemoryUsage = Min<ui64>(origin->ElasticMemoryUsage, AllMemoryUsage);
+    MandatoryMemoryUsage = AllMemoryUsage - ElasticMemoryUsage;
+}
 
 void TTreeElement::AccountSnapshotDuration(TDuration period) {
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
@@ -59,6 +63,7 @@ ui64 TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration) {
     CpuGuarantee = Min<ui64>(GetCpuGuarantee(), CpuActualDemand);
 
     AllMemoryDemand = Min<ui64>(AllMemoryDemand, GetMemoryLimit());
+    ElasticMemoryDemand = Min<ui64>(ElasticMemoryDemand, GetMemoryLimit());
     return AllMemoryDemand;
 }
 
@@ -396,15 +401,18 @@ ui64 TQuery::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
 
     if (IsClosing()) {
         AllMemoryDemand = AllMemoryUsage;
+        ElasticMemoryDemand = ElasticMemoryUsage;
         HasActiveMemoryConsumer = false;
     } else {
-        AllMemoryDemand = Max(AllMemoryDemand, AllMemoryUsage);
+        ElasticMemoryDemand = ElasticMemoryUsage + Min(ElasticMemoryDemand, Infinity() - ElasticMemoryUsage);
+        const ui64 liveAllMemoryDemand = MandatoryMemoryUsage + Min(ElasticMemoryDemand, Infinity() - MandatoryMemoryUsage);
+        AllMemoryDemand = Max(AllMemoryDemand, liveAllMemoryDemand);
         HasActiveMemoryConsumer = GetMemoryLimit() > 0;
     }
-    const ui64 unclampedDemand = GetMemoryLimit() > 0 ? AllMemoryDemand : 0;
+    const ui64 unclampedAllMemoryDemand = GetMemoryLimit() > 0 ? AllMemoryDemand : 0;
 
     TTreeElement::UpdateBottomUp(totalCpuLimit, period);
-    return unclampedDemand;
+    return unclampedAllMemoryDemand;
 }
 
 ui64 TQuery::CalculateRawCpuActualDemand(TDuration period) const {
@@ -508,22 +516,25 @@ ui64 TPool::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
     PreciseCpuActualDemand = 0;
     CpuBurstUsage = 0;
     CpuBurstThrottle = 0;
-    ui64 childrenMemoryDemand = 0;
-    ui64 unclampedMemoryDemand = 0;
+    ui64 childrenAllMemoryDemand = 0;
+    ui64 childrenElasticMemoryDemand = 0;
+    ui64 unclampedAllMemoryDemand = 0;
     bool hasActiveMemoryChild = false;
     ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
-        const ui64 childUnclampedDemand = child->UpdateBottomUp(totalCpuLimit, period);
-        unclampedMemoryDemand += Min(childUnclampedDemand, Infinity() - unclampedMemoryDemand);
+        const ui64 childUnclampedAllMemoryDemand = child->UpdateBottomUp(totalCpuLimit, period);
+        unclampedAllMemoryDemand += Min(childUnclampedAllMemoryDemand, Infinity() - unclampedAllMemoryDemand);
         CpuMaxDemand += child->CpuMaxDemand;
         PreciseCpuActualDemand += child->PreciseCpuActualDemand;
         CpuBurstUsage += child->CpuBurstUsage;
         CpuBurstThrottle += child->CpuBurstThrottle;
         if (!dynamic_cast<const TDefaultPool*>(child)) {
-            childrenMemoryDemand += Min(child->AllMemoryDemand, Infinity() - childrenMemoryDemand);
+            childrenAllMemoryDemand += Min(child->AllMemoryDemand, Infinity() - childrenAllMemoryDemand);
+            childrenElasticMemoryDemand += Min(child->ElasticMemoryDemand, Infinity() - childrenElasticMemoryDemand);
             hasActiveMemoryChild |= child->HasActiveMemoryConsumer;
         }
     });
-    AllMemoryDemand = childrenMemoryDemand;
+    AllMemoryDemand = childrenAllMemoryDemand;
+    ElasticMemoryDemand = childrenElasticMemoryDemand;
     HasActiveMemoryConsumer = hasActiveMemoryChild && GetMemoryLimit() > 0;
 
     if (CpuMaxDemand > 0) {
@@ -536,7 +547,7 @@ ui64 TPool::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
     }
 
     TTreeElement::UpdateBottomUp(totalCpuLimit, period);
-    return unclampedMemoryDemand;
+    return unclampedAllMemoryDemand;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -550,16 +561,28 @@ TDefaultPool::TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional
 }
 
 ui64 TDefaultPool::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
-    const ui64 poolDemand = AllMemoryDemand;
-    ui64 childrenUsage = 0;
+    const ui64 poolAllMemoryDemand = AllMemoryDemand;
+    const ui64 poolElasticMemoryDemand = ElasticMemoryDemand;
+    ui64 childrenAllMemoryUsage = 0;
+    ui64 childrenElasticMemoryUsage = 0;
     ForEachChild<TQuery>([&](const TQuery* query, size_t) {
-        childrenUsage += Min(query->AllMemoryUsage, Infinity() - childrenUsage);
+        childrenAllMemoryUsage += Min(query->AllMemoryUsage, Infinity() - childrenAllMemoryUsage);
+        childrenElasticMemoryUsage += Min(query->ElasticMemoryUsage, Infinity() - childrenElasticMemoryUsage);
     });
-    const ui64 directUsage = AllMemoryUsage > childrenUsage ? AllMemoryUsage - childrenUsage : 0;
-    const ui64 directDemand = Max(poolDemand, directUsage);
+    const ui64 directAllMemoryUsage = AllMemoryUsage > childrenAllMemoryUsage
+        ? AllMemoryUsage - childrenAllMemoryUsage : 0;
+    const ui64 directElasticMemoryUsage = ElasticMemoryUsage > childrenElasticMemoryUsage
+        ? Min(ElasticMemoryUsage - childrenElasticMemoryUsage, directAllMemoryUsage) : 0;
+    const ui64 directMandatoryMemoryUsage = directAllMemoryUsage - directElasticMemoryUsage;
+    const ui64 directElasticMemoryDemand = directElasticMemoryUsage
+        + Min(poolElasticMemoryDemand, Infinity() - directElasticMemoryUsage);
+    const ui64 directLiveAllMemoryDemand = directMandatoryMemoryUsage
+        + Min(directElasticMemoryDemand, Infinity() - directMandatoryMemoryUsage);
+    const ui64 directAllMemoryDemand = Max(poolAllMemoryDemand, directLiveAllMemoryDemand);
 
-    const ui64 childrenDemand = TPool::UpdateBottomUp(totalCpuLimit, period);
-    AllMemoryDemand = directDemand + Min(childrenDemand, Infinity() - directDemand);
+    const ui64 childrenAllMemoryDemand = TPool::UpdateBottomUp(totalCpuLimit, period);
+    ElasticMemoryDemand += Min(directElasticMemoryDemand, Infinity() - ElasticMemoryDemand);
+    AllMemoryDemand = directAllMemoryDemand + Min(childrenAllMemoryDemand, Infinity() - directAllMemoryDemand);
     return AllMemoryDemand;
 }
 

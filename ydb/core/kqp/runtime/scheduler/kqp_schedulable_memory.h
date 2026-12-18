@@ -25,8 +25,8 @@ public:
 
     // Refused when the memory doesn't fit into the fair-shares or the total limit; the optional
     // memory - into their elastic parts.
-    bool TryIncreaseUsage(ui64 bytes, bool optional = false);
-    void DecreaseUsage(ui64 bytes);
+    bool TryIncreaseUsage(ui64 bytes, bool optional);
+    void DecreaseUsage(ui64 bytes, bool optional);
 
     // Increases the usage unconditionally - may exceed any limit.
     void IncreaseUsage(ui64 bytes);
@@ -42,6 +42,8 @@ public:
 private:
     NHdrf::NDynamic::TTreeElement* GetLeaf() const;
     NHdrf::NDynamic::TTreeElement* NextParent(const NHdrf::NDynamic::TTreeElement* node) const;
+    void SetElasticMemoryDemand(ui64 bytes);
+    void ClearElasticMemoryDemand();
 
 private:
     // The query, if there is one, otherwise the pool itself. The query keeps the pointer to its pool even after it's
@@ -52,6 +54,7 @@ private:
     const NHdrf::NDynamic::TTreeElement* SkippedDatabase = nullptr;
     const double ElasticMemoryPercent;
     std::atomic<ui64> AllMemoryDemand = 0;
+    std::atomic<ui64> ElasticMemoryDemand = 0;
 };
 
 // Whether the memory of the queries is taken from the scheduler, see TComputeScheduler::IsMemoryEnabled - otherwise

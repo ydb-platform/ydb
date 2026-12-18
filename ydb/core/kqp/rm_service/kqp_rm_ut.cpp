@@ -3699,7 +3699,8 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(weak.lock()->GetCurrentQuota(), 278);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 278);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 300);
+        // 278 live mandatory usage + 100 unsatisfied optional request from AllocateQuota(100, true) above
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 278 + 100);
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 1);
         AssertSchedulerTxStats(rm, 128, 99);
         t1.reset(); // then its task quota manager dies and returns the 64 it grew by
@@ -4000,9 +4001,14 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
             UNIT_ASSERT_VALUES_EQUAL(usage(), 600 + 160 + 96 + 120); // the 256 stay prepaid in the channel manager until it dies
             query->FreeQuota(120);
             query->FreeQuota(600);
+            const auto defaultPool = scheduler->GetOrCreateMemoryPool(DATABASE_ID, "");
             UNIT_ASSERT_VALUES_EQUAL(usage(), 160 + 96);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->ElasticMemoryUsage.load(), 160);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->GetMandatoryMemoryUsage(), 96);
             cm.reset();
             UNIT_ASSERT_VALUES_EQUAL(usage(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->ElasticMemoryUsage.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->GetMandatoryMemoryUsage(), 0);
             UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 0);
         }
     }

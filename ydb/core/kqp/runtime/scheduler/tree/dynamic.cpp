@@ -73,8 +73,8 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuUsage = CpuUsage;
     newQuery->CpuThrottle = CpuThrottle;
 
-    newQuery->AllMemoryUsage = AllMemoryUsage;
     newQuery->AllMemoryDemand = AllMemoryDemand;
+    newQuery->ElasticMemoryDemand = ElasticMemoryDemand;
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
     }
@@ -269,8 +269,6 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
         }
     }
 
-    newPool->AllMemoryUsage = AllMemoryUsage;
-
     if (Counters) {
         const auto& attrs = newPool->GetConfiguredAttributes();
         Counters->Limit->Set(attrs.GetCpuLimit() * 1'000'000);
@@ -326,6 +324,7 @@ TDefaultPool::TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounter
 NSnapshot::TPool* TDefaultPool::CreateSnapshot(const NStatic::TPoolPtr& pool) {
     auto* snapshot = new NSnapshot::TDefaultPool(shared_from_this(), Counters, pool);
     snapshot->AllMemoryDemand = AllMemoryDemand;
+    snapshot->ElasticMemoryDemand = ElasticMemoryDemand;
     return snapshot;
 }
 
@@ -342,7 +341,6 @@ TDatabase::TDatabase(const TDatabaseId& id)
 NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
     const auto staticPool = GetStaticPool();
     auto* newDatabase = new NSnapshot::TDatabase(shared_from_this(), staticPool);
-    newDatabase->AllMemoryUsage = AllMemoryUsage;
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         newDatabase->AddPool(NSnapshot::TPoolPtr(pool->TakeSnapshot()));
     });
@@ -380,7 +378,6 @@ NSnapshot::TRoot* TRoot::TakeSnapshot() {
     // The scheduler holds its tree lock until all children have captured the same static version.
     const auto tree = GetStaticTree();
     auto* newRoot = new NSnapshot::TRoot(shared_from_this(), tree, TimeProvider ? TimeProvider->Now() : TMonotonic::Now());
-    newRoot->AllMemoryUsage = AllMemoryUsage;
     const ui64 totalCpuLimit = tree->TotalCpuLimit;
     const ui64 totalMemoryLimit = tree->TotalMemoryLimit;
 

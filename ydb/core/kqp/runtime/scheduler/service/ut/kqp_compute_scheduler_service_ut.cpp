@@ -420,12 +420,12 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
                 UNIT_ASSERT_VALUES_EQUAL(second->GetSnapshot()->MemoryFairShare, 300);
                 NScheduler::TSchedulableMemory firstMemory(first);
                 NScheduler::TSchedulableMemory secondMemory(second);
-                UNIT_ASSERT(!firstMemory.TryIncreaseUsage(301));
-                UNIT_ASSERT(firstMemory.TryIncreaseUsage(200));
-                UNIT_ASSERT(secondMemory.TryIncreaseUsage(100));
-                UNIT_ASSERT(!secondMemory.TryIncreaseUsage(1));
-                firstMemory.DecreaseUsage(200);
-                secondMemory.DecreaseUsage(100);
+                UNIT_ASSERT(!firstMemory.TryIncreaseUsage(301, false));
+                UNIT_ASSERT(firstMemory.TryIncreaseUsage(200, false));
+                UNIT_ASSERT(secondMemory.TryIncreaseUsage(100, false));
+                UNIT_ASSERT(!secondMemory.TryIncreaseUsage(1, false));
+                firstMemory.DecreaseUsage(200, false);
+                secondMemory.DecreaseUsage(100, false);
             }
         }
     }
@@ -654,7 +654,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(recorder->Used.load(), 10_MB);
         UNIT_ASSERT_VALUES_EQUAL(recorder->Demand.load(), 10_MB);
 
-        memory.DecreaseUsage(10_MB);
+        memory.DecreaseUsage(10_MB, false);
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(recorder->Used.load(), 0);
     }
@@ -765,7 +765,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Limit, 1000_MB);
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Usage, 10_MB);
 
-        memory.DecreaseUsage(10_MB);
+        memory.DecreaseUsage(10_MB, false);
     }
 
     /* Scenario:

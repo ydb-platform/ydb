@@ -117,9 +117,11 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
         // nominal share is compressed by sibling overshoot or an unpropagated limit shrink, while
         // keeping compliant subtrees isolated from peers using their own mandatory cushions.
         if (bytes <= static_cast<ui64>(std::numeric_limits<i64>::max()) && GetAvailability() < static_cast<i64>(bytes)) {
+            SetElasticMemoryDemand(bytes);
             return false;
         }
         if (!TryIncrease(leaf->AllMemoryUsage, bytes, GetElasticPart(leaf->MemoryFairShare, ElasticMemoryPercent))) {
+            SetElasticMemoryDemand(bytes);
             return false;
         }
         for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
@@ -142,12 +144,26 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
         for (TTreeElement* node = leaf; node != failed; node = NextParent(node)) {
             node->AllMemoryUsage -= bytes;
         }
+        if (optional) {
+            SetElasticMemoryDemand(bytes);
+        }
         return false;
     }
 
     if (optional && !SkippedDatabase && GetAvailability() < 0) {
-        DecreaseUsage(bytes);
+        for (TTreeElement* node = leaf; node; node = NextParent(node)) {
+            [[maybe_unused]] const auto prevUsage = node->AllMemoryUsage.fetch_sub(bytes);
+            Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
+        }
+        SetElasticMemoryDemand(bytes);
         return false;
+    }
+
+    if (optional) {
+        for (TTreeElement* node = leaf; node; node = NextParent(node)) {
+            node->ElasticMemoryUsage += bytes;
+        }
+        ClearElasticMemoryDemand();
     }
 
     return true;
@@ -160,6 +176,7 @@ void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
 }
 
 TSchedulableMemory::~TSchedulableMemory() {
+    ClearElasticMemoryDemand();
     DecreaseDemand(AllMemoryDemand);
 }
 
@@ -181,10 +198,43 @@ void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
     Y_DEBUG_ABORT_UNLESS(prevLeafDemand >= bytes);
 }
 
-void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
-    for (TTreeElement* parent = GetLeaf(); parent; parent = NextParent(parent)) {
+void TSchedulableMemory::DecreaseUsage(ui64 bytes, bool optional) {
+    if (!bytes) {
+        return;
+    }
+    TTreeElement* leaf = GetLeaf();
+    for (TTreeElement* parent = leaf; parent; parent = NextParent(parent)) {
+        if (optional) {
+            [[maybe_unused]] const auto prevElastic = parent->ElasticMemoryUsage.fetch_sub(bytes);
+            Y_DEBUG_ABORT_UNLESS(prevElastic >= bytes);
+        }
         [[maybe_unused]] const auto prevUsage = parent->AllMemoryUsage.fetch_sub(bytes);
         Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
+    }
+    if (optional || leaf->AllMemoryUsage == 0) {
+        ClearElasticMemoryDemand();
+    }
+}
+
+void TSchedulableMemory::SetElasticMemoryDemand(ui64 bytes) {
+    if (!bytes || ElasticMemoryDemand.load(std::memory_order_relaxed) == bytes) {
+        return;
+    }
+    TTreeElement* leaf = GetLeaf();
+    leaf->ElasticMemoryDemand.fetch_add(bytes);
+    if (const ui64 replaced = ElasticMemoryDemand.exchange(bytes)) {
+        [[maybe_unused]] const auto prevLeaf = leaf->ElasticMemoryDemand.fetch_sub(replaced);
+        Y_DEBUG_ABORT_UNLESS(prevLeaf >= replaced);
+    }
+}
+
+void TSchedulableMemory::ClearElasticMemoryDemand() {
+    if (!ElasticMemoryDemand.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (const ui64 claimed = ElasticMemoryDemand.exchange(0)) {
+        [[maybe_unused]] const auto prevLeaf = GetLeaf()->ElasticMemoryDemand.fetch_sub(claimed);
+        Y_DEBUG_ABORT_UNLESS(prevLeaf >= claimed);
     }
 }
 

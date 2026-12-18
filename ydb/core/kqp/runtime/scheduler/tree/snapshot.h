@@ -24,7 +24,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 MemoryFairShare = 0;
         ui64 MemoryStartShare = 0; // fallback weighted share for cold-starting a query when MemoryFairShare is 0
         ui64 AllMemoryDemand = 0;
+        ui64 ElasticMemoryDemand = 0;
         ui64 AllMemoryUsage = 0;
+        ui64 MandatoryMemoryUsage = 0;
+        ui64 ElasticMemoryUsage = 0;
         bool HasActiveMemoryConsumer = false;
 
         explicit TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin, const TStaticAttributes& attrs = {});

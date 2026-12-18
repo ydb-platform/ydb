@@ -48,12 +48,20 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> ReadBurstUsage = 0;
 
         std::atomic<ui64> AllMemoryUsage = 0;
+        std::atomic<ui64> ElasticMemoryUsage = 0;
         std::atomic<ui64> AllMemoryDemand = 0;
+        std::atomic<ui64> ElasticMemoryDemand = 0;
         std::atomic<ui64> MemoryFairShare = Infinity();
 
         // TODO: implement Read resource - for now it's only per datashard.
 
         explicit TTreeElement(const TId& id) : TTreeElementBase(id) {}
+
+        ui64 GetMandatoryMemoryUsage() const {
+            const ui64 all = AllMemoryUsage;
+            const ui64 elastic = ElasticMemoryUsage;
+            return all > elastic ? all - elastic : 0;
+        }
 
         TPool* GetParent() const;
 

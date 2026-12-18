@@ -180,7 +180,7 @@ public:
             if (const auto memIt = Memories.find(qid); memIt != Memories.end()) {
                 StopTasksForQuery(qid);
                 if (const ui64 bytes = memIt->second.Usage) {
-                    memIt->second.Memory->DecreaseUsage(bytes);
+                    FreeEntryMemory(memIt->second, bytes);
                 }
                 Memories.erase(memIt);
                 if (const auto queryIt = Queries.find(qid); queryIt != Queries.end()) {
@@ -230,10 +230,14 @@ public:
         } else if (cmd == "mem") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Bytes");
+            const bool optional = num(3) != 0;
             auto& entry = GetMemoryEntry(qid);
-            const bool ok = entry.Memory->TryIncreaseUsage(bytes, num(3) != 0);
+            const bool ok = entry.Memory->TryIncreaseUsage(bytes, optional);
             if (ok) {
                 entry.Usage += bytes;
+                if (optional) {
+                    entry.ElasticUsage += bytes;
+                }
             }
             reply << (ok ? "ok" : "no");
         } else if (cmd == "force_mem") {
@@ -260,8 +264,7 @@ public:
             const auto bytes = nonNegative(2, "Bytes");
             auto& entry = GetMemoryEntry(qid);
             Y_ENSURE(bytes <= entry.Usage, "Cannot free " << bytes << " bytes: query holds " << entry.Usage);
-            entry.Memory->DecreaseUsage(bytes);
-            entry.Usage -= bytes;
+            FreeEntryMemory(entry, bytes);
             reply << "ok";
         } else if (cmd == "avail") {
             reply << GetMemoryEntry(num(1)).Memory->GetAvailability();
@@ -393,8 +396,21 @@ private:
         TSchedulableMemoryPtr InitialMemory;
         NHdrf::NDynamic::TPool* Pool = nullptr;
         ui64 Usage = 0;
+        ui64 ElasticUsage = 0;
         ui64 Demand = 0;
     };
+
+    static void FreeEntryMemory(TMemoryEntry& entry, ui64 bytes) {
+        const ui64 elasticBytes = Min(bytes, entry.ElasticUsage);
+        if (elasticBytes) {
+            entry.Memory->DecreaseUsage(elasticBytes, true);
+            entry.ElasticUsage -= elasticBytes;
+        }
+        if (const ui64 mandatoryBytes = bytes - elasticBytes) {
+            entry.Memory->DecreaseUsage(mandatoryBytes, false);
+        }
+        entry.Usage -= bytes;
+    }
 
     TMemoryEntry& GetMemoryEntry(i64 qid) {
         const auto it = Memories.find(qid);

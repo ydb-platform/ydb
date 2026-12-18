@@ -24,6 +24,11 @@ bool TOlapOptionsDescription::ApplyUpdate(const TOlapOptionsUpdate& schemaUpdate
             .Reset = [this] { CompactionPlannerConstructor = {}; },
         },
         {
+            .Names = { "COMPACTION_RESOURCE_POOL" },
+            .IsSet = schemaUpdate.GetCompactionResourcePool().has_value(),
+            .Reset = [this] { CompactionResourcePool.reset(); },
+        },
+        {
             .Names = { "METADATA_MEMORY_MANAGER", "METADATA_MEMORY_MANAGER.CLASS_NAME" },
             .IsSet = schemaUpdate.GetMetadataManagerConstructor().HasObject(),
             .Reset = [this] { MetadataManagerConstructor = {}; },
@@ -92,6 +97,9 @@ bool TOlapOptionsDescription::ApplyUpdate(const TOlapOptionsUpdate& schemaUpdate
     if (schemaUpdate.GetCompactionPlannerConstructor().HasObject()) {
         CompactionPlannerConstructor = schemaUpdate.GetCompactionPlannerConstructor();
     }
+    if (schemaUpdate.GetCompactionResourcePool()) {
+        CompactionResourcePool = schemaUpdate.GetCompactionResourcePool();
+    }
     if (schemaUpdate.GetMetadataManagerConstructor().HasObject()) {
         MetadataManagerConstructor = schemaUpdate.GetMetadataManagerConstructor();
     }
@@ -112,6 +120,9 @@ void TOlapOptionsDescription::Parse(const NKikimrSchemeOp::TColumnTableSchema& t
 
     if (tableSchema.GetOptions().HasScanReaderPolicyName()) {
         ScanReaderPolicyName = tableSchema.GetOptions().GetScanReaderPolicyName();
+    }
+    if (tableSchema.GetOptions().HasCompactionResourcePool()) {
+        CompactionResourcePool = tableSchema.GetOptions().GetCompactionResourcePool();
     }
     if (tableSchema.GetOptions().HasDeduplicationEnabled()) {
         DeduplicationEnabled = tableSchema.GetOptions().GetDeduplicationEnabled();
@@ -144,6 +155,9 @@ void TOlapOptionsDescription::Serialize(NKikimrSchemeOp::TColumnTableSchema& tab
 
     if (ScanReaderPolicyName) {
         tableSchema.MutableOptions()->SetScanReaderPolicyName(*ScanReaderPolicyName);
+    }
+    if (CompactionResourcePool) {
+        tableSchema.MutableOptions()->SetCompactionResourcePool(*CompactionResourcePool);
     }
     if (DeduplicationEnabled) {
         tableSchema.MutableOptions()->SetDeduplicationEnabled(*DeduplicationEnabled);

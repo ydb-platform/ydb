@@ -41,6 +41,11 @@ public:
     /// TODO: Remove this method once automatic pool discovery is implemented.
     virtual void TrackPool(const TString& databaseId, const TString& poolId) = 0;
 
+    // A cold or missing pool has no policy. A lookup also initiates its subscription.
+    virtual std::optional<NResourcePool::TPoolSettings> GetPoolSettings(const TString& /*databaseId*/, const TString& /*poolId*/) {
+        return std::nullopt;
+    }
+
     /// Creates a classifier for queries.
     /// Returns nullptr when:
     ///  - the workload manager has not published its state yet (still initializing),

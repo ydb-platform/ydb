@@ -29,6 +29,11 @@ protected:
 public:
     virtual ~IRequest() = default;
 
+    // Called immediately before granting a queue slot. A declined request may retry later.
+    virtual bool TryAcquireResources() {
+        return true;
+    }
+
     void OnAllocated(const std::shared_ptr<TAllocationGuard>& guard) {
         return DoOnAllocated(guard);
     }

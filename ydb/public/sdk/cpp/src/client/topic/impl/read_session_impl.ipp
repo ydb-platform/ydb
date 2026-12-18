@@ -3511,6 +3511,7 @@ requires (!UseMigrationProtocol)
         TReadSessionEvent::TDataReceivedEvent::TMessageInformation messageInfo(
             startOffset, batch.producer_id(), seqNo, createTime, batchWriteTimestamp,
             meta, messageMeta, encodedBatch.uncompressed_size(), batch.producer_id(), encodedBatch.messages_count());
+        messageInfo.CommitOffset = Max(startOffset, CommittedOffset);
         if (GetDoDecompress()) {
             result.Messages.emplace_back(encodedBatch.data(), error, std::move(messageInfo), partitionStream);
         } else {

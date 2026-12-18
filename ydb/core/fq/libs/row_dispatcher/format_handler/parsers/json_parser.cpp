@@ -194,7 +194,10 @@ public:
     }
 
     bool ParseNestedValue(simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue, TStatus& status,
-        const NKikimr::NMiniKQL::TType* type, bool isOptional) const {
+        const NKikimr::NMiniKQL::TType* type, bool isOptional, std::string_view* rawJson = nullptr) const {
+        if (rawJson) {
+            *rawJson = jsonValue.raw_json_token();
+        }
         Y_ENSURE(HolderFactory);   // should be already verified by ParseNestedType
         simdjson::builtin::ondemand::json_type cellType;
         CHECK_JSON_ERROR(jsonValue.type().get(cellType)) {
@@ -228,7 +231,7 @@ public:
             case NKikimr::NMiniKQL::TTypeBase::EKind::Optional: {
                 Y_ENSURE(!isOptional);
                 return ParseNestedValue(
-                    std::move(jsonValue), resultValue, status, AS_TYPE(NKikimr::NMiniKQL::TOptionalType, type)->GetItemType(), true);
+                    std::move(jsonValue), resultValue, status, AS_TYPE(NKikimr::NMiniKQL::TOptionalType, type)->GetItemType(), true, rawJson);
             }
 
             case NKikimr::NMiniKQL::TTypeBase::EKind::List: {
@@ -240,7 +243,8 @@ public:
                 auto listType = AS_TYPE(NKikimr::NMiniKQL::TListType, type);
                 auto itemType = listType->GetItemType();
                 auto listBuilder = HolderFactory->NewList();
-                for (auto elt : jsonValue.get_array()) {
+                auto jsonArray = jsonValue.get_array();
+                for (auto elt : jsonArray) {
                     simdjson::builtin::ondemand::value eltValue;
                     CHECK_JSON_ERROR(elt.get(eltValue)) {
                         SetParsingError(error, jsonValue, "parse as array", status);
@@ -251,6 +255,12 @@ public:
                         return false;
                     }
                     listBuilder->Add(std::move(value));
+                }
+                if (rawJson) {
+                    CHECK_JSON_ERROR(jsonArray.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture array", status);
+                        return false;
+                    }
                 }
                 resultValue = listBuilder->Build();
                 break;
@@ -267,7 +277,8 @@ public:
                 NYql::NUdf::TUnboxedValue* resultValues;
                 resultValue = HolderFactory->CreateDirectArrayHolder(elementsCount, resultValues);
                 size_t idx = 0;
-                for (auto elt : jsonValue.get_array()) {
+                auto jsonArray = jsonValue.get_array();
+                for (auto elt : jsonArray) {
                     if (idx == elementsCount) {
                         break;
                     }
@@ -280,6 +291,12 @@ public:
                         return false;
                     }
                     ++idx;
+                }
+                if (rawJson) {
+                    CHECK_JSON_ERROR(jsonArray.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture tuple", status);
+                        return false;
+                    }
                 }
                 for (; idx != elementsCount; ++idx) {
                     // tail must be optional
@@ -310,7 +327,8 @@ public:
 
                 NYql::NUdf::TUnboxedValue* resultValues;
                 resultValue = HolderFactory->CreateDirectArrayHolder(membersCount, resultValues);
-                for (auto elt : jsonValue.get_object()) {
+                auto jsonObject = jsonValue.get_object();
+                for (auto elt : jsonObject) {
                     std::string_view name;   // fragile; don't use after any other simdjson call
                     {
                         CHECK_JSON_ERROR(ExtractJsonKey(elt, name)) {
@@ -335,6 +353,12 @@ public:
                     }
                 }
 
+                if (rawJson) {
+                    CHECK_JSON_ERROR(jsonObject.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture object", status);
+                        return false;
+                    }
+                }
                 for (ui32 idx = 0; idx != membersCount; ++idx) {
                     if (!resultValues[idx] && structType->GetMemberType(idx)->GetKind() != NKikimr::NMiniKQL::TTypeBase::EKind::Optional) {
                         status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
@@ -360,6 +384,12 @@ public:
                         return false;
                     }
                     if (isEmpty) {
+                        if (rawJson) {
+                            CHECK_JSON_ERROR(jsonObject.raw_json().get(*rawJson)) {
+                                SetParsingError(error, jsonValue, "capture dictionary", status);
+                                return false;
+                            }
+                        }
                         resultValue = HolderFactory->GetEmptyContainerLazy();
                         return true;
                     }
@@ -399,6 +429,12 @@ public:
                         map.emplace(std::move(key), std::move(payload));
                     }
                 }, keyTypes, false, true, nullptr, nullptr, nullptr);
+                if (status.IsSuccess() && rawJson) {
+                    CHECK_JSON_ERROR(jsonObject.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture dictionary", status);
+                        return false;
+                    }
+                }
                 return status.IsSuccess();
             }
 
@@ -972,6 +1008,7 @@ class TSharedJsonProjection {
         TParserVector<size_t> Typed;
         TParserVector<size_t> Json;
         TKind Kind = TKind::Data;
+        bool Direct = false;
         bool SamePrimitive = true;
         bool Mixed = false;
         absl::flat_hash_map<std::string_view, TEdge> Members;
@@ -1068,6 +1105,12 @@ private:
             return node;
         }
         node->Kind = node->Targets[node->Typed.front()].Type->GetKind();
+        if (node->Typed.size() == 1) {
+            // One typed decoder plus any raw Json sinks: preserve the direct
+            // decoder's speed, and capture its container boundaries afterwards.
+            node->Direct = true;
+            return node;
+        }
         for (auto id : node->Typed) {
             auto kind = node->Targets[id].Type->GetKind();
             if (kind != node->Kind) {
@@ -1267,6 +1310,24 @@ private:
         if (node.Typed.empty()) {
             std::string_view raw;
             return !value.raw_json().get(raw) && FinishJson(node, raw);
+        }
+        if (node.Direct) {
+            const auto id = node.Typed.front();
+            const auto& target = node.Targets[id];
+            TStatus status = TStatus::Success();
+            std::string_view raw;
+            if (target.Type->IsData()) {
+                raw = value.raw_json_token();
+                const auto slot = *AS_TYPE(NKikimr::NMiniKQL::TDataType, target.Type)->GetDataSlot();
+                if (!target.Column->ParseDataType(
+                        value, node.Values[id], status, slot, target.Optional, NYql::NUdf::GetDataTypeInfo(slot).Name)) {
+                    return false;
+                }
+            } else if (!target.Column->ParseNestedValue(
+                           value, node.Values[id], status, target.Type, target.Optional, node.Json.empty() ? nullptr : &raw)) {
+                return false;
+            }
+            return FinishJson(node, raw);
         }
         if (node.Kind == TKind::Variant || (node.Kind == TKind::Data && !node.SamePrimitive)) {
             return ReplayLeaf(node, value);

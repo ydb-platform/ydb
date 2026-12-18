@@ -33,11 +33,62 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/scope.h>
 
 #include <atomic>
 #include <functional>
 
 namespace NKikimr::NReplication::NController {
+
+namespace {
+
+class TAttachmentAllocator: public TActorBootstrapped<TAttachmentAllocator> {
+public:
+    TAttachmentAllocator(TActorId txProxy, TActorId allocator)
+        : TxProxy(txProxy)
+        , Allocator(allocator)
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+    }
+
+    STFUNC(StateWork) {
+        Send(ev->Forward(ev->GetTypeRewrite() == TEvTxUserProxy::TEvAllocateTxId::EventType
+            ? Allocator : TxProxy));
+    }
+
+private:
+    const TActorId TxProxy;
+    const TActorId Allocator;
+};
+
+class TAttachmentEventCounter: public TActorBootstrapped<TAttachmentEventCounter> {
+public:
+    TAttachmentEventCounter(TActorId recipient, ui32 type, std::shared_ptr<std::atomic<ui32>> count)
+        : Recipient(recipient)
+        , Type(type)
+        , Count(std::move(count))
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+    }
+
+    STFUNC(StateWork) {
+        if (ev->GetTypeRewrite() == Type) {
+            ++*Count;
+        }
+        Send(ev->Forward(Recipient));
+    }
+
+private:
+    const TActorId Recipient;
+    const ui32 Type;
+    const std::shared_ptr<std::atomic<ui32>> Count;
+};
+
+} // anonymous namespace
 
 Y_UNIT_TEST_SUITE(DstCreator) {
     using namespace NTestHelpers;
@@ -910,6 +961,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
             "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global,
             false /* initialScan */));
+    }
+
+    TActorId StartVectorIndexAttachment(TEnv<>& env, const TPathId& pendingDstPathId, bool cleanup = false) {
+        return env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+            "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global,
+            false /* initialScan */, TReplication::EState::Ready, false /* switchover */,
+            pendingDstPathId, cleanup));
+    }
+
+    void PrepareAttachDst(TEnv<>& env) {
+        auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvPrepareAttachDst>(env.GetSender());
+        UNIT_ASSERT(ev->Get()->DstPathId);
+        env.GetRuntime().Send(ev->Sender, env.GetSender(), new TEvPrivate::TEvPrepareAttachDstResult());
     }
 
     void AssertVectorIndexAttachment(TEnv<>& env, const TPathId& pathId) {
@@ -2036,12 +2102,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Source").GetPathDescription().GetTable().TableIndexesSize(), 2);
     }
-
-    enum class EAttachmentSchemaChange {
-        None,
-        Source,
-        Destination,
-    };
 
     void RecoverAttachment(bool attached, EAttachmentSchemaChange schemaChange, bool doneWithoutSource = false) {
         TEnv env;

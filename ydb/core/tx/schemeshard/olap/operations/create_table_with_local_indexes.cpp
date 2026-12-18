@@ -27,7 +27,11 @@ TVector<ISubOperation::TPtr> CreateColumnTableWithLocalIndexes(TOperationId next
         TOlapSchema tableSchema;
         if (!tableSchema.ParseFromProto(schema, errors, AppData()->ColumnShardConfig.GetAllowNullableColumnsInPK())) {
             TString msg = errors->Ok() ? TString("Failed to parse column table schema") : errors->GetErrorMessage();
-            return {CreateReject(nextId, errors->Ok() ? NKikimrScheme::StatusSchemeError : errors->GetStatus(), msg)};
+            // Preserve schema errors while propagating invalid index parameters.
+            const auto status = !errors->Ok() && errors->GetStatus() == NKikimrScheme::StatusInvalidParameter
+                ? NKikimrScheme::StatusInvalidParameter
+                : NKikimrScheme::StatusSchemeError;
+            return {CreateReject(nextId, status, msg)};
         }
 
         NKikimrSchemeOp::TColumnTableSchema normalizedSchema;

@@ -494,9 +494,16 @@ message TFeatureFlags {
     optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
     // Skip topics with restricted write mode when starting a read session with eligible topics.
     optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+<<<<<<< HEAD
     // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
     // Existing TTL settings continue to execute when the flag is disabled.
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+=======
+    // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
+    // Until either layout is complete, handoffs can also restore a missing copy.
+    optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+>>>>>>> 7831d513e91 (fix datashard : defer async index changes until GLOBAL replication commit (1/3: commit logic) (#63697))
 }

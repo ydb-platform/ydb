@@ -2191,7 +2191,13 @@ public:
     bool LoadLockChangeRecords(NIceDb::TNiceDb& db);
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
+<<<<<<< HEAD
     void ScheduleRemoveAbandonedLockChanges();
+=======
+    void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
+    void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
+    bool ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const;
+>>>>>>> 7831d513e91 (fix datashard : defer async index changes until GLOBAL replication commit (1/3: commit logic) (#63697))
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 
@@ -2347,6 +2353,8 @@ public:
 
     bool CheckChangesQueueOverflow(ui64 cookie = 0) const;
     void CheckChangesQueueNoOverflow(ui64 cookie = 0);
+    ui64 GetChangesQueueItemsLimit() const;
+    ui64 GetChangesQueueBytesLimit() const;
 
     void DeleteReadIterator(TReadIteratorsMap::iterator it);
     void DeleteReadIterator(TReadIteratorsLocalMap::iterator it);
@@ -3131,6 +3139,9 @@ private:
     TControlWrapper ChangeRecordDebugPrint;
 
     TControlWrapper ReadIteratorKeysExtBlobsPrecharge;
+
+    TControlWrapper ChangesQueueItemsLimit;
+    TControlWrapper ChangesQueueBytesLimit;
 
     // Set of InRS keys to remove from local DB.
     THashSet<TReadSetKey> InRSToRemove;

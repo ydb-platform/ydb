@@ -422,6 +422,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
         delete state; // the driver is stopping: this reader has no metrics
         return nullptr;
     }
+    state->GetBufferMetrics().MarkDirty(); // schedules a first snapshot of the buffer series, whatever they hold by then
     // If the control block cannot be allocated, shared_ptr calls the deleter, which retires the state.
     return std::shared_ptr<TReaderMetrics>(state, [](TReaderMetrics* self) {
         if (!self->Retire()) {
@@ -436,8 +437,11 @@ TReaderMetrics::TReaderMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     , Registry(std::move(registry))
     , GaugeRegistry(dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get()))
     , Labels(std::move(labels))
+    , Buffer(std::make_unique<TReaderBufferMetrics>(*this))
 {
 }
+
+TReaderMetrics::~TReaderMetrics() = default;
 
 std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) noexcept {
     try {
@@ -478,6 +482,11 @@ void TReaderMetrics::ResetPartitionAssignments() noexcept {
     for (const auto& [_, topic] : Topics) {
         topic->ClearPartitionAssignments();
     }
+}
+
+void TReaderMetrics::ResetOnAbort() noexcept {
+    ResetPartitionAssignments();
+    Buffer->Clear();
 }
 
 void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) noexcept {

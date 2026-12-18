@@ -2521,8 +2521,12 @@ Y_UNIT_TEST_SUITE(KqpMultishardIndex) {
         CheckWriteIntoRenamingIndex(true);
     }
 
-    Y_UNIT_TEST(CheckPushTopSort) {
+    Y_UNIT_TEST_TWIN(CheckPushTopSort, NewRbo) {
         TKikimrSettings serverSettings;
+        auto* config = serverSettings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(serverSettings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -2546,7 +2550,10 @@ Y_UNIT_TEST_SUITE(KqpMultishardIndex) {
         {
             auto explainResult = session.ExplainDataQuery(query).GetValueSync();
             UNIT_ASSERT_C(explainResult.IsSuccess(), explainResult.GetIssues().ToString());
-            Cerr << "CheckPushTopSort AST: " << explainResult.GetAst() << Endl;
+            const auto& ast = explainResult.GetAst();
+            UNIT_ASSERT_C(!ast.contains("ItemsLimit"), ast);
+            UNIT_ASSERT_C(ast.contains("KqpCnStreamLookup"), ast);
+            UNIT_ASSERT_C(ast.find("TopSort") < ast.find("KqpCnStreamLookup"), ast);
         }
 
         NYdb::NTable::TExecDataQuerySettings execSettings;
@@ -2557,19 +2564,34 @@ Y_UNIT_TEST_SUITE(KqpMultishardIndex) {
                 execSettings)
             .ExtractValueSync();
 
-        
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-
-        AssertTableStats(result, "/Root/MultiShardIndexedWithDataColumn", {
-            .ExpectedReads = 2   // without push down ExpectedReads = 4
-        });
-        AssertTableStats(result, "/Root/MultiShardIndexedWithDataColumn/index/indexImplTable", {
-            .ExpectedReads = 4
-        });
+        AssertTableReads(result, "/Root/MultiShardIndexedWithDataColumn/index/indexImplTable", 4);
+        AssertTableReads(result, "/Root/MultiShardIndexedWithDataColumn", 2);
         CompareYson(R"([
             [[99u];[1000u];["Value1"];#];
             [[103u];[1001u];["Value2"];#]
         ])", FormatResultSetYson(result.GetResultSet(0)));
+
+        // Put two entries on another index shard. Merge the top three keys before lookup, then skip one.
+        AssertSuccessResult(session.ExecuteDataQuery(Q1_(R"(
+            UPSERT INTO `/Root/MultiShardIndexedWithDataColumn` (key, fk, value, ext_value) VALUES
+                (105u, 3000000000u, "Value0", "skip"),
+                (106u, 3000000000u, "Value5", "payload");
+        )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+
+        result = session.ExecuteDataQuery(Q1_(R"(
+            SELECT key, value, ext_value FROM MultiShardIndexedWithDataColumn VIEW index
+            WHERE key > 98
+            ORDER BY fk DESC, value ASC
+            LIMIT 2 OFFSET 1;
+        )"), TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(R"([
+            [[106u];["Value5"];["payload"]];
+            [[103u];["Value2"];#]
+        ])", FormatResultSetYson(result.GetResultSet(0)));
+        AssertTableReads(result, "/Root/MultiShardIndexedWithDataColumn/index/indexImplTable", 6);
+        AssertTableReads(result, "/Root/MultiShardIndexedWithDataColumn", 3);
     }
 }
 

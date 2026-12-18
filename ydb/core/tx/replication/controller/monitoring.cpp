@@ -649,9 +649,10 @@ public:
                 S::Replications::PathLocalId, S::Replications::Database, S::Replications::State,
                 S::Replications::DesiredState, S::Replications::Issue, S::Replications::NextTargetId,
                 S::Replications::DeferredAlter, S::Replications::CommittedStep, S::Replications::CommittedTxId,
-                S::Replications::SourceOffsetMismatch>(db,
+                S::Replications::SourceOffsetMismatch, S::Replications::FirstCommitProposed>(db,
                 {"ID", "Path owner", "Path local ID", "Database", "State", "Desired state", "Issue", "Next target ID",
-                    "Deferred alter", "Committed step", "Committed tx ID", "Source offset mismatch"});
+                    "Deferred alter", "Committed step", "Committed tx ID", "Source offset mismatch",
+                    "First commit proposed"});
         } else if (TableName == "Targets") {
             return ReadTable<S::Targets, S::Targets::ReplicationId, S::Targets::Id, S::Targets::Kind,
                 S::Targets::SrcPath, S::Targets::DstPath, S::Targets::DstState, S::Targets::DstPathOwnerId,

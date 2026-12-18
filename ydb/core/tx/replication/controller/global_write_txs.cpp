@@ -130,6 +130,32 @@ TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     return result;
 }
 
+TWriteTxAssignment TGlobalWriteTxs::AssignSharedWriteTx(const TPendingWriteVersions& pendingVersions) {
+    TWriteTxAssignment result;
+    for (const auto& [version, _] : pendingVersions) {
+        const auto writeTx = FindOrExtendSharedWriteTx(version);
+        if (!writeTx) {
+            result.StopReason = EWriteTxAssignStop::TxIdsExhausted;
+            break;
+        }
+        result.PendingWriteTxIds.push_back(writeTx->WriteTxId);
+    }
+
+    return result;
+}
+
+void TGlobalWriteTxs::JoinEarliestWriteTx(const TPendingWriteVersions& pendingVersions) {
+    if (AssignedTxIds.empty() || pendingVersions.empty()) {
+        return;
+    }
+
+    const auto& range = AssignedTxIds.begin()->first;
+    const auto& version = pendingVersions.begin()->first;
+    if (version < range.From) {
+        ExtendWriteTx(range.To, version);
+    }
+}
+
 std::optional<TAssignedWriteTx> TGlobalWriteTxs::AssignIndexWriteTx(
     const TRowVersion& version,
     const TRowVersion& joinVersion,
@@ -220,6 +246,16 @@ std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrOpenTableWriteTx(
         return std::nullopt;
     }
     return OpenWriteTx(version);
+}
+
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::FindOrExtendSharedWriteTx(const TRowVersion& version) {
+    if (AssignedTxIds.empty()) {
+        return OpenWriteTx(version);
+    }
+    if (const auto writeTx = FindWriteTxForVersion(AssignedTxIds, version)) {
+        return ExtendWriteTx(writeTx->Version, version);
+    }
+    return ExtendLastWriteTx(version);
 }
 
 bool TGlobalWriteTxs::CoverOverflowVersions(

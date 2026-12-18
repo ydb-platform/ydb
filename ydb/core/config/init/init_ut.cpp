@@ -12,6 +12,11 @@
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
+// Inspect the SDK's effective TLS settings without opening a network connection.
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
+
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 
@@ -251,6 +256,16 @@ Y_UNIT_TEST_SUITE(InitStructuredErrors) {
 }
 
 Y_UNIT_TEST_SUITE(SeedNodeBootstrap) {
+    Y_UNIT_TEST(GrpcsUsesTlsWithoutExplicitCa) {
+        TEnvMock env;
+        auto config = CreateDriverConfig({}, "grpcs://localhost:2135", env, {}, "node@builtin");
+        config.SetDiscoveryMode(NYdb::EDiscoveryMode::Off);
+        NYdb::TDriver driver(config);
+        const auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
+        UNIT_ASSERT(state->SslCredentials.IsEnabled);
+        UNIT_ASSERT(state->SslCredentials.CaCert.empty());
+    }
+
     struct TDiscoveryService : Ydb::Discovery::V1::DiscoveryService::Service {
         int Port = 0;
 

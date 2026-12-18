@@ -243,6 +243,13 @@ namespace {
             expression->SetStored(true);
             expression->AddDependencyColumnNames("value");
             column->SetGeneratedProgram(MakeGeneratedValueProgram());
+            NKikimrSchemeOp::TModifyScheme alter;
+            auto& guard = *alter.AddApplyIf();
+            guard.SetPathOwnerId(TableId.PathId.OwnerId);
+            guard.SetPathId(TableId.PathId.LocalPathId);
+            guard.SetPathVersion(ReadShardSchema().GetTableSchemaVersion());
+            guard.SetCheckEntityVersion(true);
+            settings.MutableAlterMainTablePayload()->PackFrom(alter);
             Runtime.SendToPipe(TableId.PathId.OwnerId, Sender,
                 new TEvIndexBuilder::TEvCreateRequest(buildId, "/Root", std::move(settings)), 0, GetPipeConfigWithRetries());
             const auto created = Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(Sender);

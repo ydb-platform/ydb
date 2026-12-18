@@ -456,6 +456,9 @@ class TLocalTableWriter
             auto& data = r.GetData();
 
             auto record = Parser->Parse(ev->Get()->Source, offset, std::move(data));
+            if (!record) {
+                continue;
+            }
 
             if (Mode == EWriteMode::Consistent) {
                 const auto version = TRowVersion(record->GetStep(), record->GetTxId());

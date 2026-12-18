@@ -185,6 +185,55 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         return ev;
     }
 
+    Y_UNIT_TEST_TWIN(IgnoreChecksumControls, Consistent) {
+        using TConfig = TTestTableDescription::TReplicationConfig;
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "checksum_result", .Type = "Utf8"},
+            },
+            .ReplicationConfig = TConfig{
+                .Mode = TConfig::MODE_READ_ONLY,
+                .ConsistencyLevel = Consistent ? TConfig::CONSISTENCY_LEVEL_GLOBAL : TConfig::CONSISTENCY_LEVEL_ROW,
+            },
+        }));
+
+        const auto mode = Consistent ? EWriteMode::Consistent : EWriteMode::Simple;
+        auto writer = env.GetRuntime().Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table"), mode));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+
+        // A batch of controls alone must let the worker commit its source offset.
+        auto poll = env.Send<TEvWorker::TEvPoll>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"checksum_checkpoint":{"ts":[1,1],"algorithm":"CityHash64","algorithm_version":1}})"),
+            TRecord(2, R"({"checksum_result":{"ts":[1,1],"algorithm":"CityHash64","algorithm_version":1,"status":"TIMEOUT"}})"),
+        }));
+        UNIT_ASSERT(!poll->Get()->SkipCommit);
+
+        env.SendAsync(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(3, R"({"key":[1],"update":{"checksum_result":"before"},"ts":[2,1]})"),
+            TRecord(4, R"({"checksum_checkpoint":{"ts":[3,1],"algorithm":"CityHash64","algorithm_version":1}})"),
+            TRecord(5, R"({"checksum_result":{"ts":[3,1],"algorithm":"CityHash64","algorithm_version":1,"status":"SUCCESS","row_count":1,"hash":"0123456789ABCDEF"}})"),
+            TRecord(6, R"({"key":[2],"update":{"checksum_result":"after"},"ts":[4,1]})"),
+        }));
+        if (Consistent) {
+            auto request = env.GetRuntime().GrabEdgeEvent<TEvService::TEvGetTxId>(env.GetSender());
+            const auto& versions = request->Get()->Record.GetVersions();
+            UNIT_ASSERT_VALUES_EQUAL(versions.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(versions[0]), TRowVersion(2, 1));
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(versions[1]), TRowVersion(4, 1));
+            env.SendAsync(writer, MakeTxIdResult({{TRowVersion(10, 0), 1}}));
+        }
+        env.GetRuntime().GrabEdgeEvent<TEvWorker::TEvPoll>(env.GetSender());
+        if (Consistent) {
+            CommitWrites(env.GetRuntime(), {"/Root/Table"}, 1);
+        }
+        auto content = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(content), "key = 1, checksum_result = before\nkey = 2, checksum_result = after");
+    }
+
     Y_UNIT_TEST(ConsistentWrite) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_SERVICE, NLog::PRI_DEBUG);

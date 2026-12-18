@@ -124,6 +124,9 @@ class StandaloneTest(unittest.TestCase):
                         self.fail("controller exited: " + log.read())
                     try:
                         status, state, _ = http_request("http://127.0.0.1:%d/api/state" % port)
+                    except OSError:
+                        pass
+                    else:
                         if status == 200 and state["view"] is not None:
                             self.assertEqual(state["mode"], "observe")
                             config = json.loads(next(Path(run).glob("bridge_skipper/*/config.json")).read_text())
@@ -132,8 +135,6 @@ class StandaloneTest(unittest.TestCase):
                             self.assertEqual({endpoint["uri"] for endpoint in state["endpoints"]},
                                              {"grpc://" + node.endpoint for node in topology.all_nodes()})
                             return
-                    except OSError:
-                        pass
                     time.sleep(0.1)
                 self.fail("controller did not observe the standalone mock cluster")
         finally:

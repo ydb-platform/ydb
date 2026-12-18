@@ -46,10 +46,12 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         });
         runtime.Send(new IEventHandle(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
         TAutoPtr<IEventHandle> response;
+        // The SDK completes on real gRPC threads, independently of simulated time.
+        // Let the test runner's wall-clock timeout bound both RPC-backed waits.
         runtime.WaitForEdgeEvents([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
             response = ev;
             return true;
-        }, {env.GetSender()}, TDuration::Seconds(30));
+        }, {env.GetSender()});
         UNIT_ASSERT_C(response, "No response to failed GetSession");
         UNIT_ASSERT_VALUES_EQUAL(fault.SessionRequests, 1);
         UNIT_ASSERT_VALUES_EQUAL(fault.TableRequests, 0);
@@ -66,7 +68,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // Dispatch another proxy request before checking for extra replies.
         env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribePathRequest("/Root", {}));
         const auto barrier = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathResponse>(
-            env.GetSender(), TDuration::Seconds(30));
+            env.GetSender());
         UNIT_ASSERT(barrier);
         UNIT_ASSERT(barrier->Get()->Result.IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);

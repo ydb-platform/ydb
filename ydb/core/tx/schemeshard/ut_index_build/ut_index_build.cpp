@@ -9,6 +9,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
 using namespace NKikimr;
@@ -461,6 +462,61 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
     Y_UNIT_TEST(BaseCaseUniq) {
         BaseCase(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique);
+    }
+
+    Y_UNIT_TEST(AllocateTxIdIsNotDuplicatedWhileInFlight) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "index" Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+              UniformPartitionsCount: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        for (ui32 delta = 0; delta < 2; ++delta) {
+            WriteRows(runtime, TTestTxConfig::FakeHiveTablets + delta, 1 + delta, 100 + delta);
+        }
+
+        const ui64 buildIndexId = ++txId;
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> doneBlocker(runtime,
+            [buildIndexId](const auto& ev) {
+                return ev->Get()->Record.GetId() == buildIndexId
+                    && ev->Get()->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE;
+            });
+
+        AsyncBuildIndex(runtime, buildIndexId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table",
+            TBuildIndexConfig{"index1", NKikimrSchemeOp::EIndexTypeGlobal, {"index"}, {}, {}});
+
+        runtime.WaitFor("both shards done", [&] {
+            return doneBlocker.size() >= 2;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(doneBlocker.size(), 2u);
+
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocateBlocker(runtime,
+            [buildIndexId](const auto& ev) {
+                return ev->Cookie == buildIndexId;
+            });
+
+        // Release both DONE responses at once: they queue several Progress txs,
+        // which run in Applying after the Filling -> Applying transition.
+        doneBlocker.Stop().Unblock();
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL_C(allocateBlocker.size(), 1u,
+            "Duplicate TEvAllocateResult arrived while previous allocation request is in flight");
+
+        allocateBlocker.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildIndexId);
+
+        auto descr = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildIndexId);
+        UNIT_ASSERT_VALUES_EQUAL(descr.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
     }
 
     void CancellationNotEnoughRetries(NKikimrSchemeOp::EIndexType indexType) {

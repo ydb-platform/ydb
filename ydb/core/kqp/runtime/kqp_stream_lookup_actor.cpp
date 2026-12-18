@@ -765,6 +765,10 @@ private:
                 read.SetBlocked();
                 return RetryTableRead(read);
             }
+            case Ydb::StatusIds::GENERIC_ERROR:
+                return replyError("Read request failed", NYql::NDqProto::StatusIds::GENERIC_ERROR);
+            case Ydb::StatusIds::PRECONDITION_FAILED:
+                return replyError("Read precondition failed", NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
             default: {
                 return replyError("Read request aborted", NYql::NDqProto::StatusIds::ABORTED);
             }

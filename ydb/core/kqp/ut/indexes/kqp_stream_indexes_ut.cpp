@@ -86,6 +86,45 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(BufferLookupPreservesReadError, LostSnapshot) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        AssertSuccessResult(kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE T (
+                    k Uint32 NOT NULL,
+                    v Uint32 NOT NULL,
+                    PRIMARY KEY (k),
+                    INDEX ix GLOBAL UNIQUE SYNC ON (v)
+                );
+            )", TTxControl::NoTx()).ExtractValueSync();
+        }));
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS
+                    && runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_BUFFER_LOOKUP_ACTOR") {
+                auto* status = ev->Get()->Record.MutableStatus();
+                status->SetCode(LostSnapshot ? Ydb::StatusIds::GENERIC_ERROR : Ydb::StatusIds::PRECONDITION_FAILED);
+                auto* issue = status->AddIssues();
+                issue->set_severity(NYql::TSeverityIds::S_ERROR);
+                issue->set_message("Buffer lookup read failed");
+                injected = true;
+            }
+        });
+        auto result = kikimr.RunCall([&] {
+            return client.ExecuteQuery("UPSERT INTO T (k, v) VALUES (1u, 10u);",
+                TTxControl::BeginTx().CommitTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        UNIT_ASSERT(injected);
+        const auto expected = LostSnapshot ? EStatus::GENERIC_ERROR : EStatus::PRECONDITION_FAILED;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Buffer lookup read failed");
+    }
+
     Y_UNIT_TEST_TWIN(InsertFull, overlap) {
         RunTest(
             "INSERT INTO `/Root/DataShard` (Col1, Col2, Col3) VALUES (0u, 0u, 0u);",

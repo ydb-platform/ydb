@@ -15,6 +15,12 @@ using namespace NGRpcService;
 using namespace NRpcService;
 
 constexpr char ReadSql[] = "SELECT Value FROM `/Root/Objects` ORDER BY Key";
+constexpr char LookupSql[] = R"(
+    SELECT o.Value AS Value
+    FROM AS_TABLE(AsList(AsStruct(1ul AS Key), AsStruct(101ul AS Key))) AS k
+    INNER JOIN `/Root/Objects` AS o ON k.Key = o.Key
+    ORDER BY k.Key;
+)";
 constexpr char WriteSql[] = "UPSERT INTO `/Root/Objects` (Key, Value) VALUES (1u, 'new'), (101u, 'new')";
 
 enum class EContinuation {
@@ -429,13 +435,7 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
             const auto vacuum = env.Runtime().GrabEdgeEventRethrow<TEvDataShard::TEvVacuumResult>(edge);
             UNIT_ASSERT_C(vacuum->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvVacuumResult::OK, vacuum->Get()->Record.DebugString());
         }
-        const TString sql = StreamLookup ? R"(
-            SELECT o.Value AS Value
-            FROM AS_TABLE(AsList(AsStruct(1ul AS Key), AsStruct(101ul AS Key))) AS k
-            INNER JOIN `/Root/Objects` AS o ON k.Key = o.Key
-            ORDER BY k.Key;
-        )"
-                                         : ReadSql;
+        const TString sql = StreamLookup ? LookupSql : ReadSql;
         ui32 lookupReads = 0;
         auto observer = env.Runtime().AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
             if (env.Runtime().FindActorName(ev->Sender).Contains("KQP_STREAM_LOOKUP_ACTOR")) {
@@ -443,17 +443,41 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
             }
         });
         const auto result = env.Run({ .Sql = sql, .Version = version });
-        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::PRECONDITION_FAILED, result.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::GENERIC_ERROR, result.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "snapshot");
         UNIT_ASSERT(result.ResultSets.empty());
 
         const auto retried = env.RunWithRetry(version, 1, sql);
-        UNIT_ASSERT_VALUES_EQUAL_C(retried.Status, Ydb::StatusIds::PRECONDITION_FAILED, retried.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(retried.Status, Ydb::StatusIds::GENERIC_ERROR, retried.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(retried.Issues.ToString(), "snapshot");
         UNIT_ASSERT(retried.ResultSets.empty());
         if (StreamLookup) {
             UNIT_ASSERT_GT(lookupReads, 0);
         }
+    }
+
+    Y_UNIT_TEST_QUAD(ReadErrorIsNotRetried, StreamLookup, LostSnapshot) {
+        TSnapshotTestEnv env;
+        const auto expected = LostSnapshot ? Ydb::StatusIds::GENERIC_ERROR : Ydb::StatusIds::PRECONDITION_FAILED;
+        const auto message = LostSnapshot ? "Read snapshot lost" : "Resource pool has zero CPU quota";
+        const auto reader = StreamLookup ? "KQP_STREAM_LOOKUP_ACTOR" : "KQP_SOURCE_READ_ACTOR";
+        bool injected = false;
+        auto observer = env.Runtime().AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS &&
+                env.Runtime().FindActorName(ev->GetRecipientRewrite()) == reader) {
+                auto* status = ev->Get()->Record.MutableStatus();
+                status->SetCode(expected);
+                auto* issue = status->AddIssues();
+                issue->set_severity(NYql::TSeverityIds::S_ERROR);
+                issue->set_message(message);
+                injected = true;
+            }
+        });
+        const auto result = env.RunWithRetry(Nothing(), 1, StreamLookup ? LookupSql : ReadSql);
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, expected, result.Issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), message);
+        UNIT_ASSERT(result.ResultSets.empty());
     }
 
     Y_UNIT_TEST_TWIN(TransientAbortsRemainRetryable, ExplicitSnapshot) {
@@ -463,8 +487,7 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
         bool injected = false;
         auto observer = env.Runtime().AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
             if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
-                // Ordinary snapshot loss may recover with a fresh snapshot; explicit queries may retry unrelated aborts.
-                ev->Get()->Record.MutableStatus()->SetCode(ExplicitSnapshot ? Ydb::StatusIds::ABORTED : Ydb::StatusIds::PRECONDITION_FAILED);
+                ev->Get()->Record.MutableStatus()->SetCode(Ydb::StatusIds::ABORTED);
                 injected = true;
             }
         });

@@ -844,6 +844,36 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         UNIT_ASSERT_VALUES_EQUAL(schemaErrors, 1u);
     }
 
+    Y_UNIT_TEST_TWIN(SamplingReadErrorWithoutCheckpoint, MissingSnapshot) {
+        auto server = MakeSamplingServer();
+        TTestSetup setup(ETestActorType::SorceRead, "/Root/Sampling", server.Get());
+        CreateSamplingTable(setup);
+        const auto status = MissingSnapshot ? Ydb::StatusIds::GENERIC_ERROR : Ydb::StatusIds::PRECONDITION_FAILED;
+        const auto message = MissingSnapshot ? "Sampling snapshot unavailable" : "Resource pool has zero CPU quota";
+        ui32 reads = 0;
+        auto requests = setup.Runtime->AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            UNIT_ASSERT(ev->Get()->Record.HasSampling());
+            ++reads;
+            UNIT_ASSERT_VALUES_EQUAL(reads, 1u);
+            // A rejected read has no sampling checkpoint to resume from.
+            auto error = MakeHolder<TEvDataShard::TEvReadResult>();
+            error->Record.SetReadId(ev->Get()->Record.GetReadId());
+            // The snapshot check can reject the request before the iterator assigns a sequence number.
+            if (!MissingSnapshot) {
+                error->Record.SetSeqNo(1);
+            }
+            NDataShard::SetStatusError(error->Record, status, message);
+            setup.Runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), error.Release()));
+            ev.Reset();
+        });
+        setup.SendScanQuery(SamplingQuery());
+        auto reply = setup.Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(setup.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(reads, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), status);
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.DebugString(), message);
+        UNIT_ASSERT(setup.CollectedKeys.empty());
+    }
+
     Y_UNIT_TEST_TWIN(SamplingSelectedUnitSurvivesOverloadedRetry, inclusiveCursor) {
         auto server = MakeSamplingServer();
         TTestSetup setup(ETestActorType::SorceRead, "/Root/Sampling", server.Get());

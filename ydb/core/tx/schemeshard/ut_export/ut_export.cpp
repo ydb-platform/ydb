@@ -618,6 +618,14 @@ namespace {
             TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
             Runtime().WaitFor("cancelled export cleanup", [&] { return !drops.empty(); });
 
+            const auto rejected = std::move(drops.front());
+            drops.pop_front();
+            auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+            reply->Record.SetTxId(rejected->Get()->Record.GetTxId());
+            reply->Record.SetStatus(NKikimrScheme::StatusResourceExhausted);
+            Runtime().Send(new IEventHandle(rejected->Sender, rejected->Recipient, reply.Release()), 0, true);
+            Runtime().WaitFor("retry after reaching the in-flight limit", [&] { return !drops.empty(); });
+
             const auto status = TestGetExport(Runtime(), exportId, "/MyRoot");
             UNIT_ASSERT_VALUES_EQUAL(status.GetResponse().GetEntry().GetProgress(),
                 Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
@@ -2929,12 +2937,11 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
         const auto entry = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED).GetResponse().GetEntry();
         UNIT_ASSERT(entry.HasEndTime());
-        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), CancelManually ? 2 : 1);
         if (CancelManually) {
             UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "Cancelled manually");
-        } else {
-            UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "path has children");
         }
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(entry.IssuesSize() - 1).message(), "path has children");
         TestDescribeResult(DescribePath(Runtime(), exportPath + "/Keep"), {NLs::PathExist});
 
         observer.Remove();
@@ -3082,6 +3089,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
 
     Y_UNIT_TEST(CancelBeforeChecksumBackupProposal) {
         Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(false);
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
             return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
@@ -3133,6 +3141,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
 
     Y_UNIT_TEST(CancelAndForgetBeforeChecksumBackupReplay) {
         Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(false);
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
 
         const auto parseSchemeTx = [](const auto& ev) {
@@ -3222,6 +3231,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
 
     Y_UNIT_TEST(ChecksumExportRejectsUnrelatedBackup) {
         Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(false);
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
             return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
@@ -5287,10 +5297,13 @@ partitioning_settings {
         Env().TestWaitNotification(Runtime(), txId);
 
         ui64 backupTxId = 0;
+        ui32 dropAttempts = 0;
         auto observer = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
             const auto& record = ev->Get()->Record;
             if (record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup) {
                 backupTxId = record.GetTxId();
+            } else if (record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
+                ++dropAttempts;
             }
         });
         TBlockEvents<TEvDataShard::TEvSchemaChanged> schemaChanged(Runtime(), [&](auto& ev) {
@@ -5325,12 +5338,14 @@ partitioning_settings {
         const auto cancelling = TestGetExport(Runtime(), exportId, "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(cancelling.GetResponse().GetEntry().GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
 
-        schemaChanged.Stop().Unblock();
-        subscriptions.Stop().Unblock();
         const auto writable = SendSchemeShardMonRequest(Runtime(), TTestTxConfig::SchemeShard,
             "/app?Page=AdminRequest&IsReadOnlyMode=0", HTTP_METHOD_POST);
         UNIT_ASSERT_STRING_CONTAINS(writable.Body, "IsReadOnlyMode changed from 1 to 0");
+        UNIT_ASSERT_VALUES_EQUAL(dropAttempts, 0u);
+        schemaChanged.Stop().Unblock();
+        subscriptions.Stop().Unblock();
         Env().TestWaitNotification(Runtime(), exportId);
+        UNIT_ASSERT_VALUES_EQUAL(dropAttempts, 1u);
         const auto desc = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_VALUES_EQUAL(desc.GetResponse().GetEntry().GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
         UNIT_ASSERT(desc.GetResponse().GetEntry().HasEndTime());

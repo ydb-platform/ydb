@@ -4006,6 +4006,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            WaitingForBackup,
             DropFailed, // Recovery retries a rejected drop while its siblings are still pending.
         };
 

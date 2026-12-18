@@ -133,7 +133,7 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
                 if (item.WaitTxId != InvalidTxId) {
                     exportInfo->State = TExportInfo::EState::Cancellation;
                     Send(Self->SelfId(), CancelPropose(*exportInfo, item.WaitTxId), 0, exportInfo->Id);
-                } else if (item.SubState == TExportInfo::TItem::ESubState::Proposed) {
+                } else if (IsCancelledExportDroppingEnabled() && item.SubState == TExportInfo::TItem::ESubState::Proposed) {
                     exportInfo->State = TExportInfo::EState::Cancellation;
                 }
             }
@@ -209,7 +209,9 @@ struct TSchemeShard::TExport::TTxCancelAck: public TSchemeShard::TXxport::TTxBas
                 continue;
             }
 
-            if (item.WaitTxId != InvalidTxId || item.SubState == TExportInfo::TItem::ESubState::Proposed) {
+            if (item.WaitTxId != InvalidTxId
+                || (IsCancelledExportDroppingEnabled() && item.SubState == TExportInfo::TItem::ESubState::Proposed))
+            {
                 ++cancellableItems;
             }
 

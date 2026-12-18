@@ -1248,7 +1248,7 @@ private:
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
 
-        Y_ABORT_UNLESS(item.State == EState::Transferring);
+        Y_ABORT_UNLESS(item.State == EState::Transferring || item.State == EState::Dropping);
 
         const auto itemPathId = ItemPathId(Self, exportInfo, itemIdx);
         if (!itemPathId) {
@@ -1499,13 +1499,24 @@ private:
         case EState::Dropping:
             if (!exportInfo->AllItemsAreDropped()) {
                 for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
-                    const auto& item = exportInfo->Items.at(itemIdx);
+                    auto& item = exportInfo->Items.at(itemIdx);
 
                     if (!IsPathTypeTransferrable(item) || item.State != EState::Dropping) {
                         continue;
                     }
 
                     if (item.WaitTxId == InvalidTxId) {
+                        // CancelTx acknowledges the request before Backup releases the table.
+                        // Recheck the path on restart, keeping WaitTxId reserved for DropTable.
+                        if (exportInfo->State == EState::AutoDroppingCancelled) {
+                            const auto backupTxId = GetActiveBackupTxId(*exportInfo, itemIdx);
+                            if (backupTxId != InvalidTxId) {
+                                item.SubState = ESubState::WaitingForBackup;
+                                Self->TxIdToExport[backupTxId] = {exportInfo->Id, itemIdx};
+                                SubscribeTx(backupTxId);
+                                continue;
+                            }
+                        }
                         exportInfo->PendingDropItems.push_back(itemIdx);
                         AllocateTxId(*exportInfo, itemIdx);
                     } else {
@@ -1691,7 +1702,9 @@ private:
             case EState::AutoDroppingCancelled:
             case EState::AutoDropping:
             case EState::Dropping:
-                if (isMultipleMods || isNotExist || status == NKikimrScheme::StatusReadOnly) {
+                if (isMultipleMods || isNotExist || status == NKikimrScheme::StatusReadOnly
+                    || status == NKikimrScheme::StatusResourceExhausted)
+                {
                     if (record.GetPathDropTxId()) {
                         // We may need to wait for an earlier tx
                         txId = TTxId(record.GetPathDropTxId());
@@ -2172,7 +2185,14 @@ private:
         case EState::AutoDropping:
         case EState::Dropping:
             if (itemIdx < exportInfo->Items.size()) {
+                if (exportInfo->Items[itemIdx].SubState == ESubState::WaitingForBackup) {
+                    exportInfo->PendingDropItems.push_back(itemIdx);
+                    return AllocateTxId(*exportInfo, itemIdx);
+                }
                 return FinishDropTable(exportInfo, itemIdx, true, db);
+            }
+            if (txId != exportInfo->WaitTxId) {
+                return;
             }
             SendNotificationsIfFinished(exportInfo, true); // for tests
             if (exportInfo->IsAutoDropping()) {

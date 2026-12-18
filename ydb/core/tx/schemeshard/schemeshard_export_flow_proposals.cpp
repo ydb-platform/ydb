@@ -663,11 +663,13 @@ void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb&
     PrepareDropping(ss, exportInfo, db, TExportInfo::EState::Dropping, [](ui64){});
 }
 
+bool IsCancelledExportDroppingEnabled() {
+    return AppData()->FeatureFlags.GetEnableExportAutoDropping()
+        && AppData()->FeatureFlags.GetEnableExportCancelledAutoDropping();
+}
+
 bool PrepareCancelledExportDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db) {
-    if (!exportInfo.IsCancelled()
-        || !AppData()->FeatureFlags.GetEnableExportAutoDropping()
-        || !AppData()->FeatureFlags.GetEnableExportCancelledAutoDropping())
-    {
+    if (!exportInfo.IsCancelled() || !IsCancelledExportDroppingEnabled()) {
         return false;
     }
 

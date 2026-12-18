@@ -23,6 +23,8 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <util/generic/stack.h>
+
 #include <optional>
 
 using namespace NYql::NNodes;
@@ -30,6 +32,34 @@ using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
 namespace NKikimr::NKqp {
+
+namespace {
+
+bool HasSortConsumer(const IOperator& op) {
+    TStack<const IOperator*, TVector<const IOperator*>> pending;
+    pending.push(&op);
+    THashSet<const IOperator*> visited;
+    while (!pending.empty()) {
+        const auto* current = pending.top();
+        pending.pop();
+        for (const auto& [parent, childIndex] : current->Parents) {
+            if (parent->Kind == EOperator::Sort) {
+                return true;
+            }
+            if (visited.insert(parent).second) {
+                pending.push(parent);
+            }
+        }
+    }
+    return false;
+}
+
+struct TOlapDistinctPushdown {
+    TOlapDistinct Distinct;
+    ui64 Limit;
+};
+
+} // namespace
 
 TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
     TExprContext& ctx = rboCtx.ExprCtx;
@@ -97,8 +127,8 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
         // aggregate builds that read, its read and map have no lowering of their own.
         THashMap<const IOperator*, TOlapAggregate> olapAggregates;
         THashSet<const IOperator*> olapAggregateInputs;
-        // By read, the trivial DISTINCT whose key the read program marks.
-        THashMap<const IOperator*, TOlapDistinct> olapDistincts;
+        // By read, the trivial DISTINCT and optional limit for the read program.
+        THashMap<const IOperator*, TOlapDistinctPushdown> olapDistincts;
         // By read, the keys of the aggregate over it that column shards send rows to compute tasks by.
         THashMap<const IOperator*, TOlapComputeSharding> olapComputeShardings;
         for (const auto& iter : *root) {
@@ -115,7 +145,8 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
             if (!aggregate.IsPushedToOlap()) {
                 if (forcedDistinctKey) {
                     if (auto olapDistinct = MatchOlapDistinct(aggregate, *forcedDistinctKey, root->PlanProps.InfoUnitRegistry)) {
-                        olapDistincts.emplace(olapDistinct->Read, *olapDistinct);
+                        const ui64 limit = forcedDistinctLimit && !HasSortConsumer(aggregate) ? forcedDistinctLimit : 0;
+                        olapDistincts.emplace(olapDistinct->Read, TOlapDistinctPushdown{*olapDistinct, limit});
                     }
                 }
                 continue;
@@ -143,7 +174,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
             if (olapAggregate) {
                 builder.WithOlapAggregate(*olapAggregate);
             } else if (const auto* olapDistinct = olapDistincts.FindPtr(&opRead)) {
-                builder.WithOlapDistinct(*olapDistinct, forcedDistinctLimit);
+                builder.WithOlapDistinct(olapDistinct->Distinct, olapDistinct->Limit);
             }
             if (const auto* computeSharding = olapComputeShardings.FindPtr(&opRead)) {
                 builder.WithOlapComputeSharding(*computeSharding);

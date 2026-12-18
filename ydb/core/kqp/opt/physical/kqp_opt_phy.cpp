@@ -415,7 +415,7 @@ protected:
             }
         }
         const ui32 fatalBefore = KqpCountFatalCompletedIssues(ctx);
-        TExprBase output = KqpPushOlapDistinct(node, ctx, KqpCtx);
+        TExprBase output = KqpPushOlapDistinct(node, ctx, KqpCtx, parents);
         DumpAppliedRule("PushOlapDistinct", node.Ptr(), output.Ptr(), ctx);
         if (KqpCountFatalCompletedIssues(ctx) > fatalBefore) {
             return {};
@@ -437,7 +437,7 @@ protected:
             cur = *it->second.begin();
         }
         const ui32 fatalBefore = KqpCountFatalCompletedIssues(ctx);
-        TExprBase output = KqpPushOlapDistinctOnBlockReadForGraph(node, cur, ctx, KqpCtx);
+        TExprBase output = KqpPushOlapDistinctOnBlockReadForGraph(node, cur, ctx, KqpCtx, *parents);
         DumpAppliedRule("PushOlapDistinctBlockRead", node.Ptr(), output.Ptr(), ctx);
         if (KqpCountFatalCompletedIssues(ctx) > fatalBefore) {
             return {};

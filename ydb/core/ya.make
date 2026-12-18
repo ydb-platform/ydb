@@ -52,7 +52,6 @@ RECURSE(
     raw_socket
     resource_pools
     scheme
-    scheme_object_events
     scheme_types
     security
     statistics

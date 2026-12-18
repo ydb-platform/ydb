@@ -192,13 +192,14 @@ void TTypeAnnotationContext::Reset() {
     ExpectedColumnOrders.clear();
     StatisticsMap.clear();
     NFlexibleStats::ResetBlockStats(FlexibleStats);
+    NFlexibleStats::ResetSimulationBlockStats(FlexibleStats);
     if (LayersRegistry) {
         LayersRegistry->ClearLayers();
     }
 }
 
 void TTypeAnnotationContext::IncNoBlockCallable(TStringBuf callableName) {
-    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "callables", callableName);
+    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "Callables", callableName);
 }
 
 void TTypeAnnotationContext::IncNoBlockType(const TTypeAnnotationNode& type) {
@@ -210,11 +211,11 @@ void TTypeAnnotationContext::IncNoBlockType(const TTypeAnnotationNode& type) {
 }
 
 void TTypeAnnotationContext::IncNoBlockType(ETypeAnnotationKind kind) {
-    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "types", ToString(kind));
+    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "Types", ToString(kind));
 }
 
 void TTypeAnnotationContext::IncNoBlockType(NUdf::EDataSlot slot) {
-    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "types", ToString(slot));
+    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "Types", ToString(slot));
 }
 
 TString TColumnOrder::Find(const TString& name) const {

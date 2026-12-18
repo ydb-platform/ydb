@@ -457,6 +457,9 @@ void TConfigFlags::InitFlags() {
     AddFlag("UseBlocks", "DisableUseBlocks", /*system=*/false, /*allowInProjectSettings=*/false, 0, 0,
             ToggleHandler(&Types_.UseBlocks, "UseBlocks"));
 
+    AddFlag("SimulateUseBlocks", {}, /*system=*/true, /*allowInProjectSettings=*/false, 0, 0,
+            BoolHandler(&Types_.SimulateUseBlocks, /*value=*/true));
+
     AddFlag("DebugPositions", "DisableDebugPositions", /*system=*/false, /*allowInProjectSettings=*/false, 0, 0,
             ToggleHandler(&Types_.DebugPositions, "DebugPositions"));
 

@@ -669,7 +669,7 @@ public:
         for (const auto& [domainKey, domainInfo] : Self->Domains) {
             out << "<tr>";
             out << "<td>" << domainKey << "</td>";
-            out << "<td>" << domainInfo.Path << "</td>";
+            out << "<td>" << EncodeHtmlPcdata(domainInfo.Path) << "</td>";
             if (domainInfo.HiveId) {
                 out << "<td><a href='?TabletID=" << domainInfo.HiveId << "'>" << domainInfo.HiveId << "</a></td>";
                 if (domainInfo.HiveId == Self->TabletID()) {
@@ -6230,7 +6230,7 @@ public:
                     GetUnitKinds(prStorageGroup.second, kindMap);
                     for (const auto& [kind, units] : kindMap) {
                         out << "<tr>";
-                        out << "<td>" << prStoragePool.second.Name << "</td>";
+                        out << "<td>" << EncodeHtmlPcdata(prStoragePool.second.Name) << "</td>";
                         out << "<td style='text-align:right'>" << prStorageGroup.second.Id << "</td>";
                         out << "<td style='text-align:right'>" << kind.ToString() << "</td>";
                         out << "<td style='text-align:right'>" << units << "</td>";
@@ -6247,7 +6247,7 @@ public:
                 } else {
                     const TStorageGroupInfo& group = prStorageGroup.second;
                     out << "<tr>";
-                    out << "<td>" << prStoragePool.second.Name << "</td>";
+                    out << "<td>" << EncodeHtmlPcdata(prStoragePool.second.Name) << "</td>";
                     out << "<td style='text-align:right'>" << group.Id << "</td>";
                     out << "<td style='text-align:right'>" << group.Units.size() << "</td>";
                     out << "<td style='text-align:right'>" << Sprintf("%.2f", group.AcquiredResources.IOPS) << "</td>";
@@ -6324,7 +6324,7 @@ public:
         for (const auto* subActor: Self->SubActors) {
             out << "<tr>";
             out << "<td>" << subActor->GetId() << "</td>";
-            out << "<td>" << subActor->GetDescription() << "</td>";
+            out << "<td>" << EncodeHtmlPcdata(subActor->GetDescription()) << "</td>";
             out << "<td>" << subActor->StartTime << "</td>";
             out << "<td><form method='POST'>";
             out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
@@ -6379,7 +6379,7 @@ public:
             for (const auto& entry : pool.RemainingHistory) {
                 byTablet[entry.Tablet].push_back(&entry);
             }
-            out << "<h4>" << name << "</h4>";
+            out << "<h4>" << EncodeHtmlPcdata(name) << "</h4>";
             out << "<p>inactive groups: " << pool.GroupsToRemove.size();
             for (size_t i = 0; i < pool.GroupsToRemove.size(); ++i) {
                 out << (i ? ", " : " (") << pool.GroupsToRemove[i];
@@ -6413,7 +6413,7 @@ public:
                 continue;
             }
             anyActor = true;
-            out << "<p>" << description << " &middot; started at " << subActor->StartTime << "</p>";
+            out << "<p>" << EncodeHtmlPcdata(description) << " &middot; started at " << subActor->StartTime << "</p>";
         }
         if (!anyActor) {
             out << "<p>no MoveData actor is running</p>";
@@ -6471,9 +6471,9 @@ public:
                 out << TInstant::MilliSeconds(operationsRowset.GetValue<Schema::OperationsLog::OperationTimestamp>());
             }
             out << "</td>";
-            out << "<td>" << (user.empty() ? "anonymous" : user.c_str()) << "</td>";
+            out << "<td>" << (user.empty() ? TString("anonymous") : EncodeHtmlPcdata(user)) << "</td>";
             out << "<td>";
-            out << operationsRowset.GetValue<Schema::OperationsLog::Operation>();
+            out << EncodeHtmlPcdata(operationsRowset.GetValue<Schema::OperationsLog::Operation>());
             out << "</td>";
             out << "</tr>";
             if (!operationsRowset.Next()) {

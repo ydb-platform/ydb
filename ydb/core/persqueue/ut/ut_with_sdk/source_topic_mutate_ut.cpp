@@ -60,6 +60,7 @@ public:
 
     TWriteSessionSettings WriteSettings() const {
         return TWriteSessionSettings().Path(Topic).PartitionId(0)
+            .DirectWriteToPartition(Restriction == ERestriction::FeatureFlag)
             .ProducerId("producer").MessageGroupId("producer").Codec(ECodec::RAW)
             .RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy());
     }
@@ -132,7 +133,7 @@ private:
         auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
         settings.FeatureFlags.SetEnableSourceTopicMutateRestricted(false);
         if (restriction == ERestriction::DatabaseReadOnly) {
-            settings.SetDynamicNodeCount(1).AddStoragePoolType("hdd");
+            settings.SetDynamicNodeCount(1);
         }
         return settings;
     }
@@ -144,7 +145,8 @@ private:
             Ydb::Cms::CreateDatabaseRequest request;
             request.set_path(Database);
             auto* storage = request.mutable_resources()->add_storage_units();
-            storage->set_unit_kind("hdd");
+            // Use the existing pool kind so FullInit can create root tables before tenant creation.
+            storage->set_unit_kind("test");
             storage->set_count(1);
             Tenants->CreateTenant(std::move(request));
             config.SetDatabase(Database).SetDiscoveryMode(NYdb::EDiscoveryMode::Off);

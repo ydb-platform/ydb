@@ -58,6 +58,7 @@ namespace NKikimr::NGRpcService {
             pq.SetEnabled(true);
             pq.SetEnableProtoSourceIdInfo(true);
             pq.SetTopicsAreFirstClassCitizen(true);
+            pq.SetUseSrcIdMetaMappingInFirstClass(false);
             pq.SetMaxReadCookies(10);
             pq.AddClientServiceType()->SetName("data-streams");
             pq.SetCheckACL(false);
@@ -396,7 +397,7 @@ namespace NKikimr::NGRpcService {
                         NYdb::TTransactionBase* tx = nullptr, std::string_view data = "message")
         {
             auto writer = client.CreateSimpleBlockingWriteSession(NYdb::NTopic::TWriteSessionSettings()
-                .Path(path).PartitionId(0).ProducerId("producer").MessageGroupId("producer")
+                .Path(path).PartitionId(0).DirectWriteToPartition(false).ProducerId("producer").MessageGroupId("producer")
                 .Codec(NYdb::NTopic::ECodec::RAW).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
             auto message = NYdb::NTopic::TWriteMessage(data).SeqNo(seqNo);
             return writer->Write(std::move(message), tx, TDuration::Seconds(10))
@@ -406,7 +407,7 @@ namespace NKikimr::NGRpcService {
         void CheckTopicWriteRejected(NYdb::NTopic::TTopicClient& client, const TString& path) {
             using namespace NYdb::NTopic;
             auto writer = client.CreateWriteSession(TWriteSessionSettings()
-                .Path(path).PartitionId(0).ProducerId("producer").MessageGroupId("producer")
+                .Path(path).PartitionId(0).DirectWriteToPartition(false).ProducerId("producer").MessageGroupId("producer")
                 .Codec(ECodec::RAW).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
             bool sent = false;
             for (;;) {
@@ -2139,6 +2140,8 @@ namespace NKikimr::NGRpcService {
 
         Y_UNIT_TEST(TopicReadOnlySurvivesRebootAndIsScopedToDatabase) {
             TEnv env;
+            // SDK sessions and gRPC use wall-clock time.
+            env.Runtime.SetFastSimulatedTime(false);
             const TString topic = Database + "/Topic";
             const TString otherTopic = "/Root/OtherTopic";
             NYdb::NTopic::TTopicClient client(env.Kikimr.GetDriver(),
@@ -2224,6 +2227,7 @@ namespace NKikimr::NGRpcService {
 
         Y_UNIT_TEST(ReadOnlyWaitsForAcceptedTopicWritesAndTabletAcknowledgements) {
             TEnv env;
+            env.Runtime.SetFastSimulatedTime(false);
             const TString topic = Database + "/Topic";
             NYdb::NTopic::TTopicClient client(env.Kikimr.GetDriver(),
                 NYdb::NTopic::TTopicClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
@@ -2232,7 +2236,7 @@ namespace NKikimr::NGRpcService {
             TBlockEvents<TEvPQ::TEvWrite> writes(env.Runtime);
             const std::string data(600 * 1024, 'x');
             auto accepted = env.Kikimr.RunInThreadPool([&] { return WriteTopic(client, topic, 1, nullptr, data); });
-            env.Runtime.WaitFor("topic write forwarded to partition", [&] { return !writes.empty(); });
+            env.Runtime.WaitFor("topic write forwarded to partition", [&] { return !writes.empty(); }, TDuration::Seconds(30));
             UNIT_ASSERT(writes.front()->Get()->Msgs.size() > 1);
 
             ui64 acknowledgedEpoch = 0;
@@ -2295,6 +2299,7 @@ namespace NKikimr::NGRpcService {
         Y_UNIT_TEST(ReadOnlyRejectsNewOffsetResetsAndWaitsForAcceptedReset) {
             using namespace NYdb::NTopic;
             TEnv env;
+            env.Runtime.SetFastSimulatedTime(false);
             const TString topic = Database + "/Topic";
             TTopicClient client(env.Kikimr.GetDriver(),
                 TTopicClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
@@ -2303,7 +2308,7 @@ namespace NKikimr::NGRpcService {
             // Put both messages in the same blob so a timestamp reset reads its contents.
             UNIT_ASSERT(env.Kikimr.RunCall([&] {
                 auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
-                    .Path(topic).PartitionId(0).ProducerId("producer").MessageGroupId("producer")
+                    .Path(topic).PartitionId(0).DirectWriteToPartition(false).ProducerId("producer").MessageGroupId("producer")
                     .Codec(ECodec::RAW).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Minutes(1)));
                 UNIT_ASSERT(writer->Write("one", 1));
                 UNIT_ASSERT(writer->Write("two", 2));

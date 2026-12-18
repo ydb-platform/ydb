@@ -351,20 +351,6 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
         auto schema = MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true);
         CheckSchema(schema, index, "Invalid sub_column_name");
 
-        // Existing persisted schemas can still be loaded so an invalid index can be dropped.
-        NKikimrSchemeOp::TColumnTableSchema persisted;
-        schema.Serialize(persisted);
-        *persisted.AddIndexes() = index;
-        TOlapSchema restored;
-        restored.ParseFromLocalDB(persisted);
-        UNIT_ASSERT(restored.GetIndexes().GetByName(index.GetName()));
-        NKikimrSchemeOp::TAlterColumnTableSchema dropProto;
-        dropProto.AddDropIndexes(index.GetName());
-        TOlapSchemaUpdate dropUpdate;
-        TSimpleErrorCollector dropErrors;
-        UNIT_ASSERT(dropUpdate.Parse(dropProto, dropErrors));
-        UNIT_ASSERT_C(restored.Update(dropUpdate, dropErrors), dropErrors->GetErrorDescription());
-
         NKikimrSchemeOp::TAlterColumnTableSchema proto;
         *proto.AddUpsertIndexes() = request;
         TOlapSchemaUpdate update;
@@ -372,6 +358,47 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
         UNIT_ASSERT(update.Parse(proto, errors));
         UNIT_ASSERT(!schema.Update(update, errors));
         UNIT_ASSERT_C(errors->GetErrorDescription().Contains("Invalid sub_column_name"), errors->GetErrorDescription());
+    }
+
+    Y_UNIT_TEST(LegacyInvalidSubColumnIndexesCanBeDroppedSeparately) {
+        auto schema = MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true);
+        NKikimrSchemeOp::TColumnTableSchema persisted;
+        schema.Serialize(persisted);
+
+        ui32 id = 3;
+        for (const TString className : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER"}) {
+            auto index = MakeIndex(className);
+            index.SetId(id++);
+            index.SetName(className);
+            auto* extractor = className == "BLOOM_FILTER"
+                ? index.MutableBloomFilter()->MutableDataExtractor()
+                : index.MutableBloomNGrammFilter()->MutableDataExtractor();
+            SetSubColumn(extractor);
+            extractor->MutableSubColumn()->SetSubColumnName("\"unterminated");
+            CheckSchema(schema, index, "Invalid sub_column_name");
+            *persisted.AddIndexes() = index;
+        }
+
+        // Each request drops one index and leaves any other legacy indexes untouched.
+        ui32 remaining = 2;
+        for (const TString indexName : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER"}) {
+            TOlapSchema restored;
+            restored.ParseFromLocalDB(persisted);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetIndexes().size(), remaining);
+            UNIT_ASSERT(restored.GetIndexes().GetByName(indexName));
+
+            NKikimrSchemeOp::TAlterColumnTableSchema proto;
+            proto.AddDropIndexes(indexName);
+            TOlapSchemaUpdate update;
+            TSimpleErrorCollector errors;
+            UNIT_ASSERT_C(update.Parse(proto, errors), errors->GetErrorDescription());
+            UNIT_ASSERT_C(restored.Update(update, errors), errors->GetErrorDescription());
+            UNIT_ASSERT(!restored.GetIndexes().GetByName(indexName));
+            --remaining;
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetIndexes().size(), remaining);
+            restored.Serialize(persisted);
+            UNIT_ASSERT_VALUES_EQUAL(persisted.IndexesSize(), remaining);
+        }
     }
 
     Y_UNIT_TEST(CountMinSketchRejectsMultipleColumns) {

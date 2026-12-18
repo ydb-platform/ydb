@@ -1111,6 +1111,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         case TReplication::ETargetKind::Topic:
             return;
         case TReplication::ETargetKind::Transfer:
+            if (!ev->Get()->Strong) {
+                return;
+            }
             return Error(NKikimrScheme::EStatus::StatusPathDoesNotExist,
                 TStringBuilder() << "The target table `" << DstPath << "` does not exist");
         }

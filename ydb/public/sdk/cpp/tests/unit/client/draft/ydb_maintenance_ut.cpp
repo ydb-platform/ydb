@@ -69,6 +69,11 @@ public:
         CreateRequest.SetValue(*request);
         NProto::MaintenanceTaskResult result;
         result.set_task_uid(request->task_options().task_uid());
+        if (!request->task_options().dry_run()) {
+            result.mutable_create_time()->set_seconds(123);
+            result.mutable_create_time()->set_nanos(456000000);
+            *result.mutable_last_refresh_time() = result.create_time();
+        }
         result.mutable_retry_after()->set_seconds(555);
         for (const auto& group : request->action_groups()) {
             auto* states = result.add_action_group_states();
@@ -104,10 +109,20 @@ public:
         NProto::GetMaintenanceTaskResult result;
         auto* options = result.mutable_task_options();
         options->set_task_uid(id);
+        if (id == "granted") {
+            // Without a pending request, CMS fills in only the task ID in task_options.
+            auto* state = result.add_action_group_states()->add_action_states();
+            state->mutable_action()->mutable_lock_action()->mutable_scope()->set_node_id(42);
+            state->set_status(NProto::ActionState::ACTION_STATUS_PERFORMED);
+            state->mutable_deadline()->set_seconds(678);
+            return Reply(response, result);
+        }
         options->set_description("maintenance");
         options->set_availability_mode(NProto::AVAILABILITY_MODE_SMART);
         options->set_priority(-1);
-        options->set_max_inflight_actions(3);
+        if (id == "explicit-limit") {
+            options->set_max_inflight_actions(3);
+        }
         result.mutable_create_time()->set_seconds(17);
         result.mutable_last_refresh_time()->set_seconds(23);
         auto* state = result.add_action_group_states()->add_action_states();
@@ -128,7 +143,12 @@ public:
         state->set_status(NProto::ActionState::ACTION_STATUS_PERFORMED);
         state->set_reason(NProto::ActionState::ACTION_REASON_OK);
         state->mutable_deadline()->set_seconds(567);
-        return Reply(response, result);
+        const auto status = Reply(response, result);
+        if (request->task_uid() == "truncated") {
+            // Correct Any type, but the decoder can read only part of the task.
+            response->mutable_operation()->mutable_result()->mutable_value()->pop_back();
+        }
+        return status;
     }
 
     grpc::Status CompleteAction(grpc::ServerContext*, const NProto::CompleteActionRequest* request,
@@ -293,6 +313,34 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         UNIT_ASSERT(groups.at(3).at(0).Action.Type == EActionType::Unknown);
     }
 
+    Y_UNIT_TEST(GetDoesNotAssumeAnUnreportedLimitIsUnlimited) {
+        TFixture f;
+        TMaintenanceTaskOptions options;
+        options.TaskUid = "granted";
+        options.MaxInflightActions = 1;
+        const auto created = f.Client.CreateMaintenanceTask(options, {
+            {{EActionType::Lock, 42u, TDuration::Minutes(5)}}}).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(created.GetCreateTime().value().MilliSeconds(), 123456);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetLastRefreshTime().value().MilliSeconds(), 123456);
+        const auto request = f.Service.CreateRequest.GetFuture().GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(request.task_options().max_inflight_actions(), 1);
+
+        const auto result = f.Client.GetMaintenanceTask(created.GetTaskUid()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetActionGroupStates().at(0).at(0).Deadline.value().Seconds(), 678);
+        const auto& reported = result.GetTaskOptions().value();
+        UNIT_ASSERT_VALUES_EQUAL(reported.TaskUid, "granted");
+        UNIT_ASSERT(!reported.Description);
+        UNIT_ASSERT(reported.AvailabilityMode == EAvailabilityMode::UNSPECIFIED);
+        UNIT_ASSERT(!reported.Priority);
+        UNIT_ASSERT(!reported.MaxInflightActions);
+
+        const auto explicitLimit = f.Client.GetMaintenanceTask("explicit-limit").GetValueSync();
+        UNIT_ASSERT_C(explicitLimit.IsSuccess(), explicitLimit.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(explicitLimit.GetTaskOptions().value().MaxInflightActions.value(), 3);
+    }
+
     Y_UNIT_TEST(GetAndRefreshReturnDifferentTaskDetails) {
         TFixture f;
         const auto current = f.Client.GetMaintenanceTask("task").GetValueSync();
@@ -302,11 +350,10 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         UNIT_ASSERT_VALUES_EQUAL(current.GetLastRefreshTime().value().Seconds(), 23);
         const auto& options = current.GetTaskOptions().value();
         UNIT_ASSERT_VALUES_EQUAL(options.TaskUid, "task");
-        UNIT_ASSERT_VALUES_EQUAL(options.Description, "maintenance");
+        UNIT_ASSERT_VALUES_EQUAL(options.Description.value(), "maintenance");
         UNIT_ASSERT(options.AvailabilityMode == EAvailabilityMode::SMART);
-        UNIT_ASSERT(!options.DryRun);
-        UNIT_ASSERT_VALUES_EQUAL(options.Priority, -1);
-        UNIT_ASSERT_VALUES_EQUAL(options.MaxInflightActions, 3);
+        UNIT_ASSERT_VALUES_EQUAL(options.Priority.value(), -1);
+        UNIT_ASSERT(!options.MaxInflightActions);
         UNIT_ASSERT(current.GetActionGroupStates().at(0).at(0).Status == EActionStatus::IN_PROGRESS);
         const auto refreshed = f.Client.RefreshMaintenanceTask("task").GetValueSync();
         UNIT_ASSERT(refreshed.IsSuccess());
@@ -341,6 +388,12 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
             UNIT_ASSERT(!response.GetTaskOptions());
             UNIT_ASSERT(response.GetActionGroupStates().empty());
         }
+        const auto truncated = f.Client.RefreshMaintenanceTask("truncated").GetValueSync();
+        UNIT_ASSERT(truncated.GetStatus() == EStatus::CLIENT_INTERNAL_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(truncated.GetIssues().ToString(), "Invalid maintenance service response");
+        UNIT_ASSERT(truncated.GetTaskUid().empty());
+        UNIT_ASSERT(truncated.GetActionGroupStates().empty());
+
         const auto denied = f.Client.GetMaintenanceTask("denied").GetValueSync();
         UNIT_ASSERT(denied.GetStatus() == EStatus::UNAUTHORIZED);
         UNIT_ASSERT_STRING_CONTAINS(denied.GetIssues().ToString(), "server diagnostic");

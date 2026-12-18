@@ -33,6 +33,10 @@ TCommandCluster::TCommandCluster()
 
 void TCommandCluster::Validate(TConfig& config) {
     TClientCommandTree::Validate(config);
+    ValidateClusterDatabase(config);
+}
+
+void ValidateClusterDatabase(const TClientCommand::TConfig& config) {
     if (config.NeedToConnect && config.AllowEmptyDatabase && !config.Database.empty()
         && (!config.Database.StartsWith('/') || StringSplitter(config.Database).Split('/').SkipEmpty().Count() != 1)) {
         throw TMisuseException() << "This cluster-wide command requires a root domain, for example '-d /Root', "

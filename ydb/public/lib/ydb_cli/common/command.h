@@ -298,6 +298,10 @@ public:
             bool optionArgument = false;
             for (int i = 1; i < ArgC; ++i) {
                 char* pos = ArgV[i];
+                if (!optionArgument && TStringBuf(pos) == "--") {
+                    // Everything after the option terminator is a positional argument, even "-id".
+                    return result + (ArgC - i - 1);
+                }
                 while (*pos == '\"' || *pos == '\'') {
                     ++pos;
                 }

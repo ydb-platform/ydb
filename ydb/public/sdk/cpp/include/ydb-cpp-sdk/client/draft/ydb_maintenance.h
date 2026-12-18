@@ -83,6 +83,17 @@ struct TMaintenanceTaskOptions {
     uint32_t MaxInflightActions = 0;
 };
 
+// GetMaintenanceTask may return only the task ID. The wire format cannot
+// distinguish omitted strings and numbers from empty strings and zeros.
+struct TMaintenanceTaskInfo {
+    std::string TaskUid;
+    std::optional<std::string> Description;
+    EAvailabilityMode AvailabilityMode = EAvailabilityMode::UNSPECIFIED;
+    std::optional<int32_t> Priority;
+    // A missing value means the limit is unknown, not necessarily unlimited.
+    std::optional<uint32_t> MaxInflightActions;
+};
+
 struct TPDiskId {
     uint32_t NodeId = 0;
     uint32_t PDiskId = 0;
@@ -188,7 +199,7 @@ class TMaintenanceTaskResult : public TStatus {
 public:
     TMaintenanceTaskResult(TStatus&& status, std::string taskUid, std::vector<TActionGroupStates> groups,
         std::optional<TInstant> createTime, std::optional<TInstant> lastRefreshTime,
-        std::optional<TInstant> retryAfter, std::optional<TMaintenanceTaskOptions> options)
+        std::optional<TInstant> retryAfter, std::optional<TMaintenanceTaskInfo> options)
         : TStatus(std::move(status))
         , TaskUid_(std::move(taskUid))
         , Groups_(std::move(groups))
@@ -220,7 +231,7 @@ public:
     }
 
     // Only GetMaintenanceTask returns the task options.
-    const std::optional<TMaintenanceTaskOptions>& GetTaskOptions() const {
+    const std::optional<TMaintenanceTaskInfo>& GetTaskOptions() const {
         return Options_;
     }
 
@@ -230,7 +241,7 @@ private:
     std::optional<TInstant> CreateTime_;
     std::optional<TInstant> LastRefreshTime_;
     std::optional<TInstant> RetryAfter_;
-    std::optional<TMaintenanceTaskOptions> Options_;
+    std::optional<TMaintenanceTaskInfo> Options_;
 };
 
 class TCompleteActionResult : public TStatus {
@@ -263,15 +274,17 @@ public:
     TAsyncListMaintenanceTasksResult ListMaintenanceTasks(const TListMaintenanceTasksSettings& settings = {});
 
     // A successful RPC may leave some actions pending. Check the returned action states.
-    // For a drain, use GetMaintenanceTask to check whether tablets have finished moving.
+    // For drains, use GetMaintenanceTask to track progress.
     TAsyncMaintenanceTaskResult CreateMaintenanceTask(const TMaintenanceTaskOptions& options,
         const std::vector<TActionGroup>& groups, const TCreateMaintenanceTaskSettings& settings = {});
 
     // Read the current state without attempting to grant pending actions.
+    // For drains, PERFORMED means Hive finished the drain attempt, not that the node is empty.
     TAsyncMaintenanceTaskResult GetMaintenanceTask(const std::string& taskUid,
         const TGetMaintenanceTaskSettings& settings = {});
 
-    // Ask the service to retry pending actions.
+    // Ask the service to retry pending actions. For drains, this reports permission
+    // status, not progress; use GetMaintenanceTask to track the drain.
     TAsyncMaintenanceTaskResult RefreshMaintenanceTask(const std::string& taskUid,
         const TRefreshMaintenanceTaskSettings& settings = {});
 

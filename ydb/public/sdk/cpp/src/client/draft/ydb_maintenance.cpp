@@ -143,7 +143,7 @@ TCompleteActionResult CompletionsFromProto(TStatus&& status, const NProto::Manag
 
 template <typename TProto>
 TMaintenanceTaskResult TaskFromProto(TStatus&& status, const TProto& result, std::string taskUid,
-    std::optional<TInstant> retryAfter, std::optional<TMaintenanceTaskOptions> options)
+    std::optional<TInstant> retryAfter, std::optional<TMaintenanceTaskInfo> options)
 {
     std::vector<TActionGroupStates> groups;
     groups.reserve(result.action_group_states_size());
@@ -181,16 +181,23 @@ TMaintenanceTaskResult TaskUpdateFromProto(TStatus&& status, const NProto::Maint
 }
 
 TMaintenanceTaskResult TaskDetailsFromProto(TStatus&& status, const NProto::GetMaintenanceTaskResult& result) {
-    std::optional<TMaintenanceTaskOptions> options;
+    std::optional<TMaintenanceTaskInfo> options;
     if (result.has_task_options()) {
         const auto& proto = result.task_options();
         options.emplace();
         options->TaskUid = proto.task_uid();
-        options->Description = proto.description();
-        options->AvailabilityMode = static_cast<EAvailabilityMode>(proto.availability_mode());
-        options->DryRun = proto.dry_run();
-        options->Priority = proto.priority();
-        options->MaxInflightActions = proto.max_inflight_actions();
+        if (!proto.description().empty()) {
+            options->Description = proto.description();
+        }
+        if (NProto::AvailabilityMode_IsValid(proto.availability_mode())) {
+            options->AvailabilityMode = static_cast<EAvailabilityMode>(proto.availability_mode());
+        }
+        if (proto.priority() != 0) {
+            options->Priority = proto.priority();
+        }
+        if (proto.max_inflight_actions() != 0) {
+            options->MaxInflightActions = proto.max_inflight_actions();
+        }
     }
     return TaskFromProto(std::move(status), result, result.task_options().task_uid(), std::nullopt, std::move(options));
 }

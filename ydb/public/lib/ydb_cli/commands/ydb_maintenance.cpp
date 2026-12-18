@@ -1,4 +1,5 @@
 #include "ydb_maintenance.h"
+#include "ydb_cluster.h"
 
 #include <ydb/public/lib/ydb_cli/common/duration.h>
 #include <ydb/public/lib/ydb_cli/common/pretty_table.h>
@@ -16,6 +17,8 @@
 #include <util/system/shellcommand.h>
 
 #include <algorithm>
+#include <set>
+#include <string_view>
 
 namespace NYdb::NConsoleClient::NMaintenance {
 namespace {
@@ -159,7 +162,7 @@ TStringBuf ActionName(EActionType type) {
 }
 
 void PrintTask(TStringBuf taskId, const TGroups& groups) {
-    TPrettyTable table({"ACTION ID", "ACTION", "TARGET", "STATE", "REASON", "DETAILS"},
+    TPrettyTable table({"ACTION ID", "ACTION", "TARGET", "STATE", "DEADLINE", "REASON", "DETAILS"},
         TPrettyTableConfig().WithoutRowDelimiters());
     for (const auto& group : groups) {
         for (const auto& state : group) {
@@ -167,33 +170,62 @@ void PrintTask(TStringBuf taskId, const TGroups& groups) {
             row.Column(0, state.ActionUid.ActionId.empty() ? "-" : state.ActionUid.ActionId);
             row.Column(1, ActionName(state.Action.Type)).Column(2, ScopeLabel(state.Action.Scope));
             row.Column(3, ToString(state.Status));
-            if (state.Reason != EActionReason::UNSPECIFIED && state.Reason != EActionReason::OK) {
-                row.Column(4, ToString(state.Reason));
+            if (state.Deadline) {
+                row.Column(4, ToString(*state.Deadline));
             }
-            row.Column(5, state.Details);
+            if (state.Reason != EActionReason::UNSPECIFIED && state.Reason != EActionReason::OK) {
+                row.Column(5, ToString(state.Reason));
+            }
+            row.Column(6, state.Details);
         }
     }
     Cout << "Task: " << taskId << Endl << table;
 }
 
-bool LocksGranted(const TMaintenanceTaskResult& task, size_t expected) {
-    size_t count = 0;
+using TLockTarget = std::variant<ui32, std::string_view, std::pair<std::string_view, std::string_view>>;
+
+TLockTarget LockTarget(const TActionScope& scope) {
+    if (const auto* node = std::get_if<ui32>(&scope)) {
+        return *node;
+    }
+    if (const auto* host = std::get_if<std::string>(&scope)) {
+        return std::string_view(*host);
+    }
+    if (const auto* disk = std::get_if<TPDiskLocation>(&scope)) {
+        return std::pair<std::string_view, std::string_view>{disk->Host, disk->Path};
+    }
+    throw yexception() << "Unexpected lock target in maintenance task.";
+}
+
+bool LocksGranted(const TMaintenanceTaskResult& task, TStringBuf taskId, std::optional<TInstant> created,
+    const TVector<TActionScope>& targets, TDuration duration)
+{
+    if (TStringBuf(task.GetTaskUid()) != taskId || (created && task.GetCreateTime() != created)) {
+        throw yexception() << "Maintenance task " << taskId << " has been replaced.";
+    }
+    // CMS can return pending and granted actions in a different order.
+    std::set<TLockTarget> missing;
+    for (const auto& target : targets) {
+        missing.insert(LockTarget(target));
+    }
     bool pending = false;
     for (const auto& group : task.GetActionGroupStates()) {
         for (const auto& state : group) {
-            if (state.Action.Type != EActionType::Lock) {
-                throw yexception() << "Expected only lock actions in task " << task.GetTaskUid();
+            if (state.Action.Type != EActionType::Lock || state.Action.Duration != duration ||
+                !missing.erase(LockTarget(state.Action.Scope))) {
+                throw yexception() << "Unexpected lock action in task " << taskId;
             }
             if (state.Status == EActionStatus::PENDING) {
                 pending = true;
             } else if (state.Status != EActionStatus::PERFORMED || state.ActionUid.ActionId.empty()) {
-                throw yexception() << "Could not determine permission status for task " << task.GetTaskUid();
+                throw yexception() << "Could not determine permission status for task " << taskId;
+            } else if (state.Deadline && *state.Deadline <= TInstant::Now()) {
+                throw yexception() << "Permission " << state.ActionUid.ActionId << " in task " << taskId << " has expired.";
             }
-            ++count;
         }
     }
-    if (count != expected) {
-        throw yexception() << "Expected " << expected << " lock actions in task " << task.GetTaskUid() << ", got " << count;
+    if (!missing.empty()) {
+        throw yexception() << "Missing requested lock actions in task " << taskId;
     }
     return !pending;
 }
@@ -217,6 +249,11 @@ public:
         config.AllowEmptyDatabase = true;
     }
 
+    void Validate(TConfig& config) override {
+        TYdbSimpleCommand::Validate(config);
+        NCluster::ValidateClusterDatabase(config);
+    }
+
     bool Prompt(TConfig& config) override {
         return ReadOnly || TYdbSimpleCommand::Prompt(config);
     }
@@ -230,40 +267,24 @@ private:
     const bool ReadOnly;
 };
 
-class TCreateTaskCommand : public TMaintenanceCommand {
+TString NewTaskId() {
+    return TStringBuilder() << "maint-" << CreateGuidAsString();
+}
+
+enum class ELockScope { Host, Node, PDisk };
+
+class TLockCommand : public TMaintenanceCommand {
 public:
-    using TMaintenanceCommand::TMaintenanceCommand;
+    TLockCommand(const TString& name, const TString& description, ELockScope scope)
+        : TMaintenanceCommand(name, description)
+        , Scope(scope)
+    {}
 
     void Config(TConfig& config) override {
         TMaintenanceCommand::Config(config);
         config.ConnectionHintArgs.emplace();
         config.Opts->AddLongOption("task-id", "Unique maintenance task ID. Generated by default.")
             .RequiredArgument("ID").StoreResult(&TaskId);
-    }
-
-    void Parse(TConfig& config) override {
-        if (config.ParseResult->Has("task-id")) {
-            ValidateId(TaskId, "Task ID");
-        } else {
-            TaskId = TStringBuilder() << "maint-" << CreateGuidAsString();
-        }
-    }
-
-protected:
-    TString TaskId;
-};
-
-enum class ELockScope { Host, Node, PDisk };
-
-class TLockCommand : public TCreateTaskCommand {
-public:
-    TLockCommand(const TString& name, const TString& description, ELockScope scope)
-        : TCreateTaskCommand(name, description)
-        , Scope(scope)
-    {}
-
-    void Config(TConfig& config) override {
-        TCreateTaskCommand::Config(config);
         config.SetFreeArgsMin(1);
         switch (Scope) {
             case ELockScope::Host:
@@ -298,7 +319,11 @@ public:
     }
 
     void Parse(TConfig& config) override {
-        TCreateTaskCommand::Parse(config);
+        if (config.ParseResult->Has("task-id")) {
+            ValidateId(TaskId, "Task ID");
+        } else {
+            TaskId = NewTaskId();
+        }
         Duration = ParsePositiveDuration(DurationText, "--duration");
         const auto args = config.ParseResult->GetFreeArgs();
         if (config.ParseResult->Has("wait-timeout")) {
@@ -359,7 +384,8 @@ public:
         }
         auto result = CreateTask(client, TaskId, groups, timeout, config);
         const TString actualTaskId(result.GetTaskUid());
-        if (Wait && !LocksGranted(result, Targets.size())) {
+        const auto created = result.GetCreateTime();
+        if (Wait && !LocksGranted(result, TaskId, created, Targets, Duration)) {
             Cerr << "Waiting for permission from task " << actualTaskId.Quote() << ". To cancel the task, run: "
                  << TaskCommand(config, "drop", actualTaskId) << Endl;
             const auto deadline = WaitTimeout ? TInstant::Now() + WaitTimeout : TInstant::Max();
@@ -372,7 +398,7 @@ public:
                     return EXIT_FAILURE;
                 }
                 result = RefreshTask(client, actualTaskId, Min(timeout, remaining));
-            } while (!LocksGranted(result, Targets.size()));
+            } while (!LocksGranted(result, TaskId, created, Targets, Duration));
         }
         PrintTask(actualTaskId, result.GetActionGroupStates());
         return EXIT_SUCCESS;
@@ -380,6 +406,7 @@ public:
 
 private:
     const ELockScope Scope;
+    TString TaskId;
     TString Host;
     TString DurationText;
     TString WaitTimeoutText;
@@ -481,9 +508,19 @@ public:
             case ETaskCommand::Get:
                 PrintTask(TaskId, GetTask(client, TaskId, timeout).GetActionGroupStates());
                 return EXIT_SUCCESS;
-            case ETaskCommand::Refresh:
-                PrintTask(TaskId, RefreshTask(client, TaskId, timeout).GetActionGroupStates());
+            case ETaskCommand::Refresh: {
+                auto result = RefreshTask(client, TaskId, timeout);
+                // Only Get reports actual Hive drain progress, not the CMS permission.
+                if (std::ranges::any_of(result.GetActionGroupStates(), [](const auto& group) {
+                        return std::ranges::any_of(group, [](const auto& state) {
+                            return state.Action.Type == EActionType::Drain;
+                        });
+                    })) {
+                    result = GetTask(client, TaskId, timeout);
+                }
+                PrintTask(TaskId, result.GetActionGroupStates());
                 return EXIT_SUCCESS;
+            }
             case ETaskCommand::Complete:
                 return Complete(client, timeout);
             case ETaskCommand::Drop:
@@ -612,29 +649,29 @@ private:
     TString Host;
 };
 
-class TNodeActionCommand : public TCreateTaskCommand {
+class TNodeActionCommand : public TMaintenanceCommand {
 public:
     explicit TNodeActionCommand(bool drain)
-        : TCreateTaskCommand(drain ? "drain" : "cordon",
+        : TMaintenanceCommand(drain ? "drain" : "cordon",
             drain ? "Move tablets off a node and prevent new tablet placement" : "Prevent new tablet placement on a node")
         , Drain(drain)
     {}
 
     void Config(TConfig& config) override {
-        TCreateTaskCommand::Config(config);
+        TMaintenanceCommand::Config(config);
+        config.ConnectionHintArgs.emplace();
         config.SetFreeArgsNum(Drain ? 0 : 1, 1);
         SetFreeArgTitle(0, "NODE_ID", "Numeric node ID");
         if (Drain) {
             config.Opts->AddLongOption("host", "Drain the only node on this host, instead of specifying its ID")
                 .RequiredArgument("HOST").StoreResult(&Host)
                 .CompletionArgHelp("Host name").Completer(NLastGetopt::NComp::Host());
-            config.Opts->AddLongOption("wait", "Wait for tablets to move off the node")
+            config.Opts->AddLongOption("wait", "Wait for the drain attempt to finish. Some tablets may remain on the node.")
                 .StoreTrue(&Wait);
         }
     }
 
     void Parse(TConfig& config) override {
-        TCreateTaskCommand::Parse(config);
         const auto args = config.ParseResult->GetFreeArgs();
         if (Drain && config.ParseResult->Has("host")) {
             if (!args.empty()) {
@@ -655,7 +692,7 @@ public:
         TMaintenanceClient client(driver);
         const ui32 nodeId = Host ? ResolveHost(client, timeout) : NodeId;
         const TAction action{Drain ? EActionType::Drain : EActionType::Cordon, nodeId};
-        auto result = CreateTask(client, TaskId, {{action}}, timeout, config);
+        auto result = CreateTask(client, NewTaskId(), {{action}}, timeout, config);
         const TString actualTaskId(result.GetTaskUid());
         Cout << actualTaskId << Endl;
         const auto& states = result.GetActionGroupStates();
@@ -684,6 +721,8 @@ public:
             }
             switch (state.Status) {
                 case EActionStatus::PERFORMED:
+                    Cerr << "Warning: The drain attempt finished. Some tablets may still be running on node "
+                         << nodeId << "." << Endl;
                     return EXIT_SUCCESS;
                 case EActionStatus::PENDING:
                     Sleep(RetryDelay(result));

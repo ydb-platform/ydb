@@ -404,6 +404,7 @@ void THive::ExecuteProcessBootQueue(NIceDb::TNiceDb&, TSideEffects& sideEffects)
             }
         }
         if (tablet->IsBooting()) {
+            record.Priority -= 1;
             delayedTablets.push_back(record);
         } else if (!(tablet->IsLeader() && tablet->AsLeader().IsBootingSuppressed())) {
             tablet->InitiateStop(sideEffects);
@@ -412,8 +413,7 @@ void THive::ExecuteProcessBootQueue(NIceDb::TNiceDb&, TSideEffects& sideEffects)
     if (waitingTablets.size() == processedItems || BootQueue.WaitQueue.empty()) {
         BootQueue.ExcludeWaitQueue();
     }
-    for (TBootQueue::TBootQueueRecord record : delayedTablets) {
-        record.Priority -= 1;
+    for (const auto& record : delayedTablets) {
         BootQueue.AddToBootQueue(record);
     }
     for (auto& record : waitingTablets) {

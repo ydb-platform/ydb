@@ -1,0 +1,17 @@
+actor: DstSchemaChanger
+namespace: NKikimr::NReplication::NController
+activity: REPLICATION_CONTROLLER_DST_ALTERER
+
+clients:
+  - tx_proxy
+  - schemeshard
+
+parent_rpc:
+  PersistTxId:
+    request: TEvPrivate::TEvSchemaChangeDstAlterTxId
+    reply: TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved
+
+controls:
+  retry_interval_ms:
+    type: ui64
+    default: 10000

@@ -26,6 +26,10 @@
 
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
+* Added draft `TTabletClient::RestartTablet()` and `TTabletClient::ExecuteTabletMiniKQL()` for tablet administration. With `DryRun(true)`, the server only compiles the MiniKQL program; it does not execute it or return a result.
+
+* Fixed `TValueParser` losing the variant index and payload when opening an optional variant.
+
 * The C++ SDK now reports `SkipChecksumValidation` in the S3 import response metadata when the server returns the setting as `true`. `SkipChecksumValidation(true)` also skips table checksum validation for S3 and filesystem imports.
 
 ## v3.30.0

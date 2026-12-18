@@ -40,6 +40,11 @@ bool TOlapIndexSchema::ApplyUpdate(const TOlapSchema& currentSchema, const TOlap
     if (!object) {
         return false;
     }
+    if (auto status = object->ValidateForSchema(currentSchema); status.IsFail()) {
+        errors.AddError(NKikimrScheme::StatusInvalidParameter,
+            TStringBuilder() << "Invalid index '" << GetName() << "': " << status.GetErrorMessage());
+        return false;
+    }
     auto conclusion = IndexMeta->CheckModificationCompatibility(object);
     if (conclusion.IsFail()) {
         errors.AddError("cannot modify index: " + conclusion.GetErrorMessage());
@@ -105,6 +110,11 @@ bool TOlapIndexesDescription::ApplyUpdate(const TOlapSchema& currentSchema, cons
             const ui32 id = nextEntityId++;
             auto meta = index.GetIndexConstructor()->CreateIndexMeta(id, index.GetName(), currentSchema, errors);
             if (!meta) {
+                return false;
+            }
+            if (auto status = meta->ValidateForSchema(currentSchema); status.IsFail()) {
+                errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                    TStringBuilder() << "Invalid index '" << index.GetName() << "': " << status.GetErrorMessage());
                 return false;
             }
             // Forbid two min_max and bloom_filter indexes on the same column.

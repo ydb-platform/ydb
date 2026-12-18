@@ -20,22 +20,34 @@ struct TSelectedLockChangeRecords {
     std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> Cursor;
 };
 
-ui64 RecordBytes(const NKikimrTxDataShard::TLockChangeRecord& record) {
-    return record.GetBody().size() + sizeof(IDataShardChangeCollector::TChange);
+struct TSplitDstRange {
+    ui64 TabletId;
+    TSerializedTableRange Range;
+};
+
+TVector<TSplitDstRange> BuildSplitDstRanges(const NKikimrTxDataShard::TSplitMergeDescription& split) {
+    TVector<TSplitDstRange> ranges(Reserve(split.DestinationRangesSize()));
+    for (const auto& dst : split.GetDestinationRanges()) {
+        ranges.push_back({
+            dst.GetTabletID(),
+            TSerializedTableRange(dst.GetKeyRangeBegin(), dst.GetKeyRangeEnd(), true, false),
+        });
+    }
+    return ranges;
 }
 
 bool IsWriteTxOpen(
         const TDataShard& self,
         const NTable::TDatabase& db,
         const TUserTable& table,
-        const NKikimrTxDataShard::TLockChangeRecord& record)
+        ui64 writeTxId)
 {
-    return self.ShouldKeepStagedIndexChanges(db, table, record.GetWriteTxId());
+    return self.ShouldKeepStagedIndexChanges(db, table, writeTxId);
 }
 
 ui64 FindRecordDstTabletId(
         const NKikimrTxDataShard::TLockChangeRecord& record,
-        const NKikimrTxDataShard::TSplitMergeDescription& split,
+        const TVector<TSplitDstRange>& dstRanges,
         const TUserTable& table)
 {
     NKikimrChangeExchange::TDataChange change;
@@ -52,20 +64,19 @@ ui64 FindRecordDstTabletId(
         primaryKey.push_back(cells.GetCells()[it - tags.begin()]);
     }
 
-    for (const auto& dst : split.GetDestinationRanges()) {
-        const TSerializedTableRange range(dst.GetKeyRangeBegin(), dst.GetKeyRangeEnd(), true, false);
+    for (const auto& dst : dstRanges) {
         if (ComparePrefixBorders(table.KeyColumnTypes,
                 primaryKey, PrefixModeLeftBorderInclusive,
-                range.From.GetCells(), PrefixModeLeftBorderInclusive) < 0)
+                dst.Range.From.GetCells(), PrefixModeLeftBorderInclusive) < 0)
         {
             continue;
         }
-        if (!range.To.GetCells()
+        if (!dst.Range.To.GetCells()
             || ComparePrefixBorders(table.KeyColumnTypes,
                 primaryKey, PrefixModeLeftBorderInclusive,
-                range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0)
+                dst.Range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0)
         {
-            return dst.GetTabletID();
+            return dst.TabletId;
         }
     }
     return 0;
@@ -89,12 +100,14 @@ class TDataShard::TTxReadLockChangeRecordsPage : public NTabletFlatExecutor::TTr
     using TDetails = Schema::LockChangeRecordDetails;
 
     TEvDataShard::TEvGetLockChangeRecords::TPtr Ev;
+    const TVector<TSplitDstRange> DstRanges;
     THolder<TEvDataShard::TEvLockChangeRecords> Reply;
 
 public:
     TTxReadLockChangeRecordsPage(TDataShard* ds, TEvDataShard::TEvGetLockChangeRecords::TPtr& ev)
         : TTransactionBase(ds)
         , Ev(ev)
+        , DstRanges(BuildSplitDstRanges(*ds->SrcSplitDescription))
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_REPLICATION_SOURCE_OFFSETS; }
@@ -105,7 +118,7 @@ public:
         const ui64 maxBytes = request.HasMaxBytes()
             ? Min(MaxLockChangeRecordsPageBytes, request.GetMaxBytes())
             : MaxLockChangeRecordsPageBytes;
-        auto selected = SelectLockChangeRecordsForDst(*Self, txc.DB, request.GetDstTabletId(), request.GetCursor(), maxBytes);
+        auto selected = SelectLockChangeRecordsForDst(*Self, txc.DB, DstRanges, request.GetDstTabletId(), request.GetCursor(), maxBytes);
         if (!selected) {
             return false;
         }
@@ -130,6 +143,7 @@ private:
     static std::optional<TSelectedLockChangeRecords> SelectLockChangeRecordsForDst(
             TDataShard& self,
             NTable::TDatabase& txDb,
+            const TVector<TSplitDstRange>& dstRanges,
             ui64 dstTabletId,
             const NKikimrTxDataShard::TLockChangeRecordsCursor& cursor,
             ui64 maxBytes)
@@ -142,29 +156,38 @@ private:
         }
 
         TSelectedLockChangeRecords selected;
+        bool restart = false;
         ui64 bytes = 0;
         while (!records.EndOfSet() && bytes < maxBytes) {
-            const TLockChangeRecordId recordId(records.GetValue<TRecords::LockId>(), records.GetValue<TRecords::LockOffset>());
-            const ui64* knownDstTabletId = self.SplitDstTabletIdByLockChangeRecord.FindPtr(recordId);
-            if (knownDstTabletId && *knownDstTabletId != dstTabletId) {
+            const TLockChangeRecordKey recordKey(records.GetValue<TRecords::LockId>(), records.GetValue<TRecords::LockOffset>());
+            const ui64* cachedDstTabletId = self.SrcSplitDstTabletIdByLockChangeRecord.FindPtr(recordKey);
+            if (!IsWriteTxOpen(self, txDb, table, recordKey.first)
+                || (cachedDstTabletId && *cachedDstTabletId != dstTabletId))
+            {
                 bytes += sizeof(IDataShardChangeCollector::TChange);
             } else {
-                auto details = db.Table<TDetails>().Key(recordId.first, recordId.second)
+                bytes += records.GetValue<TRecords::BodySize>() + sizeof(IDataShardChangeCollector::TChange);
+                auto details = db.Table<TDetails>().Key(recordKey.first, recordKey.second)
                     .Select<TDetails::LockId, TDetails::LockOffset, TDetails::Kind, TDetails::Body>();
                 if (!details.IsReady()) {
-                    return std::nullopt;
-                }
-                auto record = BuildLockChangeRecord(records, details);
-                bytes += RecordBytes(record);
-                const ui64 recordDstTabletId = FindRecordDstTabletId(record, *self.SrcSplitDescription, table);
-                self.SplitDstTabletIdByLockChangeRecord[recordId] = recordDstTabletId;
-                if (recordDstTabletId == dstTabletId && IsWriteTxOpen(self, txDb, table, record)) {
-                    selected.Records.push_back(std::move(record));
+                    restart = true;
+                } else {
+                    auto record = BuildLockChangeRecord(records, details);
+                    if (!cachedDstTabletId) {
+                        cachedDstTabletId = &self.SrcSplitDstTabletIdByLockChangeRecord.emplace(
+                            recordKey, FindRecordDstTabletId(record, dstRanges, table)).first->second;
+                    }
+                    if (*cachedDstTabletId == dstTabletId) {
+                        selected.Records.push_back(std::move(record));
+                    }
                 }
             }
             if (!records.Next()) {
                 return std::nullopt;
             }
+        }
+        if (restart) {
+            return std::nullopt;
         }
         if (!records.EndOfSet()) {
             selected.Cursor = BuildNextCursor(records);
@@ -203,23 +226,15 @@ private:
 };
 
 void TDataShard::Handle(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx) {
-    if (FindSplitDstKeyRange(ev->Get()->Record.GetDstTabletId())) {
+    if (IsSendingSplitSnapshotTo(ev->Get()->Record.GetDstTabletId())) {
         Execute(new TTxReadLockChangeRecordsPage(this, ev), ctx);
     } else {
         ReplyLockChangeRecordsNotReady(ev, ctx);
     }
 }
 
-const NKikimrTxDataShard::TKeyRangeToTablet* TDataShard::FindSplitDstKeyRange(ui64 dstTabletId) const {
-    if (State != TShardState::SplitSrcSendingSnapshot || !SplitSrcSnapshotSender.GetDstSet().contains(dstTabletId)) {
-        return nullptr;
-    }
-    for (const auto& range : SrcSplitDescription->GetDestinationRanges()) {
-        if (range.GetTabletID() == dstTabletId) {
-            return &range;
-        }
-    }
-    return nullptr;
+bool TDataShard::IsSendingSplitSnapshotTo(ui64 dstTabletId) const {
+    return State == TShardState::SplitSrcSendingSnapshot && SplitSrcSnapshotSender.GetDstSet().contains(dstTabletId);
 }
 
 void TDataShard::ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx) {

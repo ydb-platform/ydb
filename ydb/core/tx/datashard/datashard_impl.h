@@ -1569,7 +1569,7 @@ class TDataShard
     bool LoadLockChangeRecordsTransfers(NIceDb::TNiceDb& db);
 
     void Handle(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
-    const NKikimrTxDataShard::TKeyRangeToTablet* FindSplitDstKeyRange(ui64 dstTabletId) const;
+    bool IsSendingSplitSnapshotTo(ui64 dstTabletId) const;
     void ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvDataShard::TEvSplitTransferSnapshotAck::TPtr& ev, const TActorContext& ctx);
@@ -3336,8 +3336,8 @@ private:
     bool DstSplitSchemaInitialized = false;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> DstSplitDescription;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> SrcSplitDescription;
-    using TLockChangeRecordId = std::pair<ui64, ui64>;
-    THashMap<TLockChangeRecordId, ui64> SplitDstTabletIdByLockChangeRecord;
+    using TLockChangeRecordKey = std::pair<ui64, ui64>;
+    THashMap<TLockChangeRecordKey, ui64> SrcSplitDstTabletIdByLockChangeRecord;
     THashSet<TActorId> SrcAckSplitTo;
     THashMap<TActorId, THashSet<ui64>> SrcAckPartitioningChangedTo;
     const ui32 SysTablesToTransferAtSplit[4] = {

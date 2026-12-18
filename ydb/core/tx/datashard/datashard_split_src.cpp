@@ -723,6 +723,7 @@ public:
             AllDstAcksReceived = true;
             Self->State = TShardState::SplitSrcWaitForPartitioningChanged;
             Self->PersistSys(db, Schema::Sys_State, Self->State);
+            Self->SrcSplitDstTabletIdByLockChangeRecord.clear();
         }
 
         // Remove the row for acked snapshot

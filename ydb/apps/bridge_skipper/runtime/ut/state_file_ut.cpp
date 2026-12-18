@@ -128,7 +128,6 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":{"expected_generation":"1","update":{"a":"DISCONNECTED"},"first_sent_at":"2026-01-01T00:00:00Z"}})"),
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":{"expected_generation":1,"update":{"a":"DISCONNECTED"}}})"),
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":[]})"),
-                TString(1024 * 1024 + 1, ' '),
                 TString(R"({"cluster_id":"cluster","generation_high_water":"1","pending_mutation":{"expected_generation":"1","update":{"a":"FUTURE"}}})")}) {
             TString bytes = corrupt;
             NJson::TJsonValue current;
@@ -148,6 +147,26 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
             UNIT_ASSERT_EXCEPTION(TStateFile::Open(dir.Name(), "cluster"), yexception);
             UNIT_ASSERT_VALUES_EQUAL(TFileInput(StatePath(dir)).ReadAll(), bytes);
         }
+    }
+
+    Y_UNIT_TEST(StateFileSizeLimit) {
+        constexpr size_t maxStateBytes = 1024 * 1024;
+        TTempDir dir;
+        const auto expected = WithPending();
+        {
+            const auto file = TStateFile::Open(dir.Name(), "cluster");
+            UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), "");
+        }
+        const auto path = StatePath(dir);
+        auto bytes = TFileInput(path).ReadAll();
+        bytes.resize(maxStateBytes, ' ');
+        TFileOutput(path).Write(bytes);
+        UNIT_ASSERT(TStateFile::Open(dir.Name(), "cluster")->GetState() == expected);
+
+        bytes += ' ';
+        TFileOutput(path).Write(bytes);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TStateFile::Open(dir.Name(), "cluster"), yexception, "state.json exceeds size limit");
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(path).ReadAll(), bytes);
     }
 
     Y_UNIT_TEST(PendingGenerationAboveHighWaterIsCorrupt) {

@@ -175,7 +175,11 @@ alternate.
 A two-pile takedown leaves no alternate; rejoining a pile does not count it as
 synchronized before YDB observes that transition.
 
-A review expires after 120 seconds. Execute reevaluates the inputs. Manual
+A review expires after 120 seconds. Skipper retains the most recent 256 review
+IDs, so newer reviews can evict an older review before it expires. Execute
+returns `409 PLAN_UNKNOWN` for an ID Skipper no longer knows and
+`409 PLAN_CONSUMED` for a retained ID whose review was consumed.
+Execute reevaluates the inputs. Manual
 failover, switchover and take-offline also reread storage status and reevaluate
 the plan when the response arrives. If a concurrent execute returns
 `409 DATABASE_RECHECK_IN_PROGRESS`, wait for the in-flight recheck to finish,

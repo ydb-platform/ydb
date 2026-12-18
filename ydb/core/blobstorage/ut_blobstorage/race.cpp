@@ -265,11 +265,89 @@ void RunGroupReconfigurationRaceTest(TBlobStorageGroupType type) {
 }
 
 Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
+    using TState = NKikimrBlobStorage::TGroupState;
+    using TRole = NKikimrBlobStorage::TDataCenterState;
+
+    void ConfigureRealms(TEnvironmentSetup& env, ui32 groupId, TState::EState state, TRole::EState secondRealm) {
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        request.SetIgnoreDegradedGroupsChecks(state == TState::DC_SOLO_INV1);
+        NKikimrBlobStorage::TDefineGroupState::TGroupDefinition* group =
+            request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        group->SetGroupId(groupId);
+        group->SetGroupState(state);
+        group->AddFailRealmStates(TRole::EXCLUDED);
+        group->AddFailRealmStates(secondRealm);
+        group->AddFailRealmStates(TRole::INCLUDED);
+        NKikimrBlobStorage::TConfigResponse result = env.Invoke(request);
+        UNIT_ASSERT_C(result.GetSuccess(), result.GetErrorDescription());
+    }
+
+    Y_UNIT_TEST(PutWithOneStaleVDisk) {
+        TFeatureFlags flags;
+        flags.SetEnablePutBatchingForBlobStorage(false);
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = env.GetGroups().front();
+
+        auto put = [&](ui32 step, NKikimrProto::EReplyStatus injected, bool expectRestart, NKikimrProto::EReplyStatus expected) {
+            const TString data(1024, 'x');
+            const TLogoBlobID id(100500, 1, step, 0, data.size(), 0);
+            const TActorId edge = env.Runtime->AllocateEdgeActor(1);
+            bool injectedReply = false;
+            bool restarted = false;
+            env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (!injectedReply && ev->GetTypeRewrite() == TEvBlobStorage::EvVPutResult) {
+                    auto& record = ev->Get<TEvBlobStorage::TEvVPutResult>()->Record;
+                    if (LogoBlobIDFromLogoBlobID(record.GetBlobID()).FullID() == id) {
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                        record.SetStatus(injected);
+                        if (injected == NKikimrProto::RACE) {
+                            record.MutableVDiskID()->SetGroupGeneration(record.GetVDiskID().GetGroupGeneration() - 1);
+                            record.SetErrorReason("group generation mismatch");
+                        }
+                        injectedReply = true;
+                    }
+                } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvBunchOfEvents) {
+                    for (const auto& item : ev->Get<TEvBlobStorage::TEvBunchOfEvents>()->Bunch) {
+                        if (item->GetTypeRewrite() == TEvBlobStorage::EvPut && item->Get<TEvBlobStorage::TEvPut>()->Id == id) {
+                            restarted = true;
+                        }
+                    }
+                }
+                return true;
+            };
+            const TInstant deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
+            env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, data, deadline,
+                    NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticMinLatency));
+            });
+            auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, true, deadline);
+            env.Runtime->FilterFunction = {};
+            UNIT_ASSERT(injectedReply);
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, expected, result->Get()->ErrorReason);
+            UNIT_ASSERT_VALUES_EQUAL(restarted, expectRestart);
+        };
+
+        ConfigureRealms(env, groupId, TState::DC_FAILURE_INV1, TRole::INCLUDED);
+        env.Sim(TDuration::Seconds(30));
+        put(1, NKikimrProto::RACE, false, NKikimrProto::OK);
+
+        ConfigureRealms(env, groupId, TState::DC_SOLO_INV1, TRole::EXCLUDED);
+        env.Sim(TDuration::Seconds(30));
+        put(2, NKikimrProto::RACE, true, NKikimrProto::OK);
+        put(3, NKikimrProto::ERROR, false, NKikimrProto::ERROR);
+    }
+
     enum class ECancelPut { Never, OnRace, AfterRestart };
 
     void RunInFlightPutWhenSecondRealmIsExcluded(ECancelPut cancel) {
-        using TState = NKikimrBlobStorage::TGroupState;
-        using TRole = NKikimrBlobStorage::TDataCenterState;
         TFeatureFlags flags;
         flags.SetEnablePutBatchingForBlobStorage(false);
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
@@ -280,21 +358,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
         ui32 groupId = env.GetGroups().front();
-        auto configure = [&](TState::EState state, TRole::EState secondRealm) {
-            NKikimrBlobStorage::TConfigRequest request;
-            request.SetIgnoreGroupFailModelChecks(true);
-            request.SetIgnoreDegradedGroupsChecks(state == TState::DC_SOLO_INV1);
-            NKikimrBlobStorage::TDefineGroupState::TGroupDefinition* group =
-                request.AddCommand()->MutableDefineGroupState()->AddGroups();
-            group->SetGroupId(groupId);
-            group->SetGroupState(state);
-            group->AddFailRealmStates(TRole::EXCLUDED);
-            group->AddFailRealmStates(secondRealm);
-            group->AddFailRealmStates(TRole::INCLUDED);
-            NKikimrBlobStorage::TConfigResponse result = env.Invoke(request);
-            UNIT_ASSERT_C(result.GetSuccess(), result.GetErrorDescription());
-        };
-        configure(TState::DC_FAILURE_INV1, TRole::INCLUDED);
+        ConfigureRealms(env, groupId, TState::DC_FAILURE_INV1, TRole::INCLUDED);
         env.Sim(TDuration::Seconds(30));
         TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(groupId);
         ui32 generation = info->GroupGeneration;
@@ -368,7 +432,7 @@ Y_UNIT_TEST_SUITE(GroupReconfigurationRace) {
         env.Sim(TDuration::Seconds(1));
         UNIT_ASSERT(!held.empty());
         UNIT_ASSERT(!result);
-        configure(TState::DC_SOLO_INV1, TRole::EXCLUDED);
+        ConfigureRealms(env, groupId, TState::DC_SOLO_INV1, TRole::EXCLUDED);
         env.Sim(TDuration::Seconds(1));
         UNIT_ASSERT(drops);
         delayReplies = false;

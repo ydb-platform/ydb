@@ -10,6 +10,7 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/scope.h>
@@ -47,10 +48,11 @@ TRpcResult Rpc(EYdbMethod method = EYdbMethod::PlainState) {
 
 NYdb::NBridge::TGetClusterStateResult State(
     std::vector<NYdb::NBridge::TPileStateUpdate> piles = {{"a", NYdb::NBridge::EPileState::PRIMARY}, {"b", NYdb::NBridge::EPileState::SYNCHRONIZED}},
-    std::optional<NYdb::NBridge::TPileConnectivityReport> connectivity = std::nullopt)
+    std::optional<NYdb::NBridge::TPileConnectivityReport> connectivity = std::nullopt,
+    NYdb::NBridge::TPendingPileOperation::EKind pendingKind = NYdb::NBridge::TPendingPileOperation::EKind::REMOVE)
 {
     return NYdb::NBridge::TGetClusterStateResult(Status(), std::move(piles), 42, true,
-        NYdb::NBridge::TPendingPileOperation{"", NYdb::NBridge::TPendingPileOperation::EKind::REMOVE, "retry"},
+        NYdb::NBridge::TPendingPileOperation{"", pendingKind, "retry"},
         std::move(connectivity));
 }
 
@@ -91,7 +93,7 @@ public:
     // Answers the next call with this operation status, then SUCCESS again.
     Ydb::StatusIds::StatusCode NextStatus = Ydb::StatusIds::SUCCESS;
     std::atomic<bool> HangSelfCheck{false};
-    std::atomic<bool> SelfCheckEntered{false};
+    NThreading::TPromise<bool> SelfCheckEntered;
     bool EchoSelfCheckToken = false;
     std::atomic<bool> HangDiscovery{false};
     bool DedicatedStorage = false;
@@ -246,7 +248,9 @@ public:
             }
             status = std::exchange(NextStatus, Ydb::StatusIds::SUCCESS);
         }
-        SelfCheckEntered = true;
+        if (SelfCheckEntered.Initialized()) {
+            SelfCheckEntered.TrySetValue(true);
+        }
         while (HangSelfCheck && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -583,6 +587,7 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         };
         const auto result = decode();
         UNIT_ASSERT_VALUES_EQUAL(result.Error, "");
+        UNIT_ASSERT_VALUES_EQUAL(result.Endpoints.size(), 3);
         std::set<TString> addresses;
         for (const auto& item : result.Endpoints) {
             addresses.insert(item.Endpoint.Uri);
@@ -765,6 +770,22 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Kind, "REMOVE");
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Error, "retry");
         UNIT_ASSERT(!result.Connectivity);
+    }
+
+    Y_UNIT_TEST(StateApiReportsPendingRollback) {
+        using EKind = NYdb::NBridge::TPendingPileOperation::EKind;
+        const auto result = DecodeStateResult(
+            State({{"a", NYdb::NBridge::EPileState::PRIMARY}}, std::nullopt, EKind::ROLLBACK),
+            Rpc(), TRedactor(TLoadedCredentials{}));
+        UNIT_ASSERT_C(result.View, result.Error);
+
+        TSkipperSnapshot snapshot;
+        snapshot.Selection.View = result.View;
+        const auto response = RouteHttpRequest("GET", "/api/state", snapshot, TMonotonic::Now(), TInstant::Now());
+        UNIT_ASSERT_VALUES_EQUAL(response.Status, 200);
+        NJson::TJsonValue body;
+        UNIT_ASSERT(NJson::ReadJsonTree(response.Body, &body, true));
+        UNIT_ASSERT_VALUES_EQUAL(body["view"]["pending_operation"]["kind"].GetString(), "ROLLBACK");
     }
 
     Y_UNIT_TEST(WireStateWithHotStandbyPreservesClusterView) {
@@ -1114,13 +1135,15 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         service.HangSelfCheck = true;
         auto promise = NThreading::NewPromise<TSelfCheckResult>();
         auto future = promise.GetFuture();
-        clients->SelfCheck({endpoint, "a", 2}, [promise](auto result) mutable {
+        service.SelfCheckEntered = NThreading::NewPromise<bool>();
+        auto entered = service.SelfCheckEntered.GetFuture();
+        clients->SelfCheck({endpoint, "a", 2}, [promise, enteredSignal = service.SelfCheckEntered](auto result) mutable {
             promise.SetValue(std::move(result));
+            enteredSignal.TrySetValue(false);
         });
-        for (unsigned n = 0; n < 100 && !service.SelfCheckEntered; ++n) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        UNIT_ASSERT(service.SelfCheckEntered);
+        UNIT_ASSERT_C(entered.Wait(config.Timing.SelfCheckClientTimeout),
+            "Timed out waiting for the SelfCheck handler to capture the request");
+        UNIT_ASSERT_C(entered.GetValueSync(), "SelfCheck RPC completed before the handler captured the request");
         UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "intermediate-secret-token");
         rotate("final-secret-token\n");
         UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "final-secret-token");

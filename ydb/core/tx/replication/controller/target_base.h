@@ -64,6 +64,7 @@ public:
 
     bool IsExpectedDstCreator(const TActorId& actorId) const override;
     bool IsExpectedDstAlterer(const TActorId& actorId) const override;
+    bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;
 
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
@@ -75,6 +76,8 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
+    const TReplication::TFinalScanProgress* GetFinalScanProgress(ui64 revision) const override;
+    void SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) override;
 
     std::optional<bool> GetStreamSchemaChanges() const override;
     void SetStreamSchemaChanges(bool value) override;
@@ -94,6 +97,9 @@ public:
 
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
+    void ResetWorkerRegistar() override;
+    void MarkWorkerRunRejected() override { WorkerRunRejected = true; }
+    bool IsWorkerRunRejected() const override { return WorkerRunRejected; }
     void Reset(TActorId& actorId);
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
@@ -115,6 +121,7 @@ private:
     TString StreamName;
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
+    std::optional<std::pair<ui64, TReplication::TFinalScanProgress>> FinalScanProgress;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
     TVector<TString> NotReplicatedIndexes;
@@ -125,6 +132,7 @@ private:
     TActorId DstRemover;
     TActorId WorkerRegistar;
     TActorId WorkerRegistarProxy;
+    bool WorkerRunRejected = false;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

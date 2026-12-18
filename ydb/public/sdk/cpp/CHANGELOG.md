@@ -1,12 +1,22 @@
+* Added `NMetrics::IObservableGaugeRegistry` and `NMetrics::IObservableGauge`. A metric registry that also implements `IObservableGaugeRegistry` gets the Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. `ObservableGauge()` returns null when the registry cannot observe gauges, and the SDK does not ask it again; it throws on a transient failure, which the SDK retries. The OpenTelemetry plugin and the buffered registry implement the interface. The SDK observes points only for topics with active partition assignments; the OpenTelemetry plugin reports one 0 when such a series stops. With cumulative temporality opentelemetry-cpp 1.30.0 keeps exporting a stopped series (as 0) for the lifetime of the meter provider, so reader names or topics that change within a process add series up to the cardinality limit (2000 per gauge by default), beyond which the stopped series fold into one `otel.metric.overflow` point; delta temporality exports only current points.
+
+* Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
+
 * Added Topic reader histograms `ydb.topic.reader.compression.duration` and `ydb.topic.reader.message.processing.duration` in seconds, labelled with `codec`, `outcome` and, on failure, `error.type`, recorded for messages the reader decompresses (a codec other than RAW, `Decompress(true)`) and published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry.
 
 * Fixed PersQueue dropping the `_write_mode` attribute when copying topic settings into `CreateTopic` and `AlterTopic` requests.
+
+* Added database removal and resource discovery to `TCmsClient`. Create and alter settings now support storage changes, quotas, and idempotency keys, and database status reports resource issues.
+
+* Added `TListEndpointsResult::GetSelfLocation()` to expose the location of the node that handled discovery.
 
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 * Added draft `TTabletClient::RestartTablet()` and `TTabletClient::ExecuteTabletMiniKQL()` for tablet administration. With `DryRun(true)`, the server only compiles the MiniKQL program; it does not execute it or return a result.
 
 * Fixed `TValueParser` losing the variant index and payload when opening an optional variant.
+
+* The C++ SDK now reports `SkipChecksumValidation` in the S3 import response metadata when the server returns the setting as `true`. `SkipChecksumValidation(true)` also skips table checksum validation for S3 and filesystem imports.
 
 ## v3.30.0
 

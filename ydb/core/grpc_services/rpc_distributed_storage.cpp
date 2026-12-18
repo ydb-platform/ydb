@@ -5,6 +5,7 @@
 #include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_disk_color.pb.h>
@@ -14,6 +15,7 @@
 #include <util/string/builder.h>
 
 #include <optional>
+#include <set>
 
 namespace NKikimr::NGRpcService {
 
@@ -417,28 +419,41 @@ void ConvertGroup(const NKikimrBlobStorage::TBaseConfig::TGroup& from, Ydb::Dist
     }
 }
 
-void ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& filter, Ydb::DistributedStorage::PDiskFilter& to) {
-    for (const auto& property : filter.GetProperty()) {
+// Returns false for a branch the public API cannot show faithfully: a condition this binary does not know, or one
+// the controller keeps inactive anyway (duplicate properties, legacy numeric Location fields). The switch has
+// no default on purpose: a new internal condition must be given a representation here or be marked unsupported.
+bool ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& from, Ydb::DistributedStorage::PDiskFilter& to,
+        bool requireType) {
+    using TProperty = NKikimrBlobStorage::TPDiskFilter::TRequiredProperty;
+    std::set<TProperty::PropertyCase> properties;
+    for (const auto& property : from.GetProperty()) {
+        if (HasUnknownPDiskFilterFields(property) || !properties.insert(property.GetPropertyCase()).second) {
+            return false;
+        }
         switch (property.GetPropertyCase()) {
-            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
+            case TProperty::kType:
                 to.set_device_type(ConvertDeviceType(property.GetType()));
                 break;
-            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
+            case TProperty::kSharedWithOs:
                 to.set_shared_with_os(property.GetSharedWithOs());
                 break;
-            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
+            case TProperty::kReadCentric:
                 to.set_read_centric(property.GetReadCentric());
                 break;
-            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
+            case TProperty::kKind:
                 to.set_kind(property.GetKind());
                 break;
-            case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
+            case TProperty::kLocation:
+                if (!IsValidPDiskFilterLocation(property.GetLocation())) {
+                    return false;
+                }
                 CopyNodeLocation(to.mutable_location(), property.GetLocation());
                 break;
-            default:
-                break;
+            case TProperty::PROPERTY_NOT_SET:
+                return false;
         }
     }
+    return !requireType || properties.contains(TProperty::kType);
 }
 
 void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb::DistributedStorage::StoragePool& to) {
@@ -464,15 +479,21 @@ void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb:
         geometry->set_num_vdisks_per_fail_domain(g.GetNumVDisksPerFailDomain());
     }
 
-    for (const auto& filter : from.GetPDiskFilter()) {
-        ConvertPDiskFilter(filter, *to.add_pdisk_filters());
-    }
+    const auto convertFilters = [&](const auto& filters, auto* output, bool requireType) {
+        for (const auto& filter : filters) {
+            Ydb::DistributedStorage::PDiskFilter converted;
+            if (ConvertPDiskFilter(filter, converted, requireType)) {
+                *output->Add() = std::move(converted);
+            } else {
+                to.set_has_unsupported_pdisk_filters(true);
+            }
+        }
+    };
+    convertFilters(from.GetPDiskFilter(), to.mutable_pdisk_filters(), /*requireType=*/true);
     for (const auto& list : from.GetAdditionalPDiskFilters()) {
         auto* output = to.add_additional_pdisk_filters();
         output->set_purpose(static_cast<Ydb::DistributedStorage::PDiskFilterList::Purpose>(list.GetPurpose()));
-        for (const auto& filter : list.GetFilters()) {
-            ConvertPDiskFilter(filter, *output->add_filters());
-        }
+        convertFilters(list.GetFilters(), output->mutable_filters(), /*requireType=*/false);
     }
 
     to.set_encryption_mode(ConvertEncryptionMode(from.GetEncryptionMode()));

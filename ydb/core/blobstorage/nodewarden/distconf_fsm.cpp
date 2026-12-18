@@ -986,15 +986,24 @@ namespace NKikimr::NStorage {
             successfulDisks = GetProposalAcks(*res, proposition.Committing);
         }
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
-        const bool startCommit = !proposition.Committing && (proposition.Ballot || RequiresCommitBarrier(proposition.StorageConfig));
+        NKikimrBlobStorage::TConfigVoters source, target;
+        if (proposition.Ballot) {
+            source = GetConfigVoters(*proposition.Base);
+            target = GetConfigVoters(proposition.StorageConfig);
+        }
+        const bool sameVoters = proposition.Ballot && SameConfigVoters(source, target);
+        const bool publishOnAccept = !proposition.Committing && sameVoters
+            && HasCommitQuorum(proposition.StorageConfig, target, successfulDisks, *Cfg);
+        const bool startCommit = !proposition.Committing && (proposition.Ballot
+            ? !publishOnAccept : RequiresCommitBarrier(proposition.StorageConfig));
         const auto hasQuorum = [&](TStringStream& err) {
             if (!proposition.Ballot) {
                 const auto *previous = !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr;
                 return HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(), *Cfg, previous, &err);
             }
             return proposition.Committing
-                ? HasCommitQuorum(proposition.StorageConfig, successfulDisks, *Cfg, &err)
-                : HasVoterMajority(GetConfigVoters(*proposition.Base), successfulDisks, &err);
+                ? HasCommitQuorum(proposition.StorageConfig, target, successfulDisks, *Cfg, &err)
+                : publishOnAccept || HasVoterMajority(source, successfulDisks, &err);
         };
         if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
@@ -1035,9 +1044,8 @@ namespace NKikimr::NStorage {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
-            if (proposition.Ballot && UsesConfigBallot(proposition.StorageConfig)
-                    && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()
-                    && std::ranges::equal(GetConfigVoters(*proposition.Base).GetDisks(), VotingLayout.GetDisks(), SameConfigVoter)) {
+            if (sameVoters && UsesConfigBallot(proposition.StorageConfig)
+                    && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()) {
                 PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
             }
 

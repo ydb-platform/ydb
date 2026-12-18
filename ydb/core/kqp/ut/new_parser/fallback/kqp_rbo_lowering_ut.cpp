@@ -91,6 +91,19 @@ struct TFixture : NTests::TIdTestContext {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
+    Y_UNIT_TEST(ComputedAsTableSources) {
+        for (const TString sql : {
+                "SELECT r.id FROM AS_TABLE(ListMap(ListFromRange(1, 4), ($i) -> { RETURN AsStruct($i AS id); })) AS r;",
+                "$rows = ListMap(ListFromRange(1, 1), ($i) -> { RETURN AsStruct($i AS id); }); SELECT * FROM AS_TABLE($rows);",
+                "INSERT INTO t SELECT id, 'x' AS value, id AS a FROM AS_TABLE(ListMap(ListFromRange(1, 4), "
+                    "($i) -> { RETURN AsStruct($i AS id); }));"}) {
+            TFixture f;
+            const auto root = f.Run(sql);
+            UNIT_ASSERT(root);
+            UNIT_ASSERT(f.Lower());
+        }
+    }
+
     Y_UNIT_TEST(SequenceDefaultsAreWriteOperators) {
         TFixture f;
         f.SequenceKey = true;

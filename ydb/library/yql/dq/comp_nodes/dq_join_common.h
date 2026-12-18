@@ -3,7 +3,10 @@
 #include "dq_block_hash_join_settings.h"
 #include "dq_join_filters.h"
 #include "dq_mark_join.h"
+#include "dq_rh_hash.h"
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -17,6 +20,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <util/str_stl.h>
 
@@ -411,8 +415,19 @@ template <typename Source> class TInMemoryHashJoin {
 };
 
 // Keeps the first row of each key of an ANY input. The rows are split into hash buckets that spill
-// like the build side of the join, then each bucket is read back and deduplicated on its own.
+// like the build side of the join.
 template <TSpillerSettings Settings> class TAnyRows {
+    struct TRowRef {
+        ui32 Page;
+        ui32 Row;
+    };
+    struct TNeverEqual {
+        bool operator()(TRowRef, TRowRef) const {
+            return false;
+        }
+    };
+    using TKeys = TDqRobinHoodHashSet<TRowRef, TNeverEqual, TMKQLAllocator<char>>;
+
   public:
     TAnyRows(ISpiller::TPtr spiller, const NPackedTuple::TTupleLayout* layout)
         : Spiller_(spiller)
@@ -425,22 +440,33 @@ template <TSpillerSettings Settings> class TAnyRows {
             if (Input_->SpillWhile(lowMemory) == ESpillResult::Spilling) {
                 return Yield{};
             }
+            for (int index = 0; index < Settings.Buckets; ++index) {
+                if (Input_->GetBuckets()[index].IsSpilled()) {
+                    Keys_[index].reset();
+                }
+            }
             FetchResult<TPackResult> page = source.FetchRow();
             switch (AsStatus(page)) {
             case NYql::NUdf::EFetchStatus::Yield:
                 return Yield{};
             case NYql::NUdf::EFetchStatus::Ok:
                 for (TSingleTuple row : GetPayload(page)) {
-                    Input_->AddRow(row);
+                    AddRow(row, lowMemory);
                 }
                 break;
             case NYql::NUdf::EFetchStatus::Finish:
+                for (std::optional<TKeys>& keys : Keys_) {
+                    keys.reset();
+                }
                 Buckets_ = std::move(Input_->GetBuckets());
                 Input_.reset();
                 break;
             }
         }
-        for (; BucketIndex_ < std::ssize(Buckets_); ++BucketIndex_) {
+        while (Ready_.empty()) {
+            if (BucketIndex_ == std::ssize(Buckets_)) {
+                return Finish{};
+            }
             TBucket& bucket = Buckets_[BucketIndex_];
             if (Reads_.empty() && bucket.SpilledPages) {
                 for (ISpiller::TKey key : *bucket.SpilledPages) {
@@ -462,21 +488,77 @@ template <TSpillerSettings Settings> class TAnyRows {
             for (TPackResult& page : bucket.ReleaseInMemoryPages()) {
                 pages.push_back(std::move(page));
             }
-            if (!pages.empty()) {
-                ++BucketIndex_;
-                return One<TPackResult>{NJoinTable::FlattenAny(Layout_, std::move(pages))};
+            if (!bucket.IsSpilled()) {
+                std::ranges::move(pages, std::back_inserter(Ready_));
+            } else if (!pages.empty()) {
+                Ready_.push_back(NJoinTable::FlattenAny(Layout_, std::move(pages)));
             }
+            ++BucketIndex_;
         }
-        return Finish{};
+        TPackResult page = std::move(Ready_.front());
+        Ready_.pop_front();
+        return One<TPackResult>{std::move(page)};
     }
 
   private:
+    static constexpr ui64 InitialKeysCapacity = 64;
+
+    void AddRow(TSingleTuple row, std::predicate auto lowMemory) {
+        const int index = Settings.BucketIndex(row);
+        TBucket& bucket = Input_->GetBuckets()[index];
+        std::optional<TKeys>& keys = Keys_[index];
+        if (!bucket.IsSpilled() && Layout_->KeysEqual(row.PackedData, row.OverflowBegin, row.PackedData, row.OverflowBegin)) {
+            if (!keys) {
+                keys.emplace(TNeverEqual{}, InitialKeysCapacity);
+            }
+            const TRowRef ref{static_cast<ui32>(bucket.InMemoryPages().size()), static_cast<ui32>(bucket.BuildingPage.NTuples)};
+            bool isNew = false;
+            keys->InsertWithEqual(ref, NPackedTuple::Hash(row.PackedData), isNew, [&](TRowRef stored, TRowRef) {
+                const TSingleTuple first = Resolve(bucket, stored);
+                return Layout_->KeysEqual(first.PackedData, first.OverflowBegin, row.PackedData, row.OverflowBegin);
+            });
+            if (!isNew) {
+                return;
+            }
+            if (!TryGrow(*keys, lowMemory)) {
+                keys.reset();
+                bucket.SpilledPages.emplace();
+            }
+        }
+        Input_->AddRow(row);
+    }
+
+    TSingleTuple Resolve(const TBucket& bucket, TRowRef ref) const {
+        const TPackResult& page = ref.Page < bucket.InMemoryPages().size() ? bucket.InMemoryPages()[ref.Page] : bucket.BuildingPage;
+        return {page.PackedTuples.data() + ref.Row * Layout_->TotalRowSize, page.Overflow.data()};
+    }
+
+    static bool TryGrow(TKeys& keys, std::predicate auto lowMemory) {
+        const ui64 capacity = keys.GetCapacity();
+        if (!RHHashTableNeedsGrow(keys.GetSize(), capacity)) {
+            return true;
+        }
+        const ui64 bytes = capacity * CalculateRHHashTableGrowFactor(capacity) * TKeys::GetCellSize();
+        const ui64 limit = TlsAllocState->GetLimit();
+        if (lowMemory() || (limit != 0 && TlsAllocState->GetAllocated() + bytes > limit)) {
+            return false;
+        }
+        try {
+            keys.CheckGrow();
+        } catch (const TMemoryLimitExceededException&) {
+            return false;
+        }
+        return true;
+    }
+
     ISpiller::TPtr Spiller_;
     const NPackedTuple::TTupleLayout* Layout_;
     std::optional<TBucketsSpiller<Settings>> Input_;
+    std::array<std::optional<TKeys>, Settings.Buckets> Keys_;
     TBuckets Buckets_;
     int BucketIndex_ = 0;
     TMKQLVector<TFuturePage> Reads_;
+    TMKQLDeque<TPackResult> Ready_;
 };
 
 constexpr size_t PrefetchBatchRows = 32;

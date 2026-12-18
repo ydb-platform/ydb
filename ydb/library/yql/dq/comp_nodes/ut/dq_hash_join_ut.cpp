@@ -3520,6 +3520,33 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     }
 
+    Y_UNIT_TEST(TestAnyRowsDedupInMemory) {
+        TScopedAlloc alloc(__LOCATION__);
+        TAnyJoinTestSource source;
+        source.AddKeys(5000);
+        source.AddKeys(5000);
+        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
+        NJoinPackedTuples::TAnyRows<settings> distinct(spiller, source.Layout.Get());
+        TVector<ui64> result;
+        for (;;) {
+            auto page = distinct.FetchRow(source, [] { return false; });
+            if (std::holds_alternative<Finish>(page)) {
+                break;
+            }
+            UNIT_ASSERT(!std::holds_alternative<Yield>(page));
+            for (auto row : GetPayload(page)) {
+                result.push_back(ReadUnaligned<ui64>(row.PackedData + source.Layout->KeyColumnsOffset));
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(spiller->TotalPuts(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 5000u);
+        Sort(result);
+        for (ui64 i = 0; i < result.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result[i], i);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(TestAnyJoinResumeProbe, BlockJoin) {
         auto td = HighFanoutInnerJoinTestData();
         td.JoinSettings.Any = EAnyJoinSettings::Left;

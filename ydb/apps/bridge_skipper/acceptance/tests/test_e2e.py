@@ -138,9 +138,14 @@ class ExecutableTest(ExecutableCase):
         state = await e.healthy()
         body = {"mode": "manual", "expected_boot_id": state["controller_boot_id"],
                 "expected_mode_revision": state["mode_revision"], "request_id": uuid.uuid4().hex}
+        # Let both requests finish before an error can trigger environment cleanup.
         results = await asyncio.gather(
             e.controller.raw_post("/api/mode", body),
-            e.controller.raw_post("/api/mode", dict(body, request_id=uuid.uuid4().hex)))
+            e.controller.raw_post("/api/mode", dict(body, request_id=uuid.uuid4().hex)),
+            return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         self.assertEqual(sorted(status for status, _, _ in results), [200, 409])
         await e.controller.stop()
         await e.controller.start()

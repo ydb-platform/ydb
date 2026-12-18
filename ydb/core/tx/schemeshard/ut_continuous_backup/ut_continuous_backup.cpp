@@ -121,6 +121,25 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
         TakeIncrementalBackup(runtime, env, txId, "IncrBackupImpl");
     }
 
+    // Stream, backup table and topic; the topic is proposed after the backup table writes
+    Y_UNIT_TEST(TakeIncrementalBackupRejectedByPathsLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+
+        PrepareTakeIncrementalBackup(runtime, env, txId);
+
+        // Table, its stream and topic; system paths are not counted
+        NSchemeShard::TSchemeLimits limits;
+        limits.MaxPaths = 3 + 2;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        TakeIncrementalBackup(runtime, env, txId, "IncrBackupImpl", NKikimrScheme::StatusResourceExhausted);
+
+        limits.MaxPaths = 3 + 3;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        TakeIncrementalBackup(runtime, env, txId, "IncrBackupImpl");
+    }
+
     // Table/1_continuousBackupImpl/streamImpl is deeper than Dir/IncrBackupImpl
     Y_UNIT_TEST(TakeIncrementalBackupRejectedByDepthLimit) {
         TTestBasicRuntime runtime;

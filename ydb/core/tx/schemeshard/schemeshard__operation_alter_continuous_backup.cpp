@@ -222,6 +222,7 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
 
         const auto pqParams = NCdc::MakeCdcPqPartParams(createCdcStreamOp, partitions.size(),
             newStreamPath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
+        quota.Add(0, 0); // stream
         quota.Add(TTableInfo::ShardsToCreate(schema), 0);
         quota.Add(pqParams.ShardsToCreate(), pqParams.TotalGroupCount);
     } else if (cbOp.GetActionCase() == NKikimrSchemeOp::TAlterContinuousBackup::kStop) {
@@ -237,6 +238,7 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
 }
 
 void TIncrBackupQuota::Add(ui64 shards, ui64 pqPartitions) {
+    ++Paths;
     Shards += shards;
     PqPartitions += pqPartitions;
     MaxPathShards = Max(MaxPathShards, shards);
@@ -246,6 +248,7 @@ bool CheckIncrBackupQuota(TOperationId opId, const TPath& path, const TIncrBacku
     // Parts make direct writes on propose, so a limit hit by a later part cannot be undone
     const auto checks = path.Check();
     checks
+        .PathsLimit(quota.Paths)
         .ShardsLimit(quota.Shards)
         .PQPartitionsLimit(quota.PqPartitions);
 

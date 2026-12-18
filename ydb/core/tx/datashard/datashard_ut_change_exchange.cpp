@@ -7694,6 +7694,17 @@ Y_UNIT_TEST_SUITE(Cdc) {
         auto request = CreateBuildColumnRequest(buildId, "/Root", "/Root/Table",
             first.GetColumnName(), first.default_from_literal());
         request->Record.MutableSettings()->mutable_column_build_operation()->CopyFrom(columns);
+        if (first.has_default_from_expression()) {
+            const auto description = DescribePath(runtime, tableId.PathId.OwnerId, "/Root/Table");
+            const auto& table = description.GetPathDescription().GetTable();
+            NKikimrSchemeOp::TModifyScheme alter;
+            auto& guard = *alter.AddApplyIf();
+            guard.SetPathOwnerId(tableId.PathId.OwnerId);
+            guard.SetPathId(tableId.PathId.LocalPathId);
+            guard.SetPathVersion(table.GetTableSchemaVersion());
+            guard.SetCheckEntityVersion(true);
+            request->Record.MutableSettings()->MutableAlterMainTablePayload()->PackFrom(alter);
+        }
         runtime.SendToPipe(tableId.PathId.OwnerId, sender, request.release(), 0, GetPipeConfigWithRetries());
         const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,

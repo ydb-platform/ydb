@@ -35,6 +35,8 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeAddPile.RemoveUnprovisionedBackupAfterBootstrap
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeLocalLeases.RecoveredTakedownWaitsOutPileLease
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
+ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing ClusterBalancing.PDiskLocationFilterExcludesUnreachableBalancingTargets
+ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_vdisk_leader VDiskLeaderIntegration.PersistedVoteRejectsConflictingSameTermRequestAfterRestart
 ydb/core/blobstorage/ut_vdisk/ut_selector_coro SelectorEquivalence.DeleteHugeBlobsAfterYield
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.LocalSyncDataUnsuccessfulFullRecoveryDoesNotExhaustLogChunks
@@ -68,6 +70,8 @@ ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.TemporaryTablesUseSessionMeta
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup
 ydb/core/kqp/ut/olap unittest.[*/*] chunk
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.AbsorbingConstantInLogicalPredicate+TrivialReader
+ydb/core/kqp/ut/olap/pushdown unittest.[*/*] chunk
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query KqpLimits.QueryExecTimeout
 ydb/core/kqp/ut/query unittest.[*/*] chunk
@@ -173,10 +177,12 @@ ydb/tests/functional/cms test_cms_restart.py.TestCmsStateStorageRestartsMirrorKe
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk
+ydb/tests/functional/hive test_create_tablets.py.TestHive.test_when_create_tablets_after_bs_groups_and_kill_hive_then_tablets_start
 ydb/tests/functional/hive test_drain.py.TestHive.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHive.test_drain_tablets
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_tablets
+ydb/tests/functional/mvp/oidc_proxy test_streaming.py.test_full_authorization_flow_multipart_counter_client_abort
 ydb/tests/functional/restarts test_restarts.py.TestRestartClusterMirror34.test_when_create_many_tablets_and_restart_cluster_then_every_thing_is_ok
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleBlock42.test_tablets_are_successfully_started_after_few_killed_nodes
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleMirror34.test_tablets_are_successfully_started_after_few_killed_nodes

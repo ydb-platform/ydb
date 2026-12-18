@@ -5,6 +5,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 #include <ydb/library/testlib/helpers.h>
@@ -13,6 +14,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/map.h>
 #include <util/string/strip.h>
 
 #include <optional>
@@ -1256,7 +1258,7 @@ column_families {
 )");
     }
 
-    using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&);
+    using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&, bool);
 
     Y_UNIT_TEST(IndexDescriptionPreservesLogicalSchemaWithMissingImplTables) {
         using namespace NKikimrSchemeOp;
@@ -1388,6 +1390,134 @@ column_families {
         CheckVectorIndexDescriptionRoundTrip(false);
     }
 
+    Y_UNIT_TEST(RestorePhysicalBloomFilterPrefixesAndGlobalIndex) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::CreateTableRequest request;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            columns { name: "k1" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "k2" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "k3" type { optional_type { item { type_id: UINT64 } } } }
+            primary_key: ["k1", "k2", "k3"]
+            key_bloom_filter: DISABLED
+            indexes { name: "idx_bloom_1" index_columns: "k1" local_bloom_filter_index {} }
+            indexes { name: "by_k3" index_columns: "k3" global_index {} }
+            indexes { name: "idx_bloom_2" index_columns: ["k1", "k2"] local_bloom_filter_index { false_positive_probability: 0.05 } }
+        )", &request));
+
+        NKikimrSchemeOp::TModifyScheme scheme;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT_C(FillTableDescription(scheme, request, TTableProfiles{}, status, error, true), error);
+        auto& indexed = *scheme.MutableCreateIndexedTable();
+        UNIT_ASSERT_C(FillIndexDescription(indexed, request, false, status, error, true /* physicalBloomOnly */), error);
+        RestoreRowTableBloomFilterSettings(*indexed.MutableTableDescription(), request);
+
+        const auto& config = indexed.GetTableDescription().GetPartitionConfig();
+        UNIT_ASSERT(config.HasEnableFilterByKey());
+        UNIT_ASSERT(!config.GetEnableFilterByKey());
+        UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), NTable::DefaultBloomFilterFpp);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(1).GetPrefixLength(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(1).GetFalsePositiveProbability(), 0.05);
+        UNIT_ASSERT_VALUES_EQUAL(indexed.IndexDescriptionSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexed.GetIndexDescription(0).GetName(), "by_k3");
+        UNIT_ASSERT_VALUES_EQUAL(indexed.GetIndexDescription(0).GetType(), NKikimrSchemeOp::EIndexTypeGlobal);
+
+        // Even a matching probability cannot disambiguate two named indexes of the same length.
+        auto* alias = request.add_indexes();
+        alias->set_name("idx_bloom_1_1");
+        alias->add_index_columns("k1");
+        alias->mutable_local_bloom_filter_index();
+        RestoreRowTableBloomFilterSettings(*indexed.MutableTableDescription(), request);
+        UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.05);
+    }
+
+    Y_UNIT_TEST(RestoreSkipsInvalidLegacyBloomFilters) {
+        Ydb::Table::CreateTableRequest request;
+        request.add_primary_key("key");
+        auto* index = request.add_indexes();
+        index->add_index_columns("key");
+        index->mutable_local_bloom_filter_index();
+        const auto checkSkipped = [&] {
+            NKikimrSchemeOp::TTableDescription restored;
+            RestoreRowTableBloomFilterSettings(restored, request);
+            UNIT_ASSERT_VALUES_EQUAL_C(restored.GetPartitionConfig().ByKeyFilterPrefixesSize(), 0, index->ShortDebugString());
+        };
+        for (const char* name : {"by_key", "idx_bloom_", "idx_bloom_0", "idx_bloom_01", "idx_bloom_1x", "idx_bloom_2",
+                "idx_bloom_1_", "idx_bloom_1_0", "idx_bloom_1_01", "idx_bloom_1_2_3"}) {
+            index->set_name(name);
+            checkSkipped();
+        }
+        index->set_name("idx_bloom_1");
+        index->set_index_columns(0, "value");
+        checkSkipped();
+        index->set_index_columns(0, "key");
+        index->add_data_columns("value");
+        checkSkipped();
+        index->clear_data_columns();
+        for (double fpp : {1.0, 1e-50, 0.999999999}) {
+            index->mutable_local_bloom_filter_index()->set_false_positive_probability(fpp);
+            checkSkipped();
+        }
+    }
+
+    Y_UNIT_TEST(BloomFilterCopyUsesPhysicalSettings) {
+        NKikimrSchemeOp::TTableDescription table;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            KeyColumnNames: ["k1", "k2"]
+            TableIndexes { Name: "by_key" Type: EIndexTypeLocalBloomFilter KeyColumnNames: "k1"
+                State: EIndexStateReady BloomFilterDescription { FalsePositiveProbability: 0.01 } }
+            TableIndexes { Name: "idx_bloom_2" Type: EIndexTypeLocalBloomFilter KeyColumnNames: ["k1", "k2"]
+                State: EIndexStateReady BloomFilterDescription { FalsePositiveProbability: 0.03 } }
+            PartitionConfig { ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.05 } }
+        )", &table));
+
+        Ydb::Table::DescribeTableResult described;
+        FillIndexDescription(described, table);
+        UNIT_ASSERT_VALUES_EQUAL(described.indexes_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(described.indexes(0).name(), "by_key");
+
+        Ydb::Table::CreateTableRequest exported;
+        FillIndexDescription(exported, table, true /* physicalBloomOnly */);
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes(0).name(), "idx_bloom_1");
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes(0).local_bloom_filter_index().false_positive_probability(), 0.05);
+    }
+
+    Y_UNIT_TEST(BloomFilterNamesWithSequences) {
+        NKikimrSchemeOp::TTableDescription table;
+        table.AddKeyColumnNames("k1");
+        table.AddKeyColumnNames("k2");
+        table.AddSequences()->SetName("idx_bloom_1");
+        table.AddSequences()->SetName("idx_bloom_1_1");
+        table.AddSequences()->SetName("idx_bloom_1_3");
+        table.AddSequences()->SetName("idx_bloom_2");
+        auto* config = table.MutablePartitionConfig();
+        config->AddByKeyFilterPrefixes()->SetPrefixLength(2);
+        config->AddByKeyFilterPrefixes()->SetPrefixLength(1);
+
+        Ydb::Table::CreateTableRequest exported;
+        FillIndexDescription(exported, table, true /* physicalBloomOnly */);
+        TMap<int, TString> names;
+        for (const auto& index : exported.indexes()) {
+            names[index.index_columns_size()] = index.name();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(names.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(names.at(1), "idx_bloom_1_2");
+        UNIT_ASSERT_VALUES_EQUAL(names.at(2), "idx_bloom_2_1");
+
+        exported.mutable_primary_key()->CopyFrom(table.GetKeyColumnNames());
+        NKikimrSchemeOp::TTableDescription restored;
+        RestoreRowTableBloomFilterSettings(restored, exported);
+        const auto& prefixes = restored.GetPartitionConfig().GetByKeyFilterPrefixes();
+        UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(1).GetPrefixLength(), 2);
+    }
+
     Y_UNIT_TEST(IndexDescriptionLocalBloomFilter) {
         Test<NKikimrSchemeOp::TTableDescription, Ydb::Table::DescribeTableResult>(
             static_cast<TFillIndexDescFn>(&FillIndexDescription), R"(
@@ -1407,7 +1537,7 @@ indexes {
   local_bloom_filter_index {
     false_positive_probability: 0.05
   }
-})");
+})", false /* physicalBloomOnly */);
     }
 
     Y_UNIT_TEST(IndexDescriptionLocalBloomNgramFilter) {
@@ -1434,7 +1564,7 @@ indexes {
     ngram_size: 3
     case_sensitive: true
   }
-})");
+})", false /* physicalBloomOnly */);
     }
 
     Y_UNIT_TEST(BloomFilterAlterTableReportsInvalidPath) {

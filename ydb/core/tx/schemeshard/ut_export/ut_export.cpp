@@ -18,6 +18,7 @@
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
@@ -5460,6 +5461,35 @@ partitioning_settings {
         }
     }
 
+    Y_UNIT_TEST(ExportDefaultBloomFilterProbability) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        Run(Runtime(), Env(), TVector<TString>{R"(
+            Name: "Table"
+            Columns { Name: "k1" Type: "Uint32" }
+            Columns { Name: "k2" Type: "Uint32" }
+            KeyColumnNames: ["k1", "k2"]
+            PartitionConfig {
+                ByKeyFilterPrefixes { PrefixLength: 1 }
+            }
+        )"}, Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "" }
+            }
+        )", S3Port()));
+
+        const auto* scheme = S3Mock().GetData().FindPtr("/scheme.pb");
+        UNIT_ASSERT(scheme);
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*scheme, &exported));
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        const auto& bloom = exported.indexes(0).local_bloom_filter_index();
+        UNIT_ASSERT(bloom.has_false_positive_probability());
+        UNIT_ASSERT_VALUES_EQUAL(bloom.false_positive_probability(), NKikimr::NTable::DefaultBloomFilterFpp);
+    }
+
     Y_UNIT_TEST(ExportPartitioningSettings) {
         Run(Runtime(), Env(), TVector<TString>{
                 R"(
@@ -7625,7 +7655,8 @@ state: STATE_ENABLED
         )");
     }
 
-    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port, bool encrypted, bool syncIndex) {
+    void AsyncIndexExport(TTestEnv& env, TTestBasicRuntime& runtime, TS3Mock& s3Mock, ui16 port,
+            bool encrypted, bool syncIndex, bool legacyBloom = false) {
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
         const TString syncIndexDesc = syncIndex ? R"(
@@ -7635,7 +7666,16 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobal
             }
         )" : "";
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        const TString legacyBloomDesc = legacyBloom ? R"(
+            IndexDescription {
+              Name: "idx_bloom_1"
+              KeyColumnNames: ["key"]
+              Type: EIndexTypeLocalBloomFilter
+              State: EIndexStateReady
+              BloomFilterDescription { FalsePositiveProbability: 0.05 }
+            }
+        )" : "";
+        const auto schema = Sprintf(R"(
             TableDescription {
               Name: "Table"
               Columns { Name: "key" Type: "Uint64" }
@@ -7648,7 +7688,15 @@ state: STATE_ENABLED
               Type: EIndexTypeGlobalAsync
             }
             %s
-        )", syncIndexDesc.c_str()));
+            %s
+        )", legacyBloomDesc.c_str(), syncIndexDesc.c_str());
+        if (legacyBloom) {
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(CreateIndexedTableRequest(++txId, "/MyRoot", schema)));
+            TestModificationResult(runtime, txId);
+        } else {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", schema);
+        }
         env.TestWaitNotification(runtime, txId);
 
         const TString encryptionSettings = encrypted ? R"(
@@ -7741,6 +7789,12 @@ state: STATE_ENABLED
     Y_UNIT_TEST(IndexMaterializationMixedEncrypted) {
         EnvOptions().EnableIndexMaterialization(true);
         AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(), true, true);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexMaterializationWithLegacyBloom, Encrypted) {
+        EnvOptions().EnableIndexMaterialization(true);
+        AsyncIndexExport(Env(), Runtime(), S3Mock(), S3Port(),
+            Encrypted, true /* syncIndex */, true /* legacyBloom */);
     }
 
     Y_UNIT_TEST(IndexMaterializationGlobalVectorKmeansTree) {

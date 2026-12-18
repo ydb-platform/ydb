@@ -12727,6 +12727,160 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    void CheckExternalPartitionInitialAssignment(bool restartHive) {
+        using NHive::ETabletState;
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const auto sender = runtime.AllocateEdgeActor();
+        NHive::THive* hive = nullptr;
+        const auto bootstrapper = CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::THive(info, tablet);
+                return hive;
+            });
+        runtime.EnableScheduleForActor(bootstrapper);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto create = [&](ui64 index) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(owner, index, TTabletTypes::BlockStorePartition, BINDED_CHANNELS);
+            request->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+            return SendCreateTestTablet(runtime, hiveTablet, owner, std::move(request), 0, false);
+        };
+        const auto state = [&](ui64 id) {
+            const auto* tablet = hive->FindTablet(id);
+            UNIT_ASSERT(tablet && tablet->IsExternalBoot());
+            UNIT_ASSERT_VALUES_EQUAL(tablet->NodeId, 0);
+            return tablet->State;
+        };
+
+        const auto expectCreated = [&](ui64 id) {
+            TAutoPtr<IEventHandle> handle;
+            auto* result = runtime.GrabEdgeEventIf<TEvHive::TEvTabletCreationResult>(handle, [&](const auto& ev) {
+                return ev.Record.GetTabletID() == id;
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT_C(result, "Missing creation result for " << id);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT(state(id) == ETabletState::ReadyToWork);
+        };
+
+        // Fail BSC during nameservice initialization, before its tablet can accept pipes.
+        TActorId bsc, bscSystem;
+        auto boot = runtime.AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
+            if (ev->Get()->TabletID == MakeBSControllerID()) {
+                bsc = ev->GetRecipientRewrite();
+                bscSystem = ev->Sender;
+            }
+        });
+        TBlockEvents<TEvInterconnect::TEvNodesInfo> nodes(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == bsc;
+        });
+        const auto waitForBscStart = [&] {
+            runtime.WaitFor("BSC waiting for nameservice", [&] { return !nodes.empty(); }, TDuration::Seconds(30));
+        };
+        const auto failBscStarts = [&](ui32 count, TDuration interval) {
+            for (ui32 i = 0; i < count; ++i) {
+                runtime.AdvanceCurrentTime(interval);
+                runtime.SimulateSleep(TDuration::MilliSeconds(50)); // Dispatch pending pipe retries.
+                UNIT_ASSERT_VALUES_EQUAL(nodes.size(), 1);
+                nodes.pop_front();
+                runtime.Send(new IEventHandle(bscSystem, sender, new TEvents::TEvPoisonPill()), 0, true);
+                waitForBscStart();
+            }
+        };
+        const auto recoverBsc = [&] {
+            nodes.Stop().Unblock();
+            MakeSureTabletIsUp(runtime, MakeBSControllerID(), 0);
+            // Allow for the pipe's maximum retry delay (10 minutes) plus jitter.
+            runtime.AdvanceCurrentTime(TDuration::Minutes(12));
+        };
+        runtime.Register(CreateTabletKiller(MakeBSControllerID()));
+        waitForBscStart();
+
+        // Model 23 failed starts over 19 minutes, with an optional Hive restart after 15 minutes.
+        ui64 first = create(0);
+        ui64 second = create(1);
+        failBscStarts(18, TDuration::Seconds(50));
+        UNIT_ASSERT(state(first) == ETabletState::GroupAssignment);
+        UNIT_ASSERT(state(second) == ETabletState::GroupAssignment);
+        if (restartHive) {
+            RebootTablet(runtime, hiveTablet, sender);
+            MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        }
+        failBscStarts(5, TDuration::Seconds(48));
+        UNIT_ASSERT(state(first) == ETabletState::GroupAssignment);
+        UNIT_ASSERT(state(second) == ETabletState::GroupAssignment);
+
+        // Both creates wait on the same pools. Only the first recovery operation registers after a restart.
+        const auto& waiting = hive->FindTablet(first)->GetStoragePool(0).TabletsWaiting;
+        if (!restartHive) {
+            UNIT_ASSERT_VALUES_EQUAL(waiting.size(), 2);
+            UNIT_ASSERT(hive->FindTablet(first)->ActorsToNotifyOnRestart.empty());
+            UNIT_ASSERT(hive->FindTablet(second)->ActorsToNotifyOnRestart.empty());
+            recoverBsc();
+            expectCreated(first);
+            expectCreated(second);
+            return;
+        }
+
+        // Recovery processes one tablet at a time in map iteration order.
+        if (hive->FindTablet(first)->ActorsToNotifyOnRestart.empty()) {
+            std::swap(first, second);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(waiting.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(waiting.front(), first);
+        const auto& listeners = hive->FindTablet(first)->ActorsToNotifyOnRestart;
+        UNIT_ASSERT_VALUES_EQUAL(listeners.size(), 1);
+        UNIT_ASSERT(hive->FindTablet(second)->ActorsToNotifyOnRestart.empty());
+        const auto worker = listeners.front();
+        TVector<ui64> completed;
+        auto completions = runtime.AddObserver<NHive::TEvPrivate::TEvRestartComplete>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == worker) {
+                completed.push_back(ev->Get()->TabletId.first);
+            }
+        });
+        auto cancellations = runtime.AddObserver<NHive::TEvPrivate::TEvRestartCancelled>([&](auto& ev) {
+            UNIT_ASSERT(ev->GetRecipientRewrite() != worker);
+        });
+
+        recoverBsc();
+        expectCreated(first);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        expectCreated(create(2));
+        const auto beforePipeLoss = state(second);
+        if (beforePipeLoss == ETabletState::GroupAssignment) {
+            // A new create succeeded while recovery was stalled. Isolate the retry triggered by pipe loss.
+            UNIT_ASSERT(runtime.FindActor(worker));
+            UNIT_ASSERT(completed.empty());
+            UNIT_ASSERT_VALUES_EQUAL(listeners.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(listeners.front(), worker);
+            TBlockEvents<TEvTabletPipe::TEvClientDestroyed> disconnected(runtime, [&](const auto& ev) {
+                return ev->GetRecipientRewrite() == hive->SelfId() && ev->Get()->TabletId == MakeBSControllerID();
+            });
+            RebootTablet(runtime, MakeBSControllerID(), sender);
+            MakeSureTabletIsUp(runtime, MakeBSControllerID(), 0);
+            runtime.WaitFor("Hive lost its BSC pipe", [&] { return !disconnected.empty(); }, TDuration::Seconds(10));
+            UNIT_ASSERT(state(second) == ETabletState::GroupAssignment);
+            disconnected.Stop().Unblock();
+        }
+        expectCreated(second);
+        UNIT_ASSERT_C(beforePipeLoss == ETabletState::ReadyToWork,
+            "Partition " << second << " was still in " << ETabletStateName(beforePipeLoss)
+            << " before BSC pipe loss. Recovery worker " << worker << " received " << completed.size() << " restart completions.");
+        UNIT_ASSERT_VALUES_EQUAL(completed.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(completed[0], first);
+        UNIT_ASSERT_VALUES_EQUAL(completed[1], second);
+        UNIT_ASSERT(!runtime.FindActor(worker));
+    }
+
+    Y_UNIT_TEST(TestExternalPartitionInitialAssignmentAfterHiveRestart) {
+        CheckExternalPartitionInitialAssignment(true);
+    }
+
+    Y_UNIT_TEST(TestExternalPartitionInitialAssignmentAfterBscOutage) {
+        CheckExternalPartitionInitialAssignment(false);
+    }
+
     Y_UNIT_TEST(TestStopReassignTablets) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 3);

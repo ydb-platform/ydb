@@ -383,7 +383,7 @@ IComputationNode* WrapYtDqRowsWideWrite(TCallable& callable, IStatsRegistry* job
         representations.emplace_back(GetValueRepresentation(wideComponents[i]));
     }
 
-    auto codecCtx = MakeHolder<NCommon::TCodecContext>(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory);
+    auto codecCtx = MakeHolder<NCommon::TCodecContext>(ctx.Env, &ctx.HolderFactory);
     return new TYtDqWideWriteWrapper(ctx.Mutables, static_cast<IComputationWideFlowNode*>(node), std::move(representations), clusterUrl, token, richYPath, outSpec, writerOptions, optLLVM, rpcRequested, std::move(codecCtx), jobStats);
 }
 

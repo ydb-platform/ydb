@@ -63,6 +63,13 @@ public:
         Error = Max<ui8>()
     };
 
+    enum class EIndexTableType {
+        Unknown,
+        Ordinary,
+        FulltextOrJson,
+        RowId,
+    };
+
     // Parts (total, completed) of a finished initial scan, if the source reported them.
     using TFinalScanProgress = std::optional<std::pair<ui32, ui32>>;
 
@@ -84,6 +91,9 @@ public:
             virtual const TString& GetSrcPath() const = 0;
             virtual const TString& GetDstPath() const = 0;
             virtual bool GetSrcIsImpl() const = 0;
+            virtual EIndexTableType GetIndexTableType() const { return EIndexTableType::Ordinary; }
+            bool IsFulltextOrJsonIndex() const { return GetIndexTableType() == EIndexTableType::FulltextOrJson; }
+            bool IsRowIdIndex() const { return GetIndexTableType() == EIndexTableType::RowId; }
         };
 
         virtual ~ITarget() = default;

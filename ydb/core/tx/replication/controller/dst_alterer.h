@@ -16,6 +16,7 @@ struct TDstAltererSettings {
     TRequired<TPathId> DstPathId;
     TRequired<TReplication::EState> DesiredState;
     TPathId ReplicationPathId;
+    TString LegacyIndexPath;
 };
 
 struct TDstTopicAltererSettings {

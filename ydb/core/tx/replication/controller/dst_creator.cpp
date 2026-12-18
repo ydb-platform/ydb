@@ -1,8 +1,10 @@
 #include "dst_scheme_tx_actor.h"
 #include "dst_creator.h"
+#include "index_replication.h"
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
+#include "target_table.h"
 #include "util.h"
 #include "topic_mirror.h"
 
@@ -31,8 +33,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/hash.h>
-
-#include <algorithm>
+#include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -126,6 +127,17 @@ bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
 
 class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     friend class TDstSchemeTxActor<TDstCreator>;
+
+    struct TUndiscoveredIndex {
+        TString Name;
+        TVector<TReplication::ITarget::IConfig::TPtr> Targets;
+
+        TString GetBackingTablePath() const {
+            const auto& target = *Targets.front();
+            return target.GetSrcIsImpl() ? target.GetSrcPath()
+                : CanonizePath(ChildPath(SplitPath(target.GetSrcPath()), TString(NTableIndex::ImplTable)));
+        }
+    };
 
     bool IsStandby() const {
         return DesiredState == TReplication::EState::Ready;
@@ -319,6 +331,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         if (!result.IsSuccess()) {
             if (IsRetryableError(result)) {
+                ReportStatus(TStringBuilder() << "Cannot describe source table " << SrcPath
+                    << ": " << result.GetStatus() << ", " << result.GetIssues().ToOneLineString());
                 return Retry();
             }
 
@@ -327,8 +341,20 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 << ", issue: " << result.GetIssues().ToOneLineString());
         }
 
-        Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
+        const auto& sourceTable = NYdb::TProtoAccessor::GetProto(description);
+        if (Kind == TReplication::ETargetKind::Table
+            && AppData()->FeatureFlags.GetEnableChangeFeedDrivenIndexBuilds())
+        {
+            const auto pendingIndexes = GetBuildingFulltextIndexes(sourceTable);
+            if (!pendingIndexes.empty()) {
+                ReportStatus(TStringBuilder() << "Waiting for source fulltext/JSON index builds on "
+                    << SrcPath << ": " << JoinSeq(", ", pendingIndexes));
+                return Retry();
+            }
+        }
+        ReportStatus({});
+
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !Switchover) {
             if (const auto index = FindBuildingIndex(description)) {
                 // A destination index created now would be ready but empty; a later round retries the join.
@@ -341,12 +367,123 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
                 << "Source index has no replication target yet: " << *missing);
         }
+
+        BootstrapIndexTargets.clear();
+        DeferredIndexes.clear();
+        UndiscoveredIndexes.clear();
+        SourceTableForReconciliation.reset();
+        if (DiscoveredIndexes) {
+            const bool compactFulltext = AppData()->FeatureFlags.GetEnableCompactFulltextIndex();
+            for (const auto& source : sourceTable.indexes()) {
+                if (DiscoveredIndexes->contains(source.name())
+                    || (!IsFulltextIndex(source) && !IsFulltextRowIdIndex(source)))
+                {
+                    continue;
+                }
+                auto targets = GetReplicatedIndexTargets(NYdb::TProtoAccessor::FromProto(source),
+                    SrcPath, DstPath, compactFulltext);
+                if (targets.empty()) {
+                    return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Cannot determine source backing tables for index " << source.name());
+                }
+                UndiscoveredIndexes.push_back({source.name(), std::move(targets)});
+            }
+        }
+
+        if (!UndiscoveredIndexes.empty()) {
+            if (StreamPath.empty()) {
+                return Error(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot reconcile source indexes without the source changefeed path");
+            }
+            SourceTableForReconciliation = description;
+            return DescribeStream();
+        }
+        BuildDestinationTable(description);
+    }
+
+    void DescribeUndiscoveredIndex() {
+        if (UndiscoveredIndexes.empty()) {
+            auto description = std::move(*SourceTableForReconciliation);
+            SourceTableForReconciliation.reset();
+            return BuildDestinationTable(description);
+        }
+
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(UndiscoveredIndexes.back().GetBackingTablePath(),
+            NYdb::NTable::TDescribeTableSettings().RequestType("replication")), 0, RetryGeneration);
+        Become(&TThis::StateDescribeUndiscoveredIndex);
+    }
+
+    STATEFN(StateDescribeUndiscoveredIndex) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribeTableResponse, HandleUndiscoveredIndex);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleUndiscoveredIndex(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+        if (ev->Cookie != RetryGeneration) {
+            return;
+        }
+
+        auto& index = UndiscoveredIndexes.back();
+        const auto& result = ev->Get()->Result;
+        if (!result.IsSuccess()) {
+            if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+                auto path = index.GetBackingTablePath();
+                if (path == MissingIndexBackingTable) {
+                    return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Source index " << index.Name << " still exists, but its expected backing table " << path
+                        << " could not be described. The source and destination index layouts may differ: "
+                        << result.GetIssues().ToOneLineString());
+                }
+                // Refresh the base table description to account for a concurrent index drop.
+                MissingIndexBackingTable = std::move(path);
+                return Retry();
+            }
+            if (IsRetryableError(result)) {
+                return Retry();
+            }
+            return Error(ConvertStatus(result.GetStatus()), TStringBuilder()
+                << "Cannot describe source backing table for index " << index.Name << ": " << result.GetIssues().ToOneLineString());
+        }
+
+        if (MissingIndexBackingTable && index.GetBackingTablePath() == MissingIndexBackingTable) {
+            MissingIndexBackingTable.clear();
+        }
+        const auto description = result.GetTableDescription();
+        const auto& createdAt = NYdb::TProtoAccessor::GetProto(description).self().created_at();
+        if (!createdAt.plan_step()) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Source backing table for index " << index.Name << " has no creation version");
+        }
+
+        // Backing tables are created by the same transaction that introduces
+        // the index into the source schema.
+        const std::pair<ui64, ui64> version(createdAt.plan_step(), createdAt.tx_id());
+        if (version <= *StreamCreated) {
+            for (auto& target : index.Targets) {
+                BootstrapIndexTargets.push_back(std::move(target));
+            }
+        } else if (CanDeferIndexCreation) {
+            DeferredIndexes.insert(index.Name);
+        } else {
+            return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Source index " << index.Name << " appeared after the changefeed was created and the stream has no schema changes");
+        }
+        UndiscoveredIndexes.pop_back();
+        DescribeUndiscoveredIndex();
+    }
+
+    void BuildDestinationTable(const NYdb::NTable::TTableDescription& description) {
+        const auto& sourceTable = NYdb::TProtoAccessor::GetProto(description);
+        Ydb::Table::CreateTableRequest scheme;
         description.SerializeTo(scheme);
 
         // SDK table descriptions do not retain literal defaults when serialized.
-        const auto& source = NYdb::TProtoAccessor::GetProto(description);
         THashMap<TStringBuf, const Ydb::TypedValue*> literalDefaults;
-        for (const auto& column : source.columns()) {
+        for (const auto& column : sourceTable.columns()) {
             if (column.has_from_literal()) {
                 literalDefaults.emplace(column.name(), &column.from_literal());
             }
@@ -362,10 +499,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         auto& indexes = *scheme.mutable_indexes();
         NotReplicatedIndexes.clear();
         for (auto it = indexes.begin(); it != indexes.end();) {
-            if (it->type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex &&
-                !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
-            {
+            const bool unsupportedAsync = it->type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex
+                && !AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
+            if (unsupportedAsync) {
                 NotReplicatedIndexes.push_back(it->name());
+            }
+            if (unsupportedAsync || DeferredIndexes.contains(it->name())) {
                 it = indexes.erase(it);
                 continue;
             }
@@ -406,6 +545,24 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
             }
+            for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
+                if (!NTableIndex::IsFulltextOrJsonIndex(index.GetType())) {
+                    continue;
+                }
+                for (const auto& source : sourceTable.indexes()) {
+                    if (source.name() != index.GetName()) {
+                        continue;
+                    }
+                    if (source.has_global_fulltext_plain_index()) {
+                        *index.MutableFulltextIndexDescription()->MutableSettings()
+                            = source.global_fulltext_plain_index().fulltext_settings();
+                    } else if (source.has_global_fulltext_relevance_index()) {
+                        *index.MutableFulltextIndexDescription()->MutableSettings()
+                            = source.global_fulltext_relevance_index().fulltext_settings();
+                    }
+                    break;
+                }
+            }
         } else {
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateTable);
             desc = TxBody.MutableCreateTable();
@@ -413,6 +570,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         Y_ABORT_UNLESS(desc);
         desc->SetName(pathPair.second);
+
+        // Column conversion already copies the row-id default and its sequence.
+        for (const auto& column : desc->GetColumns()) {
+            if (column.GetName() == NTableIndex::NFulltext::RowIdColumn) {
+                desc->SetSystemColumnNamesAllowed(true);
+                break;
+            }
+        }
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
         if (scheme.indexes_size()) {
@@ -1043,6 +1208,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
 
+            if (NTableIndex::IsFulltextOrJsonIndex(index.GetType())
+                && !EqualFulltextSettings(index.GetFulltextIndexDescription().GetSettings(),
+                    it->second->GetFulltextIndexDescription().GetSettings()))
+            {
+                error = TStringBuilder() << "Fulltext/JSON settings mismatch: " << index.GetName();
+                return false;
+            }
+
             if (index.KeyColumnNamesSize() != it->second->KeyColumnNamesSize()) {
                 error = TStringBuilder() << "Index key columns size mismatch"
                     << ": name: " << index.GetName()
@@ -1204,6 +1377,13 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         Retry();
     }
 
+    void ReportStatus(const TString& issue) {
+        if (LastStatus != issue) {
+            LastStatus = issue;
+            Send(Parent, new TEvPrivate::TEvSourceStatus(ReplicationId, TargetId, issue));
+        }
+    }
+
     void Success() {
         Y_ABORT_UNLESS(DstPathId);
         YDB_LOG_INFO("Success",
@@ -1212,6 +1392,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
         Sort(result->NotReplicatedIndexes);
+        result->BootstrapIndexTargets = std::move(BootstrapIndexTargets);
         Send(Parent, result.Release());
         PassAway();
     }
@@ -1294,7 +1475,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         const auto state = CurrentStateFunc();
-        if (state == &TThis::StateDescribeSrcPath) {
+        if (state == &TThis::StateDescribeSrcPath || state == &TThis::StateDescribeUndiscoveredIndex) {
             DescribeSrcPath();
         } else if (state == &TThis::StateDescribeStream) {
             DescribeStream();
@@ -1324,9 +1505,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         YdbProxy = ev->Get()->YdbProxy;
+        MissingIndexBackingTable.clear();
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
-        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
+        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath || CurrentStateFunc() == &TThis::StateDescribeUndiscoveredIndex) {
             ++RetryGeneration;
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
@@ -1352,8 +1534,8 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_CREATOR;
     }
 
-    explicit TDstCreator(const TDstCreatorSettings& settings)
-        : TDstCreator(settings, TTopicMirrorSettings())
+    explicit TDstCreator(TDstCreatorSettings&& settings)
+        : TDstCreator(std::move(settings), TTopicMirrorSettings())
     {
     }
 
@@ -1375,7 +1557,7 @@ public:
     {
     }
 
-    TDstCreator(const TDstCreatorSettings& settings, TTopicMirrorSettings&& topicMirror)
+    TDstCreator(TDstCreatorSettings&& settings, TTopicMirrorSettings&& topicMirror)
         : Parent(settings.Parent)
         , SchemeShardId(settings.SchemeShardId)
         , YdbProxy(settings.Proxy)
@@ -1390,6 +1572,8 @@ public:
         , Mode(settings.Mode)
         , Consistency(settings.Consistency)
         , InitialScan(settings.InitialScan)
+        , DiscoveredIndexes(std::move(settings.DiscoveredIndexes))
+        , CanDeferIndexCreation(settings.CanDeferIndexCreation)
         , Switchover(settings.Switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1458,6 +1642,13 @@ public:
                 {"path", StreamPath},
                 {"issues", result.GetIssues().ToOneLineString()});
         }
+        if (SourceTableForReconciliation) {
+            if (!result.IsSuccess() || !StreamCreated->first) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot read the creation version of source changefeed " << StreamPath);
+            }
+            return DescribeUndiscoveredIndex();
+        }
         Start();
     }
 
@@ -1506,6 +1697,13 @@ private:
     const EReplicationMode Mode;
     const EConsistencyLevel Consistency;
     const bool InitialScan;
+    const std::optional<THashSet<TString>> DiscoveredIndexes;
+    const bool CanDeferIndexCreation;
+    std::optional<NYdb::NTable::TTableDescription> SourceTableForReconciliation;
+    TVector<TUndiscoveredIndex> UndiscoveredIndexes;
+    TString MissingIndexBackingTable;
+    TVector<TReplication::ITarget::IConfig::TPtr> BootstrapIndexTargets;
+    THashSet<TString> DeferredIndexes;
     const bool Switchover;
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
@@ -1536,6 +1734,7 @@ private:
     TPathId DstPathId;
     TActorId Subscriber;
     TActorId TopicPreparer;
+    TString LastStatus;
 
 }; // TDstCreator
 
@@ -1632,6 +1831,18 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         }
     }
 
+    std::optional<THashSet<TString>> discoveredIndexes;
+    if (target->GetKind() == TReplication::ETargetKind::Table && replication->GetConfig().GetInitialScan()) {
+        discoveredIndexes.emplace();
+        for (const auto* peer : replication->GetTargets()) {
+            if (peer->GetKind() == TReplication::ETargetKind::IndexTable
+                && replication->FindBaseTableTarget(*peer) == target)
+            {
+                const auto indexPath = SplitPath(peer->GetSrcIndexPath());
+                discoveredIndexes->insert(indexPath.back());
+            }
+        }
+    }
     return CreateDstCreator({
         .Parent = ctx.SelfID,
         .SchemeShardId = replication->GetSchemeShardId(),
@@ -1653,11 +1864,13 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         .StrictOwnership = IsSchemaSync(replication->GetConfig()),
         .ProbeOnly = probeOnly,
         .IndexTargets = std::move(indexTargets),
+        .DiscoveredIndexes = std::move(discoveredIndexes),
+        .CanDeferIndexCreation = target->GetStreamSchemaChanges().value_or(false),
     });
 }
 
 IActor* CreateDstCreator(TDstCreatorSettings s) {
-    return new TDstCreator(s);
+    return new TDstCreator(std::move(s));
 }
 
 IActor* CreateDstTopicCreator(TDstTopicCreatorSettings s, TTopicMirrorSettings&& topicMirror) {

@@ -328,6 +328,19 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             if (canAttach || probeOnly) {
                 DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, probeOnly));
             } else if (!DstAlterer) {
+                if (Kind == ETargetKind::Table && Replication->GetDesiredState() == TReplication::EState::Done) {
+                    for (const auto* peer : Replication->GetIndexTargets(GetSrcPath())) {
+                        // An older controller never stored the index type. Let the backing
+                        // target resolve it from the destination schema during detachment.
+                        if (peer->GetConfig()->GetIndexTableType() != TReplication::EIndexTableType::Ordinary
+                            && Replication->FindBaseTableTarget(*peer) == this
+                            && peer->GetDstState() != EDstState::Done && peer->GetDstState() != EDstState::Removing)
+                        {
+                            // Release the base table after its backing tables can accept writes.
+                            return;
+                        }
+                    }
+                }
                 DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
             }
         }

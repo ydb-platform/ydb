@@ -573,4 +573,6 @@ message TFeatureFlags {
     // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
     // Until either layout is complete, handoffs can also restore a missing copy.
     optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    // Enables backing-table replication for fulltext and JSON indexes.
+    optional bool EnableChangeFeedDrivenIndexBuilds = 439 [default = false];
 }

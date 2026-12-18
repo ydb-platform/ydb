@@ -155,6 +155,8 @@ void TExecutionTrace::AddTask(ui64 txIndex, ui64 taskCount,
     sample.InputRows = task.GetInputRows();
     sample.OutputRows = task.GetOutputRows();
     sample.WaitUs = waitUs;
+    sample.WaitInputUs = task.GetWaitInputTimeUs();
+    sample.WaitOutputUs = task.GetWaitOutputTimeUs();
     sample.SpilledBytes = spilledBytes;
     sample.Failed = failed;
     NKqpProto::TKqpTaskExtraStats extra;
@@ -209,6 +211,8 @@ void TExecutionTrace::FinishStage(TStage& stage, Ydb::StatusIds::StatusCode stat
             {"ydb.input_rows", static_cast<i64>(task.InputRows)},
             {"ydb.output_rows", static_cast<i64>(task.OutputRows)},
             {"ydb.wait_us", static_cast<i64>(task.WaitUs)},
+            {"ydb.wait_input_us", static_cast<i64>(task.WaitInputUs)},
+            {"ydb.wait_output_us", static_cast<i64>(task.WaitOutputUs)},
             {"ydb.spilled_bytes_available", spilledBytesAvailable},
             {"ydb.spilled_bytes", static_cast<i64>(task.SpilledBytes)},
             {"ydb.read_retries", static_cast<i64>(task.Retries)},

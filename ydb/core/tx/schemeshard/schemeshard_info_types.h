@@ -3777,6 +3777,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
             NBackup::TIndexMetadata Index;
             Ydb::Table::CreateTableRequest Scheme;
             NBackup::TMetadata Metadata;
+            TString ChecksumIssue;
         };
 
         TString DstPathName;

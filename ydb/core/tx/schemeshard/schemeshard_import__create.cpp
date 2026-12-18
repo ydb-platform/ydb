@@ -2091,7 +2091,16 @@ private:
                     }
                 }
             }
+<<<<<<< HEAD
 >>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
+=======
+            for (const auto& index : item.MaterializedIndexes) {
+                if (index.ChecksumIssue) {
+                    return CancelAndPersist(
+                        db, importInfo, msg.ItemIdx, index.ChecksumIssue, "invalid index backup");
+                }
+            }
+>>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)
         }
 
         if (!IsCreatedByQuery(item)) {
@@ -2123,7 +2132,7 @@ private:
         item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
         importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
 
-        for (auto& [indexMetadata, scheme, metadata] : materializedIndexes) {
+        for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
             auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
 

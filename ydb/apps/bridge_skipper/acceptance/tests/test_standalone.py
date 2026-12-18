@@ -106,6 +106,7 @@ class StandaloneTest(unittest.TestCase):
         skipper_binary = yatest.common.binary_path("ydb/apps/bridge_skipper/bridge_skipper")
         env = dict(os.environ)
         env.pop("Y_PYTHON_ENTRY_POINT", None)
+        env["YDBD_MOCK_EXE"] = mock_binary
         command = [mock_binary, "cluster", "--run-dir", run]
         controller = None
         try:

@@ -1,6 +1,10 @@
+import json
+import os
 from contextlib import contextmanager
+from urllib.parse import urlparse
 
 import grpc
+import yatest.common
 import ydb
 
 from ydb.public.api.grpc import ydb_cms_v1_pb2_grpc, ydb_operation_v1_pb2_grpc, ydb_table_v1_pb2_grpc
@@ -22,12 +26,15 @@ NO_RETRIES = ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=RPC_TI
 
 
 @contextmanager
-def database(path, *, ttl_run_interval=None, extra_feature_flags=()):
+def database(
+    path, *, ttl_run_interval=None, extra_feature_flags=(), extra_grpc_services=(), query_service_config=None
+):
     config = KikimrConfigGenerator(
         nodes=1,
         erasure=Erasure.NONE,
         default_clusteradmin=ADMIN,
-        extra_grpc_services=["replication"],
+        extra_grpc_services=["replication", *extra_grpc_services],
+        query_service_config=query_service_config,
         extra_feature_flags=[
             "enable_async_replication_schema_changes",
             "enable_topic_replication",
@@ -64,15 +71,16 @@ def query(pool, sql, *, timeout=RPC_TIMEOUT):
     )
 
 
-def wait_for_cms_operation(channel, operation):
+def wait_for_cms_operation(channel, operation, *, database_path=None):
     operations = ydb_operation_v1_pb2_grpc.OperationServiceStub(channel)
+    metadata = AUTH if database_path is None else AUTH + (("x-ydb-database", database_path),)
 
     def finished():
         nonlocal operation
         if not operation.ready:
             assert operation.id, operation
             operation = operations.GetOperation(
-                ydb_operation_pb2.GetOperationRequest(id=operation.id), metadata=AUTH, timeout=RPC_TIMEOUT
+                ydb_operation_pb2.GetOperationRequest(id=operation.id), metadata=metadata, timeout=RPC_TIMEOUT
             ).operation
         return operation.ready
 
@@ -103,3 +111,58 @@ def create_ttl_table(channel, database_path, table_name):
     ).operation
     assert operation.ready, operation
     ydb.issues._process_response(operation)
+
+
+def run_s3_operation(endpoint, database_path, operation, bucket, items, *, extra_args=(), check=None):
+    def cli(*args):
+        return yatest.common.execute(
+            [
+                yatest.common.binary_path("ydb/apps/ydb/ydb"),
+                "--endpoint",
+                f"grpc://{endpoint}",
+                "--database",
+                database_path,
+                *args,
+            ],
+            env={**os.environ, "YDB_TOKEN": ADMIN},
+            timeout=TIMEOUT,
+        ).stdout
+
+    s3 = urlparse(os.environ["S3_ENDPOINT"])
+    item_args = [
+        arg for source, destination in items for arg in ("--item", f"Source={source},Destination={destination}")
+    ]
+    result = json.loads(
+        cli(
+            operation,
+            "s3",
+            "--s3-endpoint",
+            s3.netloc,
+            "--scheme",
+            s3.scheme,
+            "--bucket",
+            bucket,
+            "--access-key",
+            "test",
+            "--secret-key",
+            "test",
+            "--use-virtual-addressing",
+            "false",
+            *item_args,
+            *extra_args,
+            "--format",
+            "proto-json-base64",
+        )
+    )
+    operation_id = result["id"]
+
+    def finished():
+        nonlocal result
+        if check is not None:
+            check()
+        result = json.loads(cli("operation", "get", operation_id, "--format", "proto-json-base64"))
+        return result.get("ready", False)
+
+    assert wait_for(finished, timeout_seconds=TIMEOUT), result
+    assert result.get("status") == "SUCCESS", result
+    cli("operation", "forget", operation_id)

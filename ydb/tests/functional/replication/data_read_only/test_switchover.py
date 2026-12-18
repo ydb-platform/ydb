@@ -5,11 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from itertools import count
 from threading import Event
-from urllib.parse import urlparse
 
 import boto3
 import grpc
-import yatest.common
 import ydb
 
 from ydb.public.api.grpc.draft import ydb_replication_v1_pb2_grpc
@@ -25,6 +23,7 @@ from ydb.tests.functional.replication.data_read_only.fixtures import (
     TIMEOUT,
     database,
     query,
+    run_s3_operation,
     set_data_read_only,
 )
 from ydb.tests.library.common.wait_for import wait_for
@@ -59,58 +58,6 @@ def write_rows(pool, keys):
 def rows(pool):
     results = query(pool, "\n".join(f"SELECT id, value FROM `{table}` ORDER BY id;" for table in TABLES))
     return tuple([(row.id, row.value) for row in result.rows] for result in results)
-
-
-def run_s3_operation(endpoint, database_path, operation, bucket, items):
-    def cli(*args):
-        return yatest.common.execute(
-            [
-                yatest.common.binary_path("ydb/apps/ydb/ydb"),
-                "--endpoint",
-                f"grpc://{endpoint}",
-                "--database",
-                database_path,
-                *args,
-            ],
-            env={**os.environ, "YDB_TOKEN": ADMIN},
-            timeout=TIMEOUT,
-        ).stdout
-
-    s3 = urlparse(os.environ["S3_ENDPOINT"])
-    item_args = [
-        arg for source, destination in items for arg in ("--item", f"Source={source},Destination={destination}")
-    ]
-    result = json.loads(
-        cli(
-            operation,
-            "s3",
-            "--s3-endpoint",
-            s3.netloc,
-            "--scheme",
-            s3.scheme,
-            "--bucket",
-            bucket,
-            "--access-key",
-            "test",
-            "--secret-key",
-            "test",
-            "--use-virtual-addressing",
-            "false",
-            *item_args,
-            "--format",
-            "proto-json-base64",
-        )
-    )
-    operation_id = result["id"]
-
-    def finished():
-        nonlocal result
-        result = json.loads(cli("operation", "get", operation_id, "--format", "proto-json-base64"))
-        return result.get("ready", False)
-
-    assert wait_for(finished, timeout_seconds=TIMEOUT), result
-    assert result.get("status") == "SUCCESS", result
-    cli("operation", "forget", operation_id)
 
 
 class TestDataReadOnlyReplication(unittest.TestCase):

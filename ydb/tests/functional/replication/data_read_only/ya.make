@@ -6,6 +6,7 @@ TEST_SRCS(
     test_switchover.py
     test_drop_replication.py
     test_rotate_replication.py
+    test_migration_objects.py
 )
 
 PY_SRCS(

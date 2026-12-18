@@ -1037,7 +1037,13 @@ public:
         for (auto id : ids) {
             targets.emplace_back(&columns[id], columns[id].ProjectionType, true);
         }
-        Root = Compile(std::move(targets));
+        Root = Compile(targets);
+        if (!Root) {
+            // Mixed wildcard/indexed schemas can expand exponentially. Discard
+            // the bounded speculative plan and replay the original projections.
+            MetadataSize = 0;
+            Root = Compile(std::move(targets), true);
+        }
     }
 
     size_t GetMetadataSize() const {
@@ -1087,9 +1093,9 @@ private:
         }
     }
 
-    void CompileEdge(TEdge& edge, const TParserVector<TTarget>& parents) {
+    bool CompileEdge(TEdge& edge, const TParserVector<TTarget>& parents) {
         if (edge.Bindings.empty()) {
-            return;
+            return true;
         }
         TParserVector<TTarget> targets;
         for (auto binding : edge.Bindings) {
@@ -1097,15 +1103,27 @@ private:
             targets.emplace_back(parent.Column, ChildType(parent, binding.Slot));
         }
         edge.Node = Compile(std::move(targets));
+        return bool(edge.Node);
     }
 
-    std::unique_ptr<TNode> Compile(TParserVector<TTarget> targets) {
+    std::unique_ptr<TNode> Compile(TParserVector<TTarget> targets, bool isolated = false) {
+        // Bound both nodes and per-node target storage before allocating. This
+        // caps repeated subtree expansion independently of schema nesting depth.
+        constexpr size_t maxCompiledNodes = 1024;
+        constexpr size_t maxCompiledTargets = 16384;
+        if (!isolated && (++CompiledNodes > maxCompiledNodes || (CompiledTargets += targets.size()) > maxCompiledTargets)) {
+            return nullptr;
+        }
         auto node = std::make_unique<TNode>();
         MetadataSize += sizeof(TNode);
         node->Targets = std::move(targets);
         node->Values.resize(node->Targets.size());
         for (size_t i = 0; i < node->Targets.size(); ++i) {
             (node->Targets[i].IsJson() ? node->Json : node->Typed).push_back(i);
+        }
+        if (isolated) {
+            node->Kind = TKind::Variant;
+            return node;
         }
         if (node->Typed.empty()) {
             return node;
@@ -1159,9 +1177,13 @@ private:
             }
             for (auto& [name, edge] : node->Members) {
                 edge.Bindings.insert(edge.Bindings.end(), node->Wildcard.Bindings.begin(), node->Wildcard.Bindings.end());
-                CompileEdge(edge, node->Targets);
+                if (!CompileEdge(edge, node->Targets)) {
+                    return nullptr;
+                }
             }
-            CompileEdge(node->Wildcard, node->Targets);
+            if (!CompileEdge(node->Wildcard, node->Targets)) {
+                return nullptr;
+            }
             MetadataSize += node->Members.capacity() * (sizeof(decltype(node->Members)::value_type) + 1);
         } else if (arrays) {
             node->Kind = TKind::List;
@@ -1184,9 +1206,13 @@ private:
                         edge.Bindings.push_back({ id, slot });
                     }
                 }
-                CompileEdge(edge, node->Targets);
+                if (!CompileEdge(edge, node->Targets)) {
+                    return nullptr;
+                }
             }
-            CompileEdge(node->Wildcard, node->Targets);
+            if (!CompileEdge(node->Wildcard, node->Targets)) {
+                return nullptr;
+            }
         } else if (node->Kind != TKind::Data || node->Mixed) {
             // Incompatible container shapes stay on the isolated legacy path.
             node->Kind = TKind::Variant;
@@ -1479,6 +1505,8 @@ private:
     TMemoryQuota ReplayMemory;
     simdjson::ondemand::parser LeafParser;
     TParserString LeafBuffer;
+    size_t CompiledNodes = 0;
+    size_t CompiledTargets = 0;
 };
 
 class TJsonParser: public TTopicParserBase {

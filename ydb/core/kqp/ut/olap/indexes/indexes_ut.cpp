@@ -4410,7 +4410,7 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         UNIT_ASSERT_VALUES_EQUAL(disabledSecond, 0);
     }
 
-    Y_UNIT_TEST(MinMaxIndexPreservesNullUnderNotOr) {
+    static void AssertMinMaxIndexQueryWithNulls(const TString& query, const TString& expected, const bool expectIndexSkip) {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
         TKikimrRunner kikimr(settings);
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
@@ -4434,20 +4434,44 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         )");
 
         const intptr_t skipBefore = csController->GetIndexesSkippingOnSelect().Val();
-        auto result = kikimr.GetQueryClient().ExecuteQuery(R"(
-            SELECT COUNT(*) FROM `/Root/minMaxNullUnderNot` WHERE a = 5;
-        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[0u]]");
-        UNIT_ASSERT_C(csController->GetIndexesSkippingOnSelect().Val() > skipBefore,
-            "min_max index did not reject the portion");
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+        UNIT_ASSERT_VALUES_EQUAL_C(csController->GetIndexesSkippingOnSelect().Val() > skipBefore, expectIndexSkip, query);
+    }
 
-        result = kikimr.GetQueryClient().ExecuteQuery(R"(
+    Y_UNIT_TEST(MinMaxIndexRejectsMissingValue) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT COUNT(*) FROM `/Root/minMaxNullUnderNot` WHERE a = 5;
+        )", "[[0u]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexPreservesNullUnderNotOr) {
+        AssertMinMaxIndexQueryWithNulls(R"(
             SELECT key FROM `/Root/minMaxNullUnderNot`
             WHERE NOT (a = 5 OR b = 7) ORDER BY key;
-        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[2]]");
+        )", "[[2]]", false);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalse) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT COALESCE(a = 5, false) ORDER BY key;
+        )", "[[1];[2];[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotCoalesceFalseAnd) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE NOT (COALESCE(a = 5, false) AND b = 0) ORDER BY key;
+        )", "[[1];[2];[3]]", true);
+    }
+
+    Y_UNIT_TEST(MinMaxIndexUnderCoalesceFalseOr) {
+        AssertMinMaxIndexQueryWithNulls(R"(
+            SELECT key FROM `/Root/minMaxNullUnderNot`
+            WHERE COALESCE(a = 5, false) OR b = 7 ORDER BY key;
+        )", "[[3]]", true);
     }
 }
 

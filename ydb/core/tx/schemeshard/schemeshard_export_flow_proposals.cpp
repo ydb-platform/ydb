@@ -88,24 +88,6 @@ static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const 
     return record.GetPathDescription();
 }
 
-static NKikimrSchemeOp::TPathDescription GetDescription(
-    TSchemeShard* ss,
-    const NKikimrSchemeOp::TDirEntry& child,
-    const NKikimrSchemeOp::TDescribeOptions& opts = {})
-{
-    NKikimrSchemeOp::TDescribePath params;
-    params.SetSchemeshardId(child.GetSchemeshardId());
-    params.SetPathId(child.GetPathId());
-    *params.MutableOptions() = opts;
-    params.MutableOptions()->SetShowPrivateTable(true);
-
-    // DescribePersQueueGroup reads the top-level flag, while DescribeTable reads Options.
-    params.SetReturnPartitioningInfo(opts.GetReturnPartitioningInfo());
-
-    auto desc = TPathDescriber(ss, std::move(params)).Describe(TlsActivationContext->AsActorContext());
-    return desc->GetRecord().GetPathDescription();
-}
-
 static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
     for (const auto& index : table.GetTableIndexes()) {
         if (!NBackup::RequiresIndexRebuild(index.GetType()) && !HasCompleteIndexImplTableDescriptions(index, &error)) {
@@ -383,28 +365,18 @@ void FillTableDescription(
         FillSetValForSequences(
             ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
         FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
-    }
-
-    task.MutableTable()->CopyFrom(sourceDescription);
-}
-
-static void FillChangefeedTopics(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task) {
-    const bool exportChangefeeds = (task.HasS3Settings() || task.HasFSSettings())
-        && AppData()->FeatureFlags.GetEnableChangefeedsExport();
-
-    NKikimrSchemeOp::TDescribeOptions compact;
-    compact.SetReturnPartitioningInfo(false);
-
-    for (const auto& cdcStream : task.GetTable().GetTable().GetCdcStreams()) {
-        const auto cdcPathDesc = GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
-        for (const auto& child : cdcPathDesc.GetChildren()) {
-            if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
-                *task.AddChangefeedUnderlyingTopics() = exportChangefeeds
-                    ? GetDescription(ss, child)
-                    : GetDescription(ss, child, compact);
+        for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
+            auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
+            for (const auto& child : cdcPathDesc.GetChildren()) {
+                if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
+                    *task.AddChangefeedUnderlyingTopics() =
+                        GetDescription(ss, TPathId(child.GetSchemeshardId(), child.GetPathId()));
+                }
             }
         }
     }
+
+    task.MutableTable()->CopyFrom(sourceDescription);
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
@@ -578,7 +550,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         break;
     }
 
-    FillChangefeedTopics(ss, task);
     return propose;
 }
 

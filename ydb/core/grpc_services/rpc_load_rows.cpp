@@ -651,6 +651,11 @@ private:
                 return validate(static_cast<const arrow::Int64Array&>(*column));
             }
             if (column->type_id() == arrow::Type::TIMESTAMP) {
+                if (static_cast<const arrow::TimestampType&>(*column->type()).unit() != arrow::TimeUnit::MICRO) {
+                    errorMessage = TStringBuilder() << "Expected timestamp[us] for Timestamp column " << columnName
+                        << ", got " << column->type()->ToString();
+                    return false;
+                }
                 return validate(static_cast<const arrow::TimestampArray&>(*column));
             }
         }

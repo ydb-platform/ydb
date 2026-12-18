@@ -314,9 +314,25 @@ Y_UNIT_TEST_SUITE(KqpIntervalColumnShard) {
                     UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "value in column v at row 1");
                 }
             }
-            if (typeId == NScheme::NTypeIds::Interval64) {
-                const auto result = client.BulkUpsert(table.GetName(), EDataFormat::CSV, "3,-9223372036854775808\n").GetValueSync();
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), invalidStatus, result.GetIssues().ToString());
+            const auto checkCsv = [&](const TString& csv, EStatus expected) {
+                const auto result = client.BulkUpsert(table.GetName(), EDataFormat::CSV, csv).GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, table.GetName() << " " << result.GetIssues().ToString());
+            };
+            if (typeId == NScheme::NTypeIds::Date32) {
+                checkCsv("3,1969-12-31\n4,1969-12-31T23:59:59\n", EStatus::SUCCESS);
+                helper.ReadData(TStringBuilder() << "SELECT v FROM `" << table.GetName() << "` WHERE id >= 3 ORDER BY id",
+                    "[[[-1]];[[-1]]]");
+                checkCsv("5,371085174374400\n", EStatus::BAD_REQUEST); // 2^32 days
+            } else if (typeId == NScheme::NTypeIds::Date) {
+                checkCsv("3,2150-01-01\n", EStatus::BAD_REQUEST);
+                checkCsv("4,1969-12-31\n", EStatus::BAD_REQUEST);
+                checkCsv("5,2106-01-01\n", invalidStatus); // Fits uint16 but exceeds the YDB Date range.
+            } else if (typeId == NScheme::NTypeIds::Datetime && type->id() == arrow::Type::UINT32) {
+                checkCsv("3,4294967296\n", EStatus::BAD_REQUEST);
+            } else if (typeId == NScheme::NTypeIds::Timestamp && type->id() == arrow::Type::TIMESTAMP) {
+                checkCsv("3,18446744073710\n", EStatus::BAD_REQUEST); // Overflows when scaled to microseconds.
+            } else if (typeId == NScheme::NTypeIds::Interval64) {
+                checkCsv("3,-9223372036854775808\n", invalidStatus);
             }
         };
         check(NScheme::NTypeIds::Date, arrow::uint16(), NUdf::MAX_DATE - 1);
@@ -330,6 +346,37 @@ Y_UNIT_TEST_SUITE(KqpIntervalColumnShard) {
         check(NScheme::NTypeIds::Datetime64, arrow::int64(), NUdf::MAX_DATETIME64);
         check(NScheme::NTypeIds::Timestamp64, arrow::int64(), NUdf::MAX_TIMESTAMP64);
         check(NScheme::NTypeIds::Interval64, arrow::int64(), NUdf::MAX_INTERVAL64);
+    }
+
+    Y_UNIT_TEST_TWIN(BulkUpsertTimestampUnits, Enabled) {
+        auto settings = TIntervalTraits::CreateSettings();
+        settings.AppConfig.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(Enabled);
+        TTestHelper helper(settings);
+        auto client = helper.GetKikimr().GetTableClient();
+        const auto ddl = helper.GetSession().ExecuteSchemeQuery(
+            "CREATE TABLE `/Root/Timestamps` (id Int32 NOT NULL, v Timestamp, PRIMARY KEY (id))").ExtractValueSync();
+        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
+
+        const auto check = [&](arrow::TimeUnit::type unit, i64 value) {
+            TTestHelper::TUpdatesBuilder updates(arrow::schema({
+                arrow::field("id", arrow::int32(), false), arrow::field("v", arrow::timestamp(unit))}));
+            updates.AddRow().Add(static_cast<i32>(unit)).Add(value);
+            const auto batch = updates.BuildArrow();
+            const auto result = client.BulkUpsert("/Root/Timestamps", EDataFormat::ApacheArrow,
+                NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*batch->schema())).GetValueSync();
+            const bool reject = Enabled && unit != arrow::TimeUnit::MICRO;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), reject ? EStatus::BAD_REQUEST : EStatus::SUCCESS, result.GetIssues().ToString());
+            if (reject) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Expected timestamp[us] for Timestamp column v");
+            }
+        };
+        check(arrow::TimeUnit::SECOND, 4291747200LL);
+        check(arrow::TimeUnit::MILLI, 1704067200000LL);
+        check(arrow::TimeUnit::MICRO, 1704067200000000LL);
+        check(arrow::TimeUnit::NANO, 1704067200000000000LL);
+        if (Enabled) {
+            helper.ReadData("SELECT CAST(v AS Uint64) FROM `/Root/Timestamps`", "[[[1704067200000000u]]]");
+        }
     }
 
     Y_UNIT_TEST_TWIN(BulkUpsertIntervalBounds, Wide) {

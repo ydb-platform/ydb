@@ -6,7 +6,6 @@
 namespace NYdb::NConsoleClient::NNodeConfig {
 
 constexpr const char* CONFIG_FILE_NAME = "config.yaml";
-constexpr const char* STORAGE_CONFIG_FILE_NAME = "storage.yaml";
 
 TCommandNodeConfig::TCommandNodeConfig()
     : TClientCommandTree("config", {}, "Node-wide configuration")
@@ -55,6 +54,11 @@ bool TCommandNodeConfigInit::SaveConfig(const TString& config, const TString& co
 }
 
 int TCommandNodeConfigInit::Run(TConfig& config) {
+    if (NFs::Exists(ConfigDirPath + "/storage.yaml")) {
+        Cerr << "Cannot initialize " << ConfigDirPath << " with a separate storage.yaml. "
+             << "Automatic migration to a single config.yaml is not supported." << Endl;
+        return EXIT_FAILURE;
+    }
     MakePathIfNotExist(ConfigDirPath.c_str());
     TString configYaml;
 
@@ -65,63 +69,25 @@ int TCommandNodeConfigInit::Run(TConfig& config) {
 
         auto result = client.FetchAllConfigs().GetValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
-        TString clusterConfig;
-        TString storageConfig;
         for (const auto& entry : result.GetConfigs()) {
-            std::visit([&](auto&& arg) {
-                using T = std::decay_t<decltype(arg)>;
-                if constexpr (std::is_same_v<T, NYdb::NConfig::TMainConfigIdentity>) {
-                    clusterConfig = entry.Config;
-                } else if constexpr (std::is_same_v<T, NYdb::NConfig::TStorageConfigIdentity>) {
-                    storageConfig = entry.Config;
-                }
-            }, entry.Identity);
-        }
-        bool hasCluster = !clusterConfig.empty();
-        bool hasStorage = !storageConfig.empty();
-        bool clusterSaved = false;
-        bool storageSaved = false;
-
-        if (hasCluster && hasStorage) {
-            clusterSaved = SaveConfig(clusterConfig, CONFIG_FILE_NAME, ConfigDirPath);
-            storageSaved = SaveConfig(storageConfig, STORAGE_CONFIG_FILE_NAME, ConfigDirPath);
-
-            if (clusterSaved && storageSaved) {
-                Cout << "Initialized main and storage configs in " << ConfigDirPath << "/"
-                     << CONFIG_FILE_NAME << " and " << STORAGE_CONFIG_FILE_NAME << Endl;
-                return EXIT_SUCCESS;
+            if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity)) {
+                configYaml = entry.Config;
             }
-            Cerr << "Failed to save configs: "
-                 << (clusterSaved ? "" : "main config")
-                 << (clusterSaved && storageSaved ? ", " : "")
-                 << (storageSaved ? "" : "storage config")
-                 << Endl;
+        }
+        if (configYaml.empty()) {
+            Cerr << "No main config found" << Endl;
             return EXIT_FAILURE;
         }
-
-        if (hasCluster) {
-            clusterSaved = SaveConfig(clusterConfig, CONFIG_FILE_NAME, ConfigDirPath);
-            if (clusterSaved) {
-                Cout << "Initialized config in " << ConfigDirPath << "/" << CONFIG_FILE_NAME << Endl;
-                return EXIT_SUCCESS;
-            }
-            Cerr << "Failed to save config to " << ConfigDirPath << Endl;
-            return EXIT_FAILURE;
-        }
-
-        Cerr << "No main config found" << Endl;
-        return EXIT_FAILURE;
-    }
-
-    configYaml = TFileInput(ConfigYamlPath).ReadAll();
-    if (SaveConfig(configYaml, CONFIG_FILE_NAME, ConfigDirPath)){
-        Cout << "Initialized cluster config in " << ConfigDirPath << "/" << CONFIG_FILE_NAME << Endl;
-        return EXIT_SUCCESS;
     } else {
-        Cout << "Failed to initialize cluster config in " << ConfigDirPath << "/" << CONFIG_FILE_NAME << Endl;
-        return EXIT_FAILURE;
+        configYaml = TFileInput(ConfigYamlPath).ReadAll();
     }
 
+    if (!SaveConfig(configYaml, CONFIG_FILE_NAME, ConfigDirPath)) {
+        Cerr << "Failed to save config to " << ConfigDirPath << Endl;
+        return EXIT_FAILURE;
+    }
+    Cout << "Initialized config in " << ConfigDirPath << "/" << CONFIG_FILE_NAME << Endl;
+    return EXIT_SUCCESS;
 }
 
 } // namespace NYdb::NConsoleClient::NNodeConfig

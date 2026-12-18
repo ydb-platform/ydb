@@ -15,11 +15,17 @@
 namespace NKikimr::NOlap::NReader::NPlain {
 
 TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
-    auto filter = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
+    auto filterConclusion = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
         source.GetStageData().GetTable().ToGeneralContainer(source.GetContext()->GetCommonContext()->GetResolver(),
             source.GetContext()->GetReadMetadata()->GetPKRangesFilter().GetColumnIds(
                 source.GetContext()->GetReadMetadata()->GetResultSchema()->GetIndexInfo()), true));
-    source.MutableStageData().AddFilter(filter);
+    if (filterConclusion.IsFail()) {
+        return filterConclusion.GetError();
+    }
+    const auto& filter = *filterConclusion;
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
@@ -40,7 +46,9 @@ TConclusion<TExecutionResult> TSnapshotFilter::DoExecuteInplace(NCommon::IDataSo
             return TExecutionResult::Done();
         }
     }
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
@@ -63,7 +71,9 @@ TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSo
             filter.Add(!filterFlags->GetView(i));
         }
     }
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
@@ -71,12 +81,16 @@ TConclusion<TExecutionResult> TShardingFilter::DoExecuteInplace(NCommon::IDataSo
     NYDBTest::TControllers::GetColumnShardController()->OnSelectShardingFilter();
     const auto& shardingInfo = source.GetContext()->GetReadMetadata()->GetRequestShardingInfo()->GetShardingInfo();
     auto filter = shardingInfo->GetFilter(source.GetStageData().GetTable().ToTable({}, source.GetContext()->GetCommonContext()->GetResolver()));
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 
 TConclusion<TExecutionResult> TFilterCutLimit::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
-    source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse);
+    if (const auto status = source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse); status.IsFail()) {
+        return status;
+    }
     return TExecutionResult::Done();
 }
 

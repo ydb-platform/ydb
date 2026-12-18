@@ -661,14 +661,14 @@ void ValidateMultiConsumerSchema(const TTableSchema& schema)
         THROW_ERROR_EXCEPTION("Invalid queue multi consumer schema")
             .With("reason", reason)
             .With("actual_schema", schema)
-            .With("expected_schema", *YTMultiConsumerTableSchema);
+            .With("expected_schema", *GetMultiConsumerSchema());
     };
 
     if (!schema.IsStrict() || !schema.IsUniqueKeys()) {
         throwInvalid("schema must be strict and have unique keys");
     }
 
-    const auto& expectedColumns = YTMultiConsumerTableSchema->Columns();
+    const auto& expectedColumns = GetMultiConsumerSchema()->Columns();
     const auto& actualColumns = schema.Columns();
     if (actualColumns.empty()) {
         throwInvalid("empty schema");
@@ -694,6 +694,17 @@ void ValidateMultiConsumerSchema(const TTableSchema& schema)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void ValidateConsumerSchema(const TTableSchema& schema)
+{
+    if (schema.FindColumn(YTMultiConsumerNameColumnName)) {
+        ValidateMultiConsumerSchema(schema);
+    } else if (schema != *GetConsumerSchema() && schema != *YTConsumerWithoutMetaTableSchema) {
+        THROW_ERROR_EXCEPTION("Table schema is not recognized as a valid consumer schema")
+            .With("actual_schema", schema)
+            .With("expected_schema", *GetConsumerSchema());
+    }
+}
+
 IConsumerClientPtr CreateConsumerClient(
     const IClientPtr& consumerClusterClient,
     TYPath consumerPath,
@@ -714,8 +725,8 @@ IConsumerClientPtr CreateConsumerClient(
     const TRichYPath& consumerPath,
     const TTableSchema& consumerSchema)
 {
+    ValidateConsumerSchema(consumerSchema);
     if (consumerSchema.FindColumn(YTMultiConsumerNameColumnName)) {
-        ValidateMultiConsumerSchema(consumerSchema);
         if (!consumerPath.GetQueueConsumerName()) {
             THROW_ERROR_EXCEPTION("Queue consumer name is required for multi-consumer schema")
                 .With("consumer_schema", consumerSchema)
@@ -724,21 +735,13 @@ IConsumerClientPtr CreateConsumerClient(
         return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), consumerPath.GetQueueConsumerName(), New<TTableSchema>(consumerSchema));
     }
 
-    bool isConsumerSchemaWithMeta = consumerSchema == *YTConsumerTableSchema;
-    bool isConsumerSchemaWithoutMeta = consumerSchema == *YTConsumerWithoutMetaTableSchema;
-    if (!isConsumerSchemaWithMeta && !isConsumerSchemaWithoutMeta) {
-        THROW_ERROR_EXCEPTION("Table schema is not recognized as a valid consumer schema")
-            .With("actual_schema", consumerSchema)
-            .With("consumer_path", consumerPath);
-    }
-
     if (consumerPath.GetQueueConsumerName()) {
         THROW_ERROR_EXCEPTION("Queue consumer name is not supported for consumer schema")
             .With("consumer_schema", consumerSchema)
             .With("consumer_path", consumerPath);
     }
 
-    return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), std::nullopt, isConsumerSchemaWithMeta ? YTConsumerTableSchema : YTConsumerWithoutMetaTableSchema);
+    return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), std::nullopt, consumerSchema == *YTConsumerTableSchema ? YTConsumerTableSchema : YTConsumerWithoutMetaTableSchema);
 }
 
 IConsumerClientPtr CreateConsumerClient(

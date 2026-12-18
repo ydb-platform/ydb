@@ -403,7 +403,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
             TxBody.SetInternal(true);
             desc = TxBody.MutableCreateIndexedTable()->MutableTableDescription();
-            if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error)) {
+            if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme,
+                    AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error, RestoreBloomPrefixes)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
             }
         } else {
@@ -411,7 +412,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             desc = TxBody.MutableCreateTable();
         }
 
-        Y_ABORT_UNLESS(desc);
+        // Import replaces the placeholder. SWITCHOVER keeps the destination's filters.
+        if (RestoreBloomPrefixes && InitialScan) {
+            RestoreRowTableBloomFilterSettings(*desc, scheme);
+        }
+
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
@@ -1006,6 +1011,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // check indexes
         THashMap<TStringBuf, const NKikimrSchemeOp::TIndexDescription*> indexes;
         for (const auto& index : got.GetTableIndexes()) {
+            if (RestoreBloomPrefixes && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                continue;
+            }
             indexes.emplace(index.GetName(), &index);
         }
 
@@ -1416,6 +1424,9 @@ public:
         }
 
         AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        // An index implementation table inherits the base table's settings at the time its index is created.
+        RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
+            && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
         if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
             && !InitialScan && !Switchover && StreamName && StreamPath
             && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))
@@ -1532,6 +1543,7 @@ private:
     const bool StrictOwnership;
     const bool ProbeOnly;
     const std::optional<THashSet<TString>> IndexTargets;
+    bool RestoreBloomPrefixes = false;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;

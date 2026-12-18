@@ -975,6 +975,33 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "uses CurrentLanguageVersion");
     }
 
+    Y_UNIT_TEST_TWIN(RandomDefaultsWithTableRowArePerRow, FromSelect) {
+        TTestFixture fixture;
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                r Double NOT NULL DEFAULT Random(TableRow()),
+                n Uint64 NOT NULL DEFAULT RandomNumber(TableRow()),
+                u Uuid NOT NULL DEFAULT RandomUuid(TableRow()),
+                shared Uint64 NOT NULL DEFAULT RandomNumber(1),
+                PRIMARY KEY (k)
+            );
+        )");
+
+        // The entire batch must reach DEFAULT evaluation in one statement.
+        if (FromSelect) {
+            fixture.Exec("CREATE TABLE Source (k Int32 NOT NULL, PRIMARY KEY (k));");
+            fixture.Exec("INSERT INTO Source (k) VALUES (1), (2), (3), (4), (5), (6), (7), (8);");
+            fixture.Exec("INSERT INTO TestTable (k) SELECT k FROM Source;");
+        } else {
+            fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2), (3), (4), (5), (6), (7), (8);");
+        }
+        fixture.Check(R"(
+            SELECT COUNT(*), COUNT(DISTINCT r), COUNT(DISTINCT n),
+                COUNT(DISTINCT u), COUNT(DISTINCT shared) FROM TestTable;
+        )", "[[8u;8u;8u;8u;1u]]");
+    }
+
     Y_UNIT_TEST_TWIN(ValidateBackupColumnExpressions, Remote) {
         auto config = DefaultExprAppConfig(TFixtureOptions{.GeneratedStored = true});
         config.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
@@ -1004,7 +1031,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             expression.SetStored(stored);
         };
 
-        addExpression("default_value", "Uint64", "NullIf(RandomNumber(1), 0ul)", true, true);
+        addExpression("default_value", "Uint64", "NullIf(RandomNumber(TableRow()), 0ul)", true, true);
         addExpression("stored_value", "Uint64", "key + 1ul", false, true);
         schema.MutableColumns(2)->MutableDefaultFromExpression()->AddDependencyColumnNames("stale");
         addExpression("virtual_value", "Uint64", "key + 2ul", false, false);
@@ -2564,8 +2591,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
     Y_UNIT_TEST(WholeRowReferenceRejected) {
         TTestFixture fixture;
-        fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT TableRow().other"), "TableRow requires data source");
-        fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT JoinTableRow().other"), "JoinTableRow requires data source");
+        fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT TableRow().other"), "Member not found: other");
+        fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT JoinTableRow().other"), "Member not found: other");
     }
 
     Y_UNIT_TEST(SelfReferenceRejected) {
@@ -2594,7 +2621,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Exec("CREATE TABLE Source (k Int32 NOT NULL, PRIMARY KEY (k));");
         fixture.Rejects(DefaultExprDDL("v Bool DEFAULT EXISTS (SELECT k FROM Source)"), "subquery");
         fixture.Rejects(DefaultExprDDL("v Bool DEFAULT NOT EXISTS (SELECT k FROM Source)"), "subquery");
-        fixture.Rejects(DefaultExprDDL("v Uint64 DEFAULT ListLength((SELECT COUNT(*) FROM Source))"), "subquery");
+        fixture.Rejects(DefaultExprDDL("v Uint64 DEFAULT ListLength((SELECT AGGREGATE_LIST(k) FROM Source))"), "subquery");
         fixture.Rejects(DefaultExprDDL("v Bool DEFAULT 1 NOT IN (SELECT k FROM Source)"), "subquery");
     }
 
@@ -2656,7 +2683,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, v FROM TestTable;", "[[1;[%true]]]");
         fixture.Exec("CREATE TABLE Source (k Int32 NOT NULL, PRIMARY KEY (k));");
         fixture.Rejects("CREATE TABLE Invalid (k Int32 NOT NULL, v Bool DEFAULT "
-            "ListHasItems((SELECT k FROM Source)), PRIMARY KEY (k));", "subquery");
+            "ListHasItems((SELECT AGGREGATE_LIST(k) FROM Source)), PRIMARY KEY (k));", "subquery");
     }
 
     Y_UNIT_TEST(SingleRowExpressionWithNestedLambdaAccepted) {
@@ -4307,7 +4334,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         TTestFixture fixture;
         fixture.Exec(ValueTableDDL());
 
-        fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT ListLength((SELECT v FROM TestTable LIMIT 1));",
+        fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT ListLength((SELECT AGGREGATE_LIST(v) FROM TestTable));",
             "subquery");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), DefaultExpr);
         fixture.Check("INSERT INTO TestTable (k) VALUES (1) RETURNING k, v;", "[[1;[42u]]]");

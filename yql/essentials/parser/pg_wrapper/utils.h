@@ -19,10 +19,10 @@ inline Datum ScalarDatumFromItem(const NKikimr::NUdf::TBlockItem& value) {
 
 inline NKikimr::NUdf::TUnboxedValuePod PointerDatumToPod(Datum datum) {
     auto header = ((NKikimr::NMiniKQL::TMkqlPAllocHeader*)datum) - 1;
-    // remove this block from list
     header->U.Entry.Unlink();
     NKikimr::NUdf::IBoxedValue* raw = &header->U.Boxed;
-    new(raw) NKikimr::NMiniKQL::TBoxedValueWithFree();
+    new (raw) NKikimr::NMiniKQL::TBoxedValueWithFree();
+    Y_DEBUG_ABORT_UNLESS(header->IsBoxed(), "Boxed PG vptr must have its low bit clear");
     NKikimr::NUdf::IBoxedValuePtr ref(raw);
     return NKikimr::NUdf::TUnboxedValuePod(std::move(ref));
 }
@@ -34,29 +34,13 @@ inline NKikimr::NUdf::TUnboxedValuePod OwnedPointerDatumToPod(Datum datum) {
     return NKikimr::NUdf::TUnboxedValuePod(std::move(ref));
 }
 
-class TVPtrHolder {
-public:
-    TVPtrHolder() {
-        new(Dummy) NKikimr::NMiniKQL::TBoxedValueWithFree();
-    }
-
-    static bool IsBoxedVPtr(Datum ptr) {
-        auto header = ((NKikimr::NMiniKQL::TMkqlPAllocHeader*)ptr) - 1;
-        return *(const uintptr_t*)&header->U.Boxed == *(const uintptr_t*)Instance.Dummy;
-    }
-
-private:
-    char Dummy[sizeof(NKikimr::NUdf::IBoxedValue)];
-
-    static TVPtrHolder Instance;
-};
-
 inline NKikimr::NUdf::TUnboxedValuePod AnyDatumToPod(Datum datum, bool passByValue) {
     if (passByValue) {
         return ScalarDatumToPod(datum);
     }
 
-    if (TVPtrHolder::IsBoxedVPtr(datum)) {
+    const auto* header = reinterpret_cast<const NKikimr::NMiniKQL::TMkqlPAllocHeader*>(datum) - 1;
+    if (header->IsBoxed()) {
         // returned one of arguments
         return OwnedPointerDatumToPod(datum);
     }
@@ -152,12 +136,12 @@ inline bool PrepareVariadicArray(FunctionCallInfoBaseData& callInfo, const NPg::
 bool GetPgFuncAddr(ui32 procOid, FmgrInfo& finfo);
 
 class TExtensionsRegistry {
-class TImpl;
+    class TImpl;
+
 public:
     static TExtensionsRegistry& Instance();
-    static std::shared_ptr<TExtensionsRegistry>& InstanceShared();
     void InitThread();
-    void CleanupThread();
+    static void CleanupThread();
     void Load(ui32 extensionIndex, const TString& name, const TString& path);
     PGFunction GetFuncAddr(ui32 extensionIndex, const TString& funcName);
 
@@ -169,4 +153,4 @@ private:
 
 void RebuildSysCache();
 
-}
+} // namespace NYql

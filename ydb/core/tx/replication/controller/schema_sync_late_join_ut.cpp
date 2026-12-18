@@ -475,6 +475,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         FreePathAndRejoin(env);
     }
 
+    // The join fails while its index creator waits: the stopped creator is cleanup, not a failed target.
+    Y_UNIT_TEST(StoppedIndexCreatorIsNotAFailedTarget) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Ready},
+        });
+        env.SetDropStreamLimit(0);
+        env.RebootController();
+        const auto rid = env.GetReplicationId();
+        const auto column = [&](ui64 tid, const char* table, const char* key, const char* name) {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('%s (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow '%s key '('%s)))))
+            ))", rid, key, tid, table, name)).GetValue().GetStruct(0).GetOptional();
+            return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : 0u;
+        };
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            for (const auto& target : desc.GetTargets()) {
+                if (target.GetSrcPath().EndsWith("/by_value")
+                    && column(target.GetId(), "Targets", "Id", "DstState") == ui32(TReplication::EDstState::Error)
+                    && column(target.GetId(), "SrcStreams", "TargetId", "State") == ui32(TReplication::EStreamState::Removing))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }, "index creator stopped, its stream drop held");
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncFailedTargets"], 0);
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetState().GetStandBy().IssuesSize(), 0, desc.ShortDebugString());
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        WaitTargetsGone(env);
+    }
+
     // A restart while the table target is parked behind an index target still being removed; the setup parks nothing.
     Y_UNIT_TEST(ParkedTableTargetSurvivesRestart) {
         TSchemaSyncEnv env;

@@ -44,6 +44,7 @@ struct TJoinKeyTypes {
 // Partitioning and comparison must use the same conversion for each key pair.
 TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx);
 
+const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable);
 bool CanEvaluateRowReadLimit(const TExpression& limit);
 // Number of consecutive keys needed after the fixed prefix. Zero means all rows tie, nullopt means the order does not match.
 std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);

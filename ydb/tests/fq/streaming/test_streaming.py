@@ -4,6 +4,7 @@ import pytest
 import random
 import string
 import time
+from operator import add
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -4039,10 +4040,12 @@ FROM `{table_name}`"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
             VALUES
+                ("test_data4", "-Value-j"),
                 ("test_data2", "-value-j");
             UPSERT INTO `{join_table2}`
                 (Data, Value)
             VALUES
+                ("TEST_DATA4", "-vALUE-J"),
                 ("TEST_DATA2", "-VALUE-J");
         """)
 
@@ -4076,10 +4079,42 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
 
         self.write_stream(["test_data2"], endpoint=endpoint)
+
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j-VALUE-J"]
 
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Validate internal retries and Retries counter
+        # Potentially unstable:
+        # Relies on revoking SELECT ROW premission result in retriable errors
+        def get_retries():
+            return sum(
+                get_sensors(kikimr.cluster, node_id, "kqp")
+                .find_sensors(
+                    labels={"subsystem": "DqLookup", "tx_id": query_path, "component": "LookupSrc"},
+                    key_label="sensor",
+                    combine=add,
+                )
+                .get("Retries", 0)
+                for node_id in kikimr.cluster.slots
+            )
+
+        before = get_retries()
+        logger.debug("Retries before: %r", before)  # informational only, cannot assert
+
+        revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        self.write_stream(["test_data4"], endpoint=endpoint)
+
+        assert wait_for(lambda: get_retries() > before, timeout_seconds=timeout, step_seconds=1)
+        logger.debug("Retries after: %r", get_retries())
+        grant_permissions(usernames[0])
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data4-Value-j-vALUE-J"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
 
         # Revoke permission and (somewhat) ensure ACL change propagated
         revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)

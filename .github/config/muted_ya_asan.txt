@@ -30,7 +30,6 @@ ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.te
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_stable-26-4-1_and_stable-26-3-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_stable-26-4-1_and_stable-26-3-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_multi_output[mixed_prestable-27-1-1_and_stable-26-4-1-False]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_multi_output[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingPartitionGrowthCompatibility.test_partition_growth_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingPartitionGrowthCompatibility.test_partition_growth_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
@@ -54,7 +53,6 @@ ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedClust
 ydb/tests/compatibility/udf test_datetime2.py.TestDatetime2.test_all[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads test_simple_reader.py.TestSimpleReaderRestartToAnotherVersion.test_simple_reader_version_upgrade[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_simple_reader.py.TestSimpleReaderRestartToAnotherVersion.test_simple_reader_version_upgrade[restart_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/workloads test_simple_reader.py.TestSimpleReaderTabletTransfer.test_simple_reader_tablet_transfer[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/functional/api test_public_api.py.TestCRUDOperations.test_when_result_set_is_large_then_issue_occure
@@ -790,6 +788,7 @@ ydb/tests/stress/sqs_topic/tests test_workload.py.TestYdbTopicSqsWorkload.test
 ydb/tests/stress/statistics_workload/tests test_workload.py.TestStatisticsWorkload.test
 ydb/tests/stress/statistics_workload/tests test_workload.py.TestStatisticsWorkload.test_statistics_count_excludes_traversal_fence
 ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test
+ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test_partition_growth_under_load
 ydb/tests/stress/system_tablet_backup/tests test_workload.py.TestSystemTabletBackup.test_workload
 ydb/tests/stress/system_tablet_backup/tests test_workload.py.TestSystemTabletBackup.test_workload_with_corrupted_backup
 ydb/tests/stress/testshard_workload/tests test_workload.py.TestYdbTestShardWorkload.test

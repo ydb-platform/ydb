@@ -65,9 +65,9 @@ namespace NActors {
             const TActorId recp = ev->OnNondeliveryHolder ? ev->OnNondeliveryHolder->Recipient : TActorId();
 
             if (ev->Event)
-                return std::unique_ptr<IEventHandle>(IEventHandle::Create(recp, ev->Sender, ev->Event.Release(), updatedFlags, ev->Cookie, &ev->Recipient, std::move(ev->TraceId)));
+                return IEventHandle::CreateUnique(recp, ev->Sender, ev->Event.Release(), updatedFlags, ev->Cookie, &ev->Recipient, std::move(ev->TraceId));
             else
-                return std::unique_ptr<IEventHandle>(IEventHandle::Create(ev->Type, updatedFlags, recp, ev->Sender, ev->Buffer, ev->Cookie, &ev->Recipient, std::move(ev->TraceId)));
+                return IEventHandle::CreateUnique(ev->Type, updatedFlags, recp, ev->Sender, ev->Buffer, ev->Cookie, &ev->Recipient, std::move(ev->TraceId));
         }
 
         if (ev->Flags & FlagTrackDelivery) {
@@ -83,8 +83,8 @@ namespace NActors {
                 FlagSubscribeOnSession |
                 FlagGenerateUnsureUndelivered |
                 FlagSystemMessage);
-            return std::unique_ptr<IEventHandle>(IEventHandle::Create(ev->Sender, ev->Recipient, new TEvents::TEvUndelivered(ev->Type, reason, unsure), updatedFlags,
-                ev->Cookie, nullptr, std::move(ev->TraceId)));
+            return IEventHandle::CreateUnique(ev->Sender, ev->Recipient, new TEvents::TEvUndelivered(ev->Type, reason, unsure), updatedFlags,
+                ev->Cookie, nullptr, std::move(ev->TraceId));
         }
         return {};
     }

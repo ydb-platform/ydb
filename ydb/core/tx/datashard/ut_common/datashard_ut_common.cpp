@@ -841,7 +841,7 @@ ui64 TFakeMiniKQLProxy::Plan(ui64 stepId, const TMap<ui64, TFakeProxyTx::TPtr>& 
                     break;
                 //Cerr << ">>> imm to " << shard << Endl;
                 UNIT_ASSERT(ShardActors.contains(shard));
-                THolder<IEventHandle> handle(IEventHandle::Create(ShardActors[shard], Tester.Sender, immEvent.Release()));
+                auto handle = IEventHandle::CreateHolder(ShardActors[shard], Tester.Sender, immEvent.Release());
                 Tester.Runtime.Send(handle.Release());
                 immEvents.pop_front();
                 ++prevTxId;

@@ -3,6 +3,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
 #include <util/stream/output.h>
+#include <util/string/cast.h>
 
 namespace NKikimr::NPQ::NMLP {
 
@@ -11,7 +12,7 @@ namespace NKikimr::NPQ::NMLP {
     }
 
     void Out(IOutputStream& o, const TTopicIdentity& value) {
-        o << value.SchemeshardId << '-' << value.PathId;
+        o << IntToString<16>(value.SchemeshardId) << '-' << IntToString<16>(value.PathId);
     }
 
 } // namespace NKikimr::NPQ::NMLP

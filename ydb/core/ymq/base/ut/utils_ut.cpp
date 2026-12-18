@@ -24,7 +24,7 @@ namespace NKikimr::NSQS {
                 .Offset = 17,
             };
             const TString first = ToMessageId(messageId, TopicIdentity(11, 22));
-            UNIT_ASSERT_VALUES_EQUAL(first, "m-11-22-3-17");
+            UNIT_ASSERT_VALUES_EQUAL(first, "m-B-16-3-17");
             UNIT_ASSERT_VALUES_EQUAL(ToMessageId(messageId, TopicIdentity(11, 22)), first);
             UNIT_ASSERT_VALUES_UNEQUAL(ToMessageId(messageId, TopicIdentity(11, 99)), first);
             UNIT_ASSERT_VALUES_UNEQUAL(ToMessageId(messageId, TopicIdentity(77, 22)), first);

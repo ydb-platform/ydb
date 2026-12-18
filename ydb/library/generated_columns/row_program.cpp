@@ -92,7 +92,7 @@ public:
         Alloc.Acquire();
     }
 
-    TString Evaluate(TConstArrayRef<TCell> cells) override {
+    TRowProgramValue Evaluate(TConstArrayRef<TCell> cells, ui64 maxSerializedBytes) override {
         Y_ENSURE(cells.size() == Input.size(), "Generated column input row does not match its schema");
 
         TThrowingBindTerminator bind;
@@ -100,7 +100,7 @@ public:
             Y_DEFER { ReleaseRow(); };
 
             SetInputRow(cells);
-            return SerializeResult(Graph->GetValue());
+            return SerializeResult(Graph->GetValue(), maxSerializedBytes);
         }
     }
 
@@ -171,7 +171,7 @@ private:
         RowEntry->SetValue(Graph->GetContext(), std::move(row));
     }
 
-    TString SerializeResult(const NUdf::TUnboxedValue& value) const {
+    TRowProgramValue SerializeResult(const NUdf::TUnboxedValue& value, ui64 maxSerializedBytes) const {
         Y_ENSURE(!Output.NotNull || value, "Generated column '" << Output.Name << "' must be non-NULL");
 
         TMaybe<TString> error;
@@ -179,7 +179,10 @@ private:
         const auto cell = MakeCell(Output.Type, value, data, false, OutputTypeMod, &error);
         Y_ENSURE(!error, "Failed to convert generated column '" << Output.Name << "': " << error.GetOrElse(""));
 
-        return TSerializedCellVec::Serialize({&cell, 1});
+        const TConstArrayRef<TCell> cells{&cell, 1};
+        Y_ENSURE(TSerializedCellVec::SerializedSize(cells) <= maxSerializedBytes,
+            "Generated column result exceeds the backfill result limit");
+        return {TSerializedCellVec::Serialize(cells), cell.Size()};
     }
 
     void ReleaseRow() {

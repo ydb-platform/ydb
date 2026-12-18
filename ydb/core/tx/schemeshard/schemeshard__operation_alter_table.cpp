@@ -4,6 +4,7 @@
 
 #include "index/index_utils.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/subdomain.h>

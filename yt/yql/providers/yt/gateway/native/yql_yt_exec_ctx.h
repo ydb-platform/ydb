@@ -18,6 +18,7 @@
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 
 #include <yt/cpp/mapreduce/interface/common.h>
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/retry/retry.h>

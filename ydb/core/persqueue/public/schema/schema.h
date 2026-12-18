@@ -69,6 +69,7 @@ struct TAlterTopicSettings {
     bool IfExists = false;
     bool PrepareOnly = false;
     ui64 Cookie = 0;
+    bool ReplicationCleanup = false;
 };
 
 NActors::IActor* CreateAlterTopicActor(const NActors::TActorId& parentId, TAlterTopicSettings&& settings);

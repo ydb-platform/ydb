@@ -32,6 +32,7 @@ ENDIF()
 END()
 
 RECURSE_FOR_TESTS(
+    migration_and_switchover
     rollback
     topic
     ut_key_range

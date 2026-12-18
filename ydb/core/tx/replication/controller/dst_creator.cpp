@@ -547,6 +547,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // already uses to release a destination on DONE, in the opposite direction.
         SwitchoverTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
         SwitchoverTx.SetInternal(true);
+        PathId.ToProto(SwitchoverTx.MutableExpectedReplicationOwnerPathId());
         DstPathId.ToProto(SwitchoverTx.MutableAlterTable()->MutablePathId());
         auto& config = *SwitchoverTx.MutableAlterTable()->MutableReplicationConfig();
         FillReplicationConfig(config);
@@ -1415,7 +1416,7 @@ public:
             return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
         }
 
-        AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        AssignOwner = Switchover || StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
             && !InitialScan && !Switchover && StreamName && StreamPath
             && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable))

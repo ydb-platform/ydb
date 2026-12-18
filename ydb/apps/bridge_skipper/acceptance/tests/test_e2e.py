@@ -307,10 +307,12 @@ class ExecutableTest(ExecutableCase):
         await e.cluster.kill("b")
         await e.control("a", "/followups", release=["suspend"])
         await e.controller.start()
-        state = await e.controller.until(lambda state: state["decision"]["blocker"] == "SUSPENDED_PILE_LOST",
-                                         "suspended maintenance dead end")
+        await e.controller.until(lambda state: state["decision"]["blocker"] == "SUSPENDED_PILE_LOST",
+                                 "suspended maintenance dead end")
         before = e.mutations()
         await e.controller.set_mode("auto")
+        state = await e.controller.until(lambda state: state["mode"] == "auto", "snapshot in Auto")
+        self.assertEqual(state["decision"]["blocker"], "SUSPENDED_PILE_LOST")
         self.assertEqual(state["view"]["piles"], [
             {"name": "a", "state": "PRIMARY"}, {"name": "b", "state": "SUSPENDED"}])
         await e.quiet(4)

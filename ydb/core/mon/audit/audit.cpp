@@ -6,6 +6,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/actors/core/log.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
@@ -26,6 +27,12 @@ namespace {
 
     // audit event has limit of 4 MB, but we limit body size to 2 MB
     const size_t MAX_AUDIT_BODY_SIZE = 2_MB - TRUNCATED_SUFFIX.size();
+
+    const NJson::TJsonReaderConfig JSON_READER_CONFIG = [] {
+        NJson::TJsonReaderConfig config;
+        config.MaxDepth = 3;
+        return config;
+    }();
 
     ERequestStatus GetStatus(const NHttp::THttpOutgoingResponsePtr response) {
         auto status = response.Get()->Status;
@@ -66,19 +73,21 @@ TString ExtractAuditBody(const NHttp::THttpRequest& request) {
     TStringStream maskedBody;
     TStringBuf body = request.Body;
     // POST /login authenticates with the top-level JSON password.
-    if (!body.empty() && request.Method == "POST" && request.GetURI() == "/login" &&
-        NHttp::THeaders(request.Headers).Get("Content-Type").Before(';') == "application/json") {
-        NJson::TJsonReaderConfig config;
-        config.MaxDepth = 3;
+    if (!body.empty() &&
+        request.Method == "POST" &&
+        request.GetURI() == "/login" &&
+        NHttp::THeaders(request.Headers).Get("Content-Type").Before(';') == "application/json" &&
+        !body.Contains('\0') // NJson treats a literal NUL as end-of-input.
+    ) {
         NJson::TJsonValue json;
-        NJson::TJsonValue* password;
-        // NJson treats a literal NUL as end-of-input.
-        if (!body.Contains('\0') && NJson::ReadJsonTree(body, &config, &json) && json.GetValuePointer("password", &password)) {
-            *password = "***";
+        const bool parsed = NJson::ReadJsonTree(body, &JSON_READER_CONFIG, &json);
+        if (parsed && json.Has("password")) {
+            json["password"] = "***";
             NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
             try {
                 writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
             } catch (const NJsonWriter::TError&) {
+                YDB_LOG_WARN_COMP(NActorsServices::HTTP, "Failed to serialize masked POST /login body for audit");
                 // An empty result omits the body from both audit phases.
                 return {};
             }

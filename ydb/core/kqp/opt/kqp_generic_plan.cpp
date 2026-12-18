@@ -54,6 +54,14 @@ public:
         return slot ? BySlot.FindPtr(*slot) : nullptr;
     }
 
+    THashSet<TKikimrPathId> PhysicalIds() const {
+        THashSet<TKikimrPathId> ids;
+        for (const auto& [_, table] : BySlot) {
+            ids.emplace(table.OwnerId, table.TableId);
+        }
+        return ids;
+    }
+
     const THashMap<TString, TBoundTable>& All() const {
         return BySlot;
     }
@@ -150,11 +158,17 @@ using TFindMetadata = std::function<const TKikimrTableMetadata*(const TString& p
 bool DescribeBindings(const TTableBindings& bindings, const TFindMetadata& find, TString& signature, TBoundTables& tables,
         TVector<TGenericPlanTableStats>& sizes) {
     TStringOutput out(signature);
+    bool haveStatistics = true;
     for (const auto& [logical, physical] : bindings.Entries()) {
         const auto* meta = find(physical);
         if (!meta || !DescribeBinding(logical, *meta, out, tables, sizes)) {
             return false;
         }
+        haveStatistics &= meta->StatsLoaded && meta->MultiColumnStatistics.empty();
+    }
+    if (!haveStatistics) {
+        // Only a plan that did not depend on table sizes can match an empty list.
+        sizes.clear();
     }
     return true;
 }
@@ -410,6 +424,15 @@ private:
                 if (!plan || !(plan->Key == *Key) || !TGenericPlanTableStats::Compatible(Sizes, plan->Sizes)) {
                     return std::nullopt;
                 }
+                if (!plan->FixedTables.empty()) {
+                    const auto boundIds = Tables.PhysicalIds();
+                    for (const auto& table : plan->FixedTables) {
+                        if (boundIds.contains(TKikimrPathId(table.OwnerId, table.TableId))) {
+                            // This binding can introduce a read-after-write dependency. Keep the plan for other bindings.
+                            return std::nullopt;
+                        }
+                    }
+                }
                 Plan = std::move(plan);
                 for (const auto& table : Plan->FixedTables) {
                     FixedLoads.push_back(Gateway->LoadTableMetadata(Planner->Cluster, table.Path,
@@ -545,21 +568,13 @@ void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKi
     if (!DescribeBindings(*Bindings, find, signature, bound, sizes)) {
         return;
     }
-    if (CompareStatistics) {
-        for (const auto& [_, physical] : Bindings->Entries()) {
-            const auto* meta = find(physical);
-            if (!meta->StatsLoaded || !meta->MultiColumnStatistics.empty()) {
-                return;
-            }
-        }
-    } else {
+    if (!CompareStatistics) {
         sizes.clear();
+    } else if (sizes.empty()) {
+        return;
     }
 
-    THashSet<std::pair<ui64, ui64>> boundIds;
-    for (const auto& [_, table] : bound.All()) {
-        boundIds.emplace(table.OwnerId, table.TableId);
-    }
+    const auto boundIds = bound.PhysicalIds();
     TVector<TGenericPlanFixedTable> fixed;
     THashSet<TString> fixedPaths;
     for (const auto& [key, desc] : loaded) {
@@ -567,7 +582,7 @@ void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKi
         if (!meta) {
             continue;
         }
-        if (boundIds.contains(std::make_pair(meta->PathId.OwnerId(), meta->PathId.TableId()))) {
+        if (boundIds.contains(meta->PathId)) {
             // A bound table read under its own path as well would follow the binding in the plan.
             if (!tables.IsBoundPath(key.second)) {
                 return;

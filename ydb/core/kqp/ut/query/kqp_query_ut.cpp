@@ -534,8 +534,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             }
             return total;
         };
+        const auto secondTable = NStat::ResolvePathId(runtime, prefix + "2");
+        enum class EPlan { Captured, Reused, Uncached };
         for (ui32 level : {3, 4}) {
-            auto join = [&](ui32 table, ui32 expectedRows, bool reuse) {
+            auto join = [&](ui32 table, ui32 expectedRows, EPlan expected) {
+                const bool reuse = expected == EPlan::Reused;
                 // The self-join names one bound table twice; the binding is absolute.
                 const TString sql = TStringBuilder() << BindTables({prefix + ToString(table)})
                     << "PRAGMA ydb.CostBasedOptimizationLevel = \"" << level << "\"; SELECT a.id FROM " << BoundTable(0)
@@ -559,19 +562,30 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 }
                 UNIT_ASSERT_VALUES_EQUAL(ids.size(), expectedRows);
                 UNIT_ASSERT_VALUES_EQUAL_C(hits() - before, reuse ? 1 : 0, sql);
-                if (!reuse) {
-                    UNIT_ASSERT_C(captured, sql);
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(captured), expected == EPlan::Captured, sql);
+                if (captured) {
                     UNIT_ASSERT_VALUES_EQUAL(captured->Sizes.size(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(captured->Sizes.front().Rows, expectedRows);
                 }
             };
-            join(1, 4, false);
+            join(1, 4, EPlan::Captured);
             const auto smallPlan = captured;
-            join(2, 4, true);
-            join(3, 64, false);
+            {
+                // A failed statistics response can still carry the same row count and byte size.
+                auto failStats = runtime.AddObserver<NStat::TEvStatistics::TEvGetStatisticsResult>([&](auto& ev) {
+                    for (auto& stat : ev->Get()->StatResponses) {
+                        if (stat.Req.PathId == secondTable && stat.Simple.RowCount == 4) {
+                            stat.Success = false;
+                        }
+                    }
+                });
+                join(2, 4, EPlan::Uncached);
+            }
+            join(2, 4, EPlan::Reused);
+            join(3, 64, EPlan::Captured);
             // Same cache key: the new estimate is what forces another compilation.
             UNIT_ASSERT(smallPlan->Key == captured->Key);
-            join(4, 64, true);
+            join(4, 64, EPlan::Reused);
         }
         const auto closed = env.RunInThreadPool([&] { return queryClient.DeleteSession(session.GetId()).GetValueSync(); });
         UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
@@ -996,6 +1010,17 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             CompareYsonUnordered("[[66u]]", FormatResultSetYson(result.GetResultSet(0)), late);
             UNIT_ASSERT_VALUES_EQUAL(hits->Val(), before);
+        }
+        {
+            // Rebinding the write to the fixed table adds a dependency absent from the cached plan.
+            const auto updateAndRead = [&](const char* table) -> TString {
+                return BindTables({TString("/Root/_temp/") + table}) + prelude
+                    + " UPSERT INTO " + BoundTable(0) + " (id, v) VALUES (1ul, 20ul);"
+                      " SELECT v FROM `/Root/_temp/regular_a` WHERE id = 1ul";
+            };
+            checkQuery(updateAndRead("tmp_1"), EHit::Miss, "[[11u]]");
+            checkQuery(updateAndRead("regular_a"), EHit::Miss, "[[20u]]");
+            checkQuery(updateAndRead("tmp_2"), EHit::GenericPlan, "[[20u]]");
         }
         // Malformed bindings and unbound logical names are errors, never silent reads of another table.
         for (const TString& bad : {TString("PRAGMA ydb.TableBindings = '[1]';\nSELECT 1"),

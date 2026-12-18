@@ -15,6 +15,7 @@
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/public/api/protos/ydb_export.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
@@ -184,6 +185,9 @@ TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& export
 
         size_t expectedCount = 0;
         const auto* planned = itemsByTable.FindPtr(itemIdx);
+        const auto* mapping = itemIdx < exportInfo.ExportMetadata.SchemaMappingSize()
+            ? &exportInfo.ExportMetadata.GetSchemaMapping(itemIdx)
+            : nullptr;
         for (const auto& index : table.GetTableIndexes()) {
             if (TTableIndexInfo::IsLocalIndex(index.GetType()) || NBackup::RequiresIndexRebuild(index.GetType())) {
                 continue;
@@ -196,6 +200,13 @@ TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& export
                 if (!planned || !planned->contains(prefix) || !implCopy.IsResolved() || implCopy.IsDeleted()) {
                     return TStringBuilder() << "Materialized indexes changed before copying " << item.SourcePathName
                         << ": missing export item or copy for " << prefix;
+                }
+                if (mapping && mapping->HasIndexExportPrefixes()
+                    && !AnyOf(mapping->GetIndexExportPrefixes().GetIndexes(), [&](const auto& entry) {
+                        return entry.GetImplTablePrefix() == prefix && !entry.GetExportPrefix().empty();
+                    })) {
+                    return TStringBuilder() << "Materialized indexes changed before copying " << item.SourcePathName
+                        << ": missing export prefix for " << prefix;
                 }
             }
         }
@@ -473,9 +484,13 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
     error.clear();
     const bool allowMissingSource = exportInfo.Kind == TExportInfo::EKind::YT;
     const auto* snapshot = FindTableSchemeSnapshot(ss, exportItemPath);
-    const bool validateCopyLayout = !allowMissingSource && (!snapshot || !snapshot->HasTable());
+    const bool validateCopyLayout = !allowMissingSource;
+    const bool hasCapturedSnapshot = snapshot && snapshot->HasTable();
+    const char* layoutError = hasCapturedSnapshot
+        ? "Table scheme snapshot does not match the copied table layout"
+        : "Live source scheme does not match the copied table layout";
     NKikimrSchemeOp::TBackupTask legacySnapshot;
-    if (!snapshot || !snapshot->HasTable()) {
+    if (!hasCapturedSnapshot) {
         // Preserve recovery of exports whose copies predate scheme snapshots.
         if (allowMissingSource && (!sourcePath.IsResolved() || sourcePath.IsDeleted())) {
             return true;
@@ -518,7 +533,7 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
         }
         const auto& copiedTable = copiedPath.GetTable();
         if (validateCopyLayout && !HasSameTableLayout(description.GetTable(), copiedTable)) {
-            error = "Live source scheme does not match the copied table layout";
+            error = layoutError;
             return false;
         }
         auto& table = *description.MutableTable();
@@ -536,7 +551,7 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
         const auto& copiedTable = copiedPath.GetColumnTableDescription();
         const auto& sourceSchema = description.GetColumnTableDescription().GetSchema();
         if (!copiedTable.HasSchema() || !HasSameTableLayout(sourceSchema, copiedTable.GetSchema())) {
-            error = "Live source scheme does not match the copied table layout";
+            error = layoutError;
             return false;
         }
     }

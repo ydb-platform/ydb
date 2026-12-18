@@ -11,6 +11,7 @@
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/lib/value/value.h>
+#include <yql/essentials/ast/yql_ast_escaping.h>
 
 #include <google/protobuf/text_format.h>
 
@@ -18,8 +19,8 @@
 
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
+#include <util/stream/str.h>
 #include <util/string/builder.h>
-#include <util/string/escape.h>
 #include <util/string/printf.h>
 
 using namespace NSchemeShardUT_Private;
@@ -315,16 +316,18 @@ struct TExportEnv {
 };
 
 void UpdateTableSchemeSnapshot(TExportEnv& test, ui64 pathId, const TString& field, const TString& value) {
+    TStringStream escaped;
+    NYql::EscapeArbitraryAtom(value, '"', &escaped);
     LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
         (
             (let key '(
                 '('OwnerPathId (Uint64 '%lu))
                 '('LocalPathId (Uint64 '%lu))
             ))
-            (let value '('%s (String '"%s")))
+            (let value '('%s (String '%s)))
             (return (AsList (UpdateRow 'TableSchemeSnapshots key '(value))))
         )
-    )", TTestTxConfig::SchemeShard, pathId, field.c_str(), EscapeC(value).c_str()));
+    )", TTestTxConfig::SchemeShard, pathId, field.c_str(), escaped.Str().c_str()));
 }
 
 void CorruptTableSchemeSnapshot(TExportEnv& test, ui64 pathId, bool topics = false) {
@@ -615,6 +618,53 @@ void SchemeMatchesDataSnapshot(bool isFs, bool reboot, bool isColumn, bool dropS
     test.Forget(exportId);
     test.Reboot();
     UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+}
+
+void IncompleteTableSchemeSnapshotCancelsExport(bool isFs, bool isColumn) {
+    TExportEnv test(isFs);
+    test.CreateTable(isColumn);
+
+    TDelayedCopy copy(test);
+    const ui64 exportId = test.Export();
+    copy.WaitForCopy();
+    UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
+    const auto pathId = DescribePrivatePath(test.Runtime, test.ExportPath(exportId)).GetPathId();
+
+    const auto result = LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
+        (
+            (let range '(
+                '('OwnerPathId (Uint64 '%lu) (Uint64 '%lu))
+                '('LocalPathId (Uint64 '%lu) (Uint64 '%lu))
+            ))
+            (return (AsList (SetResult 'Result (SelectRange 'TableSchemeSnapshots range '('TableDescription) '()))))
+        )
+    )", TTestTxConfig::SchemeShard, TTestTxConfig::SchemeShard, pathId, pathId));
+    const auto rows = NClient::TValue::Create(result)[0]["List"];
+    UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1);
+    NKikimrSchemeOp::TPathDescription snapshot;
+    UNIT_ASSERT(snapshot.ParseFromString(static_cast<TString>(rows[0]["TableDescription"])));
+    auto removeValueColumn = [](auto& schema) {
+        UNIT_ASSERT_VALUES_EQUAL(schema.ColumnsSize(), 2);
+        const int valueIdx = schema.GetColumns(0).GetName() == "value" ? 0 : 1;
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(valueIdx).GetName(), "value");
+        schema.MutableColumns()->DeleteSubrange(valueIdx, 1);
+    };
+    if (isColumn) {
+        removeValueColumn(*snapshot.MutableColumnTableDescription()->MutableSchema());
+    } else {
+        removeValueColumn(*snapshot.MutableTable());
+    }
+    UpdateTableSchemeSnapshot(test, pathId, "TableDescription", snapshot.SerializeAsString());
+
+    copy.Resume(true);
+    test.Env.TestWaitNotification(test.Runtime, exportId);
+    const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+    UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+    UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Table scheme snapshot does not match the copied table layout");
+    UNIT_ASSERT(!test.HasFile("scheme.pb"));
+    UNIT_ASSERT(!test.HasFile("data_00.csv"));
+    UNIT_ASSERT(!test.HasExportCompletionMarker());
+    test.Forget(exportId);
 }
 
 enum class ESchemeShardVersionSwitch {
@@ -946,6 +996,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
 
         test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(IncompleteRowTableSchemeSnapshotCancelsExport, IsFs) {
+        IncompleteTableSchemeSnapshotCancelsExport(IsFs, false);
+    }
+
+    Y_UNIT_TEST(IncompleteColumnTableSchemeSnapshotCancelsExport) {
+        IncompleteTableSchemeSnapshotCancelsExport(false, true);
     }
 
     Y_UNIT_TEST_QUAD(CorruptTableSchemeSnapshotCancelsOnlyItsExport, IsFs, CorruptTopics) {
@@ -1387,6 +1445,67 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Materialized indexes changed before copying");
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(RecreatedEncryptedMaterializedIndexWithoutPrefixCancelsExport, IsFs) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        test.Runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+        test.Runtime.GetAppData().FeatureFlags.SetEnableExportFiltering(true);
+        TestCreateIndexedTable(test.Runtime, ++test.TxId, "/MyRoot", Sprintf(R"(
+            TableDescription { %s }
+            IndexDescription { Name: "index1" KeyColumnNames: ["value"] }
+            IndexDescription { Name: "index2" KeyColumnNames: ["value"] }
+        )", TExportEnv::RowTableDescription().c_str()));
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> mkdir(test.Runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1 && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMkDir;
+        });
+        TDelayedCopy copy(test);
+        ui32 backupProposals = 0;
+        auto observer = test.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 1 && record.GetTransaction(0).HasBackup()) {
+                ++backupProposals;
+            }
+        });
+        const ui64 exportId = test.Export(TStringBuilder() << (IsFs ? "" : R"(destination_prefix: "export")") << R"(
+            include_index_data: true
+            encryption_settings {
+                encryption_algorithm: "AES-128-GCM"
+                symmetric_key { key: "0123456789012345" }
+            }
+        )");
+        test.Runtime.WaitFor("export directory proposal", [&] { return !mkdir.empty(); });
+
+        // The export has planned both index items, but metadata generation will see only index1.
+        TestDropTableIndex(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            TableName: "Table"
+            IndexName: "index2"
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        mkdir.Stop().Unblock();
+        test.Runtime.WaitFor("consistent copy proposal", [&] { return !copy.Proposal.empty(); });
+
+        Ydb::Table::TableIndex index;
+        index.set_name("index2");
+        index.mutable_global_index();
+        index.add_index_columns("value");
+        TestBuildIndex(test.Runtime, ++test.TxId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", index);
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(test.Runtime, TTestTxConfig::SchemeShard, "/MyRoot", test.TxId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+
+        copy.WaitForCopy();
+        copy.Resume(false);
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "missing export prefix for index2/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL(backupProposals, 0);
+        UNIT_ASSERT(!test.HasExportCompletionMarker());
         test.Forget(exportId);
     }
 

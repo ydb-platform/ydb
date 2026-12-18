@@ -27,7 +27,7 @@
 #include "schemeshard_types.h"
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
-#include "tx_completion_log.h"
+#include "tx_completion/service.h"
 
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/hive.h>
@@ -375,27 +375,8 @@ public:
     struct TTxDatabaseFreeze;
     struct TTxDatabaseFreezeDone;
 
-    struct TTxCompletionSubscriber {
-        TActorId ActorId;
-        TActorId PipeServerId;
-        ui64 Cookie = 0;
-        TTxCompletionLog::TSubscriptionFilter Filter;
-    };
-    TTxCompletionLog TxCompletionLog;
-    std::optional<TTxCompletionSubscriber> TxCompletionSubscriber;
-    void StageTxCompletion(
-        NIceDb::TNiceDb& db,
-        TTxId txId,
-        ui32 partId,
-        const TOperation& operation,
-        const TActorContext& ctx,
-        TVector<TTxCompletionRecord>& stagedCompletions);
-    void NotifyTxCompletionSubscriber(
-        const TVector<TTxCompletionRecord>& completions,
-        const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvSubscribeTxCompletions::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvAckTxCompletions::TPtr& ev, const TActorContext& ctx);
-    struct TTxAckTxCompletions;
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.
@@ -2408,6 +2389,8 @@ public:
     void SetShardsQuota(ui64 value) override;
 
     NLogin::TLoginProvider LoginProvider;
+    friend class TTxCompletionService;
+    TTxCompletionService TxCompletions;
 
     THolder<TRootShredManager> RootShredManager = nullptr;
     THolder<TTenantShredManager> TenantShredManager = nullptr;

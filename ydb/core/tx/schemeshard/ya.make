@@ -346,13 +346,6 @@ SRCS(
     schemeshard_subop_types.h
     schemeshard_svp_migration.cpp
     schemeshard_svp_migration.h
-    schemeshard_tx_completion_log.cpp
-    tx_completion_log.cpp
-    tx_completion_log.h
-    tx_completion_log_proto.cpp
-    tx_completion_log_proto.h
-    tx_completion_log_repository.cpp
-    tx_completion_log_repository.h
     schemeshard_system_names.cpp
     schemeshard_system_names.h
     schemeshard_sysviews_update.cpp
@@ -363,6 +356,12 @@ SRCS(
     schemeshard_user_attr_limits.h
     schemeshard_validate_ttl.cpp
     schemeshard_xxport__helpers.cpp
+    tx_completion/outbox.cpp
+    tx_completion/outbox.h
+    tx_completion/repository.cpp
+    tx_completion/repository.h
+    tx_completion/service.cpp
+    tx_completion/service.h
     user_attributes.cpp
 )
 

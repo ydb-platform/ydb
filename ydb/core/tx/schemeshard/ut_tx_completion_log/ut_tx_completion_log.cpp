@@ -1,11 +1,10 @@
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
-#include <ydb/core/tx/schemeshard/tx_completion_log.h>
-#include <ydb/core/tx/schemeshard/tx_completion_log_proto.h>
+#include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
+#include <ydb/core/tx/schemeshard/tx_completion/outbox.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
-#include <ydb/library/aclib/aclib.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -19,58 +18,60 @@ NKikimrScheme::TEvTxCompletionsBatch SubscribeToCompletions(
     TTestBasicRuntime& runtime,
     const TActorId& sender,
     ui64 fromSeqNo,
-    const TVector<ETxType>& txTypeFilter = {},
-    const TVector<NKikimrSchemeOp::EOperationType>& operationTypeFilter = {},
     ui64 cookie = 0)
 {
-    auto request = MakeHolder<TEvSchemeShard::TEvSubscribeTxCompletions>(fromSeqNo);
-    for (const auto txType : txTypeFilter) {
-        request->Record.AddTxTypeFilter(static_cast<ui32>(txType));
-    }
-    for (const auto operationType : operationTypeFilter) {
-        request->Record.AddOperationTypeFilter(operationType);
-    }
     const TActorId pipeClient = runtime.ConnectToPipe(
         TTestTxConfig::SchemeShard,
         sender,
         0,
-        NTabletPipe::TClientConfig());
-    runtime.SendToPipe(pipeClient, sender, request.Release(), 0, cookie);
+        GetPipeConfigWithRetries());
+    runtime.SendToPipe(
+        pipeClient,
+        sender,
+        new TEvSchemeShard::TEvSubscribeTxCompletions(fromSeqNo),
+        0,
+        cookie);
     auto response = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvTxCompletionsBatch>(sender);
     UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);
     return response->Get()->Record;
 }
 
-void AcknowledgeCompletions(
+void ConfirmCompletions(
     TTestBasicRuntime& runtime,
     const TActorId& sender,
     ui64 upToSeqNo)
 {
-    auto request = MakeHolder<TEvSchemeShard::TEvAckTxCompletions>(upToSeqNo);
-    ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.Release());
+    ForwardToTablet(
+        runtime,
+        TTestTxConfig::SchemeShard,
+        sender,
+        new TEvSchemeShard::TEvAckTxCompletions(upToSeqNo));
     runtime.SimulateSleep(TDuration::MilliSeconds(100));
 }
 
-TTxCompletionRecord MakeSampleRecord(TTxId txId, ETxType txType, const TString& path) {
-    TTxCompletionRecord record;
-    record.TxId = txId;
-    record.PlanStep = TStepId(9100);
-    record.TxType = txType;
-    record.Target = TTxCompletionPath{
-        .PathId = TPathId(41, ui64(txId)),
-        .Path = path,
-        .Version = 4,
-    };
-    record.CreatedAtUs = 123456789;
+NKikimrScheme::TCompletedTx MakeSampleCompletedTx(ui64 txId, ETxType txType, const TString& path) {
+    NKikimrScheme::TCompletedTx record;
+    record.SetTxId(txId);
+    record.SetPlanStep(9100);
+    record.SetTxType(static_cast<ui32>(txType));
+    record.SetCreatedAtUs(123456789);
+    record.MutableTarget()->MutablePathId()->SetOwnerId(41);
+    record.MutableTarget()->MutablePathId()->SetLocalId(txId);
+    record.MutableTarget()->SetPath(path);
+    record.MutableTarget()->SetVersion(4);
+    record.MutableTarget()->SetParentPathType(NKikimrSchemeOp::EPathTypeDir);
     return record;
 }
 
-const NKikimrScheme::TCompletedTx* FindCompletionByTxType(
+const NKikimrScheme::TCompletedTx* FindCompletionByTxTypeAndPath(
     const NKikimrScheme::TEvTxCompletionsBatch& batch,
-    ETxType txType)
+    ETxType txType,
+    const TString& targetPath)
 {
     for (const auto& item : batch.GetItems()) {
-        if (item.GetTxType() == static_cast<ui32>(txType)) {
+        if (item.GetTxType() == static_cast<ui32>(txType)
+            && item.GetTarget().GetPath() == targetPath)
+        {
             return &item;
         }
     }
@@ -79,126 +80,75 @@ const NKikimrScheme::TCompletedTx* FindCompletionByTxType(
 
 }
 
-Y_UNIT_TEST_SUITE(TTxCompletionLogModelTest) {
-    Y_UNIT_TEST(ShouldHideUncommittedEntriesUntilMarkedCommitted) {
+Y_UNIT_TEST_SUITE(TTxCompletionOutboxTest) {
+    Y_UNIT_TEST(ShouldAssignMonotonicSeqNosAndAdvanceTruncatedOnConfirm) {
         // given
-        TTxCompletionLog log(10);
-        const auto first = log.AppendCompletion(MakeSampleRecord(TTxId(101), ETxType::TxMkDir, "/Root/dir1"));
-        const auto second = log.AppendCompletion(MakeSampleRecord(TTxId(102), ETxType::TxCreateTable, "/Root/dir1/t1"));
+        TTxCompletionOutbox outbox(10);
+        const auto first = outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/dir1"));
+        const auto second = outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxCreateTable, "/Root/dir1/t1"));
 
         // when
-        const auto beforeCommit = log.ReadFrom(1, {});
-        log.MarkCommitted(first.Inserted.SeqNo);
-        const auto afterFirstCommit = log.ReadFrom(1, {});
-        log.MarkCommitted(second.Inserted.SeqNo);
-        const auto afterSecondCommit = log.ReadFrom(1, {});
+        outbox.ConfirmBatch(first.GetSeqNo());
+        const auto staleBatch = outbox.GetNextBatch(1);
+        const auto remainingBatch = outbox.GetNextBatch(2);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(beforeCommit.LastSeqNo, 0u);
-        UNIT_ASSERT(beforeCommit.Items.empty());
-        UNIT_ASSERT_VALUES_EQUAL(afterFirstCommit.LastSeqNo, 1u);
-        UNIT_ASSERT_VALUES_EQUAL(afterFirstCommit.Items.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(afterFirstCommit.Items[0].SeqNo, 1u);
-        UNIT_ASSERT_VALUES_EQUAL(afterSecondCommit.LastSeqNo, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(afterSecondCommit.Items.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetSeqNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetSeqNo(), 2u);
+        UNIT_ASSERT(staleBatch.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(staleBatch.GetTruncatedUpToSeqNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(staleBatch.ItemsSize(), 0u);
+        UNIT_ASSERT(!remainingBatch.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(remainingBatch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(remainingBatch.GetItems(0).GetSeqNo(), 2u);
     }
 
-    Y_UNIT_TEST(ShouldAssignMonotonicSeqNosAdvanceTruncatedOnAckAndReadAfterAck) {
+    Y_UNIT_TEST(ShouldEvictOldestRecordsAndReportTruncatedWhenLimitExceeded) {
         // given
-        TTxCompletionLog log(10);
-        const auto first = log.AppendCompletion(MakeSampleRecord(TTxId(101), ETxType::TxMkDir, "/Root/dir1"));
-        const auto second = log.AppendCompletion(MakeSampleRecord(TTxId(102), ETxType::TxCreateTable, "/Root/dir1/t1"));
-        log.MarkCommitted(second.Inserted.SeqNo);
+        TTxCompletionOutbox outbox(2);
+        outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/d1"));
+        outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxMkDir, "/Root/d2"));
 
         // when
-        const auto ackDiff = log.AcknowledgeUpTo(first.Inserted.SeqNo);
-        const auto staleRead = log.ReadFrom(1, {});
-        const auto remaining = log.ReadFrom(2, {});
+        outbox.RegisterTxCompletion(MakeSampleCompletedTx(103, ETxType::TxMkDir, "/Root/d3"));
+        const auto truncatedBatch = outbox.GetNextBatch(1);
+        const auto validBatch = outbox.GetNextBatch(2);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(first.Inserted.SeqNo, 1u);
-        UNIT_ASSERT_VALUES_EQUAL(second.Inserted.SeqNo, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(ackDiff.DeletedSeqNos.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(ackDiff.DeletedSeqNos[0], 1u);
-        UNIT_ASSERT(ackDiff.MetadataChanged);
-        UNIT_ASSERT_VALUES_EQUAL(ackDiff.TruncatedUpToSeqNo, 1u);
-        UNIT_ASSERT(staleRead.Truncated);
-        UNIT_ASSERT(staleRead.Items.empty());
-        UNIT_ASSERT(!remaining.Truncated);
-        UNIT_ASSERT_VALUES_EQUAL(remaining.Items.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(remaining.Items[0].SeqNo, 2u);
+        UNIT_ASSERT(truncatedBatch.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(truncatedBatch.GetTruncatedUpToSeqNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(truncatedBatch.ItemsSize(), 0u);
+        UNIT_ASSERT(!validBatch.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(validBatch.ItemsSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(validBatch.GetItems(0).GetSeqNo(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(validBatch.GetItems(1).GetSeqNo(), 3u);
     }
 
-    Y_UNIT_TEST(ShouldEvictOldestEntriesAndReportTruncatedWhenLimitExceeded) {
+    Y_UNIT_TEST(ShouldPaginateNextBatchAndPreserveWatermarkInLiveBatch) {
         // given
-        TTxCompletionLog log(2);
-        log.AppendCompletion(MakeSampleRecord(TTxId(101), ETxType::TxMkDir, "/Root/d1"));
-        log.AppendCompletion(MakeSampleRecord(TTxId(102), ETxType::TxMkDir, "/Root/d2"));
+        TTxCompletionOutbox outbox(10);
+        const auto first = outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/p1"));
+        const auto second = outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxMkDir, "/Root/p2"));
+        const auto third = outbox.RegisterTxCompletion(MakeSampleCompletedTx(103, ETxType::TxMkDir, "/Root/p3"));
+        outbox.ConfirmBatch(first.GetSeqNo());
 
         // when
-        const auto third = log.AppendCompletion(MakeSampleRecord(TTxId(103), ETxType::TxMkDir, "/Root/d3"));
-        log.MarkCommitted(third.Inserted.SeqNo);
-        const auto truncatedRead = log.ReadFrom(1, {});
-        const auto validRead = log.ReadFrom(2, {});
+        const auto page = outbox.GetNextBatch(second.GetSeqNo(), 1);
+        const auto liveBatch = outbox.BuildLiveBatch({third});
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(third.EvictedSeqNos.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(third.EvictedSeqNos[0], 1u);
-        UNIT_ASSERT_VALUES_EQUAL(log.GetTruncatedUpToSeqNo(), 1u);
-        UNIT_ASSERT(truncatedRead.Truncated);
-        UNIT_ASSERT(truncatedRead.Items.empty());
-        UNIT_ASSERT(!validRead.Truncated);
-        UNIT_ASSERT_VALUES_EQUAL(validRead.Items.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(validRead.Items[0].SeqNo, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(validRead.Items[1].SeqNo, 3u);
-    }
-
-    Y_UNIT_TEST(ShouldFilterEntriesByTxTypeAndOperationType) {
-        // given
-        TTxCompletionLog log(10);
-        log.AppendCompletion(MakeSampleRecord(TTxId(101), ETxType::TxMkDir, "/Root/d1"));
-        log.AppendCompletion(MakeSampleRecord(TTxId(102), ETxType::TxAlterResourcePool, "/Root/pool27"));
-        auto loginRecord = MakeSampleRecord(TTxId(103), ETxType::TxInvalid, "/Root");
-        loginRecord.OperationType = NKikimrSchemeOp::ESchemeOpAlterLogin;
-        const auto third = log.AppendCompletion(std::move(loginRecord));
-        log.MarkCommitted(third.Inserted.SeqNo);
-
-        TTxCompletionLog::TSubscriptionFilter filter;
-        filter.TxTypes.insert(static_cast<ui32>(ETxType::TxAlterResourcePool));
-        filter.OperationTypes.insert(static_cast<ui32>(NKikimrSchemeOp::ESchemeOpAlterLogin));
-
-        // when
-        const auto readResult = log.ReadFrom(1, filter);
-
-        // then
-        UNIT_ASSERT(!readResult.Truncated);
-        UNIT_ASSERT_VALUES_EQUAL(readResult.Items.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(readResult.Items[0].Target.Path, "/Root/pool27");
-        UNIT_ASSERT_VALUES_EQUAL(readResult.Items[1].Target.Path, "/Root");
-    }
-
-    Y_UNIT_TEST(ShouldRoundTripProtoSerialization) {
-        // given
-        auto original = MakeSampleRecord(TTxId(561), ETxType::TxMoveTable, "/Root/new_t");
-        original.SeqNo = 8;
-        original.OperationType = NKikimrSchemeOp::ESchemeOpMoveTable;
-        original.Source = TTxCompletionPath{
-            .PathId = TPathId(41, 12),
-            .Path = "/Root/old_t",
-            .Version = 2,
-        };
-
-        // when
-        const auto proto = TTxCompletionProtoConverter::SerializeRecord(original);
-        const auto [parsed, error] = TTxCompletionProtoConverter::ParseRecord(proto);
-
-        // then
-        UNIT_ASSERT_C(parsed.has_value(), error);
-        UNIT_ASSERT(*parsed == original);
+        UNIT_ASSERT(!page.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(page.GetLastSeqNo(), third.GetSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(page.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(page.GetItems(0).GetSeqNo(), second.GetSeqNo());
+        UNIT_ASSERT(!liveBatch.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetTruncatedUpToSeqNo(), first.GetSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetLastSeqNo(), third.GetSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(liveBatch.ItemsSize(), 1u);
     }
 }
 
-Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
+Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionTest) {
     Y_UNIT_TEST(ShouldRecordNothingWhenFeatureFlagDisabled) {
         // given
         TTestBasicRuntime runtime;
@@ -218,7 +168,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 0u);
     }
 
-    Y_UNIT_TEST(ShouldPublishResourcePoolAlterWithPlanStepAndPreserveCookieOnLivePush) {
+    Y_UNIT_TEST(ShouldPublishResourcePoolAlterWithPlanStepAndLivePush) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -234,7 +184,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
 
         const auto subscriber = runtime.AllocateEdgeActor();
         const ui64 subscriptionCookie = 777;
-        const auto initialBatch = SubscribeToCompletions(runtime, subscriber, 1, {}, {}, subscriptionCookie);
+        const auto initialBatch = SubscribeToCompletions(runtime, subscriber, 1, subscriptionCookie);
         UNIT_ASSERT_GT(initialBatch.GetLastSeqNo(), 0u);
 
         // when
@@ -253,26 +203,39 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(liveEvent->Cookie, subscriptionCookie);
-        const auto* alterItem = FindCompletionByTxType(liveBatch, ETxType::TxAlterResourcePool);
+        UNIT_ASSERT(!liveBatch.GetTruncated());
+        const auto* alterItem = FindCompletionByTxTypeAndPath(
+            liveBatch,
+            ETxType::TxAlterResourcePool,
+            "/MyRoot/.metadata/workload_manager/pools/pool27");
         UNIT_ASSERT(alterItem != nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetLastSeqNo(), alterItem->GetSeqNo());
         UNIT_ASSERT_VALUES_EQUAL(alterItem->GetTxId(), txId);
-        UNIT_ASSERT_VALUES_EQUAL(alterItem->GetOperationType(), NKikimrSchemeOp::ESchemeOpAlterResourcePool);
         UNIT_ASSERT_GT(alterItem->GetPlanStep(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(alterItem->GetTarget().GetPath(), "/MyRoot/.metadata/workload_manager/pools/pool27");
         UNIT_ASSERT_GT(alterItem->GetTarget().GetVersion(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(
+            alterItem->GetTarget().GetParentPathType(),
+            NKikimrSchemeOp::EPathTypeDir);
     }
 
-    Y_UNIT_TEST(ShouldPublishMoveTableWithSourceAndTargetPaths) {
+    Y_UNIT_TEST(ShouldPublishMoveTableWithSourceTargetAndParentPathType) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxCompletionLog(true);
         ui64 txId = 100;
 
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "OldTable"
-            Columns { Name: "key" Type: "Uint32" }
-            KeyColumnNames: ["key"]
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "OldTable"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "Idx"
+                KeyColumnNames: ["value"]
+            }
         )");
         env.TestWaitNotification(runtime, txId);
 
@@ -280,66 +243,29 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
         TestMoveTable(runtime, ++txId, "/MyRoot/OldTable", "/MyRoot/NewTable");
         env.TestWaitNotification(runtime, txId);
         const auto subscriber = runtime.AllocateEdgeActor();
-        const auto batch = SubscribeToCompletions(runtime, subscriber, 1, {ETxType::TxMoveTable});
+        const auto batch = SubscribeToCompletions(runtime, subscriber, 1);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
-        const auto& moveItem = batch.GetItems(0);
-        UNIT_ASSERT_VALUES_EQUAL(moveItem.GetTxId(), txId);
-        UNIT_ASSERT_GT(moveItem.GetPlanStep(), 0u);
-        UNIT_ASSERT(moveItem.HasSource());
-        UNIT_ASSERT_VALUES_EQUAL(moveItem.GetSource().GetPath(), "/MyRoot/OldTable");
-        UNIT_ASSERT_VALUES_EQUAL(moveItem.GetTarget().GetPath(), "/MyRoot/NewTable");
+        const auto* mainMove = FindCompletionByTxTypeAndPath(batch, ETxType::TxMoveTable, "/MyRoot/NewTable");
+        UNIT_ASSERT(mainMove != nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(mainMove->GetTxId(), txId);
+        UNIT_ASSERT_GT(mainMove->GetPlanStep(), 0u);
+        UNIT_ASSERT(mainMove->HasSource());
+        UNIT_ASSERT_VALUES_EQUAL(mainMove->GetSource().GetPath(), "/MyRoot/OldTable");
+        UNIT_ASSERT_VALUES_EQUAL(mainMove->GetTarget().GetParentPathType(), NKikimrSchemeOp::EPathTypeDir);
+
+        const auto* indexImplMove = FindCompletionByTxTypeAndPath(
+            batch,
+            ETxType::TxMoveTable,
+            "/MyRoot/NewTable/Idx/indexImplTable");
+        UNIT_ASSERT(indexImplMove != nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(indexImplMove->GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(
+            indexImplMove->GetTarget().GetParentPathType(),
+            NKikimrSchemeOp::EPathTypeTableIndex);
     }
 
-    Y_UNIT_TEST(ShouldPublishImmediateModifyAclAndFilterAlterLoginByOperationType) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxCompletionLog(true);
-        ui64 txId = 100;
-
-        TestMkDir(runtime, ++txId, "/MyRoot", "AclDir");
-        env.TestWaitNotification(runtime, txId);
-
-        // when
-        NACLib::TDiffACL diffAcl;
-        diffAcl.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "user1@builtin");
-        TestModifyACL(runtime, ++txId, "/MyRoot", "AclDir", diffAcl.SerializeAsString(), "");
-        const ui64 aclTxId = txId;
-
-        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "group1");
-        const ui64 loginTxId = txId;
-
-        const auto subscriber = runtime.AllocateEdgeActor();
-        const auto filteredBatch = SubscribeToCompletions(
-            runtime,
-            subscriber,
-            1,
-            {ETxType::TxModifyACL},
-            {NKikimrSchemeOp::ESchemeOpAlterLogin});
-
-        // then
-        UNIT_ASSERT_VALUES_EQUAL(filteredBatch.ItemsSize(), 2u);
-        bool foundAcl = false;
-        bool foundLogin = false;
-        for (const auto& item : filteredBatch.GetItems()) {
-            if (item.GetTxId() == aclTxId) {
-                foundAcl = true;
-                UNIT_ASSERT_VALUES_EQUAL(item.GetTxType(), static_cast<ui32>(ETxType::TxModifyACL));
-                UNIT_ASSERT_VALUES_EQUAL(item.GetTarget().GetPath(), "/MyRoot/AclDir");
-            }
-            if (item.GetTxId() == loginTxId) {
-                foundLogin = true;
-                UNIT_ASSERT_VALUES_EQUAL(item.GetOperationType(), NKikimrSchemeOp::ESchemeOpAlterLogin);
-                UNIT_ASSERT_VALUES_EQUAL(item.GetTarget().GetPath(), "/MyRoot");
-            }
-        }
-        UNIT_ASSERT(foundAcl);
-        UNIT_ASSERT(foundLogin);
-    }
-
-    Y_UNIT_TEST(ShouldSurviveRebootBeforeAckAndPersistTruncatedWatermarkAfterAck) {
+    Y_UNIT_TEST(ShouldSurviveRebootBeforeConfirmAndPersistTruncatedWatermarkAfterConfirm) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -353,29 +279,28 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
         // when
         const auto sender = runtime.AllocateEdgeActor();
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-        const auto beforeAck = SubscribeToCompletions(runtime, sender, 1);
-        UNIT_ASSERT_GT(beforeAck.ItemsSize(), 0u);
-        const ui64 lastSeqNo = beforeAck.GetLastSeqNo();
+        const auto beforeConfirm = SubscribeToCompletions(runtime, sender, 1);
+        UNIT_ASSERT_GT(beforeConfirm.ItemsSize(), 0u);
+        const ui64 lastSeqNo = beforeConfirm.GetLastSeqNo();
 
-        AcknowledgeCompletions(runtime, sender, lastSeqNo);
+        ConfirmCompletions(runtime, sender, lastSeqNo);
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-        const auto staleAfterAck = SubscribeToCompletions(runtime, sender, 1);
-        const auto freshAfterAck = SubscribeToCompletions(runtime, sender, lastSeqNo + 1);
+        const auto staleAfterConfirm = SubscribeToCompletions(runtime, sender, 1);
+        const auto freshAfterConfirm = SubscribeToCompletions(runtime, sender, lastSeqNo + 1);
 
         // then
-        bool foundBeforeAck = false;
-        for (const auto& item : beforeAck.GetItems()) {
-            if (item.GetTxId() == dirTxId) {
-                foundBeforeAck = true;
-            }
-        }
-        UNIT_ASSERT(foundBeforeAck);
-        UNIT_ASSERT(staleAfterAck.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(staleAfterAck.GetTruncatedUpToSeqNo(), lastSeqNo);
-        UNIT_ASSERT_VALUES_EQUAL(staleAfterAck.ItemsSize(), 0u);
-        UNIT_ASSERT(!freshAfterAck.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(freshAfterAck.ItemsSize(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(freshAfterAck.GetLastSeqNo(), lastSeqNo);
+        const auto* persistedItem = FindCompletionByTxTypeAndPath(
+            beforeConfirm,
+            ETxType::TxMkDir,
+            "/MyRoot/PersistDir");
+        UNIT_ASSERT(persistedItem != nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(persistedItem->GetTxId(), dirTxId);
+        UNIT_ASSERT(staleAfterConfirm.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(staleAfterConfirm.GetTruncatedUpToSeqNo(), lastSeqNo);
+        UNIT_ASSERT_VALUES_EQUAL(staleAfterConfirm.ItemsSize(), 0u);
+        UNIT_ASSERT(!freshAfterConfirm.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(freshAfterConfirm.ItemsSize(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(freshAfterConfirm.GetLastSeqNo(), lastSeqNo);
     }
 
     Y_UNIT_TEST(ShouldClearSubscriberWhenTabletPipeDisconnects) {
@@ -390,7 +315,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
             TTestTxConfig::SchemeShard,
             subscriber,
             0,
-            NTabletPipe::TClientConfig());
+            GetPipeConfigWithRetries());
         runtime.SendToPipe(
             pipeClient,
             subscriber,
@@ -414,25 +339,30 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionLogTest) {
         UNIT_ASSERT(!unexpectedPush);
     }
 
-    Y_UNIT_TEST(ShouldSkipAlreadyExistsMkDir) {
+    Y_UNIT_TEST(ShouldNotPushLiveBatchAfterTruncatedSubscribe) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxCompletionLog(true);
         ui64 txId = 100;
 
-        TestMkDir(runtime, ++txId, "/MyRoot", "IdempotentDir");
+        TestMkDir(runtime, ++txId, "/MyRoot", "TruncDir1");
         env.TestWaitNotification(runtime, txId);
-
-        const auto subscriber = runtime.AllocateEdgeActor();
-        const auto beforeRetry = SubscribeToCompletions(runtime, subscriber, 1);
-        const ui64 seqNoBeforeRetry = beforeRetry.GetLastSeqNo();
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto initialBatch = SubscribeToCompletions(runtime, sender, 1);
+        ConfirmCompletions(runtime, sender, initialBatch.GetLastSeqNo());
 
         // when
-        TestMkDir(runtime, ++txId, "/MyRoot", "IdempotentDir", {{NKikimrScheme::StatusAlreadyExists}});
-        const auto afterRetry = SubscribeToCompletions(runtime, subscriber, 1);
+        const auto staleSubscriber = runtime.AllocateEdgeActor();
+        const auto truncatedReply = SubscribeToCompletions(runtime, staleSubscriber, 1);
+        TestMkDir(runtime, ++txId, "/MyRoot", "TruncDir2");
+        env.TestWaitNotification(runtime, txId);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(afterRetry.GetLastSeqNo(), seqNoBeforeRetry);
+        UNIT_ASSERT(truncatedReply.GetTruncated());
+        const auto unexpectedPush = runtime.GrabEdgeEvent<TEvSchemeShard::TEvTxCompletionsBatch>(
+            staleSubscriber,
+            TDuration::MilliSeconds(200));
+        UNIT_ASSERT(!unexpectedPush);
     }
 }

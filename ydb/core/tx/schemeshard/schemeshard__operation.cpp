@@ -162,7 +162,6 @@ bool TSchemeShard::ProcessOperationParts(
         } else if (response->IsConditionalAccepted()) {
             //happens on retries, we answer like AlreadyExist or StatusSuccess with error message and do nothing in operation
             operation->AddPart(part); //at ApplyOnExecute parts is erased
-            operation->ConditionalAcceptedParts.insert(part->GetId().GetSubTxId());
             context.OnComplete.DoneOperation(part->GetId()); //mark it here by self for sure
         } else if (response->IsAccepted()) {
             operation->AddPart(part);

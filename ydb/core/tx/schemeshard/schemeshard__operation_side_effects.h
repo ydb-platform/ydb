@@ -4,7 +4,8 @@
 #include "schemeshard_types.h"
 
 #include "schemeshard__pipe_messages.h"
-#include "tx_completion_log.h"
+
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 
 #include <ydb/core/tablet/pipe_tracker.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
@@ -79,7 +80,7 @@ private:
     // Fields: <FullBackupId, DstPathId, Success>
     using TFullBackupItemDoneRec = std::tuple<ui64, TPathId, bool>;
     TVector<TFullBackupItemDoneRec> PendingFullBackupItemDone;
-    TVector<TTxCompletionRecord> PendingTxCompletions;
+    TVector<NKikimrScheme::TCompletedTx> PendingTxCompletions;
 
 public:
     using TPtr = TIntrusivePtr<TSideEffects>;
@@ -199,7 +200,7 @@ private:
     void DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx);
 
     void DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContext& ctx);
-    void DoNotifyTxCompletionSubscriber(TSchemeShard* ss, const TActorContext& ctx);
+    void DoPushTxCompletions(TSchemeShard* ss, const TActorContext& ctx);
 };
 
 }

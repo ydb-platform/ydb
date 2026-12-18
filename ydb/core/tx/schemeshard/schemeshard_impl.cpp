@@ -813,8 +813,7 @@ void TSchemeShard::Clear() {
 
     ShardsWithBorrowed.clear();
     ShardsWithLoaned.clear();
-    TxCompletionLog.Clear();
-    TxCompletionSubscriber.reset();
+    TxCompletions.Clear();
 
     for(ui32 idx = 0; idx < TabletCounters->Simple().Size(); ++idx) {
         TabletCounters->Simple()[idx].Set(0);
@@ -5867,6 +5866,7 @@ TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
             .AttemptThreshold = AppData()->AuthConfig.GetAccountLockout().GetAttemptThreshold(),
             .AttemptResetDuration = AppData()->AuthConfig.GetAccountLockout().GetAttemptResetDuration()
         })
+    , TxCompletions(*this)
 {
     TabletCountersPtr.Reset(new TProtobufTabletCounters<
                             ESimpleCounters_descriptor,
@@ -6099,7 +6099,6 @@ void TSchemeShard::Cleanup(const TActorContext &ctx) {
     }
     DatabaseFreezeWorkers.clear();
     DatabaseFreezeProgress.clear();
-    TxCompletionSubscriber.reset();
 }
 
 void TSchemeShard::Enqueue(STFUNC_SIG) {
@@ -7280,12 +7279,15 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const 
         {"tablet", ev->Get()->TabletId},
         {"schemeshard", TabletID()},
     );
-    if (TxCompletionSubscriber
-        && TxCompletionSubscriber->PipeServerId
-        && TxCompletionSubscriber->PipeServerId == ev->Get()->ServerId)
-    {
-        TxCompletionSubscriber.reset();
-    }
+    TxCompletions.DisconnectSubscriber(ev->Get()->ServerId);
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvSubscribeTxCompletions::TPtr& ev, const TActorContext& ctx) {
+    TxCompletions.Subscribe(ev, ctx);
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvAckTxCompletions::TPtr& ev, const TActorContext& ctx) {
+    TxCompletions.ConfirmBatch(ev, ctx);
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {

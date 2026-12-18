@@ -915,6 +915,7 @@ struct Schema : NIceDb::Schema {
         struct IsTruncated           : Column<11, NScheme::NTypeIds::Bool> {};
         struct QueryType             : Column<12, NScheme::NTypeIds::Utf8> {};
         struct Syntax                : Column<13, NScheme::NTypeIds::Utf8> {};
+        struct Kind                  : Column<14, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<NodeId, QueryId>;
         using TColumns = TableColumns<
@@ -930,7 +931,8 @@ struct Schema : NIceDb::Schema {
             Metadata,
             IsTruncated,
             QueryType,
-            Syntax>;
+            Syntax,
+            Kind>;
     };
 
     struct StreamingQueries : Table<26> {

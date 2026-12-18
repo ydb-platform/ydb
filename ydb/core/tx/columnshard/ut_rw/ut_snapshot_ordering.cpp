@@ -1,7 +1,9 @@
+#include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/reader/actor/actor.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
@@ -12,6 +14,8 @@
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
 #include <ydb/core/tx/columnshard/transactions/operators/ev_write/sync.h>
+
+#include <util/generic/is_in.h>
 
 namespace NKikimr::NColumnShard {
 
@@ -280,15 +284,17 @@ public:
     }
 
     void StartLockingScan(TShardReader& reader, ui64 lockId) {
-        const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId](const auto& ev) {
+        bool configured = false;
+        const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId, &configured](const auto& ev) {
             ev->Get()->Record.SetTxId(lockId);
             ev->Get()->Record.SetScanId(1);
             ev->Get()->Record.SetLockTxId(lockId);
+            configured = true;
         });
         reader.SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
         reader.StartScanner();
         Runtime.WaitFor("scan registered its lock", [&] {
-            return Tablet().GetOperationsManager().GetLockOptional(lockId) != nullptr;
+            return configured && Tablet().GetOperationsManager().GetLockOptional(lockId) != nullptr;
         }, Timeout);
     }
 
@@ -328,6 +334,32 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
+    Y_UNIT_TEST(ReadOwnWriteAfterAccessorEviction) {
+        TTestShard shard;
+        const auto cache = NOlap::NDataAccessorControl::TGeneralCache::MakeServiceId(shard.Runtime.GetNodeId(0));
+        shard.Runtime.Send(cache, shard.Sender, new NMemory::TEvConsumerLimit(0));
+
+        const auto& schema = shard.Table.Schema;
+        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, TxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, true, nullptr,
+            NEvWrite::EModificationType::Replace, TxId));
+        UNIT_ASSERT_VALUES_EQUAL(shard.InsertedPortions().size(), 1);
+        const auto first = shard.InsertedPortions().begin()->second->GetAddress();
+        // The LRU cache keeps its last entry even at a zero-byte limit.
+        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, SecondTxId, TableId, MakeTestBlob({ 2, 3 }, schema), schema, true, nullptr,
+            NEvWrite::EModificationType::Replace, TxId));
+
+        bool reloaded = false;
+        const auto observer = shard.Runtime.AddObserver<TEvPrivate::TEvAskTabletDataAccessors>([&](const auto& ev) {
+            const auto& portions = ev->Get()->GetPortions().at(first.GetPathId());
+            for (const auto& [_, consumer] : portions.GetConsumers()) {
+                reloaded |= IsIn(consumer.GetPortionIds(), first.GetPortionId());
+            }
+        });
+        const auto snapshot = NOlap::TSnapshot::MaxForPlanStep(shard.Tablet().GetSnapshotOrdering().GetMaxObservedStep());
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadKeyUnderLock(1, TxId, snapshot), 1);
+        UNIT_ASSERT(reloaded);
+    }
+
     Y_UNIT_TEST(NoTxUpdateOfMissingRowDoesNotConsumeSnapshot) {
         TTestShard shard;
         const auto& ordering = shard.Tablet().GetSnapshotOrdering();

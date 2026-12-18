@@ -290,12 +290,12 @@ protected:
                 ++pos;
             }
         } else {
-            for (auto& x : sources) {
+            for (const auto& x : sources) {
                 if (x.second == joinIdx) {
                     leftArg = pos;
                     leftSourceIdx = x.second;
                     joinedSources.insert(x.first);
-                } else if (x.second = joinIdx + 1) {
+                } else if (x.second == joinIdx + 1) {
                     rightArg = pos;
                     rightSourceIdx = x.second;
                     joinedSources.insert(x.first);

@@ -5,9 +5,13 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/testlib/actors/wait_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tablet_flat/flat_sausage_packet.h>
+#include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/shared_cache_counters.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
@@ -55,11 +59,16 @@ struct TControllerFixture {
     TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
     TActorId MemoryController;
 
-    explicit TControllerFixture(const NKikimrConfig::TMemoryControllerConfig& config) {
+    explicit TControllerFixture(
+        const NKikimrConfig::TMemoryControllerConfig& config,
+        bool enablePeriodicTicks = true)
+    {
         Runtime.Initialize(TAppPrepare().Unwrap());
         MemoryController = Runtime.Register(CreateMemoryController(
             TDuration::Seconds(1), TIntrusivePtr<IProcessMemoryInfoProvider>(Provider), config, TResourceBrokerConfig{}, CountersRoot));
-        Runtime.EnableScheduleForActor(MemoryController);
+        if (enablePeriodicTicks) {
+            Runtime.EnableScheduleForActor(MemoryController);
+        }
         NActors::TDispatchOptions bootstrapOptions;
         bootstrapOptions.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
         Runtime.DispatchEvents(bootstrapOptions);
@@ -1037,6 +1046,109 @@ Y_UNIT_TEST(PinnedCacheConsumptionConstrainsMemTableReclaim) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1100_MB);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 24_MB);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 24_MB);
+}
+
+Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
+    const TString body(64_KB, 'x');
+    NPageCollection::TRecord record(0);
+    record.Push(TLogoBlobID(1, 1, 1, 1, body.size(), 0));
+    record.Push(ui32(NTable::NPage::EPage::DataPage), body);
+    auto raw = record.Finish();
+    const NPageCollection::TLargeGlobId id(0, TLogoBlobID(1, 1, 10, 1, raw.size(), 0), raw.size());
+    const auto collection =
+        MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(raw));
+    const auto location = collection->GetLocation(0);
+    const ui64 pageBytes = sizeof(TPage) + location.Size;
+    const ui64 cacheUsed = pageBytes + collection->GetMetadataMemoryUsage();
+
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(512_KB);
+    config.SetSoftLimitBytes(512_KB);
+    config.SetTargetUtilizationBytes(cacheUsed + 16_KB);
+    config.SetSharedCacheMinBytes(32_KB);
+    config.SetSharedCacheMaxBytes(32_KB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(32_KB);
+    TControllerFixture fixture(config, false);
+    auto& runtime = fixture.Runtime;
+    runtime.RegisterService(MakeMemoryControllerId(), fixture.MemoryController);
+
+    const auto timeout = TDuration::Seconds(5);
+    TSharedCacheConfig cacheConfig;
+    cacheConfig.SetMemoryLimit(128_KB);
+    cacheConfig.SetActivePagesReservationPercent(0);
+    cacheConfig.SetMaxLimitDecreaseStepBytes(0);
+    NActors::TWaitForFirstEvent<TEvConsumerRegistered> registered(runtime);
+    const auto cacheActor =
+        runtime.Register(CreateSharedPageCache(cacheConfig, fixture.CountersRoot));
+    registered.Wait(timeout);
+    const TSharedPageCacheCounters counters(
+        GetServiceCounters(fixture.CountersRoot, "tablets")->GetSubgroup("type", "S_CACHE"));
+
+    const auto reader = runtime.AllocateEdgeActor();
+    auto saved = MakeHolder<TEvSaveCompactedPages>(collection);
+    auto page = MakeIntrusive<TPage>(
+        location.Offset, location.Size, location.Type, location.Crc32, nullptr);
+    page->ProvideBody(TSharedData::Copy(body.data(), body.size()));
+    saved->Pages.push_back(std::move(page));
+    runtime.Send(new IEventHandle(cacheActor, reader, saved.Release()));
+    runtime.Send(new IEventHandle(
+        cacheActor, reader,
+        new TEvRequest(NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, { location })));
+    // Keep the reply alive across both ticks so eviction leaves the body in the passive tier.
+    const auto reply = runtime.GrabEdgeEvent<TEvResult>(reader, timeout);
+    UNIT_ASSERT(reply);
+    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Pages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), pageBytes);
+    UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
+
+    const auto peerActor = runtime.AllocateEdgeActor();
+    runtime.Send(new IEventHandle(
+        fixture.MemoryController, peerActor,
+        new TEvConsumerRegister(EMemoryConsumerKind::SharedCache, true)));
+    const auto peerRegistered = runtime.GrabEdgeEvent<TEvConsumerRegistered>(peerActor, timeout);
+    UNIT_ASSERT(peerRegistered);
+    peerRegistered->Get()->Consumer->SetReport({ .Demand = cacheUsed });
+    const auto memTableOwner = runtime.AllocateEdgeActor();
+    runtime.Send(
+        new IEventHandle(fixture.MemoryController, memTableOwner, new TEvMemTableRegister(1)));
+    const auto memTableRegistered =
+        runtime.GrabEdgeEvent<TEvMemTableRegistered>(memTableOwner, timeout);
+    UNIT_ASSERT(memTableRegistered);
+    memTableRegistered->Get()->Consumer->SetConsumption(32_KB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = cacheUsed + 32_KB;
+    const auto wakeController = [&] {
+        runtime.Send(new IEventHandle(fixture.MemoryController, reader, new TEvents::TEvWakeup()));
+    };
+
+    wakeController();
+    runtime.WaitFor(
+        "cache page becomes passive",
+        [&] {
+            return counters.ActiveBytes->Val() == 0
+                && counters.PassiveBytes->Val() == static_cast<i64>(pageBytes);
+        },
+        timeout);
+    UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 32_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reclaimable"), pageBytes);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    const auto peerLimit = runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor, timeout);
+    UNIT_ASSERT(peerLimit);
+    UNIT_ASSERT_VALUES_EQUAL(peerLimit->Get()->LimitBytes, 0);
+
+    wakeController();
+    const auto compact = runtime.GrabEdgeEvent<TEvMemTableCompact>(memTableOwner, timeout);
+    UNIT_ASSERT(compact);
+    UNIT_ASSERT_VALUES_EQUAL(compact->Get()->Table, 1u);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 16_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reclaimable"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Stats/ResultingConsumersConsumption"), cacheUsed + 32_KB);
+    UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
 }
 
 Y_UNIT_TEST(ReclaimFallsBackToNominalLimitsWhenForecastCannotFit) {

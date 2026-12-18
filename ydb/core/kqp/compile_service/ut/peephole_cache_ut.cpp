@@ -25,10 +25,11 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCache) {
         TKqpPeepholeCache cache(budget, metrics);
         const auto first = std::make_shared<TFragment>(0);
         cache.Publish({{"a", first}});
-        cache.Publish({{"b", std::make_shared<TFragment>(0)}});
+        cache.Publish({{"second", std::make_shared<TFragment>(0)}});
+        UNIT_ASSERT_VALUES_EQUAL(metrics.Bytes->Val(), budget);
         UNIT_ASSERT_EQUAL(cache.Find("a"), first);
         cache.Publish({{"c", std::make_shared<TFragment>(5)}});
-        UNIT_ASSERT(!cache.Find("b"));
+        UNIT_ASSERT(!cache.Find("second"));
         UNIT_ASSERT_EQUAL(cache.Find("a"), first);
         cache.Publish({{"a", std::make_shared<TFragment>(std::numeric_limits<size_t>::max())}, {"d", nullptr}});
         cache.Publish({{TString(budget, 'k'), first}});

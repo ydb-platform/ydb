@@ -109,31 +109,48 @@ using TLimitBytesGetter = ui64 (*)(const NKikimrConfig::TMemoryControllerConfig&
 // A stats writer adds one consumer's report to its fields of TMemoryStats
 using TStatsWriter = void (*)(NKikimrMemory::TMemoryStats& stats, const TConsumerState& consumer, bool summed, bool withLimit, ui64 limitBytes);
 
-#define MEMORY_STATS_WRITER(name) \
-    void Write##name##Stats(NKikimrMemory::TMemoryStats& stats, const TConsumerState& consumer, bool summed, bool withLimit, ui64 limitBytes) { \
+#define MEMORY_STATS_WRITER_SUMS(name) \
         if (!summed) { \
             Y_ASSERT(!stats.Has##name##Consumption()); \
-        } \
-        if (withLimit) { \
-            Y_ASSERT(!stats.Has##name##Limit()); \
         } \
         const ui64 base = summed ? stats.Get##name##Consumption() : 0; \
         const ui64 baseDemand = summed ? stats.Get##name##Demand() : 0; \
         const ui64 baseReclaimable = summed ? stats.Get##name##Reclaimable() : 0; \
         stats.Set##name##Consumption(base + consumer.Consumption); \
         stats.Set##name##Demand(baseDemand + consumer.Demand); \
-        stats.Set##name##Reclaimable(baseReclaimable + consumer.Reclaimable); \
+        stats.Set##name##Reclaimable(baseReclaimable + consumer.Reclaimable);
+
+#define MEMORY_STATS_WRITER(name) \
+    void Write##name##Stats(NKikimrMemory::TMemoryStats& stats, const TConsumerState& consumer, bool summed, bool withLimit, ui64 limitBytes) { \
+        MEMORY_STATS_WRITER_SUMS(name) \
         if (withLimit) { \
+            Y_ASSERT(!stats.Has##name##Limit()); \
             stats.Set##name##Limit(limitBytes); \
         } \
+    }
+
+// For a kind with no limit field of its own in TMemoryStats
+#define MEMORY_STATS_WRITER_NO_LIMIT(name) \
+    void Write##name##Stats(NKikimrMemory::TMemoryStats& stats, const TConsumerState& consumer, bool summed, bool withLimit, ui64) { \
+        Y_ASSERT(!withLimit); \
+        MEMORY_STATS_WRITER_SUMS(name) \
     }
 
 MEMORY_STATS_WRITER(MemTable)
 MEMORY_STATS_WRITER(SharedCache)
 MEMORY_STATS_WRITER(Compaction)
 MEMORY_STATS_WRITER(QueryExecution)
+MEMORY_STATS_WRITER_NO_LIMIT(Tablets)
+MEMORY_STATS_WRITER(TabletsElastic)
 
+#undef MEMORY_STATS_WRITER_NO_LIMIT
 #undef MEMORY_STATS_WRITER
+#undef MEMORY_STATS_WRITER_SUMS
+
+// The tablets carry no budget of their own: their bytes are attributed, the node zone is what they get back
+ui64 GetZeroLimitBytes(const NKikimrConfig::TMemoryControllerConfig&, ui64) {
+    return 0;
+}
 
 enum class ELimitDelivery {
     MemTableCompaction, // MC selects memtables and asks them to compact
@@ -151,6 +168,8 @@ struct TConsumerTraits {
     TStatsWriter WriteStats;
     bool StatsSummed; // several kinds add up into the same fields
     bool StatsWithLimit; // the kind writes the limit field
+    // The bounds come from what the registrants report, not from the config: Min = 0, Max = summed demand
+    bool BoundsFromRegistrants = false;
 };
 
 // One row per EMemoryConsumerKind, in the enum order
@@ -265,6 +284,29 @@ constexpr TConsumerTraits ConsumerTraits[] = {
         .WriteStats = &WriteQueryExecutionStats,
         .StatsSummed = true,
         .StatsWithLimit = false,
+    },
+    {
+        .Kind = EMemoryConsumerKind::Tablets,
+        .ElasticLimit = false,
+        .CanZeroLimit = false,
+        .GetMinBytes = &GetZeroLimitBytes,
+        .GetMaxBytes = &GetZeroLimitBytes,
+        .LimitDelivery = ELimitDelivery::LimitShares,
+        .WriteStats = &WriteTabletsStats,
+        .StatsSummed = false,
+        .StatsWithLimit = false,
+    },
+    {
+        .Kind = EMemoryConsumerKind::TabletsElastic,
+        .ElasticLimit = true,
+        .CanZeroLimit = false,
+        .GetMinBytes = &GetZeroLimitBytes,
+        .GetMaxBytes = &GetZeroLimitBytes,
+        .LimitDelivery = ELimitDelivery::LimitShares,
+        .WriteStats = &WriteTabletsElasticStats,
+        .StatsSummed = false,
+        .StatsWithLimit = true,
+        .BoundsFromRegistrants = true,
     },
 };
 
@@ -474,6 +516,13 @@ private:
         memoryStats.SetTargetUtilization(targetUtilizationBytes);
         if (hasMemTotalHardLimit) memoryStats.SetExternalConsumption(externalConsumption);
 
+        // The zone every registrant is told: Green up to the target utilization, Yellow up to the soft limit, Red above it
+        const ui64 pressureConsumption = consumersConsumption + otherConsumption + externalConsumption;
+        NodeZone = pressureConsumption > softLimitBytes ? EMemoryZone::Red
+            : pressureConsumption > targetUtilizationBytes ? EMemoryZone::Yellow
+            : EMemoryZone::Green;
+        Counters->GetCounter("Stats/TabletMemoryZone")->Set(static_cast<std::underlying_type_t<EMemoryZone>>(NodeZone));
+
         const ui64 softLimitExcess = SafeDiff(
             projectedConsumersConsumption + otherConsumption + externalConsumption, softLimitBytes);
         ui64 consumersLimitBytes = 0;
@@ -522,7 +571,8 @@ private:
             {"externalConsumption", HumanReadableBytes(externalConsumption)},
             {"targetConsumersConsumption", HumanReadableBytes(targetConsumersConsumption)},
             {"resultingConsumersConsumption", HumanReadableBytes(resultingConsumersConsumption)},
-            {"coefficient", coefficient});
+            {"coefficient", coefficient},
+            {"tabletMemoryZone", ToString(NodeZone)});
 
         ProcessResourceBrokerConfig(ctx, memoryStats, hardLimitBytes, activitiesLimitBytes);
 
@@ -542,7 +592,7 @@ private:
         YDB_LOG_INFO_CTX(ctx, "Consumer registered",
             {"msgKind", msg->Kind},
             {"sender", ev->Sender});
-        Send(ev->Sender, new TEvConsumerRegistered(std::move(consumer)));
+        Send(ev->Sender, new TEvConsumerRegistered(msg->Kind, std::move(consumer)));
     }
 
     void Handle(TEvConsumerUnregister::TPtr &ev, const TActorContext& ctx) {
@@ -741,7 +791,7 @@ private:
                 ApplyMemTableLimit(plan.LimitBytes);
                 break;
             case ELimitDelivery::LimitShares:
-                SendLimitShares(plan.Shares);
+                SendLimitShares(consumer.Kind, plan.Shares);
                 break;
             case ELimitDelivery::PortionsCacheSetter:
                 NKikimr::NOlap::NStorageOptimizer::IOptimizerPlanner::SetPortionsCacheLimit(
@@ -750,10 +800,10 @@ private:
         }
     }
 
-    void SendLimitShares(const TVector<TConsumerShare>& shares) const {
+    void SendLimitShares(EMemoryConsumerKind kind, const TVector<TConsumerShare>& shares) const {
         for (const auto& share : shares) {
             // Delivery tracking turns a send to a dead registrant into TEvUndelivered, which drops its entry
-            Send(share.Registrant, new TEvConsumerLimit(share.Bytes), IEventHandle::FlagTrackDelivery);
+            Send(share.Registrant, new TEvConsumerLimit(kind, share.Bytes, NodeZone), IEventHandle::FlagTrackDelivery);
         }
     }
 
@@ -896,7 +946,7 @@ private:
     void SetLimitBounds(TConsumerState& result, ui64 hardLimitBytes) const {
         const auto& traits = GetConsumerTraits(result.Kind);
         result.MinBytes = traits.GetMinBytes(Config, hardLimitBytes);
-        result.MaxBytes = traits.GetMaxBytes(Config, hardLimitBytes);
+        result.MaxBytes = traits.BoundsFromRegistrants ? result.Demand : traits.GetMaxBytes(Config, hardLimitBytes);
         result.CanZeroLimit = traits.CanZeroLimit;
 
         if (result.MinBytes > result.MaxBytes) {
@@ -915,6 +965,7 @@ private:
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
     TMap<EMemoryConsumerKind, TConsumerCounters> ConsumerCounters;
     std::optional<TResourceBrokerConfig> CurrentResourceBrokerConfig;
+    EMemoryZone NodeZone = EMemoryZone::Green;
 };
 
 }

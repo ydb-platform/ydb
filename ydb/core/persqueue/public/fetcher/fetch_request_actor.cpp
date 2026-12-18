@@ -10,7 +10,6 @@
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/log.h>
-#include <ydb/public/api/protos/ydb_topic.pb.h>
 
 #include <library/cpp/containers/absl/flat_hash_set.h>
 
@@ -572,7 +571,6 @@ public:
         for (const auto codec : Settings.SupportedBatchCodecs) {
             read->AddSupportedBatchCodecs(codec);
         }
-        read->SetCanReadBatches(Settings.SupportedBatchCodecs.contains(Ydb::Topic::CODEC_BATCH_KAFKA));
         read->SetExternalOperation(true);
 
         return request;

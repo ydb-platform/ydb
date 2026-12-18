@@ -8,7 +8,6 @@
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
-#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
 
 #include <util/generic/algorithm.h>
@@ -25,11 +24,7 @@ namespace {
 
 THashSet<i32> GetSupportedBatchCodecs(const NKikimrClient::TPersQueuePartitionRequest::TCmdRead& read) {
     const auto& codecs = read.GetSupportedBatchCodecs();
-    THashSet<i32> supportedCodecs(codecs.begin(), codecs.end());
-    if (supportedCodecs.empty() && read.GetCanReadBatches()) {
-        supportedCodecs.insert(Ydb::Topic::CODEC_BATCH_KAFKA);
-    }
-    return supportedCodecs;
+    return THashSet<i32>(codecs.begin(), codecs.end());
 }
 
 bool HasUnsupportedBatchMessages(const NKikimrClient::TCmdReadResult& readResult, const THashSet<i32>& supportedBatchCodecs) {

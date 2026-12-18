@@ -132,6 +132,7 @@ namespace NYdb::NConsoleClient {
 
         THashMap<ui64, TPartitionSessionInfo> ActivePartitionSessions_;
         THashMap<ui64, TPendingCommit> PendingCommits_;
+        std::optional<TString> CommitError_;
         TTopicReaderSettings::TPartitionReadOffsetMap PartitionReadOffset_;
     };
 } // namespace NYdb::NConsoleClient

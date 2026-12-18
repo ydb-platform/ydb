@@ -346,6 +346,10 @@ namespace NYdb::NConsoleClient {
         // CSV and TSV are streaming formats - rows already output in HandleReceivedMessage
         output.Flush();
 
+        if (CommitError_) {
+            throw yexception() << *CommitError_;
+        }
+
         // Commit() is asynchronous. Keep the stream open until the server has
         // acknowledged the last exported offset of every partition session.
         if (!PendingCommits_.empty()) {
@@ -359,7 +363,7 @@ namespace NYdb::NConsoleClient {
                 }
                 for (auto& event : ReadSession_->GetEvents(false)) {
                     if (HandleEvent(event, output) != EXIT_SUCCESS) {
-                        throw yexception() << "Read session closed before topic offset commits were acknowledged";
+                        throw yexception() << CommitError_.value_or("Read session closed before topic offset commits were acknowledged");
                     }
                 }
             }
@@ -550,11 +554,14 @@ namespace NYdb::NConsoleClient {
 
     int TTopicReader::HandlePartitionSessionClosedEvent(NTopic::TReadSessionEvent::TPartitionSessionClosedEvent *event) {
         const auto sessionId = event->GetPartitionSession()->GetPartitionSessionId();
-        if (const auto* pending = MapFindPtr(PendingCommits_, sessionId)) {
-            throw yexception() << "Partition " << event->GetPartitionSession()->GetPartitionId()
-                               << " closed before the commit of offset " << pending->Offset << " was acknowledged";
-        }
         RemovePartitionSession(sessionId);
+        if (auto it = PendingCommits_.find(sessionId); it != PendingCommits_.end()) {
+            // Let Run return so Close can flush buffered rows, including those already committed.
+            CommitError_ = TStringBuilder() << "Partition " << event->GetPartitionSession()->GetPartitionId()
+                                            << " closed before the commit of offset " << it->second.Offset << " was acknowledged";
+            PendingCommits_.erase(it);
+            return EXIT_FAILURE;
+        }
         return EXIT_SUCCESS;
     }
 

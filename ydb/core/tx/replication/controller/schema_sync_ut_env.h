@@ -154,7 +154,9 @@ public:
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            ui32 pollIntervalSeconds = 1)
+            ui32 pollIntervalSeconds = 1,
+            NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED)
         : Source(flags)
         , Destination(flags)
     {
@@ -173,7 +175,11 @@ public:
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
-        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
+        auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
+        if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
+            config.SetBootstrap(bootstrap);
+        }
+        CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
@@ -474,7 +480,7 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token) {
+    void CreateReplication(NKikimrReplication::TReplicationConfig config) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
         const ui64 txId = 281474976715000;
@@ -484,7 +490,7 @@ private:
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
         desc.SetName("replication");
-        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
+        *desc.MutableConfig() = std::move(config);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

@@ -1522,6 +1522,8 @@ void TCms::Cleanup(const TActorContext &ctx)
     YDB_LOG_DEBUG_CTX(ctx, "TCms::Cleanup");
 
     NConsole::UnsubscribeViaConfigDispatcher(ctx, ctx.SelfID);
+    ctx.Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+        SelfId(), nullptr, 0));
 
     if (State->Sentinel)
         ctx.Send(State->Sentinel, new TEvents::TEvPoisonPill);

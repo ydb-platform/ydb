@@ -34,7 +34,7 @@ TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, c
         }
         LockSharingInfo = owner->GetOperationsManager().GetLockVerified(*LockId).GetSharingInfo();
     }
-    if (!owner->GetIndexOptional()) {
+    const auto initEmptySources = [&]() {
         switch (readerClass) {
             case EReaderClass::Plain:
                 SourcesConstructor = NReader::NPlain::TPortionSources::BuildEmpty();
@@ -46,13 +46,23 @@ TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, c
                 SourcesConstructor = NReader::NTrivial::TPortionsSources::BuildEmpty();
                 break;
         }
+    };
+    if (!owner->GetIndexOptional()) {
+        initEmptySources();
         SourcesConstructor->InitCursor(nullptr);
         return TConclusionStatus::Success();
     }
 
-    ITableMetadataAccessor::TSelectMetadataContext context(
-        owner->GetTablesManager(), owner->GetIndexVerified(), read.Orbit, owner->GetDataLocksManager());
-    SourcesConstructor = read.GetTableMetadataAccessor()->SelectMetadata(context, read, readerClass);
+    // Conflict discovery still needs the portions even when the visible result is empty.
+    const auto& sharding = GetRequestShardingInfo();
+    if (!read.readConflictingPortions && sharding &&
+        !GetPKRangesFilter().MayMatchSharding(GetReplaceKey(), sharding->GetShardingInfo().GetObjectVerified())) {
+        initEmptySources();
+    } else {
+        ITableMetadataAccessor::TSelectMetadataContext context(
+            owner->GetTablesManager(), owner->GetIndexVerified(), read.Orbit, owner->GetDataLocksManager());
+        SourcesConstructor = read.GetTableMetadataAccessor()->SelectMetadata(context, read, readerClass);
+    }
 
     if (!SourcesConstructor) {
         return TConclusionStatus::Fail("cannot build sources constructor for " + read.GetTableMetadataAccessor()->GetTablePath());

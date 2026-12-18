@@ -280,7 +280,7 @@ void TWriteSessionImpl::Start(const TDuration& delay) {
             }
             return;
         }
-        WriterMetrics = TWriterMetrics::Create(Connections, Settings);
+        WriterMetrics = TWriterMetrics::Create(Connections, Settings, Settings.MaxMemoryUsage_);
 
         with_lock(Lock) {
             HandleWakeUpImpl();
@@ -1287,9 +1287,15 @@ void TWriteSessionImpl::OnWriteRequestDone(size_t requestMemoryUsage) {
 bool TWriteSessionImpl::TryIssueContinuationTokenImpl() {
     Y_ABORT_UNLESS(Lock.IsLocked());
     if (Aborting || ContinuationTokenIssued || MemoryUsage > Settings.MaxMemoryUsage_) {
+        if (WriterMetrics) {
+            WriterMetrics->OnBufferFull(ContinuationTokenIssued);
+        }
         return false;
     }
     ContinuationTokenIssued = true;
+    if (WriterMetrics) {
+        WriterMetrics->OnBufferSpace();
+    }
     return true;
 }
 
@@ -1645,6 +1651,9 @@ TMemoryUsageChange TWriteSessionImpl::OnMemoryUsageChangedImpl(i64 diff) {
         MemoryUsage -= dec;
     }
     (*Counters->BytesInflightTotal) = MemoryUsage;
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(diff);
+    }
     
     bool nowOk = MemoryUsage <= Settings.MaxMemoryUsage_;
     if (wasOk != nowOk) {
@@ -2222,6 +2231,9 @@ void TWriteSessionImpl::SendImpl() {
         const size_t requestMemoryUsage = clientMessage.SpaceUsedLong();
         WriteToProcessorImpl(std::move(clientMessage), requestMemoryUsage);
     }
+    if (WriterMetrics) {
+        WriterMetrics->OnSent(SentOriginalMessages.size());
+    }
 }
 
 // Client method, no Lock
@@ -2351,6 +2363,9 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
 
     if (Aborting.exchange(1)) {
         return {};
+    }
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
     }
     LOG_LAZY(DbDriverState->Log, TLOG_DEBUG, LogPrefixImpl() << "Write session: aborting");
     ++ConnectionGeneration;

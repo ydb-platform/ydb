@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -125,6 +126,44 @@ public:
         std::shared_ptr<NMetrics::ICounter> Instrument; // export thread only
         bool Refused = false; // export thread only: Counter() returned null, so it is never asked again
         bool Delta = false; // export thread only: Instrument is an IDeltaCounter
+    };
+
+    // One histogram series in seconds, published under its own labels. Any thread records completed
+    // intervals; the export thread publishes them through IHistogram::RecordMany.
+    class TDurationHistogram final : public TNode {
+    public:
+        // `name` and `description` have static lifetime.
+        TDurationHistogram(TTopicMetricsSource& owner, NMetrics::TLabels labels, std::string_view name,
+            std::string_view description) noexcept
+            : TNode(owner)
+            , Labels(std::move(labels))
+            , Name(name)
+            , Description(description)
+        {
+            Enlist();
+        }
+
+        // Any thread, any lock. A sample beyond MaxPendingSamples unpublished ones is dropped.
+        void Record(double seconds) noexcept;
+        // Any thread, any lock. One lock and one mark for all samples; those beyond the cap are dropped.
+        void Record(const std::vector<double>& seconds) noexcept;
+
+    private:
+        static constexpr size_t MaxPendingSamples = 16'384;
+
+        bool Export(size_t& budget, bool final) override;
+        void Release() noexcept override;
+
+        const NMetrics::TLabels Labels;
+        const std::string_view Name;
+        const std::string_view Description;
+        std::mutex Lock; // Record() and the hand-over in Export() only; never held across a registry call
+        std::vector<double> Pending; // under Lock
+
+        // Export thread only.
+        std::vector<double> Batch; // taken from Pending, not offered to the registry yet
+        std::shared_ptr<NMetrics::IHistogram> Instrument;
+        bool Refused = false; // Histogram() returned null, so it is never asked again
     };
 
     // Any thread, any lock.

@@ -6,6 +6,7 @@
 #include <util/generic/serialized_enum.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <string>
 
@@ -199,6 +200,83 @@ bool TTopicMetricsSource::TNode::ExportCounter(TCounter& counter, const NMetrics
 
 void TTopicMetricsSource::TNode::ReleaseCounter(TCounter& counter) noexcept {
     counter.Instrument.reset();
+}
+
+void TTopicMetricsSource::TDurationHistogram::Record(double seconds) noexcept {
+    {
+        std::lock_guard guard(Lock);
+        if (Pending.size() == MaxPendingSamples) {
+            return; // the export thread lags behind: the sample is dropped
+        }
+        Pending.push_back(seconds);
+    }
+    MarkDirty(); // after the lock: marking may take the exporter mutex
+}
+
+void TTopicMetricsSource::TDurationHistogram::Record(const std::vector<double>& seconds) noexcept {
+    {
+        std::lock_guard guard(Lock);
+        const auto count = std::min(seconds.size(), MaxPendingSamples - Pending.size());
+        Pending.insert(Pending.end(), seconds.begin(), seconds.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+    MarkDirty(); // after the lock: marking may take the exporter mutex
+}
+
+bool TTopicMetricsSource::TDurationHistogram::Export(size_t& budget, bool final) {
+    if (Batch.empty()) {
+        std::lock_guard guard(Lock);
+        Batch.swap(Pending);
+    } else if (final) {
+        // The last pass also takes what was recorded while this batch waited for a retry.
+        std::lock_guard guard(Lock);
+        Batch.insert(Batch.end(), Pending.begin(), Pending.end());
+        Pending.clear();
+    }
+    if (Batch.empty()) {
+        return true;
+    }
+    if (!Refused && !Instrument) {
+        if (!budget) {
+            return false;
+        }
+        --budget;
+        try {
+            // The bucket boundaries of ydb.client.operation.duration.
+            Instrument = Owner.Registry->Histogram(std::string(Name), {0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10},
+                Labels, std::string(Description), std::string(NObs::MetricUnit::kSeconds));
+            Refused = !Instrument; // null: the registry does not provide this histogram
+        } catch (...) {
+            if (!final) {
+                MarkDirty(); // transient: the batch waits for the next cycle
+                return false;
+            }
+            Refused = true; // no later pass retries: the batch is dropped
+        }
+    }
+    if (!Refused && !budget) {
+        return false;
+    }
+    // One unit per value, because IHistogram's default RecordMany() calls Record() for each. The values leave
+    // the batch before the call: a registry that throws may have recorded a part of them, so they are never
+    // offered again. The pass catches the throw.
+    auto values = std::exchange(Batch, {});
+    if (!Refused) {
+        if (values.size() > budget) {
+            Batch.assign(values.begin() + static_cast<std::ptrdiff_t>(budget), values.end());
+            values.resize(budget);
+        }
+        budget -= values.size();
+        Instrument->RecordMany(values);
+        if (!Batch.empty()) {
+            return false; // out of budget: the rest goes in the next turn of this cycle
+        }
+    }
+    std::lock_guard guard(Lock);
+    return Pending.empty(); // samples recorded while an earlier batch waited need another visit
+}
+
+void TTopicMetricsSource::TDurationHistogram::Release() noexcept {
+    Instrument.reset();
 }
 
 } // namespace NYdb::NTopic

@@ -751,7 +751,7 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
         }
         Producer->MessagesWritten++;
         if (Producer->WriterMetrics) {
-            Producer->WriterMetrics->OnWritten(1);
+            Producer->WriterMetrics->OnCompleted(messagesWorker->GetFrontInFlightMessage().FirstHandOffAt);
         }
         messagesWorker->HandleAck();
     };
@@ -1269,6 +1269,9 @@ void TProducer::TMessagesWorker::DoWork() {
                 }
 
                 Producer->Metrics.AddWriteLag((TInstant::Now() - head->CreateTimestamp.value_or(TInstant::Now())).MilliSeconds());
+                if (Producer->WriterMetrics) {
+                    Producer->WriterMetrics->OnHandOff(head->FirstHandOffAt);
+                }
                 head->Sent = true;
                 messages.pop_front();
             }
@@ -1656,7 +1659,7 @@ TProducer::TProducer(
     {
         ythrow TContractViolation("Writer name '" + Settings.WriterName_ + "' is already in use for this metric registry");
     }
-    WriterMetrics = TWriterMetrics::Create(Connections, Settings);
+    WriterMetrics = TWriterMetrics::Create(Connections, Settings, Settings.MaxMemoryUsage_ / 2);
 
     TDescribeTopicSettings describeTopicSettings;
     auto topicConfig = DescribeTopicWithRetries(client.get(), settings.Path_, describeTopicSettings, DbDriverState, LogPrefix());
@@ -1820,6 +1823,9 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     RunUserEventLoop();
     Done.store(true);
     WriterNameLease.Release();
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
+    }
     WakeMainWorkerThread();
 
     {
@@ -1844,6 +1850,9 @@ void TProducer::NonBlockingClose() {
     Closed.store(true);
     Done.store(true);
     WriterNameLease.Release();
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
+    }
     WakeMainWorkerThread();
 }
 
@@ -2086,6 +2095,9 @@ void TProducer::ReserveMemory(std::uint64_t size) {
 void TProducer::ReleaseReservedMemory(std::uint64_t size) {
     const auto previous = ReservedMemory.fetch_sub(size, std::memory_order_acq_rel);
     Y_ABORT_UNLESS(size <= previous, "ReservedMemory is less than the released message size");
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(-static_cast<std::int64_t>(size));
+    }
 }
 
 std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size, bool checkMemory) {
@@ -2097,6 +2109,9 @@ std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size,
         }
     } else {
         ReserveMemory(size);
+    }
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(static_cast<std::int64_t>(size));
     }
 
     return std::nullopt;
@@ -2410,6 +2425,9 @@ TWriteResult TProducer::Write(TWriteMessage&& message) {
     auto sleepTimeMs = DEFAULT_START_BLOCK_TIMEOUT;
     for (;;) {
         auto result = WriteInternal(message, true);
+        if (WriterMetrics) {
+            WriterMetrics->OnBufferWaited(result.IsQueued(), Settings.MaxBlockTimeout_ - remainingTimeout);
+        }
         if (!result.IsTimeout() || remainingTimeout == TDuration::Zero()) {
             return result;
         }

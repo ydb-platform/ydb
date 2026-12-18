@@ -412,8 +412,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
             if (index->GetType() == "GlobalSync") {
                 // schema sync skips a sync index this consistency cannot build
-                // after a recovered tx its deferral is unknown: keep a recorded index deferred
-                const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name);
+                // after a recovered tx keep a recorded index deferred, unless that tx was saved for its build
+                const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name)
+                    && name != RecoveredBuildIndex;
                 if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name) || recorded)) {
                     NotReplicatedIndexes.push_back(name);
                     continue;
@@ -615,6 +616,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // in durable barrier state: recovery would wait for it forever.
             auto ev = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterTxId>(ReplicationId, TargetId, AllocatedTxId);
             ev->ReplacedTxId = ReplacedTxId = TxId; // the build gets a fresh id, never the recovered one
+            if (Alter.HasInitiateIndexBuild()) {
+                ev->BuildIndex = Alter.GetInitiateIndexBuild().GetIndex().GetName();
+            }
             Send(Parent, ev.Release());
             Become(&TThis::StatePersistTxId);
             return;
@@ -774,6 +778,7 @@ public:
         , CancelIndex(settings.CancelIndex)
         , CancelledIndexes(settings.CancelledIndexes)
         , RecordedNotReplicatedIndexes(settings.NotReplicatedIndexes)
+        , RecoveredBuildIndex(settings.RecoveredBuildIndex)
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -813,6 +818,7 @@ private:
     const bool CancelIndex;
     const THashSet<TString> CancelledIndexes;
     const THashSet<TString> RecordedNotReplicatedIndexes;
+    const TString RecoveredBuildIndex;
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;

@@ -1014,7 +1014,8 @@ struct TSchemaAltererTestEnv {
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
             bool stopBeforeTableChange = false, bool globalConsistency = false, bool schemaSync = false,
-            bool asyncIndexReplication = false, const THashSet<TString>& notReplicatedIndexes = {})
+            bool asyncIndexReplication = false, const THashSet<TString>& notReplicatedIndexes = {},
+            const TString& recoveredBuildIndex = {})
         : Schema(schema)
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
@@ -1030,6 +1031,7 @@ struct TSchemaAltererTestEnv {
             .GlobalConsistency = globalConsistency,
             .SchemaSync = schemaSync,
             .NotReplicatedIndexes = notReplicatedIndexes,
+            .RecoveredBuildIndex = recoveredBuildIndex,
         };
         Alterer = Runtime.Register(CreateSchemaChangeDstAlterer(Parent, DstPathId.OwnerId,
             1, 1, TReplication::ETargetKind::Table, DstPathId, Schema, settings));
@@ -5381,6 +5383,59 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, dstAlterTxId + 1);
         UNIT_ASSERT(result->Get()->NotReplicatedIndexes.empty());
+        env.ExpectUnlink();
+    }
+
+    // Skipped before the flag, then selected for build: a restart before its proposal must not skip it.
+    Y_UNIT_TEST(RecoveredUnproposedBuildOfRecordedSyncIndexIsBuilt) {
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        for (const auto& [name, type] : {std::pair{"by_value", "GlobalSync"}, {"by_unique", "GlobalUnique"}}) {
+            auto* index = schema.MutableIndexes()->AddItems();
+            index->SetName(name);
+            index->SetType(type);
+            index->AddIndexColumns("value");
+        }
+
+        ui64 dstAlterTxId = 0;
+        TString buildIndex;
+        {
+            TSchemaAltererTestEnv env(schema, 0, false, false, true, false, {"by_value"});
+            env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
+            env.ReplyMatchingDescription();
+            const auto save = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterTxId>(env.Parent);
+            dstAlterTxId = save->Get()->TxId;
+            buildIndex = save->Get()->BuildIndex;
+            UNIT_ASSERT_VALUES_EQUAL(buildIndex, "by_value");
+            // the controller restarts here: the id is saved, the build was never proposed
+        }
+
+        TSchemaAltererTestEnv env(schema, dstAlterTxId, false, false, true, false, {"by_value"}, buildIndex);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
+        env.ReplyMatchingDescription();
+        const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        env.CompleteAlter(dstAlterTxId);
+        env.ReplyMatchingDescription();
+
+        TAutoPtr<IEventHandle> handle;
+        const auto [save, early] = env.Runtime.GrabEdgeEvents<TEvPrivate::TEvSchemaChangeDstAlterTxId,
+            TEvPrivate::TEvSchemaChangeDstAlterResult>(handle);
+        UNIT_ASSERT_C(!early, "barrier finished without the index, not replicated: "
+            << JoinSeq(",", early->NotReplicatedIndexes));
+        UNIT_ASSERT_VALUES_EQUAL(save->TxId, dstAlterTxId + 1);
+        UNIT_ASSERT_VALUES_EQUAL(save->ReplacedTxId, dstAlterTxId);
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(dstAlterTxId + 1));
+        const auto transaction = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(transaction.GetOperationType()),
+            static_cast<int>(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
+        UNIT_ASSERT_VALUES_EQUAL(transaction.GetInitiateIndexBuild().GetIndex().GetName(), "by_value");
+
+        env.CompleteAlter(dstAlterTxId + 1);
+        env.ReplyMatchingDescription(false, true);
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_unique");
         env.ExpectUnlink();
     }
 

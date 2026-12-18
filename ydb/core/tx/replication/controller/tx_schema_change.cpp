@@ -1015,6 +1015,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         .SchemaSync = IsSchemaSync(replication->GetConfig()),
         .CancelledIndexes = std::move(cancelledIndexes),
         .NotReplicatedIndexes = {target->GetNotReplicatedIndexes().begin(), target->GetNotReplicatedIndexes().end()},
+        .RecoveredBuildIndex = it->second.DstAlterBuildIndex,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1062,10 +1063,12 @@ public:
         if (!TxId || TxId == Event->Get()->ReplacedTxId) {
             TxId = Event->Get()->TxId;
             it->second.DstAlterTxId = TxId;
+            it->second.DstAlterBuildIndex = Event->Get()->BuildIndex;
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(it->second.Phase)),
-                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId));
+                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(it->second.DstAlterBuildIndex));
         }
 
         return true;

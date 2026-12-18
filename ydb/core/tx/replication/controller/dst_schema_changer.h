@@ -18,6 +18,7 @@ struct TSchemaChangeDstAlterSettings {
     bool CancelIndex = false;
     THashSet<TString> CancelledIndexes;
     THashSet<TString> NotReplicatedIndexes; // persisted before this barrier
+    TString RecoveredBuildIndex; // sync index TxId was saved for
 };
 
 // Reconciles an OLTP replica table with a complete source schema snapshot.

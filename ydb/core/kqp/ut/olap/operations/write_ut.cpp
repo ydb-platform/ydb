@@ -14,6 +14,7 @@
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/wrappers/fake_storage.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/builder.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <limits>
@@ -487,6 +488,81 @@ Y_UNIT_TEST_SUITE(KqpOlapWrite) {
 
         UNIT_ASSERT_GT(countPortionsWithOperationSizeLimit(1_MB), 3);
         UNIT_ASSERT_VALUES_EQUAL(countPortionsWithOperationSizeLimit(64_MB), 1);
+    }
+
+    Y_UNIT_TEST(RowSizeLimit) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableColumnShardConfig()->SetMaxRowSizeBytes(1000);
+        TKikimrRunner kikimr(settings);
+        auto queryClient = kikimr.GetQueryClient();
+
+        TTypedLocalHelper helper("Utf8", kikimr);
+        helper.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/RowSizeLimitTable` (
+                id Int32 NOT NULL,
+                field1 Utf8,
+                field2 Utf8,
+                PRIMARY KEY (id)
+            )
+            WITH (STORE = COLUMN);
+        )");
+
+        const auto execute = [&](const TString& query) {
+            return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        };
+        const auto checkSuccess = [&](const TString& query) {
+            const auto result = execute(query);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        // a rejected row is 4 bytes of the key, 600 bytes of field1 and 500 bytes of field2
+        const auto checkRejected = [&](const TString& query) {
+            const auto result = execute(query);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::BAD_REQUEST, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "row size of 1104 bytes exceeds the limit of 1000 bytes");
+        };
+        const auto value = [](const ui32 length) -> TString {
+            return "'" + TString(length, 'a') + "'u";
+        };
+        const auto checkStored = [&](const ui32 rowsCount, const ui32 field2Length) {
+            const TString expectedCount = TStringBuilder() << "[[" << rowsCount << "u]]";
+            UNIT_ASSERT_VALUES_EQUAL(helper.GetQueryResult("SELECT COUNT(*) FROM `/Root/RowSizeLimitTable`;"), expectedCount);
+            UNIT_ASSERT_VALUES_EQUAL(
+                helper.GetQueryResult(TStringBuilder() << "SELECT COUNT(*) FROM `/Root/RowSizeLimitTable` WHERE id = 1 AND LENGTH(field1) = 600 "
+                                                          "AND LENGTH(field2) = "
+                                                       << field2Length << ";"),
+                "[[1u]]");
+        };
+
+        checkSuccess(TStringBuilder() << "INSERT INTO `/Root/RowSizeLimitTable` (id, field1, field2) VALUES (1, " << value(600) << ", "
+                                      << value(100) << ");");
+        checkSuccess(TStringBuilder() << "UPDATE `/Root/RowSizeLimitTable` SET field2 = " << value(300) << " WHERE id = 1;");
+        checkStored(1, 300);
+
+        // the written values fit the limit, the row with the stored field1 does not
+        checkRejected(TStringBuilder() << "UPDATE `/Root/RowSizeLimitTable` SET field2 = " << value(500) << " WHERE id = 1;");
+        checkRejected(TStringBuilder() << "UPSERT INTO `/Root/RowSizeLimitTable` (id, field2) VALUES (1, " << value(500) << ");");
+        checkRejected(TStringBuilder() << "INSERT INTO `/Root/RowSizeLimitTable` (id, field1, field2) VALUES (2, " << value(600) << ", "
+                                       << value(500) << ");");
+        checkStored(1, 300);
+
+        const auto makeBatch = [](const i32 id, const ui32 field1Length, const ui32 field2Length) {
+            arrow::Int32Builder ids;
+            arrow::StringBuilder values1;
+            arrow::StringBuilder values2;
+            UNIT_ASSERT(ids.Append(id).ok());
+            UNIT_ASSERT(values1.Append(std::string(field1Length, 'a')).ok());
+            UNIT_ASSERT(values2.Append(std::string(field2Length, 'a')).ok());
+            std::vector<std::shared_ptr<arrow::Array>> arrays(3);
+            UNIT_ASSERT(ids.Finish(&arrays[0]).ok());
+            UNIT_ASSERT(values1.Finish(&arrays[1]).ok());
+            UNIT_ASSERT(values2.Finish(&arrays[2]).ok());
+            const auto schema = arrow::schema({ arrow::field("id", arrow::int32(), false), arrow::field("field1", arrow::utf8()),
+                arrow::field("field2", arrow::utf8()) });
+            return arrow::RecordBatch::Make(schema, 1, arrays);
+        };
+        helper.SendDataViaActorSystem("/Root/RowSizeLimitTable", makeBatch(3, 10, 10));
+        helper.SendDataViaActorSystem("/Root/RowSizeLimitTable", makeBatch(4, 600, 500), Ydb::StatusIds::BAD_REQUEST);
+        checkStored(2, 300);
     }
 
     Y_UNIT_TEST(MultiWriteInTimeDiffSchemas) {

@@ -916,6 +916,31 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         Cerr << "REVIEW-CHECK ast:\n" << ast << Endl;
     }
 
+    Y_UNIT_TEST_TWIN(LookupJoinRepeatedPrefix, NewRbo) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true, NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE l (pk Int32, a Int32, b Int32, id Int32, PRIMARY KEY (pk))
+                WITH (PARTITION_AT_KEYS = (2, 3, 4));
+            CREATE TABLE r (tenant Int32, id Int32, ver Int32, PRIMARY KEY (tenant, id, ver));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO l (pk, a, b, id) VALUES (1, 7, 8, 10), (2, 8, 7, 10), (3, 7, NULL, 10), (4, 7, 7, 11);
+            REPLACE INTO r (tenant, id, ver) VALUES (7, 10, 1), (7, 10, 2), (7, 11, 3), (7, 11, 4);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // Only the last row satisfies both prefix equalities. Keep all unmatched left rows.
+        auto result = ExecQueryAndTestResult(session, R"(
+            SELECT l.pk, r.ver FROM l AS l
+            LEFT JOIN (SELECT * FROM r WHERE tenant = 7) AS r
+                ON l.a = r.tenant AND l.b = r.tenant AND l.id = r.id
+            ORDER BY l.pk, r.ver;
+        )", "[[[1];#];[[2];#];[[3];#];[[4];[3]];[[4];[4]]]");
+        AssertTableReads(result, "/Root/r", 2);
+    }
+
     Y_UNIT_TEST_TWIN(ReverseSemiJoinTableSource, StreamLookup) {
         TKikimrRunner kikimr(StreamLookupSettings(StreamLookup));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -936,6 +961,21 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         if (StreamLookup) {
             AssertTableReads(result, "/Root/TwoShard", 1);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ReverseSemiJoinMixedKeyTypes, NewRbo) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true, NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        // Both keys are primary keys. Read the two Uint64 keys and probe TwoShard by Uint32.
+        auto result = ExecQueryAndTestResult(session, R"(
+            SELECT Key FROM TwoShard WHERE Key IN (SELECT Key FROM KeyValue) ORDER BY Key;
+        )", "[[[1u]];[[2u]]]");
+        AssertTableReads(result, "/Root/KeyValue", 2);
+        AssertTableReads(result, "/Root/TwoShard", 2);
     }
 
     Y_UNIT_TEST(ReverseSemiJoinMultipleResults) {

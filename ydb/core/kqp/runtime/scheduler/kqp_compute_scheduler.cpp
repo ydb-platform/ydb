@@ -1,4 +1,5 @@
 #include "kqp_compute_scheduler_service.h"
+#include "kqp_schedulable_memory.h"
 
 #include "tree/dynamic.h"
 
@@ -100,11 +101,28 @@ ui64 TComputeScheduler::GetTotalMemoryLimit() const {
 }
 
 ui64 TComputeScheduler::GetTotalMemoryUsage() const {
-    return Root->MemoryUsage.load(std::memory_order_relaxed);
+    return Root->MemoryUsage;
 }
 
 ui64 TComputeScheduler::GetTotalMemoryDemand() const {
-    return Root->MemoryDemand.load(std::memory_order_relaxed);
+    // Report live, unclamped demand, including transactions accounted directly on a pool.
+    // Every active leaf demands at least the memory it currently holds.
+    TReadGuard lock(Mutex);
+    const auto sum = [](auto&& self, const TTreeElement* node) -> std::pair<ui64, ui64> {
+        const ui64 usage = node->MemoryUsage;
+        ui64 childrenDemand = 0;
+        ui64 childrenUsage = 0;
+        node->ForEachChild<TTreeElement>([&](const TTreeElement* child, size_t) {
+            const auto [childDemand, childUsage] = self(self, child);
+            childrenDemand += Min(childDemand, NHdrf::Infinity() - childrenDemand);
+            childrenUsage += Min(childUsage, NHdrf::Infinity() - childrenUsage);
+        });
+        const ui64 localUsage = node->IsLeaf() && usage > childrenUsage ? usage - childrenUsage : 0;
+        const ui64 localDemand = Max<ui64>(node->MemoryDemand, localUsage);
+        const ui64 totalDemand = localDemand + Min(childrenDemand, NHdrf::Infinity() - localDemand);
+        return {totalDemand, usage};
+    };
+    return sum(sum, Root.get()).first;
 }
 
 TPoolPtr TComputeScheduler::GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {
@@ -136,6 +154,7 @@ NHdrf::NDynamic::TDatabasePtr TComputeScheduler::GetOrCreateDatabase(const NHdrf
 
     auto database = std::make_shared<TDatabase>(databaseId);
     Root->AddDatabase(database);
+    CreatePool(database, NResourcePool::DEFAULT_POOL_ID);
     return database;
 }
 
@@ -154,13 +173,13 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
     if (const auto it = ReadQueries.find(poolId); it != ReadQueries.end()) {
         return it->second;
     }
-    auto query = std::make_shared<TQuery>(READ_QUERY_ID, &DelayParams, false);
+    auto query = std::make_shared<TQuery>(READ_QUERY_ID, &DelayParams, false, /* readOnly */ true);
     pool->AddQuery(query);
-    // Use the same initial pool shares as ordinary memory-enabled queries.
+    // Initialize CPU from the pool like an ordinary query, but reserve no memory for reads.
     if (const auto snapshot = MemoryEnabled ? Root->GetSnapshot() : nullptr) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(poolId.DatabaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId.PoolId)) {
-                query->InitSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
+                query->CreateSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
             }
         }
     }
@@ -168,7 +187,16 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
     return query;
 }
 
-TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId) {
+TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+    const NHdrf::TQueryId& queryId)
+{
+    return AddOrUpdateQuery(databaseId, poolId, queryId, 0).first;
+}
+
+std::pair<TQueryPtr, TSchedulableMemoryPtr> TComputeScheduler::AddOrUpdateQuery(
+    const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+    const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand)
+{
     Y_ENSURE(!poolId.empty());
 
     TWriteGuard lock(Mutex);
@@ -190,7 +218,10 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
         Y_ENSURE(pool || configuredPool, "Pool not configured: " << databaseId << "/" << poolId);
         Y_ENSURE(!configuredPool || configuredPool->IsLeaf(), "Queries require a leaf pool");
         if (!pool) {
-            pool = CreatePool(GetOrCreateDatabase(databaseId), poolId);
+            database = GetOrCreateDatabase(databaseId);
+            pool = poolId == NResourcePool::DEFAULT_POOL_ID
+                ? std::static_pointer_cast<TPool>(database->GetPool(poolId))
+                : CreatePool(database, poolId);
         }
         EnsureReadQuery(pool, {databaseId, poolId});
         query = std::make_shared<TQuery>(queryId, &DelayParams, true);
@@ -198,14 +229,20 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
         Y_ENSURE(Queries.emplace(queryId, TQueryState{1, query}).second);
     }
 
+    TSchedulableMemoryPtr initialMemory;
+    if (MemoryEnabled && initialMemoryDemand > 0) {
+        initialMemory = std::make_shared<TSchedulableMemory>(query);
+        initialMemory->IncreaseDemand(initialMemoryDemand);
+    }
+
     // Reuse the pool's shares for subsequent queries without recalculating the whole tree.
     if (const auto snapshot = Root->GetSnapshot()) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(databaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId)) {
                 if (MemoryEnabled && !query->GetSnapshot()) {
-                    query->InitSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
+                    query->CreateSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
                 }
-                return query;
+                return {query, std::move(initialMemory)};
             }
         }
     }
@@ -214,7 +251,7 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
     // Publish its first snapshot before QueryResponse lets the caller allocate task memory.
     lock.Release();
     UpdateFairShare();
-    return query;
+    return {query, std::move(initialMemory)};
 }
 
 NHdrf::NDynamic::TQueryPtr TComputeScheduler::GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {
@@ -297,7 +334,7 @@ THashMap<NHdrf::TFullPoolId, double> TComputeScheduler::GetLeafPoolFairShares() 
     return result;
 }
 
-void TComputeScheduler::UpdateFairShare() {
+NHdrf::NSnapshot::TRootPtr TComputeScheduler::UpdateFairShare() {
     TGuard updateLock(UpdateMutex);
     auto startTime = TMonotonic::Now();
 
@@ -320,6 +357,7 @@ void TComputeScheduler::UpdateFairShare() {
     }
 
     Counters.UpdateFairShare->Add((TMonotonic::Now() - startTime).MicroSeconds());
+    return snapshot;
 }
 
 } // namespace NScheduler

@@ -82,6 +82,9 @@ namespace NKikimr::NKqp::NScheduler {
     using TSchedulableReadPtr = std::shared_ptr<TSchedulableRead>;
     using TSchedulableReadFactoryPtr = std::unique_ptr<TSchedulableReadFactory>;
 
+    class TSchedulableMemory;
+    using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;
+
     // These params are used when calculating delay for schedulable task, but are taken from the scheduler configuration.
     struct TDelayParams {
         const TDuration MaxDelay;

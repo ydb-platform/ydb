@@ -16,6 +16,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/mon.h>
 
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/monlib/service/pages/mon_page.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 
@@ -666,7 +667,7 @@ class TMonitoring: public TActorBootstrapped<TMonitoring> {
                                                 break;
 
                                             case EAttributeType::String:
-                                                TABLED() { str << value.GetStringSafe(); }
+                                                TABLED() { str << EncodeHtmlPcdata(value.GetStringSafe()); }
                                                 break;
 
                                             case EAttributeType::ActorId: {
@@ -800,7 +801,7 @@ class TMonitoring: public TActorBootstrapped<TMonitoring> {
                                 TABLER() {
                                     TABLED() { str << (i + 1); }
                                     TABLED() { Link(str, TActivity::SCHEME_BOARD_REPLICA_SUBSCRIBER_ACTOR, subscriber.GetActorId()); }
-                                    TABLED() { str << GetPath(subscriber); }
+                                    TABLED() { str << EncodeHtmlPcdata(GetPath(subscriber)); }
                                 }
                             }
                         }
@@ -999,7 +1000,7 @@ class TMonitoring: public TActorBootstrapped<TMonitoring> {
                         TermDesc(str, "DomainOwnerId", response.GetDomainOwnerId());
                         TermDesc(str, "DelayedSyncRequest", response.GetDelayedSyncRequest());
                         TermDesc(str, "CurrentSyncRequest", response.GetCurrentSyncRequest());
-                        TermDesc(str, "Path", GetPath(response));
+                        TermDesc(str, "Path", EncodeHtmlPcdata(GetPath(response)));
                     }
                 }
             });
@@ -1074,7 +1075,7 @@ class TMonitoring: public TActorBootstrapped<TMonitoring> {
                         TermDescLink(str, "ReplicaSubscriber", TActivity::SCHEME_BOARD_REPLICA_SUBSCRIBER_ACTOR, response.GetReplicaSubscriber());
                         TermDesc(str, "DomainOwnerId", response.GetDomainOwnerId());
                         TermDesc(str, "CurrentSyncRequest", response.GetCurrentSyncRequest());
-                        TermDesc(str, "Path", GetPath(response));
+                        TermDesc(str, "Path", EncodeHtmlPcdata(GetPath(response)));
                     }
                 }
             });
@@ -1099,7 +1100,7 @@ class TMonitoring: public TActorBootstrapped<TMonitoring> {
                         TermDescLink(str, "Replica", TActivity::SCHEME_BOARD_REPLICA_ACTOR, response.GetReplica());
                         TermDesc(str, "DomainOwnerId", response.GetDomainOwnerId());
                         TermDesc(str, "CurrentSyncRequest", response.GetCurrentSyncRequest());
-                        TermDesc(str, "Path", GetPath(response));
+                        TermDesc(str, "Path", EncodeHtmlPcdata(GetPath(response)));
                     }
                 }
             });

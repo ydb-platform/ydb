@@ -137,6 +137,7 @@ public:
 
         // An Attaching creator is deliberately retained across ALTER/DONE/DROP.
         // Match its identity rather than rejecting the operation's old state.
+        // Ignore results from a creator replaced by ALTER/DONE/DROP.
         if (!target->IsExpectedDstCreator(Ev->Sender)) {
             YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete destination creator",
                 {"rid", rid},
@@ -172,8 +173,19 @@ public:
                 || dstState == TReplication::EDstState::Attaching;
             target->SetDstPathId(Ev->Get()->DstPathId);
             target->SetPendingDstPathId({});
-            if (Replication->GetDesiredState() == TReplication::EState::Done) {
+            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+                // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
+                target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Ev->Get()->WaitingImport) {
+                if (Replication->GetDesiredState() == TReplication::EState::Paused) {
+                    target->SetDstState(TReplication::EDstState::WaitingImport);
+                } else {
+                    // STANDBY may arrive before placeholder creation completes.
+                    target->SetDstPathId({});
+                    target->SetDstState(TReplication::EDstState::Alter);
+                }
             } else {
                 // Other attachments can keep the replication Ready while PAUSE
                 // is pending. Do not let this newly attached target start workers.
@@ -199,8 +211,7 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
-            Replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-                << ": " << target->GetIssue());
+            Self->SetReplicationError(*Replication, *target);
 
             YDB_LOG_ERROR_CTX(ctx, "Create dst error",
                 {"rid", rid},

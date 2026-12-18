@@ -5,6 +5,7 @@
 #include "secret_resolver.h"
 #include "target_discoverer.h"
 #include "target_table.h"
+#include "target_topic.h"
 #include "target_transfer.h"
 #include "tenant_resolver.h"
 #include "util.h"
@@ -58,9 +59,19 @@ class TReplication::TImpl: public TLagProvider {
         TenantResolver = ctx.Register(CreateTenantResolver(ctx.SelfID, ReplicationId, PathId));
     }
 
+    bool HasSourceStreams() const {
+        for (const auto& [_, target] : Targets) {
+            if (target->GetStreamState() != EStreamState::Removed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool CanApplyResolvedCredentials() const {
         // DROP still needs source credentials to remove retained streams after DONE.
-        return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing);
+        return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing)
+            && (State != EState::Removing || HasSourceStreams());
     }
 
     template <typename... Args>
@@ -85,6 +96,8 @@ class TReplication::TImpl: public TLagProvider {
             return new TTargetIndexTable(self, id, std::forward<Args>(args)...);
         case ETargetKind::Transfer:
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
+        case ETargetKind::Topic:
+            return new TTargetTopic(self, id, std::forward<Args>(args)...);
         }
     }
 
@@ -131,9 +144,11 @@ public:
     template <typename... Args>
     ui64 AddTarget(TReplication* self, ui64 id, ETargetKind kind, Args&&... args) {
         TargetTablePaths.clear();
+        const auto previousLag = GetLag();
         const auto res = Targets.emplace(id, CreateTarget(self, id, kind, std::forward<Args>(args)...));
         Y_VERIFY_S(res.second, "Duplicate target: " << id);
         TLagProvider::AddPendingLag(id);
+        NotifyLagChanged(previousLag);
         return id;
     }
 
@@ -150,6 +165,7 @@ public:
     }
 
     void RemoveTarget(ui64 id) {
+        const auto previousLag = GetLag();
         const auto it = Targets.find(id);
         if (it == Targets.end()) {
             return;
@@ -157,6 +173,16 @@ public:
         TLagProvider::RemoveLag(it->second, id);
         Targets.erase(it);
         TargetTablePaths.clear();
+        NotifyLagChanged(previousLag);
+    }
+
+    TVector<ITarget*> GetTargets() const {
+        TVector<ITarget*> result;
+        result.reserve(Targets.size());
+        for (const auto& [_, target] : Targets) {
+            result.push_back(target.Ptr.Get());
+        }
+        return result;
     }
 
     TVector<ITarget*> GetTargets() const {
@@ -177,6 +203,8 @@ public:
                 case ETargetKind::IndexTable:
                 case ETargetKind::Transfer:
                     TargetTablePaths.push_back(target->GetDstPath());
+                    break;
+                case ETargetKind::Topic:
                     break;
                 }
             }
@@ -199,7 +227,7 @@ public:
             return ProgressTargets(ctx);
         }
 
-        if (!YdbProxy && !(State == EState::Removing && !Targets)) {
+        if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {
             THolder<IActor> ydbProxy;
             const auto& params = Config.GetSrcConnectionParams();
             const auto& endpoint = params.GetEndpoint();
@@ -356,14 +384,24 @@ public:
             return;
         }
 
+        const auto previousLag = GetLag();
         if (lag) {
             TLagProvider::UpdateLag(it->second, targetId, *lag);
         } else {
             TLagProvider::InvalidateLag(it->second, targetId);
         }
+
+        NotifyLagChanged(previousLag);
+    }
+
+    void NotifyLagChanged(std::optional<TDuration> previousLag) {
+        if (LagChangedCallback && previousLag != GetLag()) {
+            LagChangedCallback();
+        }
     }
 
 private:
+    std::function<void()> LagChangedCallback;
     const ui64 ReplicationId;
     const TPathId PathId;
 
@@ -671,12 +709,26 @@ const std::optional<TDuration> TReplication::GetLag() const {
     return Impl->GetLag();
 }
 
+void TReplication::SetLagChangedCallback(std::function<void()> callback) {
+    Impl->LagChangedCallback = std::move(callback);
+}
+
 void TReplication::SetLocation(const NKikimrReplication::TReplicationLocationConfig& location) {
     Impl->SetLocation(location);
 }
 
 const NKikimrReplication::TReplicationLocationConfig& TReplication::GetLocation() const {
     return Impl->Config.GetLocation();
+}
+
+bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
+    return config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
+}
+
+TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {
+    return config.GetInitialScan() || IsSwitchover(config)
+        ? TReplication::EState::Ready
+        : TReplication::EState::Paused;
 }
 
 }

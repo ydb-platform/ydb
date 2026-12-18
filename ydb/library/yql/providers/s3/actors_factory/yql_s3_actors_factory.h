@@ -24,6 +24,8 @@ namespace NDq {
         ui64 BlockFileSizeLimit = 50_GB;
         std::unordered_map<std::string, ui64> FormatSizeLimits;
         bool EnableScheduling = false;
+        bool BatchedRowGroupDecode = true;
+        ui64 BatchDecodeTargetBytes = 16_MB;
     };
 
     class IS3ActorsFactory {
@@ -54,7 +56,8 @@ namespace NDq {
             const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy,
             const TS3ReadActorFactoryConfig& cfg = {},
             ::NMonitoring::TDynamicCounterPtr counters = nullptr,
-            bool allowLocalFiles = false) = 0;
+            bool allowLocalFiles = false,
+            ::NMonitoring::TDynamicCounterPtr cpuCounters = nullptr) = 0;
     };
 
     std::shared_ptr<IS3ActorsFactory> CreateDefaultS3ActorsFactory();

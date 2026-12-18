@@ -316,6 +316,68 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         return description;
     }
 
+    struct TMessageWithKey {
+        TString Body;
+        std::optional<TString> PartitionKey;
+    };
+
+    TVector<TMessageWithKey> ReadMessages(ui16 grpcPort, const TString& topicPath, size_t count) {
+        NYdb::TDriver driver(CreateDriver(grpcPort));
+        NYdb::NTopic::TTopicReadSettings topicSettings(topicPath);
+        topicSettings.AppendPartitionIds(0);
+        NYdb::NTopic::TTopicClient topicClient(driver);
+        auto settings = NYdb::NTopic::TReadSessionSettings()
+            .AppendTopics(topicSettings)
+            .WithoutConsumer()
+            .Decompress(true);
+        auto reader = topicClient.CreateReadSession(settings);
+
+        TVector<TMessageWithKey> result;
+        const TInstant deadline = TDuration::Seconds(30).ToDeadLine();
+        while (result.size() < count && TInstant::Now() < deadline) {
+            reader->WaitEvent().Wait(deadline);
+            auto event = reader->GetEvent(false);
+            if (!event) {
+                continue;
+            }
+            if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                for (const auto& message : data->GetMessages()) {
+                    std::optional<TString> key;
+                    const auto& meta = message.GetMessageMeta();
+                    if (meta) {
+                        for (const auto& [metaKey, metaValue] : meta->Fields) {
+                            if (metaKey == NKikimr::NPQ::MESSAGE_ATTRIBUTE_KEY) {
+                                key = metaValue;
+                            }
+                        }
+                    }
+                    result.push_back({TString(message.GetData()), std::move(key)});
+                }
+            } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                start->Confirm();
+            } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&*event)) {
+                stop->Confirm();
+            } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&*event)) {
+                end->Confirm();
+                break;
+            } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                break;
+            }
+        }
+        reader.reset();
+        driver.Stop(true);
+        return result;
+    }
+
+    const TMessageWithKey* FindMessage(const TVector<TMessageWithKey>& messages, TStringBuf body) {
+        for (const auto& message : messages) {
+            if (message.Body == body) {
+                return &message;
+            }
+        }
+        return nullptr;
+    }
+
     void EnableCompatibility(auto& kikimrServer,auto& driver) {
         NYdb::NQuery::TQueryClient queryClient(driver);
 
@@ -601,6 +663,11 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         NYdb::NTopic::TTopicClient topicClient(driver);
         auto describe = topicClient.DescribeTopic("/Root/SQS/cloud4/000000000000000101v0/v2/streamImpl").GetValueSync();
         UNIT_ASSERT_C(describe.IsSuccess(), describe.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetRetentionPeriod(), TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetConsumers().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            describe.GetTopicDescription().GetConsumers()[0].GetAvailabilityPeriod(),
+            TDuration::Days(4));
 
         driver.Stop(true);
     }
@@ -1188,6 +1255,77 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         UNIT_ASSERT(!GetByPath<TString>(sendMessageJson, "MessageId").empty());
     }
 
+    void TestSendMessageWithIAMFromDifferentFolder(THttpProxyTestMock& fixture, bool topics) {
+        PrepareConfigs(fixture.KikimrServer.Get());
+        auto& appData = fixture.KikimrServer->GetRuntime()->GetAppData();
+        appData.FeatureFlags.SetEnableSQSMigrationTopicCreation(topics);
+        appData.FeatureFlags.SetEnableSQSMigrationCompatibility(topics);
+
+        const TString queueUrl = CreateQueueForAuthMatrix(fixture, ESqsProtocol::Json, true);
+
+        const auto setupAccessServiceMock = [](auto& mock) {
+            // The service account belongs to folder A, but may send only to folder B (folder4).
+            auto* serviceAccount = mock.AuthenticateData["cross-folder-sa"].Response.mutable_subject()->mutable_service_account();
+            serviceAccount->set_id("cross-folder-sa-id");
+            serviceAccount->set_folder_id("folderA");
+            mock.AuthorizeData["cross-folder-sa-ymq.messages.send-folder4"]
+                .Response.mutable_subject()->mutable_service_account()->set_id("cross-folder-sa-id");
+
+            auto* ownFolderServiceAccount = mock.AuthenticateData["own-folder-sa"].Response.mutable_subject()->mutable_service_account();
+            ownFolderServiceAccount->set_id("own-folder-sa-id");
+            ownFolderServiceAccount->set_folder_id("folderA");
+            mock.AuthorizeData["own-folder-sa-ymq.messages.send-folderA"]
+                .Response.mutable_subject()->mutable_service_account()->set_id("own-folder-sa-id");
+        };
+        setupAccessServiceMock(fixture.AccessServiceMock);
+        setupAccessServiceMock(fixture.AccessServiceMockV2);
+
+        // A nonempty address disables the unconditional authorization mock in the SQS actor.
+        // The folder service actor installed by the fixture still resolves folders to cloud4.
+        appData.SqsConfig.SetYandexCloudFolderServiceAddress("folder-service");
+        appData.EnforceUserTokenRequirement = true;
+
+        NJson::TJsonValue request;
+        request["QueueUrl"] = queueUrl;
+        request["MessageBody"] = "cross-folder message";
+
+        for (const auto protocol : {ESqsProtocol::Json, ESqsProtocol::Xml}) {
+            const auto send = [&](const TString& handler, const TString& token) {
+                const TString auth = TStringBuilder() << "X-YaCloud-SubjectToken: " << token;
+                if (protocol == ESqsProtocol::Json) {
+                    return fixture.SendHttpRequest(handler, "AmazonSQS.SendMessage", request, auth);
+                }
+                const TString body = EncodeSqsXmlRequest("SendMessage", AsJsonMap(request));
+                return fixture.SendHttpRequestXmlRaw(handler, {body.data(), body.size()}, auth);
+            };
+
+            for (const TString& handler : {TString("/Root"), TString("/Root?folderId=folder4")}) {
+                const auto res = send(handler, "cross-folder-sa");
+                UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, ToString(protocol) << " " << handler << "\n" << res.Body);
+                const auto json = ParseSqsResponse(protocol, res.Body);
+                UNIT_ASSERT(!GetByPath<TString>(json, "MD5OfMessageBody").empty());
+                UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+            }
+
+            const auto assertAuthorizationDenied = [&](const THttpResult& res) {
+                UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 400, ToString(protocol) << "\n" << res.Body);
+                const auto json = ParseSqsResponse(protocol, res.Body);
+                UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(json, "__type"), "AccessDeniedException");
+            };
+            assertAuthorizationDenied(send("/Root?folderId=folderA", "cross-folder-sa"));
+            assertAuthorizationDenied(send("/Root", "own-folder-sa"));
+            assertAuthorizationDenied(send("/Root", "unauthorized-sa"));
+        }
+    }
+
+    Y_UNIT_TEST_F(TestSendMessageWithIAMWithoutFolderId_DifferentFolder, THttpProxyTestMock) {
+        TestSendMessageWithIAMFromDifferentFolder(*this, true);
+    }
+
+    Y_UNIT_TEST_F(TestSendMessageWithIAMWithoutFolderId_DifferentFolder_TableImplementation, THttpProxyTestMock) {
+        TestSendMessageWithIAMFromDifferentFolder(*this, false);
+    }
+
     Y_UNIT_TEST_F(TestHttpProxySetsAuthSourceAddressFromForwardedFor, THttpProxyTestMock) {
         PrepareConfigs(KikimrServer.Get());
         auto& appData = KikimrServer->GetRuntime()->GetAppData();
@@ -1303,14 +1441,10 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
                 auto res = SendSqsRequest(*this, ESqsProtocol::Json, credentials, withFolderId, "SendMessage", std::move(req));
                 const TString label = MatrixCaseLabel(ESqsProtocol::Json, credentials, withFolderId);
 
-                if (credentials == ETestCredentials::UserAccountIam && !withFolderId) {
-                    AssertAccessDenied(res, label);
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, label << "\n" << res.Body);
-                    const auto json = ParseSqsResponse(ESqsProtocol::Json, res.Body);
-                    UNIT_ASSERT(!GetByPath<TString>(json, "MD5OfMessageBody").empty());
-                    UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
-                }
+                UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, label << "\n" << res.Body);
+                const auto json = ParseSqsResponse(ESqsProtocol::Json, res.Body);
+                UNIT_ASSERT(!GetByPath<TString>(json, "MD5OfMessageBody").empty());
+                UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
             }
         }
     }
@@ -1330,13 +1464,41 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
                 auto res = SendSqsRequest(*this, ESqsProtocol::Xml, credentials, withFolderId, "SendMessage", std::move(req));
                 const TString label = MatrixCaseLabel(ESqsProtocol::Xml, credentials, withFolderId);
 
-                if (credentials == ETestCredentials::UserAccountIam && !withFolderId) {
-                    AssertAccessDenied(res, label);
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, label << "\n" << res.Body);
-                    const auto json = ParseSqsResponse(ESqsProtocol::Xml, res.Body);
-                    UNIT_ASSERT(!GetByPath<TString>(json, "MD5OfMessageBody").empty());
-                    UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+                UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, label << "\n" << res.Body);
+                const auto json = ParseSqsResponse(ESqsProtocol::Xml, res.Body);
+                UNIT_ASSERT(!GetByPath<TString>(json, "MD5OfMessageBody").empty());
+                UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(ClientModificationsSendMessage, THttpProxyTestMock) {
+        PrepareConfigs(KikimrServer.Get());
+        auto& flags = KikimrServer->GetRuntime()->GetAppData().FeatureFlags;
+        flags.SetEnableSQSMigrationCompatibility(false);
+        flags.SetEnableSQSMigrationTopicCreation(false);
+
+        auto created = CreateQueue({{"QueueName", "ClientModifications"}});
+        auto queueUrl = GetByPath<TString>(created, "QueueUrl");
+        for (bool enableClientModifications : {false, true}) {
+            flags.SetEnableClientModifications(enableClientModifications);
+
+            auto single = SendMessage({{"QueueUrl", queueUrl}, {"MessageBody", "single"}}, enableClientModifications ? 200 : 400);
+            auto batch = SendMessageBatch({
+                {"QueueUrl", queueUrl},
+                {"Entries", NJson::TJsonArray{
+                    NJson::TJsonMap{{"Id", "first"}, {"MessageBody", "first"}},
+                    NJson::TJsonMap{{"Id", "second"}, {"MessageBody", "second"}}
+                }}
+            }, enableClientModifications ? 200 : 400);
+
+            if (enableClientModifications) {
+                UNIT_ASSERT(!GetByPath<TString>(single, "MessageId").empty());
+                UNIT_ASSERT_VALUES_EQUAL(batch["Successful"].GetArray().size(), 2);
+            } else {
+                for (const auto* result : {&single, &batch}) {
+                    UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(*result, "__type"), "AccessDeniedException");
+                    UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(*result, "message"), "Client data writes are disabled");
                 }
             }
         }
@@ -1407,6 +1569,58 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
 
         UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetPartitions().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetPartitions()[0].GetPartitionStats()->GetEndOffset(), 2); // check that message was written
+    }
+
+    Y_UNIT_TEST_F(SendMessageOmittedMessageGroupIdIsNotAPartitionKey, THttpProxyTestMock) {
+        PrepareConfigs(KikimrServer.Get());
+        KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableSQSMigrationTopicCreation(true);
+        KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableSQSMigrationCompatibility(true);
+
+        const TString queueName = "OmittedMessageGroupId";
+        auto created = CreateQueue({{"QueueName", queueName}});
+        const TString queueUrl = GetByPath<TString>(created, "QueueUrl");
+
+        SendMessage({
+            {"QueueUrl", queueUrl},
+            {"MessageBody", "omitted-single"},
+        });
+        SendMessage({
+            {"QueueUrl", queueUrl},
+            {"MessageBody", "empty-single"},
+            {"MessageGroupId", ""},
+        });
+        auto batch = SendMessageBatch({
+            {"QueueUrl", queueUrl},
+            {"Entries", NJson::TJsonArray{
+                NJson::TJsonMap{{"Id", "omitted"}, {"MessageBody", "omitted-batch"}},
+                NJson::TJsonMap{{"Id", "empty"}, {"MessageBody", "empty-batch"}, {"MessageGroupId", ""}},
+            }},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(batch["Successful"].GetArray().size(), 2);
+
+        DescribeMigrationTopicByQueueUrl(*this, queueUrl, queueName);
+        NYdb::TDriver driver(CreateDriver(KikimrGrpcPort));
+        NYdb::NScheme::TSchemeClient schemeClient(driver);
+        const TString& sqsRoot = KikimrServer->GetRuntime()->GetAppData().SqsConfig.GetRoot();
+        const TString queueResourceDir = QueueResourceDirFromQueueUrl(queueUrl, queueName, sqsRoot);
+        const auto topicPath = TryMigrationTopicPathFromScheme(schemeClient, queueResourceDir);
+        UNIT_ASSERT(topicPath.has_value());
+        driver.Stop(true);
+
+        const auto messages = ReadMessages(KikimrGrpcPort, *topicPath, 4);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 4u);
+
+        for (const TStringBuf body : {"omitted-single", "omitted-batch"}) {
+            const auto* message = FindMessage(messages, body);
+            UNIT_ASSERT_C(message, body);
+            UNIT_ASSERT_C(!message->PartitionKey.has_value(), body);
+        }
+        for (const TStringBuf body : {"empty-single", "empty-batch"}) {
+            const auto* message = FindMessage(messages, body);
+            UNIT_ASSERT_C(message, body);
+            UNIT_ASSERT_C(message->PartitionKey.has_value(), body);
+            UNIT_ASSERT_VALUES_EQUAL(*message->PartitionKey, "");
+        }
     }
 
     Y_UNIT_TEST_F(TestSendMessage_WithUserSettings, THttpProxyTestMock) {
@@ -2810,6 +3024,8 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
             UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetConsumers()[0].GetDeadLetterPolicy().GetEnabled(), true);
             UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetConsumers()[0].GetDeadLetterPolicy().GetDeadLetterQueue(), "sqs://cloud4/folder4/DLQ.fifo");
             UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetConsumers()[0].GetDeadLetterPolicy().GetCondition().GetMaxProcessingAttempts(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetRetentionPeriod(), TDuration::Minutes(1));
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Seconds(678));
         }
 
         driver.Stop(true);
@@ -2832,6 +3048,43 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
             {"QueueUrl", queueUrl},
             {"Attributes", NJson::TJsonMap{{"UnknownAttribute", "value"}}}
         }, 400);
+    }
+
+    Y_UNIT_TEST_F(TestSetQueueAttributesRetentionPeriod, THttpProxyTestMock) {
+        PrepareConfigs(KikimrServer.Get());
+        KikimrServer->GetRuntime()->GetAppData().FeatureFlags.SetEnableSQSMigrationTopicCreation(true);
+
+        const TString queueName = "SetAttrsRetention";
+        auto json = CreateQueue({
+            {"QueueName", queueName},
+            {"Attributes", NJson::TJsonMap{{"MessageRetentionPeriod", "3600"}}}
+        });
+        const TString queueUrl = GetByPath<TString>(json, "QueueUrl");
+
+        {
+            const auto description = DescribeMigrationTopicByQueueUrl(*this, queueUrl, queueName);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetRetentionPeriod(), TDuration::Minutes(1));
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Seconds(3600));
+        }
+
+        SetQueueAttributes({
+            {"QueueUrl", queueUrl},
+            {"Attributes", NJson::TJsonMap{{"MessageRetentionPeriod", "7200"}}}
+        });
+
+        {
+            const auto description = DescribeMigrationTopicByQueueUrl(*this, queueUrl, queueName);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetRetentionPeriod(), TDuration::Minutes(1));
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Seconds(7200));
+        }
+
+        const auto attrJson = GetQueueAttributes({
+            {"QueueUrl", queueUrl},
+            {"AttributeNames", NJson::TJsonArray{"MessageRetentionPeriod"}}
+        });
+        UNIT_ASSERT_VALUES_EQUAL(attrJson["Attributes"]["MessageRetentionPeriod"], "7200");
     }
 
     Y_UNIT_TEST_F(TestSetQueueAttributes_TableImplementation, THttpProxyTestMock) {

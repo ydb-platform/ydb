@@ -136,6 +136,9 @@ NKikimrPQ::TPQTabletConfig MakePQTabletConfig(
         partitionConfig->SetWriteSpeedInBytesPerSecond(parameters.writeSpeed);
         partitionConfig->SetBurstSize(parameters.writeSpeed);
     }
+    if (parameters.MirrorConsumerOffsets) {
+        partitionConfig->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    }
     partitionConfig->SetMaxCountInPartition(parameters.maxCountInPartition);
     partitionConfig->SetMaxSizeInPartition(parameters.maxSizeInPartition);
     if (parameters.storageLimitBytes > 0) {

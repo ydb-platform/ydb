@@ -65,12 +65,22 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
     Y_UNIT_TEST(PostRenameFailureFollowsVisibleRecordAndRequiresDurableRewrite) {
         TTempDir dir;
         auto file = TStateFile::Open(dir.Name(), "cluster");
-        file->SetDirectorySyncFailureForTests([] { return true; });
+        unsigned int syncAttempts = 0;
+        file->SetDirectorySyncFailureForTests([&syncAttempts] {
+            ++syncAttempts;
+            return true;
+        });
         const auto expected = WithPending();
-        UNIT_ASSERT(!file->Write(expected).empty());
+        const TString syncError = "cannot fsync state directory after rename; persistence uncertain";
+        UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), syncError);
+        UNIT_ASSERT_VALUES_EQUAL(syncAttempts, 1);
         UNIT_ASSERT(file->GetState() == expected);
         const auto bytes = TFileInput(StatePath(dir)).ReadAll();
         UNIT_ASSERT(bytes.Contains("\"mode\":\"auto\""));
+
+        UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), syncError);
+        UNIT_ASSERT_VALUES_EQUAL(syncAttempts, 2);
+
         file->SetDirectorySyncFailureForTests({});
         UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), "");
         file.reset();

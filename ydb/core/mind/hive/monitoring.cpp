@@ -920,11 +920,103 @@ public:
         return false;
     }
 
+    struct TConfigSetting {
+        TString Name;
+        TSchemeIds::State CompatibilityParam = TSchemeIds::State::DefaultState;
+    };
+
+    static const TVector<TConfigSetting>& ConfigSettings() {
+        // Keep validation and application tied to the same supported settings.
+        static const TVector<TConfigSetting> settings = {
+            {"MaxTabletsScheduled", TSchemeIds::State::MaxTabletsScheduled},
+            {"MaxBootBatchSize", TSchemeIds::State::MaxBootBatchSize},
+            {"DrainInflight", TSchemeIds::State::DrainInflight},
+            {"MaxResourceCPU", TSchemeIds::State::MaxResourceCPU},
+            {"MaxResourceMemory", TSchemeIds::State::MaxResourceMemory},
+            {"MaxResourceNetwork", TSchemeIds::State::MaxResourceNetwork},
+            {"MaxResourceCounter", TSchemeIds::State::MaxResourceCounter},
+            {"MinScatterToBalance", TSchemeIds::State::MinScatterToBalance},
+            {"MinCPUScatterToBalance"},
+            {"MinMemoryScatterToBalance"},
+            {"MinNetworkScatterToBalance"},
+            {"MinCounterScatterToBalance"},
+            {"MaxNodeUsageToKick", TSchemeIds::State::MaxNodeUsageToKick},
+            {"NodeUsageRangeToKick"},
+            {"ResourceChangeReactionPeriod", TSchemeIds::State::ResourceChangeReactionPeriod},
+            {"TabletKickCooldownPeriod", TSchemeIds::State::TabletKickCooldownPeriod},
+            {"SpreadNeighbours", TSchemeIds::State::SpreadNeighbours},
+            {"DefaultUnitIOPS", TSchemeIds::State::DefaultUnitIOPS},
+            {"DefaultUnitThroughput", TSchemeIds::State::DefaultUnitThroughput},
+            {"DefaultUnitSize", TSchemeIds::State::DefaultUnitSize},
+            {"StorageOvercommit", TSchemeIds::State::StorageOvercommit},
+            {"StorageBalanceStrategy", TSchemeIds::State::StorageBalanceStrategy},
+            {"StorageSelectStrategy", TSchemeIds::State::StorageSelectStrategy},
+            {"StorageSafeMode", TSchemeIds::State::StorageSafeMode},
+            {"RequestSequenceSize", TSchemeIds::State::RequestSequenceSize},
+            {"MinRequestSequenceSize", TSchemeIds::State::MinRequestSequenceSize},
+            {"MaxRequestSequenceSize", TSchemeIds::State::MaxRequestSequenceSize},
+            {"MetricsWindowSize", TSchemeIds::State::MetricsWindowSize},
+            {"ResourceOvercommitment", TSchemeIds::State::ResourceOvercommitment},
+            {"NodeBalanceStrategy"},
+            {"TabletBalanceStrategy"},
+            {"MinPeriodBetweenBalance"},
+            {"BalancerInflight"},
+            {"MaxMovementsOnAutoBalancer"},
+            {"ContinueAutoBalancer"},
+            {"MinPeriodBetweenEmergencyBalance"},
+            {"EmergencyBalancerInflight"},
+            {"MaxMovementsOnEmergencyBalancer"},
+            {"ContinueEmergencyBalancer"},
+            {"MinNodeUsageToBalance"},
+            {"MinPeriodBetweenReassign"},
+            {"NodeSelectStrategy"},
+            {"CheckMoveExpediency"},
+            {"SpaceUsagePenaltyThreshold"},
+            {"SpaceUsagePenalty"},
+            {"WarmUpBootWaitingPeriod"},
+            {"MaxWarmUpPeriod"},
+            {"WarmUpEnabled"},
+            {"ObjectImbalanceToBalance"},
+            {"DataCenterImbalanceToBalance"},
+            {"MaxMovementsOnDataCenterBalancer"},
+            {"ChannelBalanceStrategy"},
+            {"MaxChannelHistorySize"},
+            {"StorageInfoRefreshFrequency"},
+            {"MinStorageScatterToBalance"},
+            {"MinGroupUsageToBalance"},
+            {"StorageBalancerInflight"},
+            {"LessSystemTabletsMoves"},
+            {"ScaleRecommendationRefreshFrequency"},
+            {"ScaleOutWindowSize"},
+            {"ScaleInWindowSize"},
+            {"TargetTrackingCPUMargin"},
+            {"DryRunTargetTrackingCPU"},
+            {"NodeRestartsForPenalty"},
+            {"NodeRestartPenaltyCooldownSeconds"},
+            {"BalanceCountersRefreshFrequency"},
+            {"DataCenterChangeReactionPeriod"},
+            {"TabletEventHistorySize"},
+            {"NodeEventHistorySize"},
+            {"CountersExportMode"},
+            {"BridgeTabletPlacement"},
+            {"ExcludeSharedCacheFromNodeMemoryUsage"},
+        };
+        return settings;
+    }
+
     bool ValidateConfig(const TCgiParameters& params) {
         const auto* descriptor = Self->DatabaseConfig.GetDescriptor();
         for (const auto& [param, value] : params) {
             const auto* field = descriptor->FindFieldByName(param);
-            if (!field || field->is_repeated() || value.empty()) {
+            if (!field) {
+                continue;
+            }
+            const bool supported = AnyOf(ConfigSettings(), [&](const auto& setting) { return setting.Name == param; })
+                || param == "BalancerIgnoreTabletTypes" || param == "DefaultTabletLimit";
+            if (!supported) {
+                return InvalidConfig(param, "setting is not supported by this endpoint");
+            }
+            if (field->is_repeated() || value.empty()) {
                 continue;
             }
             switch (field->cpp_type()) {
@@ -1108,78 +1200,9 @@ public:
         const NKikimrConfig::THiveConfig previousConfig = Self->CurrentConfig;
         const NKikimrConfig::THiveConfig previousDatabaseConfig = Self->DatabaseConfig;
 
-        UpdateConfig(db, "MaxTabletsScheduled", configUpdates, TSchemeIds::State::MaxTabletsScheduled);
-        UpdateConfig(db, "MaxBootBatchSize", configUpdates, TSchemeIds::State::MaxBootBatchSize);
-        UpdateConfig(db, "DrainInflight", configUpdates, TSchemeIds::State::DrainInflight);
-        UpdateConfig(db, "MaxResourceCPU", configUpdates, TSchemeIds::State::MaxResourceCPU);
-        UpdateConfig(db, "MaxResourceMemory", configUpdates, TSchemeIds::State::MaxResourceMemory);
-        UpdateConfig(db, "MaxResourceNetwork", configUpdates, TSchemeIds::State::MaxResourceNetwork);
-        UpdateConfig(db, "MaxResourceCounter", configUpdates, TSchemeIds::State::MaxResourceCounter);
-        UpdateConfig(db, "MinScatterToBalance", configUpdates, TSchemeIds::State::MinScatterToBalance);
-        UpdateConfig(db, "MinCPUScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinMemoryScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinNetworkScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinCounterScatterToBalance", configUpdates);
-        UpdateConfig(db, "MaxNodeUsageToKick", configUpdates, TSchemeIds::State::MaxNodeUsageToKick);
-        UpdateConfig(db, "NodeUsageRangeToKick", configUpdates);
-        UpdateConfig(db, "ResourceChangeReactionPeriod", configUpdates, TSchemeIds::State::ResourceChangeReactionPeriod);
-        UpdateConfig(db, "TabletKickCooldownPeriod", configUpdates, TSchemeIds::State::TabletKickCooldownPeriod);
-        UpdateConfig(db, "SpreadNeighbours", configUpdates, TSchemeIds::State::SpreadNeighbours);
-        UpdateConfig(db, "DefaultUnitIOPS", configUpdates, TSchemeIds::State::DefaultUnitIOPS);
-        UpdateConfig(db, "DefaultUnitThroughput", configUpdates, TSchemeIds::State::DefaultUnitThroughput);
-        UpdateConfig(db, "DefaultUnitSize", configUpdates, TSchemeIds::State::DefaultUnitSize);
-        UpdateConfig(db, "StorageOvercommit", configUpdates, TSchemeIds::State::StorageOvercommit);
-        UpdateConfig(db, "StorageBalanceStrategy", configUpdates, TSchemeIds::State::StorageBalanceStrategy);
-        UpdateConfig(db, "StorageSelectStrategy", configUpdates, TSchemeIds::State::StorageSelectStrategy);
-        UpdateConfig(db, "StorageSafeMode", configUpdates, TSchemeIds::State::StorageSafeMode);
-        UpdateConfig(db, "RequestSequenceSize", configUpdates, TSchemeIds::State::RequestSequenceSize);
-        UpdateConfig(db, "MinRequestSequenceSize", configUpdates, TSchemeIds::State::MinRequestSequenceSize);
-        UpdateConfig(db, "MaxRequestSequenceSize", configUpdates, TSchemeIds::State::MaxRequestSequenceSize);
-        UpdateConfig(db, "MetricsWindowSize", configUpdates, TSchemeIds::State::MetricsWindowSize);
-        UpdateConfig(db, "ResourceOvercommitment", configUpdates, TSchemeIds::State::ResourceOvercommitment);
-        UpdateConfig(db, "NodeBalanceStrategy", configUpdates);
-        UpdateConfig(db, "TabletBalanceStrategy", configUpdates);
-        UpdateConfig(db, "MinPeriodBetweenBalance", configUpdates);
-        UpdateConfig(db, "BalancerInflight", configUpdates);
-        UpdateConfig(db, "MaxMovementsOnAutoBalancer", configUpdates);
-        UpdateConfig(db, "ContinueAutoBalancer", configUpdates);
-        UpdateConfig(db, "MinPeriodBetweenEmergencyBalance", configUpdates);
-        UpdateConfig(db, "EmergencyBalancerInflight", configUpdates);
-        UpdateConfig(db, "MaxMovementsOnEmergencyBalancer", configUpdates);
-        UpdateConfig(db, "ContinueEmergencyBalancer", configUpdates);
-        UpdateConfig(db, "MinNodeUsageToBalance", configUpdates);
-        UpdateConfig(db, "MinPeriodBetweenReassign", configUpdates);
-        UpdateConfig(db, "NodeSelectStrategy", configUpdates);
-        UpdateConfig(db, "CheckMoveExpediency", configUpdates);
-        UpdateConfig(db, "SpaceUsagePenaltyThreshold", configUpdates);
-        UpdateConfig(db, "SpaceUsagePenalty", configUpdates);
-        UpdateConfig(db, "WarmUpBootWaitingPeriod", configUpdates);
-        UpdateConfig(db, "MaxWarmUpPeriod", configUpdates);
-        UpdateConfig(db, "WarmUpEnabled", configUpdates);
-        UpdateConfig(db, "ObjectImbalanceToBalance", configUpdates);
-        UpdateConfig(db, "DataCenterImbalanceToBalance", configUpdates);
-        UpdateConfig(db, "MaxMovementsOnDataCenterBalancer", configUpdates);
-        UpdateConfig(db, "ChannelBalanceStrategy", configUpdates);
-        UpdateConfig(db, "MaxChannelHistorySize", configUpdates);
-        UpdateConfig(db, "StorageInfoRefreshFrequency", configUpdates);
-        UpdateConfig(db, "MinStorageScatterToBalance", configUpdates);
-        UpdateConfig(db, "MinGroupUsageToBalance", configUpdates);
-        UpdateConfig(db, "StorageBalancerInflight", configUpdates);
-        UpdateConfig(db, "LessSystemTabletsMoves", configUpdates);
-        UpdateConfig(db, "ScaleRecommendationRefreshFrequency", configUpdates);
-        UpdateConfig(db, "ScaleOutWindowSize", configUpdates);
-        UpdateConfig(db, "ScaleInWindowSize", configUpdates);
-        UpdateConfig(db, "TargetTrackingCPUMargin", configUpdates);
-        UpdateConfig(db, "DryRunTargetTrackingCPU", configUpdates);
-        UpdateConfig(db, "NodeRestartsForPenalty", configUpdates);
-        UpdateConfig(db, "NodeRestartPenaltyCooldownSeconds", configUpdates);
-        UpdateConfig(db, "BalanceCountersRefreshFrequency", configUpdates);
-        UpdateConfig(db, "DataCenterChangeReactionPeriod", configUpdates);
-        UpdateConfig(db, "TabletEventHistorySize", configUpdates);
-        UpdateConfig(db, "NodeEventHistorySize", configUpdates);
-        UpdateConfig(db, "CountersExportMode", configUpdates);
-        UpdateConfig(db, "BridgeTabletPlacement", configUpdates);
-        UpdateConfig(db, "ExcludeSharedCacheFromNodeMemoryUsage", configUpdates);
+        for (const auto& setting : ConfigSettings()) {
+            UpdateConfig(db, setting.Name, configUpdates, setting.CompatibilityParam);
+        }
 
         if (params.contains("BalancerIgnoreTabletTypes")) {
             auto value = params.Get("BalancerIgnoreTabletTypes");
@@ -1855,6 +1878,15 @@ public:
                    readMetrics($('#allowedMetrics'), initialSettings);
                });
 
+               function settingsRequestUrl(data) {
+                   var url = new URL(document.URL);
+                   url.hash = '';
+                   $.each(data, function(name, value) {
+                       url.searchParams.set(name, value);
+                   });
+                   return url.href;
+               }
+
                function updateConfig(button, data, name, resetMetrics) {
                    var row = $(button).closest('.row');
                    if (row.data('configRequest')) {
@@ -1870,7 +1902,7 @@ public:
                    configStatus(row, 'Saving...');
                    $.ajax({
                        type: 'POST',
-                       url: document.URL + '&' + $.param(data),
+                       url: settingsRequestUrl(data),
                        dataType: 'json',
                        success: function(result) {
                            var valid = result && result.status === 'ok' && (name

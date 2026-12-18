@@ -607,6 +607,7 @@ message TInterconnectConfig {
     // Prefer the first address of this network interface that has a matching RDMA context.
     // RdmaAddress has priority. Falls back to the local TCP interconnect address when no match is found.
     optional string RdmaInterface = 74;
+    optional uint32 RdmaTrafficClass = 75 [default = 0];
 
     message TV2Config {
         // Enables negotiation of the v2 session during the handshake. This is the ONLY field of TV2Config

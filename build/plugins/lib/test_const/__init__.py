@@ -310,14 +310,14 @@ class TestSize(Enum):
             TestRequirements.RamDisk: 32,
         },
         Medium: {
-            TestRequirements.Cpu: 4,
+            TestRequirements.Cpu: 6,
             # TestRequirements.Cpu: 8,
             TestRequirements.Ram: 32,
             # TestRequirements.Ram: 16,
             TestRequirements.RamDisk: 32,
         },
         Large: {
-            TestRequirements.Cpu: 4,
+            TestRequirements.Cpu: 6,
             TestRequirements.Ram: 32,
             TestRequirements.RamDisk: 32,
         },

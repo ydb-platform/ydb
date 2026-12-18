@@ -1,5 +1,7 @@
 UNITTEST()
 
+REQUIREMENTS(cpu:6)
+
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
     TAG(ya:fat)

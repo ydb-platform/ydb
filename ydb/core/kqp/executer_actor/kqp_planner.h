@@ -72,8 +72,14 @@ public:
         const bool EnableWatermarks;
     };
 
+    enum class EStartKqpTasksSendStatus {
+        Sent,
+        NotSent,
+        TooLarge,
+    };
+
     TKqpPlanner(TKqpPlanner::TArgs&& args);
-    bool SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown = false);
+    EStartKqpTasksSendStatus SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown = false);
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
@@ -81,7 +87,12 @@ public:
     void TaskNotStarted(ui64 taskId);
     TProgressStat::TEntry CalculateConsumptionUpdate();
     void ShiftConsumption();
-    void Submit();
+    // Returns an abort event when a request that would leave this node does not
+    // fit into the interconnect limit. Nothing has been sent in that case.
+    std::unique_ptr<IEventHandle> Submit();
+    const TString& GetStartRequestLimitError() const {
+        return StartRequestLimitError;
+    }
     ui32 GetCurrentRetryDelay(ui32 requestId);
     void Unsubscribe();
 
@@ -104,6 +115,10 @@ private:
 
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
+    TMaybe<ui32> NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId) const;
+    bool RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request);
+    void DropUnstartedTasks();
+    std::unique_ptr<IEventHandle> MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit);
 
     void LogMemoryStatistics(const TLogFunc& logFunc);
     void PrepareCheckpoints();
@@ -135,6 +150,7 @@ private:
 
     THashMap<TActorId, TProgressStat> PendingComputeActors; // Running compute actors (pure and DS)
     THashSet<ui64> PendingComputeTasks; // Not started yet, waiting resources
+    TString StartRequestLimitError;
 
     const TIntrusivePtr<TUserRequestContext>& UserRequestContext;
     const std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;

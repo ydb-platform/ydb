@@ -43,9 +43,9 @@ struct TEvKqpNode {
             : TEventPBBase(std::move(arena))
         {}
 
-        // ByteSize of this request walks every task. The planner measures it once before
-        // send and does not mutate the record afterwards, so a later interconnect
-        // CalculateSerializedSize() reuses that value instead of walking the tasks again.
+        // ByteSize of this request walks every task. The planner measures ByteSizeLong()
+        // once and remembers a size that fits in ui32. A later interconnect
+        // CalculateSerializedSize() reuses it instead of walking the tasks again.
         // A zero cache means the size has not been measured yet.
         ui32 CalculateSerializedSize() const override {
             if (CachedByteSize != 0) {
@@ -54,6 +54,16 @@ struct TEvKqpNode {
             const ui32 size = TBaseEv::CalculateSerializedSize();
             CachedByteSize = size;
             return size;
+        }
+
+        void RememberSerializedSize(ui32 size) {
+            if (size != 0) {
+                CachedByteSize = size;
+            }
+        }
+
+        bool HasRememberedSerializedSize() const {
+            return CachedByteSize != 0;
         }
     };
 

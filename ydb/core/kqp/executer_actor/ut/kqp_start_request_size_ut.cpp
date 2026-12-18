@@ -58,11 +58,13 @@ Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
         FillRequest(request, 4, 2048);
         const ui32 wire = FreshSerializedSize(request.Record);
         UNIT_ASSERT(wire > 2048u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(wire), request.Record.ByteSizeLong());
 
         const auto withinTasks = CheckStartRequestSize(request, true, wire, wire);
         UNIT_ASSERT(!withinTasks.TaskLimitExceeded);
         UNIT_ASSERT(!withinTasks.InterconnectLimitExceeded);
-        UNIT_ASSERT_VALUES_EQUAL(withinTasks.SerializedSize, wire);
+        UNIT_ASSERT_VALUES_EQUAL(withinTasks.SerializedSize, static_cast<ui64>(wire));
+        UNIT_ASSERT_VALUES_EQUAL(request.CalculateSerializedSize(), wire);
 
         TEvKqpNode::TEvStartKqpTasksRequest again;
         FillRequest(again, 4, 2048);

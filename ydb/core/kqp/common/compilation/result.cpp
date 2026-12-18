@@ -1,5 +1,6 @@
 #include "result.h"
 #include <library/cpp/json/json_writer.h>
+#include <util/charset/utf8.h>
 #include <ydb/core/util/proto_duration.h>
 
 namespace NKikimr::NKqp {
@@ -27,7 +28,8 @@ void SerializeCompileCacheQuery(NKikimrKqp::TCompileCacheQueryInfo* to, const TS
     if (query) {
         const TString& text = query->Text();
         if (text.size() > QUERY_TEXT_LIMIT) {
-            to->SetQuery(text.data(), QUERY_TEXT_LIMIT);
+            const auto prefix = Utf8TruncateRobust(text, QUERY_TEXT_LIMIT);
+            to->SetQuery(prefix.data(), prefix.size());
             to->SetIsTruncated(true);
         } else {
             to->SetQuery(text);

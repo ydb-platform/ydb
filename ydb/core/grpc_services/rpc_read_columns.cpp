@@ -346,8 +346,8 @@ private:
 
             SysViewScanActor = ctx.Register(tableScanActor.Release());
 
-            auto ackEv = MakeHolder<NKqp::TEvKqpCompute::TEvScanDataAck>(0);
-            ctx.Send(SysViewScanActor, ackEv.Release());
+            // Zero credit pauses scanners that use it for backpressure; grant the whole budget.
+            ctx.Send(SysViewScanActor, new NKqp::TEvKqpCompute::TEvScanDataAck(SysViewMaxBytes));
         }
 
         TBase::Become(&TThis::StateSysViewScan);
@@ -439,15 +439,15 @@ private:
             }
         }
 
-        auto ackEv = MakeHolder<NKqp::TEvKqpCompute::TEvScanDataAck>(0);
-        ctx.Send(ev->Sender, ackEv.Release());
-
         bool done =
                 ev->Get()->Finished ||
                 SysViewRowsReceived >= SysViewMaxRows ||
                 BlockBuilder->Bytes() >= SysViewMaxBytes;
 
-        if (done) {
+        if (!done) {
+            // Ask for the next page with the remaining byte budget.
+            ctx.Send(ev->Sender, new NKqp::TEvKqpCompute::TEvScanDataAck(SysViewMaxBytes - BlockBuilder->Bytes()));
+        } else {
             TString buffer = BlockBuilder->Finish();
             buffer.resize(BlockBuilder->Bytes());
 

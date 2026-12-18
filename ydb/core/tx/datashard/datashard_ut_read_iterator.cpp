@@ -7957,6 +7957,68 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         fixture.Check(*fixture.ReadAt(0), 2);
     }
 
+    Y_UNIT_TEST(HnswRebuildRetryDemandStaysWithinCacheGrant) {
+        THnswIndexFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto service = MakeHnswCacheId();
+        const auto cache = runtime.GetLocalServiceId(service);
+        ui64 memoryOwner = 0;
+        std::optional<ui64> limit;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() != cache) {
+                return;
+            }
+            if (ev->GetTypeRewrite() == TEvHnswCache::TEvPublish::EventType) {
+                memoryOwner = ev->Get<TEvHnswCache::TEvPublish>()->MemoryOwner;
+            } else if (limit && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = *limit;
+            }
+        });
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        const auto original = fixture.Graph(0);
+
+        const auto client = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        const auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+        UNIT_ASSERT(memoryOwner);
+        const auto originalGrant = tracker->GetLimit();
+
+        const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
+        const auto key = TSerializedCellVec::Serialize(keyCells);
+        constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
+        const auto journalBytes = THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        const auto scanBytes = THnswIndex::EstimateMemoryBytes(2, 2, 16, 4 * key.size()) + 2 * vectorBytes;
+        const ui64 tightGrant = tracker->GetUsed() + journalBytes + scanBytes - 1;
+        UNIT_ASSERT_LT(tightGrant, originalGrant);
+        limit = tightGrant;
+        tracker->SetLimit(*limit);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
+        )");
+
+        auto* shard = fixture.Shard();
+        const auto tid = shard->GetUserTables().begin()->second->LocalTid;
+        runtime.WaitFor("repeated HNSW rebuild failures", [&] {
+            const auto stats = shard->GetHnswIndexStats(tid, fixture.Id(0));
+            return stats && stats->Rebuilds >= 2 && !stats->Building;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(fixture.Graph(0) == original);
+        UNIT_ASSERT_LE(tracker->GetUsed(), tightGrant);
+        // The last scan reservation needs one byte beyond the grant.
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetDemand(memoryOwner), tightGrant + 1);
+
+        limit = originalGrant;
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.WaitFor("HNSW rebuilt after a larger grant", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > original->GetBaseVersion();
+        }, TDuration::Seconds(30));
+    }
+
     Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {
         THnswIndexFixture fixture;
         fixture.WarmAll();

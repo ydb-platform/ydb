@@ -321,9 +321,9 @@ namespace NKikimr::NDataShard {
                 Retry = true;
                 return true;
             }
-            Self->GetHnswCacheMemoryLimit();
-            if (!Self->HnswCacheMemoryTracker->GetLimit()) {
-                Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
+            const ui64 limit = Self->GetHnswCacheMemoryLimit();
+            if (!limit) {
+                Self->HnswCacheMemoryTracker->Request(Min(entry.RetryMemoryBytes, HnswInitialBuildMemoryBytes), entry.MemoryOwner);
                 // Keep a bounded demand while waiting for the first grant.
                 if (entry.InitialBuildAttemptsLeft) {
                     --entry.InitialBuildAttemptsLeft;
@@ -350,7 +350,8 @@ namespace NKikimr::NDataShard {
                     return true;
                 }
             }
-            Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
+            // Actual reservation failures can still request a larger grant.
+            Self->HnswCacheMemoryTracker->Request(Min(entry.RetryMemoryBytes, limit), entry.MemoryOwner);
             Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
             if (!entry.Changes->Valid || !entry.UntrackedTransactions.empty()) {
                 Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);

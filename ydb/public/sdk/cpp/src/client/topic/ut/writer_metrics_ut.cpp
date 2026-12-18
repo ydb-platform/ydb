@@ -694,9 +694,9 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, SendingBytes, labels), 80);
         UNIT_ASSERT_VALUES_EQUAL(Value(*registry, WrittenMessages, labels), 3);
         const std::map<std::string, std::string> units{
-            {SendingMessages, "{message}"}, {SendingBytes, "By"}, {WrittenMessages, "{message}"}};
+            {SendingMessages, "{message}"}, {SendingBytes, "By"}, {WrittenMessages, "{message}"}, {AckDuration, "s"}};
         const auto registrations = registry->GetRegistrations();
-        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), units.size());
         for (const auto& registration : registrations) {
             UNIT_ASSERT(registration.Labels == labels);
             UNIT_ASSERT_VALUES_EQUAL(registration.Unit, units.at(registration.Name));
@@ -1225,7 +1225,9 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         size_t released = 0;
         {
             std::lock_guard guard(probes->Lock);
-            UNIT_ASSERT_VALUES_EQUAL(probes->Created, registrations.size());
+            // The registrations are the probed counters and the acknowledgement histogram.
+            UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(AckDuration), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(probes->Created + 1, registrations.size());
             UNIT_ASSERT_VALUES_EQUAL(probes->Released, probes->Created);
             for (const auto& thread : probes->ReleaseThreads) {
                 UNIT_ASSERT(thread != std::this_thread::get_id());

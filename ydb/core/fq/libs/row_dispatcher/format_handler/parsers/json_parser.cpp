@@ -465,6 +465,10 @@ public:
             return true;
         }
         ParsedRows[ParsedRowsCount++] = rowId;
+        if (SkipErrors) {
+            // Only strict mode retains a failed status across subsequent rows.
+            Status = TStatus::Success();
+        }
         bool success = false;
         if (TypeMkql) {
             success = ParseNestedValue(std::move(jsonValue), resultValue, Status, TypeMkql, IsOptional);
@@ -812,7 +816,9 @@ private:
                     status.AddParentIssue(TStringBuilder() << "Failed to parse data type " << dataTypeName << " from json number (raw: '"
                                                            << TruncateString(jsonValue.raw_json_token()) << "')");
                 }
-                return resultValue.HasValue();
+                // A failed conversion may leave a previous value in this slot
+                // (for example, after a duplicate nested member).
+                return status.IsSuccess() && resultValue.HasValue();
             }
 
             case simdjson::builtin::ondemand::json_type::string: {
@@ -1254,6 +1260,9 @@ private:
             } else if (!target.Column->ParseNestedValue(element.value_unsafe(), node.Values[id], status, target.Type, target.Optional)) {
                 return false;
             }
+            if (status.IsFail()) {
+                return false;
+            }
         }
         return FinishJson(node, raw);
     }
@@ -1327,7 +1336,7 @@ private:
                            value, node.Values[id], status, target.Type, target.Optional, node.Json.empty() ? nullptr : &raw)) {
                 return false;
             }
-            return FinishJson(node, raw);
+            return status.IsSuccess() && FinishJson(node, raw);
         }
         if (node.Kind == TKind::Variant || (node.Kind == TKind::Data && !node.SamePrimitive)) {
             return ReplayLeaf(node, value);
@@ -1340,6 +1349,9 @@ private:
             TStatus status = TStatus::Success();
             if (!target.Column->ParseDataType(
                     value, node.Values[first], status, slot, target.Optional, NYql::NUdf::GetDataTypeInfo(slot).Name)) {
+                return false;
+            }
+            if (status.IsFail()) {
                 return false;
             }
             for (auto id : node.Typed) {

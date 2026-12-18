@@ -4,10 +4,12 @@
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/persqueue/counter_time_keeper/counter_time_keeper.h>
+#include <ydb/public/lib/base/msgbus_status.h>
 
 #include <utility>
 
 #include <util/generic/strbuf.h>
+#include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
@@ -168,10 +170,18 @@ void TConsumerBatchProcessor::Handle(TEvProcessBatch::TPtr& ev, const NActors::T
 
         auto it = BatchCutters.find(dataChunk.GetCodec());
         if (it == BatchCutters.end()) {
-            if (addResult(originalResult)) {
-                break;
+            const ui64 offset = originalResult.GetOffset();
+            if ((offset < context.Offset && context.Offset - offset >= originalResult.GetLogicalMessageCount())
+                || (context.LastOffset != 0 && offset >= context.LastOffset)) {
+                continue;
             }
-            continue;
+            readResult->ClearResult();
+            nativeEvent->Response->SetStatus(NMsgBusProxy::MSTATUS_ERROR);
+            nativeEvent->Response->SetErrorCode(NPersQueue::NErrorCode::BAD_REQUEST);
+            nativeEvent->Response->SetErrorReason(TStringBuilder()
+                << "Unsupported batch codec " << (dataChunk.HasCodec() ? dataChunk.GetCodec() + 1 : 0)
+                << ": the client does not support it and the server cannot decode it");
+            break;
         }
 
         TBatchCutterData data(originalResult, std::move(dataChunk));

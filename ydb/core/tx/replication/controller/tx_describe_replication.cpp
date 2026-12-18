@@ -42,11 +42,6 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         PassAway();
     }
 
-    void Reply() {
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, std::move(Result)));
-        PassAway();
-    }
-
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
@@ -141,13 +136,6 @@ public:
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         if (!YdbProxy || Targets.empty()) {
             return Reply();
-        }
-
-        // Source statistics are optional: even a live proxy may never receive
-        // a response from the source. Return the available results on timeout.
-        Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup());
-        for (const auto& [id, _] : Targets) {
-            DescribeTarget(id);
         }
 
         // Source statistics are optional: even a live proxy may never receive

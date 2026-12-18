@@ -5,6 +5,7 @@
 
 #include <ydb/public/api/protos/ydb_import.pb.h>
 
+#include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -14,6 +15,7 @@
 #include <ydb/core/io_formats/ydb_dump/csv_ydb_dump.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/scheduler_cookie.h>
 
 #include <yql/essentials/public/udf/udf_types.h>
 
@@ -35,6 +37,7 @@ using TEvImportDataRequest = TGrpcRequestOperationCall<Ydb::Import::ImportDataRe
     Ydb::Import::ImportDataResponse>;
 
 class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true> {
+    using TBase = TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>;
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
     using TResolve = NSchemeCache::TSchemeCacheRequest;
@@ -108,6 +111,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     STATEFN(StateGetProxyServices) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxUserProxy::TEvGetProxyServicesResponse, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         }
     }
 
@@ -135,6 +139,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     STATEFN(StateResolvePath) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         }
     }
 
@@ -258,6 +263,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     STATEFN(StateResolveKeys) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvResolveKeySetResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         }
     }
 
@@ -469,6 +475,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             hFunc(TEvDataShard::TEvUploadRowsResponse, Handle);
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         }
     }
 
@@ -506,10 +513,14 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         Reply(StatusIds::INTERNAL_ERROR, TIssuesIds::DEFAULT_ERROR, "Pipe cache is not available");
     }
 
-public:
-    using TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>::TRpcRequestActor;
+    void Handle(TEvents::TEvWakeup::TPtr&) {
+        Reply(StatusIds::TIMEOUT, TIssuesIds::DEFAULT_ERROR, "Deadline exceeded");
+    }
 
-    void Bootstrap() {
+public:
+    using TBase::TBase;
+
+    void Bootstrap(const TActorContext& ctx) {
         if (!AppData()->FeatureFlags.GetEnableClientModifications()) {
             return Reply(StatusIds::PRECONDITION_FAILED, TIssuesIds::DEFAULT_ERROR,
                 "Client data writes are disabled");
@@ -524,7 +535,21 @@ public:
         const auto& params = GetProtoRequest()->operation_params();
         const auto timeout = params.has_operation_timeout() ? Min(GetDuration(params.operation_timeout()), MAX_TIMEOUT) : MAX_TIMEOUT;
         Deadline = AppData()->TimeProvider->Now() + timeout;
+        TimeoutCookie.Reset(ISchedulerCookie::Make2Way());
+        TimeoutTimer = CreateLongTimer(ctx, timeout,
+            new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup()), AppData(ctx)->UserPoolId, TimeoutCookie.Get());
         GetProxyServices();
+    }
+
+    void PassAway() override {
+        if (LeaderPipeCache) {
+            Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        }
+        TimeoutCookie.Detach();
+        if (TimeoutTimer) {
+            Send(TimeoutTimer, new TEvents::TEvPoisonPill());
+        }
+        TBase::PassAway();
     }
 
 private:
@@ -532,6 +557,8 @@ private:
     THashMap<TString, TSysTables::TTableColumnInfo> Columns;
     THolder<TKeyDesc> KeyDesc;
     TInstant Deadline;
+    TActorId TimeoutTimer;
+    TSchedulerCookieHolder TimeoutCookie;
     bool SchemaSyncRequested = false;
     TMaybe<TString> SchemaMismatch;
 

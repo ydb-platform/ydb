@@ -416,7 +416,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_VALUES_EQUAL_C(*uploadSchemaVersion, expectedVersion, "ImportData must send the resolved table schema version");
     }
 
-    Y_UNIT_TEST_TWIN(ImportDataRetriesCompatibleSchema, StaleCache) {
+    Y_UNIT_TEST_QUAD(ImportDataRetriesCompatibleSchema, StaleCache, WithTimeout) {
         TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto client = kikimr.GetTableClient();
@@ -429,6 +429,11 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         importSettings.AppendColumns("Key").AppendColumns("Value");
         const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n"), importSettings));
         UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+        const auto operationTimeout = TDuration::Seconds(10);
+        if constexpr (WithTimeout) {
+            runtime.SetFastSimulatedTime(false);
+            importSettings.OperationTimeout(operationTimeout).ClientTimeout(TDuration::Minutes(1));
+        }
 
         const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
         NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, [&](const auto& ev) {
@@ -463,6 +468,27 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         runtime.WaitFor("ImportData schema synchronization or response", [&] {
             return !sync.empty() || pending.HasValue() || pending.HasException();
         });
+        if constexpr (WithTimeout) {
+            UNIT_ASSERT(!sync.empty());
+            NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> retries(runtime);
+            runtime.AdvanceCurrentTime(operationTimeout);
+            runtime.WaitFor("ImportData operation timeout", [&] {
+                return pending.HasValue() || pending.HasException();
+            }, TDuration::Seconds(5));
+            const auto result = pending.ExtractValue();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::TIMEOUT, result.GetIssues().ToString());
+
+            updates.Stop().Unblock();
+            sync.Stop().Unblock();
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT(retries.empty());
+
+            const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key FROM `/Root/Test` ORDER BY Key",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+            CompareYson("[[1u]]", FormatResultSetYson(read.GetResultSet(0)));
+            return;
+        }
         // Restore the delivery order between the schema notification and the sync response.
         updates.Stop().Unblock();
         sync.Stop().Unblock();

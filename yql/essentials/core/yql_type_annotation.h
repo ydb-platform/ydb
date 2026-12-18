@@ -418,6 +418,10 @@ struct TLineageSettings {
         return Flags.contains("distinctreadschemas");
     }
 
+    bool FixFlattenColumns() const {
+        return Flags.contains("fixflattencolumns");
+    }
+
     THashSet<TString> Flags;
     bool EnableLineage = false;
     bool EnableStandaloneLineage = false;

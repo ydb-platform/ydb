@@ -49,6 +49,7 @@ struct TWriteReplies {
     std::vector<TPendingWriteReply> Replies;
     TInstant StartTime;
     TDuration TransactionTime;
+    TMonotonic DelayedAt = TMonotonic::Zero();
 
     size_t GetCount() const {
         return Replies.size();
@@ -125,6 +126,7 @@ class TQueuedNoTxWrite {
     const TInstant StartTime;
     TDuration TransactionTime;
     bool Aborted = false;
+    YDB_READONLY(TMonotonic, EnqueuedAt, TActivationContext::Monotonic());
 
 public:
     TQueuedNoTxWrite(TOperationWriteId ownerId, std::vector<TPendingWriteReply>&& replies, TInstant startTime);

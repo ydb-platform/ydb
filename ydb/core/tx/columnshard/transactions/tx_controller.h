@@ -499,7 +499,7 @@ private:
     // A reserved snapshot blocks later transactions until CompleteEnqueue() installs the portions.
     std::map<NOlap::TSnapshot, std::shared_ptr<TQueuedNoTxWrite>> NoTxQueue;
     std::set<NOlap::TSnapshot> RunningPlannedTxs;
-    std::set<NOlap::TSnapshot> RunningNoTxWrites;
+    std::map<NOlap::TSnapshot, TMonotonic> RunningNoTxWrites;
     std::map<ui64, std::vector<TWriteReplies>> NoTxRepliesByStep;
     TTxProgressCounters Counters;
 
@@ -508,6 +508,8 @@ private:
 
 private:
     std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const;
+    void PingTimeouts(TMonotonic now);
+    void UpdateNoTxWaitTimes(TMonotonic now) const;
     void QueuePlannedTx(const NOlap::TSnapshot& snapshot);
     bool AbortTx(const TPlanQueueItem planQueueItem);
     ITransactionOperator::TPtr MoveOperatorToCompleting(const ui64 txId);
@@ -541,11 +543,7 @@ public:
         return resultClass;
     }
 
-    void PingTimeouts(const TMonotonic now) {
-        if (const auto next = GetNextTxToExecute(); next && next->Kind == EQueueEntryKind::PlannedTx) {
-            GetTxOperator(next->Snapshot.GetTxId(), ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
-        }
-    }
+    void OnWakeup(TMonotonic now);
 
     ui64 GetMemoryUsage() const;
     bool HaveOutdatedTxs() const;

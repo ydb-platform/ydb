@@ -304,6 +304,20 @@ public:
         return reader.GetRecordsCount();
     }
 
+    void RefreshNoTxWaitTimes() {
+        Runtime.SimulateSleep(TDuration::MilliSeconds(20));
+        Tablet().GetProgressTxController().OnWakeup(Runtime.GetCurrentMonotonicTime());
+    }
+
+    ui64 LatencySamples(EPercentileCounters counter) {
+        const auto& histogram = Tablet().GetTabletCounters().GetValue(counter);
+        ui64 count = 0;
+        for (ui32 i = 0; i < histogram.GetRangeCount(); ++i) {
+            count += histogram.GetRangeValue(i);
+        }
+        return count;
+    }
+
     void WaitForScanQueuedBySnapshot() {
         Runtime.WaitFor("scan queued for its snapshot", [&] {
             return Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT) == 1;
@@ -378,6 +392,30 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.ExpectNoTxReply(shard.Sender);
         shard.ExpectNoTxReply(secondSender);
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
+    }
+
+    Y_UNIT_TEST(ImmediateCommitIsCountedBeforeDelayedReplies) {
+        TTestShard shard;
+        const auto& counters = shard.Tablet().GetTabletCounters();
+        const auto step = shard.PrepareFutureNoTxCommit();
+        const auto secondSender = shard.Runtime.AllocateEdgeActor();
+        shard.SubmitTwoNoTxWrites(secondSender);
+        shard.WaitForCommittedPortions(1);
+        shard.RefreshNoTxWaitTimes();
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_IMMEDIATELY_BATCHES), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_REQUESTS), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_REPLY_REQUESTS), 2);
+        UNIT_ASSERT_GE(counters.GetValue(COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS), 20);
+        UNIT_ASSERT_VALUES_EQUAL(shard.LatencySamples(COUNTER_NO_TX_REPLY_DELAY), 0);
+
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, step);
+        shard.ExpectNoTxReply(shard.Sender);
+        shard.ExpectNoTxReply(secondSender);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_REQUESTS), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_REPLY_REQUESTS), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS), 0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.LatencySamples(COUNTER_NO_TX_REPLY_DELAY), 1);
     }
 
     Y_UNIT_TEST(MediatorNotificationRequestsNextPendingReplyStep) {
@@ -573,6 +611,39 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesInFly(), 0);
         UNIT_ASSERT_VALUES_EQUAL(TOverload::GetShardWritesSizeInFly(), 0);
         UNIT_ASSERT(!TOverload::IsWriteSideOverloaded());
+    }
+
+    Y_UNIT_TEST(QueuedBatchCountersChangeOnCommitCompletion) {
+        TTestShard shard;
+        const auto& counters = shard.Tablet().GetTabletCounters();
+        const auto step = shard.StartDistributedCommitWithSchemaChange();
+        const auto secondSender = shard.Runtime.AllocateEdgeActor();
+        shard.SubmitTwoNoTxWrites(secondSender);
+        shard.WaitForInsertedPortions(2);
+        shard.RefreshNoTxWaitTimes();
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_REQUESTS), 0);
+        UNIT_ASSERT_GE(counters.GetValue(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS), 20);
+
+        auto commits = shard.BlockCommitCompletion();
+        shard.SendPeerVote(step);
+        shard.WaitForBlockedCommit(commits);
+        shard.RefreshNoTxWaitTimes();
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES), 1);
+        UNIT_ASSERT_GE(counters.GetValue(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS), 40);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_FROM_QUEUE_BATCHES), 0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.LatencySamples(COUNTER_NO_TX_ENQUEUE_TO_COMPLETION), 0);
+
+        commits.Stop().Unblock();
+        shard.ExpectPlannedTxReply(TxId);
+        shard.ExpectNoTxReply(shard.Sender);
+        shard.ExpectNoTxReply(secondSender);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_FROM_QUEUE_BATCHES), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_REQUESTS), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_IMMEDIATELY_BATCHES), 0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.LatencySamples(COUNTER_NO_TX_ENQUEUE_TO_COMPLETION), 1);
     }
 
     Y_UNIT_TEST(QueuedNoTxBatchBreaksReadLocksForBothKeys) {
@@ -776,6 +847,11 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT(reply);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetTxId(), requestTxId);
+        const auto& counters = shard.Tablet().GetTabletCounters();
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_WAITING_COMMIT_BATCHES), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_REQUESTS), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_ABORTED_FROM_QUEUE_BATCHES), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetValue(COUNTER_NO_TX_COMMITTED_FROM_QUEUE_BATCHES), 0);
         UNIT_ASSERT(!operations.GetOperationOptional(writeId));
         UNIT_ASSERT(!operations.GetLockOptional(locks.front()));
         UNIT_ASSERT(!controller.GetLastPendingNoTxSnapshot());

@@ -372,8 +372,7 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup::MANUAL"},
             {"tabletId", TabletID()});
-        const TMonotonic now = TMonotonic::Now();
-        GetProgressTxController().PingTimeouts(now);
+        GetProgressTxController().OnWakeup(ctx.Monotonic());
         ctx.Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup(0));
     } else if (ev->Get()->Tag == 1) {
         DrainWriteQueue(ctx, true);

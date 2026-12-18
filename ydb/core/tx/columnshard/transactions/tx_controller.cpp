@@ -32,7 +32,8 @@ bool TTxController::HaveOutdatedTxs() const {
 
 ui64 TTxController::GetMemoryUsage() const {
     return (Operators.size() + CompletingOperators.size()) * (sizeof(TTxController::ITransactionOperator) + 24) +
-           (PlanQueue.size() + RunningPlannedTxs.size() + RunningNoTxWrites.size()) * sizeof(NOlap::TSnapshot) +
+           (PlanQueue.size() + RunningPlannedTxs.size()) * sizeof(NOlap::TSnapshot) +
+           RunningNoTxWrites.size() * sizeof(decltype(RunningNoTxWrites)::value_type) +
            NoTxQueue.size() * sizeof(decltype(NoTxQueue)::value_type) + DeadlineQueue.size() * sizeof(TPlanQueueItem);
 }
 
@@ -60,7 +61,7 @@ std::optional<NOlap::TSnapshot> TTxController::GetFirstPlannedSnapshot() const {
 
 std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingNoTxSnapshot() const {
     if (!RunningNoTxWrites.empty()) {
-        return *RunningNoTxWrites.begin();
+        return RunningNoTxWrites.begin()->first;
     }
     if (!NoTxQueue.empty()) {
         return NoTxQueue.begin()->first;
@@ -73,7 +74,7 @@ std::optional<NOlap::TSnapshot> TTxController::GetLastPendingNoTxSnapshot() cons
         return NoTxQueue.rbegin()->first;
     }
     if (!RunningNoTxWrites.empty()) {
-        return *RunningNoTxWrites.rbegin();
+        return RunningNoTxWrites.rbegin()->first;
     }
     return std::nullopt;
 }
@@ -273,7 +274,8 @@ bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrit
 
 void TTxController::ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
-    YDB_LOG_VERIFY(NoTxQueue.emplace(snapshot, nullptr).second, {"snapshot", snapshot});
+    const auto [_, inserted] = NoTxQueue.emplace(snapshot, nullptr);
+    YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
 }
 
 void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write) {
@@ -288,12 +290,16 @@ void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
 }
 
 std::shared_ptr<TQueuedNoTxWrite> TTxController::TryStartNoTxWrite(const NOlap::TSnapshot& snapshot) {
-    auto next = NoTxQueue.begin();
-    YDB_LOG_VERIFY(next != NoTxQueue.end() && next->first == snapshot);
-    if (!next->second) {
+    const auto next = NoTxQueue.begin();
+    YDB_LOG_ENSURE(next != NoTxQueue.end(), {"snapshot", snapshot});
+    const auto& [nextSnapshot, write] = *next;
+    YDB_LOG_ENSURE(nextSnapshot == snapshot, {"expected", snapshot}, {"actual", nextSnapshot});
+    if (!write) {
         return nullptr;
     }
-    YDB_LOG_VERIFY(RunningNoTxWrites.insert(snapshot).second);
+
+    const auto [_, inserted] = RunningNoTxWrites.emplace(snapshot, write->GetEnqueuedAt());
+    YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
     return std::move(NoTxQueue.extract(next).mapped());
 }
 
@@ -316,7 +322,38 @@ void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(RunningNoTxWrites.erase(snapshot), {"snapshot", snapshot});
 }
 
+void TTxController::OnWakeup(TMonotonic now) {
+    PingTimeouts(now);
+    UpdateNoTxWaitTimes(now);
+}
+
+void TTxController::PingTimeouts(TMonotonic now) {
+    if (const auto next = GetNextTxToExecute(); next && next->Kind == EQueueEntryKind::PlannedTx) {
+        GetTxOperator(next->Snapshot.GetTxId(), ETxOperatorStatus::InProgress)->PingTimeout(Owner, now);
+    }
+}
+
+void TTxController::UpdateNoTxWaitTimes(TMonotonic now) const {
+    const auto& counters = Owner.GetTabletCounters();
+    if (!RunningNoTxWrites.empty()) {
+        const auto& [_, enqueuedAt] = *RunningNoTxWrites.begin();
+        counters.SetCounter(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS, (now - enqueuedAt).MilliSeconds());
+    } else if (!NoTxQueue.empty()) {
+        const auto& [_, write] = *NoTxQueue.begin();
+        if (write) {
+            counters.SetCounter(COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS, (now - write->GetEnqueuedAt()).MilliSeconds());
+        }
+    }
+
+    if (!NoTxRepliesByStep.empty()) {
+        const auto& [_, batches] = *NoTxRepliesByStep.begin();
+        counters.SetCounter(COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS, (now - batches.front().DelayedAt).MilliSeconds());
+    }
+}
+
 void TTxController::DelayNoTxReplies(ui64 step, TWriteReplies&& replies) {
+    replies.DelayedAt = TActivationContext::Monotonic();
+    Owner.Counters.GetTabletCounters()->OnNoTxRepliesDelayed(replies.GetCount());
     NoTxRepliesByStep[step].push_back(std::move(replies));
 }
 
@@ -326,15 +363,18 @@ void TTxController::SendReadyNoTxReplies(const TActorContext& ctx) {
     }
     const ui64 observedStep = SnapshotOrdering.GetMaxObservedStep();
     auto it = NoTxRepliesByStep.begin();
-    while (it != NoTxRepliesByStep.end() && it->first <= observedStep) {
-        for (auto& replies : it->second) {
+    while (it != NoTxRepliesByStep.end()) {
+        auto& [step, batches] = *it;
+        if (step > observedStep) {
+            Owner.MediatorTime.WaitStep(step, ctx);
+            return;
+        }
+        for (auto& replies : batches) {
+            Owner.Counters.GetTabletCounters()->OnDelayedNoTxRepliesSent(replies.GetCount(), ctx.Monotonic() - replies.DelayedAt);
             Owner.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, replies.GetCount());
             replies.Send(Owner.Counters, EOperationBehaviour::NoTxWrite, ctx);
         }
         it = NoTxRepliesByStep.erase(it);
-    }
-    if (it != NoTxRepliesByStep.end()) {
-        Owner.MediatorTime.WaitStep(it->first, ctx);
     }
 }
 

@@ -270,10 +270,13 @@ void TNoTxWrite::Complete(const TActorContext& ctx) {
 
     TWriteReplies replies{ std::move(PendingReplies), StartTime, TransactionTime };
     // A fresh read after success must include the step at which this write committed.
-    if (!CommitSnapshot.IsZero() && Self->WaitForPlanStep(CommitSnapshot.GetPlanStep(), ctx)) {
-        Self->Counters.GetWritesMonitor()->OnFinishWrite(BytesReservedInOverloadManager, /*writesCount=*/0);
-        Self->GetProgressTxController().DelayNoTxReplies(CommitSnapshot.GetPlanStep(), std::move(replies));
-        return;
+    if (!CommitSnapshot.IsZero()) {
+        Self->Counters.GetTabletCounters()->OnNoTxCommittedImmediately(replies.GetCount());
+        if (Self->WaitForPlanStep(CommitSnapshot.GetPlanStep(), ctx)) {
+            Self->Counters.GetWritesMonitor()->OnFinishWrite(BytesReservedInOverloadManager, /*writesCount=*/0);
+            Self->GetProgressTxController().DelayNoTxReplies(CommitSnapshot.GetPlanStep(), std::move(replies));
+            return;
+        }
     }
     ReleaseWriteBytesAndCount();
     replies.Send(Self->Counters, EOperationBehaviour::NoTxWrite, ctx);
@@ -295,6 +298,7 @@ void TNoTxWrite::CompleteEnqueue(const TActorContext& ctx) {
     // Keep each request counted until publication so a stalled queue still limits new writes.
     Self->Counters.GetWritesMonitor()->OnFinishWrite(BytesReservedInOverloadManager, /*writesCount=*/0);
 
+    Self->Counters.GetTabletCounters()->OnNoTxEnqueued();
     auto write = std::make_shared<TQueuedNoTxWrite>(owner->GetWriteId(), std::move(PendingReplies), StartTime);
     Self->GetProgressTxController().QueueNoTxWrite(CommitSnapshot, std::move(write));
     Self->EnqueueProgressTx(ctx);
@@ -345,6 +349,7 @@ void TQueuedNoTxWrite::Complete(TColumnShard& shard, const TActorContext& ctx) {
     auto& operations = shard.GetOperationsManager();
     const auto owner = operations.GetOperationVerified(OwnerId);
     const auto lockId = owner->GetLockId();
+    shard.Counters.GetTabletCounters()->OnQueuedNoTxFinished(PendingReplies.size(), ctx.Monotonic() - EnqueuedAt, Aborted);
     shard.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, PendingReplies.size());
     if (Aborted) {
         operations.AbortTransactionOnComplete(shard, /*txId=*/0, lockId);

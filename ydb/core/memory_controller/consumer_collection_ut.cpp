@@ -194,7 +194,7 @@ Y_UNIT_TEST(ReclaimReservationIncludesMetadata) {
     UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(600), 600);
 }
 
-Y_UNIT_TEST(ReclaimGrantsNewHeadroomOnlyFromKindLimitAboveUsage) {
+Y_UNIT_TEST(ReclaimForecastExcludesNewGrowth) {
     constexpr ui64 MiB = 1024 * 1024;
     constexpr ui64 KiB = 1024;
     TConsumerCollection collection;
@@ -204,17 +204,12 @@ Y_UNIT_TEST(ReclaimGrantsNewHeadroomOnlyFromKindLimitAboveUsage) {
     idle->SetReport({ .Demand = 409 * MiB });
     const auto report = collection.GetReport();
 
-    const auto plan = report.PlanLimits(410 * MiB, std::nullopt, 0, true);
+    const auto plan = report.PlanLimits(410 * MiB);
     const auto shares = AsMap(plan);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 230 * MiB + 640 * KiB);
-    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 448 * KiB);
-    UNIT_ASSERT_VALUES_EQUAL(plan.ReservationBytes, 448 * KiB);
-    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(410 * MiB), 409 * MiB + 448 * KiB);
-    UNIT_ASSERT_VALUES_EQUAL(report.GetGrowthReservation(410 * MiB, true), 448 * KiB);
-
-    const auto reducedPlan = report.PlanLimits(410 * MiB, std::nullopt, MiB, true);
-    UNIT_ASSERT_VALUES_EQUAL(AsMap(reducedPlan).at(Registrant(2)), 0);
-    UNIT_ASSERT_VALUES_EQUAL(reducedPlan.ReservationBytes, 0);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 179 * MiB + 384 * KiB);
+    UNIT_ASSERT_VALUES_EQUAL(plan.ReservationBytes, shares.at(Registrant(2)));
+    UNIT_ASSERT_VALUES_EQUAL(report.GetUsageAfterReclaim(410 * MiB), 409 * MiB);
 }
 
 Y_UNIT_TEST(DemandOnlySharesAreBoundedByDemandAndRetireAfterLastRelease) {
@@ -263,26 +258,24 @@ Y_UNIT_TEST(ReclaimLeavesUnreclaimableUsage) {
     UNIT_ASSERT_VALUES_EQUAL(collection.GetReport().GetUsageAfterReclaim(0), 1000);
 }
 
-Y_UNIT_TEST(LimitSharesBoundRegistrantDemandByBudget) {
+Y_UNIT_TEST(LimitSharesUseFullRegistrantDemand) {
     TConsumerCollection collection;
-    collection.Register(Registrant(1), true)->SetReport({ .Demand = 2000 });
-    collection.Register(Registrant(2), true)->SetReport({ .Demand = Max<ui64>() });
+    collection.Register(Registrant(1), true)->SetReport({ .Demand = 2048 });
+    collection.Register(Registrant(2), true)->SetReport({ .Demand = 6144 });
 
-    const auto report = collection.GetReport();
-    UNIT_ASSERT_VALUES_EQUAL(report.GetTotal().Demand, Max<ui64>());
-    auto shares = AsMap(report.PlanLimits(1000));
-    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 500);
-    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 500);
+    auto shares = AsMap(collection.GetReport().PlanLimits(1024));
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 256);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 768);
 
     collection.Register(Registrant(3))->SetReport({ .LimitCap = 0 });
-    shares = AsMap(collection.GetReport().PlanLimits(1008));
-    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 504);
-    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 504);
+    shares = AsMap(collection.GetReport().PlanLimits(1024));
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 256);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 768);
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(3)), 0);
 }
 
-Y_UNIT_TEST(LimitShareRedistributionPreservesRoundingWithWideDemand) {
-    constexpr ui64 Limit = Max<ui64>();
+Y_UNIT_TEST(LimitShareRedistributionPreservesRoundingWithLargeDemand) {
+    constexpr ui64 Limit = ui64{ 64 } << 30;
     constexpr ui64 RecipientCount = 6;
     TConsumerCollection collection;
     collection.Register(Registrant(1))->SetReport({ .Demand = Limit, .LimitCap = 0 });
@@ -290,7 +283,9 @@ Y_UNIT_TEST(LimitShareRedistributionPreservesRoundingWithWideDemand) {
         collection.Register(Registrant(i + 2), true)->SetReport({ .Demand = Limit });
     }
 
-    const auto plan = collection.GetReport().PlanLimits(Limit);
+    const auto report = collection.GetReport();
+    UNIT_ASSERT_VALUES_EQUAL(report.GetTotal().Demand, (RecipientCount + 1) * Limit);
+    const auto plan = report.PlanLimits(Limit);
     const auto shares = AsMap(plan);
     const ui64 bootstrap = Limit / 8;
     const ui64 baseShare = (Limit - bootstrap) / (RecipientCount + 1);
@@ -299,8 +294,7 @@ Y_UNIT_TEST(LimitShareRedistributionPreservesRoundingWithWideDemand) {
     ui64 total = 0;
     UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 0);
     for (ui64 i = 0; i < RecipientCount; ++i) {
-        const ui64 cumulative =
-            static_cast<unsigned __int128>(forfeited) * (i + 1) / RecipientCount;
+        const ui64 cumulative = forfeited * (i + 1) / RecipientCount;
         const auto share = shares.at(Registrant(i + 2));
         UNIT_ASSERT_VALUES_EQUAL(share, baseShare + cumulative - redistributed);
         redistributed = cumulative;

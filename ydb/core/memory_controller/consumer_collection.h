@@ -42,11 +42,6 @@ struct TConsumerLimitPlan {
     ui64 ReservationBytes = 0;
 };
 
-struct TMinimumGrowthBudget {
-    ui64 Allowed;
-    ui64 Requested;
-};
-
 // Per-kind set of registrants owned by the memory controller; every method runs on its thread.
 class TConsumerCollection {
 public:
@@ -59,14 +54,9 @@ public:
         TConsumerLimitPlan PlanLimits(
             ui64 kindLimit,
             std::optional<ui64> proportionalLimit = std::nullopt,
-            ui64 limitReduction = 0,
-            bool reclaim = false,
-            const std::optional<TMinimumGrowthBudget>& minimumGrowth = std::nullopt) const;
+            ui64 limitReduction = 0) const;
         ui64 GetCappedLimit(ui64 kindLimit) const;
-        ui64 GetGrowthReservation(
-            ui64 limitBytes,
-            bool reclaim = false,
-            const std::optional<TMinimumGrowthBudget>& minimumGrowth = std::nullopt) const;
+        ui64 GetGrowthReservation(ui64 limitBytes) const;
         ui64 GetUsageAfterReclaim(ui64 limitBytes) const;
 
     private:
@@ -85,8 +75,6 @@ public:
         void ComputeLimitShares(
             ui64 kindLimit,
             std::optional<ui64> proportionalLimit,
-            bool reclaim,
-            const std::optional<TMinimumGrowthBudget>& minimumGrowth,
             const TVisitor& visit) const;
 
         TVector<TEntry> Entries;
@@ -106,6 +94,7 @@ public:
     }
 
     // Snapshot of the clamped reports, including usage still held by retiring registrants
+    // The total demand in the snapshot must be less than Max<ui64>()
     TReport GetReport() const;
 
 private:

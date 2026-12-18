@@ -73,8 +73,7 @@ TConsumerCollection::TReport TConsumerCollection::GetReport() const {
             report.Demand = report.Used;
         }
         collectionReport.Total.Used += report.Used;
-        collectionReport.Total.Demand +=
-            Min(report.Demand, Max<ui64>() - collectionReport.Total.Demand);
+        collectionReport.Total.Demand += report.Demand;
         collectionReport.Total.Reclaimable += report.Reclaimable;
         collectionReport.Total.MetadataBytes += report.MetadataBytes;
         collectionReport.BootstrapConsumers += !consumer->DemandOnly;
@@ -85,60 +84,33 @@ TConsumerCollection::TReport TConsumerCollection::GetReport() const {
 
 class TConsumerCollection::TReport::TLimitShares {
 public:
-    TLimitShares(
-        const TReport& report,
-        ui64 kindLimit,
-        std::optional<ui64> proportionalLimit,
-        bool reclaim,
-        const std::optional<TMinimumGrowthBudget>& minimumGrowth)
-        : CapShares(reclaim || minimumGrowth.has_value())
-        , RetainShares(proportionalLimit.has_value())
-        , MinimumGrowth(minimumGrowth)
+    TLimitShares(const TReport& report, ui64 kindLimit, std::optional<ui64> retentionLimit)
+        : RetainUsed(retentionLimit.has_value())
         , Base{ kindLimit }
-        , Growth{ CapShares ? kindLimit - Min(kindLimit, report.Total.Used) : 0 }
-        , Proportional{ proportionalLimit.value_or(0) }
-    {
-        if (!kindLimit && !proportionalLimit.value_or(0)) {
+        , Retention{ retentionLimit.value_or(0) } {
+        if (!kindLimit && !retentionLimit.value_or(0)) {
             return;
         }
-        for (const auto& entry : report.Entries) {
-            Base.CountDemand(entry);
-            Growth.CountDemand(entry);
-            Proportional.CountDemand(entry);
-        }
-        Base.FinalizeDemand(report.BootstrapConsumers);
-        Growth.FinalizeDemand(report.BootstrapConsumers);
-        Proportional.FinalizeDemand(report.BootstrapConsumers);
+        Base.FinalizeDemand(report.BootstrapConsumers, report.Total.Demand);
+        Retention.FinalizeDemand(report.BootstrapConsumers, report.Total.Demand);
 
         // Redistribute only cap forfeiture. Rounding and retiring shares stay unassigned.
         if (report.Entries.size() > 1) {
             for (const auto& entry : report.Entries) {
                 if (!entry.Retiring) {
                     Base.CountForfeiture(entry);
-                    Growth.CountForfeiture(entry);
-                    Proportional.CountForfeiture(entry);
+                    Retention.CountForfeiture(entry);
                 }
             }
             Base.FinalizeRedistribution();
-            Growth.FinalizeRedistribution();
-            Proportional.FinalizeRedistribution();
+            Retention.FinalizeRedistribution();
         }
     }
 
     ui64 TakeShare(const TEntry& entry) {
         ui64 share = Base.TakeShare(entry);
-        if (CapShares) {
-            const ui64 capped = Min(share, entry.Report.Used + Growth.TakeShare(entry));
-            ui64 extra = 0;
-            if (MinimumGrowth && share > capped) {
-                const auto scaled =
-                    static_cast<unsigned __int128>(share - capped) * MinimumGrowth->Allowed;
-                extra = static_cast<ui64>(scaled / MinimumGrowth->Requested);
-            }
-            share = capped + extra;
-        }
-        if (RetainShares) {
-            share = Max(share, Min(entry.Report.Used, Proportional.TakeShare(entry)));
+        if (RetainUsed) {
+            share = Max(share, Min(entry.Report.Used, Retention.TakeShare(entry)));
         }
         return share;
     }
@@ -149,16 +121,13 @@ private:
         explicit TSplit(ui64 limit)
             : Limit(limit) {}
 
-        void CountDemand(const TEntry& entry) {
-            TotalDemand += GetDemand(entry);
-        }
-
-        void FinalizeDemand(size_t bootstrapConsumers) {
+        void FinalizeDemand(size_t bootstrapConsumers, ui64 totalDemand) {
+            TotalDemand = totalDemand;
             // A bootstrap share lets a cache reporting only Used grow from zero
             const ui64 bootstrap =
                 bootstrapConsumers ? Limit / BootstrapLimitDivisor / bootstrapConsumers : 0;
             const ui64 rest = Limit - bootstrap * bootstrapConsumers;
-            CoveredDemand = Min<unsigned __int128>(TotalDemand, rest);
+            CoveredDemand = Min(TotalDemand, rest);
             const ui64 surplus =
                 bootstrapConsumers ? (rest - CoveredDemand) / bootstrapConsumers : 0;
             BootstrapAndSurplus = bootstrap + surplus;
@@ -174,7 +143,7 @@ private:
         }
 
         void FinalizeRedistribution() {
-            RedistributableBytes = Min<unsigned __int128>(RedistributableBytes, UnmetDemand);
+            RedistributableBytes = Min(RedistributableBytes, UnmetDemand);
         }
 
         ui64 TakeShare(const TEntry& entry) {
@@ -182,37 +151,27 @@ private:
             if (!RedistributableBytes) {
                 return capped;
             }
-            // Carry the fractional remainder to preserve cumulative rounding without multiplying wide sums
-            auto product = static_cast<unsigned __int128>(RedistributableBytes)
-                * GetUnmetDemand(entry, capped);
-            const auto gap = UnmetDemand - Remainder;
-            if (product < gap) {
-                Remainder += product;
-                return capped;
-            }
-            product -= gap;
-            Remainder = product % UnmetDemand;
-            return capped + static_cast<ui64>(1 + product / UnmetDemand);
+            // Carry the fractional remainder to preserve cumulative rounding
+            const auto numerator =
+                static_cast<unsigned __int128>(RedistributableBytes) * GetUnmetDemand(entry, capped)
+                + Remainder;
+            Remainder = static_cast<ui64>(numerator % UnmetDemand);
+            return capped + static_cast<ui64>(numerator / UnmetDemand);
         }
 
     private:
-        ui64 GetDemand(const TEntry& entry) const {
-            // Demand beyond the current budget carries no extra weight
-            return Min(entry.Report.Demand, Limit);
-        }
-
         ui64 GetNominalShare(const TEntry& entry) const {
             const ui64 demandShare = CoveredDemand
                 ? static_cast<ui64>(
                       static_cast<unsigned __int128>(CoveredDemand)
-                      * GetDemand(entry)
+                      * entry.Report.Demand
                       / TotalDemand)
                 : 0;
             return demandShare + (entry.DemandOnly ? 0 : BootstrapAndSurplus);
         }
 
         ui64 GetUnmetDemand(const TEntry& entry, ui64 share) const {
-            const ui64 demand = Min(GetDemand(entry), entry.Report.LimitCap);
+            const ui64 demand = Min(entry.Report.Demand, entry.Report.LimitCap);
             return demand - Min(demand, share);
         }
 
@@ -220,28 +179,23 @@ private:
         ui64 CoveredDemand = 0;
         ui64 BootstrapAndSurplus = 0;
         ui64 RedistributableBytes = 0;
-        unsigned __int128 TotalDemand = 0;
-        unsigned __int128 UnmetDemand = 0;
-        unsigned __int128 Remainder = 0;
+        ui64 TotalDemand = 0;
+        ui64 UnmetDemand = 0;
+        ui64 Remainder = 0;
     };
 
-    const bool CapShares;
-    const bool RetainShares;
-    const std::optional<TMinimumGrowthBudget>& MinimumGrowth;
+    const bool RetainUsed;
     TSplit Base;
-    TSplit Growth;
-    TSplit Proportional;
+    TSplit Retention;
 };
 
 template <class TVisitor>
 void TConsumerCollection::TReport::ComputeLimitShares(
     ui64 kindLimit,
     std::optional<ui64> proportionalLimit,
-    bool reclaim,
-    const std::optional<TMinimumGrowthBudget>& minimumGrowth,
     const TVisitor& visit) const
 {
-    TLimitShares shares(*this, kindLimit, proportionalLimit, reclaim, minimumGrowth);
+    TLimitShares shares(*this, kindLimit, proportionalLimit);
     for (const auto& entry : Entries) {
         if (!entry.Retiring) {
             visit(entry, shares.TakeShare(entry));
@@ -252,49 +206,24 @@ void TConsumerCollection::TReport::ComputeLimitShares(
 TConsumerLimitPlan TConsumerCollection::TReport::PlanLimits(
     ui64 kindLimit,
     std::optional<ui64> proportionalLimit,
-    ui64 limitReduction,
-    bool reclaim,
-    const std::optional<TMinimumGrowthBudget>& minimumGrowth) const
+    ui64 limitReduction) const
 {
     TConsumerLimitPlan plan;
     plan.Shares.reserve(Entries.size());
-    const ui64 baseLimit =
-        proportionalLimit ? kindLimit : kindLimit - Min(kindLimit, limitReduction);
-    unsigned __int128 total = 0;
-    ui64 removed = 0;
-    ui64 maxReservation = Max<ui64>();
-    if (limitReduction) {
-        const auto sumShares = [&](ui64 limit) {
-            std::pair<unsigned __int128, ui64> sums{};
-            ComputeLimitShares(
-                limit, proportionalLimit, reclaim, minimumGrowth,
-                [&](const TEntry& entry, ui64 share) {
-                    sums.first += share;
-                    sums.second += share - Min(share, entry.Report.Used);
-                });
-            return sums;
-        };
-        const auto [originalTotal, originalReservation] = sumShares(kindLimit);
-        total = baseLimit == kindLimit ? originalTotal : sumShares(baseLimit).first;
-        const auto target = originalTotal - Min<unsigned __int128>(originalTotal, limitReduction);
-        removed = total - Min(total, target);
-        maxReservation = originalReservation - Min(originalReservation, limitReduction);
-    }
+    ui64 residentGrants = 0;
+    ComputeLimitShares(kindLimit, proportionalLimit, [&](const TEntry& entry, ui64 share) {
+        const ui64 resident = Min(share, entry.Report.Used);
+        plan.Shares.push_back({ .Registrant = entry.Registrant, .Bytes = share });
+        plan.LimitBytes += Min(share, Max<ui64>() - plan.LimitBytes);
+        plan.ReservationBytes += share - resident;
+        residentGrants += resident;
+    });
 
-    ComputeLimitShares(
-        baseLimit, proportionalLimit, reclaim, minimumGrowth, [&](const TEntry& entry, ui64 share) {
-            if (removed) {
-                // Subtract a rounded-up reduction to keep the floor of the retained share
-                share -= static_cast<ui64>(
-                    (static_cast<unsigned __int128>(share) * removed + total - 1) / total);
-            }
-            plan.Shares.push_back({ .Registrant = entry.Registrant, .Bytes = share });
-            plan.LimitBytes += Min(share, Max<ui64>() - plan.LimitBytes);
-            plan.ReservationBytes += share - Min(share, entry.Report.Used);
-        });
-    if (plan.ReservationBytes > maxReservation) {
-        // A lower limit below current usage does not release memory for another consumer's growth.
-        const ui64 reservation = plan.ReservationBytes;
+    const ui64 growthGrants = plan.ReservationBytes;
+    const ui64 growthReduction = Min(limitReduction, growthGrants);
+    const ui64 residentReduction = Min(limitReduction - growthReduction, residentGrants);
+    if (growthReduction || residentReduction) {
+        // Limit reductions remove growth reservations before reducing resident grants.
         plan.ReservationBytes = 0;
         plan.LimitBytes = 0;
         auto share = plan.Shares.begin();
@@ -302,13 +231,23 @@ TConsumerLimitPlan TConsumerCollection::TReport::PlanLimits(
             if (entry.Retiring) {
                 continue;
             }
-            const ui64 kept = Min(share->Bytes, entry.Report.Used);
-            const ui64 growth = share->Bytes - kept;
-            const ui64 allowed = static_cast<ui64>(
-                static_cast<unsigned __int128>(growth) * maxReservation / reservation);
-            share->Bytes = kept + allowed;
+            ui64 resident = Min(share->Bytes, entry.Report.Used);
+            ui64 growth = share->Bytes - resident;
+            if (growthReduction) {
+                growth = static_cast<ui64>(
+                    static_cast<unsigned __int128>(growth)
+                    * (growthGrants - growthReduction)
+                    / growthGrants);
+            }
+            if (residentReduction) {
+                resident = static_cast<ui64>(
+                    static_cast<unsigned __int128>(resident)
+                    * (residentGrants - residentReduction)
+                    / residentGrants);
+            }
+            share->Bytes = resident + growth;
             plan.LimitBytes += Min(share->Bytes, Max<ui64>() - plan.LimitBytes);
-            plan.ReservationBytes += allowed;
+            plan.ReservationBytes += growth;
             ++share;
         }
     }
@@ -317,39 +256,33 @@ TConsumerLimitPlan TConsumerCollection::TReport::PlanLimits(
 
 ui64 TConsumerCollection::TReport::GetCappedLimit(ui64 kindLimit) const {
     ui64 cappedLimit = 0;
-    ComputeLimitShares(
-        kindLimit, std::nullopt, false, std::nullopt, [&](const TEntry&, ui64 share) {
-            cappedLimit += share;
-        });
+    ComputeLimitShares(kindLimit, std::nullopt, [&](const TEntry&, ui64 share) {
+        cappedLimit += share;
+    });
     return cappedLimit;
 }
 
-ui64 TConsumerCollection::TReport::GetGrowthReservation(
-    ui64 limitBytes,
-    bool reclaim,
-    const std::optional<TMinimumGrowthBudget>& minimumGrowth) const
-{
+ui64 TConsumerCollection::TReport::GetGrowthReservation(ui64 limitBytes) const {
     ui64 reservation = 0;
-    ComputeLimitShares(
-        limitBytes, std::nullopt, reclaim, minimumGrowth, [&](const TEntry& entry, ui64 share) {
-            reservation += share - Min(share, entry.Report.Used);
-        });
+    ComputeLimitShares(limitBytes, std::nullopt, [&](const TEntry& entry, ui64 share) {
+        reservation += share - Min(share, entry.Report.Used);
+    });
     return reservation;
 }
 
 ui64 TConsumerCollection::TReport::GetUsageAfterReclaim(ui64 limitBytes) const {
-    // Reclaim only adds usage within the headroom above Total.Used
+    // Estimate retained usage at the proposed limits. New growth uses observed headroom separately.
     ui64 usage = Total.Used;
-    ComputeLimitShares(
-        limitBytes, std::nullopt, true, std::nullopt, [&](const TEntry& entry, ui64 share) {
-            const auto& report = entry.Report;
-            const ui64 reservation =
-                GetActivePagesReservationBytes(share, report.ActivePagesReservationPercent);
-            const ui64 activeReserved =
-                Min(report.Reclaimable, reservation - Min(reservation, report.MetadataBytes));
-            usage -= report.Used;
-            usage += Max(share, report.Used - report.Reclaimable + activeReserved);
-        });
+    ComputeLimitShares(limitBytes, std::nullopt, [&](const TEntry& entry, ui64 share) {
+        const auto& report = entry.Report;
+        share = Min(share, report.Used);
+        const ui64 reservation =
+            GetActivePagesReservationBytes(share, report.ActivePagesReservationPercent);
+        const ui64 activeReserved =
+            Min(report.Reclaimable, reservation - Min(reservation, report.MetadataBytes));
+        usage -= report.Used;
+        usage += Max(share, report.Used - report.Reclaimable + activeReserved);
+    });
     return usage;
 }
 

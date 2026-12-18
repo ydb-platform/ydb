@@ -248,9 +248,31 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             }
         }
 
-        if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table,
-                ss->EnableCompactFulltextIndex, status, error)) {
-            return nullptr;
+        const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+        const bool buildIndexes = NeedToBuildIndexes(importInfo, itemIdx);
+        if (!buildIndexes) {
+            if (!FillIndexDescription(
+                    indexedTable, *item.Table, ss->EnableCompactFulltextIndex, status, error,
+                    physicalBloomOnly)) {
+                return nullptr;
+            }
+        } else if (
+            !physicalBloomOnly
+            && importInfo.GetIndexPopulationMode()
+                == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO) {
+            Ydb::Table::CreateTableRequest localIndexes;
+            for (const auto& index : item.Table->indexes()) {
+                if (NTableIndex::IsLocalTableIndex(index.type_case())) {
+                    *localIndexes.add_indexes() = index;
+                }
+            }
+            if (!FillIndexDescription(
+                    indexedTable, localIndexes, ss->EnableCompactFulltextIndex, status, error)) {
+                return nullptr;
+            }
+        }
+        if (physicalBloomOnly) {
+            RestoreRowTableBloomFilterSettings(tableDesc, *item.Table);
         }
 
         // Async indexes are omitted from materialized data and must be built after restore.
@@ -399,17 +421,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     }
 
     return propose;
-}
-
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
-    TSchemeShard* ss,
-    TTxId txId,
-    const TImportInfo& importInfo,
-    ui32 itemIdx
-) {
-    TString unused;
-    TVector<TString> unusedIndexesToBuild;
-    return CreateTablePropose(ss, txId, importInfo, itemIdx, unused, unusedIndexesToBuild);
 }
 
 template <typename TPath>

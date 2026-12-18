@@ -209,7 +209,11 @@ private:
                 }
 
                 try {
-                    FillIndexDescription(describeTableResult, tableDescription);
+                    const TString requestType = Request_->GetRequestType().GetOrElse("");
+                    const bool physicalBloomOnly =
+                        (requestType == "dump" || requestType == "replication")
+                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+                    FillIndexDescription(describeTableResult, tableDescription, physicalBloomOnly);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }

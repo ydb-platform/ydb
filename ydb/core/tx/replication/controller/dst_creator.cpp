@@ -358,7 +358,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             TxBody.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
             TxBody.SetInternal(true);
             desc = TxBody.MutableCreateIndexedTable()->MutableTableDescription();
-            if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme, AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error)) {
+            if (!FillIndexDescription(
+                    *TxBody.MutableCreateIndexedTable(), scheme,
+                    AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error,
+                    RestoreBloomPrefixes)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
             }
         } else {
@@ -366,7 +369,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             desc = TxBody.MutableCreateTable();
         }
 
-        Y_ABORT_UNLESS(desc);
+        // Import replaces the placeholder. SWITCHOVER keeps the destination's filters.
+        if (RestoreBloomPrefixes && InitialScan) {
+            RestoreRowTableBloomFilterSettings(*desc, scheme);
+        }
+
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
@@ -894,6 +901,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // check indexes
         THashMap<TStringBuf, const NKikimrSchemeOp::TIndexDescription*> indexes;
         for (const auto& index : got.GetTableIndexes()) {
+            if (RestoreBloomPrefixes
+                && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                continue;
+            }
             indexes.emplace(index.GetName(), &index);
         }
 
@@ -1169,6 +1180,8 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
+            && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::Topic:
@@ -1232,6 +1245,7 @@ private:
     std::optional<TRefusal> SwitchoverRefusal;
     bool NeedToCheck = false;
     bool AssignOwner = false;
+    bool RestoreBloomPrefixes = false;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;

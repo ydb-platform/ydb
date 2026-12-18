@@ -220,7 +220,7 @@ struct TSharedPageCacheMock {
     }
 
     TSharedPageCacheMock& SetMemoryConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer) {
-        Send(Sender1, new NMemory::TEvConsumerRegistered(std::move(consumer)));
+        Send(Sender1, new NMemory::TEvConsumerRegistered(NMemory::EMemoryConsumerKind::SharedCache, std::move(consumer)));
         TWaitForFirstEvent<NMemory::TEvConsumerRegistered> waiter(Runtime);
         waiter.Wait();
         return *this;

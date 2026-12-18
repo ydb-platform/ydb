@@ -11,14 +11,15 @@ namespace NKikimr::NVDiskMon {
 
     Y_UNIT_TEST_SUITE(TVDiskLatencyCounters) {
 
-        Y_UNIT_TEST(AsyncCountersRemainVisibleWithoutSeparateRoot) {
+        Y_UNIT_TEST(AsyncCountersShareTheExtendedRoot) {
             auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             auto info = MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::Erasure4Plus2Block);
             auto context = MakeIntrusive<TVDiskContext>(TActorId(), info->PickTopology(), counters,
                 TVDiskID(0, 1, 0, 0, 0), nullptr, NPDisk::DEVICE_TYPE_UNKNOWN);
-            UNIT_ASSERT(context->VDiskAsyncCounters == counters);
+            UNIT_ASSERT(context->VDiskCounters.Extended != counters);
             for (const auto* handleClass : {"GetAsync", "GetDiscover", "GetLow", "PutAsyncBlob"}) {
-                auto group = counters->FindSubgroup("handleclass", handleClass);
+                UNIT_ASSERT(!counters->FindSubgroup("handleclass", handleClass));
+                auto group = context->VDiskCounters.Extended->FindSubgroup("handleclass", handleClass);
                 UNIT_ASSERT_C(group, handleClass);
                 UNIT_ASSERT(group->FindSubgroup("subsystem", "latency_histo")->FindHistogram("LatencyMs"));
             }

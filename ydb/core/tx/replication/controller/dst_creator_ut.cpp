@@ -195,6 +195,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // Both bootstrap modes accept a split source. The creator checks the destination on switchover.
         for (const bool switchover : {false, true}) {
             NKikimrReplication::TReplicationConfig config;
+            config.MutableSrcConnectionParams()->SetEndpoint(env.GetEndpoint());
+            config.MutableSrcConnectionParams()->SetDatabase(env.GetDatabase());
             config.MutableConsistencySettings()->MutableRow();
             if (switchover) {
                 config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);

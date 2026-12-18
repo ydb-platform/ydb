@@ -1127,10 +1127,7 @@ namespace {
             Run(Runtime(), Env(), tables, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, userSID);
         }
 
-        ui64 CreateExportKesus(bool enableExport = true) {
-            if (enableExport) {
-                TControlBoard::SetValue(1, Runtime().GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
-            }
+        ui64 CreateExportKesus() {
             TestCreateKesus(Runtime(), 100, "/MyRoot", R"(
                 Name: "Coordination"
                 Config {
@@ -1421,7 +1418,7 @@ namespace {
         void TestKesusExportIcb(bool isFs) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableFsBackups(true);
-            CreateExportKesus(false);
+            CreateExportKesus();
 
             TTempDir tempDir;
             NKikimrExport::TCreateExportRequest request;
@@ -1441,7 +1438,8 @@ namespace {
             }
 
             auto& control = Runtime().GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport;
-            UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+            TControlBoard::SetValue(0, control);
             TestExport(Runtime(), 101, "/MyRoot", request.DebugString(), "", "", Ydb::StatusIds::BAD_REQUEST);
 
             // The shared control must take effect without rebooting SchemeShard.

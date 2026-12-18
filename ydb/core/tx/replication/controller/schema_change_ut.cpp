@@ -5439,6 +5439,36 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
+    // Restarted after the recorded index's build became visible: the other sync index stays deferred.
+    Y_UNIT_TEST(RecoveredVisibleBuildDefersOtherSyncIndex) {
+        constexpr ui64 dstAlterTxId = 100;
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        for (const TString name : {"by_value", "by_other"}) {
+            auto* index = schema.MutableIndexes()->AddItems();
+            index->SetName(name);
+            index->SetType("GlobalSync");
+            index->AddIndexColumns("value");
+        }
+        TSchemaAltererTestEnv env(schema, dstAlterTxId, false, false, true, false, {"by_value"}, "by_value");
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(true);
+
+        env.ReplyMatchingDescription(false, true);
+        const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        env.CompleteAlter(dstAlterTxId);
+        env.ReplyMatchingDescription(false, true);
+
+        TAutoPtr<IEventHandle> handle;
+        const auto [save, result] = env.Runtime.GrabEdgeEvents<TEvPrivate::TEvSchemaChangeDstAlterTxId,
+            TEvPrivate::TEvSchemaChangeDstAlterResult>(handle);
+        UNIT_ASSERT_C(!save, "second sync index build requested under tx " << save->TxId);
+        UNIT_ASSERT_C(result->IsSuccess(), result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->DstAlterTxId, dstAlterTxId);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->NotReplicatedIndexes), "by_other");
+        env.ExpectUnlink();
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);

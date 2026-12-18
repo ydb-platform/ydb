@@ -373,7 +373,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         TString dropped;
+        bool recoveredBuildPresent = false; // its build may hold the table snapshot: one build per barrier
         for (const auto& index : current.GetTableIndexes()) {
+            recoveredBuildPresent |= RecoveredBuildIndex && index.GetName() == RecoveredBuildIndex;
             const auto it = desired.find(index.GetName());
             if (it == desired.end()) {
                 if (dropped) {
@@ -415,7 +417,8 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 // after a recovered tx keep a recorded index deferred, unless that tx was saved for its build
                 const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name)
                     && name != RecoveredBuildIndex;
-                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name) || recorded)) {
+                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name) || recorded
+                        || recoveredBuildPresent)) {
                     NotReplicatedIndexes.push_back(name);
                     continue;
                 }

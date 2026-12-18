@@ -2,10 +2,14 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
+#include <ydb/library/actors/async/sleep.h>
+#include <ydb/library/actors/async/timeout.h>
+#include <ydb/library/actors/async/wait_for_event.h>
 
+#include <util/generic/ptr.h>
 #include <util/string/builder.h>
 
-namespace NKikimr::NReplication::NSchemeEvents::NCoro {
+namespace NKikimr::NReplication::NSchemeEvents::NAsync {
 
 namespace {
 
@@ -66,54 +70,20 @@ TSchemeCache::TDescribePath::TResponse BuildDescribeResponse(
     return response;
 }
 
-}
-
-TSchemeCache::TDescribePath::TResult TSchemeCache::TDescribePath::ExecuteAction(
-    const TRequest& request,
-    TCoroRuntime& runtime,
-    const TRetryPolicy& retryPolicy)
+NActors::async<TSchemeCache::TDescribePath::TResult> ExecuteDescribePathAttempts(
+    const TSchemeCache::TDescribePath::TRequest& request,
+    const TRetryPolicy& retryPolicy,
+    TString& lastRetryReason)
 {
-    if (!request.PathId && request.Path.empty()) {
-        return TError{
-            .Reason = "SchemeCache::DescribePath requires PathId or Path",
-            .Retriable = false,
-        };
-    }
-
-    if (!retryPolicy.HasNextAttempt(0)) {
-        return TError{
-            .Reason = "SchemeCache::DescribePath retry policy allows zero attempts",
-            .Retriable = false,
-        };
-    }
-
-    const TMonotonic deadline = runtime.GetMonotonic() + retryPolicy.TotalTimeout;
     bool forceSyncVersion = false;
-    TString lastRetryReason;
 
     for (ui32 attempt = 1; ; ++attempt) {
-        if (runtime.GetMonotonic() >= deadline) {
-            return TTimeout{
-                .Reason = lastRetryReason.empty()
-                    ? TString("Timed out before SchemeCache::DescribePath attempt")
-                    : lastRetryReason,
-            };
-        }
-
-        const ui64 cookie = runtime.AllocateCookie();
-        runtime.SendEvent(
+        auto reply = co_await NActors::ActorRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
             MakeSchemeCacheID(),
-            MakeNavigateRequest(request, forceSyncVersion),
-            0,
-            cookie);
+            MakeNavigateRequest(request, forceSyncVersion).Release());
 
-        auto reply = runtime.WaitForReply<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(cookie, deadline);
-        if (!reply) {
-            return TTimeout{.Reason = "Timed out waiting for SchemeCache::DescribePath reply"};
-        }
-
-        if (!reply->Get()->Request || reply->Get()->Request->ResultSet.empty()) {
-            return TError{
+        if (!reply || !reply->Get()->Request || reply->Get()->Request->ResultSet.empty()) {
+            co_return TError{
                 .Reason = "SchemeCache returned empty ResultSet",
                 .Retriable = false,
             };
@@ -130,16 +100,14 @@ TSchemeCache::TDescribePath::TResult TSchemeCache::TDescribePath::ExecuteAction(
                     << "SchemeCache version " << generalVersion
                     << " is older than required MinVersion " << request.MinVersion;
                 if (!retryPolicy.HasNextAttempt(attempt)) {
-                    return TError{.Reason = lastRetryReason, .Retriable = true};
+                    co_return TError{.Reason = lastRetryReason, .Retriable = true};
                 }
-                const TMonotonic wakeTime = runtime.GetMonotonic() + retryPolicy.ComputeDelay(attempt);
-                if (wakeTime >= deadline) {
-                    return TTimeout{.Reason = lastRetryReason};
+                if (const TDuration delay = retryPolicy.ComputeDelay(attempt); delay > TDuration::Zero()) {
+                    co_await NActors::AsyncSleepFor(delay);
                 }
-                runtime.SleepUntil(wakeTime);
                 continue;
             }
-            return BuildDescribeResponse(std::move(entry), request, generalVersion);
+            co_return BuildDescribeResponse(std::move(entry), request, generalVersion);
         }
 
         if (IsNotFoundNavigateStatus(entry.Status)) {
@@ -149,7 +117,7 @@ TSchemeCache::TDescribePath::TResult TSchemeCache::TDescribePath::ExecuteAction(
                     << "Path not found in SchemeCache before sync refresh: status=" << entry.Status;
                 continue;
             }
-            return TNotFound{
+            co_return TNotFound{
                 .Reason = TStringBuilder() << "Path not found in SchemeCache: status=" << entry.Status,
             };
         }
@@ -158,21 +126,60 @@ TSchemeCache::TDescribePath::TResult TSchemeCache::TDescribePath::ExecuteAction(
             lastRetryReason = TStringBuilder()
                 << "Transient SchemeCache error: status=" << entry.Status;
             if (!retryPolicy.HasNextAttempt(attempt)) {
-                return TError{.Reason = lastRetryReason, .Retriable = true};
+                co_return TError{.Reason = lastRetryReason, .Retriable = true};
             }
-            const TMonotonic wakeTime = runtime.GetMonotonic() + retryPolicy.ComputeDelay(attempt);
-            if (wakeTime >= deadline) {
-                return TTimeout{.Reason = lastRetryReason};
+            if (const TDuration delay = retryPolicy.ComputeDelay(attempt); delay > TDuration::Zero()) {
+                co_await NActors::AsyncSleepFor(delay);
             }
-            runtime.SleepUntil(wakeTime);
             continue;
         }
 
-        return TError{
+        co_return TError{
             .Reason = TStringBuilder() << "SchemeCache::DescribePath failed: status=" << entry.Status,
             .Retriable = false,
         };
     }
+}
+
+}
+
+NActors::async<TSchemeCache::TDescribePath::TResult> TSchemeCache::TDescribePath::ExecuteAction(
+    TRequest request,
+    TRetryPolicy retryPolicy)
+{
+    if (!request.PathId && request.Path.empty()) {
+        co_return TError{
+            .Reason = "SchemeCache::DescribePath requires PathId or Path",
+            .Retriable = false,
+        };
+    }
+
+    if (!retryPolicy.HasNextAttempt(0)) {
+        co_return TError{
+            .Reason = "SchemeCache::DescribePath retry policy allows zero attempts",
+            .Retriable = false,
+        };
+    }
+
+    if (retryPolicy.TotalTimeout == TDuration::Zero()) {
+        co_return TTimeout{
+            .Reason = "Timed out before SchemeCache::DescribePath attempt",
+        };
+    }
+
+    TString lastRetryReason;
+    auto outcome = co_await NActors::WithTimeout(
+        retryPolicy.TotalTimeout,
+        ExecuteDescribePathAttempts(request, retryPolicy, lastRetryReason));
+    if (!outcome) {
+        co_return TTimeout{
+            .Reason = lastRetryReason.empty()
+                ? TString("Timed out waiting for SchemeCache::DescribePath reply")
+                : lastRetryReason,
+        };
+    }
+
+    co_return std::move(*outcome);
 }
 
 }

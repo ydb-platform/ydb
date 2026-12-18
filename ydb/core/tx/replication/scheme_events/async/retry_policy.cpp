@@ -30,7 +30,10 @@ TDuration TRetryPolicy::ComputeDelay(ui32 completedAttempts) const {
     }
 
     const ui64 maxDelayUs = cappedDelay.MicroSeconds();
-    return TDuration::MicroSeconds(RandomNumber<ui64>(maxDelayUs + 1));
+    const ui64 jitteredUs = maxDelayUs == Max<ui64>()
+        ? RandomNumber<ui64>()
+        : RandomNumber<ui64>(maxDelayUs + 1);
+    return TDuration::MicroSeconds(jitteredUs);
 }
 
 bool TRetryPolicy::HasNextAttempt(ui32 completedAttempts) const {

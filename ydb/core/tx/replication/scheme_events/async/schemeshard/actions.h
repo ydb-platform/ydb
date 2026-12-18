@@ -2,14 +2,15 @@
 
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/tx/replication/scheme_events/coro/coro_context.h>
-#include <ydb/core/tx/replication/scheme_events/coro/result.h>
-#include <ydb/core/tx/replication/scheme_events/coro/retry_policy.h>
+#include <ydb/core/tx/replication/scheme_events/async/async_context.h>
+#include <ydb/core/tx/replication/scheme_events/async/result.h>
+#include <ydb/core/tx/replication/scheme_events/async/retry_policy.h>
+#include <ydb/library/actors/async/async.h>
 
 #include <util/generic/strbuf.h>
 #include <util/generic/string.h>
 
-namespace NKikimr::NReplication::NSchemeEvents::NCoro {
+namespace NKikimr::NReplication::NSchemeEvents::NAsync {
 
 struct TSchemeShard {
     struct TDescribeScheme {
@@ -27,12 +28,11 @@ struct TSchemeShard {
         };
 
         using TResponse = NKikimrScheme::TEvDescribeSchemeResult;
-        using TResult = TAwaitResult<TResponse>;
+        using TResult = TCallResult<TResponse>;
 
-        static TResult ExecuteAction(
-            const TRequest& request,
-            TCoroRuntime& runtime,
-            const TRetryPolicy& retryPolicy);
+        static NActors::async<TResult> ExecuteAction(
+            TRequest request,
+            TRetryPolicy retryPolicy);
     };
 
     struct TDescribeLogin {
@@ -44,13 +44,15 @@ struct TSchemeShard {
         };
 
         using TResponse = NKikimrScheme::TEvListUsersResult;
-        using TResult = TAwaitResult<TResponse>;
+        using TResult = TCallResult<TResponse>;
 
-        static TResult ExecuteAction(
-            const TRequest& request,
-            TCoroRuntime& runtime,
-            const TRetryPolicy& retryPolicy);
+        static NActors::async<TResult> ExecuteAction(
+            TRequest request,
+            TRetryPolicy retryPolicy);
     };
 };
+
+static_assert(CAsyncAction<TSchemeShard::TDescribeScheme>);
+static_assert(CAsyncAction<TSchemeShard::TDescribeLogin>);
 
 }

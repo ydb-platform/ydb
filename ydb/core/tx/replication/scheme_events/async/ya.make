@@ -1,8 +1,7 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
-    coro_context.cpp
-    coro_context.h
+    async_context.h
     result.h
     retry_policy.cpp
     retry_policy.h
@@ -16,8 +15,10 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/tablet
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
+    ydb/library/actors/async
     ydb/library/actors/core
 )
 

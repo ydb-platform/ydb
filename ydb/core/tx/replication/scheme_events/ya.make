@@ -1,5 +1,5 @@
 RECURSE(
-    coro
+    async
     proto
 )
 

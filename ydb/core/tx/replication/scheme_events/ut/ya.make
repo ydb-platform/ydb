@@ -5,7 +5,7 @@ SIZE(SMALL)
 YQL_LAST_ABI_VERSION()
 
 SRCS(
-    coro_ut.cpp
+    async_ut.cpp
 )
 
 PEERDIR(
@@ -13,9 +13,12 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/core/scheme
-    ydb/core/tx/replication/scheme_events/coro
+    ydb/core/tablet
+    ydb/core/tx/replication/scheme_events/async
     ydb/core/tx/replication/scheme_events/proto
     ydb/core/tx/scheme_cache
+    ydb/core/tx/schemeshard
+    ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/actors/testlib
     ydb/library/services

@@ -1,15 +1,16 @@
 #pragma once
 
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/tx/replication/scheme_events/coro/coro_context.h>
-#include <ydb/core/tx/replication/scheme_events/coro/result.h>
-#include <ydb/core/tx/replication/scheme_events/coro/retry_policy.h>
+#include <ydb/core/tx/replication/scheme_events/async/async_context.h>
+#include <ydb/core/tx/replication/scheme_events/async/result.h>
+#include <ydb/core/tx/replication/scheme_events/async/retry_policy.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/library/actors/async/async.h>
 
 #include <util/generic/strbuf.h>
 #include <util/generic/string.h>
 
-namespace NKikimr::NReplication::NSchemeEvents::NCoro {
+namespace NKikimr::NReplication::NSchemeEvents::NAsync {
 
 struct TSchemeCache {
     struct TDescribePath {
@@ -31,13 +32,14 @@ struct TSchemeCache {
             NSchemeCache::TSchemeCacheNavigate::TEntry Entry;
         };
 
-        using TResult = TAwaitResult<TResponse>;
+        using TResult = TCallResult<TResponse>;
 
-        static TResult ExecuteAction(
-            const TRequest& request,
-            TCoroRuntime& runtime,
-            const TRetryPolicy& retryPolicy);
+        static NActors::async<TResult> ExecuteAction(
+            TRequest request,
+            TRetryPolicy retryPolicy);
     };
 };
+
+static_assert(CAsyncAction<TSchemeCache::TDescribePath>);
 
 }

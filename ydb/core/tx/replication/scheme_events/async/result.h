@@ -20,6 +20,6 @@ struct TError {
 };
 
 template <typename TValue>
-using TAwaitResult = std::variant<TValue, TNotFound, TTimeout, TError>;
+using TCallResult = std::variant<TValue, TNotFound, TTimeout, TError>;
 
 }

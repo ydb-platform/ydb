@@ -38,6 +38,16 @@ def metric(text, name, **labels):
     return values[0]
 
 
+class MutationAssertionTest(unittest.TestCase):
+    def test_rejects_duplicate_pile_update(self):
+        event = {
+            "method": BRIDGE_UPDATE,
+            "summary": "updates=[b=PRIMARY, b=DISCONNECTED] quorum=[] expected_generation=42",
+        }
+        with self.assertRaisesRegex(AssertionError, "duplicate pile update"):
+            assert_mutation(event, 42, {"b": "DISCONNECTED"})
+
+
 class ExecutableCase(unittest.IsolatedAsyncioTestCase):
     async def make(self, start=True, **options):
         output_root = yatest.common.output_ram_drive_path() or yatest.common.output_path()

@@ -29,6 +29,11 @@ config.yaml_config['domains_config']['security_config']['administration_allowed_
 cluster = KiKiMR(config)
 cluster.start()
 
+
+def teardown_module():
+    cluster.stop()
+
+
 BSC_STORAGE_STATS_VALUE_FIELDS = {
     'AvailableGroupsToCreate',
     'AvailableSizeToCreate',

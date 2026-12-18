@@ -157,7 +157,12 @@ struct TBackupToS3Settings {
         , EnableExternalTableImport(1, 0, 1)
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
+<<<<<<< HEAD
         , EnableKesusExport(0, 0, 1)
+=======
+        , EnableKesusExport(1, 0, 1)
+        , EnableSecretsExport(0, 0, 1)
+>>>>>>> 91f89d6d9df (Enable Kesus export and import by default (#63854))
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {

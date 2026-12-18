@@ -50,6 +50,8 @@
     {{ ydb-cli }} admin cluster config resolve -f dynconfig.yaml --node-id 100
     ```
 
+    Параметр `--node-id` требует флага `enable_get_node_labels` на сервере. По умолчанию флаг выключен. Метки можно задать вручную с помощью `--label`. [Как проверить доступность](../configuration/feature_flags.md#check-availability).
+
 - Генерация файла динамической конфигурации на основе статической конфигурации на кластере:
 
     ```bash
@@ -158,6 +160,8 @@ config:
 
 ### Посмотреть конфигурацию для определённого узла
 
+Параметр `--node-id` требует флага `enable_get_node_labels` на сервере. По умолчанию флаг выключен. Метки можно задать вручную с помощью `--label`. [Как проверить доступность](../configuration/feature_flags.md#check-availability).
+
 ```bash
 {{ ydb-cli }} admin cluster config resolve --from-cluster --node-id <node_id>
 ```
@@ -229,6 +233,8 @@ selectors:
 ```
 
 ### Посмотреть конечную конфигурацию для определённого узла из сохраненной локально исходной конфигурации
+
+Даже для локальной конфигурации `--node-id` запрашивает метки на сервере. Параметр `--node-id` требует флага `enable_get_node_labels` на сервере. По умолчанию флаг выключен. Метки можно задать вручную с помощью `--label`. [Как проверить доступность](../configuration/feature_flags.md#check-availability).
 
 ```bash
 {{ ydb-cli }} admin cluster config resolve --directory <configs_dir> --node-id <node_id>

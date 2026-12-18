@@ -50,6 +50,8 @@ This section contains commands for managing the {{ ydb-short-name }} [cluster co
     {{ ydb-cli }} admin cluster config resolve -f dynconfig.yaml --node-id 100
     ```
 
+    The `--node-id` option requires the `enable_get_node_labels` flag on the server. The flag is off by default. You can specify labels manually with `--label`. [Check availability](../configuration/feature_flags.md#check-availability).
+
 - Generate a dynamic configuration file, based on a static configuration on the cluster:
 
     ```bash
@@ -158,6 +160,8 @@ config:
 
 ### View the configuration for a specific node
 
+The `--node-id` option requires the `enable_get_node_labels` flag on the server. The flag is off by default. You can specify labels manually with `--label`. [Check availability](../configuration/feature_flags.md#check-availability).
+
 ```bash
 {{ ydb-cli }} admin cluster config resolve --from-cluster --node-id <node_id>
 ```
@@ -229,6 +233,8 @@ selectors:
 ```
 
 ### View the final configuration for a specific node from the locally saved original configuration
+
+Even for a local configuration, `--node-id` fetches labels from the server. The `--node-id` option requires the `enable_get_node_labels` flag on the server. The flag is off by default. You can specify labels manually with `--label`. [Check availability](../configuration/feature_flags.md#check-availability).
 
 ```bash
 {{ ydb-cli }} admin cluster config resolve --directory <configs_dir> --node-id <node_id>

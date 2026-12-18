@@ -16,6 +16,10 @@ The command accepts the [cluster configuration fetch options](cluster/fetch.md).
 
 ## Replace the configuration {#replace}
 
+{% include [database-yaml-config-experimental-warning](../../../../_includes/database-yaml-config-experimental-warning.md) %}
+
+To replace a database configuration, the cluster must have the `database_yaml_config_allowed` flag enabled. [Check availability](../../../configuration/feature_flags.md#check-availability).
+
 The `replace` command replaces the entire database configuration. In the YAML document, set `metadata.kind` to `DatabaseConfig` and specify the database path in `metadata.database`. The path must match the database you connect to. When editing the output of [fetch](#fetch), leave `metadata.version` unchanged. The server checks this version to prevent overwriting concurrent changes.
 
 The command asks for confirmation before replacing the database configuration. To skip the prompt, specify `-y` (`--assume-yes`) before `admin`.
@@ -28,9 +32,7 @@ Option | Description
 --- | ---
 `-f`, `--filename` | Required path to the YAML file. Use `-` to read from standard input.
 `--ignore-local-validation` | Skip CLI validation. The server still validates the configuration.
-`--force` | Skip the version check. This can overwrite other users' changes.
-`--dry-run` | Ask the server to validate the configuration without applying it.
-`--allow-unknown-fields` | Ask the server to accept unknown configuration fields.
+`--force` | Skip the version check and server-side validation of the configuration. This can overwrite other users’ changes or save an invalid configuration.
 
 ## Resolve the configuration {#resolve}
 
@@ -45,7 +47,7 @@ Select exactly one source: `-f FILE` (`--filename FILE`) for a YAML file, `--dir
 Option | Description
 --- | ---
 `--label NAME=VALUE` | Specify a label. You can repeat this option.
-`--node-id ID` | Use the node's labels instead of any labels provided manually.
+`--node-id ID` | Use the node’s labels. Even for a local file, the command requests labels from the server. This requires the `enable_get_node_labels` flag, which is off by default. If it is off, use `--label` without `--node-id`. [Check availability](../../../configuration/feature_flags.md#check-availability).
 `--all` | Resolve all label combinations. Cannot be combined with `--label` or `--node-id`.
 `--remote-resolve` | Resolve the configuration on the server instead of in the CLI.
 `--skip-volatile` | Exclude volatile configurations when resolving locally.

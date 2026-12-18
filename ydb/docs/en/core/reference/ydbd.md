@@ -51,7 +51,7 @@ This command starts one node. Startup options depend on the node type and [confi
 
 ### Node and configuration {#server-node}
 
-Specify `--node` for a static node. For a dynamic node, specify `--node-broker` or `--node-broker-port`. Run `ydbd server --help` for options available in your build.
+Specify `--node` for a static node. With `--node static`, also specify `--ic-port`. For a dynamic database node, specify `--tenant`, `--ic-port`, and either `--node-broker` or `--node-broker-port`. Run `ydbd server --help` for options available in your build.
 
 Option | Description
 --- | ---
@@ -76,7 +76,7 @@ Changing the primary [pile](../concepts/glossary.md#pile) when a static storage 
 Option | Description
 --- | ---
 `--bridge-failover-pile NAME` | Previous primary pile. It must be stopped or fenced before failover.
-`--bridge-failover-new-primary NAME` | New primary pile in the `SYNCHRONIZED` state in the specified generation.
+`--bridge-failover-new-primary NAME` | New primary pile in the `SYNCHRONIZED` state in the specified generation. Before the first attempt, make sure the static storage node you start belongs to this pile.
 `--bridge-failover-expected-generation NUM` | Latest committed cluster state generation. Verify the generation and the new primary pile's state independently because the node's local information may be stale.
 `--bridge-failover-attempt-file PATH` | Absolute path to a new marker file in a trusted directory on persistent storage. The file prevents repeated attempts. After the attempt, keep the file and remove all four options.
 
@@ -96,11 +96,13 @@ Option | Description
 
 ### Logging and diagnostics {#server-logs}
 
+When using `--yaml-config`, set the log level, format, sampling, and syslog settings in the [`log_config`](configuration/log_config.md) section. The `--log-level`, `--log-format`, `--log-sampling-level`, `--log-sampling-rate`, and `--syslog` options do not override this section. If the YAML file omits `default_level`, the default is `5` (`NOTICE`).
+
 Option | Description
 --- | ---
-`--log-level NUM` | Log level from `1` to `7`. Defaults to `4`.
+`--log-level NUM` | [Log level](configuration/log_config.md#log-levels).
 `--log-format NAME` | Log format: `full` (default), `short`, or `json`.
-`--log-sampling-level NUM`; `--log-sampling-rate N` | Log sampling threshold and rate (every Nth message). Setting `N` to `0` disables sampling.
+`--log-sampling-level NUM`; `--log-sampling-rate N` | For levels above `--log-level` and up to and including `--log-sampling-level`, the server logs one message in `N` on average. If `N = 0`, it skips all messages in this range.
 `--syslog`; `--syslog-service-tag NAME` | Send logs to syslog instead of stderr and specify the service tag.
 `--log-file-name PATH` | Log output file.
 `--log-file PATH`; `--audit-file PATH` | Log and audit configuration files, respectively.

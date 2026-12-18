@@ -358,7 +358,7 @@ Txs     Txs/Sec Retries Errors  p50(ms) p95(ms) p99(ms) pMax(ms)
 
 ## Dropping the tables {#clean}
 
-The command drops the `stock`, `orders`, and `orderLines` tables and their data from the selected database. It skips any missing tables.
+The command removes the objects at `stock`, `orders`, and `orderLines` in the root of the selected database without asking for confirmation. If any of these paths is a directory, the command recursively removes it and its contents. It skips missing paths.
 
 ```bash
 {{ ydb-cli }} workload stock clean [--dry-run]

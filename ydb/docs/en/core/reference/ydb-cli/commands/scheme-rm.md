@@ -19,6 +19,8 @@ Specify [connection options](../connect.md) before `scheme`. The `<path>` argume
 | `--in-flight N` | Limit recursive removal to `N` concurrent removals. Must be positive. The default is `16`. The `-i` option disables parallel removal. |
 | `--timeout DURATION` | Timeout for each server request, for example, `30s` or `1m`. A number without a unit specifies milliseconds. |
 
+If you answer `n`, press Enter without answering, or reach the end of standard input, the command skips removal. Declining removal is not an error, so exit code `0` does not guarantee that the object was removed. With `-i`, the command also preserves the parent directories of any skipped object.
+
 ## Object types {#types}
 
 Supported objects include row and column tables, column stores, topics, views, external tables and data sources, coordination nodes, replications, transfers, streaming queries, secrets, resource pools, `SolomonVolume` volumes, directories, and backup collections.

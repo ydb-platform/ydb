@@ -23,7 +23,7 @@ In `pretty` format, the command displays the consumer name, importance flag, rea
 The `--partition-stats` option adds the offset range, data size, write statistics, and available read statistics to the table:
 
 - `Committed offset`: The committed reading position.
-- `Last read offset`: The last offset read.
+- `Last read offset`: The next offset to read. After reading the message at offset `2`, this value is `3`.
 - `Reader name`: The name of the reader instance.
 - `Read session id`: The read session identifier.
 

@@ -149,6 +149,7 @@ public:
     NCommon::TConfSetting<double, Static> HNSWAdaptiveProbeRatio;
     NCommon::TConfSetting<ui32, Static> HNSWAdaptiveOneProbeEfSearch;
     NCommon::TConfSetting<bool, Static> HNSWFuseTopSort;
+    NCommon::TConfSetting<bool, Static> HNSWSpecializedExecution;
     NCommon::TConfSetting<ui64, Static> HybridSearchFactor;
     NCommon::TConfSetting<double, Static> HybridSearchK;
     NCommon::TConfSetting<bool, Static> DisableCheckpoints;

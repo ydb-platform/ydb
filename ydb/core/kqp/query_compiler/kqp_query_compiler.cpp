@@ -1,4 +1,5 @@
 #include "kqp_query_compiler.h"
+#include "kqp_vector_execution.h"
 #include "remote_embedder/secrets.h"
 
 #include <ydb/core/base/kmeans_clusters.h>
@@ -1405,6 +1406,9 @@ private:
 
         for (const auto& secretName : SecretNames) {
             txProto.AddSecretNames(secretName);
+        }
+        if (SecretNames.empty() && Config->HNSWSpecializedExecution.Get().GetOrElse(false)) {
+            TryCompileVectorExecution(tx, txProto);
         }
     }
 

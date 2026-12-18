@@ -52,8 +52,9 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
 
         for (const bool withPushableConjunct : {false, true}) {
             // In the legacy optimizer, the retry's peephole expands this single struct comparison
-            // into three conjuncts, which can be pushed together as one OlapApply. The new optimizer
-            // extracts the native row comparison first and must keep the scalar conjuncts outside the shard.
+            // into three conjuncts, which can be pushed together as one OlapApply. For the standalone comparison,
+            // the new optimizer extracts the native row comparison first and keeps scalar conjuncts outside the shard.
+            // With the extra nullable conjunct, it also handles the struct comparison during the retry.
             // An unsupported field leaves multiple conjuncts after the retry, so retain the original comparison.
             const TString query = TStringBuilder() << R"(
                 PRAGMA Kikimr.OptEnableOlapPushdown = "true";
@@ -85,8 +86,9 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                     }
                     CheckPushedFilterColumns(ast, pushedColumns);
                     const TOlapPhysicalPlan physical(ast);
-                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("Parameter")), !NewRbo && !UnpushableField, ast);
-                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("KqpOlapApply")), !NewRbo && !UnpushableField, ast);
+                    const bool expectApply = !UnpushableField && (!NewRbo || withPushableConjunct);
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("Parameter")), expectApply, ast);
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("KqpOlapApply")), expectApply, ast);
                 }
 
                 auto executed = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).GetValueSync();

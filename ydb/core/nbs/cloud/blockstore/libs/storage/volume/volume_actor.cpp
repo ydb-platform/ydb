@@ -136,16 +136,14 @@ STFUNC(TVolumeActor::StateWork)
     }
 }
 
-void TVolumeActor::RemoveClientPipe(const TActorId& pipe)
+bool TVolumeActor::RemoveClientPipe(const TActorId& pipe)
 {
-    for (auto it = ClientPipes.begin(); it != ClientPipes.end();) {
-        it->second.erase(pipe);
-        if (it->second.empty()) {
-            ClientPipes.erase(it++);
-        } else {
-            ++it;
-        }
+    const bool removed = ClientPipes.erase(pipe) != 0;
+    if (removed && ClientPipes.empty()) {
+        RegisteredClientId.clear();
     }
+
+    return removed;
 }
 
 void TVolumeActor::HandleServerConnected(
@@ -516,8 +514,8 @@ void TVolumeActor::HandleAddClient(
         error = NBlockStore::ValidateMountParameters(record);
     }
 
-    if (!HasError(error) && !ClientPipes.empty() &&
-        !ClientPipes.contains(clientId))
+    if (!HasError(error) && !RegisteredClientId.empty() &&
+        RegisteredClientId != clientId)
     {
         error = MakeError(
             E_BS_MOUNT_CONFLICT,
@@ -526,8 +524,10 @@ void TVolumeActor::HandleAddClient(
 
     auto response = std::make_unique<TNbs1Volume::TEvAddClientResponse>(error);
     if (!HasError(error)) {
+        RegisteredClientId = clientId;
+
         // The pipe server remains in Recipient after forwarding to the tablet.
-        ClientPipes[clientId].insert(ev->Recipient);
+        ClientPipes.insert(ev->Recipient);
 
         response->Record.SetTabletId(TabletID());
         response->Record.SetClientId(clientId);
@@ -551,14 +551,10 @@ void TVolumeActor::HandleRemoveClient(
         error = MakeError(E_ARGUMENT, "RemoveClient requires ClientId");
     }
 
-    if (!HasError(error)) {
-        auto it = ClientPipes.find(clientId);
-        if (it == ClientPipes.end() || !it->second.erase(ev->Recipient)) {
-            error =
-                MakeError(S_ALREADY, "Client is not registered on this pipe");
-        } else if (it->second.empty()) {
-            ClientPipes.erase(it);
-        }
+    if (!HasError(error) &&
+        (clientId != RegisteredClientId || !RemoveClientPipe(ev->Recipient)))
+    {
+        error = MakeError(S_ALREADY, "Client is not registered on this pipe");
     }
 
     auto response =

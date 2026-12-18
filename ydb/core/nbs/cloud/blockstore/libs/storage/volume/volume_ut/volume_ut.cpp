@@ -499,6 +499,20 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
 
         UNIT_ASSERT_VALUES_EQUAL(S_OK, removeClient("client-a", pipeB));
         UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-b", pipeA));
+
+        using TDisconnect = TEvTabletPipe::TEvServerDisconnected;
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(
+            [&](IEventHandle& ev)
+            {
+                return ev.GetTypeRewrite() == TDisconnect::EventType &&
+                       ev.Get<TDisconnect>()->ClientId == pipeA;
+            });
+
+        env.Runtime.ClosePipe(pipeA, edge, 0);
+        UNIT_ASSERT(env.Runtime.DispatchEvents(options, TDuration::Seconds(1)));
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeB));
     }
 
     Y_UNIT_TEST(ShouldRejectUnsupportedMountParameters)

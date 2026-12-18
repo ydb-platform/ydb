@@ -20,6 +20,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+#include <util/generic/string.h>
 
 namespace NYdb::NBS::NStorage {
 
@@ -69,9 +70,10 @@ class TVolumeActor
     ui64 PartitionTabletId = 0;
     NKikimrBlockStore::TVolumeConfig VolumeConfig;
 
-    // Registration is process-local. A remount may register the same client
-    // through both A and B until the old service removes its own pipe.
-    THashMap<TString, THashSet<TActorId>> ClientPipes;
+    // The MVP tracks one client in memory. A remount through another NBS1
+    // service can register a new pipe before the previous one closes.
+    TString RegisteredClientId;
+    THashSet<TActorId> ClientPipes;
 
     // Open while PendingEvents is not empty.
     TActorId PartitionPipeClient;
@@ -97,8 +99,9 @@ private:
     void OnActivateExecutor(const TActorContext& ctx) override;
     void DefaultSignalTabletActive(const TActorContext& ctx) override;
 
-    // Drops registrations immediately when their tablet pipe disconnects.
-    void RemoveClientPipe(const TActorId& pipe);
+    // Returns true if the pipe was registered. Removing the last pipe
+    // releases the client registration.
+    bool RemoveClientPipe(const TActorId& pipe);
 
     void HandleServerConnected(
         const NKikimr::TEvTabletPipe::TEvServerConnected::TPtr& ev,

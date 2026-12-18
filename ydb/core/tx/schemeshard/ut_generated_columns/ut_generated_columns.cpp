@@ -307,11 +307,30 @@ std::unique_ptr<TEvIndexBuilder::TEvCreateRequest> MakeStoredGeneratedIncrementR
     return MakeStoredGeneratedBuildRequest(buildId, "a + 1", "a", MakeStoredGeneratedTestProgram(runtime, "a", NUdf::EDataSlot::Int32, 1));
 }
 
+void ForwardStoredGeneratedBuildRequest(TTestActorRuntime& runtime, ui64 schemeShard,
+    const TActorId& sender, std::unique_ptr<TEvIndexBuilder::TEvCreateRequest> request)
+{
+    auto& settings = *request->Record.MutableSettings();
+    if (!settings.HasAlterMainTablePayload()) {
+        const auto described = DescribePath(runtime, schemeShard, settings.source_path());
+        UNIT_ASSERT_VALUES_EQUAL(described.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& description = described.GetPathDescription();
+        NKikimrSchemeOp::TModifyScheme alter;
+        auto& guard = *alter.AddApplyIf();
+        guard.SetPathOwnerId(description.GetSelf().GetSchemeshardId());
+        guard.SetPathId(description.GetSelf().GetPathId());
+        guard.SetPathVersion(description.GetTable().GetTableSchemaVersion());
+        guard.SetCheckEntityVersion(true);
+        settings.MutableAlterMainTablePayload()->PackFrom(alter);
+    }
+    ForwardToTablet(runtime, schemeShard, sender, request.release());
+}
+
 NKikimrIndexBuilder::TEvCreateResponse SendStoredGeneratedBuildRequest(
     TTestActorRuntime& runtime, const TActorId& sender, std::unique_ptr<TEvIndexBuilder::TEvCreateRequest> request,
     Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS)
 {
-    ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
+    ForwardStoredGeneratedBuildRequest(runtime, TTestTxConfig::SchemeShard, sender, std::move(request));
     const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
     const auto& record = response->Get()->Record;
     UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), expected, record.DebugString());

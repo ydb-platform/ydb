@@ -5447,9 +5447,13 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                     if (buildInfo->IsBuildColumns()) {
                         const bool hasSavedTarget = buildInfo->ExpectedTableSchemaVersion && !buildInfo->TargetName.empty();
+                        const bool awaitingGuardedLock = buildInfo->ExpectedTableSchemaVersion
+                            && buildInfo->State == TIndexBuildInfo::EState::Locking
+                            && buildInfo->LockTxStatus == NKikimrScheme::StatusSuccess
+                            && !buildInfo->LockTxDone;
                         // Finished guarded builds retain their settings even after the source table is removed.
                         if (!Self->PathsById.contains(buildInfo->TablePathId)
-                            && !(hasSavedTarget && buildInfo->IsFinished()))
+                            && !awaitingGuardedLock && !(hasSavedTarget && buildInfo->IsFinished()))
                         {
                             buildInfo->IsBroken = true;
                             buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());

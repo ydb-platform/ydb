@@ -61,6 +61,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> LockPropose(
     modifyScheme.SetWorkingDir(path.Parent().PathString());
     modifyScheme.MutableLockConfig()->SetName(path.LeafName());
     modifyScheme.MutableLockConfig()->SetLockTxId(ui64(buildInfo.LockTxId));
+    if (buildInfo.ExpectedTableSchemaVersion && txId == buildInfo.LockTxId) {
+        auto& guard = *modifyScheme.AddApplyIf();
+        guard.SetPathOwnerId(buildInfo.TablePathId.OwnerId);
+        guard.SetPathId(buildInfo.TablePathId.LocalPathId);
+        guard.SetPathVersion(buildInfo.ExpectedTableSchemaVersion);
+        guard.SetCheckEntityVersion(true);
+    }
 
     YDB_LOG_NOTICE("LockPropose",
         {"buildId", buildInfo.Id},

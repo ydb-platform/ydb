@@ -160,4 +160,27 @@ public:
 
 std::unique_ptr<TKqpPlanner> CreateKqpPlanner(TKqpPlanner::TArgs args);
 
+// Result of one pass over an already built TEvStartKqpTasksRequest.
+// SerializedSize is the event size interconnect will send. Task sizes are the
+// protobuf cached sizes filled by that same pass.
+struct TStartRequestSizeCheck {
+    bool TaskLimitExceeded = false;
+    bool InterconnectLimitExceeded = false;
+    ui64 SerializedSize = 0;
+    ui32 LargestTaskSize = 0;
+    ui64 LargestTaskId = 0;
+    ui32 OffendingTaskSize = 0;
+    ui64 OffendingTaskId = 0;
+};
+
+// Measures request once. When enforceInterconnectLimit is false, an oversized
+// aggregate is not reported: delivery to the local node does not go through
+// the interconnect serializer.
+TStartRequestSizeCheck CheckStartRequestSize(TEvKqpNode::TEvStartKqpTasksRequest& request,
+    bool enforceInterconnectLimit, ui64 maxTaskSize, ui64 maxSerializedSize);
+
+// Unittests only. The production limit is NActors::EventMaxByteSize.
+void SetMaxSerializedStartRequestSizeForTest(ui64 size);
+ui64 GetMaxSerializedStartRequestSize();
+
 } // namespace NKikimr::NKqp

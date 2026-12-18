@@ -42,6 +42,19 @@ struct TEvKqpNode {
         explicit TEvStartKqpTasksRequest(TIntrusivePtr<NActors::TProtoArenaHolder> arena)
             : TEventPBBase(std::move(arena))
         {}
+
+        // ByteSize of this request walks every task. The planner measures it once before
+        // send and does not mutate the record afterwards, so a later interconnect
+        // CalculateSerializedSize() reuses that value instead of walking the tasks again.
+        // A zero cache means the size has not been measured yet.
+        ui32 CalculateSerializedSize() const override {
+            if (CachedByteSize != 0) {
+                return static_cast<ui32>(CachedByteSize);
+            }
+            const ui32 size = TBaseEv::CalculateSerializedSize();
+            CachedByteSize = size;
+            return size;
+        }
     };
 
     struct TEvStartKqpTasksResponse : public TEventPB<TEvStartKqpTasksResponse,

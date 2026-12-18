@@ -92,6 +92,7 @@ public:
         if (const auto conflict = AdoptionConflict(result, state)) {
             YDB_LOG_ERROR_CTX(ctx, "Source identity not adopted", {"rid", rid}, {"conflict", conflict});
             Replication->RevokeSourceVerified();
+            Replication->FinishSchemaRound(ctx.Monotonic(), false); // retry like a failed round
             Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
             state.RoundIssue = conflict;
             PersistSchemaSyncState(db, rid, state);

@@ -77,6 +77,8 @@ namespace NKikimr::NBlobDepot {
                     Y_DEBUG_ABORT_UNLESS((TIntrusiveListItem<TQuery, TPendingHotWriteCredit>::Empty()));
                     Agent.HotWriteCreditAvailable += std::exchange(ReservedHotWriteBytes, 0);
                     Agent.ProcessHotWriteCreditQueue();
+                    // A recall may have arrived while these bytes were reserved for this PUT.
+                    Agent.ReturnHotWriteCredits();
                 }
 
                 TBlobStorageQuery::OnDestroy(success);
@@ -157,9 +159,14 @@ namespace NKikimr::NBlobDepot {
                 }
                 auto& kind = it->second;
 
-                const ui64 charge = Request.Buffer.size() + (SuppressFooter ? 0 : sizeof(TVirtualGroupBlobFooter));
-                if (!Agent.EnsureHotWriteCredit(this, charge, Request.FailOnSlowDown)) {
-                    return;
+                // A recall must not take this PUT's grant while it waits for a blob sequence ID.
+                if (Agent.HotWriteCreditEpoch && !ReservedHotWriteBytes) {
+                    const ui64 charge = Request.Buffer.size() + (SuppressFooter ? 0 : sizeof(TVirtualGroupBlobFooter));
+                    if (!Agent.ReserveHotWriteCredit(this, charge, Request.FailOnSlowDown)) {
+                        return;
+                    }
+                    ReservedHotWriteBytes = charge;
+                    ConnectionInstanceOnStart = Agent.ConnectionInstance;
                 }
 
                 std::optional<TBlobSeqId> blobSeqId = kind.Allocate(Agent);
@@ -170,6 +177,9 @@ namespace NKikimr::NBlobDepot {
                     {"blobSeqId", blobSeqId},
                     {"blobId", Request.Id});
                 if (!blobSeqId) {
+                    if (ReservedHotWriteBytes) {
+                        LimitHotWriteCreditWait();
+                    }
                     return kind.EnqueueQueryWaitingForId(this);
                 }
                 BlobSeqId = *blobSeqId;
@@ -191,12 +201,13 @@ namespace NKikimr::NBlobDepot {
                     {"U.HandleClass", Request.HandleClass});
 
                 auto *commitItem = prepare();
-                if (Agent.HotWriteCreditEpoch) {
-                    Y_ABORT_UNLESS(charge <= Agent.HotWriteCreditAvailable);
-                    Agent.HotWriteCreditAvailable -= charge;
-                    ReservedHotWriteBytes = charge;
-                    ConnectionInstanceOnStart = Agent.ConnectionInstance;
+                if (ReservedHotWriteBytes) {
                     commitItem->SetHotWriteCreditEpoch(Agent.HotWriteCreditEpoch);
+                    // Once admitted, the write and commit use the caller's original deadline.
+                    if (Request.Deadline == TInstant::Max()) {
+                        Deadline = TInstant::Max();
+                        DeadlineMonotonic = TMonotonic::Max();
+                    }
                 }
                 auto *locator = commitItem->MutableBlobLocator();
                 BlobSeqId.ToProto(locator->MutableBlobSeqId());
@@ -273,6 +284,10 @@ namespace NKikimr::NBlobDepot {
 
             void IssueCommitBlobSeq(bool uncertainWrite) {
                 auto *item = CommitBlobSeq.MutableItems(0);
+                if (Agent.SupportsHotWriteCreditRefill && !Agent.HotWriteCreditInFlight &&
+                        Agent.HotWriteCreditAvailable < ReservedHotWriteBytes) {
+                    CommitBlobSeq.SetRefillHotWriteCredit(true);
+                }
                 if (uncertainWrite) {
                     item->SetUncertainWrite(true);
                 } else {

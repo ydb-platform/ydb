@@ -202,6 +202,46 @@ namespace {
 
 Y_UNIT_TEST_SUITE(BridgeGet) {
 
+    Y_UNIT_TEST(ReadLayoutsResolveOnlyMissingGroups) {
+        TEnvironmentSetup env{MakeLocalPileFirstSettings()};
+        const ui32 groupId = NBridgeTest::CreatePoolAndGetGroup(env);
+        GetBridgeProxyActor(env, groupId);
+        env.Sim(TDuration::Seconds(1));
+
+        // The controller sends the proxy before its parts. Only the first part follows in this update.
+        auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
+        auto *serviceSet = update->Record.MutableServiceSet();
+        auto *proxy = serviceSet->AddGroups();
+        *proxy = NBridgeTest::GetGroupInfo(env, groupId);
+        proxy->SetGroupGeneration(proxy->GetGroupGeneration() + 1);
+        auto& piles = *proxy->MutableBridgeGroupState()->MutablePile();
+        UNIT_ASSERT_VALUES_EQUAL(piles.size(), 2);
+        for (auto& pile : piles) {
+            pile.SetGroupGeneration(pile.GetGroupGeneration() + 1);
+        }
+        auto *part = serviceSet->AddGroups();
+        *part = NBridgeTest::GetGroupInfo(env, piles[0].GetGroupId());
+        part->SetGroupGeneration(piles[0].GetGroupGeneration());
+        const ui32 missing = piles[1].GetGroupId();
+
+        std::vector<ui32> requested;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerGetGroup && ev->Sender.NodeId() == 1) {
+                const auto& ids = ev->Get<TEvBlobStorage::TEvControllerGetGroup>()->Record.GetGroupIDs();
+                requested.insert(requested.end(), ids.begin(), ids.end());
+                return false; // BSC still has the previous generation
+            }
+            return true;
+        };
+        const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), edge, update.release()), 1);
+        NBridgeTest::WaitUntil(env, [&] { return !requested.empty(); }, "missing pile group request",
+            TDuration::MilliSeconds(100), 30);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(requested.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(requested.front(), missing);
+    }
+
     Y_UNIT_TEST(PhysicalGroupAndMirrorReadFollowReaderDatacenter) {
         // Pile 1 has three complete mirror realms and one extra node in the first datacenter of pile 2.
         auto dc = [](ui32 node) {

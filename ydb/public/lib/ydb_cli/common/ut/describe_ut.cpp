@@ -1,5 +1,7 @@
 #include <ydb/public/lib/ydb_cli/common/describe.h>
+#include <ydb/public/lib/ydb_cli/common/print_utils.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/accessor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -12,7 +14,9 @@ namespace {
 
 TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto) {
     proto.mutable_connection_params()->set_database("/src_db");
-    proto.mutable_running();
+    if (!proto.has_running()) {
+        proto.mutable_running();
+    }
     TDriver driver(TDriverConfig().SetEndpoint("localhost:2135"));
     TStringStream out;
     TDescribeLogic logic(driver, out);
@@ -27,9 +31,128 @@ TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto) {
 }
 
 Y_UNIT_TEST_SUITE(DescribeReplication) {
+    Y_UNIT_TEST(NoChecksumStatus) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.add_items()->set_id(1);
+
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(!out.Contains("Latest checksum result"), out);
+    }
+
+    // Fork these tests so TPrettyTable sees captured stdout and keeps cells unwrapped.
+    SIMPLE_UNIT_FORKED_TEST(ChecksumPending) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto* unchecked = proto.add_items();
+        unchecked->set_id(1);
+        unchecked->set_source_changefeed_name("users_stream");
+        auto* item = proto.add_items();
+        item->set_id(2);
+        item->set_source_path("/src_db/app/orders");
+        item->set_destination_path("/dst_db/replica/orders");
+        item->set_source_changefeed_name("order_stream");
+        item->mutable_checksum_status();
+
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("Latest checksum result"), out);
+        UNIT_ASSERT_C(out.Contains("users_stream │ n/a"), out);
+        UNIT_ASSERT_C(out.Contains("order_stream │ n/a"), out);
+        UNIT_ASSERT_C(!out.Contains("Checksum status for item #1"), out);
+        UNIT_ASSERT_C(out.Contains("Checksum status for item #2 (replica/orders):"), out);
+        UNIT_ASSERT_C(out.Contains("Latest attempt: Pending"), out);
+        UNIT_ASSERT_C(!out.Contains("Finished at:"), out);
+        UNIT_ASSERT_C(!out.Contains("Comparisons:"), out);
+        UNIT_ASSERT_C(!out.Contains("│ Finished at"), out);
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(ChecksumMismatch) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto* status = proto.add_items()->mutable_checksum_status();
+        status->set_status(Ydb::StatusIds::SUCCESS);
+        auto* result = status->add_last_results();
+        result->set_matches(false);
+        result->mutable_source()->set_row_count(12345);
+        result->mutable_source()->set_hash("0000000000000001");
+        result->mutable_destination()->set_row_count(12346);
+        result->mutable_destination()->set_hash("0000000000000002");
+
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("Latest attempt: SUCCESS"), out);
+        UNIT_ASSERT_C(out.Contains("  Comparisons:\n┌"), out);
+        const auto history = out.find("│ Finished at │ Result");
+        UNIT_ASSERT_C(history != TString::npos && out.find("│ MISMATCH ") < history, out);
+        UNIT_ASSERT_C(out.Contains("│ Source snapshot │ Source rows │ Destination rows │ Source hash"), out);
+        UNIT_ASSERT_C(out.Contains("│ Destination hash │"), out);
+        UNIT_ASSERT_C(out.find("│ n/a ", history) != TString::npos, out);
+        UNIT_ASSERT_C(out.Contains("│ MISMATCH │ n/a "), out);
+        UNIT_ASSERT_C(out.Contains("│ 12345 "), out);
+        UNIT_ASSERT_C(out.Contains("│ 12346 "), out);
+        UNIT_ASSERT_C(out.Contains("│ 0000000000000001 │ 0000000000000002 │"), out);
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(ChecksumHistoryAfterFailure) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto* status = proto.add_items()->mutable_checksum_status();
+        status->set_status(Ydb::StatusIds::ABORTED);
+        status->mutable_finished_at()->set_seconds(1700000010);
+        status->add_issues()->set_message("Latest attempt failed");
+        auto* newest = status->add_last_results();
+        newest->set_matches(true);
+        newest->mutable_finished_at()->set_seconds(1700000000);
+        newest->mutable_source_snapshot()->set_plan_step(100);
+        newest->mutable_source_snapshot()->set_tx_id(2);
+        newest->mutable_destination_snapshot()->set_plan_step(200);
+        newest->mutable_destination_snapshot()->set_tx_id(10);
+        newest->set_algorithm("CityHash64");
+        auto* older = status->add_last_results();
+        older->set_matches(false);
+        older->mutable_finished_at()->set_seconds(1699999990);
+
+        const auto out = PrintPretty(std::move(proto));
+        const auto history = out.find("│ Finished at");
+        UNIT_ASSERT_C(history != TString::npos && history == out.rfind("│ Finished at"), out);
+        UNIT_ASSERT_C(out.find("│ MATCH ") < history, out);
+        UNIT_ASSERT_C(out.find("│ MISMATCH ") > history, out);
+        UNIT_ASSERT_C(out.Contains("Latest attempt: ABORTED"), out);
+        UNIT_ASSERT_C(out.Contains("Finished at: 2023-11-14T22:13:30Z"), out);
+        UNIT_ASSERT_C(out.Contains("Latest attempt failed"), out);
+        const auto first = out.find("2023-11-14T22:13:20Z │ MATCH");
+        const auto second = out.find("2023-11-14T22:13:10Z │ MISMATCH");
+        UNIT_ASSERT_C(history < first && first < second && second != TString::npos, out);
+        UNIT_ASSERT_C(out.Contains("│ { plan_step: 100, tx_id: 2 } │"), out);
+        UNIT_ASSERT_C(!out.Contains("Destination snapshot"), out);
+        UNIT_ASSERT_C(!out.Contains("plan_step: 200"), out);
+        UNIT_ASSERT_C(!out.Contains("CityHash64"), out);
+    }
+
+    Y_UNIT_TEST(ChecksumHistoryJson) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto* status = proto.add_items()->mutable_checksum_status();
+        auto* comparison = status->add_last_results();
+        comparison->set_matches(true);
+        comparison->mutable_source_snapshot()->set_plan_step(100);
+        comparison->mutable_destination_snapshot()->set_plan_step(200);
+        comparison->set_algorithm("CityHash64");
+        NReplication::TDescribeReplicationResult result(TStatus(EStatus::SUCCESS, {}), std::move(proto));
+        TStringStream json;
+        UNIT_ASSERT_VALUES_EQUAL(PrintProtoJsonBase64(NDraft::TProtoAccessor::GetProto(result), json), EXIT_SUCCESS);
+        UNIT_ASSERT_STRING_CONTAINS(json.Str(), "\"last_results\":[");
+        UNIT_ASSERT_STRING_CONTAINS(json.Str(), "\"source_snapshot\":");
+        UNIT_ASSERT_STRING_CONTAINS(json.Str(), "\"destination_snapshot\":");
+        UNIT_ASSERT_STRING_CONTAINS(json.Str(), "\"algorithm\":\"CityHash64\"");
+        UNIT_ASSERT(!json.Str().Contains("\"last_result\":"));
+    }
+
     Y_UNIT_TEST(NoSchemaSync) {
         const auto out = PrintPretty({});
         UNIT_ASSERT_C(!out.Contains("Schema sync"), out);
+    }
+
+    Y_UNIT_TEST(RunningWarnings) {
+        UNIT_ASSERT_C(!PrintPretty({}).Contains("Warnings"), PrintPretty({}));
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_running()->add_issues()->set_message("Schema sync degraded: 1 target(s) failed");
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("Warnings: ") && out.Contains("Schema sync degraded: 1 target(s) failed"), out);
     }
 
     Y_UNIT_TEST(SchemaSync) {

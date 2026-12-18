@@ -22,6 +22,17 @@ TSchemaObject* FindObject(TMap<ui64, TSchemaObject>& objects, TPred&& pred) {
     return nullptr;
 }
 
+NKikimrReplication::TSchemaSyncState::EObjectKind SerializeKind(TReplication::ETargetKind kind) {
+    switch (kind) {
+    case TReplication::ETargetKind::Table:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE;
+    case TReplication::ETargetKind::Topic:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC;
+    default:
+        return NKikimrReplication::TSchemaSyncState::OBJECT_KIND_UNSPECIFIED;
+    }
+}
+
 void SetTimestamp(google::protobuf::Timestamp& out, TInstant value) {
     out.set_seconds(value.Seconds());
     out.set_nanos(value.MicroSecondsOfSecond() * 1000);
@@ -42,6 +53,63 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
         return nullptr;
     }
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
+}
+
+THashMap<ui64, TString> TSchemaSyncState::CollectTopicIssues() const {
+    THashMap<ui64, TString> issues;
+    for (const auto& [_, object] : Objects) {
+        if (object.Kind == TReplication::ETargetKind::Topic && object.State == ESchemaObjectState::Active && object.Issue) {
+            issues.emplace(object.TargetId, object.Issue);
+        }
+    }
+    return issues;
+}
+
+bool IsIntervalDue(TInstant last, TInstant now, TDuration interval) {
+    return last > now || now >= last + interval;
+}
+
+static bool IsRetryDue(TInstant retryAfter, TDuration retryDelay, TInstant now) {
+    return now >= retryAfter || retryAfter > now + retryDelay;
+}
+
+bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now) {
+    return IsRetryDue(object.RetryAfter, object.RetryDelay, now);
+}
+
+bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now) {
+    return IsRetryDue(object.RemovalRetryAfter, object.RemovalRetryDelay, now);
+}
+
+void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now) {
+    if (object.RemovalAttemptDelayed) {
+        return;
+    }
+    object.RemovalRetryDelay = Min(Max(object.RemovalRetryDelay * 2, TDuration::Seconds(5)), TDuration::Minutes(10));
+    object.RemovalRetryAfter = now + object.RemovalRetryDelay;
+    object.RemovalAttemptDelayed = true;
+}
+
+bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables) {
+    return object.TargetId && !IsRemovalRetryDue(object, now) && failedRemovalTables.contains(object.TargetId);
+}
+
+bool IsFailedTargetRemoval(const TReplication::ITarget& target) {
+    const auto stream = target.GetStreamState();
+    return target.GetDstState() == TReplication::EDstState::Error
+        && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)
+        && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing;
+}
+
+ui64 CountFailedTargets(const TReplication& replication) {
+    ui64 count = 0;
+    for (const auto* target : replication.GetTargets()) {
+        // A target whose stream is being dropped is cleanup in progress, e.g. a stopped index creator.
+        const auto stream = target->GetStreamState();
+        count += stream == TReplication::EStreamState::Error
+            || (target->GetDstState() == TReplication::EDstState::Error && stream != TReplication::EStreamState::Removing);
+    }
+    return count;
 }
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
@@ -75,6 +143,7 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
         item.SetSrcPath(object.SrcPath);
         item.SetDstPath(object.DstPath);
         item.SetState(static_cast<NKikimrReplication::TSchemaSyncState::EObjectState>(object.State));
+        item.SetKind(SerializeKind(object.Kind));
         if (object.TargetId) {
             item.SetTargetId(object.TargetId);
         }
@@ -102,7 +171,14 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
-        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)));
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)),
+        NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
+        NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount),
+        NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RetryDelay>(object.RetryDelay.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryAfter>(object.RemovalRetryAfter.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalRetryDelay>(object.RemovalRetryDelay.MicroSeconds()),
+        NIceDb::TUpdate<Schema::SchemaObjects::RemovalAttemptDelayed>(object.RemovalAttemptDelayed));
 }
 
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {
@@ -117,7 +193,8 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::LastWalkTime>(state.LastWalkTime.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaSync::InitialRoundDone>(state.InitialRoundDone),
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
-        NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId));
+        NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId),
+        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedCount));
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));
     } else {

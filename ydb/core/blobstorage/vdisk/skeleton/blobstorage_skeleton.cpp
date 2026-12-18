@@ -322,7 +322,7 @@ namespace NKikimr {
 
         void UpdateVPatchCtx() {
             if (!VPatchCtx) {
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> patchGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "patch");
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> patchGroup = VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "patch");
                 VPatchCtx = MakeIntrusive<TVPatchCtx>();
                 NBackpressure::TQueueClientId patchQueueClientId(NBackpressure::EQueueClientType::VPatch,
                             VCtx->Top->GetOrderNumber(VCtx->ShortSelfVDisk));
@@ -1304,6 +1304,12 @@ namespace NKikimr {
         void Handle(TEvDelLogoBlobDataSyncLog::TPtr &ev, const TActorContext &ctx) {
             TInstant now = TAppData::TimeProvider->Now();
             auto msg = ev->Get();
+            auto result = std::make_unique<TEvDelLogoBlobDataSyncLogResult>(msg->Id, msg->OrderId, now, nullptr, nullptr);
+            // A generation change can reach the skeleton before a pending handoff deletion.
+            if (!GInfo->IsInNormalState()) {
+                SendVDiskResponse(ctx, ev->Sender, result.release(), ev->Cookie, VCtx, {});
+                return;
+            }
 
             TLsnSeg seg = Db->LsnMngr->AllocLsnForHullAndSyncLog();
             TString serializedLogRecord;
@@ -1314,8 +1320,6 @@ namespace NKikimr {
 
             std::unique_ptr<NSyncLog::TEvSyncLogPut> syncLogMsg(
                     new NSyncLog::TEvSyncLogPut(Db->GType, seg.Point(), msg->Id, msg->Ingress));
-            std::unique_ptr<TEvDelLogoBlobDataSyncLogResult> result(new TEvDelLogoBlobDataSyncLogResult(msg->Id, msg->OrderId, now,
-                    nullptr, nullptr));
 
             bool confirmSyncLogAlso = static_cast<bool>(syncLogMsg);
             THullDbInsert insert{.Id=msg->Id, .Ingress=msg->Ingress};
@@ -2648,8 +2652,8 @@ namespace NKikimr {
                     {"marker", "BSVS38"});
             }
 
-            bool writeMetadata = (ev->Get()->HasMetadata || AppData(ctx)->FeatureFlags.GetEnableTinyDisks()
-                || LeaderElectionEnabled);
+            const bool writeMetadata = !Config->BaseInfo.ReadOnly
+                && (ev->Get()->HasMetadata || AppData(ctx)->FeatureFlags.GetEnableTinyDisks() || LeaderElectionEnabled);
             if (LeaderElectionEnabled && ev->Get()->MetadataEntryPoint.HasElection()) {
                 RecoveredElection = ev->Get()->MetadataEntryPoint.GetElection();
             }
@@ -3365,7 +3369,7 @@ namespace NKikimr {
             ctx.Mailbox.EnableStats();
             if (AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection() && !Config->BaseInfo.DonorMode) {
                 LeaderElectionEnabled = !Config->BaseInfo.ReadOnly;
-                auto leaderGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "leader");
+                auto leaderGroup = VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "leader");
                 LeaderRole = leaderGroup->GetCounter("IsLeader", false);
                 LeaderHasQuorum = leaderGroup->GetCounter("HasQuorum", false);
                 LeaderTerm = leaderGroup->GetCounter("Term", false);
@@ -3427,7 +3431,7 @@ namespace NKikimr {
 
         void PassAway() override {
             if (LeaderParticipantId) {
-                VCtx->VDiskCounters->GetSubgroup("subsystem", "leader")->ResetCounters();
+                VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "leader")->ResetCounters();
             }
             Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest(
                 SelfId()
@@ -4082,10 +4086,10 @@ namespace NKikimr {
             , IFaceMonGroup(std::make_shared<NMonGroup::TVDiskIFaceGroup>(
                 VCtx->VDiskCounters, "subsystem", "interface"))
             , FullSyncGroup(std::make_shared<NMonGroup::TFullSyncGroup>(
-                VCtx->VDiskCounters, "subsystem", "fullsync"))
+                VCtx->VDiskCounters.Regular, "subsystem", "fullsync"))
             , EnableVPatch(cfg->EnableVPatch)
         {
-            auto cpuGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "cpu");
+            auto cpuGroup = VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "cpu");
             SkeletonBusyTimeUs = cpuGroup->GetCounter("skeletonBusyTimeUs");
             ActorQueueLight.Initialize(cpuGroup, TLightCounterConfig::WithDefaultLightSet("Queue"));
         }

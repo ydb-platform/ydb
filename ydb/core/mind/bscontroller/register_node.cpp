@@ -254,7 +254,7 @@ public:
         if (!Self->OnRegisterNode(Request->Recipient, nodeId, Request->InterconnectSession)) {
             return true;
         }
-        Self->ProcessVDiskStatus(record.GetVDiskStatus());
+        Self->ProcessVDiskStatus(nodeId, record.GetVDiskStatus());
 
         // the node resubscribes to database space state after every registration
         Self->DatabaseSpace.UnsubscribeNode(nodeId);
@@ -424,6 +424,8 @@ public:
                 Self->SendInReply(*Request, std::move(Response));
                 Self->Execute(new TTxUpdateNodeDrives(std::move(UpdateNodeDrivesRecord), Self));
             }
+            // The comprehensive report can mark standby parts dirty even if the pipe has already closed.
+            Self->ScheduleSyncers();
         }
         Self->ShredState.OnNodeReportTxComplete();
     }
@@ -572,7 +574,15 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerRegisterNode::T
 }
 
 void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateNodeDrives::TPtr& ev) {
-    Execute(new TTxUpdateNodeDrives(std::move(ev->Get()->Record), this));
+    auto& record = ev->Get()->Record;
+    if (record.GetNodeId() != ev->Sender.NodeId()) {
+        YDB_LOG_ERROR("NodeId field mismatch",
+            {"marker", "BSCTXRN13"},
+            {"request", record},
+            {"sender", ev->Sender});
+        return;
+    }
+    Execute(new TTxUpdateNodeDrives(std::move(record), this));
 }
 
 void TBlobStorageController::Handle(TEvTabletPipe::TEvServerConnected::TPtr& ev) {
@@ -714,7 +724,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     node.DisconnectedTimestampMono = mono;
     Execute(new TTxUpdateNodeDisconnectTimestamp(nodeId, this));
     if (!StandbySealingTargets.empty()) {
-        ProcessSyncers(); // the seals waiting for the node stop waiting in a while
+        ScheduleSyncers(); // the seals waiting for the node stop waiting in a while
     }
 }
 

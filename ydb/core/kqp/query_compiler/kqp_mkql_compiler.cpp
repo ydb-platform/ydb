@@ -9,6 +9,7 @@
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <ydb/library/yql/dq/comp_nodes/type_utils.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <type_traits>
 #include <cstdlib>
@@ -568,6 +569,14 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
         const auto partitionKeys = pgmBuilder.NewVoid();
 
         return pgmBuilder.DqWatermarkGenerator(input, watermarkExtractor, partitionKeyExtractor, writeTimeExtractor, watermarkSettings, partitionKeys);
+    });
+
+    compiler->AddCallable(TKqpFulltextOptionsError::CallableName(), [](const TExprNode& node, TMkqlBuildContext& ctx) {
+        TCallableBuilder call(ctx.ProgramBuilder.GetTypeEnvironment(), node.Content(), ctx.BuildType(node, *node.GetTypeAnn()));
+        for (const auto& child : node.Children()) {
+            call.Add(MkqlBuildExpr(*child, ctx));
+        }
+        return TRuntimeNode(call.Build(), false);
     });
 
     compiler->AddCallable("FulltextAnalyze",

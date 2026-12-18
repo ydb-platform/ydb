@@ -1,4 +1,7 @@
 import json
+import os
+
+import pexpect
 
 from hamcrest import assert_that, contains_inanyorder, only_contains
 import pytest
@@ -7,6 +10,7 @@ import yatest
 
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin
+from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
 from ydb.tests.library.common.wait_for import wait_for
 
 CLUSTER_CONFIG = dict(
@@ -82,6 +86,20 @@ class TestRecursiveRemove:
     @pytest.fixture(autouse=True, scope="function")
     def init_test(self, tmp_path):
         self.tmp_path = tmp_path
+
+    @pytest.mark.parametrize(
+        "create_object", [create_view, create_external_data_source], ids=["view", "external_data_source"],
+    )
+    def test_backtick_in_name(self, ydb_cluster, ydb_database, ydb_client, ydb_client_session, create_object):
+        scheme = ydb_client(ydb_database).scheme_client
+        with ydb_client_session(ydb_database).checkout() as session:
+            create_object(session, "objects/quoted``name")
+        assert [child.name for child in scheme.list_directory(f"{ydb_database}/objects").children] == ["quoted`name"]
+
+        execute_ydb_cli_command(
+            ydb_cluster.nodes[1], ydb_database, ["scheme", "rmdir", "--recursive", "--force", "objects"]
+        )
+        assert "objects" not in [child.name for child in scheme.list_directory(ydb_database).children]
 
     @pytest.mark.parametrize(
         "path,volume", [(".", "volume"), ("volumes", "volumes/nested/volume")],
@@ -164,6 +182,24 @@ class TestRecursiveRemove:
             snapshots = driver.scheme_client.list_directory(f"{collections}/test_collection").children
             assert len(snapshots) == 1
             snapshot_path = f"{collections}/test_collection/{snapshots[0].name}"
+            assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
+
+            node = ydb_cluster.nodes[1]
+            command = ["--endpoint", f"grpc://{node.host}:{node.grpc_port}", "--database", ydb_database, "scheme", "rm"]
+            refused = yatest.common.execute(
+                [ydb_bin(), *command, "-f", f"{collections}/test_collection"], check_exit_code=False,
+            )
+            assert refused.exit_code != 0
+            assert b"--recursive" in refused.std_err
+            assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
+
+            # Declining a table must protect its ancestors, even if a subsequent
+            # confirmation would have allowed DROP BACKUP COLLECTION to cascade.
+            args = [*command, "-ri", f"{collections}/test_collection"]
+            with pexpect.spawn(ydb_bin(), args, encoding="utf-8", timeout=15, env={**os.environ, "TERM": "xterm"}) as child:
+                child.expect_exact("[y/N]")
+                child.send("n\rn\ry\r")
+                BaseInteractiveTest.close_interactive(child)
             assert [child.name for child in driver.scheme_client.list_directory(snapshot_path).children] == ["source"]
 
         node = ydb_cluster.nodes[1]

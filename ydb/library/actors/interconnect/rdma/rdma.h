@@ -128,6 +128,7 @@ struct THandshakeData {
     ui64 SubnetPrefix;
     ui64 InterfaceId;
     ui32 MtuIndex;
+    ui8 TrafficClass = 0;
 };
 
 // Wrapper for ibv Queue Pair

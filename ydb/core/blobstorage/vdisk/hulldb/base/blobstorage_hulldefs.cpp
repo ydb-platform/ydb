@@ -131,14 +131,14 @@ namespace NKikimr {
         , DropBarriersOnTabletDeletion(dropBarriersOnTabletDeletion)
         , HullCompLevel0MaxSstsAtOnce(hullCompLevel0MaxSstsAtOnce)
         , HullCompSortedPartsNum(hullCompSortedPartsNum)
-        , CompactionStrategyGroup(VCtx->VDiskCounters, "subsystem", "compstrategy")
-        , LsmHullGroup(VCtx->VDiskCounters, "subsystem", "lsmhull")
+        , CompactionStrategyGroup(VCtx->VDiskCounters.Regular, "subsystem", "compstrategy")
+        , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
         , LsmCompactionRankGroups{{
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::LogoBlobs)},
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::Blocks)},
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::Barriers)},
         }}
-        , LsmHullSpaceGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
+        , LsmHullSpaceGroup(VCtx->VDiskCounters.Regular, "subsystem", "outofspace")
     {}
 
 } // NKikimr

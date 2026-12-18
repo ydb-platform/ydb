@@ -209,6 +209,8 @@ public:
                 Y_UNUSED(id);
                 columnHints.push_back(name);
             }
+        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body)) {
+            columnHints = NamedSetColumnHints(*set);
         }
         auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
         // Expressions hold a pointer to their plan properties. Moving ownership
@@ -237,6 +239,20 @@ public:
         const bool searched = !write.Input && write.Rows.empty();
         const auto input = LowerWriteInput(write, searched);
         auto values = BuildWriteValues(write, metadata, searched, input);
+        if (const auto* sequences = Annotations.WriteSequences.FindPtr(&write)) {
+            TOrderedIUs<TString> generated;
+            for (const auto& name : *sequences) {
+                generated.Append(Props.InfoUnitRegistry.Add(TInfoUnit("", name)), name);
+            }
+            // Allocate once per final input row, using the existing sequencing
+            // barrier and runtime connection. Explicit values bypass this step.
+            values.Op = MakeIntrusive<TOpSequencer>(values.Op, pos, table.Table, values.Columns, generated);
+            auto columns = std::move(values.Columns).Items();
+            for (const auto& [id, name] : generated.Items()) { columns.emplace_back(id, name); }
+            // The legacy importer takes effect columns from the sorted row schema.
+            std::sort(columns.begin(), columns.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+            values.Columns = TOrderedIUs<TString>(std::move(columns));
+        }
         auto effect = SelectWriteEffect(write, metadata, searched, settings);
         auto returning = BuildReturningColumns(write, settings);
         effect.Options.Columns = std::move(values.Columns);
@@ -249,6 +265,31 @@ public:
     }
 
 private:
+    TVector<TString> NamedSetColumnHints(const TSetOperation& set) const {
+        const auto hasNamedProjection = [this](const TQuery& arm) {
+            const auto* select = std::get_if<TSelect>(&arm.Body);
+            return select && !arm.Parenthesized
+                && std::all_of(select->Columns.begin(), select->Columns.end(), [this](const auto& item) {
+                    return item.Alias || Names.ColumnReferences.contains(item.Expression.get());
+                });
+        };
+        if (!hasNamedProjection(*set.Left) || !hasNamedProjection(*set.Right)) {
+            return {};
+        }
+
+        // SQL v1's YqlSelectWriteOptions uses the first arm's projection order
+        // for named set results and omits hints if that order matches the struct.
+        // The operator's output bindings and presentation order are independent.
+        TVector<TString> hints;
+        for (const auto id : Names.QueryOutputs.at(set.Left.get())) {
+            hints.push_back(Names.Columns[id].Name);
+        }
+        if (std::is_sorted(hints.begin(), hints.end())) {
+            return {};
+        }
+        return hints;
+    }
+
     struct TWriteValues {
         TIntrusivePtr<IOperator> Op;
         // Destination fields after conversion/defaults, including new/old row
@@ -1335,14 +1376,10 @@ private:
         return limit;
     }
 
-    // Remove duplicates using an Aggregate keyed by the requested output IUs.
-    // Each column receives a fresh result IU with the legacy "distinct" trait;
-    // return exactly those output mappings alongside the aggregate.
-    // The caller supplies the desired key order and restricts the input mapping
-    // to the output scope before calling: aggregation cannot preserve arbitrary
-    // hidden input column mappings. Used by SELECT DISTINCT and distinct set results.
+    // Grouped DISTINCT can export the projection keys directly. Other DISTINCT
+    // plans export a fresh result IU for each legacy "distinct" aggregation.
     TOperatorWithColumnMappings Distinct(const TVector<TColumnId>& outputIds, TPositionHandle pos,
-        const TOperatorWithColumnMappings& input)
+        const TOperatorWithColumnMappings& input, bool keysOnly = false)
     {
         AssertOutputScope(input.ColumnMappings, outputIds);
         TOperatorWithColumnMappings result{input.Op, {}};
@@ -1351,11 +1388,15 @@ private:
         for (const auto column : outputIds) {
             const auto value = input.ColumnMappings.at(column);
             keys.Append(value);
+            if (keysOnly) {
+                result.ColumnMappings[column] = value;
+                continue;
+            }
             const auto output = Props.InfoUnitRegistry.Add(TInfoUnit("", Names.Columns[column].Name));
             aggregates.Add(output, TOpAggregationTraits{value, "distinct"});
             result.ColumnMappings[column] = output;
         }
-        result.Op = MakeIntrusive<TOpAggregate>(result.Op, std::move(aggregates), std::move(keys), EOpPhase::Undefined, true, pos);
+        result.Op = MakeIntrusive<TOpAggregate>(result.Op, std::move(aggregates), std::move(keys), EOpPhase::Undefined, !keysOnly, pos);
         return result;
     }
 
@@ -1679,11 +1720,15 @@ private:
         plan = std::move(projection.Operator);
         auto outputs = std::move(projection.VisibleOutputs);
         const auto& outputIds = Names.QueryOutputs.at(&query);
-        // DISTINCT exports fresh values just like the legacy importer, keeping
-        // its physical distribution and aggregation traits consistent.
         if (select->Quantifier == ESetQuantifier::Distinct) {
+            // Match the legacy importer's hash keys for the evaluated GROUP BY projection.
+            const auto* grouping = Annotations.Groupings.FindPtr(&query);
+            const bool keysOnly = !outputIds.empty() && grouping && !grouping->Keys.empty() && grouping->Sets.empty()
+                && std::all_of(outputIds.begin(), outputIds.end(), [&](TColumnId column) {
+                    return IsDataOrOptionalOfData(Annotations.Columns[column]);
+                });
             plan.ColumnMappings = std::move(outputs);
-            plan = Distinct(outputIds, pos, plan);
+            plan = Distinct(outputIds, pos, plan, keysOnly);
             // SELECT DISTINCT exports a projection over the distinct aggregate.
             // Keep this row boundary for subsequent set-operand conversions.
             plan = CopyColumns(plan, outputIds, pos);

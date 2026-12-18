@@ -552,7 +552,8 @@ TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TStr
                 // filter) have no impl table. (Column-table/OLAP local indexes use a separate path.)
                 if (indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree
                     && indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw
-                    && indexDesc.IndexImplTableDescriptionsSize() > 0) {
+                    && indexDesc.IndexImplTableDescriptionsSize() > 0
+                    && HasCompleteIndexImplTableDescriptions(indexDesc)) {
                     FormatIndexImplTable(tablePath, indexDesc.GetName(), indexDesc.GetIndexImplTableDescriptions(0));
                 }
             }

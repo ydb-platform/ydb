@@ -74,9 +74,16 @@ namespace NKikimr::NBsController {
 
         void CheckS3RouteChange(const TS3Backend& previous, const TS3Backend& next, const TString& name, bool confirmed) {
             const auto& bucket = next.GetSettings().GetBucket();
-            if (!confirmed && !bucket.empty() && previous.GetSettings().GetBucket() == bucket &&
-                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) == NBlobDepot::MakeS3BasePath(next.GetSettings(), name) &&
-                    !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
+            if (bucket.empty() || previous.GetSettings().GetBucket().empty()) {
+                return;
+            }
+            if (previous.GetSettings().GetBucket() != bucket ||
+                    NBlobDepot::MakeS3BasePath(previous.GetSettings(), name) != NBlobDepot::MakeS3BasePath(next.GetSettings(), name)) {
+                throw TExError() << "Cannot change the S3 bucket or key prefix. To correct an unused destination, "
+                    "clear S3 settings and retry after BlobDepot verifies it is empty. "
+                    "Restore the original settings if S3 data, writes or cleanup remain";
+            }
+            if (!confirmed && !MessageDifferencer::Equals(NBlobDepot::GetS3Route(previous), NBlobDepot::GetS3Route(next))) {
                 throw TExError() << "Changing the configured S3 route requires ConfirmS3RouteChange to confirm that "
                     "the new route accesses the same objects, including in-flight writes";
             }
@@ -93,8 +100,15 @@ namespace NKikimr::NBsController {
                 }
             }
             if (next.GetSettings().GetBucket().empty()) {
+                if (config.HasS3BackendSettings()) {
+                    auto& route = *config.MutableDetachedS3Route();
+                    route = NBlobDepot::GetS3Route(previous);
+                    route.MutableSettings()->SetBucket(previous.GetSettings().GetBucket());
+                    route.MutableSettings()->SetObjectKeyPattern(previous.GetSettings().GetObjectKeyPattern());
+                }
                 config.ClearS3BackendSettings();
             } else {
+                config.ClearDetachedS3Route();
                 config.MutableS3BackendSettings()->CopyFrom(next);
             }
         }
@@ -435,7 +449,8 @@ namespace NKikimr::NBsController {
             replacement = &patched;
         }
         if (replacement) {
-            CheckS3RouteChange(previous, *replacement, config.GetName(), confirmRouteChange);
+            CheckS3RouteChange(config.HasS3BackendSettings() ? previous : config.GetDetachedS3Route(),
+                *replacement, config.GetName(), confirmRouteChange);
             SetS3BackendSettings(config, *replacement);
         }
 
@@ -591,6 +606,9 @@ namespace NKikimr::NBsController {
         const TGroupId GroupId;
         const bool Deleting = false;
         bool HiveDeleteAcknowledged = false;
+        std::optional<ui32> LocalLeasesFenced; // generation of the decommitted group fenced (see NBridge::MaxLocalLease)
+        ui32 PendingFences = 0;
+        bool FenceFailed = false;
 
     private:
         class TTxUpdateGroup : public TTransactionBase<TBlobStorageController> {
@@ -727,6 +745,9 @@ namespace NKikimr::NBsController {
 
             switch (*group->VirtualGroupState) {
                 case NKikimrBlobStorage::EVirtualGroupState::NEW:
+                    if (NeedsLocalLeaseFence(*group)) {
+                        return FenceLocalLeases(*group);
+                    }
                     HiveCreate(group);
                     break;
 
@@ -746,6 +767,39 @@ namespace NKikimr::NBsController {
 
                 default:
                     Y_ABORT();
+            }
+        }
+
+        // parts of the decommitted bridged group stop getting tablet blocks, so local lease confirmations by them are
+        // retired first, while the group still takes writes
+        bool NeedsLocalLeaseFence(const TGroupInfo& group) const {
+            return group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::PENDING && group.BridgeGroupInfo &&
+                Self->StorageConfig && Self->StorageConfig->GetClusterStateDetails().HasLocalGetBlock() &&
+                LocalLeasesFenced != group.Generation;
+        }
+
+        void FenceLocalLeases(const TGroupInfo& group) {
+            if (PendingFences) {
+                return;
+            }
+            FenceFailed = false;
+            PendingFences = Self->SendLocalLeaseFence(SelfId(), group, group.Generation);
+            if (!PendingFences) {
+                LocalLeasesFenced = group.Generation;
+                Bootstrap();
+            }
+        }
+
+        void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
+            Y_ABORT_UNLESS(PendingFences);
+            FenceFailed |= ev->Get()->Status != NKikimrProto::OK;
+            if (--PendingFences) {
+                return;
+            } else if (FenceFailed) {
+                Schedule(TDuration::Seconds(1), new TEvents::TEvBootstrap);
+            } else {
+                LocalLeasesFenced = static_cast<ui32>(ev->Cookie);
+                Bootstrap();
             }
         }
 
@@ -1139,6 +1193,10 @@ namespace NKikimr::NBsController {
                 ++ApplyConfigTxId;
             }
             ev->Record.SetTxId(ApplyConfigTxId);
+            if (config.HasDetachedS3Route()) {
+                config.ClearDetachedS3Route();
+                ev->Record.SetCheckS3Empty(true);
+            }
             *ev->Record.MutableConfig() = std::move(config);
             NTabletPipe::SendData(SelfId(), BlobDepotPipeId, ev.release());
         }
@@ -1180,7 +1238,8 @@ namespace NKikimr::NBsController {
             }
             NTabletPipe::CloseAndForgetClient(SelfId(), BlobDepotPipeId);
 
-            Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied)](TGroupInfo& group, TConfigState& state) {
+            const bool s3Empty = ev->Get()->Record.GetS3Empty();
+            Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied), s3Empty](TGroupInfo& group, TConfigState& state) {
                 // A later reconfiguration can commit before the tablet acknowledges this one.
                 // Bootstrap will send the newer configuration while NeedAlter is still set.
                 if (*group.BlobDepotConfig != applied) {
@@ -1188,6 +1247,10 @@ namespace NKikimr::NBsController {
                 }
                 group.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::WORKING;
                 auto config = GetConfig(&group);
+                if (config.HasDetachedS3Route() && s3Empty) {
+                    config.ClearDetachedS3Route();
+                    group.BlobDepotConfig = config.SerializeAsString();
+                }
                 Y_ABORT_UNLESS(config.HasTabletId());
                 group.BlobDepotId = config.GetTabletId();
                 group.NeedAlter = false;
@@ -1249,6 +1312,7 @@ namespace NKikimr::NBsController {
                 hFunc(TEvHive::TEvReassignOnDecommitGroupReply, Handle);
                 hFunc(TEvHive::TEvDeleteTabletReply, Handle);
                 hFunc(TEvBlobDepot::TEvApplyConfigResult, Handle);
+                hFunc(TEvBlobStorage::TEvBlockResult, Handle);
 
                 default:
                     Y_DEBUG_ABORT("unexpected event Type# %08" PRIx32, type);

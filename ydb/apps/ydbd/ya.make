@@ -41,7 +41,10 @@ PEERDIR(
     ydb/apps/version
     ydb/apps/ydbd/export
     ydb/core/driver_lib/federated_query/grpc
+    ydb/core/driver_lib/federated_query/init
+    ydb/core/driver_lib/kqp/init
     ydb/core/driver_lib/run
+    ydb/core/driver_lib/workload_manager/init
     ydb/core/protos
     ydb/core/security
     ydb/core/sys_view
@@ -89,3 +92,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 END()
+
+IF (OS_LINUX AND USE_SSE4 != "no")
+    RECURSE_FOR_TESTS(ut)
+ENDIF()

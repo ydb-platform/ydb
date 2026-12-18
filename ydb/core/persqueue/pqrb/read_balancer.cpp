@@ -1236,6 +1236,11 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     Migrate(config);
     TConfig localConfig = TabletConfig;
 
+    // Keep the original mapping identity when replicating an already replicated topic.
+    if (!sourceConfig.HasReplicatedTopicId() && sourceConfig.HasId()) {
+        config.MutableReplicatedTopicId()->CopyFrom(sourceConfig.GetId());
+    }
+
     // Save the immediate source's settings before replacing them with local ones.
     // Rebuild this message to discard stale values and any source's own restoration metadata.
     auto* afterReplication = config.MutableAfterReplicationConfig();
@@ -1310,7 +1315,7 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
             preserveLocalFields(consumer, *local, {TConfig::TConsumer::kReplicateOffsetsFieldNumber});
         }
         const auto& dlq = consumer.GetDeadLetterQueue();
-        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty()) {
+        if (consumer.GetType() == TConfig::CONSUMER_TYPE_MLP && !dlq.empty() && !dlq.StartsWith("sqs://")) {
             // Keep the DLQ's path within its database when moving the config to the replica.
             const auto sourceDatabase = CanonizePath(sourceConfig.GetYdbDatabasePath());
             const auto sourcePath = NormalizeDlqTopicPath(dlq, sourceDatabase);

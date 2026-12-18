@@ -40,6 +40,35 @@ static const std::vector<NArrow::NTest::TTestColumn> testKey = { NArrow::NTest::
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TestProgram) {
+    Y_UNIT_TEST(InitReportsResolverFailure) {
+        class TFailingResolver: public NArrow::NSSA::TSchemaColumnResolver {
+        public:
+            using TSchemaColumnResolver::TSchemaColumnResolver;
+
+            TString GetColumnName(ui32, bool = true) const override {
+                ythrow NConclusion::TVerifyFailedException() << "injected resolver failure";
+            }
+        };
+
+        const auto schema = arrow::schema({ arrow::field("value", arrow::int32()) });
+        TFailingResolver resolver(schema);
+        NKikimrSSA::TProgram proto;
+        proto.AddCommand()->MutableProjection()->AddColumns()->SetId(1);
+        NKikimrSSA::TOlapProgram olap;
+        olap.SetProgram(proto.SerializeAsString());
+        for (ui32 overload = 0; overload != 3; ++overload) {
+            TProgramContainer program;
+            const auto status = overload == 0 ? program.Init(resolver, proto)
+                                : overload == 1
+                                    ? program.Init(resolver, olap)
+                                    : program.Init(resolver, NKikimrSchemeOp::EOlapProgramType::OLAP_PROGRAM_SSA_PROGRAM_WITH_PARAMETERS,
+                                          olap.SerializeAsString());
+            UNIT_ASSERT(status.IsFail());
+            UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), "injected resolver failure");
+            UNIT_ASSERT(!program.HasProgram());
+        }
+    }
+
     Y_UNIT_TEST(DistinctPreservesRowsInSSA) {
         TIndexInfo indexInfo = BuildTableInfo(testColumns, testKey);
         NReader::NCommon::TIndexColumnResolver resolver(indexInfo);

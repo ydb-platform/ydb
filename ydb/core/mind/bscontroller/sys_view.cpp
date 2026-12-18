@@ -552,9 +552,11 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
     }
 
     // StorageStats groups pools by the effective disk filter, including a dedicated pool's ownership constraint.
-    TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter> dedicatedFilters;
+    using TPool = TBlobStorageController::TStoragePoolInfo;
+    TPool::TPlacementFilters filters = poolInfo.GetPlacementFilters();
     if (poolInfo.BackupPileName) {
-        for (auto filter : poolInfo.PDiskFilters) {
+        TPool::TPDiskFilters dedicatedFilters;
+        for (TPool::TPDiskFilter filter : filters.Configured) {
             NActorsInterconnect::TNodeLocation location;
             if (filter.RequiredLocation) {
                 filter.RequiredLocation->Serialize(&location, false);
@@ -563,13 +565,10 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
             filter.SetLocation(TNodeLocation(location).GetSerializedLocation());
             dedicatedFilters.insert(std::move(filter));
         }
+        filters.Configured.swap(dedicatedFilters);
     }
-    const auto& filters = poolInfo.BackupPileName ? dedicatedFilters : poolInfo.PDiskFilters;
-    info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(filters));
-
-    TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, filters);
-    info->SetPDiskFilterData(pdiskFilterData.Str());
+    info->SetPDiskFilter(filters.ToString());
+    info->SetPDiskFilterData(filters.Serialize());
     info->SetDefaultGroupSizeInUnits(poolInfo.DefaultGroupSizeInUnits);
 }
 

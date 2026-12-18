@@ -115,6 +115,16 @@ void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,
     TInstant deadline = TInstant::Max(), TDuration operationTimeout = TDuration::Seconds(5 * 60),
     const TWorkloadManagerContext& workloadManagerContext = {});
 
+// The pipe transfers the owner to the serialized payload when sending remotely.
+struct TReservedUploadRowsRequest final
+    : public NTabletPipe::TEventPayloadOwner
+    , public TEvDataShard::TEvUploadRowsRequest
+{
+    explicit TReservedUploadRowsRequest(const TIntrusivePtr<TThrRefBase>& attempt)
+        : TEventPayloadOwner{attempt}
+    {}
+};
+
 template <NKikimrServices::TActivity::EType DerivedActivityType>
 class TUploadRowsBase : public TActorBootstrapped<TUploadRowsBase<DerivedActivityType>> {
     using TBase = TActorBootstrapped<TUploadRowsBase<DerivedActivityType>>;
@@ -138,6 +148,7 @@ private:
         ui64 SentOverloadSeqNo = 0;
     };
 
+    const TIntrusivePtr<TUploadRowsRequestLimiter> RequestLimiter;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
     TUploadWorkloadManager WorkloadManager;
     TActorId SchemeCache;
@@ -227,8 +238,10 @@ public:
                              TIntrusivePtr<NACLib::TUserContext> userCtx,
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
-                             NWilson::TSpan span = {})
+                             NWilson::TSpan span = {},
+                             TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter = {})
         : TBase()
+        , RequestLimiter(std::move(requestLimiter))
         , UserCtx(userCtx)
         , SchemeCache(MakeSchemeCacheID())
         , LeaderPipeCache(MakePipePerNodeCacheID(false))
@@ -1278,6 +1291,13 @@ private:
                 ctx);
         }
 
+        const auto& partitions = GetKeyRange()->GetPartitions();
+        if (ColumnBuild && ColumnBuild->SourceTabletId &&
+            (partitions.size() != 1 || partitions.front().ShardId != ColumnBuild->SourceTabletId))
+        {
+            return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Generated-column build source partition changed", ctx);
+        }
+
         auto getShardsString = [] (const TVector<TKeyDesc::TPartitionInfo>& partitions) {
             TVector<ui64> shards;
             shards.reserve(partitions.size());
@@ -1294,16 +1314,24 @@ private:
         MakeShardRequests(ctx);
     }
 
+    static std::unique_ptr<TEvDataShard::TEvUploadRowsRequest> MakeShardUploadRequest(const TIntrusivePtr<TThrRefBase>& attempt) {
+        if (attempt) {
+            return std::make_unique<TReservedUploadRowsRequest>(attempt);
+        }
+        return std::make_unique<TEvDataShard::TEvUploadRowsRequest>();
+    }
+
     static void AddUploadRow(NKikimrTxDataShard::TEvUploadRowsRequest& record, const TSerializedCellVec& key, const TString& value) {
         auto* row = record.HasFencedRows() ? record.MutableFencedRows()->AddRows() : record.AddRows();
         row->SetKeyColumns(key.GetBuffer());
         row->SetValueColumns(value);
     }
 
-    void RetryShardRequest(ui64 shardId, TShardUploadRetryState* state, const TActorContext& ctx) {
+    void RetryShardRequest(ui64 shardId, TShardUploadRetryState* state, const TActorContext& ctx,
+                           const TIntrusivePtr<TThrRefBase>& attempt = {}) {
         Y_ABORT_UNLESS(ShardRepliesLeft.contains(shardId));
 
-        auto ev = std::make_unique<TEvDataShard::TEvUploadRowsRequest>();
+        auto ev = MakeShardUploadRequest(attempt);
         ev->Record = state->Headers;
         if (UserCtx != nullptr) {
             UserCtx->SerializeToEvent(ev->Record);
@@ -1321,6 +1349,11 @@ private:
     }
 
     void MakeShardRequests(const NActors::TActorContext& ctx) {
+        auto attempt = RequestLimiter ? RequestLimiter->TryAcquire(*Rows) : TIntrusivePtr<TThrRefBase>{};
+        if (RequestLimiter && !attempt) {
+            return ReplyWithError(Ydb::StatusIds::OVERLOADED, "Previous generated upload request is still retained", ctx);
+        }
+
         Span && Span.Event("MakeShardRequests", {{"rows", long(Rows->size())}});
         const auto* keyRange = GetKeyRange();
 
@@ -1350,7 +1383,7 @@ private:
 
             TEvDataShard::TEvUploadRowsRequest* ev = shardRequests[shardIdx].get();
             if (!ev) {
-                shardRequests[shardIdx].reset(new TEvDataShard::TEvUploadRowsRequest());
+                shardRequests[shardIdx] = MakeShardUploadRequest(attempt);
                 ev = shardRequests[shardIdx].get();
                 ev->Record.SetCancelDeadlineMs(Deadline().MilliSeconds());
                 if (UserCtx != nullptr) {
@@ -1532,7 +1565,15 @@ private:
 
         if (auto* state = ShardUploadRetryStates.FindPtr(shardId)) {
             if (state->SentOverloadSeqNo && state->SentOverloadSeqNo == seqNo && ShardRepliesLeft.contains(shardId)) {
-                RetryShardRequest(shardId, state, ctx);
+                if (!RequestLimiter) {
+                    RetryShardRequest(shardId, state, ctx);
+                    return;
+                }
+                if (auto attempt = RequestLimiter->TryAcquire(state->Rows)) {
+                    RetryShardRequest(shardId, state, ctx, attempt);
+                } else {
+                    ReplyWithError(Ydb::StatusIds::OVERLOADED, "Previous generated upload request is still retained", ctx);
+                }
             }
         }
     }
@@ -1625,6 +1666,14 @@ private:
 
     void ReplyWithResult(const TUploadStatus& status, const TActorContext& ctx) {
         UploadCountersGuard.OnReply(status, WrittenBytes);
+        if (RequestLimiter) {
+            for (auto& [_, state] : ShardUploadRetryStates) {
+                TUploadRows{}.swap(state.Rows);
+            }
+            Rows.reset();
+            MinKey = {};
+            MaxKey = {};
+        }
         SendResult(ctx, status.GetCode());
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Completed",

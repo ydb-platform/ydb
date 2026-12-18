@@ -271,6 +271,41 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
     }
 
+    std::optional<TString> FindIndexWithoutTarget(const NYdb::NTable::TTableDescription& description) const {
+        if (!IndexTargets || Kind != TReplication::ETargetKind::Table || Switchover) {
+            return std::nullopt;
+        }
+        // Same targets as ExpandTableTargets: a recreated index can keep its name and need another impl table.
+        for (const auto& index : description.GetIndexDescriptions()) {
+            if (index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+                continue;
+            }
+            const auto type = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+                AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+            if (!type || !NTableIndex::HasReplicatedImplTables(*type)) {
+                continue;
+            }
+            const TString name{index.GetIndexName()};
+            if (*type == NKikimrSchemeOp::EIndexTypeGlobal || *type == NKikimrSchemeOp::EIndexTypeGlobalUnique) {
+                if (!IndexTargets->contains(name)) {
+                    return name;
+                }
+                continue;
+            }
+            TVector<TString> keys;
+            for (const auto& column : index.GetIndexColumns()) {
+                keys.emplace_back(column.data(), column.size());
+            }
+            for (const auto implTable : NTableIndex::GetImplTables(*type, keys)) {
+                const TString path = TStringBuilder() << name << '/' << implTable;
+                if (!IndexTargets->contains(path)) {
+                    return path;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
         if (ev->Cookie != RetryGeneration) {
             return;
@@ -300,6 +335,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
                     << "Source index is being built: " << index);
             }
+        }
+        if (const auto missing = FindIndexWithoutTarget(description)) {
+            // Created here, it would be READY and never filled.
+            return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
+                << "Source index has no replication target yet: " << *missing);
         }
         description.SerializeTo(scheme);
 
@@ -691,22 +731,16 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return false;
         }
 
-        const auto& sourcePartitions = source.GetPartitions();
-        const auto& destinationPartitions = destination.GetPartitions();
-        if (sourcePartitions.size() != destinationPartitions.size()) {
-            error = "Topic switchover partition graph mismatch: different partition counts";
-            return false;
-        }
-
         THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
-        for (const auto& partition : sourcePartitions) {
+        for (const auto& partition : source.GetPartitions()) {
             if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
                 error = "Topic switchover partition graph mismatch: duplicate source partition ID";
                 return false;
             }
         }
 
-        for (const auto& partition : destinationPartitions) {
+        // Split replay can add children, but cannot change the ranges of existing partitions.
+        for (const auto& partition : destination.GetPartitions()) {
             const auto it = sourceById.find(partition.GetPartitionId());
             if (it == sourceById.end()) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
@@ -714,17 +748,26 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
             const auto& expected = *it->second;
-            if (partition.GetActive() != expected.GetActive()
-                || !std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())
-                || !std::ranges::is_permutation(partition.GetChildPartitionIds(), expected.GetChildPartitionIds())
-                || partition.GetFromBound() != expected.GetFromBound()
-                || partition.GetToBound() != expected.GetToBound())
-            {
+            if (!std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())) {
                 error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
                     << partition.GetPartitionId();
                 return false;
             }
+            if (partition.GetFromBound() != expected.GetFromBound() || partition.GetToBound() != expected.GetToBound()) {
+                error = TStringBuilder() << "Topic switchover key range mismatch at partition "
+                    << partition.GetPartitionId();
+                return false;
+            }
             sourceById.erase(it);
+        }
+
+        // Split replay can create missing children, but never a missing root.
+        for (const auto& [id, partition] : sourceById) {
+            if (partition->GetParentPartitionIds().empty()) {
+                error = TStringBuilder() << "Topic switchover partition graph mismatch: destination is missing root partition "
+                    << id;
+                return false;
+            }
         }
 
         return true;
@@ -1358,6 +1401,7 @@ public:
         , Database(settings.Database)
         , StrictOwnership(settings.StrictOwnership)
         , ProbeOnly(settings.ProbeOnly)
+        , IndexTargets(settings.IndexTargets)
     {
     }
 
@@ -1487,6 +1531,7 @@ private:
     bool AssignOwner = false;
     const bool StrictOwnership;
     const bool ProbeOnly;
+    const std::optional<THashSet<TString>> IndexTargets;
     ui64 RetryGeneration = 0;
     TPathId DstPathId;
     TActorId Subscriber;
@@ -1574,6 +1619,19 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         }, std::move(topicMirror));
     }
 
+    // Schema sync joins a table with the index targets of the round's describe; a later describe may see more.
+    std::optional<THashSet<TString>> indexTargets;
+    if (IsSchemaSync(replication->GetConfig()) && target->GetKind() == TReplication::ETargetKind::Table) {
+        indexTargets.emplace();
+        const TString prefix = CanonizePath(target->GetSrcPath()) + "/";
+        for (const auto* other : replication->GetIndexTargets(target->GetSrcPath())) {
+            const auto path = CanonizePath(other->GetSrcPath());
+            if (other->GetDstState() != TReplication::EDstState::Removing && path.StartsWith(prefix)) {
+                indexTargets->emplace(path.substr(prefix.size()));
+            }
+        }
+    }
+
     return CreateDstCreator({
         .Parent = ctx.SelfID,
         .SchemeShardId = replication->GetSchemeShardId(),
@@ -1594,6 +1652,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         .StreamPath = target->GetStreamName() ? target->GetStreamPath() : TString(),
         .StrictOwnership = IsSchemaSync(replication->GetConfig()),
         .ProbeOnly = probeOnly,
+        .IndexTargets = std::move(indexTargets),
     });
 }
 

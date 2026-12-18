@@ -49,6 +49,8 @@ message TReplicationDefaults {
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
     // Completed checksum comparisons retained per target. Zero disables pruning.
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+    // Schema sync: a source version change starts a walk at most this often; other triggers are not limited.
+    optional uint32 SchemaSyncMinVersionWalkIntervalSeconds = 14 [default = 60];
 }
 
 message TStaticCredentials {
@@ -203,6 +205,7 @@ message TReplicationState {
     message TStandBy {
         optional uint32 LagMilliSeconds = 1;
         optional float InitialScanProgress = 2; // pencentage
+        repeated Ydb.Issue.IssueMessage Issues = 3; // warnings: running, but degraded
     }
 
     message TPaused {
@@ -413,6 +416,8 @@ message TEvHandshake {
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    // Older writers take a ROW index-build heartbeat for a row and abort.
+    optional bool SupportsRowIndexHeartbeats = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {

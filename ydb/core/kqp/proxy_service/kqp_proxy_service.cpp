@@ -430,6 +430,8 @@ public:
             KqpSettings, ModuleResolverState, Counters, std::move(QueryReplayFactory), FederatedQuerySetup));
         TActivationContext::ActorSystem()->RegisterLocalService(
             MakeKqpCompileServiceID(SelfId().NodeId()), CompileService);
+        TActivationContext::ActorSystem()->RegisterLocalService(
+            MakeKqpColumnExpressionValidationID(SelfId().NodeId()), CompileService);
 
         if (TableServiceConfig.GetEnableAsyncComputationPatternCompilation()) {
             IActor* ComputationPatternServiceActor = CreateKqpCompileComputationPatternService(TableServiceConfig, Counters);
@@ -872,9 +874,12 @@ public:
         span.Attribute("db.operation.name", FallbackQueryTraceName(queryType, queryAction));
         ev->TraceId = span.GetTraceId();
         // Hold external client queries until warmup finishes; warmup's own traffic (PREPARE compilations, internal calls, the Metadata-system-user sysview fetch) must pass or it self-deadlocks.
+        // Only queries that would run here are held: a session missing from this node is either lost in a restart (BAD_SESSION below) or owned by another node (forwarded below).
         if (!WarmupGateOpen && !ev->Get()->GetIsWarmupCompilation() && !ev->Get()->IsInternalCall()) {
             const auto& userToken = ev->Get()->GetUserToken();
-            if (!userToken || !userToken->IsSystemUser()) {
+            const TString& sessionId = ev->Get()->GetSessionId();
+            const bool runsHere = sessionId.empty() || LocalSessions->FindPtr(sessionId);
+            if (runsHere && (!userToken || !userToken->IsSystemUser())) {
                 ReplyProcessError(Ydb::StatusIds::UNAVAILABLE,
                     "Node is warming up the compile cache, retry shortly", requestId);
                 return;

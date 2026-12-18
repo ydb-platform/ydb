@@ -80,7 +80,7 @@ void TMeteringWriteActor::HandleWriteMeteringJson(
                 ELogPriority::TLOG_INFO,
                 msg->MeteringJson.data(),
                 msg->MeteringJson.length()));
-    } catch (const TFileError& e) {
+    } catch (const TSystemError& e) {
         YDB_LOG_WARN("TMeteringWriteActor: unable to write metering data",
             {"error", e.what()});
     }

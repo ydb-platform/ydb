@@ -1047,6 +1047,8 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     earlyPushFilterRules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
     earlyPushFilterRules.emplace_back(std::make_unique<TPushFilterUnderMapRule>());
     earlyPushFilterRules.emplace_back(std::make_unique<TPushFilterThroughAggregateRule>());
+    // Drop empty subqueries before decorrelation turns their limits into per-key windows.
+    earlyPushFilterRules.emplace_back(std::make_unique<TEliminateZeroLimitRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Push filters before inlining", std::move(earlyPushFilterRules)));
 
     // Subplan inlining. For correlated subqueries we create dependent join.
@@ -1115,6 +1117,8 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_II_Rules.emplace_back(std::make_unique<TEliminateLeftJoinRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushLimitIntoSortRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushTopSortThroughUnionAllRule>());
+    // FIXME: Supply temporary equality keys before CBO and physical join selection.
+    logicalStage_II_Rules.emplace_back(std::make_unique<TAddKeylessJoinKeysRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Logical rewrites II", std::move(logicalStage_II_Rules)));
 
     RBO.AddStage(std::make_unique<TGlobalPruningStage>("Pruning I", pruneKeyColumns));
@@ -1171,6 +1175,10 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TFuseFiltersRule>());
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
     inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TPushSimpleJoinFilterRule>());
+    // Late filter inlining creates shared inputs after the early expansion stage.
+    if (!allowChannelSpilling) {
+        inlineJoinFiltersAfterCBORules.emplace_back(std::make_unique<TExpandReplicateRule>());
+    }
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Inline join filters after CBO", std::move(inlineJoinFiltersAfterCBORules)));
 
     RBO.AddStage(std::make_unique<TGlobalPruningStage>("Pruning II"));
@@ -1185,7 +1193,11 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     // index, so both know which index to read. Otherwise the read reads the whole index.
     TVector<std::unique_ptr<IRule>> viewIndexRules;
     viewIndexRules.emplace_back(std::make_unique<TExpandViewIndexReadRule>());
+    viewIndexRules.emplace_back(std::make_unique<TPushLimitThroughIndexLookupRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand view index reads", std::move(viewIndexRules)));
+
+    // Cast the final join keys on their producers before deriving input distributions.
+    RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
 
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());

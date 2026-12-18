@@ -33,12 +33,6 @@ class TBlocksDirtyMap
     , public std::enable_shared_from_this<TBlocksDirtyMap>
 {
 public:
-    enum class EEraseType
-    {
-        Standard,
-        Belated
-    };
-
     TBlocksDirtyMap(
         TArenaAllocatorPoolPtr arenaAllocatorPool,
         const TVChunkConfig& vChunkConfig,
@@ -62,7 +56,6 @@ public:
     [[nodiscard]] TReadHint MakeReadHint(TBlockRange16 range);
     [[nodiscard]] TFlushHints MakeFlushHint(size_t batchSize);
     [[nodiscard]] TEraseHints MakeEraseHint(size_t batchSize);
-    [[nodiscard]] TEraseHints MakeEraseBelatedHint();
 
     // Registers a write as pending (lsn generated, data not in any PBuffer
     // yet) so that the cleanup bound covers it from the moment of generation.
@@ -81,7 +74,8 @@ public:
         const TVector<TPBufferKey>& eraseOk,
         const TVector<TPBufferKey>& eraseFailed);
 
-    // Completes outstanding writes or queues cleanup for an untracked record.
+    // Takes a write response that came after the client reply. A forgotten
+    // record is under the restore barrier, so its responses are ignored.
     void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
 
     // Sets the readable prefix of one DDisk for tests.
@@ -104,7 +98,6 @@ public:
     [[nodiscard]] size_t GetInflightCount() const;
     [[nodiscard]] size_t GetFlushPendingCount() const;
     [[nodiscard]] size_t GetErasePendingCount() const;
-    [[nodiscard]] size_t GetEraseBelatedCount() const;
     [[nodiscard]] ui64 GetMinFlushPendingLsn() const;
     [[nodiscard]] ui64 GetMinErasePendingLsn() const;
     [[nodiscard]] std::optional<TPBufferKey> GetSafeBarrierForErase() const;
@@ -192,16 +185,6 @@ private:
         THostMask,
         TBlockRange16>;
 
-    struct TInfoEraseBelated
-    {
-        TPBufferKey PBufferKey;
-        THostMask Hosts;
-
-        bool operator<(const TInfoEraseBelated& other) const;
-    };
-
-    using TInfoEraseBelatedSet = TArenaSet<TInfoEraseBelated>;
-
     struct TInflightDDiskSync
     {
         THostIndex DestinationHost = InvalidHostIndex;
@@ -246,8 +229,9 @@ private:
     void RemovePBuffer(TPBufferKey pBufferKey);
     // Raises the restore barrier target, keeping it below unflushed records.
     void MaybeAdvanceRestoreBarrier();
-    // Returns whether the persisted restore barrier covers the record.
-    [[nodiscard]] bool MaybeCoverByRestoreBarrier(
+    // Forgets the record if the persisted restore barrier covers it. Otherwise
+    // raises the barrier target, so that the record is covered after a persist.
+    void FinishByRestoreBarrier(
         TPBufferKey pBufferKey,
         TInflightInfo& inflight);
     // Removes the waiting records covered by the persisted restore barrier.
@@ -276,8 +260,6 @@ private:
     // Ranges that are fully transferred to DDisk and can be erased.
     // Using TSet for O(1) min LSN access.
     TPBufferKeySet ReadyToErase{ArenaAllocatorPool.get()};
-
-    TInfoEraseBelatedSet ReadyToEraseBelated{ArenaAllocatorPool.get()};
 
     // In-flight reads and the locks they create.
     ILockableRanges::TLockRangeHandle InflightDDiskReadsGenerator = 0;

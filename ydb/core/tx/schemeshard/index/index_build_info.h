@@ -432,6 +432,7 @@ public:
     bool UnlockTxDone = false;
     bool DropColumnsTxDone = false;
     bool CreateBuildSequenceTxDone = false;
+    bool TxIdAllocationRequested = false;
 
     bool BillingEventIsScheduled = false;
 

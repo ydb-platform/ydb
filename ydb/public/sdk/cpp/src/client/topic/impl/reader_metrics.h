@@ -209,6 +209,8 @@ public:
         TDurations Durations{Owner, Labels}; // after Labels, which it refers to
     };
 
+    ~TReaderMetrics() override; // out of line: Buffer's type is completed after this class
+
     // Returns nullptr unless the driver has a metric registry and the reader has a name, when the
     // driver is stopping, and when out of memory.
     static std::shared_ptr<TReaderMetrics> Create(
@@ -273,7 +275,6 @@ private:
 
     TReaderMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
         std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
-    ~TReaderMetrics() override; // out of line: Buffer's type is completed after this class
 
     std::mutex TopicsLock; // GetTopic and ResetPartitionAssignments only
     std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;

@@ -1470,14 +1470,12 @@ public:
         TTableId generatedColumnTable;
         if (AnyOf(req.add_columns(), [](const auto& column) {
             const auto& expression = column.GetDefaultFromExpression();
-            // STORED additions are owned by the index builder. This guard
-            // protects a direct VIRTUAL column addition.
-            return column.HasDefaultFromExpression() && !expression.GetWritable() && !expression.GetStored();
+            return column.HasDefaultFromExpression() && !expression.GetWritable();
         })) {
             const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
             if (!table.SchemaVersion) {
                 return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
-                    "Add a VIRTUAL GENERATED column in a separate query after creating the table.", {}));
+                    "Add a GENERATED column in a separate query after creating the table.", {}));
             }
             generatedColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
         }
@@ -1511,21 +1509,22 @@ public:
                     return;
                 }
 
+                if (buildSettings.has_column_build_operation() && !NSchemeHelpers::ValidateColumnBuildAlter(modifyScheme,
+                    buildSettings.column_build_operation(), code, error))
+                {
+                    IKqpGateway::TGenericResult errResult;
+                    const auto issueCode = NYql::YqlStatusFromYdbStatus(code);
+                    errResult.AddIssue(NYql::TIssue(error).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
+                    errResult.SetStatus(issueCode);
+                    tablePromise.SetValue(errResult);
+                    return;
+                }
+
                 if (generatedColumnTable.SchemaVersion) {
                     NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTable.PathId, generatedColumnTable.SchemaVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {
-                    if (!NSchemeHelpers::ValidateColumnBuildAlter(modifyScheme,
-                        buildSettings.column_build_operation(), code, error))
-                    {
-                        IKqpGateway::TGenericResult errResult;
-                        const auto issueCode = NYql::YqlStatusFromYdbStatus(code);
-                        errResult.AddIssue(NYql::TIssue(error).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
-                        errResult.SetStatus(issueCode);
-                        tablePromise.SetValue(errResult);
-                        return;
-                    }
                     buildSettings.MutableAlterMainTablePayload()->PackFrom(modifyScheme);
                     phyTx.MutableSchemeOperation()->MutableBuildOperation()->CopyFrom(buildSettings);
                 } else {

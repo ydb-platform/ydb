@@ -1015,6 +1015,7 @@ TVector<TString> ReadTestChangefeed(const NYdb::TDriver& driver) {
 }
 
 enum class EGeneratedColumnSchemaChange {
+    Unchanged,
     DropNotNull,
     ReplaceDependency,
     ReplaceTable,
@@ -1118,6 +1119,107 @@ void CheckAlterAddVirtualColumnSchemaRace(EGeneratedColumnSchemaChange change) {
     if (change == EGeneratedColumnSchemaChange::DropNotNull) {
         UNIT_ASSERT_STRING_CONTAINS(retried.GetIssues().ToString(), "can evaluate to NULL");
     }
+}
+
+void CheckAlterAddStoredColumnSchemaRace(EGeneratedColumnSchemaChange change, bool beforeLock) {
+    TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig())
+        .SetWithSampleTables(false).SetUseRealThreads(false));
+    auto client = kikimr.GetQueryClient(NYdb::NQuery::TClientSettings()
+        .RetrySettings(NYdb::NQuery::TRetryOperationSettings().MaxRetries(0)));
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+    auto exec = [&](const std::string& query) {
+        auto result = kikimr.RunCall([&] {
+            return client.ExecuteQuery(query, TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+    exec("CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));");
+    exec("UPSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+    using TCreateRequest = NSchemeShard::TEvIndexBuilder::TEvCreateRequest;
+    using TAlterProposal = NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction;
+    std::unique_ptr<IEventHandle> heldProposal;
+    bool captured = false;
+    auto savedObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        if (captured) {
+            return TTestActorRuntime::EEventAction::PROCESS;
+        }
+        if (!beforeLock && ev->GetTypeRewrite() == TCreateRequest::EventType) {
+            const auto& settings = ev->Get<TCreateRequest>()->Record.GetSettings();
+            if (AnyOf(settings.column_build_operation().column(), [](const auto& column) {
+                return column.has_default_from_expression();
+            })) {
+                captured = true;
+                heldProposal.reset(ev.Release());
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+        } else if (beforeLock && ev->GetTypeRewrite() == TAlterProposal::EventType) {
+            const auto& transactions = ev->Get<TAlterProposal>()->Record.GetTransaction();
+            if (AnyOf(transactions, [](const auto& tx) {
+                return tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+            })) {
+                captured = true;
+                heldProposal.reset(ev.Release());
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+        }
+        return TTestActorRuntime::EEventAction::PROCESS;
+    });
+    Y_DEFER { runtime.SetObserverFunc(savedObserver); };
+
+    const std::string addQuery = "ALTER TABLE TestTable ADD COLUMN g Int32 NOT NULL GENERATED ALWAYS AS (a + 1) STORED;";
+    auto addFuture = kikimr.RunInThreadPool([&] {
+        return client.ExecuteQuery(addQuery, TTxControl::NoTx()).ExtractValueSync();
+    });
+    runtime.WaitFor("generated ADD proposal", [&] { return heldProposal || addFuture.HasValue(); }, TDuration::Seconds(30));
+    UNIT_ASSERT_C(heldProposal, addFuture.GetValueSync().GetIssues().ToString());
+
+    switch (change) {
+        case EGeneratedColumnSchemaChange::Unchanged:
+            break;
+        case EGeneratedColumnSchemaChange::DropNotNull:
+            exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;");
+            exec("UPSERT INTO TestTable (k, a) VALUES (1, NULL);");
+            break;
+        case EGeneratedColumnSchemaChange::ReplaceDependency:
+            exec("ALTER TABLE TestTable DROP COLUMN a;");
+            exec("ALTER TABLE TestTable ADD COLUMN a String;");
+            exec("UPSERT INTO TestTable (k, a) VALUES (1, \"changed\");");
+            break;
+        case EGeneratedColumnSchemaChange::ReplaceTable:
+            exec("DROP TABLE TestTable;");
+            exec("CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));");
+            exec("UPSERT INTO TestTable (k, a) VALUES (1, 20);");
+            break;
+    }
+
+    runtime.Send(heldProposal.release());
+    const auto added = runtime.WaitFuture(addFuture);
+    if (change == EGeneratedColumnSchemaChange::Unchanged) {
+        UNIT_ASSERT_C(added.IsSuccess(), added.GetIssues().ToString());
+        CompareYson("[[1;11]]", FormatResultSetYson(exec("SELECT k, g FROM TestTable;").GetResultSet(0)));
+        return;
+    }
+    UNIT_ASSERT_VALUES_EQUAL_C(added.GetStatus(), EStatus::PRECONDITION_FAILED, added.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(added.GetIssues().ToString(), "ApplyIf");
+    const auto selected = exec("SELECT * FROM TestTable;");
+    TString expectedRows;
+    switch (change) {
+        case EGeneratedColumnSchemaChange::DropNotNull:
+            expectedRows = "[[#;1]]";
+            break;
+        case EGeneratedColumnSchemaChange::ReplaceDependency:
+            expectedRows = R"([[["changed"];1]])";
+            break;
+        case EGeneratedColumnSchemaChange::ReplaceTable:
+            expectedRows = "[[20;1]]";
+            break;
+        case EGeneratedColumnSchemaChange::Unchanged:
+            Y_ABORT("Unexpected schema change");
+    }
+    CompareYson(expectedRows, FormatResultSetYson(selected.GetResultSet(0)));
 }
 
 enum class EGeneratedBuildFailure {
@@ -1550,6 +1652,22 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
 }   // namespace
 
 Y_UNIT_TEST_SUITE(GeneratedStored) {
+    Y_UNIT_TEST_TWIN(AlterAddStoredColumnUnchangedSchema, BeforeLock) {
+        CheckAlterAddStoredColumnSchemaRace(EGeneratedColumnSchemaChange::Unchanged, BeforeLock);
+    }
+
+    Y_UNIT_TEST_TWIN(AlterAddStoredColumnRacesWithDropNotNull, BeforeLock) {
+        CheckAlterAddStoredColumnSchemaRace(EGeneratedColumnSchemaChange::DropNotNull, BeforeLock);
+    }
+
+    Y_UNIT_TEST_TWIN(AlterAddStoredColumnRacesWithReplacedDependency, BeforeLock) {
+        CheckAlterAddStoredColumnSchemaRace(EGeneratedColumnSchemaChange::ReplaceDependency, BeforeLock);
+    }
+
+    Y_UNIT_TEST_TWIN(AlterAddStoredColumnRacesWithReplacedTable, BeforeLock) {
+        CheckAlterAddStoredColumnSchemaRace(EGeneratedColumnSchemaChange::ReplaceTable, BeforeLock);
+    }
+
 
     // ReadTable visibility during a column build: https://github.com/ydb-platform/ydb/issues/59560
     // ReadRows and Listing visibility during a column build: https://github.com/ydb-platform/ydb/issues/59554

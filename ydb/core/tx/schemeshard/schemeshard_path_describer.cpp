@@ -1925,6 +1925,17 @@ void FilterExportIndexes(const TSchemeShard* ss, const TPathId& tablePathId, NKi
     }), indexes.end());
 }
 
+static void CompactIndexImplTableDescriptions(NKikimrSchemeOp::TTableDescription& table) {
+    for (auto& index : *table.MutableTableIndexes()) {
+        for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+            // Nested descriptions need columns only for converting split boundary types.
+            if (!implTable.SplitBoundarySize()) {
+                implTable.ClearColumns();
+            }
+        }
+    }
+}
+
 static bool DescribeSnapshotObject(TSchemeShard* self, const TActorContext& ctx, const TPathId& pathId, TStringBuf object,
         NKikimrSchemeOp::TPathDescription& description, TString& error) {
     NKikimrSchemeOp::TDescribeOptions options;
@@ -2003,8 +2014,11 @@ bool MakeTableSchemeSnapshot(TSchemeShard* self, const TActorContext& ctx, const
     }
 
     if (sourceDescription.HasTable()) {
-        FilterExportIndexes(self, sourcePathId, *sourceDescription.MutableTable(), includeIndexData);
-        if (!CaptureChangefeedTopics(self, ctx, sourceDescription.GetTable(), snapshot, error)) {
+        auto& table = *sourceDescription.MutableTable();
+        FilterExportIndexes(self, sourcePathId, table, includeIndexData);
+        CompactIndexImplTableDescriptions(table);
+
+        if (!CaptureChangefeedTopics(self, ctx, table, snapshot, error)) {
             return false;
         }
     }

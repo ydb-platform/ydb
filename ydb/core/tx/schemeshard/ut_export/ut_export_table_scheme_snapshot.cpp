@@ -37,6 +37,11 @@ enum class ETableKind {
     Column,
 };
 
+enum class EWideTableFeature {
+    Sequence,
+    SplitIndexes,
+};
+
 struct TExportEnv {
     TTestBasicRuntime Runtime;
     TTestEnv Env;
@@ -148,7 +153,7 @@ struct TExportEnv {
         Env.TestWaitNotification(Runtime, TxId);
     }
 
-    void CreateWideIndexedTable(const TString& name, ui32 indexCount) {
+    void CreateWideIndexedTable(const TString& name, ui32 indexCount, EWideTableFeature feature) {
         NKikimrSchemeOp::TIndexedTableCreationConfig indexed;
         auto& table = *indexed.MutableTableDescription();
         table.SetName(name);
@@ -156,6 +161,12 @@ struct TExportEnv {
         key.SetName("key");
         key.SetType("Uint32");
         table.AddKeyColumnNames("key");
+
+        if (feature == EWideTableFeature::Sequence) {
+            key.SetType("Int64");
+            key.SetDefaultFromSequence("seq");
+            indexed.AddSequenceDescription()->SetName("seq");
+        }
 
         for (ui32 i = 0; i < 180; ++i) {
             auto& column = *table.AddColumns();
@@ -169,6 +180,10 @@ struct TExportEnv {
             index.AddKeyColumnNames(table.GetColumns(i + 1).GetName());
             for (ui32 j = indexCount + 1; j < table.ColumnsSize(); ++j) {
                 index.AddDataColumnNames(table.GetColumns(j).GetName());
+            }
+            if (feature == EWideTableFeature::SplitIndexes) {
+                auto& impl = *index.AddIndexImplTableDescriptions();
+                impl.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetText("M");
             }
         }
 
@@ -1368,17 +1383,47 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
     }
 
-    Y_UNIT_TEST_TWIN(ExportRejectsCopyOverRedoBudget, IsFs) {
+    Y_UNIT_TEST_TWIN(ExportFitsCompactSnapshotRedoBudget, IsFs) {
         TExportEnv test(IsFs);
-        test.CreateWideIndexedTable("Table", 8);
-        test.CreateWideIndexedTable("Other", 8);
+        test.CreateWideIndexedTable("Table", 8, EWideTableFeature::Sequence);
+        test.CreateWideIndexedTable("Other", 8, EWideTableFeature::Sequence);
 
         TDelayedCopy copy(test);
         const ui64 exportId = test.Export("", {"Other"});
         copy.WaitForProposal();
 
-        // The copies omit index data. Their two full scheme snapshots include the
-        // covering columns twice, in each index definition and its impl table.
+        // The two schema snapshots fit once redundant index implementation columns are removed.
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
+        maxCommitRedoMB.Reset(2, 1, 4096);
+        copy.ReleaseProposal();
+
+        test.WaitForExport(exportId, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme("scheme.pb", "Other").indexes_size(), 8);
+
+        maxCommitRedoMB = initialMaxCommitRedoMB;
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(ExportRejectsCopyOverRedoBudget, IsFs) {
+        NSchemeShard::TSchemeShard* schemeShard = nullptr;
+        TExportEnv test(IsFs, [&](const TActorId& tablet, TTabletStorageInfo* info) {
+            schemeShard = static_cast<NSchemeShard::TSchemeShard*>(CreateFlatTxSchemeShard(tablet, info));
+            return schemeShard;
+        });
+        test.CreateWideIndexedTable("Table", 16, EWideTableFeature::Sequence);
+        test.CreateWideIndexedTable("Other", 16, EWideTableFeature::Sequence);
+
+        const auto sequenceCount = schemeShard->TabletCounters->Simple()[NSchemeShard::COUNTER_SEQUENCE_COUNT].Get();
+        UNIT_ASSERT_VALUES_EQUAL(sequenceCount, 2);
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export("", {"Other"});
+        copy.WaitForProposal();
+
+        // Even compact snapshots for these wide schemas exceed the effective 1 MiB limit.
         TControlWrapper maxCommitRedoMB;
         TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
         const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
@@ -1388,11 +1433,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "commit redo size");
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(schemeShard->TabletCounters->Simple()[NSchemeShard::COUNTER_SEQUENCE_COUNT].Get(), sequenceCount);
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
         UNIT_ASSERT(!test.HasFile("data_00.csv"));
 
         maxCommitRedoMB = initialMaxCommitRedoMB;
         test.Forget(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(schemeShard->TabletCounters->Simple()[NSchemeShard::COUNTER_SEQUENCE_COUNT].Get(), sequenceCount);
     }
 
     Y_UNIT_TEST_QUAD(LiveSchemeFallbackRejectsChangedColumns, IsFs, DropColumn) {
@@ -1480,13 +1527,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
 
     Y_UNIT_TEST_TWIN(ExportRejectsSingleBackupOverRedoBudget, IsFs) {
         TExportEnv test(IsFs);
-        test.CreateWideIndexedTable("Table", 16);
+        test.CreateWideIndexedTable("Table", 16, EWideTableFeature::SplitIndexes);
 
         TDelayedCopy copy(test);
         const ui64 exportId = test.Export();
         copy.WaitForProposal();
 
-        // A single table's index descriptions alone exceed the effective 1 MiB limit.
+        // Descriptions of split implementation tables still exceed the effective 1 MiB limit.
         TControlWrapper maxCommitRedoMB;
         TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
         const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
@@ -2261,6 +2308,68 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(backupProposals, 0);
         UNIT_ASSERT(!test.HasExportCompletionMarker());
 
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_QUAD(CompactIndexSnapshotPreservesIndexSchema, IsFs, IncludeIndexData) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        TestCreateIndexedTable(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                Columns { Name: "payload" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "unsplit"
+                KeyColumnNames: ["value"]
+                DataColumnNames: ["payload"]
+            }
+            IndexDescription {
+                Name: "split"
+                KeyColumnNames: ["value"]
+                DataColumnNames: ["payload"]
+                IndexImplTableDescriptions {
+                    SplitBoundary { KeyPrefix { Tuple { Optional { Text: "M" } } } }
+                }
+            }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export(IncludeIndexData ? "include_index_data: true" : "");
+        copy.WaitForCopy();
+
+        const auto snapshot = ReadTableSchemeSnapshot(test, test.TableCopyPathId(exportId));
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.GetTable().TableIndexesSize(), 2);
+        for (const auto& index : snapshot.GetTable().GetTableIndexes()) {
+            UNIT_ASSERT_VALUES_EQUAL(index.IndexImplTableDescriptionsSize(), 1);
+            const auto& impl = index.GetIndexImplTableDescriptions(0);
+            const bool split = index.GetName() == "split";
+            UNIT_ASSERT_VALUES_EQUAL(impl.SplitBoundarySize(), split ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(impl.ColumnsSize(), split ? 3 : 0);
+            if (IncludeIndexData) {
+                const TString path = test.TableCopyPath(exportId) + "/" + index.GetName() + "/indexImplTable";
+                const auto implSnapshot = ReadTableSchemeSnapshot(test, DescribePrivatePath(test.Runtime, path).GetPathId());
+                UNIT_ASSERT_VALUES_EQUAL(implSnapshot.GetTable().ColumnsSize(), 3);
+            }
+        }
+
+        TestDropTable(test.Runtime, ++test.TxId, "/MyRoot", "Table");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        copy.RebootAndResume();
+        test.WaitForExport(exportId);
+
+        const auto scheme = test.ReadScheme();
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 2);
+        for (const auto& index : scheme.indexes()) {
+            UNIT_ASSERT_VALUES_EQUAL(index.index_columns_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(index.index_columns(0), "value");
+            UNIT_ASSERT_VALUES_EQUAL(index.data_columns_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(index.data_columns(0), "payload");
+            UNIT_ASSERT_VALUES_EQUAL(index.global_index().settings().partition_at_keys().split_points_size(), index.name() == "split" ? 1 : 0);
+        }
         test.Forget(exportId);
     }
 

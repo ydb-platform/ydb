@@ -676,6 +676,9 @@ public:
     }
 
     void AbortPropose(TProposeContext& context) override {
+        if (context.SS->FindTx(OperationId)) {
+            context.SS->TabletCounters->Simple()[COUNTER_SEQUENCE_COUNT].Sub(1);
+        }
         YDB_LOG_NOTICE_CTX(context.Ctx, "");
     }
 

@@ -715,6 +715,10 @@ private:
                     return false;
                 }
                 remaining -= *usage;
+                // Reclaim planning removes unused growth before grants reach the hard-budget ledger.
+                if (budgetMode == EBudgetMode::Reclaim) {
+                    continue;
+                }
                 const ui64 limit = consumer.GetLimit(coefficient);
                 const ui64 permission = consumer.CollectionReport
                     ? consumer.CollectionReport->GetCappedLimit(limit) : limit;

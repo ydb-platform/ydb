@@ -133,15 +133,8 @@ TVector<TMemoryGrantLedger::TGrant> TMemoryGrantLedger::Allocate(
     const auto previousLimits = ApplyReductions(requests, available, planned);
 
     ui64 headroom = available;
-    bool overBudget = false;
     for (const auto& [key, state] : States) {
-        // Widen caps before comparison so overflow cannot create headroom.
-        if (state.Used > headroom || static_cast<unsigned __int128>(state.Limit) * state.Multiplier > headroom) {
-            overBudget = true;
-            headroom = 0;
-        } else {
-            headroom -= GetCharge(state);
-        }
+        headroom -= Min(headroom, GetCharge(state));
     }
     TVector<TGrant> result(requests.size());
     bool waitingForHeadroom = false;
@@ -156,7 +149,7 @@ TVector<TMemoryGrantLedger::TGrant> TMemoryGrantLedger::Allocate(
                 && (request.Source == ETargetSource::MemoryController || planned.at(request.Key) == request.TargetLimit);
             const ui64 proposed = targetFits ? request.TargetLimit * state.Multiplier : 0;
             const ui64 increase = proposed - Min(proposed, GetCharge(state));
-            if (!waitingForHeadroom && !overBudget && targetFits && increase <= headroom) {
+            if (!waitingForHeadroom && targetFits && increase <= headroom) {
                 state.Limit = request.TargetLimit;
                 headroom -= increase;
             } else {

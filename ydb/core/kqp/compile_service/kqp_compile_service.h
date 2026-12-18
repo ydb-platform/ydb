@@ -55,6 +55,7 @@ struct TPreCboCacheEntryInfo {
 
 struct TPreCboCacheEntry {
     std::shared_ptr<const TPreCboCacheEntryInfo> Info;
+    // Null for a query kept without a plan: a lookup compiles it from text.
     TPreCboGraphPtr PreCboGraph;
 };
 
@@ -143,6 +144,8 @@ struct TQueryCacheWrite {
     ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
     // An expired expected token also rejects publication.
     std::optional<TQueryCacheEntryToken> ExpectedSource = {};
+    // Store only the query of an uncacheable result: its UID stays valid, every lookup compiles again.
+    bool QueryOnly = false;
 };
 
 struct TQueryCachePublication {

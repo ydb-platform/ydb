@@ -77,7 +77,7 @@ public:
         if (!canInsert && !LookupByUid(result->Uid, false)) {
             return {};
         }
-        auto fresh = MakeEntry(result, write.PreCboGraph, write.Deliveries.Count);
+        auto fresh = MakeEntry(result, write.PreCboGraph, write.Deliveries.Count, write.QueryOnly);
         const TInstant now = Now();
 
         TQueryCacheRecord rejected;
@@ -424,17 +424,17 @@ private:
 
     // Builds an entry without the lock: the plan size is the expensive part.
     static TQueryCacheEntryV2 MakeEntry(const TKqpCompileResult::TConstPtr& compileResult,
-        const TPreCboGraphPtr& graph, ui64 accesses) {
-        if (graph) {
+        const TPreCboGraphPtr& graph, ui64 accesses, bool queryOnly) {
+        if (graph || queryOnly) {
             auto info = std::make_shared<TPreCboCacheEntryInfo>(compileResult->Uid, *compileResult->Query,
                 compileResult->CompiledAt, compileResult->CompilationDuration, compileResult->Issues, compileResult->CompileMeta);
             for (const auto& table : compileResult->PreparedQuery->GetQueryTables()) {
                 info->TablePaths.push_back(table.Path);
             }
             return TQueryCacheEntryV2{
-                .Record = TPreCboCacheEntry{std::move(info), graph},
+                .Record = TPreCboCacheEntry{std::move(info), queryOnly ? nullptr : graph},
                 .AccessCount = accesses,
-                .BodyBytes = graph->ByteSize(),
+                .BodyBytes = queryOnly ? 0 : graph->ByteSize(),
             };
         }
         return TQueryCacheEntryV2{

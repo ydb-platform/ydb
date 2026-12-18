@@ -29,6 +29,20 @@ def test_set_huge_blob_size(size):
         assert cmd.Settings.MinHugeBlobSizeInBytes == size
 
 
+def test_set_bridge_mode_deduplicates_storage_pools():
+    parser = argparse.ArgumentParser()
+    dstool_cmd_pool_set_bridge_mode.add_options(parser)
+    args = parser.parse_args(['--pool-name', 'first', '--pool-name', 'second', '--pool-name', 'first', '--bridged'])
+    args.dry_run = False
+    first = TDefineStoragePool(BoxId=1, StoragePoolId=2, ItemConfigGeneration=11)
+    second = TDefineStoragePool(BoxId=3, StoragePoolId=2, ItemConfigGeneration=21)
+
+    request = dstool_cmd_pool_set_bridge_mode.create_request(args, [first, second, first])
+
+    commands = [entry.ChangeStoragePoolBridgeMode for entry in request.Command]
+    assert [(cmd.BoxId, cmd.StoragePoolId, cmd.ItemConfigGeneration) for cmd in commands] == [(1, 2, 11), (3, 2, 21)]
+
+
 def test_list_huge_blob_size(capsys):
     parser = argparse.ArgumentParser()
     dstool_cmd_pool_list.add_options(parser)

@@ -610,6 +610,7 @@ public:
 
 private:
     std::function<void()> LagChangedCallback;
+    std::function<void()> ProgressCallback;
     const ui64 ReplicationId;
     const TPathId PathId;
 
@@ -720,6 +721,9 @@ TVector<TString> TReplication::GetTargetTablePaths() const {
 
 void TReplication::Progress(const TActorContext& ctx) {
     Impl->Progress(ctx);
+    if (Impl->ProgressCallback) {
+        Impl->ProgressCallback();
+    }
 }
 
 bool TReplication::IsExpectedTargetDiscoverer(const TActorId& actorId) const {
@@ -1068,6 +1072,10 @@ const std::optional<TDuration> TReplication::GetLag() const {
 
 void TReplication::SetLagChangedCallback(std::function<void()> callback) {
     Impl->LagChangedCallback = std::move(callback);
+}
+
+void TReplication::SetProgressCallback(std::function<void()> callback) {
+    Impl->ProgressCallback = std::move(callback);
 }
 
 void TReplication::SetLocation(const NKikimrReplication::TReplicationLocationConfig& location) {

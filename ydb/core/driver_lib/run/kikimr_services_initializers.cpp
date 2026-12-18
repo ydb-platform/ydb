@@ -595,6 +595,8 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
     }
     result.RdmaAddress = config.GetRdmaAddress();
     result.RdmaInterface = config.GetRdmaInterface();
+    Y_ABORT_UNLESS(config.GetRdmaTrafficClass() <= 255, "RdmaTrafficClass must be in range [0, 255]");
+    result.RdmaTrafficClass = static_cast<ui8>(config.GetRdmaTrafficClass());
 
     if (config.HasCollectSubscriptionStackTrace()) {
         result.CollectSubscriptionStackTrace = config.GetCollectSubscriptionStackTrace();
@@ -1378,9 +1380,6 @@ void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* se
 #endif
 
     nodeWardenConfig->StartupConfigYaml = Config.GetStartupConfigYaml();
-    nodeWardenConfig->StartupStorageYaml = Config.HasStartupStorageYaml()
-        ? std::make_optional(Config.GetStartupStorageYaml())
-        : std::nullopt;
 
     ObtainTenantKey(&nodeWardenConfig->TenantKey, Config.GetKeyConfig());
     ObtainStaticKey(&nodeWardenConfig->StaticKey);

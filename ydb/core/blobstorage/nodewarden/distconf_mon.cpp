@@ -1,6 +1,7 @@
 #include "distconf.h"
 #include "node_warden_impl.h"
 
+#include <ydb/core/base/auth.h>
 #include <library/cpp/json/json_writer.h>
 
 #include <google/protobuf/util/json_util.h>
@@ -43,6 +44,11 @@ namespace NKikimr::NStorage {
                 const auto status = google::protobuf::util::JsonStringToMessage(request.GetPostContent(), &ev->Record);
                 if (!status.ok()) {
                     return FinishWithError("failed to parse JSON");
+                }
+                if (ev->Record.HasChangeDataCenterState() && !IsAdministrator(AppData(), Event->Get()->UserToken)) {
+                    Send(Event->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, Event->Get()->SubRequestId,
+                        NMon::TEvHttpInfoRes::Custom), 0, Event->Cookie);
+                    return PassAway();
                 }
                 YDB_LOG_DEBUG("Sending TEvNodeConfigInvokeOnRoot",
                     {"marker", "NWDC04"},
@@ -245,10 +251,6 @@ namespace NKikimr::NStorage {
                                     } else {
                                         out << "<pre>" << yaml << "</pre>";
                                     }
-                                }
-                                if (auto yaml = GetStorageYaml(*config)) {
-                                    out << "<strong>storage.yaml (size " << yaml->size() << ")</strong><br/><pre>"
-                                        << *yaml << "</pre>";
                                 }
                             } else {
                                 out << "not defined";

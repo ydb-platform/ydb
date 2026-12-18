@@ -512,8 +512,9 @@ message TFeatureFlags {
     // Preparation only: unused until the lock-free page cache is integrated.
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
     optional bool EnableVectorIndexTtl = 410 [default = true];
-    // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
-    // and all other clients to odd node IDs.
+    // ChooseProxy and ListEndpoints prefix hostnames with "tmp-" for authorities in
+    // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "bad-" otherwise.
+    // TemporaryBalancers takes precedence. All node IDs remain available.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
     // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
     // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
@@ -566,5 +567,11 @@ message TFeatureFlags {
     // When a NORMAL group loses one DC, expand MinLatency writes from 2+2 to 3+3
     // where possible. This leaves the initial 2+2+2 plan and the 2+2 quorum unchanged.
     optional bool Enable3Plus3RequestsForMirror3DCMinLatencyPut = 435 [default = false];
-    optional bool EnableGlobalReplicationAsyncIndexCommit = 436 [default = false, (RequireRestart) = true];
+    optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
+     // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+    // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
+    // Until either layout is complete, handoffs can also restore a missing copy.
+    optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
 }

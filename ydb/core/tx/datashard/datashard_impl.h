@@ -2720,6 +2720,8 @@ public:
 
     bool CheckChangesQueueOverflow(ui64 cookie = 0) const;
     void CheckChangesQueueNoOverflow(ui64 cookie = 0);
+    ui64 GetChangesQueueItemsLimit() const;
+    ui64 GetChangesQueueBytesLimit() const;
 
     void DeleteReadIterator(TReadIteratorsMap::iterator it);
     void DeleteReadIterator(TReadIteratorsLocalMap::iterator it);
@@ -3619,6 +3621,9 @@ private:
     TControlWrapper ChangeRecordDebugPrint;
 
     TControlWrapper ReadIteratorKeysExtBlobsPrecharge;
+
+    TControlWrapper ChangesQueueItemsLimit;
+    TControlWrapper ChangesQueueBytesLimit;
 
     // Set of InRS keys to remove from local DB.
     THashSet<TReadSetKey> InRSToRemove;

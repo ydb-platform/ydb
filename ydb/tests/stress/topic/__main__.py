@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import argparse
 import logging
+import uuid
 from ydb.tests.stress.topic.workload import YdbTopicWorkload
 
 if __name__ == '__main__':
@@ -35,10 +36,22 @@ if __name__ == '__main__':
         duration=args.duration,
         consumers=args.consumers,
         producers=args.producers,
-        tables_prefix=args.topic_prefix,
+        tables_prefix=f'{args.topic_prefix}_{uuid.uuid4().hex}',
         limit_memory_usage=args.limit_memory_usage,
         chunk_index=args.chunk_index,
         chunk_size=args.chunk_size
     )
-    workload.start()
-    workload.join()
+    errors = []
+    workload.create_directory()
+    try:
+        workload.start(thread_errors=errors)
+    finally:
+        workload.join()
+        try:
+            workload.remove_directory()
+        except Exception as exc:
+            # Keep the first scenario failure as the primary error.
+            logging.exception("Failed to remove topic directory %s", workload.topic_directory)
+            errors.append(exc)
+    if errors:
+        raise errors[0]

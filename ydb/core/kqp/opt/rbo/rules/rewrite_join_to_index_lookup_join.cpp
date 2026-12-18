@@ -361,6 +361,7 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
         keyPrefix.Points = points->List;
         keyPrefix.PointsItemType = points->ItemType;
         keyPrefix.ExpectedMaxPoints = points->ExpectedMaxPoints;
+        keyPrefix.Selectivity = pointPrefix->Selectivity;
         keyPrefix.Columns = pointPrefix->Columns;
         for (const auto& key : keys->PrefixKeys) {
             keyPrefix.Equalities.Append(key.LeftIU, key.Column);

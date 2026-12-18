@@ -627,6 +627,7 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns;           // physical key columns pinned by the points
         TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        TMaybe<double> Selectivity;         // Share of the table's rows under the prefix, when the read is chosen by cost
         std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
         TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
 
@@ -1350,6 +1351,7 @@ public:
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
         TMaybe<size_t> ExpectedMaxPoints;
+        TMaybe<double> Selectivity; // Share of the table's rows under the prefix
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,

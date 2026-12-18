@@ -9,6 +9,7 @@ import time
 import uuid
 
 import grpc
+from botocore.exceptions import ClientError
 
 from ydb import StatusCode
 from ydb.operation import OperationClient
@@ -294,7 +295,20 @@ class WorkloadRunner:
             return
         object_prefix = f"{prefix}/"
         if self.s3_options["s3_bucket"] is not None:
-            versioning = backup.s3.get_bucket_versioning(Bucket=backup.bucket)
+            try:
+                versioning = backup.s3.get_bucket_versioning(Bucket=backup.bucket)
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code not in (
+                    "AccessDenied", "Forbidden", "403", "MethodNotAllowed", "405",
+                    "NotImplemented", "UnsupportedOperation", "501",
+                ):
+                    raise
+                print(
+                    "Warning: S3 bucket versioning is unavailable. Historical versions may remain after cleanup.",
+                    file=sys.stderr,
+                )
+                versioning = {}
             if versioning.get("Status") in ("Enabled", "Suspended"):
                 pages = backup.s3.get_paginator("list_object_versions").paginate(
                     Bucket=backup.bucket, Prefix=object_prefix

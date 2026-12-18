@@ -396,7 +396,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         const TString& content,
         std::function<void()> nextStep)
     {
-        if (ImportInfo->ShouldValidateFileChecksum(CurrentMetadata())) {
+        if (NeedValidateChecksums || ImportInfo->ShouldValidateFileChecksum(CurrentMetadata())) {
             StartValidatingChecksum(key, content, std::move(nextStep));
         } else {
             nextStep();
@@ -1061,7 +1061,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": cannot parse index");
         }
 
-        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {} });
+        item.MaterializedIndexes.push_back({ indexImplTablePrefix, std::move(request), {}, {} });
 
         auto nextStep = [this]() {
             ++IndexCheckedMaterializedIndexImplTable;
@@ -1226,6 +1226,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             {"success", success},
             {"error", error},
         );
+
+        if (!success && DownloadingIndexMetadataIdx) {
+            auto& indexes = ImportInfo->Items.at(ItemIdx).MaterializedIndexes;
+            indexes.at(*DownloadingIndexMetadataIdx).ChecksumIssue = error;
+            return ContinueAfterIndexMetadata();
+        }
 
         Send(ReplyTo, new TEvPrivate::TEvImportSchemeReady(ImportInfo->Id, ItemIdx, success, error));
         PassAway();

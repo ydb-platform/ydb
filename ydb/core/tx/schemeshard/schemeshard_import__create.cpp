@@ -2132,6 +2132,12 @@ private:
                     }
                 }
             }
+            for (const auto& index : item.MaterializedIndexes) {
+                if (index.ChecksumIssue) {
+                    return CancelAndPersist(
+                        db, importInfo, msg.ItemIdx, index.ChecksumIssue, "invalid index backup");
+                }
+            }
         }
 
         if (!IsCreatedByQuery(item)) {
@@ -2163,7 +2169,7 @@ private:
         item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
         importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
 
-        for (auto& [indexMetadata, scheme, metadata] : materializedIndexes) {
+        for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
             auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
 

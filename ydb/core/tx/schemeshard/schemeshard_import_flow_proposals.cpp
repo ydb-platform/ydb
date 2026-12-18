@@ -126,7 +126,7 @@ bool CheckIndexMaterializationCompatible(
     }
 
     const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
-    for (const auto& [metadata, scheme, tableMetadata] : item.MaterializedIndexes) {
+    for (const auto& [metadata, scheme, tableMetadata, checksumIssue] : item.MaterializedIndexes) {
         if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
             continue;
         }
@@ -295,7 +295,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                     materializedIndexes.insert(childPath.substr(start, end == TString::npos ? end : end - start));
                 }
             } else {
-                for (const auto& [metadata, scheme, tableMetadata] : item.MaterializedIndexes) {
+                for (const auto& [metadata, scheme, tableMetadata, checksumIssue] :
+                     item.MaterializedIndexes)
+                {
                     auto pos = metadata.ImplTablePrefix.find('/');
                     materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
                 }

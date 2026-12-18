@@ -573,12 +573,15 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
                 assert [(row.key, row.value) for row in rows] == expected[name]
                 assert table_checksum(pool, f"{restored}/{index_path}") == index_checksum
 
+        def write_index_file_with_checksum(name, content):
+            backup.write(name, content, prefix=index_prefix)
+            file_checksum = hashlib.sha256(content).hexdigest()
+            backup.write(f"{name}.sha256", f"{file_checksum} {name}".encode(), prefix=index_prefix)
+
         # Keep the file checksum valid so only the backing table digest comparison fails.
         filename = "table_checksum.json"
         wrong_digest = json.dumps({**index_checksum, "count": str(int(index_checksum["count"]) + 1)}).encode()
-        backup.write(filename, wrong_digest, prefix=index_prefix)
-        file_checksum = hashlib.sha256(wrong_digest).hexdigest()
-        backup.write(f"{filename}.sha256", f"{file_checksum} {filename}".encode(), prefix=index_prefix)
+        write_index_file_with_checksum(filename, wrong_digest)
         mismatch = f"{ydb_root}/index_checksum_mismatch"
         backup.restore(
             mismatch,
@@ -592,6 +595,16 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
         assert table_checksum(pool, f"{skipped}/{index_path}") == index_checksum
 
         metadata_file = "metadata.json"
+        backup.write(metadata_file, b'{"version": 0}', prefix=index_prefix)
+        result = backup.restore(
+            f"{ydb_root}/index_metadata_checksum_mismatch",
+            prefix="indexed",
+            index_population_mode=index_mode,
+            expected=CANCELLED,
+            issue="Checksum mismatch for",
+        )
+        assert f"{index_prefix}/{metadata_file}" in str(result.issues)
+
         if storage == "s3":
             backup.s3.delete_object(Bucket=backup.bucket, Key=f"{index_prefix}/{metadata_file}")
         else:
@@ -603,6 +616,22 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
             expected=CANCELLED,
             issue=f"{index_prefix}/{metadata_file}",
         )
+
+        scheme_file = "scheme.pb"
+        scheme = text_format.Parse(
+            backup.read(scheme_file, prefix=index_prefix).decode(), ydb_table_pb2.CreateTableRequest()
+        )
+        assert len(scheme.primary_key) > 1
+        scheme.primary_key[:] = list(reversed(scheme.primary_key))
+        write_index_file_with_checksum(scheme_file, text_format.MessageToString(scheme).encode())
+        rebuilt = f"{ydb_root}/index_rebuilt"
+        backup.restore(
+            rebuilt,
+            prefix="indexed",
+            index_population_mode=ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_AUTO,
+        )
+        assert table_rows(pool, rebuilt) == expected["indexed"]
+        assert table_checksum(pool, f"{rebuilt}/{index_path}") == index_checksum
 
 
 def test_row_and_column_tables(ydb_cluster, ydb_endpoint, ydb_root, ydb_client, tmp_path):

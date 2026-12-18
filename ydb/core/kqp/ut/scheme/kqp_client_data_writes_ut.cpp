@@ -585,5 +585,81 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
         CompareYson("[[1u;42];[3u;42]]", FormatResultSetYson(read.GetResultSet(0)));
     }
+
+    Y_UNIT_TEST_TWIN(ImportDataRefreshesBuildingSchema, WithBuildingColumn) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        NActors::TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> backfillDone(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE;
+        });
+        auto query = kikimr.GetQueryClient();
+        auto alter = query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD COLUMN DefaultValue Int32 NOT NULL DEFAULT 42",
+            NYdb::NQuery::TTxControl::NoTx());
+        runtime.WaitFor("backfill scan completion", [&] { return !backfillDone.empty(); });
+
+        // Ensure that the first ImportData lookup sees the column while it is still being built.
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        auto navigate = MakeHolder<TNavigate>();
+        navigate->DatabaseName = "/Root";
+        auto& entry = navigate->ResultSet.emplace_back();
+        entry.Path = SplitPath(tablePath);
+        entry.Operation = TNavigate::OpTable;
+        entry.SyncVersion = true;
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(MakeSchemeCacheID(), sender, new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()));
+        const auto response = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender);
+        const auto& result = response->Get()->Request->ResultSet.front();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, TNavigate::EStatus::Ok);
+        const auto building = FindIf(result.Columns.begin(), result.Columns.end(), [](const auto& column) {
+            return column.second.Name == "DefaultValue";
+        });
+        UNIT_ASSERT(building != result.Columns.end());
+        UNIT_ASSERT(building->second.IsBuildInProgress);
+
+        NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> refresh(runtime, [&](const auto& ev) {
+            const auto& entries = ev->Get()->Request->ResultSet;
+            return FindIf(entries.begin(), entries.end(), [&](const auto& entry) {
+                return entry.Path == SplitPath(tablePath) && entry.SyncVersion;
+            }) != entries.end();
+        });
+        if constexpr (WithBuildingColumn) {
+            importSettings.AppendColumns("DefaultValue");
+        }
+        auto pending = import.ImportData(tablePath,
+            TString(WithBuildingColumn ? "2,\"two\",42\n" : "2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData schema refresh", [&] {
+            return !refresh.empty() || pending.HasValue() || pending.HasException();
+        });
+        UNIT_ASSERT(!refresh.empty());
+        refresh.Stop();
+
+        // Complete the build between the original and the synchronized lookups.
+        backfillDone.Stop().Unblock();
+        const auto altered = runtime.WaitFuture(alter);
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        refresh.Unblock();
+        const auto imported = runtime.WaitFuture(pending);
+        if constexpr (WithBuildingColumn) {
+            UNIT_ASSERT_C(imported.IsSuccess(), imported.GetIssues().ToString());
+        } else {
+            CheckImportDataSchemeError(imported, "column DefaultValue is being built");
+        }
+
+        const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key, DefaultValue FROM `/Root/Test` ORDER BY Key",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson(WithBuildingColumn ? "[[1u;42];[2u;42]]" : "[[1u;42]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
 }
 } // namespace NKikimr::NKqp

@@ -183,24 +183,30 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             return item.second.IsBuildInProgress;
         });
         if (buildingColumn != entry.Columns.end()) {
+            const TString error = TStringBuilder() << "ImportData is unavailable while column "
+                << buildingColumn->second.Name << " is being built";
             if (!SchemaRefreshRequested) {
+                SaveSchema(entry);
+                SchemaRefreshError = error;
                 return RefreshSchema();
             }
-            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
-                TStringBuilder() << "ImportData is unavailable while column " << buildingColumn->second.Name << " is being built");
+            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, error);
         }
 
-        if (SchemaMismatch && !HasCompatibleSchema(entry)) {
-            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, *SchemaMismatch);
+        if (SchemaRefreshError && !HasCompatibleSchema(entry)) {
+            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, *SchemaRefreshError);
         }
 
+        SaveSchema(entry);
+        ResolveKeys();
+    }
+
+    void SaveSchema(const TNavigate::TEntry& entry) {
         Columns.clear();
         for (const auto& [_, column] : entry.Columns) {
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
-
         KeyDesc = MakeKeyDesc(entry);
-        ResolveKeys();
     }
 
     static bool HasSameDefault(const TColumnInfo& oldColumn, const TColumnInfo& newColumn) {
@@ -233,13 +239,29 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             && HasSameDefault(oldColumn, column);
     }
 
+    static bool CanOmitColumn(const TColumnInfo& column) {
+        return column.KeyOrder < 0 && !column.IsNotNullColumn && !column.SetNotNullInProgress
+            && column.DefaultKind == TColumnInfo::DEFAULT_UNDEFINED;
+    }
+
     bool HasCompatibleSchema(const TNavigate::TEntry& entry) const {
         if (!entry.TableId.HasSamePath(KeyDesc->TableId) || entry.TableId.SchemaVersion <= KeyDesc->TableId.SchemaVersion) {
             return false;
         }
 
+        const auto& columnNames = GetProtoRequest()->ydb_dump().columns();
         for (const auto& [_, oldColumn] : Columns) {
             const auto* column = entry.Columns.FindPtr(oldColumn.Id);
+            if (oldColumn.IsBuildInProgress && Find(columnNames.begin(), columnNames.end(), oldColumn.Name) == columnNames.end()) {
+                // The build may have been canceled. If it completed, the import must supply
+                // any column that cannot be left unset by a raw upload.
+                if (!column) {
+                    continue;
+                }
+                if (!CanOmitColumn(*column)) {
+                    return false;
+                }
+            }
             if (!column || !HasCompatibleColumn(oldColumn, *column)) {
                 return false;
             }
@@ -247,12 +269,11 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         // A replay can leave newly added columns unset only if they allow NULL and have no default.
         for (const auto& [_, column] : entry.Columns) {
-            if (Columns.contains(column.Name)) {
+            const auto* oldColumn = Columns.FindPtr(column.Name);
+            if (oldColumn && oldColumn->Id == column.Id) {
                 continue;
             }
-            if (column.KeyOrder >= 0 || column.IsNotNullColumn || column.SetNotNullInProgress ||
-                column.DefaultKind != TColumnInfo::DEFAULT_UNDEFINED)
-            {
+            if (!CanOmitColumn(column)) {
                 return false;
             }
         }
@@ -499,7 +520,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             return Reply(MakeOperation(StatusIds::SUCCESS));
         case NKikimrTxDataShard::TError::SCHEME_CHANGED:
             if (!SchemaRefreshRequested) {
-                SchemaMismatch = record.GetErrorDescription();
+                SchemaRefreshError = record.GetErrorDescription();
                 return RefreshSchema();
             }
             [[fallthrough]];
@@ -572,7 +593,7 @@ private:
     TActorId TimeoutTimer;
     TSchedulerCookieHolder TimeoutCookie;
     bool SchemaRefreshRequested = false;
-    TMaybe<TString> SchemaMismatch;
+    TMaybe<TString> SchemaRefreshError;
 
 }; // TImportDataRPC
 

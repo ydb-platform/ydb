@@ -128,7 +128,6 @@ void TTopicData::SendPQReadRequest() {
     cmdRead->SetTimeoutMs(READ_TIMEOUT_MS);
     cmdRead->SetExternalOperation(true);
     cmdRead->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
-    cmdRead->SetCanReadBatches(true);
 
     auto req = MakeHolder<TEvPersQueue::TEvRequest>();
     req->Record.Swap(&request);

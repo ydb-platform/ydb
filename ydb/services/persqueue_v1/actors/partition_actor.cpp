@@ -1838,7 +1838,6 @@ NKikimrClient::TPersQueueRequest TPartitionActor::MakeReadRequest(
     for (const auto codec : SupportedBatchCodecs) {
         read->AddSupportedBatchCodecs(codec);
     }
-    read->SetCanReadBatches(SupportedBatchCodecs.contains(Ydb::Topic::CODEC_BATCH_KAFKA));
     if (maxTimeLagMs) {
         read->SetMaxTimeLagMs(maxTimeLagMs);
     }

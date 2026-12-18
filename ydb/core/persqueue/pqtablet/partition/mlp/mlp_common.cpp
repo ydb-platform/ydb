@@ -32,7 +32,6 @@ std::unique_ptr<TEvPersQueue::TEvRequest> MakeEvPQRead(
     read->SetOffset(startOffset);
     read->SetTimeoutMs(0);
     read->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
-    read->SetCanReadBatches(true);
     if (count) {
         read->SetCount(count.value());
     }

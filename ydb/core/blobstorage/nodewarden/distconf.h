@@ -1372,6 +1372,7 @@ namespace NKikimr::NStorage {
     enum class EDataCenterTransition { Unchanged, Exclude, ToSingle, Rejoin, Invalid };
     EDataCenterTransition ClassifyDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& current,
         const NKikimrBlobStorage::TStorageConfig& proposed);
+    ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed);
 
     // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
     bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,

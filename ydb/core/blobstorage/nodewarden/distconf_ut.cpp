@@ -463,6 +463,31 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_STRING_CONTAINS(*NStorage::ValidateConfigUpdate(current, next), "cannot be removed");
     }
 
+    Y_UNIT_TEST(SchemeBoardReplicaGroupFollowsDataCenterQuorumChanges) {
+        NKikimrBlobStorage::TStorageConfig normal;
+        auto two = normal;
+        auto* dc = two.MutableDataCenterStates()->AddDataCenter();
+        dc->SetName("dc-3");
+        dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(normal, two), 2);
+        two.SetSchemeBoardReplicaGroup(2);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(two, two), 2);
+        auto solo = two;
+        dc = solo.MutableDataCenterStates()->AddDataCenter();
+        dc->SetName("dc-2");
+        dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(two, solo), 3);
+        solo.SetSchemeBoardReplicaGroup(3);
+        auto reordered = solo;
+        reordered.MutableDataCenterStates()->MutableDataCenter()->SwapElements(0, 1);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(solo, reordered), 3);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(solo, two), 4);
+        two.SetSchemeBoardReplicaGroup(4);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(two, normal), 5);
+        normal.SetSchemeBoardReplicaGroup(5);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::ExpectedSchemeBoardReplicaGroup(normal, normal), 5);
+    }
+
     Y_UNIT_TEST(DataCenterQuorumsAfterSequentialFailure) {
         NKikimrBlobStorage::TStorageConfig config = MakeStorageConfig(7, 2, {1, 2, 3}, TBlobStorageGroupType::ErasureMirror3dc);
         // Only the first drive in each DC hosts a static realm.
@@ -6429,6 +6454,7 @@ selector_config: []
         dc->SetName("dc-3");
         dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&prepared, states));
+        prepared.SetSchemeBoardReplicaGroup(2);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&prepared);
         return prepared;
     }
@@ -6535,11 +6561,13 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(change("dc-2", false).GetFingerprint(), fixture.Config.GetFingerprint());
         NKikimrBlobStorage::TStorageConfig two = change("dc-3", true);
         UNIT_ASSERT(NStorage::HasExcludedDataCenters(two));
+        UNIT_ASSERT_VALUES_EQUAL(two.GetSchemeBoardReplicaGroup(), 2);
         UNIT_ASSERT_VALUES_EQUAL(two.GetDataCenterStates().DataCenterSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(change("dc-2", false).GetFingerprint(), two.GetFingerprint());
         UNIT_ASSERT_VALUES_EQUAL(change("dc-3", true).GetFingerprint(), two.GetFingerprint());
         NKikimrBlobStorage::TStorageConfig restored = change("dc-3", false);
         UNIT_ASSERT(!NStorage::HasExcludedDataCenters(restored));
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetSchemeBoardReplicaGroup(), 3);
         UNIT_ASSERT(NStorage::HasExcludedDataCenters(restored.GetPrevConfig()));
         UNIT_ASSERT_VALUES_EQUAL(restored.GetGeneration(), two.GetGeneration() + 1);
         UNIT_ASSERT_VALUES_EQUAL(restored.GetDataCenterStates().SerializeAsString(), initial.SerializeAsString());
@@ -6551,6 +6579,7 @@ selector_config: []
         NKikimrBlobStorage::TStorageConfig prepared = MakeTwoDataCenterConfig(fixture.Config);
         NKikimrBlobStorage::TStorageConfig rejoin = MakeNextConfig(prepared, 3);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&rejoin, {}));
+        rejoin.SetSchemeBoardReplicaGroup(3);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&rejoin);
         for (bool dc2Voted : {false, true}) {
             TCollectedConfigs responses = MakeCollectedConfigs(fixture.Config);
@@ -6768,6 +6797,7 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(committed.GetPrevConfig().GetFingerprint(), published.GetFingerprint());
         UNIT_ASSERT(committed.GetSelfManagementConfig().GetAutomaticBootstrap());
         UNIT_ASSERT_VALUES_EQUAL(committed.GetDataCenterStates().DataCenterSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetSchemeBoardReplicaGroup(), 3);
         UNIT_ASSERT_VALUES_EQUAL(committed.GetPrevConfig().GetDataCenterStates().SerializeAsString(),
             published.GetDataCenterStates().SerializeAsString());
         TString snapshot = committed.GetDataCenterStates().SerializeAsString();
@@ -16727,6 +16757,54 @@ selector_config: []
 }
 
 Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
+
+    Y_UNIT_TEST(DataCenterStateStoragePreservesVotesAndSelection) {
+        NKikimrBlobStorage::TStorageConfig config;
+        auto& ss = *config.MutableStateStorageConfig();
+        auto& group = *ss.AddRingGroups();
+        group.SetNToSelect(9);
+        group.SetUseRingIndexForNodeSelection(true);
+        for (ui32 i = 0; i < 9; ++i) {
+            auto* ring = group.AddRing();
+            for (ui32 nodeId : {i + 1, i + 10}) {
+                ring->AddNode(nodeId);
+                auto* node = config.AddAllNodes();
+                node->SetNodeId(nodeId);
+                node->MutableLocation()->SetDataCenter(ToString(i % 3));
+            }
+        }
+
+        const auto all = BuildStateStorageInfo(ss);
+        auto exclude = [&](const char* dc) {
+            auto* item = config.MutableDataCenterStates()->AddDataCenter();
+            item->SetName(dc);
+            item->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+            auto info = BuildStateStorageInfo(ss);
+            const auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
+            UNIT_ASSERT_C(!error, error.value_or(""));
+            return info;
+        };
+        auto two = exclude("1");
+        auto solo = exclude("0");
+        for (ui64 tabletId : xrange(32)) {
+            TStateStorageInfo::TSelection original, dual, single;
+            all->SelectReplicas(tabletId, &original, 0);
+            two->SelectReplicas(tabletId, &dual, 0);
+            solo->SelectReplicas(tabletId, &single, 0);
+            UNIT_ASSERT_VALUES_EQUAL(dual.Sz, 6);
+            UNIT_ASSERT_VALUES_EQUAL(dual.Quorum, 5);
+            UNIT_ASSERT_VALUES_EQUAL(single.Sz, 3);
+            UNIT_ASSERT_VALUES_EQUAL(single.Quorum, 2);
+            for (ui32 i : xrange(3)) {
+                UNIT_ASSERT_VALUES_EQUAL(dual.SelectedReplicas[2 * i], original.SelectedReplicas[3 * i]);
+                UNIT_ASSERT_VALUES_EQUAL(dual.SelectedReplicas[2 * i + 1], original.SelectedReplicas[3 * i + 2]);
+                UNIT_ASSERT_VALUES_EQUAL(single.SelectedReplicas[i], original.SelectedReplicas[3 * i + 2]);
+            }
+        }
+        group.SetNToSelect(5);
+        auto invalid = BuildStateStorageInfo(ss);
+        UNIT_ASSERT(NStorage::ApplyDataCenterStateStorage(config, {invalid}));
+    }
 
     Y_UNIT_TEST(DataCenterFailoverValidatesEveryStateStorageLayoutBeforeFirstExclusion) {
         NKikimrBlobStorage::TStorageConfig config;

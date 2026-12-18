@@ -5457,12 +5457,20 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     });
 
                     if (buildInfo->IsBuildColumns()) {
-                        if (!Self->PathsById.contains(buildInfo->TablePathId)) {
-                            buildInfo->IsBroken = true;
-                            buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
+                        if (Self->PathsById.contains(buildInfo->TablePathId)) {
+                            buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
+                        } else {
+                            const bool awaitingGuardedLock = buildInfo->ExpectedTableSchemaVersion
+                                && buildInfo->State == TIndexBuildInfo::EState::Locking
+                                && buildInfo->LockTxStatus == NKikimrScheme::StatusSuccess
+                                && !buildInfo->LockTxDone;
+                            if (!awaitingGuardedLock) {
+                                buildInfo->IsBroken = true;
+                                buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
+                            }
+                            // Guarded builds without an accepted lock reject and forget themselves on progress.
+                            // Their persisted target name also supports Get until that happens.
                         }
-
-                        buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
                     }
 
                     // Note: broken build are also added to IndexBuilds

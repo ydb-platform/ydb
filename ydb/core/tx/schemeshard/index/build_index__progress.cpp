@@ -3880,7 +3880,14 @@ public:
             if (buildInfo.LockTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.LockTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), LockPropose(Self, buildInfo, buildInfo.LockTxId, TPath::Init(buildInfo.TablePathId, Self)), 0, ui64(BuildId));
+                const auto tablePath = TPath::Init(buildInfo.TablePathId, Self);
+                if (buildInfo.ExpectedTableSchemaVersion && (!tablePath.IsResolved() || tablePath.IsDeleted())) {
+                    Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                        NKikimrScheme::StatusPreconditionFailed, ui64(buildInfo.LockTxId), ui64(Self->TabletID()),
+                        "Generated-column table no longer exists (ApplyIf)"), 0, ui64(BuildId));
+                } else {
+                    Send(Self->SelfId(), LockPropose(Self, buildInfo, buildInfo.LockTxId, tablePath), 0, ui64(BuildId));
+                }
             } else if (!buildInfo.LockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.LockTxId)));
             } else {
@@ -5585,6 +5592,9 @@ public:
 
     void ReplyOnCreation(const TIndexBuildInfo& buildInfo,
                          const Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+        if (!buildInfo.CreateSender) {
+            return;
+        }
         auto responseEv = MakeHolder<TEvIndexBuilder::TEvCreateResponse>(ui64(buildInfo.Id));
 
         Fill(*responseEv->Record.MutableIndexBuild(), buildInfo);

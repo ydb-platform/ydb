@@ -34,6 +34,7 @@ struct TGeneratedColumnValidation {
     // Without a registry, expressions invoking UDFs cannot establish a trusted binding.
     const NKikimr::NMiniKQL::IFunctionRegistry* Registry;
     bool DisablePgCompatibility;
+    bool ForBackfill = false;
 };
 
 // The row lambda and the source columns needed to evaluate it.

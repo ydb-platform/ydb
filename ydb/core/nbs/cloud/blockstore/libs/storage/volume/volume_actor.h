@@ -68,9 +68,11 @@ class TVolumeActor
     // pipe to this tablet.
     ui64 PartitionTabletId = 0;
     NKikimrBlockStore::TVolumeConfig VolumeConfig;
+
     // Registration is process-local. A remount may register the same client
     // through both A and B until the old service removes its own pipe.
     THashMap<TString, THashSet<TActorId>> ClientPipes;
+
     // Open while PendingEvents is not empty.
     TActorId PartitionPipeClient;
     TMap<ui64, TPendingEvent> PendingEvents;   // pendingEventId -> event
@@ -94,6 +96,9 @@ private:
         const TActorContext& ctx) override;
     void OnActivateExecutor(const TActorContext& ctx) override;
     void DefaultSignalTabletActive(const TActorContext& ctx) override;
+
+    // Drops registrations immediately when their tablet pipe disconnects.
+    void RemoveClientPipe(const TActorId& pipe);
 
     void HandleServerConnected(
         const NKikimr::TEvTabletPipe::TEvServerConnected::TPtr& ev,
@@ -152,6 +157,9 @@ private:
         const NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse::TPtr& ev,
         const NActors::TActorContext& ctx);
 
+    // Validates that the requested disk has usable stored metadata.
+    NProto::TError CheckVolume(const TString& diskId) const;
+
     // MVP exposes configured disk metadata; partition statistics and active
     // sessions are not reported.
     void HandleStatVolume(
@@ -165,7 +173,7 @@ private:
             ev,
         const NActors::TActorContext& ctx);
 
-    // Basic registration without access-mode, mount-flag or sequence handling.
+    // Registers the client pipe after validating the mount parameters.
     void HandleAddClient(
         const NNbs1CompatApi::NBlockStore::TEvVolume::TEvAddClientRequest::TPtr&
             ev,
@@ -182,22 +190,18 @@ private:
         const NNbs1CompatApi::NBlockStore::TEvService::TEvReadBlocksRequest::
             TPtr& ev,
         const NActors::TActorContext& ctx);
+
     // Returns E_NOT_IMPLEMENTED until the tablet I/O backend is connected.
     void HandleWriteBlocks(
         const NNbs1CompatApi::NBlockStore::TEvService::TEvWriteBlocksRequest::
             TPtr& ev,
         const NActors::TActorContext& ctx);
+
     // Returns E_NOT_IMPLEMENTED until the tablet I/O backend is connected.
     void HandleZeroBlocks(
         const NNbs1CompatApi::NBlockStore::TEvService::TEvZeroBlocksRequest::
             TPtr& ev,
         const NActors::TActorContext& ctx);
-
-    // Validates that the requested disk has usable stored metadata.
-    NProto::TError CheckVolume(const TString& diskId) const;
-
-    // Drops registrations immediately when their tablet pipe disconnects.
-    void RemoveClientPipe(const TActorId& pipe);
 
     void ReportTabletState(const TActorContext& ctx);
 

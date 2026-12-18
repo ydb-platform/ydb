@@ -140,10 +140,12 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
         auto request =
             std::make_unique<NKikimr::TEvBlockStore::TEvUpdateVolumeConfig>();
         request->Record.SetTxId(7);
+
         auto* config = request->Record.MutableVolumeConfig();
         config->SetDiskId("test-volume");
         config->SetBlockSize(4096);
         config->AddPartitions()->SetBlockCount(1024);
+
         auto* partition = request->Record.AddPartitions();
         partition->SetPartitionId(0);
         partition->SetTabletId(StoredPartitionTabletId);
@@ -185,10 +187,12 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
 
         auto ready = std::make_unique<TNbs1Volume::TEvWaitReadyRequest>();
         ready->Record.SetDiskId("test-volume");
+
         runtime.SendToPipe(VolumeTabletId, edge, ready.release());
         auto response =
             runtime.GrabEdgeEvent<TNbs1Volume::TEvWaitReadyResponse>(edge);
         UNIT_ASSERT(!HasError(response->Get()->GetError()));
+
         UNIT_ASSERT_VALUES_EQUAL(
             "test-volume",
             response->Get()->Record.GetVolume().GetDiskId());

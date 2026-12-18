@@ -37,10 +37,17 @@ NProto::TError ValidateCommonMountParameters(const TRequest& request)
             E_NOT_IMPLEMENTED,
             "Unsupported NBS2 mount parameters");
     }
+
     return {};
 }
 
 }   // namespace
+
+NProto::TError ValidateMountParameters(
+    const NCompatProto::TAddClientRequest& request)
+{
+    return ValidateCommonMountParameters(request);
+}
 
 NProto::TError ValidateMountParameters(
     const NCompatProto::TMountVolumeRequest& request)
@@ -51,6 +58,8 @@ NProto::TError ValidateMountParameters(
         return error;
     }
 
+    // Cells clients handle encryption before forwarding and disable it on the
+    // backend. Either ForceDisableEncryption value is valid without encryption.
     const auto& encryption = request.GetEncryptionSpec();
     if (!request.GetToken().empty() ||
         encryption.GetMode() != NCompatProto::NO_ENCRYPTION ||
@@ -60,20 +69,12 @@ NProto::TError ValidateMountParameters(
             E_NOT_IMPLEMENTED,
             "Unsupported NBS2 mount parameters");
     }
-    // Cells clients handle encryption before forwarding and disable it on the
-    // backend. Either ForceDisableEncryption value is valid without encryption.
 
     // MVP simplification: for a given disk, only ClientId identifies the
     // session owner. InstanceId, IPC/version information and ForceRemoteBinding
     // are ignored; revisit their role with the full session/access contract.
     // RequestId and tracing headers describe individual requests, not sessions.
     return {};
-}
-
-NProto::TError ValidateMountParameters(
-    const NCompatProto::TAddClientRequest& request)
-{
-    return ValidateCommonMountParameters(request);
 }
 
 }   // namespace NYdb::NBS::NBlockStore

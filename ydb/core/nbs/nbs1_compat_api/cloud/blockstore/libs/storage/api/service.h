@@ -55,15 +55,20 @@ struct TEvService
 
     using TEvReadBlocksRequest = NYdb::NBS::NBlockStore::
         TProtoRequestEvent<NProto::TReadBlocksRequest, EvReadBlocksRequest>;
+
     using TEvReadBlocksResponse = NYdb::NBS::NBlockStore::
         TProtoResponseEvent<NProto::TReadBlocksResponse, EvReadBlocksResponse>;
+
     using TEvWriteBlocksRequest = NYdb::NBS::NBlockStore::
         TProtoRequestEvent<NProto::TWriteBlocksRequest, EvWriteBlocksRequest>;
+
     using TEvWriteBlocksResponse = NYdb::NBS::NBlockStore::TProtoResponseEvent<
         NProto::TWriteBlocksResponse,
         EvWriteBlocksResponse>;
+
     using TEvZeroBlocksRequest = NYdb::NBS::NBlockStore::
         TProtoRequestEvent<NProto::TZeroBlocksRequest, EvZeroBlocksRequest>;
+
     using TEvZeroBlocksResponse = NYdb::NBS::NBlockStore::
         TProtoResponseEvent<NProto::TZeroBlocksResponse, EvZeroBlocksResponse>;
 };

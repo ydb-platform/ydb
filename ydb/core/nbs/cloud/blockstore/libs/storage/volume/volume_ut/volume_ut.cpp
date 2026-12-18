@@ -9,6 +9,8 @@
 #include <util/generic/vector.h>
 #include <util/system/hostname.h>
 
+#include <array>
+
 namespace NYdb::NBS::NStorage {
 
 using namespace NActors;
@@ -175,10 +177,12 @@ public:
 
         auto request = std::make_unique<TEvBlockStore::TEvUpdateVolumeConfig>();
         request->Record.SetTxId(txId);
+
         auto* config = request->Record.MutableVolumeConfig();
         config->SetDiskId("test-volume");
         config->SetBlockSize(4096);
         config->AddPartitions()->SetBlockCount(1024);
+
         auto* partition = request->Record.AddPartitions();
         partition->SetPartitionId(0);
         partition->SetTabletId(PartitionTabletId);
@@ -261,6 +265,7 @@ private:
 
 using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
 using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
+
 namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
 
 // Uses one explicit pipe per service host, preserving the response cookie.
@@ -275,6 +280,7 @@ auto SendVolumeRequest(
     auto response = env.Runtime.GrabEdgeEvent<TResponse>(edge);
     UNIT_ASSERT(response);
     UNIT_ASSERT_VALUES_EQUAL(42u, response->Cookie);
+
     return response->Get()->Record;
 }
 
@@ -288,6 +294,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     {
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
@@ -298,6 +305,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         auto request = std::make_unique<TNbs1Service::TEvStatVolumeRequest>();
         request->Record.SetDiskId("test-volume");
         request->Record.SetNoPartition(true);
+
         const auto response =
             SendVolumeRequest<TNbs1Service::TEvStatVolumeResponse>(
                 env,
@@ -318,6 +326,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     {
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
@@ -325,11 +334,14 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             0,
             NTabletPipe::TClientConfig());
 
-        for (const TString diskId: {"", "other-volume"}) {
+        const std::array<TString, 2> diskIds = {"", "other-volume"};
+
+        for (const auto& diskId: diskIds) {
             auto request =
                 std::make_unique<TNbs1Service::TEvStatVolumeRequest>();
             request->Record.SetDiskId(diskId);
             request->Record.SetNoPartition(true);
+
             const auto response =
                 SendVolumeRequest<TNbs1Service::TEvStatVolumeResponse>(
                     env,
@@ -348,6 +360,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     {
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipeA = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
@@ -360,16 +373,20 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             0,
             NTabletPipe::TClientConfig());
 
-        for (const auto& pipe: {pipeA, pipeA, pipeB}) {
+        const std::array addPipes = {pipeA, pipeA, pipeB};
+
+        for (const auto& pipe: addPipes) {
             auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
             request->Record.SetDiskId("test-volume");
             request->Record.MutableHeaders()->SetClientId("client");
+
             auto response =
                 SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
                     env,
                     edge,
                     pipe,
                     std::move(request));
+
             UNIT_ASSERT_VALUES_EQUAL(S_OK, response.GetError().GetCode());
             UNIT_ASSERT_VALUES_EQUAL(
                 TVolumeTestEnv::VolumeTabletId,
@@ -381,29 +398,36 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
                 response.GetVolume().GetBlockSize());
         }
 
-        for (const auto& pipe: {pipeA, pipeB}) {
+        const std::array removePipes = {pipeA, pipeB};
+
+        for (const auto& pipe: removePipes) {
             auto request =
                 std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
             request->Record.SetDiskId("test-volume");
             request->Record.MutableHeaders()->SetClientId("client");
+
             const auto response =
                 SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
                     env,
                     edge,
                     pipe,
                     std::move(request));
-            // Repeated removal must report that this pipe is already gone.
+
             UNIT_ASSERT_VALUES_EQUAL(S_OK, response.GetError().GetCode());
+
+            // Repeated removal must report that this pipe is already gone.
             auto repeated =
                 std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
             repeated->Record.SetDiskId("test-volume");
             repeated->Record.MutableHeaders()->SetClientId("client");
+
             const auto repeatResponse =
                 SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
                     env,
                     edge,
                     pipe,
                     std::move(repeated));
+
             UNIT_ASSERT_VALUES_EQUAL(
                 S_ALREADY,
                 repeatResponse.GetError().GetCode());
@@ -414,6 +438,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     {
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipeA = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
@@ -432,6 +457,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
             request->Record.SetDiskId("test-volume");
             request->Record.MutableHeaders()->SetClientId(clientId);
+
             return SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
                        env,
                        edge,
@@ -440,6 +466,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
                 .GetError()
                 .GetCode();
         };
+
         const auto removeClient =
             [&](const TString& clientId, const TActorId& pipe)
         {
@@ -447,6 +474,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
                 std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
             request->Record.SetDiskId("test-volume");
             request->Record.MutableHeaders()->SetClientId(clientId);
+
             return SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
                        env,
                        edge,
@@ -458,6 +486,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
 
         UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeA));
         UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeB));
+
         UNIT_ASSERT_VALUES_EQUAL(
             E_BS_MOUNT_CONFLICT,
             addClient("client-b", pipeB));
@@ -467,6 +496,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         UNIT_ASSERT_VALUES_EQUAL(
             E_BS_MOUNT_CONFLICT,
             addClient("client-b", pipeA));
+
         UNIT_ASSERT_VALUES_EQUAL(S_OK, removeClient("client-a", pipeB));
         UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-b", pipeA));
     }
@@ -474,14 +504,17 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     Y_UNIT_TEST(ShouldRejectUnsupportedMountParameters)
     {
         TVector<NCompatProto::TAddClientRequest> invalid;
-        for (const auto accessMode:
-             {NCompatProto::VOLUME_ACCESS_READ_ONLY,
-              NCompatProto::VOLUME_ACCESS_REPAIR,
-              NCompatProto::VOLUME_ACCESS_USER_READ_ONLY,
-              static_cast<NCompatProto::EVolumeAccessMode>(42)})
-        {
+        constexpr std::array unsupportedAccessModes = {
+            NCompatProto::VOLUME_ACCESS_READ_ONLY,
+            NCompatProto::VOLUME_ACCESS_REPAIR,
+            NCompatProto::VOLUME_ACCESS_USER_READ_ONLY,
+            static_cast<NCompatProto::EVolumeAccessMode>(42),
+        };
+
+        for (const auto accessMode: unsupportedAccessModes) {
             invalid.emplace_back().SetVolumeAccessMode(accessMode);
         }
+
         invalid.emplace_back().SetVolumeMountMode(
             static_cast<NCompatProto::EVolumeMountMode>(42));
         invalid.emplace_back().SetMountSeqNumber(1);
@@ -492,6 +525,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
 
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto registeredPipe = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
@@ -504,19 +538,24 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             0,
             NTabletPipe::TClientConfig());
 
+        constexpr std::array clientStates = {false, true};
+        const std::array pipesToCheck = {rejectedPipe, registeredPipe};
+
         for (const auto& record: invalid) {
-            for (const bool hasClient: {false, true}) {
+            for (const bool hasClient: clientStates) {
                 if (hasClient) {
                     auto request =
                         std::make_unique<TNbs1Volume::TEvAddClientRequest>();
                     request->Record.SetDiskId("test-volume");
                     request->Record.MutableHeaders()->SetClientId("client");
+
                     const auto response =
                         SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
                             env,
                             edge,
                             registeredPipe,
                             std::move(request));
+
                     UNIT_ASSERT_VALUES_EQUAL(
                         S_OK,
                         response.GetError().GetCode());
@@ -527,27 +566,31 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
                 request->Record = record;
                 request->Record.SetDiskId("test-volume");
                 request->Record.MutableHeaders()->SetClientId("client");
+
                 const auto response =
                     SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
                         env,
                         edge,
                         rejectedPipe,
                         std::move(request));
+
                 UNIT_ASSERT_VALUES_EQUAL(
                     E_NOT_IMPLEMENTED,
                     response.GetError().GetCode());
 
-                for (const auto& pipe: {rejectedPipe, registeredPipe}) {
+                for (const auto& pipe: pipesToCheck) {
                     auto remove =
                         std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
                     remove->Record.SetDiskId("test-volume");
                     remove->Record.MutableHeaders()->SetClientId("client");
+
                     const auto removed =
                         SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
                             env,
                             edge,
                             pipe,
                             std::move(remove));
+
                     UNIT_ASSERT_VALUES_EQUAL(
                         hasClient && pipe == registeredPipe ? S_OK : S_ALREADY,
                         removed.GetError().GetCode());
@@ -560,28 +603,34 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     {
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
             edge,
             0,
             NTabletPipe::TClientConfig());
-        for (const auto mountMode:
-             {NCompatProto::VOLUME_MOUNT_LOCAL,
-              NCompatProto::VOLUME_MOUNT_REMOTE})
-        {
+
+        constexpr std::array mountModes = {
+            NCompatProto::VOLUME_MOUNT_LOCAL,
+            NCompatProto::VOLUME_MOUNT_REMOTE,
+        };
+
+        for (const auto mountMode: mountModes) {
             auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
             request->Record.SetDiskId("test-volume");
             request->Record.MutableHeaders()->SetClientId("client");
             request->Record.SetVolumeAccessMode(
                 NCompatProto::VOLUME_ACCESS_READ_WRITE);
             request->Record.SetVolumeMountMode(mountMode);
+
             const auto response =
                 SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
                     env,
                     edge,
                     pipe,
                     std::move(request));
+
             UNIT_ASSERT_VALUES_EQUAL(S_OK, response.GetError().GetCode());
         }
     }
@@ -590,41 +639,49 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     {
         TVolumeTestEnv env;
         env.GrabResponse(env.SendUpdate(1));
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
             edge,
             0,
             NTabletPipe::TClientConfig());
+
         auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
         request->Record.SetDiskId("test-volume");
+
         const auto missing =
             SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
                 env,
                 edge,
                 pipe,
                 std::move(request));
+
         UNIT_ASSERT_VALUES_EQUAL(E_ARGUMENT, missing.GetError().GetCode());
 
         auto ready = std::make_unique<TNbs1Volume::TEvWaitReadyRequest>();
         ready->Record.SetDiskId("other-volume");
+
         const auto wrong = SendVolumeRequest<TNbs1Volume::TEvWaitReadyResponse>(
             env,
             edge,
             pipe,
             std::move(ready));
+
         UNIT_ASSERT_VALUES_EQUAL(E_NOT_FOUND, wrong.GetError().GetCode());
     }
 
     Y_UNIT_TEST(ShouldExplicitlyRejectUnimplementedTabletIo)
     {
         TVolumeTestEnv env;
+
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
             TVolumeTestEnv::VolumeTabletId,
             edge,
             0,
             NTabletPipe::TClientConfig());
+
         const auto read =
             SendVolumeRequest<TNbs1Service::TEvReadBlocksResponse>(
                 env,
@@ -643,6 +700,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
                 edge,
                 pipe,
                 std::make_unique<TNbs1Service::TEvZeroBlocksRequest>());
+
         UNIT_ASSERT_VALUES_EQUAL(E_NOT_IMPLEMENTED, read.GetError().GetCode());
         UNIT_ASSERT_VALUES_EQUAL(E_NOT_IMPLEMENTED, write.GetError().GetCode());
         UNIT_ASSERT_VALUES_EQUAL(E_NOT_IMPLEMENTED, zero.GetError().GetCode());

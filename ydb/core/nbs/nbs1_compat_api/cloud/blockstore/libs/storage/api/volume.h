@@ -46,10 +46,13 @@ struct TEvVolume
 
     using TEvAddClientRequest = NYdb::NBS::NBlockStore::
         TProtoRequestEvent<NProto::TAddClientRequest, EvAddClientRequest>;
+
     using TEvAddClientResponse = NYdb::NBS::NBlockStore::
         TProtoResponseEvent<NProto::TAddClientResponse, EvAddClientResponse>;
+
     using TEvRemoveClientRequest = NYdb::NBS::NBlockStore::
         TProtoRequestEvent<NProto::TRemoveClientRequest, EvRemoveClientRequest>;
+
     using TEvRemoveClientResponse = NYdb::NBS::NBlockStore::TProtoResponseEvent<
         NProto::TRemoveClientResponse,
         EvRemoveClientResponse>;

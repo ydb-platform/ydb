@@ -511,6 +511,30 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
             { R"({"v":{"a":1,"ignored":truue}})", R"({"v":{"a":2}})" }, false);
     }
 
+    Y_UNIT_TEST_F(SharedProjectionValidatesParsedValues, TJsonParserFixture) {
+        const TVector<TSchemaColumn> columns{ { "v", "[StructType; [[a; [StructType; [[x; [DataType; Int32]]]]]]]" },
+            { "v", "[StructType; [[b; [DataType; Int32]]]]" } };
+        // Duplicate-key selection is unspecified, but an attempted conversion
+        // must not hide its error behind a previously populated value slot.
+        const TString overflow = R"({"v":{"a":{"x":1,"x":2147483648},"b":2}})";
+        CompareProjectionModes(columns, { overflow }, false);
+        CheckSuccess(MakeParser(columns));
+        CheckColumnError(overflow, 0, EStatusId::BAD_REQUEST, "Number is out of range");
+
+        // Each case gets a fresh parser: a prior column error must not mask
+        // validation of the next selected scalar.
+        for (const auto& [slot, token] : TVector<std::pair<TString, TString>>{
+                 { "Int32", "2147483648" }, { "Int32", "01" }, { "Double", "1e9999" }, { "Bool", "truue" }, { "String", R"("\q")" } }) {
+            const TString narrow = TStringBuilder() << "[StructType; [[a; [DataType; " << slot << "]]]]";
+            const TString wide = TStringBuilder() << "[StructType; [[a; [DataType; " << slot << "]]; [b; [OptionalType; [DataType; Int32]]]]]";
+            const TString input = TStringBuilder() << R"({"v":{"a":)" << token << ",\"b\":2}}";
+            // Same primitive through shared traversal, and through an unshared
+            // typed subtree. Skipped values deliberately retain legacy behavior.
+            CompareProjectionModes({ { "v", narrow }, { "v", wide } }, { input }, false);
+            CompareProjectionModes({ { "v", narrow }, { "v", "[StructType; [[b; [DataType; Int32]]]]" } }, { input }, false);
+        }
+    }
+
     Y_UNIT_TEST_F(SharedProjectionLegacyFallbackSkipErrors, TJsonParserFixtureSkipErrors) {
         CompareProjectionModes({ { "v", "[StructType; [[a; [DataType; Int32]]]]" }, { "v", "[StructType; [[b; [DataType; String]]]]" },
                                    { "v", "[DataType; Json]" } },

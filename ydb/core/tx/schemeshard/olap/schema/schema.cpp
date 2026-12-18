@@ -41,6 +41,7 @@ bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector&
         return false;
     }
 
+    // Upserts validate their own indexes; untouched legacy indexes must not block incremental cleanup.
     if (!Indexes.ApplyUpdate(*this, schemaUpdate.GetIndexes(), errors, NextColumnId)) {
         return false;
     }

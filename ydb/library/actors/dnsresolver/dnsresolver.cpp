@@ -1,4 +1,5 @@
 #include "dnsresolver.h"
+#include "dnsresolver_logging.h"
 
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -261,6 +262,8 @@ namespace NDnsResolver {
             TActorId Sender;
             ui64 Cookie;
             ERequestType Type;
+            TMonotonic QueuedAt;
+            TMonotonic StartedAt;
 
             TRequestContext(TThis* self, TActorSystem* as, TActorId selfId, TActorId sender, ui64 cookie, ERequestType type)
                 : Self(self)
@@ -269,6 +272,7 @@ namespace NDnsResolver {
                 , Sender(sender)
                 , Cookie(cookie)
                 , Type(type)
+                , QueuedAt(TActivationContext::Monotonic())
             { }
         };
 
@@ -298,6 +302,11 @@ namespace NDnsResolver {
             hints.ai_flags = ARES_AI_NOSORT;
             hints.ai_family = family;
             name = AddTrailingDot(std::move(name), reqCtx->Self->Options.AddTrailingDot);
+            reqCtx->StartedAt = reqCtx->ActorSystem->Monotonic();
+            LOG_NAMESERVICE_DEBUG_S(*reqCtx->ActorSystem,
+                "DNS backend started: backend# c-ares, host# " << name << ", family# " << family
+                << ", requester# " << reqCtx->Sender << ", requestId# " << reqCtx->Cookie
+                << ", queueTime# " << (reqCtx->StartedAt - reqCtx->QueuedAt));
             ares_getaddrinfo(AresChannel, name.c_str(), nullptr, &hints, &TThis::GetAddrInfoAresCallback, reqCtx.Get());
         }
 
@@ -310,7 +319,6 @@ namespace NDnsResolver {
             };
             std::unique_ptr<ares_addrinfo, TDeleter> ptr(result);
 
-            Y_UNUSED(timeouts);
             TRequestContext::TPtr reqCtx(static_cast<TRequestContext*>(arg));
             reqCtx->UnRef();
 
@@ -318,6 +326,11 @@ namespace NDnsResolver {
                 // Don't send any replies after destruction
                 return;
             }
+
+            LOG_NAMESERVICE_DEBUG_S(*reqCtx->ActorSystem,
+                "DNS backend completed: backend# c-ares, requester# " << reqCtx->Sender
+                << ", requestId# " << reqCtx->Cookie << ", status# " << status << ", timeouts# " << timeouts
+                << ", backendTime# " << (reqCtx->ActorSystem->Monotonic() - reqCtx->StartedAt));
 
             switch (reqCtx->Type) {
                 case ERequestType::GetHostByName: {
@@ -596,20 +609,31 @@ namespace NDnsResolver {
         }
 
     private:
-        void Handle(TEvDns::TEvGetHostByName::TPtr& ev) {
+        template <typename TRequest, typename TResolve>
+        void EnqueueLookup(TRequest& ev, TResolve resolve) {
             auto* msg = ev->Get();
-            PushCallback([this, as = TActivationContext::ActorSystem(), name = std::move(msg->Name), family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
-                auto result = GetHostByName(name, family);
+            PushCallback([this, resolve, as = TActivationContext::ActorSystem(),
+                          queuedAt = TActivationContext::Monotonic(), name = std::move(msg->Name),
+                          family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
+                const auto startedAt = as->Monotonic();
+                LOG_NAMESERVICE_DEBUG_S(*as,
+                    "DNS backend started: backend# libc, host# " << name << ", family# " << family
+                    << ", requester# " << sender << ", requestId# " << cookie
+                    << ", queueTime# " << (startedAt - queuedAt));
+                auto result = (this->*resolve)(std::move(name), family);
+                LOG_NAMESERVICE_DEBUG_S(*as,
+                    "DNS backend completed: backend# libc, requester# " << sender << ", requestId# " << cookie
+                    << ", status# " << result->Status << ", backendTime# " << (as->Monotonic() - startedAt));
                 as->Send(new IEventHandle(sender, SelfId(), result.release(), 0, cookie));
             });
         }
 
+        void Handle(TEvDns::TEvGetHostByName::TPtr& ev) {
+            EnqueueLookup(ev, &TThis::GetHostByName);
+        }
+
         void Handle(TEvDns::TEvGetAddr::TPtr& ev) {
-            auto* msg = ev->Get();
-            PushCallback([this, as = TActivationContext::ActorSystem(), name = std::move(msg->Name), family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
-                auto result = GetAddr(name, family);
-                as->Send(new IEventHandle(sender, SelfId(), result.release(), 0, cookie));
-            });
+            EnqueueLookup(ev, &TThis::GetAddr);
         }
 
     private:

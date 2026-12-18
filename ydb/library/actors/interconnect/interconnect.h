@@ -166,7 +166,8 @@ namespace NActors {
      */
     IActor* CreateResolveActor(
         const TString& host, ui16 port, ui32 nodeId, const TString& defaultAddress,
-        const TActorId& replyTo, const TActorId& replyFrom, TMonotonic deadline);
+        const TActorId& replyTo, const TActorId& replyFrom, TMonotonic deadline,
+        TMonotonic dispatchedAt = {});
 
     inline IActor* CreateResolveActor(
         ui32 nodeId, const TTableNameserverSetup::TNodeInfo& nodeInfo,

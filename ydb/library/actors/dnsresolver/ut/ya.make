@@ -6,6 +6,7 @@ PEERDIR(
 
 SRCS(
     dnsresolver_caching_ut.cpp
+    dnsresolver_logging_ut.cpp
     dnsresolver_ondemand_ut.cpp
     dnsresolver_ut.cpp
 )

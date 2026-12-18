@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/dnsresolver/dnsresolver.h>
+#include <ydb/library/actors/dnsresolver/dnsresolver_logging.h>
 
 namespace NActors {
 
@@ -17,7 +18,7 @@ namespace NActors {
     public:
         TInterconnectResolveActor(
                 const TString& host, ui16 port, ui32 nodeId, const TString& defaultAddress,
-                const TActorId& replyTo, const TActorId& replyFrom, TMonotonic deadline)
+                const TActorId& replyTo, const TActorId& replyFrom, TMonotonic deadline, TMonotonic dispatchedAt)
             : Host(host)
             , NodeId(nodeId)
             , Port(port)
@@ -25,6 +26,7 @@ namespace NActors {
             , ReplyTo(replyTo)
             , ReplyFrom(replyFrom)
             , Deadline(deadline)
+            , DispatchedAt(dispatchedAt)
         { }
 
         TInterconnectResolveActor(
@@ -42,8 +44,14 @@ namespace NActors {
         }
 
         void Bootstrap() {
+            StartedAt = TActivationContext::Monotonic();
+            LOG_NAMESERVICE_DEBUG_S(*TlsActivationContext,
+                "Peer resolve started: " << DescribeLookup()
+                << ", dispatchDelay# " << (DispatchedAt == TMonotonic() ? TDuration::Zero() : StartedAt - DispatchedAt)
+                << ", deadline# " << Deadline);
             TMaybe<TString> errorText;
             if (auto addr = ExtractDefaultAddr(errorText)) {
+                Source = "configured_address";
                 LOG_TRACE_IC("ICR01", "Host: %s, CACHED address: %s", Host.c_str(), DefaultAddress.c_str());
                 if (NodeId) {
                     return SendLocalNodeInfoAndDie({{*addr}});
@@ -62,6 +70,7 @@ namespace NActors {
                 return;
             }
 
+            Source = "dns";
             LOG_DEBUG_IC("ICR02", "Host: %s, RESOLVING address ...", Host.c_str());
             Send(MakeDnsResolverActorId(),
                 NodeId
@@ -116,6 +125,7 @@ namespace NActors {
         }
 
         void SendAddressInfoAndDie(NAddr::IRemoteAddrPtr addr) {
+            LogResult("ok", 1);
             LOG_DEBUG_IC("ICR03", "Host: %s, RESOLVED address", Host.c_str());
             auto reply = new TEvAddressInfo;
             reply->Address = std::move(addr);
@@ -124,6 +134,7 @@ namespace NActors {
         }
 
         void SendLocalNodeInfoAndDie(std::vector<NInterconnect::TAddress> addresses) {
+            LogResult(addresses.empty() ? "no_address" : "ok", addresses.size());
             LOG_DEBUG_IC("ICR04", "Host: %s, RESOLVED address", Host.c_str());
             auto reply = std::make_unique<TEvLocalNodeInfo>();
             reply->NodeId = *NodeId;
@@ -133,6 +144,7 @@ namespace NActors {
         }
 
         void SendErrorAndDie(const TString& errorText) {
+            LogResult(errorText, 0);
             LOG_DEBUG_IC("ICR05", "Host: %s, ERROR resolving: %s", Host.c_str(), errorText.c_str());
             auto *event = new TEvResolveError;
             event->Explain = errorText;
@@ -181,6 +193,19 @@ namespace NActors {
         }
 
     private:
+        TString DescribeLookup() const {
+            return TStringBuilder() << "peerNodeId# " << NodeId.value_or(0)
+                << ", host# " << Host << ", requester# " << ReplyTo << ", resolveActor# " << SelfId();
+        }
+
+        void LogResult(const TString& outcome, size_t addressCount) {
+            LOG_NAMESERVICE_DEBUG_S(*TlsActivationContext,
+                "Peer resolve reply: " << DescribeLookup() << ", source# " << Source
+                << ", elapsed# " << (TActivationContext::Monotonic() - StartedAt)
+                << ", outcome# " << outcome << ", addressCount# " << addressCount);
+        }
+
+    private:
         const TString Host;
         const std::optional<ui32> NodeId;
         const ui16 Port;
@@ -188,13 +213,16 @@ namespace NActors {
         const TActorId ReplyTo;
         const TActorId ReplyFrom;
         const TMonotonic Deadline;
+        const TMonotonic DispatchedAt;
+        TMonotonic StartedAt;
+        const char* Source = "none";
     };
 
     IActor* CreateResolveActor(
         const TString& host, ui16 port, ui32 nodeId, const TString& defaultAddress,
-        const TActorId& replyTo, const TActorId& replyFrom, TMonotonic deadline)
+        const TActorId& replyTo, const TActorId& replyFrom, TMonotonic deadline, TMonotonic dispatchedAt)
     {
-        return new TInterconnectResolveActor(host, port, nodeId, defaultAddress, replyTo, replyFrom, deadline);
+        return new TInterconnectResolveActor(host, port, nodeId, defaultAddress, replyTo, replyFrom, deadline, dispatchedAt);
     }
 
     IActor* CreateResolveActor(

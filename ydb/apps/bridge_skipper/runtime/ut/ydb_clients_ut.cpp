@@ -79,6 +79,8 @@ struct TWireCapture {
     std::chrono::system_clock::time_point Deadline;
     bool DatabaseHeader = false;
     TString AuthTicket;
+    TString FetchConfigAuthTicket;
+    TString ListEndpointsAuthTicket;
     size_t Updates = 0;
 };
 
@@ -105,7 +107,7 @@ public:
     {
         std::lock_guard lock(Mutex);
         Capture.Config = *request;
-        CaptureContext(*context);
+        CaptureContext(*context, Capture.FetchConfigAuthTicket);
         Ydb::Config::FetchConfigResult result;
         auto* entry = result.add_config();
         entry->mutable_identity()->mutable_main();
@@ -130,7 +132,7 @@ public:
         {
             std::lock_guard lock(Mutex);
             Capture.Discovery = *request;
-            CaptureContext(*context);
+            CaptureContext(*context, Capture.ListEndpointsAuthTicket);
         }
         while (HangDiscovery && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -300,11 +302,17 @@ private:
     }
 
     void CaptureContext(const grpc::ServerContext& context) {
+        CaptureContext(context, Capture.AuthTicket);
+    }
+
+    void CaptureContext(const grpc::ServerContext& context, TString& authTicket) {
         Capture.Deadline = context.deadline();
         const auto& metadata = context.client_metadata();
         Capture.DatabaseHeader = metadata.find("x-ydb-database") != metadata.end();
         if (const auto it = metadata.find("x-ydb-auth-ticket"); it != metadata.end()) {
-            Capture.AuthTicket = TString(it->second.data(), it->second.size());
+            authTicket = TString(it->second.data(), it->second.size());
+        } else {
+            authTicket.clear();
         }
     }
 
@@ -418,7 +426,8 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT(!capture.Config.all().has_add_blob_storage_and_domains_config());
         UNIT_ASSERT_VALUES_EQUAL(capture.Config.operation_params().operation_timeout().seconds(), 1);
         UNIT_ASSERT_VALUES_EQUAL(capture.Discovery.database(), "/CustomRoot");
-        UNIT_ASSERT_VALUES_EQUAL(capture.AuthTicket, "discovery-token");
+        UNIT_ASSERT_VALUES_EQUAL_C(capture.FetchConfigAuthTicket, "discovery-token", "FetchConfig auth ticket");
+        UNIT_ASSERT_VALUES_EQUAL_C(capture.ListEndpointsAuthTicket, "discovery-token", "ListEndpoints auth ticket");
         // A newly registered pinned client can be used and is rejected after removal.
         TWireService second;
         TString learned;

@@ -28,11 +28,10 @@ def udf_bridge_path():
 
 def pytest_generate_tests(metafunc):
     project_path = yatest.common.context.project_path.replace('\\', '/')
-    if not project_path.startswith(('yql/essentials/', 'contrib/ydb/')):
+    if not project_path.startswith(('yql/essentials/', 'contrib/ydb/', 'ydb/')):
         raise pytest.UsageError(
-            'YQL_UDF_MINITEST is only supported inside yql/essentials or contrib/ydb; current project: {}'.format(
-                project_path
-            )
+            'YQL_UDF_MINITEST is only supported inside yql/essentials, contrib/ydb or ydb. '
+            'Current project: {}'.format(project_path)
         )
 
     params = []

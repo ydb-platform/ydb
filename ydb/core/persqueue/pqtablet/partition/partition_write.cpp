@@ -700,7 +700,7 @@ void TPartition::HandleOnWrite(TEvPQ::TEvWrite::TPtr& ev, const TActorContext& c
     const bool replicationDisabled = replicatedPartition
         && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled();
 
-    if (mirrorer && replicationDisabled) {
+    if ((ev->Get()->FromMirrorer || mirrorer) && replicationDisabled) {
         DestroyMirrorer();
 
         ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::ERROR,

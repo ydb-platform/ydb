@@ -24,6 +24,9 @@
 #include <ydb/library/testlib/helpers.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/deque.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
@@ -155,6 +158,176 @@ private:
 using TCommitWritesRecorder = TProposalRecorder<false>;
 using TCreateCdcStreamRequestGate = TProposalRecorder<true>;
 using TDropCdcStreamRequestGate = TProposalRecorder<false, true>;
+
+class TAttachAllocationGate: public TActorBootstrapped<TAttachAllocationGate> {
+    static constexpr ui64 Ready = 6;
+    static constexpr ui64 Blocked = 7;
+    static constexpr ui64 Release = 8;
+
+    void Handle(TEvTxUserProxy::TEvAllocateTxId::TPtr& ev) {
+        if (++Allocations[ev->Sender] == 2) {
+            UNIT_ASSERT(!PendingRequest);
+            PendingRequest = std::move(ev);
+            Send(Notify, new TEvents::TEvWakeup(Blocked));
+        } else {
+            Send(ev->Forward(TxProxy));
+        }
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Tag, Release);
+        UNIT_ASSERT(PendingRequest);
+        Send(PendingRequest->Forward(TxProxy));
+    }
+
+public:
+    TAttachAllocationGate(const TActorId& txProxy, const TActorId& notify)
+        : TxProxy(txProxy)
+        , Notify(notify)
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        Send(Notify, new TEvents::TEvWakeup(Ready));
+    }
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxUserProxy::TEvAllocateTxId, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            Send(ev->Forward(TxProxy));
+        }
+    }
+
+    static ui64 ReadyTag() { return Ready; }
+    static ui64 BlockedTag() { return Blocked; }
+    static ui64 ReleaseTag() { return Release; }
+
+private:
+    const TActorId TxProxy;
+    const TActorId Notify;
+    THashMap<TActorId, ui32> Allocations;
+    TEvTxUserProxy::TEvAllocateTxId::TPtr PendingRequest;
+};
+
+class TAttachmentResultGate: public TDecorator {
+    const bool HoldOnce;
+
+public:
+    TAttachmentResultGate(THolder<IActor> actor, TActorId notify, bool holdOnce = false)
+        : TDecorator(std::move(actor))
+        , HoldOnce(holdOnce)
+        , Notify(notify)
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvCreateDstResult::EventType) {
+            const auto* result = ev->Get<TEvPrivate::TEvCreateDstResult>();
+            if (!result->IsSuccess() || Released.contains(result->TargetId)) {
+                return true;
+            }
+
+            auto reply = MakeHolder<TEvPrivate::TEvCreateDstResult>(
+                result->ReplicationId,
+                result->TargetId,
+                result->DstPathId,
+                result->WaitingImport);
+            ctx.Send(new IEventHandle(Notify, ev->Sender, reply.Release()));
+            if (HoldOnce) {
+                Released.insert(result->TargetId);
+            }
+            Pending[result->TargetId] = std::move(ev);
+            return false;
+        }
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+            const auto it = Pending.find(ev->Get<TEvents::TEvWakeup>()->Tag);
+            UNIT_ASSERT(it != Pending.end());
+            Released.insert(it->first);
+            ctx.Send(it->second.Release());
+            Pending.erase(it);
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const TActorId Notify;
+    THashMap<ui64, TAutoPtr<IEventHandle>> Pending;
+    THashSet<ui64> Released;
+};
+
+class TDstCreatorResultGate: public TDecorator {
+public:
+    static constexpr ui64 ReleasePrepare = 30;
+    static constexpr ui64 ReleaseResult = 31;
+
+    TDstCreatorResultGate(THolder<IActor> actor, TActorId notify)
+        : TDecorator(std::move(actor))
+        , Notify(notify)
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvPrepareAttachDst::EventType
+            && !Released.contains(ev->Sender))
+        {
+            const auto* prepare = ev->Get<TEvPrivate::TEvPrepareAttachDst>();
+            ctx.Send(new IEventHandle(
+                Notify,
+                ev->Sender,
+                new TEvPrivate::TEvPrepareAttachDst(
+                    prepare->ReplicationId,
+                    prepare->TargetId,
+                    prepare->DstPathId)));
+            Creator = ev->Sender;
+            Preparations.push_back(std::move(ev));
+            return false;
+        }
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvCreateDstResult::EventType
+            && ev->Sender == Creator
+            && HoldResult
+            && ev->Get<TEvPrivate::TEvCreateDstResult>()->IsSuccess())
+        {
+            const auto* result = ev->Get<TEvPrivate::TEvCreateDstResult>();
+            ctx.Send(new IEventHandle(
+                Notify,
+                ev->Sender,
+                new TEvPrivate::TEvCreateDstResult(
+                    result->ReplicationId,
+                    result->TargetId,
+                    result->DstPathId,
+                    result->WaitingImport)));
+            Result = std::move(ev);
+            return false;
+        }
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+            switch (ev->Get<TEvents::TEvWakeup>()->Tag) {
+            case ReleasePrepare: {
+                UNIT_ASSERT(!Preparations.empty());
+                auto prepare = std::move(Preparations.front());
+                Preparations.pop_front();
+                Released.insert(prepare->Sender);
+                ctx.Send(prepare.Release());
+                return false;
+            }
+            case ReleaseResult:
+                UNIT_ASSERT(Result);
+                HoldResult = false;
+                ctx.Send(Result.Release());
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    const TActorId Notify;
+    TActorId Creator;
+    THashSet<TActorId> Released;
+    TDeque<TAutoPtr<IEventHandle>> Preparations;
+    TAutoPtr<IEventHandle> Result;
+    bool HoldResult = true;
+};
 
 class TDstAlterResultGate: public TDecorator {
 public:
@@ -2885,7 +3058,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
                     controller,
                     obsolete->Sender,
                     success
-                        ? new TEvPrivate::TEvCreateDstResult(1, targetId, pending.DstPathId)
+                        ? new TEvPrivate::TEvCreateDstResult(1, targetId, pending.DstPathId, false)
                         : new TEvPrivate::TEvCreateDstResult(
                             1,
                             targetId,
@@ -3255,67 +3428,63 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         AlterDuringAttachmentRevalidation(EAttachmentAlter::Credentials);
     }
 
-    void CredentialsDuringPausedStreamSetup() {
+    void RefreshSourceDuringAttachment(bool retry) {
         TTestEnv env;
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().ReplicationConfig.SetInitialScan(false);
-        runtime.GetAppData().ReplicationConfig.MutableSchemeOperationLimits()->SetInflightCreateStreamLimit(1);
+        CreateSourceTable(env, "table1");
         CreateSourceTable(env, "replica1");
-        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
-        const auto createGate = runtime.Register(new TCreateCdcStreamRequestGate(txProxy, env.GetSender()));
-        runtime.RegisterService(MakeTxProxyID(), createGate);
-        const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
-        Y_DEFER {
-            runtime.RegisterService(MakeTxProxyID(), txProxy);
-            runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
-        };
-        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        const auto info = StartReplication(env);
-        auto createStream = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
-        runtime.RegisterService(MakeTxProxyID(), txProxy);
-
-        auto request = MakeAlterReplicationRequest(info, 112);
-        request->Record.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("");
-        const auto result = env.Send<TEvController::TEvAlterReplicationResult>(
-            info.ControllerId,
-            std::move(request));
-        UNIT_ASSERT_VALUES_EQUAL(
-            result->Get()->Record.GetStatus(),
-            NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
-        const auto description = DescribeReplication(env, info);
-        UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.TargetsSize(), 1);
-        const TWorkerId worker(1, description->Get()->Record.GetTargets(0).GetId(), 0);
-        UNIT_ASSERT_C(
-            WaitFor([&] {
-                return (ReadPersistedStreamState(env.GetRuntime(), info.ControllerId, worker) == ui32(TReplication::EStreamState::Ready));
-            }),
-            "Credential update stranded initial PAUSED source setup");
-        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasPaused());
-        AssertDestinationWritable(env);
-
-        {
-            // The old source request can still reach SchemeShard after the
-            // refreshed actor has completed. It must not undo that completion.
-            runtime.Send(createStream->Forward(txProxy));
+        const auto oldProxy = runtime.AllocateEdgeActor();
+        const auto newProxy = runtime.AllocateEdgeActor();
+        const auto dstPathId = env.GetPathId("/Root/replica1");
+        const auto creator = runtime.Register(CreateDstCreator(
+            env.GetSender(),
+            dstPathId.OwnerId,
+            oldProxy,
+            "/Root",
+            env.GetPathId("/Root"),
+            1,
+            1,
+            TReplication::ETargetKind::Table,
+            "/Root/table1",
+            "/Root/replica1",
+            EReplicationMode::ReadOnly,
+            EConsistencyLevel::Row,
+            false /* initialScan */,
+            TReplication::EState::Ready,
+            false /* switchover */,
+            dstPathId));
+        const auto oldRequest = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(oldProxy);
+        if (retry) {
+            runtime.Send(new IEventHandle(
+                creator,
+                oldProxy,
+                new TEvYdbProxy::TEvDescribeTableResponse(
+                    NYdb::TStatus(NYdb::EStatus::OVERLOADED, {}),
+                    Ydb::Table::DescribeTableResult{},
+                    NYdb::NTable::TDescribeTableSettings()),
+                0,
+                oldRequest->Cookie));
         }
 
-        auto resume = MakeAlterReplicationRequest(info, 113);
-        resume->Record.MutableSwitchState()->MutableStandBy();
-        const auto resumed = env.Send<TEvController::TEvAlterReplicationResult>(
-            info.ControllerId,
-            std::move(resume));
-        UNIT_ASSERT_VALUES_EQUAL(
-            resumed->Get()->Record.GetStatus(),
-            NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
-        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(run->Get()->Record.GetWorker()), worker);
-        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
-        AssertDestinationMode(
-            env,
-            "/Root/replica1",
-            NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        env.SendAsync(creator, new TEvPrivate::TEvUpdateYdbProxy(newProxy));
+        auto newRequest = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(newProxy);
+        UNIT_ASSERT_VALUES_UNEQUAL(newRequest->Cookie, oldRequest->Cookie);
+        // Old retries and terminal failures must not affect the new validation.
+        env.SendAsync(creator, new TEvents::TEvWakeup(oldRequest->Cookie));
+        runtime.Send(new IEventHandle(
+            creator,
+            oldProxy,
+            new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {}),
+                Ydb::Table::DescribeTableResult{},
+                NYdb::NTable::TDescribeTableSettings()),
+            0,
+            oldRequest->Cookie));
+        runtime.Send(newRequest->Forward(env.GetYdbProxy()));
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, dstPathId);
     }
-
 
     Y_UNIT_TEST(RefreshAttachmentSourceWithDelayedResponse) {
         RefreshSourceDuringAttachment(false);
@@ -3448,7 +3617,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         SendAttachmentResult(
             env,
             pending,
-            new TEvPrivate::TEvCreateDstResult(1, targetId, dstPathId));
+            new TEvPrivate::TEvCreateDstResult(1, targetId, dstPathId, false));
         AssertEventuallyDone(env, info);
         AssertDestinationWritable(env);
     }
@@ -3637,7 +3806,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         SendAttachmentResult(
             env,
             pending,
-            new TEvPrivate::TEvCreateDstResult(1, pending.TargetId, pending.DstPathId));
+            new TEvPrivate::TEvCreateDstResult(1, pending.TargetId, pending.DstPathId, false));
 
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvController::TEvDropReplicationResult>(env.GetSender());
         UNIT_ASSERT(result->Get()->Record.GetStatus()
@@ -3691,7 +3860,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             SendAttachmentResult(
                 env,
                 pending,
-                new TEvPrivate::TEvCreateDstResult(1, pending.TargetId, pending.DstPathId));
+                new TEvPrivate::TEvCreateDstResult(1, pending.TargetId, pending.DstPathId, false));
             DescribeReplication(env, info);
         }
         const bool pendingBase = baseState != TReplication::EDstState::Ready;
@@ -3713,7 +3882,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             SendAttachmentResult(
                 env,
                 pending,
-                new TEvPrivate::TEvCreateDstResult(1, pending.TargetId, pending.DstPathId));
+                new TEvPrivate::TEvCreateDstResult(1, pending.TargetId, pending.DstPathId, false));
         }
         env.SendAsync(
             info.ControllerId,

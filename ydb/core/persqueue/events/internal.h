@@ -353,6 +353,8 @@ struct TEvPQ {
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
         TActorId MirrorerActor;
+        // Set when the write comes from the mirrorer but the actor id is not known yet.
+        bool FromMirrorer = false;
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {

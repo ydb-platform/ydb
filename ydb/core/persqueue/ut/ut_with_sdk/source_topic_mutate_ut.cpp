@@ -231,9 +231,17 @@ Y_UNIT_TEST_SUITE(TSourceTopicMutateRestricted) {
         TSourceTopicMutateEnv env;
         auto writer = env.Client.CreateWriteSession(env.WriteSettings());
         writer->Write(WaitReady(writer), "before-restriction", 1);
-        auto flushed = writer->Flush();
-        UNIT_ASSERT(flushed.Wait(TDuration::Seconds(30)));
-        UNIT_ASSERT(flushed.GetValue());
+        bool acked = false;
+        while (!acked) {
+            auto event = WaitWriteEvent(writer);
+            if (auto* acks = std::get_if<TWriteSessionEvent::TAcksEvent>(&event)) {
+                for (const auto& ack : acks->Acks) {
+                    UNIT_ASSERT_VALUES_EQUAL(ack.SeqNo, 1);
+                    UNIT_ASSERT_VALUES_EQUAL(ack.State, TWriteSessionEvent::TWriteAck::EES_WRITTEN);
+                }
+                acked = true;
+            }
+        }
         env.AssertOffsets(0, 1);
 
         auto token = WaitReady(writer);

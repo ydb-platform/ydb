@@ -1,3 +1,4 @@
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/ydb_convert/table_description.h>
@@ -53,6 +54,105 @@ NKikimrSchemeOp::TIndexCreationConfig MakeCreationConfig(EDescription kind) {
 }
 
 Y_UNIT_TEST_SUITE(IndexBuildInfoTest) {
+    Y_UNIT_TEST(GeneratedMetadataInGetAndList) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 100);
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        auto* ss = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, TTestTxConfig::SchemeShard)));
+        UNIT_ASSERT(ss);
+        auto info = std::make_shared<TIndexBuildInfo>();
+        info->Id = TIndexBuildId(101);
+        info->BuildKind = TIndexBuildInfo::EBuildKind::BuildColumns;
+        info->TablePathId = TPathId(TTestTxConfig::SchemeShard, table.GetPathDescription().GetSelf().GetPathId());
+        info->DomainPathId = ss->RootPathId();
+        info->TargetName = "Table";
+        info->State = TIndexBuildInfo::EState::Filling;
+        Ydb::TypedValue output;
+        output.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        info->BuildColumns.emplace_back("generated", output, true, "default");
+        auto& column = info->BuildColumns.front();
+        column.ColumnId = 7;
+        column.GeneratedProgram = "private execution program";
+        column.DefaultFromExpression.ConstructInPlace();
+        auto& expression = *column.DefaultFromExpression;
+        expression.SetExprText("key + 1");
+        expression.SetExprTextVersion(1);
+        expression.AddDependencyColumnNames("key");
+        expression.AddDependencyColumnNames("other");
+        expression.SetStored(true);
+        expression.SetWritable(false);
+        runtime.RunCall([&] { ss->AddIndexBuild(info); return true; });
+        for (auto state : {TIndexBuildInfo::EState::Filling, TIndexBuildInfo::EState::Done,
+                           TIndexBuildInfo::EState::Cancelled, TIndexBuildInfo::EState::Rejected}) {
+            runtime.RunCall([&] { info->State = state; return true; });
+            const auto get = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", 101);
+            const auto list = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+            UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1);
+            for (const auto* build : {&get.GetIndexBuild(), &list.GetEntries(0)}) {
+                const auto& operation = build->GetSettings().column_build_operation();
+                UNIT_ASSERT_VALUES_EQUAL(operation.column_size(), 1);
+                const auto& actual = operation.column(0);
+                UNIT_ASSERT_C(actual.has_default_from_expression(), actual.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().SerializeAsString(), expression.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetExprText(), "key + 1");
+                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetExprTextVersion(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().DependencyColumnNamesSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetDependencyColumnNames(0), "key");
+                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetDependencyColumnNames(1), "other");
+                UNIT_ASSERT(actual.default_from_expression().GetStored());
+                UNIT_ASSERT(actual.default_from_expression().HasWritable());
+                UNIT_ASSERT(!actual.default_from_expression().GetWritable());
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetColumnName(), "generated");
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetColumnId(), 7);
+                UNIT_ASSERT(actual.GetNotNull());
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetFamily(), "default");
+                UNIT_ASSERT_VALUES_EQUAL(int(actual.default_from_literal().type().type_id()), int(Ydb::Type::UINT32));
+                UNIT_ASSERT(!actual.default_from_literal().has_value());
+                UNIT_ASSERT(!actual.HasGeneratedProgram());
+                UNIT_ASSERT_VALUES_EQUAL(operation.GetBuildIndexId(), 101);
+                UNIT_ASSERT_VALUES_EQUAL(operation.GetTable(), "Table");
+            }
+        }
+        runtime.RunCall([&] { column.ColumnId = 0; return true; });
+        const auto unassigned = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", 101);
+        UNIT_ASSERT(!unassigned.GetIndexBuild().GetSettings().column_build_operation().column(0).HasColumnId());
+        const auto checkLegacy = [&] {
+            const auto get = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", 101);
+            const auto list = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+            NKikimrIndexBuilder::TColumnBuildSettings expected;
+            auto* legacy = expected.add_column();
+            legacy->SetColumnName(column.ColumnName);
+            *legacy->mutable_default_from_literal() = column.DefaultFromLiteral;
+            if (column.IsFromSequence()) {
+                legacy->set_default_from_sequence(column.DefaultFromSequence);
+                legacy->set_bit_reverse_sequence_value(column.BitReverseSequenceValue);
+            }
+            for (const auto* build : {&get.GetIndexBuild(), &list.GetEntries(0)}) {
+                UNIT_ASSERT_VALUES_EQUAL(build->GetSettings().column_build_operation().SerializeAsString(),
+                    expected.SerializeAsString());
+            }
+        };
+        runtime.RunCall([&] {
+            column.DefaultFromExpression.Clear();
+            column.DefaultFromLiteral.mutable_value()->set_uint32_value(42);
+            return true;
+        });
+        checkLegacy();
+        runtime.RunCall([&] {
+            column.DefaultFromLiteral.clear_value();
+            column.DefaultFromSequence = "table_local_sequence";
+            column.BitReverseSequenceValue = true;
+            return true;
+        });
+        checkLegacy();
+    }
+
     Y_UNIT_TEST(VectorSettingsLookupRejectsMismatchedDescriptions) {
         for (auto type : {NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree,
                           NKikimrSchemeOp::EIndexTypeGlobalHnsw,

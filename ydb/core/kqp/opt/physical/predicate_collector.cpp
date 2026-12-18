@@ -107,7 +107,8 @@ bool IsRowDependent(const TExprBase& expr, const TExprNode* lambdaArg, const TPu
 // is a single value for the whole scan. The column shard evaluates it to a scalar; a scalar as the filter itself
 // (YDBBUGS-1424) or as an operand of `And`/`Or` (the short-circuit processors of the column shard materialize their
 // result in the row space of the scalar, i.e. a single row; YDBBUGS-1427 and the nested CASE over a parameter) breaks
-// the row space of the filter program. Such a predicate stays in the remaining lambda where YQL computes it.
+// the row space of the filter program. Such a predicate must not be pushed as a separate filter or native operand.
+// It can still be evaluated inside a row-dependent `KqpOlapApply` lambda, which produces one result per input row.
 // Operands of the ordinary kernels (e.g. the condition of `If`, `Not`) are fine: the kernel broadcasts the scalar.
 void RejectRowIndependentPredicate(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
                                    const TPushdownOptions& options) {
@@ -475,13 +476,15 @@ void CollectChildrenPredicates(const TExprNode& opNode, TOLAPPredicateNode& pred
             child.CanBePushedApply = IsSupportedDataType(maybeCtor.Cast(), true);
         } else {
             CollectPredicatesImpl(TExprBase(child.ExprNode), child, lambdaArg, inputType, options);
-            if (isShortCircuitOp) {
-                RejectRowIndependentPredicate(TExprBase(child.ExprNode), child, lambdaArg, options);
-            }
+        }
+        // Check support for the whole lambda before rejecting scalar children as standalone filters.
+        // Scalar operands are safe inside `KqpOlapApply`, but not in the native short-circuit processors.
+        predicateTree.CanBePushedApply &= child.CanBePushedApply;
+        if (isShortCircuitOp && !TCoDataCtor::Match(child.ExprNode.Get())) {
+            RejectRowIndependentPredicate(TExprBase(child.ExprNode), child, lambdaArg, options);
         }
         predicateTree.Children.emplace_back(child);
         predicateTree.CanBePushed &= child.CanBePushed;
-        predicateTree.CanBePushedApply &= child.CanBePushedApply;
     }
 }
 

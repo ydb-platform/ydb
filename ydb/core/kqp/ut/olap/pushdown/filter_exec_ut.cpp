@@ -22,7 +22,7 @@ void CheckPushedFilterColumns(const TString& ast, const TVector<TString>& column
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpOlapFilter) {
-    Y_UNIT_TEST_TWIN(StructComparisonWithScalarFields, NewRbo) {
+    Y_UNIT_TEST_QUAD(StructComparisonWithScalarFields, NewRbo, UnpushableField) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
@@ -34,7 +34,7 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
             CREATE TABLE `/Root/t` (
                 id Uint64 NOT NULL,
                 metric Int64 NOT NULL,
-                other Int64 NOT NULL,
+                other Int64,
                 PRIMARY KEY (id)
             )
             PARTITION BY HASH(id)
@@ -52,15 +52,18 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
 
         for (const bool withPushableConjunct : {false, true}) {
             // In the legacy optimizer, the retry's peephole expands this single struct comparison
-            // into three conjuncts. Both parameter comparisons must remain outside the column shard.
+            // into three conjuncts, which can be pushed together as one OlapApply. The new optimizer
+            // extracts the native row comparison first and must keep the scalar conjuncts outside the shard.
+            // An unsupported field leaves multiple conjuncts after the retry, so retain the original comparison.
             const TString query = TStringBuilder() << R"(
                 PRAGMA Kikimr.OptEnableOlapPushdown = "true";
                 DECLARE $p AS Uint64;
                 DECLARE $q AS Uint64;
                 SELECT id, metric FROM `/Root/t`
-                WHERE AsStruct(metric AS a, $p AS b, $q AS c)
-                    = AsStruct(10l AS a, 7u AS b, 9u AS c)
-            )" << (withPushableConjunct ? " AND other > 0" : "") << " ORDER BY id;";
+                WHERE AsStruct(metric AS a, $p AS b, $q AS c
+            )" << (UnpushableField ? ", (other + 1) IS NOT NULL AS d" : "")
+                << ") = AsStruct(10l AS a, 7u AS b, 9u AS c" << (UnpushableField ? ", true AS d" : "") << ")"
+                << (withPushableConjunct ? " AND other > 0" : "") << " ORDER BY id;";
 
             for (const auto& [p, q] : TVector<std::pair<ui64, ui64>>{{7, 9}, {8, 9}, {7, 10}}) {
                 const auto params = NYdb::TParamsBuilder()
@@ -74,7 +77,7 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                     UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
                     const TString ast(*explained.GetStats()->GetAst());
                     TVector<TString> pushedColumns;
-                    if (NewRbo) {
+                    if (NewRbo || !UnpushableField) {
                         pushedColumns.push_back("metric");
                     }
                     if (withPushableConjunct) {
@@ -82,7 +85,8 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                     }
                     CheckPushedFilterColumns(ast, pushedColumns);
                     const TOlapPhysicalPlan physical(ast);
-                    UNIT_ASSERT_C(!physical.FindInProcess("Parameter"), ast);
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("Parameter")), !NewRbo && !UnpushableField, ast);
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("KqpOlapApply")), !NewRbo && !UnpushableField, ast);
                 }
 
                 auto executed = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).GetValueSync();
@@ -90,6 +94,79 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                 const TString expected = p != 7 || q != 9 ? "[]"
                     : withPushableConjunct ? "[[1u;10];[4u;10]]" : "[[1u;10];[3u;10];[4u;10]]";
                 CompareYson(expected, FormatResultSetYson(executed.GetResultSet(0)));
+            }
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(ScalarPredicateInOlapApply, NewRbo, TrivialReader) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.SetColumnShardReaderClassName(TrivialReader ? "TRIVIAL" : "SIMPLE");
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapScalarApply(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto result = client.ExecuteQuery(R"(
+            CREATE TABLE `/Root/t` (
+                id Uint64 NOT NULL,
+                payload String NOT NULL,
+                PRIMARY KEY (id)
+            )
+            PARTITION BY HASH(id)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        result = client.ExecuteQuery(R"(
+            UPSERT INTO `/Root/t` (id, payload) VALUES
+                (1ul, ""), (2ul, "x"), (3ul, "abc"), (4ul, "abcd");
+        )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        struct TTestCase {
+            TString Predicate;
+            TString ExpectedFalse;
+            TString ExpectedTrue;
+            bool WholeApply;
+        };
+        const TVector<TTestCase> cases = {
+            {"$mode = 1u OR LENGTH(payload) > 3u", "[[4u]]", "[[1u];[2u];[3u];[4u]]", true},
+            {"($mode = 1u AND LENGTH(payload) > 3u) OR payload = 'x'", "[[2u]]", "[[2u];[4u]]", true},
+            // The scalar subtree is supported inside the enclosing lambda, even though it cannot be a filter.
+            {"($mode = 1u AND $other = 2u) OR LENGTH(payload) > 3u", "[[4u]]", "[[1u];[2u];[3u];[4u]]", true},
+            // Partial pushdown must still leave the standalone scalar conjunct outside the column shard.
+            {"$mode = 1u AND LENGTH(payload) > 3u", "[]", "[[4u]]", false},
+        };
+        for (const auto& test : cases) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA Kikimr.OptEnableOlapPushdown = "true";
+                DECLARE $mode AS Uint32;
+                DECLARE $other AS Uint32;
+                SELECT id FROM `/Root/t` WHERE
+            )" << test.Predicate << " ORDER BY id;";
+            for (const ui32 mode : {0u, 1u}) {
+                const auto params = NYdb::TParamsBuilder()
+                    .AddParam("$mode").Uint32(mode).Build()
+                    .AddParam("$other").Uint32(2).Build()
+                    .Build();
+                auto explained = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params,
+                    NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
+                UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+                UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
+                const TString ast(*explained.GetStats()->GetAst());
+                CheckPushedFilterColumns(ast, {"payload"});
+                const TOlapPhysicalPlan physical(ast);
+                const auto applies = NYql::FindNodes(physical.GetRead().Process().Ptr(), [](const NYql::TExprNode::TPtr& node) {
+                    return node->IsCallable("KqpOlapApply");
+                });
+                UNIT_ASSERT_VALUES_EQUAL_C(applies.size(), 1, ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("Parameter")), test.WholeApply, ast);
+                UNIT_ASSERT_C(!physical.FindInProcess("KqpOlapOr"), ast);
+                UNIT_ASSERT_C(!physical.FindInProcess("KqpOlapAnd"), ast);
+
+                auto executed = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).GetValueSync();
+                UNIT_ASSERT_C(executed.IsSuccess(), test.Predicate << ": " << executed.GetIssues().ToString());
+                CompareYson(mode ? test.ExpectedTrue : test.ExpectedFalse, FormatResultSetYson(executed.GetResultSet(0)));
             }
         }
     }
@@ -291,10 +368,11 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
     // Nested WHENs yield `If(Or($p = "One", $p = "Two"), ...)`: `Or` over scalars is a short-circuit processor on the
     // shard which materializes a single-row result and used to crash the shard with "ArraysOriginal.back()->
     // GetRecordsCount() == arr->GetRecordsCount()" (collection.h) once the `If` kernel got the real columns.
-    // Such a predicate is not pushed down anymore; both forms must return the same rows as without the pushdown.
+    // The nested form must use a single OlapApply instead; both forms must return the same rows as without pushdown.
     Y_UNIT_TEST_TWIN(ConstantPredicateInIfCondition, TrivialReader) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         settings.SetColumnShardReaderClassName(TrivialReader ? "TRIVIAL" : "SIMPLE");
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapScalarApply(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
@@ -340,12 +418,26 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                 };
             )",
         };
-        for (const auto& filter : filters) {
+        for (size_t i = 0; i < filters.size(); ++i) {
+            const auto& filter = filters[i];
             for (const TString& param : { "One", "Two", "Zero" }) {
                 Cerr << "SQL filter: " << filter << " param: " << param << Endl;
                 const TString query = TStringBuilder() << "DECLARE $str_param AS String;\n" << filter
                     << "SELECT c0, c1, c2 FROM `/Root/t0` WHERE $filter(c2) ORDER BY c1, c0;";
                 const auto params = NYdb::TParamsBuilder().AddParam("$str_param").String(param).Build().Build();
+                if (param == "One") {
+                    auto explained = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params,
+                        NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
+                    UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+                    UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
+                    const TString ast(*explained.GetStats()->GetAst());
+                    const TOlapPhysicalPlan physical(ast);
+                    UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+                    UNIT_ASSERT_C(!physical.FindInProcess("KqpOlapOr"), ast);
+                    if (i > 0) {
+                        UNIT_ASSERT_C(physical.FindInProcess("KqpOlapApply"), ast);
+                    }
+                }
                 auto plain = client.ExecuteQuery("PRAGMA Kikimr.OptEnableOlapPushdown = 'false';\n" + query,
                     NYdb::NQuery::TTxControl::BeginTx().CommitTx(), params).GetValueSync();
                 UNIT_ASSERT_C(plain.IsSuccess(), plain.GetIssues().ToString());

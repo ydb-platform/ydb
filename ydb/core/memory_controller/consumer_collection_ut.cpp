@@ -78,6 +78,20 @@ Y_UNIT_TEST(ReRegisterHandsOutFreshObject) {
     AssertReport(collection.GetReport().GetTotal(), 500, 500, 0);
 }
 
+Y_UNIT_TEST(DesiredBelongsToTheRegistration) {
+    TConsumerCollection collection;
+    collection.Register(Registrant(1));
+    collection.Register(Registrant(2));
+    UNIT_ASSERT(collection.SetDesired(Registrant(1), 40, 1));
+    auto report = collection.GetReport();
+    report.Entries.front().PlannedLimit = 17;
+    const auto shares = AsMap(report.PlanLimits(100));
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(1)), 17);
+    UNIT_ASSERT_VALUES_EQUAL(shares.at(Registrant(2)), 100);
+    collection.Register(Registrant(1));
+    UNIT_ASSERT(!collection.GetReport().Entries.front().Desired);
+}
+
 Y_UNIT_TEST(ClampsEachEntry) {
     TConsumerCollection collection;
 

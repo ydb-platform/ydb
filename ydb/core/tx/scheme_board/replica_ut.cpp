@@ -567,7 +567,6 @@ void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {
     Context->UnsubscribeReplica(replica, secondReader, missing);
     Context->UnsubscribeReplica(replica, thirdReader, missing);
 
-    // The root cannot confirm absence on behalf of the tenant.
     const TPathId tenantId(tenant, 124);
     Context->SubscribeReplica(replica, reader, tenantId, false, root);
     const auto byId = Context->GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, timeout);
@@ -627,7 +626,6 @@ void TReplicaTest::DataCenterFailoverWaitsForTenantRootByName() {
     UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(rootPublisher, timeout));
     read(path, globalId, 1);
 
-    // The global description remains available by id after the tenant SchemeShard is allocated.
     stub.MutablePathDescription()->MutableSelf()->SetPathVersion(2);
     stub.MutablePathDescription()->MutableDomainDescription()->MutableProcessingParams()->SetSchemeShard(tenantId.OwnerId);
     Context->Send(replica, rootPublisher, GenerateUpdate(stub, globalId.OwnerId, 1));
@@ -736,7 +734,6 @@ void TReplicaTest::AckNotificationsUponPathRecreation() {
         UNIT_ASSERT_VALUES_EQUAL(3, ev->Get()->GetRecord().GetVersion());
     }
 
-    // The sync waits for the missing acknowledgement of version 3.
     Context->Send(Replica, subscriber, new NInternalEvents::TEvSyncVersionRequest("path"), 0, 7);
     // recreate path with version 1
     Context->Send(Replica, populator, GenerateUpdate(GenerateDescribe("path", TPathId(1, 2), 1)));

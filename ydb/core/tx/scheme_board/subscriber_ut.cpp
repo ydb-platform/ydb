@@ -800,7 +800,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             UNIT_ASSERT(lost && !lost->Get()->Strong);
 
             if (!exists) {
-                joinStaleReplicas(true); // Re-resolving the same group must retain the tombstone.
+                joinStaleReplicas(true);
             }
             ExpectSync(runtime, subscriber, edge, 3, true);
 
@@ -909,7 +909,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             runtime.Send(replicas[i], edge, new NInternalEvents::TEvCommitRequest(1, 1));
             UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
         }
-        confirmAbsence(replacements); // the replacements have no tombstone
+        confirmAbsence(replacements);
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
         ExpectSync(runtime, subscriber, edge, 2, true);
         confirmAbsence(2);

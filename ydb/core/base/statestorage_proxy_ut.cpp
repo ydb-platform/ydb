@@ -520,6 +520,36 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         }
     }
 
+    Y_UNIT_TEST(LateReplyFromAnotherDataCenterConfigurationDoesNotCompleteLookupTwice) {
+        for (ui64 guid : {0u, 3u}) {
+            TLookupFixture f(TLookupFixture::TOptions::SigAsync, 1, {}, false, 0, 2, TLookupFixture::ERequest::Lookup, 6, 5);
+            for (ui32 i = 0; i < 5; ++i) {
+                f.Reply(i, MakeHolder<TEvStateStorage::TEvReplicaInfo>(TLookupFixture::TabletId, NKikimrProto::ERROR, 0, 2));
+            }
+            f.ExpectReply(NKikimrProto::NODATA);
+            f.Reply(5, MakeHolder<TEvStateStorage::TEvReplicaInfo>(TLookupFixture::TabletId, NKikimrProto::ERROR, 0, guid));
+            f.ExpectReply(NKikimrProto::NODATA);
+            UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 5);
+        }
+    }
+
+    Y_UNIT_TEST(OnlyMatchingDataCenterRepliesCountTowardsLookupQuorum) {
+        for (ui64 guid : {0u, 3u}) {
+            TLookupFixture f(TLookupFixture::TOptions::SigNone, 1, {}, false, 0, 2, TLookupFixture::ERequest::Lookup, 6, 5);
+            f.Reply(0, MakeHolder<TEvStateStorage::TEvReplicaInfo>(TLookupFixture::TabletId, NKikimrProto::ERROR, 0, guid));
+            if (guid == 3) {
+                f.ExpectReply(NKikimrProto::ERROR);
+                continue;
+            }
+            for (ui32 i = 1; i < 6; ++i) {
+                f.ExpectPending();
+                f.Reply(i, MakeHolder<TEvStateStorage::TEvReplicaInfo>(TLookupFixture::TabletId, NKikimrProto::ERROR, 0, 2));
+            }
+            f.ExpectReply(NKikimrProto::NODATA);
+            UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 5);
+        }
+    }
+
     Y_UNIT_TEST(SingleDataCenterLeaderRecoveryWithOneMissingReplica) {
         for (ui32 known : {0u, 1u}) {
             auto f = TLookupFixture::ForLayout(3, 2);
@@ -1240,6 +1270,22 @@ public:
         });
     }
 
+    void CheckDeleteWithLaggingReplicas(ui32 lagging) {
+        AddGroup(0, 6, 6);
+        auto previous = BuildStateStorageInfo(Config);
+        Config.SetClusterStateGuid(2);
+        auto current = BuildStateStorageInfo(Config);
+        current->RingGroups.front().MinQuorum = 5;
+        ui32 index = 0;
+        for (const TActorId& replica : current->SelectAllReplicas()) {
+            TActorId actor = Runtime.Register(CreateStateStorageReplica(index < lagging ? previous : current, index), index);
+            Runtime.RegisterService(replica, actor, index);
+            ++index;
+        }
+        TActorId proxy = Runtime.Register(CreateStateStorageProxy(current, nullptr, nullptr));
+        Delete(proxy, Runtime.AllocateEdgeActor(), lagging == 1 ? NKikimrProto::OK : NKikimrProto::ERROR);
+    }
+
     void CheckStaleDataCenterRequests() {
         AddGroup(0, 1, 1);
         Config.SetClusterStateGuid(3);
@@ -1380,6 +1426,13 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyDelete) {
     Y_UNIT_TEST(StaleDataCenterRequestsCannotChangeLeaderOrDeleteTablet) {
         TDeleteFixture f(1);
         f.CheckStaleDataCenterRequests();
+    }
+
+    Y_UNIT_TEST(DeleteCountsOnlyReplicasWithMatchingDataCenterConfiguration) {
+        for (ui32 lagging : {1u, 2u}) {
+            TDeleteFixture f(6);
+            f.CheckDeleteWithLaggingReplicas(lagging);
+        }
     }
 
     Y_UNIT_TEST(RaisedQuorumRequiresFiveVotesForDelete) {

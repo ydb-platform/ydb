@@ -553,7 +553,6 @@ private:
         if (!Info || !Info->SchemeBoardReplicaGroup) {
             return true;
         }
-        // Only the owning SchemeShard can confirm absence.
         if (type == SUBSCRIPTION_BY_PATH && desc && desc->IsAllocatedTenantStub()) {
             return false; // The tenant SchemeShard owns the root by name.
         }
@@ -851,7 +850,6 @@ private:
         const auto& path = check.Key.first;
         const ui64 owner = check.Owners.back();
         auto* desc = std::visit([&](const auto& key) { return Descriptions.FindPtr(key); }, path);
-        // A publication may have arrived while Describe was in flight.
         const bool confirmed = absent && desc && !desc->GetPublisher() && IsPopulatorCommited(owner);
         for (const auto& [subscriber, waiterCookie] : check.Waiters) {
             PendingSessionSubscriptions.erase(waiterCookie);

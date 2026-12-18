@@ -17,6 +17,7 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
@@ -910,7 +911,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             return;
         }
 
-        if (!ProxyToGroupMap.contains(ev->Sender)) {
+        if (!Proxies.contains(ev->Sender)) {
             YDB_LOG_ERROR("Unknown",
                 {"ev", ev->Get()->ToString()},
                 {"sender", ev->Sender});
@@ -947,7 +948,6 @@ class TSubscriber: public TMonitorableActor<TDerived> {
         });
         if ((wasAbsent || hasAbsence) && !newest->second.Deleted) {
             if (wasAbsent && StateChangedSinceResolve) {
-                // A delayed reply may describe the deleted incarnation.
                 ReportUnavailable();
                 ResolveReplicas();
                 return;
@@ -970,13 +970,11 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             if (!UnavailableReported) {
                 return;
             }
-            // A restarted replica may have lost the tombstone.
             YDB_LOG_INFO("Restore last state",
                 {"owner", Owner},
                 {"state", *State});
         } else if (SchemeBoardReplicaGroup && State && !State->Deleted && newestState.IsConfirmedAbsence()) {
             if (StateChangedSinceResolve) {
-                // These replies may predate the last live version.
                 ReportUnavailable();
                 ResolveReplicas();
                 return;
@@ -1009,7 +1007,6 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 {"state", *State},
                 {"newestState", newestState});
             if (SchemeBoardReplicaGroup) {
-                // The ready quorum may lag behind this subscriber.
                 ReportUnavailable();
             }
             return;
@@ -1094,7 +1091,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             return;
         }
 
-        if (!ProxyToGroupMap.contains(ev->Sender)) {
+        if (!Proxies.contains(ev->Sender)) {
             YDB_LOG_ERROR("Sync sender is unknown",
                 {"sender", ev->Sender},
                 {"cookie", ev->Cookie});
@@ -1160,7 +1157,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
             CurrentSyncRequest = 0;
         }
 
-        ProxyToGroupMap.clear();
+        Proxies.clear();
         ProxyGroups.clear();
         States.clear();
         Responses.clear();
@@ -1205,7 +1202,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                         ClusterState
                     )
                 );
-                ProxyToGroupMap[proxy.Proxy] = ProxyGroups.size() - 1;
+                Proxies.insert(proxy.Proxy);
             }
         }
 
@@ -1383,7 +1380,7 @@ private:
     const TPath Path;
     const ui64 DomainOwnerId;
 
-    THashMap<TActorId, ui32> ProxyToGroupMap;
+    THashSet<TActorId> Proxies;
     TVector<TProxyGroup> ProxyGroups;
     TMap<TActorId, TState> States;
     TMap<TActorId, TNotifyResponse> Responses;

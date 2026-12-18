@@ -1413,7 +1413,6 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetVersion(), 2);
         runtime.WaitFor("four lagging v2 updates", [&] { return delayed.size() == 4; }, timeout);
 
-        // Lose the second DC before the first snapshot completes.
         TBlockEvents<NInternalEvents::TEvRequestDescribe> snapshots(runtime);
         exclude("2");
         runtime.WaitFor("six new replicas requesting a snapshot", [&] { return snapshots.size() == 6; }, timeout);

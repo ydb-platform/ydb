@@ -19,6 +19,9 @@ namespace NKikimr {
 // make configurable, here is no sense in too low ttl
 const static ui64 StateStorageRequestTimeout = 30 * 1000 * 1000;
 
+static bool IsOlderDataCenterReply(const TStateStorageInfo& info, const NKikimrStateStorage::TEvInfo& reply) {
+    return !info.ClusterStateGeneration && !reply.GetClusterStateGeneration() && reply.GetClusterStateGuid() < info.ClusterStateGuid;
+}
 
 /**
  * Convert a map of TFollowerInfo objects (keyed by the ActorId)
@@ -240,11 +243,15 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 {"msgGeneration", clusterStateGeneration},
                 {"clusterStateGuid", Info->ClusterStateGuid},
                 {"msgGuid", clusterStateGuid});
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+                new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), clusterStateGeneration, clusterStateGuid));
+            if (CurrentStateFunc() == &TThis::StateUpdateSig) {
+                PassAway();
+                return false;
+            }
             if (NotifyRingGroupProxy) {
                 Send(Source, new TEvStateStorage::TEvConfigVersionInfo(clusterStateGeneration, clusterStateGuid), 0, SourceCookie);
             }
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), clusterStateGeneration, clusterStateGuid));
             ReplyAndDie(NKikimrProto::ERROR);
             return false;
         }
@@ -256,6 +263,9 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         const NKikimrProto::EReplyStatus status = record.GetStatus();
         const ui64 cookie = record.GetCookie();
 
+        if (IsOlderDataCenterReply(*Info, record)) {
+            return MergeConnectionError(cookie);
+        }
         if (!CheckConfigVersion(sender, ev)) {
             return;
         }
@@ -1246,6 +1256,10 @@ public:
         }
 
         const auto& record = ev->Get()->Record;
+        if (IsOlderDataCenterReply(*Info, record)) {
+            PendingTargets.erase(target);
+            return OnResponseReceived();
+        }
         const ui64 clusterStateGeneration = record.GetClusterStateGeneration();
         const ui64 clusterStateGuid = record.GetClusterStateGuid();
         if (Info->ClusterStateGeneration < clusterStateGeneration ||

@@ -15,6 +15,7 @@ ydb/core/kqp/ut/scheme KqpScheme.ParallelDropStreamingQuery
 ydb/core/mind/hive/ut THiveTest.TestLocalMetricsIopsTrafficGroup128
 ydb/core/mind/hive/ut THiveTest.TestLocalMetricsIopsTrafficGroup32
 ydb/core/mind/hive/ut unittest.[*/*] chunk
+ydb/core/statistics/aggregator/ut AnalyzeSampling.CollectAndPersistStatistics+ColumnShard+SmallHistogramBudget
 ydb/core/statistics/aggregator/ut AnalyzeSampling.CollectAndPersistStatistics+ColumnShard-SmallHistogramBudget
 ydb/core/sys_view/ut_large SystemViewLarge.AuthOwners_DropSubtreeDuringScan
 ydb/core/tx/replication/controller/ut_dst_creator DstCreator.AttachmentAlterRejectsDroppedIndexAfterRestart
@@ -41,6 +42,7 @@ ydb/services/ydb/backup_ut EncryptedExportTest.EncryptedExportAndImportWithLarge
 ydb/tests/fq/restarts test_insert_restarts.py.TestS3.test_atomic_upload_commit[v1-client0]
 ydb/tests/fq/yds test_disposition.py.TestDisposition.test_disposition_time_ago[v1-mvp_external_ydb_endpoint0]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_stop_start_with_filter
+ydb/tests/fq/yds test_watermarks.py.TestWatermarks.test_idle_watermarks[2-no_shared]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
 ydb/tests/functional/bridge test_skipper.py.TestSkipperLiveStorageFailure.test_storage_error_candidate_is_not_promoted
 ydb/tests/functional/bridge test_state_storage_selfheal.py.TestBridgeStateStorageSelfHealWithoutLocalSpare.test_does_not_borrow_nodes_from_another_pile[full-reconfiguration]
@@ -50,8 +52,11 @@ ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_switch
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r2]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r3]
 ydb/tests/functional/bridge/chaos test_bridge_chaos.py.TestBridgeChaos.test_bridge_chaos
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_essential
 ydb/tests/functional/nbs/F2_fault_injection F2_09_kill_mid_flush.py.TestF2_09KillMidFlush.test_kill_mid_flush
 ydb/tests/functional/query_cache/warmup test_warmup.py.TestWarmupRestart.test_warmup_basic
+ydb/tests/functional/serverless test_serverless.py.test_discovery_with_inner_path[enable_alter_database_create_hive_first--true-enable_pool_encryption--true]
+ydb/tests/functional/serverless test_serverless.py.test_fixtures[enable_alter_database_create_hive_first--true-enable_pool_encryption--false]
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/stress/oltp_workload/tests py3test.sole chunk
 ydb/tests/stress/oltp_workload/tests test_workload.py.TestYdbWorkload.test

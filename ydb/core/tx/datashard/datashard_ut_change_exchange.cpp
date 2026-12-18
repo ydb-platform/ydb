@@ -7215,12 +7215,11 @@ Y_UNIT_TEST_SUITE(Cdc) {
         WaitTxNotification(server, sender, proposed->Get()->Record.GetTxId());
     }
 
-    Y_UNIT_TEST(ShouldDeliverChangefeedRecordWhenGlobalReplicaAddsColumnBeforeCommit) {
+    Y_UNIT_TEST(ShouldNotSendReplicatedChangesToChangefeedWhenTableHasAsyncIndex) {
         // given
         TPortManager portManager;
         TServerSettings settings(portManager.GetPort(2134), {}, DefaultPQConfig());
         settings.SetUseRealThreads(false).SetDomainName("Root");
-        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
         TServer::TPtr server = new TServer(settings);
         auto& runtime = *server->GetRuntime();
         const auto edgeActor = runtime.AllocateEdgeActor();
@@ -7233,27 +7232,19 @@ Y_UNIT_TEST_SUITE(Cdc) {
         RunInternalAlterTable(server, [](NKikimrSchemeOp::TTableDescription& desc) {
             auto& config = *desc.MutableReplicationConfig();
             config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
-            config.SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
+            config.SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
         });
         const auto shard = GetTableShards(server, edgeActor, "/Root/Table").at(0);
         TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> enqueues(runtime);
-        ApplyChanges(server, shard, ResolveTableId(server, edgeActor, "/Root/Table"), "source", {
-            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 10},
-        });
-        RunInternalAlterTable(server, [](NKikimrSchemeOp::TTableDescription& desc) {
-            auto& column = *desc.AddColumns();
-            column.SetName("extra");
-            column.SetType("Uint32");
-        });
-        enqueues.Stop().Unblock();
 
         // when
-        CommitWrites(server, {"/Root/Table"}, 123);
+        ApplyChanges(server, shard, ResolveTableId(server, edgeActor, "/Root/Table"), "source", {
+            TChange{.Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 10},
+        });
 
         // then
-        WaitForContent(server, edgeActor, "/Root/Table/Stream", {
-            R"({"update":{"value":10},"key":[1]})",
-        });
+        UNIT_ASSERT_VALUES_EQUAL(enqueues.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(enqueues.front()->Get()->Records.size(), 1u);
     }
 
     template <typename TPrepareFunc, typename TTestFunc>

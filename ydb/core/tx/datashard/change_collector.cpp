@@ -250,22 +250,6 @@ IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
     return proxy.Release();
 }
 
-IDataShardChangeCollector* CreateCdcStreamChangeCollector(
-        TDataShard& dataShard,
-        IDataShardUserDb& userDb,
-        IDataShardChangeGroupProvider& groupProvider,
-        NTable::TDatabase& db,
-        const TUserTable& table)
-{
-    if (!table.HasCdcStreams()) {
-        return nullptr;
-    }
-
-    auto proxy = MakeHolder<TChangeCollectorProxy>(&dataShard, db, groupProvider);
-    proxy->AddUnderlying(MakeHolder<TCdcStreamChangeCollector>(&dataShard, userDb, *proxy));
-    return proxy.Release();
-}
-
 } // NDataShard
 } // NKikimr
 

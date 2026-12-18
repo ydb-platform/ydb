@@ -103,12 +103,6 @@ IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
         NTable::TDatabase& db,
         const TUserTable& table,
         EAsyncIndexKeySizePolicy indexKeySizePolicy);
-IDataShardChangeCollector* CreateCdcStreamChangeCollector(
-        TDataShard& dataShard,
-        IDataShardUserDb& userDb,
-        IDataShardChangeGroupProvider& groupProvider,
-        NTable::TDatabase& db,
-        const TUserTable& table);
 
 } // NDataShard
 } // NKikimr

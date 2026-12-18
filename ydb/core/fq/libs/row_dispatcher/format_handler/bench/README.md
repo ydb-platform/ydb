@@ -95,3 +95,49 @@ projection plans trade some initialization work for cheaper repeated parsing.
 Remaining costs include full Json validation, independently owned output values,
 and replay at incompatible primitive/container subtrees. Runtime mismatches retry
 the batch through legacy parsing; optimizing frequent failures is postponed.
+
+## Review follow-up resource limits
+
+Compilation of each top-level projection group now has an optimization budget:
+1,024 nodes and 16,384 accumulated targets. Exceeding either discards the partial
+plan and uses isolated replay for that group, preserving schema acceptance and
+parsing semantics. This bounds expansion of nested Tuple/List and Struct/Dict
+mixtures. The results above predate this guard.
+
+Leaf replays and whole-field legacy replays share one parser, padded buffer and
+quota reservation per topic parser. A 128-field Int32/Int64 regression retains
+one 1 MiB replay reservation rather than one per field. The input buffer remains
+charged separately to the MiniKQL allocator. The main and replay parsers use one
+commented helper for the conservative simdjson memory estimate.
+
+Post-review release rerun used the same CPU pin, 1,000 rows and five interleaved
+repetitions per mode, after builds/tests finished. Narrow projections improve
+1.42–5.98x and Json pairs 1.07–1.11x against legacy in this binary. Unique is
+within 1%; retained quotas above are unchanged. Absolute times are substantially
+higher than the earlier run, so they should not be compared across revisions as
+an estimate of patch overhead. Shared/common differences reach 8.8% even on
+common Struct/List plans that execute the same decoder, indicating timing noise;
+this run does not establish a fresh mixed-support overhead bound.
+
+```text
+case | legacy ns | shared ns | speedup | shared/common
+unique | 32047 | 31804 | 1.008 | 1.049
+json-wide | 76484 | 69923 | 1.094 | 0.964
+json-deep | 181247 | 163643 | 1.108 | 0.935
+json-lists | 345545 | 320498 | 1.078 | 1.006
+json-large | 2380803 | 2226403 | 1.069 | 1.002
+tuple-list | 1227 | 1015 | 1.209 | 0.923
+struct-dict | 9330 | 8918 | 1.046 | 0.987
+narrow-2-0 | 56381 | 35532 | 1.587 | 1.039
+narrow-2-2 | 59066 | 37865 | 1.560 | 1.020
+narrow-2-8 | 77851 | 54721 | 1.423 | 1.088
+narrow-8-0 | 166184 | 48482 | 3.428 | 0.989
+narrow-8-2 | 177652 | 59811 | 2.970 | 1.042
+narrow-8-8 | 236569 | 95015 | 2.490 | 1.019
+narrow-32-0 | 610407 | 102025 | 5.983 | 0.971
+narrow-32-2 | 695259 | 138315 | 5.027 | 1.004
+narrow-32-8 | 947876 | 247763 | 3.826 | 0.981
+```
+
+Raw repetitions: `/tmp/shared-projection-review-release-results.json` on the
+measurement host. These are quota counters, not RSS measurements.

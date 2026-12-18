@@ -267,7 +267,6 @@ public:
             if (mode == 2 && noReplay) {
                 const auto memory = counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
                 UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonReplayParserMemory")->Val(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonSharedLeafReplayMemory")->Val(), 0);
             }
             const auto errors = counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true)->Val();
             snapshots[mode].push_back(ToString(errors));
@@ -640,6 +639,39 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
             UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
             UNIT_ASSERT_LE(manager->PeakQuota, 16_MB);
         }
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionSharesReplayAcrossFields, TJsonParserFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(16_MB, 16_MB);
+        Config.MemoryQuotaManager = manager;
+        TVector<TSchemaColumn> columns;
+        TStringBuilder input;
+        input << '{';
+        for (size_t i = 0; i < 128; ++i) {
+            const TString name = TStringBuilder() << 'f' << i;
+            columns.push_back({ name, "[DataType; Int32]" });
+            columns.push_back({ name, "[DataType; Int64]" });
+            if (i) {
+                input << ',';
+            }
+            input << '"' << name << "\":1";
+        }
+        input << '}';
+        CheckSuccess(MakeParser(columns, [](ui64 rows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+            for (size_t i = 0; i < result.size(); i += 2) {
+                UNIT_ASSERT_VALUES_EQUAL(result[i][0].template Get<i32>(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(result[i + 1][0].template Get<i64>(), 1);
+            }
+        }));
+        PushToParser(FIRST_OFFSET, input);
+        const auto memory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+        UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonReplayParserMemory")->Val(), 1_MB);
+        const auto retained = manager->GetCurrentQuota();
+        PushToParser(FIRST_OFFSET + 1, input);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), retained);
+        Parser.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
     }
 
     Y_UNIT_TEST_F(SharedProjectionQuotaFailureRecovery, TJsonParserFixture) {

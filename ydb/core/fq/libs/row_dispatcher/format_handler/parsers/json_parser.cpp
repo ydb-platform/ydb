@@ -967,6 +967,30 @@ private:
     TStatus Status = TStatus::Success();
 };
 
+// Conservative estimate for non-threaded simdjson: structural indexes use
+// ~4 bytes per input byte, unescaped strings ~5/3. Double their sum for growth
+// (old and new buffers coexist), rounded up to 12. The 64 KiB covers depth stacks,
+// padding and fixed state; our input copy is charged separately by the allocator.
+// Streaming also allocates at least MINIMAL_BATCH_SIZE.
+size_t EstimateSimdJsonMemory(size_t size) {
+    return 12 * std::max(size, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB;
+}
+
+// All leaf and legacy replays run sequentially. Keep one parser and reservation
+// per topic parser rather than retaining a quota-rounded allocation per field.
+struct TJsonReplayState {
+    TJsonReplayState(const NYql::NDq::IMemoryQuotaManager::TPtr& manager, const NMonitoring::TDynamicCounterPtr& counters)
+        : Memory(manager, "JsonReplayParserMemory", counters)
+    {
+        Parser.threaded = false;
+    }
+
+    // Destroy the buffer and parser before returning their quota.
+    TMemoryQuota Memory;
+    simdjson::ondemand::parser Parser;
+    TParserString Buffer;
+};
+
 // A compiled union of projections. Scratch values never share owned storage:
 // decoding is shared, while every output retains the parser's unique ownership.
 class TSharedJsonProjection {
@@ -1027,12 +1051,10 @@ class TSharedJsonProjection {
     };
 
 public:
-    TSharedJsonProjection(TParserVector<TColumnParser>& columns, const TParserVector<size_t>& ids,
-        const NYql::NDq::IMemoryQuotaManager::TPtr& manager, const NMonitoring::TDynamicCounterPtr& counters, bool allowMixed)
+    TSharedJsonProjection(TParserVector<TColumnParser>& columns, const TParserVector<size_t>& ids, TJsonReplayState& replay, bool allowMixed)
         : AllowMixed(allowMixed)
-        , ReplayMemory(manager, "JsonSharedLeafReplayMemory", counters)
+        , Replay(replay)
     {
-        LeafParser.threaded = false;
         TParserVector<TTarget> targets;
         for (auto id : ids) {
             targets.emplace_back(&columns[id], columns[id].ProjectionType, true);
@@ -1256,13 +1278,13 @@ private:
             return false;
         }
         const size_t size = raw.size() + 2;
-        ReplayMemory.Reserve(12 * std::max(size, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB);
-        LeafBuffer.resize(size + simdjson::SIMDJSON_PADDING);
-        LeafBuffer[0] = '[';
-        std::copy(raw.begin(), raw.end(), LeafBuffer.begin() + 1);
-        LeafBuffer[size - 1] = ']';
+        Replay.Memory.Reserve(EstimateSimdJsonMemory(size));
+        Replay.Buffer.resize(size + simdjson::SIMDJSON_PADDING);
+        Replay.Buffer[0] = '[';
+        std::copy(raw.begin(), raw.end(), Replay.Buffer.begin() + 1);
+        Replay.Buffer[size - 1] = ']';
         simdjson::ondemand::document document;
-        if (LeafParser.iterate(LeafBuffer.data(), size, LeafBuffer.size()).get(document)) {
+        if (Replay.Parser.iterate(Replay.Buffer.data(), size, Replay.Buffer.size()).get(document)) {
             return false;
         }
         for (auto id : node.Typed) {
@@ -1502,9 +1524,7 @@ private:
     std::unique_ptr<TNode> Root;
     size_t MetadataSize = 0;
     const bool AllowMixed;
-    TMemoryQuota ReplayMemory;
-    simdjson::ondemand::parser LeafParser;
-    TParserString LeafBuffer;
+    TJsonReplayState& Replay;
     size_t CompiledNodes = 0;
     size_t CompiledTargets = 0;
 };
@@ -1517,20 +1537,6 @@ public:
     static constexpr ui64 NUMBER_ROWS_LIMIT = 1000;
     static_assert(NUMBER_ROWS_LIMIT <= Max<uint16_t>());
 
-    struct TReplayState {
-        TReplayState(const NYql::NDq::IMemoryQuotaManager::TPtr& manager, const NMonitoring::TDynamicCounterPtr& counters)
-            : Memory(manager, "JsonReplayParserMemory", counters)
-        {
-            Parser.threaded = false;
-        }
-
-        // Destroy the buffer and parser before returning their quota.
-        TMemoryQuota Memory;
-        simdjson::ondemand::parser Parser;
-        TParserString Buffer;
-    };
-
-public:
     TJsonParser(IParsedDataConsumer::TPtr consumer, const TJsonParserConfig& config, const TCountersDesc& counters)
         : TBase(std::move(consumer), __LOCATION__, config.FunctionRegistry, counters, config.MemoryQuotaManager, "JsonParserAlloc")
         , Config(config)
@@ -1607,8 +1613,10 @@ public:
             size_t metadata = 0;
             for (const auto& [name, ids] : ColumnsIndex) {
                 if (ids.size() > 1) {
-                    auto plan = std::make_unique<TSharedJsonProjection>(
-                        Columns, ids, Config.MemoryQuotaManager, ReadGroupCounters, Config.UseMixedProjections);
+                    if (!Replay) {
+                        Replay = std::make_unique<TJsonReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
+                    }
+                    auto plan = std::make_unique<TSharedJsonProjection>(Columns, ids, *Replay, Config.UseMixedProjections);
                     metadata += plan->GetMetadataSize() + sizeof(decltype(Projections)::value_type);
                     if (!ProjectionPlanMemory) {
                         ProjectionPlanMemory =
@@ -1705,8 +1713,7 @@ protected:
         Y_ENSURE(Buffer.IsReady(), "Nothing to parse");
         Y_ENSURE(Buffer.NumberValues <= MaxNumberRows, "Too many values to parse");
 
-        SimdJsonMemory.Reserve(12 * std::max<size_t>(Buffer.GetSize(), simdjson::ondemand::MINIMAL_BATCH_SIZE) +
-                               64_KB);   // Approximated upper bound for simdjson memory
+        SimdJsonMemory.Reserve(EstimateSimdJsonMemory(Buffer.GetSize()));
         auto [values, size] = Buffer.Finish();
         OutputOffsets.clear();
         ParsingFailedRowCount = 0;
@@ -1949,10 +1956,10 @@ private:
                             return replayError(error);
                         }
                         if (!Replay) {
-                            Replay = std::make_unique<TReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
+                            Replay = std::make_unique<TJsonReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
                         }
                         const size_t replaySize = rawJson.size() + 2;
-                        Replay->Memory.Reserve(12 * std::max(replaySize, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB);
+                        Replay->Memory.Reserve(EstimateSimdJsonMemory(replaySize));
                         Replay->Buffer.resize(replaySize + simdjson::SIMDJSON_PADDING);
                         Replay->Buffer[0] = '[';
                         std::copy(rawJson.begin(), rawJson.end(), Replay->Buffer.begin() + 1);
@@ -2146,7 +2153,7 @@ private:
 
     TJsonParserBuffer Buffer;
     simdjson::ondemand::parser Parser;
-    std::unique_ptr<TReplayState> Replay;
+    std::unique_ptr<TJsonReplayState> Replay;
     TParserVector<NYql::NUdf::TUnboxedValue> ParsedValuesBuffer;
     TParserVector<std::span<NYql::NUdf::TUnboxedValue>> ParsedValues;
     NMonitoring::TDynamicCounterPtr Counters;

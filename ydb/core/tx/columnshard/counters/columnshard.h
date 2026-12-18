@@ -101,6 +101,15 @@ private:
     NMonitoring::THistogramPtr CutHistoryWaitDurationMs;
     NMonitoring::TDynamicCounters::TCounterPtr IndexMetadataLimitBytes;
 
+    // Aggregation clients, not gauges: tablets share one module_id=CS subgroup, Set() would race.
+    std::shared_ptr<TValueAggregationClient> MoveDataActive;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataFinishedCount;
+    // The denominator for every GateBlocked counter below.
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataCompletionCheckedCount;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByVacuumCount;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataGateBlockedByPortionsCount;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataPortionsWithoutMatchingGroupsCount;
+
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataBytes;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataCount;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadCompactionBytes;
@@ -174,6 +183,32 @@ public:
     void OnSplitCompactionInfo(const ui64 bytes, const ui32 portionsCount) const {
         SplitCompactionGranuleBytes->SetValue(bytes);
         SplitCompactionGranulePortionsCount->SetValue(portionsCount);
+    }
+
+    void OnMoveDataStarted() const {
+        MoveDataActive->SetValue(1);
+    }
+
+    void OnMoveDataCompletionChecked() const {
+        MoveDataCompletionCheckedCount->Add(1);
+    }
+
+    void OnMoveDataGateBlockedByVacuum() const {
+        MoveDataGateBlockedByVacuumCount->Add(1);
+    }
+
+    // A portion left the queues because none of its blobs resolved into a target group.
+    void OnMoveDataPortionsWithoutMatchingGroups(const ui64 count) const {
+        MoveDataPortionsWithoutMatchingGroupsCount->Add(count);
+    }
+
+    void OnMoveDataGateBlockedByPortions() const {
+        MoveDataGateBlockedByPortionsCount->Add(1);
+    }
+
+    void OnMoveDataFinished() const {
+        MoveDataFinishedCount->Add(1);
+        MoveDataActive->SetValue(0);
     }
 
     void OnWriteOverloadMetadata(const ui64 size) const {

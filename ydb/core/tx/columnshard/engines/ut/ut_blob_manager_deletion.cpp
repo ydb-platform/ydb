@@ -21,11 +21,14 @@ Y_UNIT_TEST_SUITE(TBlobManagerDeletion) {
         TBlobManager manager(MakeIntrusive<TTabletStorageInfo>(ui64(tabletId), TTabletTypes::ColumnShard), 1, tabletId);
         const TUnifiedBlobId blob(1, TLogoBlobID(ui64(tabletId), 1, 1, 2, 100, 0));
         auto assertBlobCountedOnce = [&] {
+            UNIT_ASSERT(manager.HasPendingDelete(blob));
+            UNIT_ASSERT(manager.GetBlobsToDeleteAll().Contains(tabletId, blob));
             const auto stats = manager.CalcSmallBlobsToDelete(blob.BlobSize());
             UNIT_ASSERT_VALUES_EQUAL(stats.Count, 1);
             UNIT_ASSERT_VALUES_EQUAL(stats.VolumeBytes, blob.BlobSize());
         };
 
+        UNIT_ASSERT(!manager.HasPendingDelete(blob));
         tx.Begin();
         manager.DeleteBlobOnExecute(tabletId, blob, db);
         tx.Commit();

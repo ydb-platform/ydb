@@ -197,9 +197,14 @@ public:
         return BlobsToDelete.Contains(tabletId, blobId) || BlobsToDeleteDelayed.Contains(tabletId, blobId);
     }
 
+    bool HasPendingDelete(const TUnifiedBlobId& blobId) const {
+        return BlobsToDelete.Find(blobId) || BlobsToDeleteDelayed.Find(blobId) || BlobsAwaitingDeleteCompletion.Find(blobId);
+    }
+
     TTabletsByBlob GetBlobsToDeleteAll() const {
         auto result = BlobsToDelete;
         result.Add(BlobsToDeleteDelayed);
+        result.Add(BlobsAwaitingDeleteCompletion);
         return result;
     }
 

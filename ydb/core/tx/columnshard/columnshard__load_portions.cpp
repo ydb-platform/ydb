@@ -2,6 +2,7 @@
 
 #include "engines/column_engine_logs.h"
 #include "hooks/abstract/abstract.h"
+#include "maintenance/move_data/coordinator.h"
 
 namespace NKikimr::NColumnShard {
 
@@ -82,6 +83,7 @@ void TColumnShard::OnAllPortionsLoaded(const TActorContext& ctx) {
     PublishShardCounters();
     Execute(new TTxRecalculateEssentialStats(this), ctx);
     TryStartFindEmptyHistoryIntervals(ctx);
+    MoveDataCoordinator->OnAllPortionsLoaded(ctx);
     ctx.Send(SelfId(), new TEvPrivate::TEvPrefetchPortionsMetadata());
     ui64 portionsCount = 0;
     for (auto&& [_, granule] : engine.GetTables()) {

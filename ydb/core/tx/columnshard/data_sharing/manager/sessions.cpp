@@ -14,9 +14,11 @@ namespace NKikimr::NOlap::NDataSharing {
 namespace {
 
 // a session locks its data at its start, before anything changes it; with deferred loading compaction runs before every portion is loaded
-void VerifyNoDeferredPortionLoading() {
-    YDB_LOG_VERIFY(!HasAppData() || !AppDataVerified().ColumnShardConfig.GetDeferredPortionLoadingSettings().GetEnabled(),
-        {"reason", "data sharing is not supported with deferred portion loading"});
+void EnsureDataSharingSupported() {
+    YDB_LOG_ENSURE(!HasAppData() ||
+            (!AppDataVerified().ColumnShardConfig.GetDeferredPortionLoadingSettings().GetEnabled() &&
+                !AppDataVerified().FeatureFlags.GetEnableColumnshardMoveData()),
+        {"reason", "data sharing is not supported with deferred portion loading or ColumnShard MoveData"});
 }
 
 }   // namespace
@@ -26,7 +28,7 @@ void TSessionsManager::Start(NColumnShard::TColumnShard& shard) const {
         {"sessions", "start"},
         {"tabletId", shard.TabletID()});
     if (!SourceSessions.empty() || !DestSessions.empty()) {
-        VerifyNoDeferredPortionLoading();
+        EnsureDataSharingSupported();
     }
     for (auto&& i : SourceSessions) {
         if (i.second->IsReadyForStarting()) {
@@ -144,7 +146,7 @@ bool TSessionsManager::Load(NTable::TDatabase& database, const TColumnEngineForL
 
 std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::ProposeDestSession(
     NColumnShard::TColumnShard* self, const std::shared_ptr<TDestinationSession>& session) {
-    VerifyNoDeferredPortionLoading();
+    EnsureDataSharingSupported();
     YDB_LOG_VERIFY(session);
     return std::make_unique<TTxProposeFromInitiator>(self, session, DestSessions, "tx_propose_from_initiator");
 }
@@ -157,7 +159,7 @@ std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::ConfirmDest
 
 std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::InitializeSourceSession(
     NColumnShard::TColumnShard* self, const std::shared_ptr<TSourceSession>& session) {
-    VerifyNoDeferredPortionLoading();
+    EnsureDataSharingSupported();
     YDB_LOG_VERIFY(session);
     return std::make_unique<TTxStartToSource>(self, session, SourceSessions, "tx_start_to_source");
 }

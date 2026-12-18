@@ -7,6 +7,7 @@
 #include "rdma/mem_pool.h"
 #include "rdma/rdma.h"
 
+#include "rdma_handshake.h"
 #include "rdma_sync_actor.h"
 
 #include <ydb/library/actors/interconnect/rdma/cq_actor/cq_actor.h>
@@ -950,7 +951,8 @@ namespace NActors {
             }
         }
 
-        TRdmaPreinitedSessionPtr RunRdmaOutgoingHandshakePart(const ::NActorsInterconnect::THandshakeSuccess& success) {
+        TRdmaPreinitedSessionPtr RunRdmaOutgoingHandshakePart(const NActorsInterconnect::TRdmaHandshake& request,
+                const NActorsInterconnect::THandshakeSuccess& success) {
             const auto& remoteQpPrepared = success.GetQpPrepared();
             YDB_LOG_TRACE_CTX(this->GetActorContext(), "Peer has prepared",
                 {"logPrefix", LogPrefix},
@@ -963,11 +965,11 @@ namespace NActors {
                 .MtuIndex = remoteQpPrepared.GetMtuIndex(),
                 .TrafficClass = Common->Settings.RdmaTrafficClass,
             };
-            int err = Rdma.Qp->ToRtsState(hd);
+            int err = NInterconnect::NRdma::PrepareOutgoingQp(*Rdma.Qp, hd, request, remoteQpPrepared);
             if (err) {
                 TStringBuilder sb;
                 sb << hd;
-                YDB_LOG_ERROR_CTX(this->GetActorContext(), "Unable to promote QP to RTS, handshake",
+                YDB_LOG_ERROR_CTX(this->GetActorContext(), "Unable to prepare outgoing RDMA QP",
                     {"logPrefix", LogPrefix},
                     {"marker", "ICRDMA"},
                     {"err", err},
@@ -975,6 +977,10 @@ namespace NActors {
                     {"data", sb.data()});
                 Rdma.HandShakeMemRegion.Reset();
                 Rdma.Clear();
+                if (remoteQpPrepared.HasEce()) {
+                    // The peer already configured its QP and will start RDMA sync or a test read.
+                    Fail(TEvHandshakeFail::HANDSHAKE_FAIL_TRANSIENT, "Unable to configure negotiated RDMA ECE options");
+                }
                 return {};
             } else {
                 Params.ChecksumRdmaEvent = remoteQpPrepared.GetRdmaChecksum();
@@ -1153,6 +1159,7 @@ namespace NActors {
                     }
                     if (auto region = SetupRdmaHandshakeRegion(*rdmaHs)) {
                         Rdma.HandShakeMemRegion = std::move(region);
+                        NInterconnect::NRdma::OfferEce(*Rdma.Qp, Common->Settings.EnableRdmaEce, *rdmaHs);
                     } else {
                         Rdma.Clear();
                     }
@@ -1245,7 +1252,7 @@ namespace NActors {
 
                 if (Rdma) {
                     if (success.HasQpPrepared()) {
-                        rdmaSession = std::move(RunRdmaOutgoingHandshakePart(success));
+                        rdmaSession = RunRdmaOutgoingHandshakePart(request.GetRdmaHandshake(), success);
                     } else {
                         YDB_LOG_ERROR_CTX_COMP(this->GetActorContext(), NActorsServices::INTERCONNECT, "Non success qp response from remote side",
                             {"logPrefix", LogPrefix},
@@ -1894,12 +1901,12 @@ namespace NActors {
                     .MtuIndex = mtuIndex,
                     .TrafficClass = Common->Settings.RdmaTrafficClass,
                 };
-                int err = Rdma.Qp->ToRtsState(hd);
+                int err = NInterconnect::NRdma::PrepareIncomingQp(*Rdma.Qp, hd, Common->Settings.EnableRdmaEce,
+                    proto, *success.MutableQpPrepared());
                 if (err) {
                     TStringBuilder sb;
                     sb << hd;
-                    success.SetRdmaErr("Unable to promote QP to RTS on the incoming side");
-                    YDB_LOG_ERROR_CTX(this->GetActorContext(), "Unable to promote QP to RTS, handshake",
+                    YDB_LOG_ERROR_CTX(this->GetActorContext(), "Unable to prepare incoming RDMA QP",
                         {"logPrefix", LogPrefix},
                         {"marker", "ICRDMA"},
                         {"err", err},

@@ -69,6 +69,15 @@ message TRdmaHandshake {
     // Perform additional software checksum for rdma events
     optional bool RdmaChecksum = 11;
     optional uint32 SendReceiveVersion = 12;
+
+    // Provider-specific Enhanced Connection Establishment options offered by the
+    // initiator or accepted by the responder. Absence selects ordinary RDMA.
+    message TEce {
+        optional uint32 VendorId = 1;
+        optional uint32 Options = 2;
+        optional uint32 CompMask = 3;
+    }
+    optional TEce Ece = 13;
 }
 
 message TRdmaHandshakeReadAck {

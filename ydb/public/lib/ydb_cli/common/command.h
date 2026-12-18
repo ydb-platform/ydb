@@ -110,6 +110,9 @@ public:
         char** ArgV;
         int InitialArgC;
         char** InitialArgV;
+        bool IsEmbeddedClient = false;
+        // Commands that print follow-up invocations can request explicit, non-secret connection arguments.
+        std::optional<TVector<TString>> ConnectionHintArgs;
         TClientCommandOptions* Opts = nullptr;
         const TOptionsParseResult* ParseResult;
         TVector<TString> Tokens;

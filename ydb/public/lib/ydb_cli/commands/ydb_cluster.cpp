@@ -3,6 +3,7 @@
 #include "ydb_bridge.h"
 #include "ydb_diagnostics.h"
 #include "ydb_dynamic_config.h"
+#include "ydb_maintenance.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <ydb/public/lib/ydb_cli/common/log.h>
@@ -27,6 +28,7 @@ TCommandCluster::TCommandCluster()
     AddCommand(std::make_unique<TCommandClusterRestore>());
     AddCommand(std::make_unique<TCommandBridge>(true));
     AddCommand(std::make_unique<TCommandClusterDiagnostics>());
+    AddCommand(NMaintenance::MakeMaintenanceCommand());
 }
 
 void TCommandCluster::Validate(TConfig& config) {

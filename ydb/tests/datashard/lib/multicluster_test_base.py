@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 
 class MulticlusterTestBase():
+    DEFAULT_CLUSTERADMIN = None
+
     @classmethod
     def setup_class(cls):
         ydb_path = yatest.common.build_path(os.environ.get(
@@ -29,6 +31,7 @@ class MulticlusterTestBase():
     @classmethod
     def build_cluster(cls):
         cluster = KiKiMR(KikimrConfigGenerator(erasure=cls.get_cluster_configuration(),
+                                               default_clusteradmin=cls.DEFAULT_CLUSTERADMIN,
                                                extra_feature_flags=cls.get_extra_feature_flags(),
                                                disabled_feature_flags=cls.get_disabled_feature_flags(),
                                                extra_grpc_services=cls.get_extra_grpc_services(),

@@ -48,8 +48,9 @@ class GrafanaTest(unittest.TestCase):
             for expression in expressions:
                 if expression in ('', 'vector(1)'):
                     continue
-                self.assertIn('bench_attempt=~"${bench_attempt:regex}"', expression)
-                self.assertIn('bench_run=~"${bench_run:regex}"', expression)
+                self.assertIn('bench_attempt=~"$bench_attempt"', expression)
+                self.assertIn('bench_run=${bench_run:doublequote}', expression)
+                self.assertIn('bench_profile=~"$bench_profile"', expression)
                 self.assertNotIn('database="$database"', expression)
             variables = {v['name']: v for v in result['templating']['list']}
             self.assertEqual('prometheus', variables['ds']['current']['value'])
@@ -77,7 +78,11 @@ class GrafanaTest(unittest.TestCase):
             self.client,
             '_request',
             side_effect=[
-                [dict(uid='external', title='<Dashboard>'), dict(uid='ydb-bench-actors-v1', title='Actors')],
+                [
+                    dict(uid='external', title='<Dashboard>'),
+                    dict(uid='ydb-bench-actors-v1', title='YDB benchmark · Actors'),
+                    dict(uid=grafana.bundle_uid('cpu'), title='YDB benchmark · CPU (v2)'),
+                ],
                 [
                     dict(uid='p', name='Prometheus', type='prometheus', password='secret'),
                     dict(uid='l', name='Loki', type='loki'),
@@ -85,7 +90,15 @@ class GrafanaTest(unittest.TestCase):
             ],
         ):
             result = self.client.execute('catalog')
-        self.assertEqual(len(grafana.BUNDLES) + 1, len(result['dashboards']))
+        dashboards = {item['uid']: item for item in result['dashboards']}
+        self.assertEqual(len(grafana.BUNDLES) + 2, len(dashboards))
+        self.assertTrue(dashboards['ydb-bench-actors-v1']['installed'])
+        self.assertEqual('actors', dashboards['ydb-bench-actors-v1']['bundle'])
+        self.assertTrue(dashboards[grafana.bundle_uid('cpu')]['installed'])
+        actors = grafana.dashboard('actors', 'p')
+        self.assertNotEqual(dashboards['ydb-bench-actors-v1']['title'], actors['title'])
+        self.assertEqual(actors['title'], dashboards[actors['uid']]['title'])
+        self.assertFalse(dashboards[actors['uid']]['installed'])
         self.assertEqual([dict(uid='p', name='Prometheus')], result['datasources'])
         self.assertNotIn('secret', json.dumps(result))
 

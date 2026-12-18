@@ -31,8 +31,16 @@ function draw(){
  const labels=values=>(values||[]).map(label=>label.name+'='+label.value).join(', ');
  function entries(id,values){$(id).replaceChildren();for(const [label,value] of values)$(id).append(text('dt',label),text('dd',value===undefined?'Unavailable':String(value)));}
  function drawLines(){
-  if(!data)return;const needle=$('filter').value.toLowerCase();$('lines').replaceChildren();
-  for(const line of data.lines){if(selectedLine!==null&&String(line.id)!==String(selectedLine))continue;if(!(line.name+' '+line.fields.map(field=>field.name).join(' ')+' '+labels(line.labels)).toLowerCase().includes(needle))continue;const row=document.createElement('tr'),name=text('td',line.name),dot=text('span','');dot.className='ymc-dot';dot.style.background=allocation.getColor('line-'+line.id);name.prepend(dot);row.addEventListener('pointerenter',()=>allocation.highlight('line-'+line.id));row.addEventListener('pointerleave',()=>allocation.highlight(null));row.append(text('td',line.id),name);const metrics=document.createElement('td');for(const metric of new Set(line.fields.map(field=>field.name))){const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric});metrics.append(link);}row.append(metrics,text('td',line.fields.length),text('td',labels(line.labels)),text('td',line.frontend),text('td',line.chunks??'Unavailable'),text('td',(line.closed?'Closed':'Active')+(line.readable?'':' / Unsupported')));$('lines').append(row);}
+  if(!data)return;
+  const filter=$('filter'),truncated=data.lines.some(line=>line.fields_truncated);
+  let note=$('fields-note');
+  if(truncated&&!note){
+   note=text('p','Some series counts are incomplete. Metric-name search only covers the fields returned by the server.');
+   note.id='imo-fields-note';note.setAttribute('role','status');filter.after(note);
+  }
+  if(note)note.hidden=!truncated;
+  const needle=filter.value.toLowerCase();$('lines').replaceChildren();
+  for(const line of data.lines){if(selectedLine!==null&&String(line.id)!==String(selectedLine))continue;if(!(line.name+' '+line.fields.map(field=>field.name).join(' ')+' '+labels(line.labels)).toLowerCase().includes(needle))continue;const row=document.createElement('tr'),name=text('td',line.name),dot=text('span','');dot.className='ymc-dot';dot.style.background=allocation.getColor('line-'+line.id);name.prepend(dot);row.addEventListener('pointerenter',()=>allocation.highlight('line-'+line.id));row.addEventListener('pointerleave',()=>allocation.highlight(null));row.append(text('td',line.id),name);const metrics=document.createElement('td');for(const metric of new Set(line.fields.map(field=>field.name))){const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric});metrics.append(link);}row.append(metrics,text('td',line.fields_truncated?line.fields.length+'+':line.fields.length),text('td',labels(line.labels)),text('td',line.frontend),text('td',line.chunks??'Unavailable'),text('td',(line.closed?'Closed':'Active')+(line.readable?'':' / Unsupported')));$('lines').append(row);}
  }
 
 function drawRegistry(){

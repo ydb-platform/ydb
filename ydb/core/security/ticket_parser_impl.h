@@ -1,7 +1,10 @@
 #pragma once
 #include "ticket_parser_settings.h"
 
+#include <ydb/core/audit/audit_config/audit_config.h>
+#include <ydb/core/audit/audit_log.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/ticket_parser.h>
@@ -27,7 +30,9 @@
 
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/html/pcdata/pcdata.h>
+#include <library/cpp/monlib/service/pages/mon_page.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/queue.h>
 #include <util/generic/strbuf.h>
 #include <util/stream/file.h>
@@ -248,6 +253,10 @@ protected:
 
         bool IsTokenReady() const {
             return Token != nullptr;
+        }
+
+        bool CanDiscardCachedError() const {
+            return Error && !IsTokenReady() && ResponsesLeft == 0 && AuthorizeRequests.empty();
         }
 
         bool IsExternalAuthEnabled() const {
@@ -1760,8 +1769,69 @@ private:
         Schedule(RefreshPeriod, new NActors::TEvents::TEvWakeup());
     }
 
+    bool CanClearTicketCache(const TString& userToken) const {
+        return IsAdministrator(AppData(), userToken);
+    }
+
+    size_t ClearCachedErrors() {
+        auto& userTokens = GetDerived()->GetUserTokens();
+        const size_t sizeBefore = userTokens.size();
+        EraseNodesIf(userTokens, [](const auto& entry) {
+            return entry.second.CanDiscardCachedError();
+        });
+
+        auto& queue = RefreshQueue.Container();
+        EraseIf(queue, [&userTokens](const TTokenRefreshRecord& record) {
+            return !userTokens.contains(record.Key);
+        });
+        MakeHeap(queue.begin(), queue.end());
+
+        return sizeBefore - userTokens.size();
+    }
+
+    void AuditLogClearCachedErrors(const NMon::TEvHttpInfo& ev, size_t removed, const TString& reason = {}) const {
+        using TLogClassConfig = NKikimrConfig::TAuditConfig::TLogClassConfig;
+        NACLibProto::TUserToken token;
+        const bool hasSubject = token.ParseFromString(ev.UserToken) && !token.GetUserSID().empty();
+        const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
+        if (!AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)) {
+            return;
+        }
+
+        const auto remoteAddress = ev.Request.GetRemoteAddr();
+        AUDIT_LOG(
+            AUDIT_PART("component", "ticket-parser")
+            AUDIT_PART("operation", "CLEAR CACHED TICKET ERRORS")
+            AUDIT_PART("subject", hasSubject ? token.GetUserSID() : "{none}")
+            AUDIT_PART("remote_address", remoteAddress.empty() ? "{none}" : remoteAddress)
+            AUDIT_PART("node_id", ToString(this->SelfId().NodeId()))
+            AUDIT_PART("status", reason.empty() ? "SUCCESS" : "ERROR")
+            AUDIT_PART("reason", reason)
+            AUDIT_PART("removed", ToString(removed))
+        );
+    }
+
     void Handle(NMon::TEvHttpInfo::TPtr& ev) {
-        const auto& params = ev->Get()->Request.GetParams();
+        const auto& request = ev->Get()->Request;
+        const bool canClearTicketCache = CanClearTicketCache(ev->Get()->UserToken);
+        if (request.GetMethod() == HTTP_METHOD_POST && request.GetPostParams().Get("action") == "clear_cache") {
+            if (!canClearTicketCache) {
+                AuditLogClearCachedErrors(*ev->Get(), 0, "Access denied");
+                Send(ev->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, 0, NMon::TEvHttpInfoRes::Custom));
+                return;
+            }
+
+            const size_t removed = ClearCachedErrors();
+            AuditLogClearCachedErrors(*ev->Get(), removed);
+            YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
+                {"remoteAddress", request.GetRemoteAddr()},
+                {"removed", removed});
+            Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: ticket_parser\r\n\r\n",
+                0, NMon::TEvHttpInfoRes::Custom));
+            return;
+        }
+
+        const auto& params = request.GetParams();
         TStringBuilder html;
         if (params.Has("token")) {
             TString token = params.Get("token");
@@ -1830,6 +1900,11 @@ private:
             }
             GetDerived()->WriteAuthorizeMethods(html);
             html << "</table>";
+            if (canClearTicketCache) {
+                html << R"html(<form method="post">
+                    <button type="submit" name="action" value="clear_cache" class="btn btn-warning">Clear cached ticket errors on this node</button>
+                </form>)html";
+            }
             html << "</div>";
 
             html << "<div>";

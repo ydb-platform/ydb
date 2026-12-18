@@ -146,15 +146,6 @@ public:
         Actualizer.emplace(TestPathId, VersionedIndex);
     }
 
-<<<<<<< HEAD
-    // Queues a portion written under schema v1 for rewrite to the critical schema v2.
-    void QueuePortion() {
-        Portions.emplace(TestPortionId, NTest::MakeTestCompactedPortion(TestPathId, TestPortionId, 10, 19, 10, TSnapshot(1, 1), std::nullopt));
-        Actualizer->Refresh(TAddExternalContext(TInstant::Now(), Portions));
-    }
-
-    // Drops schema v1, so a portion written under it now resolves to v2 and no longer needs a rewrite.
-=======
     // Queues portions written under schema v1 (below the threshold v2).
     void QueuePortions(const ui64 count) {
         for (ui64 portionId = 1; portionId <= count; ++portionId) {
@@ -176,9 +167,7 @@ public:
         return result;
     }
 
-    // Drops schema v1 (EnableCSSchemasCollapsing): a portion written under it resolves to v2 from now on, but still
-    // stores v1.
->>>>>>> f3ed1061c7e (Nullptr fix (#63851))
+    // Drops schema v1, so a portion written under it now resolves to v2 and no longer needs a rewrite.
     void CollapseSchemaOntoTarget() {
         VersionedIndex.EraseVersion(1);
     }
@@ -388,15 +377,9 @@ Y_UNIT_TEST_SUITE(TTieringActualizerTests) {
 Y_UNIT_TEST_SUITE(TSchemeActualizerTests) {
     Y_UNIT_TEST(CollapsedSchemaPortionIsDropped) {
         TSchemeTestEnv env;
-<<<<<<< HEAD
-        env.QueuePortion();
+        env.QueuePortions(1);
         // once v1 collapses onto v2, the queued portion already carries the target schema: it must be dropped, not
         // turned into a task from an empty actualization info
-=======
-        env.QueuePortions(1);
-        // once v1 collapses onto v2 the lookup of the portion's version gives v2, but the version it stores is still
-        // below the threshold: the portion is rewritten (an index v2 added would be built), not dropped as current
->>>>>>> f3ed1061c7e (Nullptr fix (#63851))
         env.CollapseSchemaOntoTarget();
         UNIT_ASSERT(env.ExtractTasks().empty());
     }

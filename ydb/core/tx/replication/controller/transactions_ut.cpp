@@ -420,6 +420,23 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_LT_C(capped, retryCap + tolerance, "Commit retry delay must not exceed its cap");
     }
 
+    Y_UNIT_TEST(ShouldKeepWorkersWhenDoneIsRequestedDuringGlobalCommit) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCommitProposals proposals(env);
+        env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+
+        // when
+        env.RequestDone();
+
+        // then
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers while a GLOBAL commit was in flight");
+    }
+
     Y_UNIT_TEST(ShouldStopWorkersWithoutNextCommitWhenGlobalCommitCompletesAfterDone) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);
@@ -430,8 +447,6 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         env.Heartbeat(20000);
         proposals.WaitForProposals(1);
         env.RequestDone();
-        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
-            "DONE stopped workers while a GLOBAL commit was in flight");
 
         // when
         env.CommitStatus(committing, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);

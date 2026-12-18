@@ -280,8 +280,9 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
         return true;
     }
 
-    const auto replication = Find(replicationId);
-    return CommittingTxId && replication && replication->GetDesiredState() == TReplication::EState::Done;
+    const auto replication = GetSingle();
+    return CommittingTxId && replication && replication->GetId() == replicationId
+        && replication->GetDesiredState() == TReplication::EState::Done;
 }
 
 bool TController::StopsGlobalCommits(const TReplication& replication) const {

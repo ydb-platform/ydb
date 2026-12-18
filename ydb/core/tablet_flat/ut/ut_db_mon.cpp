@@ -465,6 +465,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             UNIT_ASSERT_STRING_CONTAINS(html, "Restart browsing");
             UNIT_ASSERT(!html.Contains("<tbody>"));
         }
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("KeyPart=%ED%A0%80", 107), "Invalid or unsupported key value.");
         auto html = env.Request("RowsOffset=00");
         UNIT_ASSERT_VALUES_EQUAL(CountSubstrings(html, "<tr>"), 1 + 100);
         UNIT_ASSERT_STRING_CONTAINS(html, "Live data.");

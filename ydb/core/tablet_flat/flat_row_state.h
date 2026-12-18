@@ -10,7 +10,13 @@ namespace NTable {
 
     class TRowState {
     public:
-        TRowState(size_t slots = 0)
+        enum class EBlobPayloads : ui8 {
+            Load,
+            Skip, // Cell operations are available, blob payloads are not.
+        };
+
+        TRowState(size_t slots = 0, EBlobPayloads blobPayloads = EBlobPayloads::Load)
+            : BlobPayloads(blobPayloads)
         {
             Init(slots);
         }
@@ -36,11 +42,8 @@ namespace NTable {
         ui32 Need() const noexcept { return Need_; }
         ui32 Left() const noexcept { return Left_; }
         TPos Size() const noexcept { return Cells.size(); }
-<<<<<<< HEAD
-=======
         void SkipBlobPayloads() noexcept { BlobPayloads = EBlobPayloads::Skip; }
         bool LoadBlobPayloads() const noexcept { return BlobPayloads == EBlobPayloads::Load; }
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
 
         bool operator==(ERowOp rop) const noexcept
         {
@@ -159,6 +162,7 @@ namespace NTable {
 
     private:
         ERowOp Rop = ERowOp::Absent;
+        EBlobPayloads BlobPayloads;
         ui32 Need_ = 0;     /* Dangled cells state      */
         ui32 Left_ = 0;     /* Cells with unknown state */
         TStackVec<TCellOp, 64> State;

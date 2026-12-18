@@ -4,6 +4,7 @@
 
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
+#include <yql/essentials/utils/utf8.h>
 
 #include <ydb/library/actors/protos/actors.pb.h>
 #include <library/cpp/string_utils/base64/base64.h>
@@ -116,7 +117,11 @@ bool DecodeKey(const TTableInfo& table, const TString& prefix, TStringBuf token,
         return false;
     }
     try {
-        if (!TSerializedCellVec::TryParse(Base64StrictDecodeUneven(token), key)) {
+        const size_t tail = token.size() % 4;
+        auto decoded = tail
+            ? Base64StrictDecode(TString(token) + TString(4 - tail, '='))
+            : Base64StrictDecode(token);
+        if (!TSerializedCellVec::TryParse(std::move(decoded), key)) {
             return false;
         }
     } catch (const yexception&) {
@@ -244,7 +249,7 @@ TStringBuf ParseKey(const TTableInfo& table, const TCgiParameters& cgi, bool exa
         case N::Uint64: number(ui64{}); break;
         case N::String:
         case N::Utf8:
-            if (type == N::Utf8 && !IsUtf<StrictUTF8::Yes>(value)) return "Invalid or unsupported key value.";
+            if (type == N::Utf8 && !NYql::IsUtf8(value)) return "Invalid or unsupported key value.";
             cells[i] = TCell(value.data(), value.size());
             break;
         default:

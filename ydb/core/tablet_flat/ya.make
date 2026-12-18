@@ -140,6 +140,7 @@ PEERDIR(
     ydb/core/io_formats/json
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
+    yql/essentials/utils
     ydb/library/mkql_proto/protos
 )
 

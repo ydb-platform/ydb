@@ -131,8 +131,6 @@ Y_UNIT_TEST_SUITE(DBase) {
         UNIT_ASSERT(subset->Flatten.size() == 3 && subset->Frozen.size() == 3);
     }
 
-<<<<<<< HEAD
-=======
     Y_UNIT_TEST(PrechargeOverlappingLevels)
     {
         TDbExec db;
@@ -254,7 +252,6 @@ Y_UNIT_TEST_SUITE(DBase) {
         db->Commit(stamp, false);
     }
 
->>>>>>> 388c00bfac3 (Bound local table reads in the tablet developer UI (#63436))
     Y_UNIT_TEST(Defaults)
     {
         TDbExec me;

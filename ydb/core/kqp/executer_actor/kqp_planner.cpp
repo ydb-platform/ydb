@@ -225,8 +225,28 @@ bool TKqpPlanner::RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasks
     return true;
 }
 
-void TKqpPlanner::DropUnstartedTasks() {
-    PendingComputeTasks.clear();
+void TKqpPlanner::ReleaseTasksNeverSent() {
+    THashSet<ui64> sentTaskIds;
+    for (const auto& request : Requests) {
+        if (!request.Submitted) {
+            continue;
+        }
+        for (ui64 taskId : request.TaskIds) {
+            sentTaskIds.insert(taskId);
+        }
+    }
+    if (sentTaskIds.empty()) {
+        PendingComputeTasks.clear();
+        return;
+    }
+
+    THashSet<ui64> stillPending;
+    for (ui64 taskId : PendingComputeTasks) {
+        if (sentTaskIds.contains(taskId)) {
+            stillPending.insert(taskId);
+        }
+    }
+    PendingComputeTasks.swap(stillPending);
 }
 
 std::unique_ptr<IEventHandle> TKqpPlanner::MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit) {
@@ -257,6 +277,7 @@ TKqpPlanner::EStartKqpTasksSendStatus TKqpPlanner::SendStartKqpTasksRequest(ui32
         YQL_ENSURE(requestData.NodeId != target.NodeId());
         LOG_D("Try to retry after NODE_SHUTTING_DOWN, run tasks locally, requestId: " << requestId);
         requestData.NodeId = target.NodeId();
+        requestData.Submitted = true;
         TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
             CalcSendMessageFlagsForNode(target.NodeId()), requestId, nullptr, ExecuterSpan.GetTraceId()));
         return EStartKqpTasksSendStatus::Sent;
@@ -278,6 +299,7 @@ TKqpPlanner::EStartKqpTasksSendStatus TKqpPlanner::SendStartKqpTasksRequest(ui32
             if (RejectRemoteOversize(*targetNode, *ev)) {
                 return EStartKqpTasksSendStatus::TooLarge;
             }
+            requestData.Submitted = true;
             TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(anotherTarget, ExecuterId, ev.release(),
                 CalcSendMessageFlagsForNode(*targetNode), requestId,  nullptr, ExecuterSpan.GetTraceId()));
             requestData.RetryNumber++;
@@ -296,6 +318,7 @@ TKqpPlanner::EStartKqpTasksSendStatus TKqpPlanner::SendStartKqpTasksRequest(ui32
     }
 
     requestData.RetryNumber++;
+    requestData.Submitted = true;
 
     TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
         requestData.Flag, requestId,  nullptr, ExecuterSpan.GetTraceId()));
@@ -399,7 +422,6 @@ std::unique_ptr<IEventHandle> TKqpPlanner::Submit() {
         const auto check = CheckStartRequestSize(*requestData.SerializedRequest, true,
             std::numeric_limits<ui64>::max(), limit);
         if (check.SerializedSize > limit) {
-            DropUnstartedTasks();
             LOG_E("Abort execution. Start request for node " << *nodeId
                 << " serialized size " << check.SerializedSize
                 << " exceeds interconnect limit " << limit
@@ -416,7 +438,6 @@ std::unique_ptr<IEventHandle> TKqpPlanner::Submit() {
         ui64 nodeId = Requests[reqId].NodeId;
         auto target = MakeKqpNodeServiceID(nodeId);
         if (SendStartKqpTasksRequest(reqId, target) == EStartKqpTasksSendStatus::TooLarge) {
-            DropUnstartedTasks();
             auto abort = std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
                 StartRequestLimitError);
             return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, abort.release());
@@ -784,7 +805,6 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             if (check.TaskLimitExceeded) {
                 LOG_E("Abort execution. Task #" << check.OffendingTaskId << " size is too big: "
                     << check.OffendingTaskSize << " > " << MaxTaskSize);
-                DropUnstartedTasks();
                 auto abort = std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
                     TStringBuilder() << "Datashard program size limit exceeded ("
                         << check.OffendingTaskSize << " > " << MaxTaskSize << ")");

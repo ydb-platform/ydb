@@ -1,10 +1,17 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/base/hive.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/executer_actor/kqp_planner.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
+
+#include <util/generic/scope.h>
+
+#include <atomic>
 
 namespace NKikimr::NKqp {
 
@@ -136,6 +143,92 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         )", NYdb::FormatResultSetYson(result.GetResultSet(0)));
     }
     */
+
+    Y_UNIT_TEST(OversizedRemoteStartRequestFailsScan) {
+        TKikimrSettings settings;
+        settings.SetNodeCount(2);
+        TKikimrRunner kikimr(settings);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto sessionResult = tableClient.CreateSession().GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(sessionResult.GetStatus(), EStatus::SUCCESS, sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        const auto firstNodeId = runtime->GetFirstNodeId();
+
+        {
+            auto sender = runtime->AllocateEdgeActor();
+            runtime->SendToPipe(runtime->GetAppData().DomainsInfo->GetHive(), sender,
+                new TEvHive::TEvDrainNode(firstNodeId), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            runtime->GrabEdgeEventRethrow<TEvHive::TEvDrainNodeResult>(handle, TDuration::Seconds(30));
+        }
+
+        {
+            TDescribeTableSettings describeSettings = TDescribeTableSettings()
+                .WithTableStatistics(true)
+                .WithPartitionStatistics(true)
+                .WithShardNodesInfo(true);
+            bool moved = false;
+            for (int i = 0; i < 10 && !moved; ++i) {
+                auto described = session.DescribeTable("/Root/TwoShard", describeSettings).ExtractValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(described.GetStatus(), EStatus::SUCCESS, described.GetIssues().ToString());
+                const auto& stats = described.GetTableDescription().GetPartitionStats();
+                moved = !stats.empty();
+                for (const auto& part : stats) {
+                    if (part.LeaderNodeId != firstNodeId + 1) {
+                        moved = false;
+                    }
+                }
+                if (!moved) {
+                    Sleep(TDuration::Seconds(2));
+                }
+            }
+            UNIT_ASSERT_C(moved, "TwoShard partitions did not move to the second node");
+        }
+
+        const auto savedLimit = GetMaxSerializedStartRequestSize();
+        Y_DEFER {
+            SetMaxSerializedStartRequestSizeForTest(savedLimit);
+        };
+        SetMaxSerializedStartRequestSizeForTest(1);
+
+        std::atomic<int> remoteStarts{0};
+        auto previousObserver = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvKqpNode::TEvStartKqpTasksRequest::EventType
+                && ev->Recipient.NodeId() != ev->Sender.NodeId())
+            {
+                remoteStarts.fetch_add(1, std::memory_order_relaxed);
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER {
+            runtime->SetObserverFunc(previousObserver);
+        };
+
+        {
+            TStreamExecScanQuerySettings scanSettings;
+            scanSettings.ClientTimeout(TDuration::Seconds(30));
+            auto it = tableClient.StreamExecuteScanQuery(R"(
+                SELECT * FROM `/Root/TwoShard`
+            )", scanSettings).GetValueSync();
+            StreamResultToYson(it, false, EStatus::PRECONDITION_FAILED, "interconnect size limit");
+            UNIT_ASSERT_VALUES_EQUAL(remoteStarts.load(), 0);
+        }
+
+        SetMaxSerializedStartRequestSizeForTest(savedLimit);
+        runtime->SetObserverFunc(previousObserver);
+
+        {
+            TStreamExecScanQuerySettings scanSettings;
+            scanSettings.ClientTimeout(TDuration::Seconds(30));
+            auto it = tableClient.StreamExecuteScanQuery(R"(
+                SELECT * FROM `/Root/TwoShard`
+            )", scanSettings).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            StreamResultToYson(it);
+        }
+    }
 }
 
 } // namespace NKikimr::NKqp

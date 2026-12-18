@@ -225,7 +225,14 @@ private:
             (trace_id, TraceId()));
 
         ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::ScanExecuterRunTasks, ExecuterSpan.GetTraceId(), "RunTasks", NWilson::EFlags::AUTO_END);
-        ExecuteScanTx();
+        if (!ExecuteScanTx()) {
+            // The abort is already queued. CheckExecutionComplete would treat a
+            // plan with no pending tasks as SUCCESS and leave that abort unhandled.
+            if (Planner && !Planner->GetPendingComputeActors().empty()) {
+                Become(&TKqpScanExecuter::ExecuteState);
+            }
+            return;
+        }
 
         if (CheckExecutionComplete()) {
             return;
@@ -252,12 +259,13 @@ public:
     }
 
 private:
-    void ExecuteScanTx() {
-
-        if (!BuildPlannerAndSubmitTasks())
-            return;
+    bool ExecuteScanTx() {
+        if (!BuildPlannerAndSubmitTasks()) {
+            return false;
+        }
 
         LWTRACK(KqpScanExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, Planner->GetnComputeTasks(), Planner->GetnComputeTasks());
+        return true;
     }
 
 private:

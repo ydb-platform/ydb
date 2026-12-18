@@ -28,6 +28,9 @@ class TKqpPlanner {
         ui64 NodeId;
         ui32 RetryNumber = 0;
         ui32 CurrentDelay = 0;
+        // Set only after the event is handed to the mailbox. A rejected request
+        // stays false, so shutdown can drop its tasks without waiting for them.
+        bool Submitted = false;
         std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializedRequest;
 
         explicit TRequestData(TVector<ui64>&& taskIds, ui64 flag, ui64 nodeId)
@@ -88,8 +91,12 @@ public:
     TProgressStat::TEntry CalculateConsumptionUpdate();
     void ShiftConsumption();
     // Returns an abort event when a request that would leave this node does not
-    // fit into the interconnect limit. Nothing has been sent in that case.
+    // fit into the interconnect limit. Requests already handed to the mailbox
+    // stay tracked; the rest stay pending until ReleaseTasksNeverSent().
     std::unique_ptr<IEventHandle> Submit();
+    // Drops tasks whose start request was never sent. Tasks of a sent request
+    // and already started actors stay, so shutdown still waits for them.
+    void ReleaseTasksNeverSent();
     const TString& GetStartRequestLimitError() const {
         return StartRequestLimitError;
     }
@@ -117,7 +124,6 @@ private:
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
     TMaybe<ui32> NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId) const;
     bool RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request);
-    void DropUnstartedTasks();
     std::unique_ptr<IEventHandle> MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit);
 
     void LogMemoryStatistics(const TLogFunc& logFunc);

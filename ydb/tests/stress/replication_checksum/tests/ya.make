@@ -18,7 +18,6 @@ PEERDIR(
     ydb/tests/library
     ydb/tests/library/replication
     ydb/tests/library/stress
-    ydb/tests/stress/replication_checksum/workload
 )
 
 END()

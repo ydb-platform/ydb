@@ -117,6 +117,13 @@ namespace NKikimr::NStorage {
     bool TDistributedConfigKeeper::ApplyStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (!StorageConfig || StorageConfig->GetGeneration() < config.GetGeneration() ||
                 (!IsSelfStatic && !config.GetGeneration() && !config.GetSelfManagementConfig().GetEnabled())) {
+            if (config.HasCompressedStorageYaml()) {
+                YDB_LOG_CRIT(UnsupportedStorageYaml,
+                    {"marker", "NWDC97"},
+                    {"generation", config.GetGeneration()});
+                Halt();
+                return false;
+            }
             if (!IsSelfStatic && Cfg->BridgeConfig) {
                 const auto registry = GetPileRegistry(config, Cfg->BridgeConfig.get());
                 const auto *nodeInfo = Cfg->DynamicNodeConfig && Cfg->DynamicNodeConfig->HasNodeInfo()
@@ -149,9 +156,6 @@ namespace NKikimr::NStorage {
                 // and _fetched_ config hash
                 MainConfigFetchYamlHash = NYaml::GetConfigHash(MainConfigFetchYaml);
             }
-
-            // now extract the additional storage section
-            StorageConfigYaml = GetStorageYaml(config);
 
             SelfManagementEnabled = (!IsSelfStatic || BaseConfig->GetSelfManagementConfig().GetEnabled()) &&
                 config.GetSelfManagementConfig().GetEnabled() &&
@@ -254,6 +258,10 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::ApplyCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.HasCompressedStorageYaml()) {
+            ApplyStorageConfig(config); // halt if the incompatible configuration supersedes ours
+            return;
+        }
         FanOutReversePush(&config); // send this configuration to all direct bound nodes (before they get possibly unbound)
         ApplyStorageConfig(config);
 
@@ -719,18 +727,6 @@ namespace NKikimr::NStorage {
             return ex.what();
         }
         return std::nullopt;
-    }
-
-    std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config) {
-        if (!config.HasCompressedStorageYaml()) {
-            return std::nullopt;
-        }
-        try {
-            TStringInput s(config.GetCompressedStorageYaml());
-            return TZstdDecompress(&s).ReadAll();
-        } catch (const std::exception& ex) {
-            Y_ABORT("CompressedStorageYaml format incorrect: %s", ex.what());
-        }
     }
 
     TBridgeInfo::TPtr TDistributedConfigKeeper::GenerateBridgeInfo(const NKikimrBlobStorage::TStorageConfig& config) {

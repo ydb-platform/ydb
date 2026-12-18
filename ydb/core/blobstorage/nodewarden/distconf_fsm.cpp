@@ -683,6 +683,9 @@ namespace NKikimr::NStorage {
             needsCommit = !published && RequiresCommitBarrier(*config);
         }
 
+        if (persistedConfig && persistedConfig->HasCompressedStorageYaml()) {
+            return {.ErrorReason = UnsupportedStorageYaml};
+        }
         const NKikimrBlobStorage::TStorageConfig *recoveryProposal = nullptr;
         if ((!persistedConfig || !persistedConfig->GetGeneration())
             && std::ranges::any_of(persistentConfigs | std::views::values, [&](const auto& info) {
@@ -1273,8 +1276,8 @@ namespace NKikimr::NStorage {
         if (task.Request.HasProposeStorageConfig()) {
             const auto& request = task.Request.GetProposeStorageConfig();
             const auto& proposed = request.GetConfig();
-            if (!request.GetSupportsDataCenterQuorum() && (HasExcludedDataCenters(*StorageConfig)
-                    || RequiresDataCenterQuorumSupport(proposed))) {
+            if (proposed.HasCompressedStorageYaml() || (!request.GetSupportsDataCenterQuorum()
+                    && (HasExcludedDataCenters(*StorageConfig) || RequiresDataCenterQuorumSupport(proposed)))) {
                 TEvGather::TProposeStorageConfig::TStatus *status = task.Response.MutableProposeStorageConfig()->AddStatus();
                 SelfNode.Serialize(status->MutableNodeId());
                 status->SetStatus(TEvGather::TProposeStorageConfig::ERROR);

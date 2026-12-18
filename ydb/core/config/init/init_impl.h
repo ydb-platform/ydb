@@ -115,9 +115,7 @@ struct TFileConfigOptions {
 
 struct TYamlConfigs {
     std::optional<TString> Main;
-    std::optional<TString> Storage;
     TString MainSource;
-    std::optional<TString> StorageSource;
     bool LoadedFromStore = false;
     bool AllowUnknownFields = false;
 };
@@ -1202,11 +1200,9 @@ public:
             auto dir = fs::path(CommonAppOptions.ConfigDirPath.c_str());
 
             if (auto path = dir / STORAGE_CONFIG_NAME; fs::is_regular_file(path)) {
-                yamlConfigs.Storage.emplace(ProtoConfigFileProvider.GetProtoFromFile(path.string(), ErrorCollector));
-                yamlConfigs.StorageSource = TStringBuilder() << "storage YAML config file " << TString(path.string()).Quote();
-                if (csk) {
-                    csk->VerifyStorageConfig(*yamlConfigs.Storage);
-                }
+                throw TInitializationException("YDBE-10027")
+                    << "Dedicated storage configuration " << TString(path.string()).Quote()
+                    << " is no longer supported. Switch to a single config.yaml with the previous version before upgrading.";
             }
 
             if (auto path = dir / CONFIG_NAME; fs::is_regular_file(path)) {
@@ -1217,9 +1213,6 @@ public:
                 }
                 yamlConfigs.LoadedFromStore = true;
                 yamlConfigs.AllowUnknownFields = true;
-            } else {
-                yamlConfigs.Storage.reset();
-                yamlConfigs.StorageSource.reset();
             }
         }
 
@@ -1246,13 +1239,10 @@ public:
         if (CommonAppOptions.IsStaticNode() && !yamlConfigs.Main && CommonAppOptions.NodeKind != NODE_KIND_YQ) {
             if (CommonAppOptions.SeedNodesFile) {
                 const auto& auth = authTokens && authTokens->HasNodeRegistrationToken() ? *authTokens : AppConfig.GetAuthConfig();
-                InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), yamlConfigs.Storage, auth);
+                InitConfigFromSeedNodes(yamlConfigs.Main.emplace(), auth);
                 Y_ABORT_UNLESS(yamlConfigs.Main);
                 yamlConfigs.MainSource = "main YAML config fetched from seed nodes";
                 yamlConfigs.AllowUnknownFields = true;
-                if (yamlConfigs.Storage) {
-                    yamlConfigs.StorageSource = "storage YAML config fetched from seed nodes";
-                }
             } else if (CommonAppOptions.ConfigDirPath) {
                 throw TInitializationException("YDBE-10012") << "YAML config is not provided for static node and no seed nodes given";
             }
@@ -1526,7 +1516,6 @@ public:
             , ConfigDirPath(appConfig.HasConfigDirPath() ? std::make_optional(appConfig.GetConfigDirPath()) : std::nullopt)
             , StoredConfigYaml(appConfig.HasStoredConfigYaml() ? std::make_optional(appConfig.GetStoredConfigYaml()) : std::nullopt)
             , StartupConfigYaml(appConfig.HasStartupConfigYaml() ? std::make_optional(appConfig.GetStartupConfigYaml()) : std::nullopt)
-            , StartupStorageYaml(appConfig.HasStartupStorageYaml() ? std::make_optional(appConfig.GetStartupStorageYaml()) : std::nullopt)
         {}
 
         ~TAppConfigFieldsPreserver() {
@@ -1539,9 +1528,6 @@ public:
             if (StartupConfigYaml) {
                 AppConfig.SetStartupConfigYaml(*StartupConfigYaml);
             }
-            if (StartupStorageYaml) {
-                AppConfig.SetStartupStorageYaml(*StartupStorageYaml);
-            }
         }
 
     private:
@@ -1549,7 +1535,6 @@ public:
         std::optional<TString> ConfigDirPath;
         std::optional<NKikimrBlobStorage::TYamlConfig> StoredConfigYaml;
         std::optional<TString> StartupConfigYaml;
-        std::optional<TString> StartupStorageYaml;
     };
 
     void InitStaticNode() {
@@ -1652,9 +1637,6 @@ public:
         clusterName = ClusterName;
         configsDispatcherInitInfo.InitialConfig = appConfig;
         configsDispatcherInitInfo.StartupConfigYaml = appConfig.GetStartupConfigYaml();
-        if (appConfig.HasStartupStorageYaml()) {
-            configsDispatcherInitInfo.StartupStorageYaml = appConfig.GetStartupStorageYaml();
-        }
         configsDispatcherInitInfo.ItemsServeRules = std::monostate{},
         configsDispatcherInitInfo.Labels = Labels;
         configsDispatcherInitInfo.DebugInfo = TDebugInfo {
@@ -1694,8 +1676,7 @@ public:
         }
     }
 
-    void InitConfigFromSeedNodes(TString& mainYamlConfigString, std::optional<TString>& storageYamlConfigString,
-            const NKikimrProto::TAuthConfig& auth) {
+    void InitConfigFromSeedNodes(TString& mainYamlConfigString, const NKikimrProto::TAuthConfig& auth) {
         if (!AppConfig.GetConfigDirPath()) {
             throw TInitializationException("YDBE-10019") << "Seed nodes file provided, but config dir path is not set";
         }
@@ -1727,8 +1708,6 @@ public:
                 << "No main YAML config has been provided from seed nodes for static node";
         }
 
-        storageYamlConfigString = result->GetStorageYamlConfig();
-
         if (result->IsTransient()) {
             // we do not want to save transient configs into filesystem
             return;
@@ -1736,17 +1715,17 @@ public:
 
         const fs::path configDirPath(AppConfig.GetConfigDirPath().c_str());
 
-        auto saveConfig = [&](const TString& config, const TString& configName) {
+        auto saveConfig = [&] {
             try {
-                fs::path tempPath = configDirPath / (TStringBuilder() << configName << "."
+                fs::path tempPath = configDirPath / (TStringBuilder() << CONFIG_NAME << "."
                     << Sprintf("%08" PRIx32, RandomNumber<ui32>())).c_str();
-                *std::make_unique<TFileOutput>(tempPath) << config;
+                *std::make_unique<TFileOutput>(tempPath) << mainYamlConfigString;
                 if (Chmod(tempPath.string().c_str(), S_IRUSR | S_IRGRP | S_IROTH) != 0) {
                     NFs::Remove(tempPath.string());
                     return false;
                 }
 
-                fs::path configPath = configDirPath / configName.c_str();
+                fs::path configPath = configDirPath / CONFIG_NAME;
                 if (!NFs::Rename(tempPath.string(), configPath.string())) {
                     NFs::Remove(tempPath.string());
                     return false;
@@ -1758,28 +1737,10 @@ public:
             }
         };
 
-        const bool mainError = !saveConfig(mainYamlConfigString, CONFIG_NAME);
-        const bool storageError = storageYamlConfigString && !saveConfig(*storageYamlConfigString, STORAGE_CONFIG_NAME);
-
-        if (mainError || storageError) {
-            TStringBuilder errorMsg;
-            errorMsg << "Failed to save configs: ";
-            if (mainError) {
-                errorMsg << "main config";
-            }
-            if (storageError) {
-                if (mainError) {
-                    errorMsg << ", ";
-                }
-                errorMsg << "storage config";
-            }
-            throw TInitializationException("YDBE-10022") << errorMsg;
-        } else if (storageYamlConfigString) {
-            Logger.Out() << "Initialized main and storage configs in " << configDirPath << "/"
-                << CONFIG_NAME << " and " << STORAGE_CONFIG_NAME << Endl;
-        } else {
-            Logger.Out() << "Initialized config in " << configDirPath << "/" << CONFIG_NAME << Endl;
+        if (!saveConfig()) {
+            throw TInitializationException("YDBE-10022") << "Failed to save config to " << configDirPath << "/" << CONFIG_NAME;
         }
+        Logger.Out() << "Initialized config in " << configDirPath << "/" << CONFIG_NAME << Endl;
     }
 
     void ApplyActualDynConfigFromYaml(const NKikimrConfig::TAppConfig& yamlConfig, const NKikimrConfig::TAppConfig& regularConfig) {

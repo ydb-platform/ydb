@@ -27,7 +27,7 @@
 
 #include <ydb/library/yaml_config/yaml_config_parser.h>
 #include <google/protobuf/text_format.h>
-#include <library/cpp/json/json_reader.h>
+#include <library/cpp/streams/zstd/zstd.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/scope.h>
 
@@ -2443,41 +2443,13 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_EQUAL(disconnected, expected);
     }
 
-    // nodes take bridge config from the main config merged with the storage one, where the main config has precedence;
-    // bridged cluster can't lose its bridge config
-    Y_UNIT_TEST(MergedBridgeConfig) {
-        auto withPiles = [](TStringBuf piles) {
-            return NJson::ReadJsonFastTree(TStringBuilder() << R"({"config": {"bridge_config": {"piles": )" << piles
-                << "}}}");
-        };
-        const auto ab = withPiles(R"([{"name": "a"}, {"name": "b"}])");
-        const auto c = withPiles(R"([{"name": "c"}])");
-        const auto none = NJson::ReadJsonFastTree(R"({"config": {"erasure": "none"}})");
-        auto piles = [](const NJson::TJsonValue& main, const NJson::TJsonValue *storage) {
-            const auto bridgeConfig = NStorage::GetMergedBridgeConfig(main, storage, false);
-            TStringBuilder res;
-            for (const auto& pile : bridgeConfig.GetPiles()) {
-                res << (res.empty() ? "" : " ") << pile.GetName();
-            }
-            return res;
-        };
-        UNIT_ASSERT_VALUES_EQUAL(piles(ab, nullptr), "a b");
-        UNIT_ASSERT_VALUES_EQUAL(piles(ab, &c), "a b");
-        UNIT_ASSERT_VALUES_EQUAL(piles(none, &c), "c");
-        UNIT_ASSERT_VALUES_EQUAL(piles(NJson::TJsonValue(), &c), "c"); // main config is not stored
-        UNIT_ASSERT_VALUES_EQUAL(piles(none, &none), "");
-        UNIT_ASSERT_VALUES_EQUAL(piles(none, nullptr), "");
-
-        const auto unknown = withPiles(R"([{"name": "a", "x": 1}])");
-        UNIT_ASSERT_EXCEPTION(NStorage::GetMergedBridgeConfig(unknown, nullptr, false), yexception);
-        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetMergedBridgeConfig(unknown, nullptr, true).PilesSize(), 1);
-
+    Y_UNIT_TEST(BridgeConfigCannotBeRemoved) {
         NKikimrConfig::TBridgeConfig local;
         local.AddPiles()->SetName("pile0");
         local.AddPiles()->SetName("pile1");
         auto config = MakeTwoPileBridgedConfig("pile0", "pile1");
         bool changed = false;
-        const auto error = NStorage::UpdatePileRegistry(NStorage::GetMergedBridgeConfig(none, nullptr, false), &config,
+        const auto error = NStorage::UpdatePileRegistry({}, &config,
             &local, nullptr, &changed);
         UNIT_ASSERT(error);
         UNIT_ASSERT_STRING_CONTAINS(*error, "bridged cluster can't run without bridge config");
@@ -2636,6 +2608,36 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         result = query();
         UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "halted");
+    }
+
+    Y_UNIT_TEST(RejectPersistedStorageYaml) {
+        auto committed = MakeStorageConfig(1, 1);
+        committed.MutableSelfManagementConfig()->SetEnabled(true);
+        committed.SetExpectedStorageYamlVersion(1);
+        UNIT_ASSERT(!NStorage::ValidateConfig(committed));
+        {
+            TStringOutput output(*committed.MutableCompressedStorageYaml());
+            TZstdCompress zstd(&output);
+            zstd << "metadata: {kind: StorageConfig, version: 0}\nconfig: {}\n";
+        }
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&committed);
+        const auto error = NStorage::ValidateConfig(committed);
+        UNIT_ASSERT(error);
+        UNIT_ASSERT_STRING_CONTAINS(*error, "storage.yaml");
+
+        auto base = MakeStorageConfig(1, 0);
+        base.MutableSelfManagementConfig()->SetEnabled(true);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&base);
+        TNodeWardenTestState state;
+        auto& disk = state.Metadata[std::pair<ui32, TString>{1, "/dev/disk1_1"}];
+        disk.MutableCommittedStorageConfig()->CopyFrom(committed);
+        TTestActorSystem runtime(1);
+        runtime.Start();
+        Y_DEFER { runtime.Stop(); };
+        const auto keeper = RegisterKeeper(runtime, base, 1, state);
+        UNIT_ASSERT(SimUntil(runtime, [&] { return !runtime.WrapInActorContext(keeper, [](IActor*) {}); }));
+        UNIT_ASSERT(!state.NodeWardenConfigs.contains(1));
+        UNIT_ASSERT_VALUES_EQUAL(disk.GetCommittedStorageConfig().GetFingerprint(), committed.GetFingerprint());
     }
 
     Y_UNIT_TEST(DelayedConnectionNotificationDoesNotBreakBridgeGather) {
@@ -7628,6 +7630,23 @@ selector_config: []
         SetMetadataDiskGuid(nodeId, ev);
         return ReplyToReplaceController(runtime, nodeId, ev, edge)
             || (edge && CaptureInvokeResult(ev, edge, response));
+    }
+
+    Y_UNIT_TEST(RejectDedicatedStorageReplace) {
+        TCommitConfirmationFixture fixture;
+        fixture.Start();
+        const auto root = fixture.Root();
+        const auto edge = fixture.Runtime.AllocateEdgeActor(root.NodeId());
+        auto request = fixture.MakeReplaceRequest();
+        auto *replace = request->Record.MutableReplaceStorageConfig();
+        replace->SetDedicatedStorageSectionConfigMode(true);
+        replace->SetSwitchDedicatedStorageSection(true);
+        replace->SetStorageYAML("metadata: {kind: StorageConfig, version: 0, cluster: ''}\nconfig: {}");
+        fixture.Runtime.Send(new IEventHandle(root, edge, request.release()), root.NodeId());
+        const auto response = fixture.Runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_C(record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, record.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(record.GetErrorReason(), "storage.yaml");
     }
 
     Y_UNIT_TEST(ReplaceDoesNotReadmitAnErasedVotingDisk) {

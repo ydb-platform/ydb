@@ -6,10 +6,15 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/actors/core/log.h>
+
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/writer/json.h>
 
 #include <util/generic/is_in.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
+#include <util/stream/str.h>
 
 namespace NMonitoring::NAudit {
 
@@ -23,6 +28,12 @@ namespace {
 
     // audit event has limit of 4 MB, but we limit body size to 2 MB
     const size_t MAX_AUDIT_BODY_SIZE = 2_MB - TRUNCATED_SUFFIX.size();
+
+    const NJson::TJsonReaderConfig JSON_READER_CONFIG = [] {
+        NJson::TJsonReaderConfig config;
+        config.MaxDepth = 3;
+        return config;
+    }();
 
     ERequestStatus GetStatus(const NHttp::THttpOutgoingResponsePtr response) {
         auto status = response.Get()->Status;
@@ -57,6 +68,37 @@ namespace {
         }
         return policy;
     }
+}
+
+TString ExtractAuditBody(const NHttp::THttpRequest& request) {
+    TStringStream maskedBody;
+    TStringBuf body = request.Body;
+    // POST /login authenticates with the top-level JSON password.
+    if (!body.empty() &&
+        request.Method == "POST" &&
+        request.GetURI() == "/login" &&
+        NHttp::THeaders(request.Headers).Get("Content-Type").Before(';') == "application/json" &&
+        !body.Contains('\0') // NJson treats a literal NUL as end-of-input.
+    ) {
+        NJson::TJsonValue json;
+        const bool parsed = NJson::ReadJsonTree(body, &JSON_READER_CONFIG, &json);
+        if (parsed && json.Has("password")) {
+            json["password"] = "***";
+            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
+            try {
+                writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+            } catch (const NJsonWriter::TError&) {
+                YDB_LOG_WARN_COMP(NActorsServices::HTTP, "Failed to serialize masked POST /login body for audit");
+                // An empty result omits the body from both audit phases.
+                return {};
+            }
+            body = maskedBody.Str();
+        }
+    }
+    if (body.size() > MAX_AUDIT_BODY_SIZE) {
+        return TStringBuilder() << body.Head(MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
+    }
+    return TString(body);
 }
 
 TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
@@ -123,6 +165,7 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
         return;
     }
 
+<<<<<<< HEAD
     TString remoteAddress = ExtractRemoteAddress(request.Get());
 
     AddAuditLogPart("component", MONITORING_COMPONENT_NAME);
@@ -144,6 +187,13 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
 
         AddAuditLogPart("body", auditBody);
     }
+=======
+    RemoteAddress = ExtractRemoteAddress(request.Get());
+    Method = TString(request->Method);
+    Url = TString(request->URL.Before('?'));
+    Params = ToString(request->URL.After('?'));
+    Body = ExtractAuditBody(*request);
+>>>>>>> b484c89a2d0 (Mask passwords in monitoring audit logs for POST /login (#62749))
 }
 
 void TAuditCtx::AddAuditLogParts(const TAuditParts& parts) {

@@ -1,5 +1,6 @@
 #include "sql_query.h"
 
+#include "sql_checksum.h"
 #include "select_yql.h"
 #include "sql_expression.h"
 #include "sql_select.h"
@@ -91,6 +92,7 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
+        "bootstrap",
         "availability_period",
     };
 
@@ -1260,9 +1262,16 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             }
 
             const TString id = Id(node.GetRule_object_ref4().GetRule_id_or_at2(), *this).second;
+            TString mode = "drop";
+            if (node.HasBlock5()) {
+                mode += "Cascade";
+            }
+            if (node.HasBlock6()) {
+                mode += "Force";
+            }
             AddStatementToBlocks(blocks, BuildDropAsyncReplication(Ctx_.Pos(),
                                                                    BuildTablePath(Ctx_.GetPrefixPath(context.ServiceId, context.Cluster), id),
-                                                                   node.HasBlock5(), context));
+                                                                   mode, context));
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore35: {
@@ -2419,6 +2428,15 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             blocks.push_back(materializeNode);
             auto refNode = BuildYqlSubqueryRef(materializeNode, ref);
             PushNamedNode(intoPos, varName, refNode);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore71: {
+            auto node = TChecksumTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core71().GetRule_checksum_table_stmt1());
+            if (!node) {
+                return false;
+            }
+
+            AddStatementToBlocks(blocks, node);
             break;
         }
         case TRule_sql_stmt_core::ALT_NOT_SET:

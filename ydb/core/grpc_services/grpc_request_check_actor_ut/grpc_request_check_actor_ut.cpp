@@ -68,6 +68,7 @@ struct TTestSetup {
         auto settings = TServerSettings(KikimrPort, authConfig);
         settings.SetUseRealThreads(useRealThreads);
         settings.SetEnableAccessServiceBulkAuthorization(true);
+        settings.SetUseRealThreads(useRealThreads);
         settings.SetDomainName("Root");
         settings.CreateTicketParser = NKikimr::CreateTicketParser;
         return settings;

@@ -90,6 +90,7 @@ SRCS(
     datashard_change_sender_activation.cpp
     datashard_change_sending.cpp
     datashard_common_upload.cpp
+    datashard_database_freeze.cpp
     datashard_dep_tracker.cpp
     datashard_dep_tracker.h
     datashard_direct_erase.cpp
@@ -231,6 +232,11 @@ SRCS(
     build_index/build_index_scan_manager.cpp
     build_index/secondary_index.cpp
     build_index/unique_index.cpp
+    build_index/table_range_reader.h
+    build_index/vector_resolve_actor.h
+    build_index/delta_kmeans.cpp
+    build_index/table_range_reader.cpp
+    build_index/vector_resolve_actor.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(backup_restore_traits.h)
@@ -269,6 +275,8 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/formats
     ydb/core/io_formats/ydb_dump
+    ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme
@@ -327,9 +335,11 @@ RECURSE_FOR_TESTS(
     ut_change_exchange
     ut_column_stats
     ut_compaction
+    ut_database_freeze
     ut_disk_quotas
     ut_direct_restore
     ut_erase_rows
+    ut_erase_rows_proxy
     ut_export
     ut_external_blobs
     ut_followers

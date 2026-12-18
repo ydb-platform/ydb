@@ -1,5 +1,6 @@
 #include "manager.h"
 
+#include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -9,6 +10,14 @@ namespace NKikimr::NColumnShard {
 void TLockFeatures::SetTxId(const ui64 txId) {
     AFL_VERIFY(!TxId || TxId == txId)("tx_id", txId)("lock_id", GetLockId())("tx_id_assigned", TxId);
     TxId = txId;
+}
+
+bool TLockFeatures::TryProposeTransaction(const ui64 txId) {
+    if (NeedsAborting()) {
+        return false;
+    }
+    SetTxId(txId);
+    return true;
 }
 
 bool TLockFeatures::IsTxIdAssigned() const {
@@ -77,7 +86,7 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
             auto it = LockFeatures.try_emplace(lockId, lockId, 0).first;
             auto& lock = it->second;
 
-            lock.SetTxId(txId);
+            AFL_VERIFY(lock.TryProposeTransaction(txId))("lock_id", lockId)("tx_id", txId);
             // we cannot persist the lock state reliably and cheaply enough,
             // so if the shard restarted/crashed/whatever, we assume the lock is broken
             lock.SetBroken();
@@ -89,6 +98,25 @@ bool TOperationsManager::Load(NTabletFlatExecutor::TTransactionContext& txc) {
     }
 
     return true;
+}
+
+std::vector<ui64> TOperationsManager::GetLockIdsOfNotProposedTransactions() const {
+    std::vector<ui64> result;
+    for (const auto& [lockId, lock] : LockFeatures) {
+        if (!lock.IsTxIdAssigned()) {
+            result.push_back(lockId);
+        }
+    }
+    return result;
+}
+
+bool TOperationsManager::HasWriteOperations(const TInternalPathId pathId) const {
+    for (const auto& [_, operation] : Operations) {
+        if (operation->GetPathId().InternalPathId == pathId) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void TOperationsManager::BreakConflictingTxs(const TLockFeatures& lock) {
@@ -111,6 +139,40 @@ void TOperationsManager::BreakConflictingTxs(const TLockFeatures& lock) {
 void TOperationsManager::BreakConflictingTxs(const ui64 lockId) {
     auto& lock = GetLockVerified(lockId);
     BreakConflictingTxs(lock);
+}
+
+void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const TSchemeShardLocalPathId pathId) {
+    for (auto& [lockId, lock] : LockFeatures) {
+        // An abort is already cleaning up this lock.
+        if (lock.IsAborting()) {
+            continue;
+        }
+        const auto matchesPath = [&](const TUnifiedPathId& operationPathId) {
+            return operationPathId.SchemeShardLocalPathId == pathId;
+        };
+        bool matches = false;
+        for (const auto& operation : lock.GetWriteOperations()) {
+            matches |= matchesPath(operation->GetPathId());
+        }
+        for (const auto& event : lock.GetEvents()) {
+            matches |= matchesPath(event.GetObjectVerified().GetPathId());
+        }
+        if (!matches) {
+            continue;
+        }
+
+        if (lock.IsTxIdAssigned()) {
+            auto op = owner.GetProgressTxController().GetTxOperator(lock.GetTxId(), ETxOperatorStatus::Any, /*optional=*/true);
+            if (op && op->IsPlanned()) {
+                continue;
+            }
+            // Keep prepared participants: a plan may still arrive, and distributed commit
+            // must propagate the broken lock to the other participants.
+        }
+        // Do not abort the lock: erasing it would let a later write with the same lock id
+        // create a fresh unbroken lock and commit without the writes made before the move.
+        lock.SetBroken();
+    }
 }
 
 void TOperationsManager::CommitTransactionOnExecute(

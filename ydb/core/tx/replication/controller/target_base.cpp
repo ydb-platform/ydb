@@ -21,6 +21,20 @@ bool ShouldWaitForAttachment(const TReplication* replication) {
         && replication->GetDesiredState() == TReplication::EState::Paused;
 }
 
+bool CanAttachDestination(const TReplication* replication, ETargetKind kind) {
+    if (replication->GetState() == TReplication::EState::Removing
+        || replication->GetDesiredState() == TReplication::EState::Done)
+    {
+        return false;
+    }
+
+    if (replication->GetDesiredState() == TReplication::EState::Paused) {
+        return kind != ETargetKind::Topic && replication->GetConfig().GetInitialScan();
+    }
+
+    return true;
+}
+
 } // anonymous namespace
 
 TTargetBase::TConfigBase::TConfigBase(ETargetKind kind, const TString& srcPath, const TString& dstPath)
@@ -40,6 +54,10 @@ const TString& TTargetBase::TConfigBase::GetSrcPath() const {
 
 const TString& TTargetBase::TConfigBase::GetDstPath() const {
     return DstPath;
+}
+
+bool TTargetBase::TConfigBase::GetSrcIsImpl() const {
+    return false;
 }
 
 TTargetBase::TTargetBase(
@@ -240,6 +258,9 @@ const std::optional<TDuration> TTargetBase::GetLag() const {
 void TTargetBase::Progress(const TActorContext& ctx) {
     switch (DstState) {
     case EDstState::Creating:
+        if (Kind == ETargetKind::Topic && Replication->GetDesiredState() == TReplication::EState::Paused) {
+            break;
+        }
         if (!DstCreator && !ShouldWaitForAttachment(Replication)) {
             DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
         }
@@ -257,6 +278,9 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         }
         break;
     case EDstState::Ready:
+        if (Kind == ETargetKind::Topic) {
+            break;
+        }
         if (WorkerRegistar && WorkerRegistarProxy != Replication->GetYdbProxy()) {
             // Registration also captures connection settings for the workers.
             // Restart this read-only actor so both its proxy and settings refresh.
@@ -268,15 +292,16 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         }
         break;
     case EDstState::Alter: {
-        const bool needsCreator = !DstCreator && !DstPathId;
-        const bool canAttach = !ShouldWaitForAttachment(Replication)
-            && Replication->GetDesiredState() != TReplication::EState::Done;
         if (Workers) {
             RemoveWorkers(ctx);
-        } else if (needsCreator && canAttach) {
-            DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
-        } else if (!DstCreator && !DstAlterer) {
-            DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
+        } else if (!DstCreator) {
+            const bool canAttach = !DstPathId && CanAttachDestination(Replication, Kind)
+                && !ShouldWaitForAttachment(Replication);
+            if (canAttach) {
+                DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx));
+            } else if (!DstAlterer) {
+                DstAlterer = ctx.Register(CreateDstAlterer(Replication, Id, ctx));
+            }
         }
         break;
     }
@@ -290,6 +315,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         }
         break;
     case EDstState::Paused:
+    case EDstState::WaitingImport:
         break;
     case EDstState::Error:
         break;
@@ -298,6 +324,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
     if (DstCreator && Replication->GetYdbProxy()) {
         // ALTER can replace the source proxy while an attachment creator is
         // retained to reconcile local DDL that may already have been submitted.
+        // A config-only ALTER can replace the proxy while the creator is running.
         ctx.Send(DstCreator, new TEvPrivate::TEvUpdateYdbProxy(Replication->GetYdbProxy()));
     }
 }
@@ -324,6 +351,10 @@ void TTargetBase::Reset(TActorId& id) {
 }
 
 void TTargetBase::UpdateConfig(const NKikimrReplication::TReplicationConfig&) {
+}
+
+TString TTargetBase::GetSrcIndexPath() const {
+    Y_ABORT("Unreachable");
 }
 
 }

@@ -1663,11 +1663,17 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
     NextPartitionStreamId += PartitionStreamIdStep;
     PartitionStreams.insert_or_assign(partitionSessionId, partitionStream);
 
+    std::optional<uint64_t> retainedStartOffset;
+    if (msg.has_retained_start_offset()) {
+        retainedStartOffset = msg.retained_start_offset();
+    }
+
     // Send event to user.
     bool pushRes = EventsQueue->PushEvent(
         partitionStream,
         TReadSessionEvent::TStartPartitionSessionEvent(
-            partitionStream, msg.committed_offset(), msg.partition_offsets().end()),
+            partitionStream, msg.committed_offset(), msg.partition_offsets().start(),
+            msg.partition_offsets().end(), retainedStartOffset),
         deferred);
 
     if (!pushRes) {
@@ -1779,9 +1785,22 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         DirectReadSessionManager->StopPartitionSession(msg.partition_session_id());
     }
 
+    std::vector<TReadSessionEvent::TEndPartitionSessionEvent::TPartitionKeyRange> childPartitionKeyRanges;
+    childPartitionKeyRanges.reserve(msg.child_partition_key_ranges_size());
+    for (const auto& range : msg.child_partition_key_ranges()) {
+        auto& out = childPartitionKeyRanges.emplace_back();
+        if (range.has_from_bound()) {
+            out.FromBound = range.from_bound();
+        }
+        if (range.has_to_bound()) {
+            out.ToBound = range.to_bound();
+        }
+    }
+
     bool pushRes = EventsQueue->PushEvent(
             partitionStream,
-            TReadSessionEvent::TEndPartitionSessionEvent(partitionStream, std::move(adjacentPartitionIds), std::move(childPartitionIds)),
+            TReadSessionEvent::TEndPartitionSessionEvent(partitionStream, std::move(adjacentPartitionIds),
+                                                        std::move(childPartitionIds), std::move(childPartitionKeyRanges)),
             deferred);
     if (!pushRes) {
         AbortImpl(&deferred);

@@ -1,5 +1,6 @@
 #include "configs_dispatcher.h"
 #include "console.h"
+#include "console_configs_subscriber.h"
 #include "ut_helpers.h"
 
 #include <ydb/core/config/init/mock.h>
@@ -415,6 +416,117 @@ void SetSubscriptions(TTenantTestRuntime &runtime, TActorId aid, TVector<ui32> k
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TConfigsDispatcherTests) {
+    Y_UNIT_TEST(TestDelayedInitialConsoleNotificationDoesNotResubscribe) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        const auto owner = runtime.AllocateEdgeActor();
+        const auto subscriber = runtime.Register(CreateConfigsSubscriber(
+            owner, {(ui32)NKikimrConsole::TConfigItem::LogConfigItem}, {},
+            0, false, 0, {}, {}, TNodeInfo{TENANT1_1_NAME, "type1"}));
+
+        ui64 generation = 0;
+        ui32 fallbackRequests = 0;
+        TTestActorRuntime::TEventFilter previousFilter;
+        previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+            // Inspect the original event type before the tablet pipe forwards it.
+            if (ev->Sender == subscriber && ev->Type == TEvConsole::EvGetNodeConfigRequest) {
+                ++fallbackRequests;
+            }
+            return previousFilter(rt, ev);
+        });
+
+        bool acknowledged = false;
+        TAutoPtr<IEventHandle> delayedNotification;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->Sender == subscriber
+                && ev->GetTypeRewrite() == TEvConsole::EvConfigSubscriptionRequest) {
+                generation = ev->Get<TEvConsole::TEvConfigSubscriptionRequest>()->Record.GetGeneration();
+                UNIT_ASSERT_VALUES_EQUAL_C(generation, 1,
+                    "Waiting for the initial config must not restart the subscription");
+            }
+            if (ev->GetRecipientRewrite() == subscriber
+                && ev->GetTypeRewrite() == TEvConsole::EvConfigSubscriptionResponse) {
+                const auto& record = ev->Get<TEvConsole::TEvConfigSubscriptionResponse>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), 1);
+                acknowledged = true;
+            }
+            if (ev->GetRecipientRewrite() == subscriber
+                && ev->GetTypeRewrite() == TEvConsole::EvConfigSubscriptionNotification
+                && ev->Get<TEvConsole::TEvConfigSubscriptionNotification>()->Record.HasOrder()) {
+                delayedNotification = ev.Release();
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        // Process the acknowledgement while withholding Console's initial update.
+        runtime.WaitFor("subscription acknowledgement and initial notification", [&]() {
+            return acknowledged && delayedNotification;
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(fallbackRequests, 0,
+            "Waiting for the initial config must not issue a fallback GetNodeConfig request");
+        UNIT_ASSERT_VALUES_EQUAL(generation, 1);
+
+        const auto& initialRecord = delayedNotification->Get<TEvConsole::TEvConfigSubscriptionNotification>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(initialRecord.GetGeneration(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(initialRecord.GetOrder(), 1);
+        const auto initialConfig = initialRecord.GetConfig().SerializeAsString();
+        runtime.SetObserverFunc(observer);
+        runtime.Send(delayedNotification.Release());
+        auto notification = runtime.GrabEdgeEvent<TEvConsole::TEvConfigSubscriptionNotification>(owner);
+        UNIT_ASSERT_VALUES_EQUAL(notification->Get()->Record.GetGeneration(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(notification->Get()->Record.GetConfig().SerializeAsString(), initialConfig);
+        runtime.SetEventFilter(previousFilter);
+    }
+
+    Y_UNIT_TEST(TestLateNameserviceSubscriptionUsesProtoWhenYamlEnabled) {
+        using TConfigItem = NKikimrConsole::TConfigItem;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TAutoPtr<IEventHandle> handle;
+        InitConfigsDispatcher(runtime);
+
+        AddSubscriber(runtime, {TConfigItem::LogConfigItem});
+        runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+
+        NKikimrConfig::TAppConfig proto;
+        for (ui32 id : {1u, 2u}) {
+            const TString host = TStringBuilder() << "node" << id;
+            auto* node = proto.MutableNameserviceConfig()->AddNode();
+            node->SetNodeId(id);
+            node->SetHost(host);
+            node->SetInterconnectHost(host);
+            node->SetPort(19001);
+        }
+        CheckConfigure(runtime, Ydb::StatusIds::SUCCESS, MakeAddAction(MakeConfigItem(
+            TConfigItem::NameserviceConfigItem, proto, {}, {}, "", "", 1, TConfigItem::OVERWRITE, "")));
+
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, R"(
+metadata:
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  log_config:
+    cluster_name: nameservice-ready
+  nameservice_config:
+    node:
+      - node_id: 1
+        host: node1
+        interconnect_host: node1
+        port: 19001
+)");
+        // Wait until the dispatcher has applied the YAML before subscribing.
+        auto log = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(log->Config.GetLogConfig().GetClusterName(), "nameservice-ready");
+
+        AddSubscriber(runtime, {TConfigItem::NameserviceConfigItem});
+        auto notification = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+        const auto& nameservice = notification->Config.GetNameserviceConfig();
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.NodeSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.GetNode(0).GetNodeId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(nameservice.GetNode(1).GetNodeId(), 2);
+    }
+
     Y_UNIT_TEST(TestSubscriptionNotification) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
         TAutoPtr<IEventHandle> handle;

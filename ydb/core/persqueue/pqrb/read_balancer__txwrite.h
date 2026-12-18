@@ -97,6 +97,7 @@ struct TPersQueueReadBalancer::TTxWrite : public ITransaction {
             Self->Inited = true;
             Self->InitDone(ctx);
         }
+        Self->TryApplyReplicationConfig(ctx);
     }
 };
 

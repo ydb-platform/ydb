@@ -15,6 +15,10 @@
 namespace NKikimr::NReplication::NTestHelpers {
 
 class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
+public:
+    TFeatureFlags() {
+        FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+    }
 };
 
 enum class ERuntimeMode {
@@ -81,7 +85,11 @@ class TEnv {
         auto driverConfig = NYdb::TDriverConfig()
             .SetEndpoint(Endpoint)
             .SetDatabase(Database);
-        Driver = MakeHolder<NYdb::TDriver>(driverConfig);
+
+        // Synchronous endpoint discovery needs the simulated runtime to dispatch RPCs.
+        RunCall([&] {
+            Driver = MakeHolder<NYdb::TDriver>(driverConfig);
+        });
 
         YdbProxy = Server.GetRuntime()->Register(CreateYdbProxy(
             Endpoint, UseDatabase ? Database : "", false /* ssl */, "" /* cert */, std::forward<Args>(args)...));
@@ -101,7 +109,7 @@ class TEnv {
         ).ExtractValueSync();
 
         const auto& operation = result.operation();
-        UNIT_ASSERT_VALUES_EQUAL_C(operation.status(), Ydb::StatusIds::SUCCESS, operation.issues(0).message());
+        UNIT_ASSERT_VALUES_EQUAL(operation.status(), Ydb::StatusIds::SUCCESS);
 
         Ydb::Auth::LoginResult loginResult;
         operation.result().UnpackTo(&loginResult);
@@ -118,7 +126,9 @@ public:
         TAdaptiveThreadPool threadPool;
         threadPool.Start();
         auto future = NThreading::Async(std::forward<TFunc>(func), threadPool);
-        return GetRuntime().WaitFuture(std::move(future), TDuration::Seconds(60));
+        // External calls progress in wall time, independently of simulated timers.
+        // Rely on the test runner's wall-clock timeout to catch hangs.
+        return GetRuntime().WaitFuture(std::move(future));
     }
 
     TEnv(bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads, ui32 nodeCount = 1)
@@ -126,6 +136,7 @@ public:
             .SetDomainName(DomainName)
             .SetNodeCount(nodeCount)
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
+            .SetFeatureFlags(TFeatureFlags().FeatureFlags)
         )
         , Server(Settings)
         , Client(Settings)
@@ -135,10 +146,11 @@ public:
         }
     }
 
-    TEnv(const TFeatureFlags& featureFlags, bool init = true)
+    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads)
         : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, MakePqConfig())
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
+            .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
         )
         , Server(Settings)
         , Client(Settings)
@@ -191,6 +203,12 @@ public:
         }
     }
 
+    ~TEnv() {
+        RunCall([&] {
+            Server.ShutdownGRpc();
+        });
+    }
+
     template <typename... Args>
     auto ModifyOwner(Args&&... args) {
         return Client.ModifyOwner(std::forward<Args>(args)...);
@@ -222,6 +240,11 @@ public:
     template <typename... Args>
     auto CreateTable(Args&&... args) {
         return RunCall([&] { return Client.CreateTable(std::forward<Args>(args)...); });
+    }
+
+    template <typename... Args>
+    auto CreateIndexedTable(Args&&... args) {
+        return RunCall([&] { return Client.CreateIndexedTable(std::forward<Args>(args)...); });
     }
 
     template <typename... Args>

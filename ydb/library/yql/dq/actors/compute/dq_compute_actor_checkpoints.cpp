@@ -808,15 +808,17 @@ void TDqComputeActorCheckpoints::OnSinkStateCommitted(ui64 outputIndex, const ND
     if (!PendingCommitCheckpoint || checkpoint.GetGeneration() < PendingCommitCheckpoint.Checkpoint->GetGeneration()) {
         // Stale sink commit from previous coordinator
         Y_ABORT_UNLESS(checkpoint.GetGeneration() < CheckpointCoordinator->Generation);
-        YDB_LOG_WARN("Ignoring sink[ commit state event from previous < because pending checkpoint already has generation",
+        auto addLogParams = YDB_LOG_CREATE({"pendingCommitCheckpoint", static_cast<bool>(PendingCommitCheckpoint)});
+        if (PendingCommitCheckpoint) {
+            YDB_LOG_UPDATE(addLogParams, {"pendingCommitCheckpointGeneration", PendingCommitCheckpoint.Checkpoint->GetGeneration()});
+        }
+        YDB_LOG_WARN("Ignoring sink commit state event from previous < because pending checkpoint already has generation",
             {"graphId", GraphId},
             {"task", Task.GetId()},
             {"outputIndex", outputIndex},
             {"coordinator", checkpoint.GetGeneration()},
             {"#_CheckpointCoordinator->Generation", CheckpointCoordinator->Generation},
-            {"#_(PendingCommitCheckpoint ? TStringBuilder", (PendingCommitCheckpoint ? TStringBuilder()},
-            {"#_PendingCommitCheckpoint.Checkpoint->GetGeneration() : TStringBuilder", PendingCommitCheckpoint.Checkpoint->GetGeneration() : TStringBuilder()},
-            {"#_num_0", "is not set")});
+            addLogParams);
         return;
     }
 

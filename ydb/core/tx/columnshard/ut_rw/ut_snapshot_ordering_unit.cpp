@@ -252,9 +252,8 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         TTestPlannedTxs plans;
         ordering.OnScanAdmitted(TSnapshot::MaxForPlanStep(10));
 
-        const auto first = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(first.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(first.Snapshot, TSnapshot(11, 1));
+        const auto first = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(first, TSnapshot(11, 1));
         UNIT_ASSERT_VALUES_EQUAL(mediator.NextStep, 11);
     }
 
@@ -267,25 +266,20 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         const auto scan = TSnapshot::MaxForPlanStep(19);
         mediator.Step = 20;
         UNIT_ASSERT(ordering.GetMaxAllowedScanSnapshot(plans) < scan);
-        const auto next = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(next.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(next.Snapshot, TSnapshot(20, 1));
-        plans.QueuedNoTxWrites.push_back(next.Snapshot);
+        const auto next = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(next, TSnapshot(20, 1));
+        plans.QueuedNoTxWrites.push_back(next);
 
         ordering.OnNoTxWriteCommitted(plans.QueuedNoTxWrites.front());
         plans.QueuedNoTxWrites.erase(plans.QueuedNoTxWrites.begin());
         UNIT_ASSERT_VALUES_EQUAL(ordering.GetMaxAllowedScanSnapshot(plans), scan);
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(20, 2));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(20, 2));
     }
 
-    Y_UNIT_TEST(FirstPackAtNewStepCommitsDirectly) {
-        TTestMediatorTime mediator(0);
+    Y_UNIT_TEST(FirstWriteAtNewStepUsesTxIdOne) {
+        const TTestMediatorTime mediator(11);
         TSnapshotOrdering ordering(mediator);
-        UNIT_ASSERT(ordering.GetPlanForNoTxWrite(TTestPlannedTxs{}).MustQueue);
-        mediator.Step = 11;
-        const auto pack = ordering.GetPlanForNoTxWrite(TTestPlannedTxs{});
-        UNIT_ASSERT(!pack.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(pack.Snapshot, TSnapshot(11, 1));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(TTestPlannedTxs{}), TSnapshot(11, 1));
     }
 
     Y_UNIT_TEST(AfterLastPlanScanAndPack) {
@@ -293,25 +287,24 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         TSnapshotOrdering ordering(mediator);
         const TTestPlannedTxs plans;
         ordering.SetLastPlannedSnapshot({ 10, 50 });
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(10, 51));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(10, 51));
         ordering.OnScanAdmitted({ 10, 60 });
-        const auto pack = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT_VALUES_EQUAL(pack.Snapshot, TSnapshot(10, 61));
-        ordering.OnNoTxWriteCommitted(pack.Snapshot);
-        const auto nextPack = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(!nextPack.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(nextPack.Snapshot, TSnapshot(10, 62));
+        const auto snapshot = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot, TSnapshot(10, 61));
+        ordering.OnNoTxWriteCommitted(snapshot);
+        const auto next = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(next, TSnapshot(10, 62));
     }
 
     Y_UNIT_TEST(CompactionBetweenPacks) {
         const TTestMediatorTime mediator(10);
         TSnapshotOrdering ordering(mediator);
         const TTestPlannedTxs plans;
-        const auto firstPack = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT_VALUES_EQUAL(firstPack.Snapshot, TSnapshot(10, 1));
-        ordering.OnNoTxWriteCommitted(firstPack.Snapshot);
+        const auto first = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(first, TSnapshot(10, 1));
+        ordering.OnNoTxWriteCommitted(first);
         UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForInternalModification(plans), TSnapshot(10, 2));
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(10, 3));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(10, 3));
     }
 
     Y_UNIT_TEST(OlderQueuedCommitCannotLowerNextWriteSnapshot) {
@@ -320,7 +313,7 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         ordering.OnNoTxWriteCommitted({ 10, 52 });
         ordering.OnNoTxWriteCommitted({ 10, 51 });
 
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(TTestPlannedTxs{}).Snapshot, TSnapshot(10, 53));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(TTestPlannedTxs{}), TSnapshot(10, 53));
     }
 
     Y_UNIT_TEST(UnobservedStepReservesDistributedTxIds) {
@@ -328,13 +321,13 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         TSnapshotOrdering ordering(mediator);
         const TTestPlannedTxs plans;
         ordering.OnNoTxWriteCommitted({ 11, FirstDistributedTxId - 2 });
-        const auto lastLocal = ordering.GetPlanForNoTxWrite(plans).Snapshot;
+        const auto lastLocal = ordering.GetSnapshotForNoTxWrite(plans);
         UNIT_ASSERT_VALUES_EQUAL(lastLocal, TSnapshot(11, FirstDistributedTxId - 1));
         ordering.OnNoTxWriteCommitted(lastLocal);
-        UNIT_ASSERT_EXCEPTION(ordering.GetPlanForNoTxWrite(plans), yexception);
+        UNIT_ASSERT_EXCEPTION(ordering.GetSnapshotForNoTxWrite(plans), yexception);
 
         mediator.Step = 11;
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(11, FirstDistributedTxId));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(11, FirstDistributedTxId));
     }
 
     Y_UNIT_TEST(ConsecutiveRestartsCannotReuseFutureNoTxSnapshots) {
@@ -348,7 +341,7 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
             const TTestMediatorTime mediator(observedStep);
             TSnapshotOrdering ordering(mediator);
             ordering.OnMediatorTimeReady();
-            const auto snapshot = ordering.GetPlanForNoTxWrite(plans).Snapshot;
+            const auto snapshot = ordering.GetSnapshotForNoTxWrite(plans);
             UNIT_ASSERT(snapshot > lastCommit);
             lastCommit = snapshot;
         }
@@ -359,25 +352,21 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         TSnapshotOrdering ordering(mediator);
         const TTestPlannedTxs plans;
         ordering.OnScanAdmitted({ 10, Max<ui64>() - 1 });
-        const auto last = ordering.GetPlanForNoTxWrite(plans).Snapshot;
+        const auto last = ordering.GetSnapshotForNoTxWrite(plans);
         UNIT_ASSERT_VALUES_EQUAL(last, TSnapshot::MaxForPlanStep(10));
         ordering.OnNoTxWriteCommitted(last);
-        UNIT_ASSERT(ordering.GetPlanForNoTxWrite(plans).MustQueue);
+        const auto next = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(next, TSnapshot(11, 1));
     }
 
-    Y_UNIT_TEST(PendingPlannedTxQueuesNoTxWrite) {
+    Y_UNIT_TEST(NoTxSnapshotFollowsLastPlanAwaitingCompletion) {
         const TTestMediatorTime mediator(10);
         TSnapshotOrdering ordering(mediator);
         TTestPlannedTxs plans;
         plans.QueuedPlans = { { 10, 50 } };
         ordering.SetLastPlannedSnapshot(*plans.QueuedPlans.begin());
-        UNIT_ASSERT(ordering.GetPlanForNoTxWrite(plans).MustQueue);
         plans.ExecuteNextPlannedTx();
-        const auto writePlan = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(writePlan.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(writePlan.Snapshot, TSnapshot(10, 51));
-        plans.AwaitingCompletion.reset();
-        UNIT_ASSERT(!ordering.GetPlanForNoTxWrite(plans).MustQueue);
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(10, 51));
     }
 
     Y_UNIT_TEST(NoTxWritesFillGapsAfterTheHeadPlan) {
@@ -388,31 +377,28 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         plans.QueuedPlans = { { 10, 50 }, { 10, 52 }, { 10, 53 }, { 12, 70 } };
         ordering.SetLastPlannedSnapshot({ 12, 70 });
 
-        const auto first = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(first.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(first.Snapshot, TSnapshot(10, 51));
-        plans.QueuedNoTxWrites.push_back(first.Snapshot);
+        const auto first = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(first, TSnapshot(10, 51));
+        plans.QueuedNoTxWrites.push_back(first);
 
-        const auto second = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(second.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(second.Snapshot, TSnapshot(10, 54));
+        const auto second = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(second, TSnapshot(10, 54));
     }
 
-    Y_UNIT_TEST(NewNoTxWritesQueueBehindTheNextPlannedTx) {
+    Y_UNIT_TEST(NewNoTxSnapshotsFollowTheNextPlannedTx) {
         const TTestMediatorTime mediator(20);
         TSnapshotOrdering ordering(mediator);
         TTestPlannedTxs plans;
         plans.QueuedPlans = { { 10, 50 }, { 15, 70 }, { 20, 90 } };
         ordering.SetLastPlannedSnapshot({ 20, 90 });
 
-        const auto first = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT_VALUES_EQUAL(first.Snapshot, TSnapshot(10, 51));
-        plans.QueuedNoTxWrites.push_back(first.Snapshot);
+        const auto first = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(first, TSnapshot(10, 51));
+        plans.QueuedNoTxWrites.push_back(first);
         plans.ExecuteNextPlannedTx();
 
-        const auto second = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(second.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(second.Snapshot, TSnapshot(15, 71));
+        const auto second = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(second, TSnapshot(15, 71));
     }
 
     Y_UNIT_TEST(FullPlanStepUsesGapBeforeLaterPlan) {
@@ -422,33 +408,20 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         plans.QueuedPlans = { { 10, Max<ui64>() - 1 }, TSnapshot::MaxForPlanStep(10), { 12, 70 } };
         ordering.SetLastPlannedSnapshot({ 12, 70 });
 
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(11, 1));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(11, 1));
     }
 
-    Y_UNIT_TEST(RestartReservesFirstTxIdAtNextStep) {
-        TTestMediatorTime mediator(10);
+    Y_UNIT_TEST(FutureCommitsAfterRestartGetConsecutiveTxIds) {
+        const TTestMediatorTime mediator(10);
         TSnapshotOrdering ordering(mediator);
+        ordering.OnMediatorTimeReady();
         const TTestPlannedTxs plans;
-        ordering.OnMediatorTimeReady();
-        UNIT_ASSERT(ordering.GetPlanForNoTxWrite(plans).MustQueue);
-        mediator.Step = 11;
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(11, 2));
-    }
+        const auto first = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(first, TSnapshot(11, 2));
+        ordering.OnNoTxWriteCommitted(first);
 
-    Y_UNIT_TEST(PacksQueuedAfterRestartGetConsecutiveTxIds) {
-        TTestMediatorTime mediator(10);
-        TSnapshotOrdering ordering(mediator);
-        ordering.OnMediatorTimeReady();
-        TTestPlannedTxs plans;
-        const auto first = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(first.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(first.Snapshot, TSnapshot(11, 2));
-        plans.QueuedNoTxWrites.push_back(first.Snapshot);
-        const auto second = ordering.GetPlanForNoTxWrite(plans);
-        UNIT_ASSERT(second.MustQueue);
-        UNIT_ASSERT_VALUES_EQUAL(second.Snapshot, TSnapshot(11, 3));
-        plans.QueuedNoTxWrites.push_back(second.Snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(11, 4));
+        const auto second = ordering.GetSnapshotForNoTxWrite(plans);
+        UNIT_ASSERT_VALUES_EQUAL(second, TSnapshot(11, 3));
     }
 
     Y_UNIT_TEST(PendingPlanCannotLowerRestartBound) {
@@ -459,10 +432,10 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         ordering.SetLastPlannedSnapshot(*plans.QueuedPlans.begin());
         ordering.OnMediatorTimeReady();
         UNIT_ASSERT_VALUES_EQUAL(ordering.AssignSnapshotForInternalModification(plans), TSnapshot(12, 1));
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(12, 2));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(12, 2));
         plans.QueuedPlans.clear();
         mediator.Step = 12;
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetPlanForNoTxWrite(plans).Snapshot, TSnapshot(12, 2));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(plans), TSnapshot(12, 2));
     }
 }
 

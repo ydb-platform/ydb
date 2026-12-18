@@ -7,9 +7,8 @@
 #include <ydb/core/tx/columnshard/operations/events.h>
 #include <ydb/core/tx/columnshard/tablet/ext_tx_base.h>
 #include <ydb/core/tx/columnshard/tracing/probes.h>
+#include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/write_data.h>
-
-#include <optional>
 
 namespace NKikimr::NColumnShard {
 
@@ -46,7 +45,17 @@ struct TPendingWriteReply {
     }
 };
 
-struct TWriteCompletionStats;
+struct TWriteReplies {
+    std::vector<TPendingWriteReply> Replies;
+    TInstant StartTime;
+    TDuration TransactionTime;
+
+    size_t GetCount() const {
+        return Replies.size();
+    }
+
+    void Send(const TCountersManager& counters, EOperationBehaviour behaviour, const TActorContext& ctx);
+};
 
 class TWriteBase {
 protected:
@@ -71,8 +80,7 @@ protected:
     bool RecordWriteForReadLocks(const TWriteResult& result, const TWriteOperation& op);
     void AddWriteReply(const TWriteResult& result, const TWriteOperation& op, std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> reply);
     void ReleaseWriteBytesAndCount();
-    void SendReplies(const TActorContext& ctx);
-    void FinishWrites(const TWriteCompletionStats& stats);
+    void FinishWrites();
 
 public:
     TWriteBase(TColumnShard* self, TInsertedPortions&& portionsToInsert, TInstant startTime);
@@ -96,10 +104,11 @@ public:
 };
 
 class TNoTxWrite final: public TWriteBase {
-    std::optional<NOlap::TSnapshot> QueuedSnapshot;
+    NOlap::TSnapshot CommitSnapshot = NOlap::TSnapshot::Zero();
+    bool QueuedForCommit = false;
 
     void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
-    void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot);
+    void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc);
     void CompleteEnqueue(const TActorContext& ctx);
     void FailOnUnavailableTable(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
     void InstallCommittedPortions();

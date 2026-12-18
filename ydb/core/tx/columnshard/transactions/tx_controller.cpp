@@ -2,6 +2,7 @@
 
 #include "transactions/tx_finish_async.h"
 
+#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_blobs_written.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -16,6 +17,8 @@ TTxController::TTxController(TColumnShard& owner)
     , Counters(owner.Counters.GetCSCounters().TxProgress)
 {
 }
+
+TTxController::~TTxController() = default;
 
 bool TTxController::HaveOutdatedTxs() const {
     if (DeadlineQueue.empty()) {
@@ -243,6 +246,10 @@ void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(PlanQueue.insert(snapshot).second, {"snapshot", snapshot});
 }
 
+bool TTxController::MustQueueNoTxWrite() const {
+    return GetFirstPendingSnapshot().has_value();
+}
+
 void TTxController::ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
     YDB_LOG_VERIFY(NoTxQueue.emplace(snapshot, nullptr).second, {"snapshot", snapshot});
@@ -286,6 +293,28 @@ void TTxController::CompletePlannedTx(const NOlap::TSnapshot& snapshot) {
 
 void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(RunningNoTxWrites.erase(snapshot), {"snapshot", snapshot});
+}
+
+void TTxController::DelayNoTxReplies(ui64 step, TWriteReplies&& replies) {
+    NoTxRepliesByStep[step].push_back(std::move(replies));
+}
+
+void TTxController::SendReadyNoTxReplies(const TActorContext& ctx) {
+    if (NoTxRepliesByStep.empty()) {
+        return;
+    }
+    const ui64 observedStep = SnapshotOrdering.GetMaxObservedStep();
+    auto it = NoTxRepliesByStep.begin();
+    while (it != NoTxRepliesByStep.end() && it->first <= observedStep) {
+        for (auto& replies : it->second) {
+            Owner.Counters.GetWritesMonitor()->OnFinishWrite(/*dataSize=*/0, replies.GetCount());
+            replies.Send(Owner.Counters, EOperationBehaviour::NoTxWrite, ctx);
+        }
+        it = NoTxRepliesByStep.erase(it);
+    }
+    if (it != NoTxRepliesByStep.end()) {
+        Owner.MediatorTime.WaitStep(it->first, ctx);
+    }
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompleting(const ui64 txId) {

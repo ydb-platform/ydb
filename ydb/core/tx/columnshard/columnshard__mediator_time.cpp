@@ -43,6 +43,7 @@ void TColumnShard::OnMediatorTimeReady() {
 }
 
 void TColumnShard::OnPlanStepAdvanced(const TActorContext& ctx) {
+    ProgressTxController->SendReadyNoTxReplies(ctx);
     RescheduleWaitingReads();
 
     // Only NoTx writes can stop the queue while waiting for their plan step.

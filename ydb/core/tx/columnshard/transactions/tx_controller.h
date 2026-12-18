@@ -23,6 +23,7 @@ namespace NKikimr::NColumnShard {
 class TColumnShard;
 class TSnapshotOrdering;
 class TQueuedNoTxWrite;
+struct TWriteReplies;
 
 struct TBasicTxInfo {
     const NKikimrTxColumnShard::ETransactionKind TxKind;
@@ -498,6 +499,7 @@ private:
     std::map<NOlap::TSnapshot, std::shared_ptr<TQueuedNoTxWrite>> NoTxQueue;
     std::set<NOlap::TSnapshot> RunningPlannedTxs;
     std::set<NOlap::TSnapshot> RunningNoTxWrites;
+    std::map<ui64, std::vector<TWriteReplies>> NoTxRepliesByStep;
     TTxProgressCounters Counters;
 
     THashMap<ui64, ITransactionOperator::TPtr> Operators;
@@ -518,6 +520,7 @@ private:
 
 public:
     TTxController(TColumnShard& owner);
+    ~TTxController() override;
 
     bool IsTxCompleting(const ui64 txId) const {
         return CompletingOperators.contains(txId);
@@ -564,6 +567,7 @@ public:
     bool CompleteOnCancel(const ui64 txId, const TActorContext& ctx);
 
     std::optional<TNextTx> GetNextTxToExecute() const override;
+    bool MustQueueNoTxWrite() const;
     void ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot);
     void QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TQueuedNoTxWrite> write);
 
@@ -571,6 +575,9 @@ public:
     std::shared_ptr<TQueuedNoTxWrite> TryStartNoTxWrite(const NOlap::TSnapshot& snapshot);
     void CompletePlannedTx(const NOlap::TSnapshot& snapshot);
     void CompleteNoTxWrite(const NOlap::TSnapshot& snapshot);
+    void DelayNoTxReplies(ui64 step, TWriteReplies&& replies);
+    void SendReadyNoTxReplies(const TActorContext& ctx);
+
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     THashSet<ui64> GetTxs() const;
 

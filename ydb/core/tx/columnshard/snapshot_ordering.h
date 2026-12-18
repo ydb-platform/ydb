@@ -2,8 +2,6 @@
 
 #include "common/snapshot.h"
 
-#include <optional>
-
 namespace NKikimr::NOlap {
 class ISnapshotSchema;
 class TVersionedIndex;
@@ -23,11 +21,6 @@ class TSnapshotOrdering {
     NOlap::TSnapshot MaxInternalCommitSnapshot = NOlap::TSnapshot::Zero();
 
 public:
-    struct TNoTxWritePlan {
-        NOlap::TSnapshot Snapshot;
-        bool MustQueue;
-    };
-
     explicit TSnapshotOrdering(const IMediatorTime& mediatorTime)
         : MediatorTime(mediatorTime)
     {
@@ -57,7 +50,7 @@ public:
     NOlap::TSnapshot GetMaxAllowedScanSnapshot(const IPlannedTxs& plannedTxs) const;
     NOlap::TSnapshot GetReadSnapshotForSnapshotlessWrite(
         const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const;
-    TNoTxWritePlan GetPlanForNoTxWrite(const IPlannedTxs& plannedTxs) const;
+    NOlap::TSnapshot GetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const;
     void OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot);
     NOlap::TSnapshot AssignSnapshotForInternalModification(const IPlannedTxs& plannedTxs);
     NOlap::TSnapshot GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const;
@@ -67,8 +60,8 @@ public:
     void OnMediatorTimeReady();
 
 private:
-    TNoTxWritePlan PlanNoTxWriteWithEmptyQueue(ui64 observedStep) const;
-    TNoTxWritePlan PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const;
+    NOlap::TSnapshot GetNoTxSnapshotWithEmptyQueue(ui64 observedStep) const;
+    NOlap::TSnapshot GetNoTxSnapshotWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const;
 };
 
 }   // namespace NKikimr::NColumnShard

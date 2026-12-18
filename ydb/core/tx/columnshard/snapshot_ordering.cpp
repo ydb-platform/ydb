@@ -75,32 +75,29 @@ void TSnapshotOrdering::OnMediatorTimeReady() {
     MaxInternalCommitSnapshot = NextValidSnapshot(endOfStep);
 }
 
-TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::GetPlanForNoTxWrite(const IPlannedTxs& plannedTxs) const {
+NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const {
     YDB_LOG_VERIFY(MediatorTime.Ready());
     const ui64 observedStep = GetMaxObservedStep();
-    const auto plan =
-        plannedTxs.GetFirstPendingSnapshot() ? PlanNoTxWriteWithPendingTxs(plannedTxs, observedStep) : PlanNoTxWriteWithEmptyQueue(observedStep);
+    const auto snapshot = plannedTxs.GetFirstPendingSnapshot() ? GetNoTxSnapshotWithPendingTxs(plannedTxs, observedStep)
+                                                               : GetNoTxSnapshotWithEmptyQueue(observedStep);
     // At an unobserved step a coordinator plan can still arrive. Local writes must sort before it.
-    if (plan.Snapshot.GetPlanStep() > observedStep) {
-        YDB_LOG_ENSURE(plan.Snapshot.GetPlanStep() == observedStep + 1, {"snapshot", plan.Snapshot}, {"observedStep", observedStep});
-        YDB_LOG_ENSURE(plan.Snapshot.GetTxId() < FirstDistributedTxId, {"snapshot", plan.Snapshot});
+    if (snapshot.GetPlanStep() > observedStep) {
+        YDB_LOG_ENSURE(snapshot.GetPlanStep() == observedStep + 1, {"snapshot", snapshot}, {"observedStep", observedStep});
+        YDB_LOG_ENSURE(snapshot.GetTxId() < FirstDistributedTxId, {"snapshot", snapshot});
     }
-    return plan;
+    return snapshot;
 }
 
-TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithEmptyQueue(ui64 observedStep) const {
+NOlap::TSnapshot TSnapshotOrdering::GetNoTxSnapshotWithEmptyQueue(ui64 observedStep) const {
     const auto maxUsedSnapshot = std::max({ MaxPlannedSnapshot, MaxAdmittedScanSnapshot, MaxCommittedNoTxSnapshot, MaxInternalCommitSnapshot });
     if (maxUsedSnapshot.GetPlanStep() < observedStep) {
-        return { NOlap::TSnapshot(observedStep, 1), /*MustQueue=*/false };
+        return { observedStep, 1 };
     }
 
-    const auto next = NextValidSnapshot(maxUsedSnapshot);
-    // A fresh scan after the write reply must be able to see the write.
-    const bool mustQueue = next.GetPlanStep() > observedStep;
-    return { next, mustQueue };
+    return NextValidSnapshot(maxUsedSnapshot);
 }
 
-TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const {
+NOlap::TSnapshot TSnapshotOrdering::GetNoTxSnapshotWithPendingTxs(const IPlannedTxs& plannedTxs, ui64 observedStep) const {
     const auto& plans = plannedTxs.GetQueuedPlannedTxs();
     // The first queued plan may already have voted, and new writes must not prolong its wait.
     const auto planToFollow = plans.empty() ? MaxPlannedSnapshot : *plans.begin();
@@ -119,7 +116,7 @@ TSnapshotOrdering::TNoTxWritePlan TSnapshotOrdering::PlanNoTxWriteWithPendingTxs
             candidate = NextValidSnapshot(candidate);
         }
     }
-    return { candidate, /*MustQueue=*/true };
+    return candidate;
 }
 
 void TSnapshotOrdering::OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot) {

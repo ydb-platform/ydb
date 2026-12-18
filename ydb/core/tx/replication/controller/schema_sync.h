@@ -72,7 +72,6 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TNotReplicatedObject> NotReplicatedObjects; // the last walk's; kept as topic rows at DONE
-    ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
     THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
     THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
 

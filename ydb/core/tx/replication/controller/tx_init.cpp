@@ -121,7 +121,6 @@ class TController::TTxInit: public TTxBase {
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
-            state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
             state.NotReplicatedObjects = ParseNotReplicatedObjects(rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicated>(TString()));
 
             if (!rowset.Next()) {

@@ -17,21 +17,7 @@
 #include <exception>
 #include <ranges>
 
-#define SRC_LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-
-#define SRC_LOG_AS_T(s) LOG_TRACE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_D(s) LOG_DEBUG_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_I(s) LOG_INFO_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_N(s) LOG_NOTICE_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_W(s) LOG_WARN_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_E(s) LOG_ERROR_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_AS_C(s) LOG_CRIT_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql {
 
@@ -259,7 +245,9 @@ public:
         ReadTimeValue.SetActorSystem(ActorContext());
         LogPrefix = TStringBuilder() << "[" << ActorName << "] TxId: " << TxId << ", TaskId: " << TaskId << ", Cluster: " << Cluster
                                      << ", TopicPath: " << TopicPath << ", SelfId: " << SelfId() << ". ";
-        SRC_LOG_D("Start, AmountPartitionsCount: " << AmountPartitionsCount);
+        YDB_LOG_DEBUG("Start",
+            {"logPrefix", LogPrefix},
+            {"amountPartitionsCount", AmountPartitionsCount});
 
         ScheduleWakeup();
         SendValues();
@@ -272,7 +260,9 @@ public:
     );
 
     bool OnUnhandledException(const std::exception& e) final {
-        SRC_LOG_E("Unhandled exception: " << e.what());
+        YDB_LOG_ERROR("Unhandled",
+            {"logPrefix", LogPrefix},
+            {"exception", e.what()});
         return true;
     }
 
@@ -284,13 +274,21 @@ private:
         const auto& counterId = record.GetCounterId();
         const auto value = record.GetScalar();
         const ui64 seqNo = record.GetSeqNo();
-        SRC_LOG_D("Received TEvOnAggregateUpdated, from " << ev->Sender << ", counter id: " << counterId << ", seq no: " << seqNo
-                                                          << ", value: " << value);
+        YDB_LOG_DEBUG("Received TEvOnAggregateUpdated, from counter seq",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Sender", ev->Sender},
+            {"id", counterId},
+            {"no", seqNo},
+            {"value", value});
 
         if (const auto [it, inserted] = ExternalSeqNo.emplace(counterId, seqNo); !inserted) {
             if (it->second > seqNo) {
-                SRC_LOG_N("Ignoring TEvOnAggregateUpdated, seq no is less than current seq no "
-                          << it->second << ", counter id: " << counterId << ", seq no: " << seqNo << ", value: " << value);
+                YDB_LOG_NOTICE("Ignoring TEvOnAggregateUpdated, seq no is less than current seq no counter seq",
+                    {"logPrefix", LogPrefix},
+                    {"#_it->second", it->second},
+                    {"id", counterId},
+                    {"no", seqNo},
+                    {"value", value});
                 return;
             }
 
@@ -300,11 +298,16 @@ private:
         if (counterId == PartitionsCountValue.GetId()) {
             AllPartitionsStarted = value == AmountPartitionsCount;
             Metrics.UpdatePendingPartitionsCount(AmountPartitionsCount - value);
-            SRC_LOG_D("Partitions started: " << value << ", AmountPartitionsCount: " << AmountPartitionsCount);
+            YDB_LOG_DEBUG("Partitions",
+                {"logPrefix", LogPrefix},
+                {"started", value},
+                {"amountPartitionsCount", AmountPartitionsCount});
         } else if (counterId == ReadTimeValue.GetId()) {
             ExternalReadTime = TInstant::MilliSeconds(value);
             Metrics.UpdateExternalReadTime(*ExternalReadTime);
-            SRC_LOG_D("ExternalReadTime: " << *ExternalReadTime);
+            YDB_LOG_DEBUG("",
+                {"logPrefix", LogPrefix},
+                {"externalReadTime", *ExternalReadTime});
 
             PartitionsCountValue.MaybeFlush(!PartitionCountReported);
             PartitionCountReported = true;
@@ -319,13 +322,16 @@ private:
     }
 
     void Handle(TEvents::TEvPoison::TPtr&) {
-        SRC_LOG_I("Received TEvPoison");
+        YDB_LOG_INFO("Received TEvPoison",
+            {"logPrefix", LogPrefix});
         PassAway();
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         const auto tag = ev->Get()->Tag;
-        SRC_LOG_T("Received TEvWakeup, tag: " << tag);
+        YDB_LOG_TRACE("Received TEvWakeup",
+            {"logPrefix", LogPrefix},
+            {"tag", tag});
 
         switch (static_cast<EWakeup>(tag)) {
             case EWakeup::Periodic:
@@ -364,9 +370,12 @@ private:
         }
 
         const auto readTime = sharedController->GetReadTime();
-        SRC_LOG_D("Send values" << ", local ReadTime: " << readTime << ", PartitionCountReported: " << PartitionCountReported
-                                << ", AllPartitionsStarted: " << AllPartitionsStarted
-                                << ", ExternalReadTime: " << ExternalReadTime.value_or(TInstant::Zero()));
+        YDB_LOG_DEBUG("Send values local",
+            {"logPrefix", LogPrefix},
+            {"readTime", readTime},
+            {"partitionCountReported", PartitionCountReported},
+            {"allPartitionsStarted", AllPartitionsStarted},
+            {"externalReadTime", ExternalReadTime.value_or(TInstant::Zero())});
 
         CheckHanging(readTime);
         ReadTimeValue.MaybeUpdate(readTime.MilliSeconds());
@@ -387,11 +396,14 @@ private:
 
         if (const auto delta = now - LastHangingCheckTime; delta > HANGING_CHECK_PERIOD) {
             const auto sharedController = Controller.lock();
-            SRC_LOG_E("Hanging check failed, there is no progress during last "
-                      << delta << ", LocalReadTime: " << readTime
-                      << ", ExternalReadTime: " << (ExternalReadTime ? ToString(*ExternalReadTime) : "<null>")
-                      << ", PartitionCountReported: " << PartitionCountReported << ", AllPartitionsStarted: " << AllPartitionsStarted
-                      << ", Controller: " << (sharedController ? sharedController->GetInternalState() : "<null>"));
+            YDB_LOG_ERROR("Hanging check failed, there is no progress during last",
+                {"logPrefix", LogPrefix},
+                {"delta", delta},
+                {"localReadTime", readTime},
+                {"externalReadTime", (ExternalReadTime ? ToString(*ExternalReadTime) : "<null>")},
+                {"partitionCountReported", PartitionCountReported},
+                {"allPartitionsStarted", AllPartitionsStarted},
+                {"controller", (sharedController ? sharedController->GetInternalState() : "<null>")});
             LastHangingCheckTime = now;
         }
     }
@@ -584,9 +596,13 @@ public:
 
         const auto& partitions = settings.BaseSettings.PartitionIds;
         Y_VALIDATE(partitions.size() > 0, "Cannot start read session without partitions");
-        SRC_LOG_AS_I("Created" << ", MaxPartitionReadSkew: " << MaxPartitionReadSkew << ", IdleTimeout: " << settings.IdleTimeout
-                               << ", LocalPartitionsCount: " << partitions.size() << ", AmountPartitionsCount: "
-                               << settings.AmountPartitionsCount << ", AggregatorActor: " << settings.AggregatorActor);
+        YDB_LOG_INFO_CTX(*ActorSystem, "Created",
+            {"logPrefix", LogPrefix},
+            {"maxPartitionReadSkew", MaxPartitionReadSkew},
+            {"idleTimeout", settings.IdleTimeout},
+            {"localPartitionsCount", partitions.size()},
+            {"amountPartitionsCount", settings.AmountPartitionsCount},
+            {"aggregatorActor", settings.AggregatorActor});
 
         TStringBuilder sessionIdBuilder;
         PartitionSessions.reserve(partitions.size());
@@ -647,7 +663,9 @@ public:
         RefreshReadyPartitions();
         if (!ReadyPartitions.empty()) {
             // There are already ready events
-            SRC_LOG_AS_T("WaitEvent, ready partitions #" << ReadyPartitions.size());
+            YDB_LOG_TRACE_CTX(*ActorSystem, "WaitEvent, ready partitions",
+                {"logPrefix", LogPrefix},
+                {"#_ReadyPartitions.size", ReadyPartitions.size()});
             return NThreading::MakeFuture();
         }
 
@@ -660,8 +678,11 @@ public:
 
         waitPendingPartitions = PendingPartitions.size();
         waitIdlePartitions = IdlePartitions.size();
-        SRC_LOG_AS_T("WaitEvent, suspended partitions #" << SuspendedPartitions.size() << ", pending partitions #" << PendingPartitions.size()
-                                                         << ", idle partitions #" << IdlePartitions.size());
+        YDB_LOG_TRACE_CTX(*ActorSystem, "WaitEvent, suspended partitions pending partitions idle partitions",
+            {"logPrefix", LogPrefix},
+            {"#_SuspendedPartitions.size", SuspendedPartitions.size()},
+            {"#_PendingPartitions.size", PendingPartitions.size()},
+            {"#_IdlePartitions.size", IdlePartitions.size()});
 
         if (!SuspendedPartitions.empty()) {
             // Wait for advance time, when some partition will be unsuspended
@@ -741,7 +762,8 @@ public:
         if (Closed) {
             return CloseFuture;
         }
-        SRC_LOG_AS_I("Closing session");
+        YDB_LOG_INFO_CTX(*ActorSystem, "Closing session",
+            {"logPrefix", LogPrefix});
         Closed = true;
         // Publish the stable future before waking waiters, which may reenter Close.
         auto closePromise = NThreading::NewPromise<void>();
@@ -785,13 +807,20 @@ public:
     // ICompositeTopicReadSessionControl
 
     void AdvancePartitionTime(ui64 partitionId, TInstant lastEventTime) final {
-        SRC_LOG_AS_T("AdvancePartitionTime, partitionId: " << partitionId << ", lastEventTime: " << lastEventTime);
+        YDB_LOG_TRACE_CTX(*ActorSystem, "AdvancePartitionTime",
+            {"logPrefix", LogPrefix},
+            {"partitionId", partitionId},
+            {"lastEventTime", lastEventTime});
 
         const auto it = PartitionSessions.find(partitionId);
         Y_VALIDATE(it != PartitionSessions.end(), "Partition " << partitionId << " not found");
         const TPartitionKey key(it->second);
         if (key->GetReadTime() >= lastEventTime) {
-            SRC_LOG_AS_D("Partition " << partitionId << " already advanced to " << key->GetReadTime() << ", but got time: " << lastEventTime);
+            YDB_LOG_DEBUG_CTX(*ActorSystem, "Partition already advanced to but got",
+                {"logPrefix", LogPrefix},
+                {"partitionId", partitionId},
+                {"#_key->GetReadTime", key->GetReadTime()},
+                {"time", lastEventTime});
             return;
         }
 
@@ -814,7 +843,10 @@ public:
     }
 
     void AdvanceExternalTime(TInstant readTime) final {
-        SRC_LOG_AS_T("AdvanceExternalTime: " << readTime << ", previous ExternalReadTime: " << ExternalReadTime);
+        YDB_LOG_TRACE_CTX(*ActorSystem, "previous",
+            {"logPrefix", LogPrefix},
+            {"advanceExternalTime", readTime},
+            {"externalReadTime", ExternalReadTime});
         ExternalReadTime = readTime;
         RefreshPartitionsState();
     }
@@ -822,7 +854,9 @@ public:
     TInstant GetReadTime() final {
         RefreshPartitionsState();
         const auto result = GetMinimalLocalReadTime();
-        SRC_LOG_AS_T("GetReadTime result: " << result);
+        YDB_LOG_TRACE_CTX(*ActorSystem, "GetReadTime",
+            {"logPrefix", LogPrefix},
+            {"result", result});
         return result;
     }
 
@@ -858,7 +892,9 @@ private:
             return;
         }
 
-        SRC_LOG_AS_I("Clear balancer actor: " << BalancerActor);
+        YDB_LOG_INFO_CTX(*ActorSystem, "Clear balancer",
+            {"logPrefix", LogPrefix},
+            {"actor", BalancerActor});
         ActorSystem->Send(BalancerActor, new TEvents::TEvPoison());
         BalancerActor = {};
     }
@@ -890,10 +926,13 @@ private:
             SuspendedPartitions.erase(SuspendedPartitions.begin());
         }
 
-        SRC_LOG_AS_T("RefreshPartitionsState, unsuspended partitions count: "
-                     << unsuspendedPartitionsCount << ", suspended partitions #" << SuspendedPartitions.size() << ", ready partitions #"
-                     << ReadyPartitions.size() << ", pending partitions #" << PendingPartitions.size() << ", idle partitions #"
-                     << IdlePartitions.size());
+        YDB_LOG_TRACE_CTX(*ActorSystem, "RefreshPartitionsState, unsuspended partitions suspended partitions ready partitions pending partitions idle partitions",
+            {"logPrefix", LogPrefix},
+            {"count", unsuspendedPartitionsCount},
+            {"#_SuspendedPartitions.size", SuspendedPartitions.size()},
+            {"#_ReadyPartitions.size", ReadyPartitions.size()},
+            {"#_PendingPartitions.size", PendingPartitions.size()},
+            {"#_IdlePartitions.size", IdlePartitions.size()});
 
         // Suspend some partitions
         {

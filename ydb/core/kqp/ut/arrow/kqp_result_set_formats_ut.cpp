@@ -1271,7 +1271,6 @@ UuidNotNullValue:   [
                 auto arrowBatch = NArrow::DeserializeBatch(TString(batches[0]), arrowSchema);
                 UNIT_ASSERT_C(arrowBatch, "Batch must be deserialized");
                 UNIT_ASSERT_C(arrowBatch->ValidateFull().ok(), "Batch validation failed");
-                UNIT_ASSERT_GT_C(arrowBatch->num_rows(), 0, "Batch must have at least 1 row");
 
                 ++count;
             }

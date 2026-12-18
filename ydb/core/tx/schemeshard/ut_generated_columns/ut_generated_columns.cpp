@@ -4571,7 +4571,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "other" Type: "Uint32" })");
         env.TestWaitNotification(runtime, txId);
         RebootTablet(runtime, shard, sender);
-        checkImport(ImportGeneratedTestData(runtime, "10,200\n", {"key", "a"}), Ydb::StatusIds::SCHEME_ERROR);
+        checkImport(ImportGeneratedTestData(runtime, "10,200\n", {"key", "a"}), Ydb::StatusIds::BAD_REQUEST);
         checkImport(ImportGeneratedTestData(runtime, "10,200,201\n", {"key", "a", "g"}), Ydb::StatusIds::SUCCESS);
     }
 

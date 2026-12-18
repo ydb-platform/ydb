@@ -1469,7 +1469,10 @@ public:
 
         TTableId generatedColumnTable;
         if (AnyOf(req.add_columns(), [](const auto& column) {
-            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
+            const auto& expression = column.GetDefaultFromExpression();
+            // STORED additions are owned by the index builder. This guard
+            // protects a direct VIRTUAL column addition.
+            return column.HasDefaultFromExpression() && !expression.GetWritable() && !expression.GetStored();
         })) {
             const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
             if (!table.SchemaVersion) {

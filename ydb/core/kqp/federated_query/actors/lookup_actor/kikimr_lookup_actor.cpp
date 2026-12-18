@@ -252,6 +252,7 @@ private:
         CpuTime = component->GetCounter("CpuUs", true);
         InFlight = component->GetCounter("InFlight");
         ActiveSessions = component->GetCounter("Sessions");
+        Retries = component->GetCounter("Retries", true);
     }
 
 public:
@@ -334,6 +335,9 @@ private:   // events
         )
 
     void Handle(TEvLookupRetry::TPtr ev) {
+        if (Retries) {
+            Retries->Inc();
+        }
         if (InflightRequests.empty()) {   // already passed away
             YDB_LOG_DEBUG("Retry after PassAway", COMMON_LOG);
             return;
@@ -1050,6 +1054,7 @@ private:
     ::NMonitoring::TDynamicCounters::TCounterPtr CpuTime;
     ::NMonitoring::TDynamicCounters::TCounterPtr InFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr ActiveSessions;
+    ::NMonitoring::TDynamicCounters::TCounterPtr Retries;
     static constexpr size_t MaxSupportedFullscanRequest = 20000;
 };   // namespace NYql::NDq
 

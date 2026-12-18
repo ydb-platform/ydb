@@ -36,6 +36,7 @@
 #include <thread>
 
 #include <algorithm>
+#include <bit>
 #include <map>
 
 namespace NKikimr {
@@ -8035,7 +8036,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         fixture.Check(*fixture.ReadAt(0), 2);
     }
 
-    Y_UNIT_TEST(HnswRebuildRetryDemandStaysWithinCacheGrant) {
+    Y_UNIT_TEST(HnswRebuildGrowsItsGrantAfterMemoryExhaustion) {
         THnswIndexFixture fixture;
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         const auto service = MakeHnswCacheId();
@@ -8067,34 +8068,42 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
         const auto key = TSerializedCellVec::Serialize(keyCells);
         constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
-        const auto journalBytes = THnswIndexChanges::EstimateBytes(key, vectorBytes);
-        const auto scanBytes = THnswIndex::EstimateMemoryBytes(2, 2, 16, 4 * key.size()) + 2 * vectorBytes;
-        const ui64 tightGrant = tracker->GetUsed() + journalBytes + scanBytes - 1;
+        const auto scanBytes = [&](ui64 rows) {
+            return THnswIndex::EstimateMemoryBytes(rows, 2, 16, 2 * rows * key.size()) + rows * vectorBytes;
+        };
+        const ui64 residentBytes = tracker->GetUsed() + 2 * THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        const ui64 tightGrant = residentBytes + scanBytes(3) - 1;
         UNIT_ASSERT_LT(tightGrant, originalGrant);
         limit = tightGrant;
         tracker->SetLimit(*limit);
         ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
             UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
-                (1, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
+                (3, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01"),
+                (4, "\x00\x00\x00\x00\x00\x00\x80\xBF\x01");
         )");
 
         auto* shard = fixture.Shard();
         const auto tid = shard->GetUserTables().begin()->second->LocalTid;
-        runtime.WaitFor("repeated HNSW rebuild failures", [&] {
+        runtime.WaitFor("HNSW rebuild memory exhaustion", [&] {
             const auto stats = shard->GetHnswIndexStats(tid, fixture.Id(0));
-            return stats && stats->Rebuilds >= 2 && !stats->Building;
+            return stats && stats->Rebuilds == 1 && !stats->Building;
         }, TDuration::Seconds(30));
         UNIT_ASSERT(fixture.Graph(0) == original);
         UNIT_ASSERT_LE(tracker->GetUsed(), tightGrant);
-        // The last scan reservation needs one byte beyond the grant.
-        UNIT_ASSERT_VALUES_EQUAL(tracker->GetDemand(memoryOwner), tightGrant + 1);
+        // The failed third row requests enough memory to scan all four rows on the retry.
+        const ui64 demand = tracker->GetDemand(memoryOwner);
+        UNIT_ASSERT_VALUES_EQUAL(demand, std::bit_ceil(tightGrant + 1));
+        UNIT_ASSERT_GE(demand, residentBytes + scanBytes(4));
+        UNIT_ASSERT_LE(demand, originalGrant);
 
-        limit = originalGrant;
+        limit = demand;
         runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
         runtime.WaitFor("HNSW rebuilt after a larger grant", [&] {
             const auto graph = fixture.Graph(0);
             return graph && graph->GetBaseVersion() > original->GetBaseVersion();
         }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(0)->Size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(shard->GetHnswIndexStats(tid, fixture.Id(0))->Rebuilds, 2u);
     }
 
     Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {

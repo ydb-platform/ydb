@@ -241,6 +241,26 @@ namespace NKikimr::NDataShard {
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 8_MB);
         }
 
+        Y_UNIT_TEST(RebuildReportsGrowthWhileAdmissionUsesExactRequirement) {
+            THnswCacheMemoryTracker tracker;
+            auto consumer = MakeIntrusive<TTestMemoryConsumer>();
+            tracker.SetConsumer(consumer);
+            tracker.SetLimit(6_MB);
+            UNIT_ASSERT(tracker.TryAcquire(2_MB, 1));
+            UNIT_ASSERT(tracker.TryAcquireForRebuild(4_MB, 2));
+            UNIT_ASSERT(!tracker.TryAcquireForRebuild(1_MB, 2));
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 6_MB);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetDemand(2), 8_MB);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 10_MB);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetAdmissionDeficit(), 1_MB);
+
+            UNIT_ASSERT_VALUES_EQUAL(tracker.RetireForAdmission(1), 2_MB);
+            tracker.Release(2_MB, 1);
+            UNIT_ASSERT(tracker.TryAcquireForRebuild(1_MB, 2));
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 5_MB);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetAdmissionDeficit(), 0u);
+        }
+
         Y_UNIT_TEST(AdmissionRetirementKeepsReservationsCharged) {
             THnswCacheMemoryTracker tracker;
             tracker.SetLimit(100);

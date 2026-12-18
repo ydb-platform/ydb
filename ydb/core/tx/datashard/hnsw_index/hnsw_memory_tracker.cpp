@@ -8,6 +8,15 @@
 
 namespace NKikimr::NDataShard {
 
+    namespace {
+
+        ui64 BuildReservationTarget(ui64 requiredBytes) {
+            constexpr ui64 MaxPowerOfTwo = ui64{1} << 63;
+            return requiredBytes <= MaxPowerOfTwo ? std::bit_ceil(requiredBytes) : requiredBytes;
+        }
+
+    } // namespace
+
     THnswCacheMemoryTracker::THnswCacheMemoryTracker(bool growthHeadroom)
         : GrowthHeadroom(growthHeadroom)
     {}
@@ -85,14 +94,18 @@ namespace NKikimr::NDataShard {
 
     bool THnswCacheMemoryTracker::TryAcquire(ui64 bytes, ui64 owner, bool requestOnFailure) {
         std::lock_guard guard(Mutex);
-        return TryAcquireLocked(bytes, owner, requestOnFailure);
+        return TryAcquireLocked(bytes, owner, requestOnFailure ? EFailureDemand::Exact : EFailureDemand::None);
+    }
+
+    bool THnswCacheMemoryTracker::TryAcquireForRebuild(ui64 bytes, ui64 owner) {
+        std::lock_guard guard(Mutex);
+        return TryAcquireLocked(bytes, owner, EFailureDemand::Geometric);
     }
 
     bool THnswCacheMemoryTracker::TryGrowColdBuildReservation(ui64 requiredBytes, ui64& reservedBytes, ui64 owner) {
         std::lock_guard guard(Mutex);
         Y_DEBUG_ABORT_UNLESS(requiredBytes > reservedBytes);
-        constexpr ui64 MaxPowerOfTwo = ui64{1} << 63;
-        const ui64 targetBytes = requiredBytes <= MaxPowerOfTwo ? std::bit_ceil(requiredBytes) : requiredBytes;
+        const ui64 targetBytes = BuildReservationTarget(requiredBytes);
         const ui64 required = requiredBytes - reservedBytes;
         const ui64 preferred = targetBytes - reservedBytes;
         const ui64 available = Limit - Min(Used, Limit);
@@ -100,7 +113,7 @@ namespace NKikimr::NDataShard {
         // Fill only the available part of the chunk if it covers the current row.
         // A failed chunk reservation lets the next scan make progress past that row.
         const ui64 bytes = required <= available ? Min(preferred, available) : preferred;
-        if (!TryAcquireLocked(bytes, owner, true)) {
+        if (!TryAcquireLocked(bytes, owner, EFailureDemand::Exact)) {
             return false;
         }
         reservedBytes += bytes;
@@ -112,19 +125,21 @@ namespace NKikimr::NDataShard {
         if (Used > Limit || bytes > Limit - Used || GetAdmissionDeficit(Limit - Used - bytes, owner)) {
             return false;
         }
-        return TryAcquireLocked(bytes, owner, false);
+        return TryAcquireLocked(bytes, owner, EFailureDemand::None);
     }
 
-    bool THnswCacheMemoryTracker::TryAcquireLocked(ui64 bytes, ui64 owner, bool requestOnFailure) {
+    bool THnswCacheMemoryTracker::TryAcquireLocked(ui64 bytes, ui64 owner, EFailureDemand failureDemand) {
         if (const auto* account = Accounts.FindPtr(owner); account && account->Retiring) {
             return false;
         }
         if (!Limit || Used > Limit || bytes > Limit - Used) {
-            if (requestOnFailure) {
+            if (failureDemand != EFailureDemand::None) {
                 auto& account = Accounts[owner];
                 RemoveDemand(account);
                 const ui64 required = SaturatingAdd(account.Used, bytes);
-                account.ReservationDemand = Max(account.ReservationDemand, required);
+                const ui64 demand = failureDemand == EFailureDemand::Geometric ? BuildReservationTarget(required) : required;
+                account.ReservationDemand = Max(account.ReservationDemand, demand);
+                // Admission can reclaim memory even if the preferred rebuild target exceeds the grant.
                 account.FailedDemand = required;
                 AddDemand(account);
                 Report();

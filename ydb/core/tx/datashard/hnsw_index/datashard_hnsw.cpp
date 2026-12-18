@@ -30,9 +30,7 @@ namespace NKikimr::NDataShard {
                 , Rebuilding(rebuilding)
                 , Cancelled(std::move(cancelled))
             {
-                if (Reservation->Tracker->TryAcquire(ScanMetadataBytes, Reservation->Owner)) {
-                    Reservation->Bytes = ScanMetadataBytes;
-                } else {
+                if (!ReserveInputMemory(ScanMetadataBytes)) {
                     Failed = true;
                     MemoryExhausted = true;
                 }
@@ -141,7 +139,7 @@ namespace NKikimr::NDataShard {
                     return Reservation->Tracker->TryGrowColdBuildReservation(required, Reservation->Bytes, Reservation->Owner);
                 }
                 const ui64 additional = required - Reservation->Bytes;
-                if (!Reservation->Tracker->TryAcquire(additional, Reservation->Owner)) {
+                if (!Reservation->Tracker->TryAcquireForRebuild(additional, Reservation->Owner)) {
                     return false;
                 }
                 Reservation->Bytes = required;

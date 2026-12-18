@@ -35,14 +35,21 @@ namespace NKikimr::NDataShard {
         ui64 GetUsed(ui64 owner) const noexcept;
         THashMap<ui64, ui64> GetUsageByOwner() const;
         bool TryAcquire(ui64 bytes, ui64 owner = 0, bool requestOnFailure = true);
+        bool TryAcquireForRebuild(ui64 bytes, ui64 owner);
         bool TryGrowColdBuildReservation(ui64 requiredBytes, ui64& reservedBytes, ui64 owner);
         bool TryAcquireOptional(ui64 bytes, ui64 owner);
         void Release(ui64 bytes, ui64 owner = 0) noexcept;
         void ResetDemand(ui64 owner = 0);
 
     private:
+        enum class EFailureDemand {
+            None,
+            Exact,
+            Geometric,
+        };
+
         static ui64 SaturatingAdd(ui64 a, ui64 b);
-        bool TryAcquireLocked(ui64 bytes, ui64 owner, bool requestOnFailure);
+        bool TryAcquireLocked(ui64 bytes, ui64 owner, EFailureDemand failureDemand);
         void Report();
         ui64 CapRetryDemand(unsigned __int128 demand, unsigned __int128 reservationDemand) const;
         ui64 GetAdmissionDeficit(ui64 available, ui64 excludedOwner) const;

@@ -1102,6 +1102,129 @@ TExprBase BuildHnswSearchRead(const TKqlReadTableVectorIndex& search, const TInd
     return LookupMissingHnswColumns(search.Table(), main, search.Columns(), missing, postingSearch, ctx, pos);
 }
 
+constexpr TStringBuf HnswScoreColumnName = "__ydb_vector_score";
+
+bool CanReadHnswScores(const TKqlReadTableVectorIndex& search, const TKikimrTableMetadata& posting,
+    const TKqpOptimizeContext& kqpCtx)
+{
+    return !posting.Columns.contains(HnswScoreColumnName)
+        && AllOf(search.Columns(), [&](const auto& column) { return posting.Columns.contains(column.Value()); })
+        && !kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, search.Table().Path()).Metadata->Columns.contains(HnswScoreColumnName);
+}
+
+TKqlReadTableVectorIndex BuildHnswSearchReadWithScores(
+    const TKqlReadTableVectorIndex& search, const TCoAtom& scoreColumn, TExprContext& ctx)
+{
+    auto columns = search.Columns().Ref().ChildrenList();
+    columns.push_back(scoreColumn.Ptr());
+    return Build<TKqlReadTableVectorIndex>(ctx, search.Pos())
+        .Table(search.Table()).Index(search.Index())
+        .Columns<TCoAtomList>().Add(columns).Build()
+        .TopK(search.TopK()).TargetVector(search.TargetVector())
+        .PrefixRows<TCoVoid>().Build().ScoreColumn(scoreColumn)
+        .Done();
+}
+
+TExprBase BuildHnswScoreSortKey(const TCoAtom& scoreColumn, const TExprBase& row,
+    const TCoTopBase& top, const Ydb::Table::VectorIndexSettings& settings, TExprContext& ctx)
+{
+    const auto pos = scoreColumn.Pos();
+    const auto score = Build<TCoMember>(ctx, pos).Struct(row).Name(scoreColumn).Done();
+    // Both cosine index types accept distance ASC and similarity DESC.
+    if (NKikimr::NKMeans::IsCosineMetric(settings) && top.SortDirections().Cast<TCoBool>().Literal().Value() == "true") {
+        return Build<TCoSub>(ctx, pos)
+            .Left<TCoFloat>().Literal().Build("1").Build()
+            .Right(score)
+            .Done();
+    }
+    return score;
+}
+
+struct THnswScoreProjection {
+    TCoLambda Lambda;
+    TCoAtomList Columns;
+};
+
+std::optional<THnswScoreProjection> TryExtendHnswScoreProjection(
+    const TCoLambda& lambda, const TCoJust& projectedRow, const TCoAtom& scoreColumn, TExprContext& ctx)
+{
+    const auto projection = projectedRow.Input().Maybe<TCoAsStruct>();
+    if (!projection) {
+        return std::nullopt;
+    }
+
+    TVector<TCoAtom> resultColumns;
+    for (const auto& field : projection.Cast().Args()) {
+        const auto name = TCoNameValueTuple{field}.Name();
+        if (name.Value() == scoreColumn.Value()) {
+            return std::nullopt;
+        }
+        resultColumns.push_back(name);
+    }
+
+    const auto pos = scoreColumn.Pos();
+    auto fields = projection.Cast().Ref().ChildrenList();
+    fields.push_back(Build<TCoNameValueTuple>(ctx, pos).Name(scoreColumn)
+        .Value<TCoMember>().Struct(lambda.Args().Arg(0)).Name(scoreColumn).Build()
+        .Done().Ptr());
+    const auto extended = ctx.ChangeChildren(projection.Cast().Ref(), std::move(fields));
+    return THnswScoreProjection{
+        TCoLambda{ctx.ReplaceNode(lambda.Ptr(), projection.Cast().Ref(), extended)},
+        Build<TCoAtomList>(ctx, pos).Add(resultColumns).Done(),
+    };
+}
+
+TMaybeNode<TExprBase> TryRewriteHnswTopSortWithScores(
+    const TKqlReadTableVectorIndex& search, const TMaybeNode<TCoFlatMap>& flatMap,
+    const TExprBase& lambdaArgs, const TExprBase& lambdaBody, const TCoTopBase& top,
+    const TIndexDescription& index, const TKikimrTableMetadata* postingTable,
+    const TKqpOptimizeContext& kqpCtx, TExprContext& ctx)
+{
+    if (index.Type != TIndexDescription::EType::GlobalSyncHnsw || !postingTable) {
+        return {};
+    }
+    // The caller already matched the query's metric and ordering to the index.
+    const auto& settings = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).settings().settings();
+    if (settings.vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT
+            || !CanReadHnswScores(search, *postingTable, kqpCtx)) {
+        return {};
+    }
+
+    const auto projectedRow = flatMap.Lambda().Body().Maybe<TCoJust>();
+    if (flatMap && !projectedRow) {
+        return {};
+    }
+    const auto pos = search.Pos();
+    const auto scoreColumn = Build<TCoAtom>(ctx, pos).Value(HnswScoreColumnName).Done();
+    const bool distanceInProjection = flatMap && lambdaArgs.Raw() == flatMap.Cast().Lambda().Args().Raw();
+    std::optional<THnswScoreProjection> projection;
+    if (flatMap && !distanceInProjection) {
+        // The caller has verified that the embedding used by the outer sort passes through.
+        projection = TryExtendHnswScoreProjection(flatMap.Cast().Lambda(), projectedRow.Cast(), scoreColumn, ctx);
+        if (!projection) {
+            return {};
+        }
+    }
+
+    auto read = BuildHnswSearchReadWithScores(search, scoreColumn, ctx).Ptr();
+    const auto score = BuildHnswScoreSortKey(scoreColumn, TExprBase{lambdaArgs.Ref().ChildPtr(0)}, top, settings, ctx);
+    if (distanceInProjection) {
+        read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {
+            read, ctx.ReplaceNode(flatMap.Cast().Lambda().Ptr(), lambdaBody.Ref(), score.Ptr())});
+        VectorTopMain(ctx, top, read);
+        return TExprBase{read};
+    }
+
+    if (projection) {
+        read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {read, projection->Lambda.Ptr()});
+    }
+
+    const auto topWithScore = TCoTopBase{ctx.ReplaceNode(top.Ptr(), lambdaBody.Ref(), score.Ptr())};
+    VectorTopMain(ctx, topWithScore, read);
+    return Build<TCoExtractMembers>(ctx, pos)
+        .Input(read).Members(projection ? projection->Columns : search.Columns()).Done();
+}
+
 TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
     const TReadMatch& match, const TMaybeNode<TCoFlatMap>& flatMap, const TExprBase& lambdaArgs, const TExprBase& lambdaBody, const TCoTopBase& top,
     TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, const TIndexDescription& indexDesc,
@@ -1139,97 +1262,20 @@ TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
         .TopK(top.Count())
         .TargetVector(TExprBase{targetVector})
         .Done();
-    auto read = BuildHnswSearchRead(search, indexDesc, kqpCtx, ctx).Ptr();
+    if (const auto ranked = TryRewriteHnswTopSortWithScores(search, flatMap,
+            lambdaArgs, lambdaBody, top, indexDesc, postingTable, kqpCtx, ctx)) {
+        return ranked.Cast();
+    }
 
-    const auto& settings = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc.SpecializedIndexDescription).settings().settings();
-    const TString scoreColumn = "__ydb_vector_score";
-    const bool covered = postingTable && AllOf(columns, [&](const auto& column) {
-        return postingTable->Columns.contains(column.Value());
-    });
-    const bool distanceInProjection = flatMap && lambdaArgs.Raw() == flatMap.Cast().Lambda().Args().Raw();
-    const auto projection = flatMap.Lambda().Body().Maybe<TCoJust>().Input().Maybe<TCoAsStruct>();
-    const bool passthroughProjection = projection && AnyOf(projection.Cast().Args(), [&](const auto& item) {
-        const auto field = TCoNameValueTuple{item};
-        const auto member = field.Value().Maybe<TCoMember>();
-        return field.Name().Value() == embeddingColumn && member
-            && member.Cast().Name().Value() == embeddingColumn
-            && member.Cast().Struct().Raw() == flatMap.Cast().Lambda().Args().Arg(0).Raw();
-    }) && AllOf(projection.Cast().Args(), [&](const auto& item) {
-        return TCoNameValueTuple{item}.Name().Value() != scoreColumn;
-    });
-    const bool simpleProjection = !flatMap || (flatMap.Cast().Lambda().Body().Maybe<TCoJust>()
-        && (distanceInProjection || passthroughProjection));
-    const bool cosine = NKikimr::NKMeans::IsCosineMetric(settings);
-    const bool ranked = indexDesc.Type == TIndexDescription::EType::GlobalSyncHnsw
-        && (settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN
-            || settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_MANHATTAN
-            || settings.metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT
-            || cosine)
-        && settings.vector_type() == Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT
-        && covered && simpleProjection
-        && !kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, match.Table().Path()).Metadata->Columns.contains(scoreColumn)
-        && !postingTable->Columns.contains(scoreColumn)
-        && AllOf(columns, [&](const auto& c) { return c.Value() != scoreColumn; });
-    auto topNode = top.Ptr();
-    TVector<TCoAtom> projectedColumns;
-    if (ranked) {
-        columns.push_back(Build<TCoAtom>(ctx, pos).Value(scoreColumn).Done());
-        read = Build<TKqlReadTableVectorIndex>(ctx, pos)
-            .Table(match.Table()).Index(ctx.NewAtom(pos, indexDesc.Name))
-            .Columns<TCoAtomList>().Add(columns).Build()
-            .TopK(top.Count()).TargetVector(TExprBase{targetVector})
-            .PrefixRows<TCoVoid>().Build().ScoreColumn().Build(scoreColumn)
-            .Done().Ptr();
-        TExprBase score = Build<TCoMember>(ctx, pos)
-            .Struct(TExprBase{lambdaArgs.Ref().ChildPtr(0)}).Name().Build(scoreColumn).Done();
-        // Both cosine index metrics accept distance ASC and similarity DESC.
-        // The transported SQL score is similarity, independent of the index definition.
-        if (cosine && top.SortDirections().Cast<TCoBool>().Literal().Value() == "true") {
-            score = Build<TCoSub>(ctx, pos)
-                .Left<TCoFloat>().Literal().Build("1").Build()
-                .Right(score)
-                .Done();
-        }
-        if (flatMap && distanceInProjection) {
-            read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {
-                read, ctx.ReplaceNode(flatMap.Cast().Lambda().Ptr(), lambdaBody.Ref(), score.Ptr())});
-        } else if (flatMap) {
-            // Carry the shard score through a projection such as an ID cast.
-            // Require the embedding to pass through unchanged, since the outer
-            // sort was matched against that projected embedding.
-            auto fields = projection.Cast().Ref().ChildrenList();
-            for (const auto& field : projection.Cast().Args()) {
-                projectedColumns.push_back(TCoNameValueTuple{field}.Name());
-            }
-            fields.push_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(scoreColumn)
-                .Value<TCoMember>().Struct(flatMap.Cast().Lambda().Args().Arg(0))
-                    .Name().Build(scoreColumn).Build().Done().Ptr());
-            auto extended = ctx.ChangeChildren(projection.Cast().Ref(), std::move(fields));
-            read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {
-                read, ctx.ReplaceNode(flatMap.Cast().Lambda().Ptr(), projection.Cast().Ref(), extended)});
-            topNode = ctx.ReplaceNode(std::move(topNode), lambdaBody.Ref(), score.Ptr());
-        } else {
-            topNode = ctx.ReplaceNode(std::move(topNode), lambdaBody.Ref(), score.Ptr());
-        }
-    } else if (flatMap) {
+    auto read = BuildHnswSearchRead(search, indexDesc, kqpCtx, ctx).Ptr();
+    if (flatMap) {
         read = Build<TCoFlatMap>(ctx, flatMap.Cast().Pos())
             .Input(read)
             .Lambda(ctx.DeepCopyLambda(flatMap.Cast().Lambda().Ref()))
         .Done().Ptr();
     }
 
-    VectorTopMain(ctx, TCoTopBase{topNode}, read);
-    if (ranked && flatMap && !distanceInProjection) {
-        read = Build<TCoExtractMembers>(ctx, pos).Input(read)
-            .Members<TCoAtomList>().Add(projectedColumns).Build().Done().Ptr();
-    } else if (ranked && !flatMap) {
-        // The score belongs to the internal search/sort, not the SQL result.
-        // In particular SELECT * must retain exactly the original row schema.
-        columns.pop_back();
-        read = Build<TCoExtractMembers>(ctx, pos).Input(read)
-            .Members<TCoAtomList>().Add(columns).Build().Done().Ptr();
-    }
-
+    VectorTopMain(ctx, top, read);
     return TExprBase{read};
 }
 

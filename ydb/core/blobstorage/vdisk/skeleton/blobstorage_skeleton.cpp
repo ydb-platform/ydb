@@ -147,6 +147,7 @@ namespace NKikimr {
                     metrics->SetDiskResourceAvailable(values->DiskResourceAvailable);
                     metrics->SetDiskResourceConsumed(values->DiskResourceConsumed);
                     metrics->SetBurstDurationRatio(values->BurstDurationRatio);
+                    metrics->SetDiskResourceTimestampUs(values->ObservedAtUs);
                 }
             }
             ctx.Send(NodeWardenServiceId, report.release());

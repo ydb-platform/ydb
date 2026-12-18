@@ -337,11 +337,11 @@ private:
     std::atomic<ui64> DiskResourceAvailable{UnknownDiskResourceAvailable};
 
     // The report reads these gauges independently and may span publications.
-    static_assert(std::atomic<ui64>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+    static_assert(std::atomic<ui64>::is_always_lock_free);
     std::atomic<ui64> PublishedDiskResourceAvailable{0};
     std::atomic<ui64> PublishedDiskResourceConsumed{0};
     std::atomic<ui64> PublishedBurstDurationRatio{0};
-    std::atomic<bool> HasPublishedResourceValues{false};
+    std::atomic<ui64> PublishedObservationTimeUs{0};
 
     // Only the resource publisher carries sub-millisecond remainders between samples.
     ui64 GreenRemainderNs = 0;

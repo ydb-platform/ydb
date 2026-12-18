@@ -54,7 +54,8 @@ private:
         if (!valid || now < NextReport) {
             return;
         }
-        if (const std::optional<TVDiskResourceValues> metrics = Window.Summarize()) {
+        if (std::optional<TVDiskResourceValues> metrics = Window.Summarize()) {
+            metrics->ObservedAtUs = TActivationContext::Now().MicroSeconds();
             tracker.PublishDiskResourceValues(*metrics);
             NextReport = now + ReportInterval;
         }

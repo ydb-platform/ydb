@@ -103,18 +103,20 @@ void TBsCostTracker::PublishDiskResourceValues(const TVDiskResourceValues& value
     PublishedDiskResourceAvailable.store(values.DiskResourceAvailable, std::memory_order_relaxed);
     PublishedDiskResourceConsumed.store(values.DiskResourceConsumed, std::memory_order_relaxed);
     PublishedBurstDurationRatio.store(values.BurstDurationRatio, std::memory_order_relaxed);
-    // The first complete publication makes all three gauges available to readers.
-    HasPublishedResourceValues.store(true, std::memory_order_release);
+    // Publishing the time last makes the gauges visible before readers see a fresh timestamp.
+    PublishedObservationTimeUs.store(values.ObservedAtUs, std::memory_order_release);
 }
 
 std::optional<TVDiskResourceValues> TBsCostTracker::GetPublishedDiskResourceValues() const {
-    if (!HasPublishedResourceValues.load(std::memory_order_acquire)) {
+    const ui64 observedAtUs = PublishedObservationTimeUs.load(std::memory_order_acquire);
+    if (!observedAtUs) {
         return std::nullopt;
     }
     return TVDiskResourceValues{
         .DiskResourceAvailable = PublishedDiskResourceAvailable.load(std::memory_order_relaxed),
         .DiskResourceConsumed = PublishedDiskResourceConsumed.load(std::memory_order_relaxed),
         .BurstDurationRatio = PublishedBurstDurationRatio.load(std::memory_order_relaxed),
+        .ObservedAtUs = observedAtUs,
     };
 }
 

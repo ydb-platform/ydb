@@ -69,6 +69,14 @@ void TBlobStorageController::RecomputePDiskNumActiveDynamicSlots(TPDiskInfo *pdi
     });
 }
 
+void TBlobStorageController::ClearVDiskResourceMetrics(NKikimrBlobStorage::TVDiskMetrics& metrics) {
+    // Rolling gauges and their source time belong only to the live VDisk report.
+    metrics.ClearDiskResourceAvailable();
+    metrics.ClearDiskResourceConsumed();
+    metrics.ClearBurstDurationRatio();
+    metrics.ClearDiskResourceTimestampUs();
+}
+
 void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr &ev) {
     TabletCounters->Cumulative()[NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_COUNT].Increment(1);
     TRequestCounter counter(TabletCounters, NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_USEC);
@@ -104,6 +112,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
             // process persistent metrics
             NKikimrBlobStorage::TVDiskMetrics newMetrics(slot->PersistedMetrics);
             newMetrics.MergeFrom(m);
+            ClearVDiskResourceMetrics(newMetrics);
             newMetrics.DiscardUnknownFields();
             if (CompareMetrics(slot->PersistedMetrics, newMetrics, slot->MetricsCommitted)) {
                 newMetrics.Swap(&slot->PersistedMetrics);
@@ -138,6 +147,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 metrics.CopyFrom(*info.PersistedVDiskMetrics);
             }
             metrics.MergeFrom(m);
+            ClearVDiskResourceMetrics(metrics);
             metrics.DiscardUnknownFields();
             if (!info.PersistedVDiskMetrics || CompareMetrics(*info.PersistedVDiskMetrics, metrics, info.MetricsCommitted)) {
                 info.PersistedVDiskMetrics = std::move(metrics);

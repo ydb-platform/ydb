@@ -51,6 +51,8 @@ Y_UNIT_TEST_SUITE(TDiskResourcePublisherTest) {
         UNIT_ASSERT_VALUES_EQUAL(green->Val(), 1051);
         const std::optional<TVDiskResourceValues> values = vctx->CostTracker->GetPublishedDiskResourceValues();
         UNIT_ASSERT(values);
+        UNIT_ASSERT_GT(values->ObservedAtUs, 0);
+        UNIT_ASSERT(values->ObservedAtUs <= runtime.GetCurrentTime().MicroSeconds());
         UNIT_ASSERT_VALUES_EQUAL(values->DiskResourceAvailable, 250'000'000);
         UNIT_ASSERT_VALUES_EQUAL(values->DiskResourceConsumed, 2000);
         UNIT_ASSERT_VALUES_EQUAL(values->BurstDurationRatio, 0);
@@ -59,6 +61,7 @@ Y_UNIT_TEST_SUITE(TDiskResourcePublisherTest) {
         parameters.BurstThresholdNs = 25'000'000;
         vctx->CostTracker->CountUserCost<TEvBlobStorage::TEvVPut>(10'000'000'000);
         runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(vctx->CostTracker->GetPublishedDiskResourceValues().value().ObservedAtUs, values->ObservedAtUs);
         UNIT_ASSERT_VALUES_EQUAL(red->Val(), 250);
         UNIT_ASSERT_VALUES_EQUAL(green->Val(), 2001);
 

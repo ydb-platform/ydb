@@ -588,6 +588,10 @@ void CopyInfo(TDstMap& dst, TDeletedSet& deleted, const TSrcMap& src, TChangedSe
 void TBlobStorageController::UpdateSystemViews() {
     const TMonotonic now = TActivationContext::Monotonic();
     const TDuration expiration = TDuration::Seconds(15);
+    // Allow three ten-second NodeWarden batches. Cached reports retain the VDisk's wall clock time.
+    const TInstant wallNow = TActivationContext::Now();
+    const TInstant oldestObservation = wallNow - TDuration::Seconds(30);
+    const TInstant latestObservation = wallNow + TDuration::Seconds(5); // tolerate limited clock skew
     struct TPoolResources {
         ui32 Expected = 0;
         ui32 Reporting = 0;
@@ -606,7 +610,9 @@ void TBlobStorageController::UpdateSystemViews() {
             TPoolResources& total = poolResources[value->Group->StoragePoolId];
             ++total.Expected;
             const auto& metrics = value->Metrics;
-            if (metrics.HasDiskResourceAvailable() && metrics.HasDiskResourceConsumed() && metrics.HasBurstDurationRatio()) {
+            const TInstant observedAt = TInstant::MicroSeconds(metrics.GetDiskResourceTimestampUs());
+            if (observedAt > oldestObservation && observedAt <= latestObservation &&
+                    metrics.HasDiskResourceAvailable() && metrics.HasDiskResourceConsumed() && metrics.HasBurstDurationRatio()) {
                 ++total.Reporting;
                 total.DiskResourceAvailable += Min(metrics.GetDiskResourceAvailable(), Max<ui64>() - total.DiskResourceAvailable);
                 total.DiskResourceConsumed += Min(metrics.GetDiskResourceConsumed(), Max<ui64>() - total.DiskResourceConsumed);

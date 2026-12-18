@@ -144,6 +144,16 @@ bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOConte
     return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
 }
 
+const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
+    for (size_t i = 0; i < mainMeta.Indexes.size() && i < mainMeta.ImplTables.size(); ++i) {
+        const auto& implTable = mainMeta.ImplTables[i];
+        if (implTable && implTable->Name == indexTable) {
+            return &mainMeta.Indexes[i];
+        }
+    }
+    return nullptr;
+}
+
 bool CanEvaluateRowReadLimit(const TExpression& limit) {
     // The source evaluates the count independently of the final limit, before any rows are available.
     return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());

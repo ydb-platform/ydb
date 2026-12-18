@@ -60,6 +60,7 @@ SRCS(
     packet.cpp
     packet.h
     profiler.h
+    rdma_handshake.h
     rdma_sync_actor.cpp
     slowpoke_actor.h
     subscriber_liveness_checker.cpp

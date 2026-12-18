@@ -383,7 +383,7 @@ private:
         auto* proxyResponse = static_cast<TEvPQ::TEvProxyResponse*>(context.Event.Get());
         YDB_LOG_ENSURE(proxyResponse);
 
-        if (PendingDirectRead) {
+        if (PendingDirectRead && proxyResponse->Response->GetErrorCode() == NPersQueue::NErrorCode::OK) {
             PreparedResponse = proxyResponse->Response;
             SendResponse(
                 ctx,

@@ -769,7 +769,7 @@ namespace NKikimr::NDDisk {
                     removal.Stage = TPersistentBufferRemoval::EStage::Wait;
                     const auto delay = TDuration::MilliSeconds(ui64(PersistentBufferFormat.RegistrationTimeoutMilliseconds) * 2);
                     // A restart starts a fresh grace interval; no pre-restart request may revive it.
-                    removal.Deadline = TActivationContext::Now() + delay;
+                    removal.Deadline = TActivationContext::Monotonic() + delay;
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 }
             }
@@ -1036,7 +1036,7 @@ namespace NKikimr::NDDisk {
                 if (success && operation == EOperation::Close) {
                     removal.Stage = TPersistentBufferRemoval::EStage::Wait;
                     const auto delay = TDuration::MilliSeconds(ui64(PersistentBufferFormat.RegistrationTimeoutMilliseconds) * 2);
-                    removal.Deadline = TActivationContext::Now() + delay;
+                    removal.Deadline = TActivationContext::Monotonic() + delay;
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 } else {
                     if (removal.Request) {
@@ -2066,7 +2066,7 @@ namespace NKikimr::NDDisk {
         if (removal.Stage == EStage::Close || removal.Stage == EStage::Remove) {
             return;
         }
-        const auto now = TActivationContext::Now();
+        const auto now = TActivationContext::Monotonic();
         if (removal.Stage == EStage::Wait && now < removal.Deadline) {
             Schedule(removal.Deadline - now, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
             return;

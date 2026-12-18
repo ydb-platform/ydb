@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 class Utils:
-    def __init__(self, enable_tiny_disks):
+    def __init__(self, enable_tiny_disks, request):
         self.config = KikimrConfigGenerator(
             erasure=Erasure.BLOCK_4_2,
             use_in_memory_pdisks=False
@@ -19,6 +19,7 @@ class Utils:
         self.config.yaml_config["feature_flags"]["enable_tiny_disks"] = enable_tiny_disks
 
         self.cluster = KiKiMR(self.config)
+        request.addfinalizer(self.cluster.stop)
         self.cluster.start()
 
         driver = ydb.Driver(endpoint=self.cluster.nodes[1].endpoint, database="/Root")
@@ -63,29 +64,29 @@ class Utils:
 
 
 class TestTinyVDisks:
-    def test_disabled(self):
-        utils = Utils(False)
+    def test_disabled(self, request):
+        utils = Utils(False, request)
         utils.create_table("table")
         utils.write_data("table", 1, 4194304)
         utils.restart_cluster(False)
         utils.read_data("table")
 
-    def test_enabled(self):
-        utils = Utils(True)
+    def test_enabled(self, request):
+        utils = Utils(True, request)
         utils.create_table("table")
         utils.write_data("table", 1, 4194304)
         utils.restart_cluster(True)
         utils.read_data("table")
 
-    def test_disabled_enabled(self):
-        utils = Utils(False)
+    def test_disabled_enabled(self, request):
+        utils = Utils(False, request)
         utils.create_table("table")
         utils.write_data("table", 1, 4194304)
         utils.restart_cluster(True)
         utils.read_data("table")
 
-    def test_enabled_disabled(self):
-        utils = Utils(enable_tiny_disks=True)
+    def test_enabled_disabled(self, request):
+        utils = Utils(enable_tiny_disks=True, request=request)
         utils.create_table("table")
         utils.write_data("table", 1, 4194304)
         utils.restart_cluster(False)

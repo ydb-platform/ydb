@@ -442,7 +442,7 @@ message StreamReadMessage {
         message MessageData {
             // Partition offset in partition that assigned for message.
             int64 offset = 1; //unique value for client side deduplication - Topic:Partition:Offset
-            // Sequence number that provided with message on write from client. Max sequence number for batch messages.
+            // Sequence number that provided with message on write from client.
             int64 seq_no = 2;
             // Timestamp of creation of message provided on write from client.
             google.protobuf.Timestamp created_at = 3;
@@ -495,6 +495,9 @@ message StreamReadMessage {
                 // Partition offsets occupied by the messages of the batch.
                 // Note that, unlike min_seq_no/max_seq_no, this range is half-open: offsets.end is exclusive.
                 OffsetsRange offsets = 4;
+
+                // Creation timestamp of the first message in the batch.
+                google.protobuf.Timestamp created_at = 5;
             }
         }
 

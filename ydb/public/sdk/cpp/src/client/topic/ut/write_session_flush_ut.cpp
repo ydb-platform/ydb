@@ -80,7 +80,7 @@ Y_UNIT_TEST_SUITE(WriteSessionFlush) {
                 .MessageGroupId(TEST_MESSAGE_GROUP_ID)
                 .Codec(ECodec::KAFKA_BATCH)
                 .BatchFlushMessageCount(10)
-                .BatchFlushInterval(TDuration::Hours(1));
+                .BatchFlushInterval(TDuration::Hours(1)));
 
         session->Write(WaitForWriteToken(*session), "message");
 

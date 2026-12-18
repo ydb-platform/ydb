@@ -318,7 +318,7 @@ void TICStorageTransportTestAdapter::FireDisconnect(
 
     ShutdownFakeDirectSession();
 
-    auto request = std::make_unique<IEventHandle>(
+    auto request = IEventHandle::CreateUnique(
         TransportActorId,
         EdgeActor,
         std::make_unique<TEvInterconnect::TEvNodeDisconnected>(nodeId)

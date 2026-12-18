@@ -52,7 +52,7 @@ void TKafkaDescribeGroupsActor::Bootstrap(const NActors::TActorContext& ctx) {
         auto wakeup = std::make_unique<TEvents::TEvWakeup>();
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(WAIT_REQUESTS_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), wakeup.release())
         );
     } else {
         YDB_LOG_ERROR("No EnableKafkaNativeBalancing FeatureFlag set",

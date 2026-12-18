@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         config.SetConsistencyLevel(GlobalConsistency
             ? NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL
             : NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -543,7 +543,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             auto* config = desc.MutableIncrementalBackupConfig();
             config->SetMode(NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP);
             config->SetConsistency(NKikimrSchemeOp::TTableIncrementalBackupConfig::CONSISTENCY_STRONG);
-            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
             auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(),
                 TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -717,7 +717,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             column.SetName("extra");
             column.SetType("Uint32");
         }
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -832,7 +832,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         table.SetName("table-1");
         table.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         table.MutableReplicationConfig()->SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         auto response = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress,
@@ -1268,7 +1268,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         auto step = MakeIntrusive<TMediatorTimecastSharedEntry>();
         step->Set(initialStep);
         auto entry = MakeIntrusive<TMediatorTimecastEntry>(step, step);
-        runtime.Send(new IEventHandle(shardActor, sender,
+        runtime.Send(IEventHandle::Create(shardActor, sender,
             new TEvMediatorTimecast::TEvRegisterTabletResult(tabletId, entry)));
 
         const auto runTx = [&](TReplicationSetupTx::TCallback callback) {
@@ -1688,7 +1688,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         blocked.Stop();
         blocked.clear();
 
-        runtime.Send(new IEventHandle(advanceSender, requester,
+        runtime.Send(IEventHandle::Create(advanceSender, requester,
             new NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult(tableId.PathId, 42, true),
             0, advanceCookie));
 
@@ -1721,7 +1721,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 42\n");
 
         const auto nextValSender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(NSequenceProxy::MakeSequenceProxyServiceID(0), nextValSender,
+        runtime.Send(IEventHandle::Create(NSequenceProxy::MakeSequenceProxyServiceID(0), nextValSender,
             new NSequenceProxy::TEvSequenceProxy::TEvNextVal("/Root", "/Root/table-1/seq")));
 
         auto nextVal = runtime.GrabEdgeEventRethrow<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(nextValSender);

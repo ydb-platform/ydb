@@ -559,7 +559,7 @@ class TDataShard::TTxCdcStreamScanRun: public TTransactionBase<TDataShard> {
 
     template <typename... Args>
     THolder<IEventHandle> MakeResponse(const TActorContext& ctx, Args&&... args) const {
-        return MakeHolder<IEventHandle>(Request->Sender, ctx.SelfID, new TEvDataShard::TEvCdcStreamScanResponse(
+        return IEventHandle::CreateHolder(Request->Sender, ctx.SelfID, new TEvDataShard::TEvCdcStreamScanResponse(
             Request->Get()->Record, Self->TabletID(), std::forward<Args>(args)...
         ));
     }

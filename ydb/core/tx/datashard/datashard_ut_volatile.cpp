@@ -1906,7 +1906,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
                 NKikimrTx::TReadSetData data;
                 data.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
                 rs.Record.SetReadSet(data.SerializeAsString());
-                auto ack = MakeHolder<IEventHandle>(sender, shard->SelfId(), new TEvents::TEvWakeup());
+                auto ack = IEventHandle::CreateHolder(sender, shard->SelfId(), new TEvents::TEvWakeup());
                 manager.ProcessReadSet(rs, std::move(ack), txc);
             });
         };
@@ -2031,7 +2031,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             request->Record.SetTableId(tableId.PathId.LocalPathId);
             request->Record.AddKeyColumnIds(1);
             request->Record.AddKeyColumns(TSerializedCellVec::Serialize(cells));
-            runtime.Send(new IEventHandle(sender, sender, request.Release()));
+            runtime.Send(IEventHandle::Create(sender, sender, request.Release()));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvEraseRowsRequest>(sender);
             direct = std::make_unique<TDirectTxErase>(ev);
         } else {
@@ -2043,7 +2043,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             auto* row = request->Record.AddRows();
             row->SetKeyColumns(TSerializedCellVec::Serialize(cells));
             row->SetValueColumns(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(value)}));
-            runtime.Send(new IEventHandle(sender, sender, request.Release()));
+            runtime.Send(IEventHandle::Create(sender, sender, request.Release()));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsRequest>(sender);
             direct = std::make_unique<TDirectTxUpload>(ev, std::nullopt);
         }
@@ -2086,7 +2086,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             NKikimrTx::TReadSetData data;
             data.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
             rs.Record.SetReadSet(data.SerializeAsString());
-            auto ack = MakeHolder<IEventHandle>(sender, shard->SelfId(), new TEvents::TEvWakeup());
+            auto ack = IEventHandle::CreateHolder(sender, shard->SelfId(), new TEvents::TEvWakeup());
             manager.ProcessReadSet(rs, std::move(ack), txc);
         });
         runtime.WaitFor("direct write physical commit", [&] {
@@ -2278,10 +2278,10 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
                         // It would be as if shard missed them for some reason
                         for (auto& pr : acks) {
                             auto* ack = new TEvTxProcessing::TEvPlanStepAck(tabletId, step, pr.second.begin(), pr.second.end());
-                            runtime.Send(new IEventHandle(pr.first, recipient, ack), 0, true);
+                            runtime.Send(IEventHandle::Create(pr.first, recipient, ack), 0, true);
                         }
                         auto* accept = new TEvTxProcessing::TEvPlanStepAccepted(tabletId, step);
-                        runtime.Send(new IEventHandle(ev->Sender, recipient, accept), 0, true);
+                        runtime.Send(IEventHandle::Create(ev->Sender, recipient, accept), 0, true);
                         msg->Record.ClearTransactions();
                         return TTestActorRuntime::EEventAction::DROP;
                     }
@@ -2371,10 +2371,10 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
                         // It would be as if shard missed them for some reason
                         for (auto& pr : acks) {
                             auto* ack = new TEvTxProcessing::TEvPlanStepAck(tabletId, step, pr.second.begin(), pr.second.end());
-                            runtime.Send(new IEventHandle(pr.first, recipient, ack), 0, true);
+                            runtime.Send(IEventHandle::Create(pr.first, recipient, ack), 0, true);
                         }
                         auto* accept = new TEvTxProcessing::TEvPlanStepAccepted(tabletId, step);
-                        runtime.Send(new IEventHandle(ev->Sender, recipient, accept), 0, true);
+                        runtime.Send(IEventHandle::Create(ev->Sender, recipient, accept), 0, true);
                         msg->Record.ClearTransactions();
                         return TTestActorRuntime::EEventAction::DROP;
                     }
@@ -2586,7 +2586,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             // Drop all put requests for table-1
             if (msg->Id.TabletID() == shards1.at(0)) {
                 // We can't just drop requests, we must reply to it later
-                putResponses.emplace_back(new IEventHandle(
+                putResponses.emplace_back(IEventHandle::Create(
                     ev->Sender,
                     ev->GetRecipientRewrite(),
                     msg->MakeErrorResponse(NKikimrProto::BLOCKED, "Fake blocked response", TGroupId::Zero()).release(),
@@ -2803,7 +2803,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto res = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, res.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, res.release()), 0, true);
         }
 
         // Wait for the volatile tx result
@@ -3578,7 +3578,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
         for (auto& shardActor : shardActors) {
             Cerr << "... killing actor " << shardActor << Endl;
             // Perform a synchronous send, this makes sure both shards handle TEvPoison before anything else
-            runtime.Send(new IEventHandle(shardActor, TActorId(), new TEvents::TEvPoison), 0, /* viaActorSystem */ false);
+            runtime.Send(IEventHandle::Create(shardActor, TActorId(), new TEvents::TEvPoison), 0, /* viaActorSystem */ false);
         }
 
         blockedPlan.Stop().clear();
@@ -4230,7 +4230,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
                         record.GetTabletSource(),
                         shards.at(1));
                     event->Record.SetFlags(NKikimrTx::TEvReadSet::FLAG_NO_DATA | NKikimrTx::TEvReadSet::FLAG_NO_ACK);
-                    runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), event.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), event.Release()));
                     replied = true;
                     break;
                 }
@@ -4377,7 +4377,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
         auto shard3sys = ResolveTablet(runtime, shards.at(2), 0, true);
         auto shard3info = bootInfo.at(shards.at(2));
         runtime.Send(
-            new IEventHandle(shard3info.Launcher, shard3sys,
+            IEventHandle::Create(shard3info.Launcher, shard3sys,
                 new TEvTablet::TEvTabletDead(shards.at(2), TEvTablet::TEvTabletDead::ReasonPill, shard3info.Generation)),
             0, true);
         runtime.SimulateSleep(TDuration::MilliSeconds(1));

@@ -96,7 +96,7 @@ public:
             Edge = Runtime->AllocateEdgeActor();
         }
 
-        Runtime->Send(new IEventHandle(Wrapper, *Edge, ev));
+        Runtime->Send(IEventHandle::Create(Wrapper, *Edge, ev));
         return Runtime->GrabEdgeEvent<TEvResponse>(*Edge);
     }
 

@@ -334,7 +334,7 @@ void TTablet::HandleStateStorageLeaderResolve(TEvStateStorage::TEvInfo::TPtr &ev
         NextFollowerAttempt();
 
         TActivationContext::Schedule(TDuration::MilliSeconds(100),
-                new IEventHandle(SelfId(), SelfId(),
+                IEventHandle::Create(SelfId(), SelfId(),
                     new TEvTabletBase::TEvFollowerRetry(++FollowerInfo.RetryRound),
                     0, FollowerInfo.FollowerAttempt)
         );
@@ -2430,7 +2430,7 @@ void TTablet::TabletStateUndelivered(const TActorId& actorId, ui64 cookie) {
 }
 
 void TTablet::SendViaSession(const TActorId& sessionId, const TActorId& target, IEventBase* event, ui32 flags, ui64 cookie) {
-    THolder<IEventHandle> ev = MakeHolder<IEventHandle>(target, SelfId(), event, flags, cookie);
+    THolder<IEventHandle> ev = IEventHandle::CreateHolder(target, SelfId(), event, flags, cookie);
 
     if (sessionId) {
         ev->Rewrite(TEvInterconnect::EvForward, sessionId);
@@ -2590,14 +2590,14 @@ TTablet::TTablet(const TActorId &launcher, TTabletStorageInfo *info, TTabletSetu
 
 TAutoPtr<IEventHandle> TTablet::AfterRegister(const TActorId &self, const TActorId& parentId) {
     Y_UNUSED(parentId);
-    return new IEventHandle(self, self, new TEvents::TEvBootstrap());
+    return IEventHandle::Create(self, self, new TEvents::TEvBootstrap());
 }
 
 void TTablet::RetryFollowerBootstrapOrWait() {
     if (FollowerInfo.RetryRound) {
         ReportTabletStateChange(TTabletStateInfo::ResolveLeader, Max(SuggestedGeneration, StateStorageInfo.KnownGeneration));
 
-        TActivationContext::Schedule(TDuration::MilliSeconds(2000), new IEventHandle(
+        TActivationContext::Schedule(TDuration::MilliSeconds(2000), IEventHandle::Create(
             SelfId(), SelfId(),
             new TEvTabletBase::TEvFollowerRetry(++FollowerInfo.RetryRound),
             0, FollowerInfo.FollowerAttempt));

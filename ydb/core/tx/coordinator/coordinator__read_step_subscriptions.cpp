@@ -132,7 +132,7 @@ namespace NKikimr::NFlatTxCoordinator {
         }
 
         void SendViaSession(const TActorId& sessionId, const TActorId& target, IEventBase* event, ui32 flags, ui64 cookie) {
-            THolder<IEventHandle> ev = MakeHolder<IEventHandle>(target, SelfId(), event, flags, cookie);
+            THolder<IEventHandle> ev = IEventHandle::CreateHolder(target, SelfId(), event, flags, cookie);
 
             if (sessionId) {
                 ev->Rewrite(TEvInterconnect::EvForward, sessionId);

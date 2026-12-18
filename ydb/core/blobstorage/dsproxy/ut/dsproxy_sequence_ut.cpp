@@ -261,7 +261,7 @@ void SendVGetResult(ui32 vDiskIdx, NKikimrProto::EReplyStatus status, ui32 partI
     }
     result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(subgroup[vDiskIdx].MsgId);
     result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(subgroup[vDiskIdx].SequenceId);
-    runtime.Send(new IEventHandle(from->Sender, from->ActorId, result.release(), 0, from->LastCookie));
+    runtime.Send(IEventHandle::Create(from->Sender, from->ActorId, result.release(), 0, from->LastCookie));
 }
 
 void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus status,
@@ -285,7 +285,7 @@ void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus stat
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
         result->Record.SetCookie(request.RecordCookie);
-        runtime.Send(new IEventHandle(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
+        runtime.Send(IEventHandle::Create(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
         return;
     } else if (status == NKikimrProto::NODATA) {
         std::unique_ptr<TEvBlobStorage::TEvVGetResult> result(new TEvBlobStorage::TEvVGetResult(
@@ -299,7 +299,7 @@ void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus stat
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
         result->Record.SetCookie(request.RecordCookie);
-        runtime.Send(new IEventHandle(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
+        runtime.Send(IEventHandle::Create(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
         return;
     } else if (status == NKikimrProto::OK) {
         std::unique_ptr<TEvBlobStorage::TEvVGetResult> result(new TEvBlobStorage::TEvVGetResult(
@@ -329,7 +329,7 @@ void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus stat
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
         result->Record.SetCookie(request.RecordCookie);
-        runtime.Send(new IEventHandle(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
+        runtime.Send(IEventHandle::Create(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
         return;
     } else {
         Y_ABORT();
@@ -359,7 +359,7 @@ void SendVPutResultEvent(TTestActorRuntime &runtime, TVDiskState &vdisk, NKikimr
     vPutResult->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(vdisk.MsgId);
     vPutResult->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(vdisk.SequenceId);
     SetPredictedDelaysForAllQueues({});
-    runtime.Send(new IEventHandle(vdisk.Sender, vdisk.ActorId, vPutResult.release(), 0, vdisk.LastCookie));
+    runtime.Send(IEventHandle::Create(vdisk.Sender, vdisk.ActorId, vPutResult.release(), 0, vdisk.LastCookie));
 }
 
 void PrepareBlobSubgroup(TLogoBlobID logoblobid, TString data, TVector<TVDiskState> &subgroup,
@@ -367,7 +367,7 @@ void PrepareBlobSubgroup(TLogoBlobID logoblobid, TString data, TVector<TVDiskSta
     TActorId proxy = MakeBlobStorageProxyID(GROUP_ID);
     TActorId sender = runtime.AllocateEdgeActor(0);
 
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvPut(logoblobid, data, TInstant::Max())));
+    runtime.Send(IEventHandle::Create(proxy, sender, new TEvBlobStorage::TEvPut(logoblobid, data, TInstant::Max())));
     subgroup.resize(type.BlobSubgroupSize());
 
     ui32 partCount = type.TotalPartCount();
@@ -593,7 +593,7 @@ struct TDyingDecorator : public TTestDecorator {
     virtual ~TDyingDecorator() {
         if (NActors::TlsActivationContext) {
             std::unique_ptr<IEventBase> ev = std::make_unique<TEvRequestEnd>();
-            std::unique_ptr<IEventHandle> handle = std::make_unique<IEventHandle>(ParentId, ParentId, ev.release());
+            std::unique_ptr<IEventHandle> handle = IEventHandle::CreateUnique(ParentId, ParentId, ev.release());
             TActivationContext::Send(handle.release());
         }
     }
@@ -743,7 +743,7 @@ std::unique_ptr<TEvent> MakeOldGenerationRaceResult(const TVDiskID& vdiskId) {
 template <typename TEvent, typename TVerify>
 void CheckOldGenerationRaceResult(TTestBasicRuntime& runtime, const TActorId& actorId, const TActorId& edgeActor,
         const char *name, std::unique_ptr<TEvent> event, TVerify verify) {
-    runtime.Send(new IEventHandle(actorId, edgeActor, event.release()));
+    runtime.Send(IEventHandle::Create(actorId, edgeActor, event.release()));
 
     TAutoPtr<IEventHandle> handle;
     auto *result = runtime.GrabEdgeEventRethrow<TEvGenerationRaceProbeResult>(handle);
@@ -917,7 +917,7 @@ Y_UNIT_TEST(TestGivenBlock42GetThenVGetResponseParts2523Nodata4ThenGetOk) {
     TVector<TVDiskState> subgroup;
     PrepareBlobSubgroup(logoblobid, data, subgroup, runtime, type);
 
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+    runtime.Send(IEventHandle::Create(proxy, sender, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::FastRead)));
     for (ui32 i = 0; i < 6; ++i) {
         TAutoPtr<IEventHandle> handle;
@@ -1022,7 +1022,7 @@ void MakeTestProtobufSizeWithMultiGet(const TVector<TBlobPack> &packs, TVector<u
         q.Shift = 0;
         q.Size = q.Id.BlobSize();
     }
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvGet(
+    runtime.Send(IEventHandle::Create(proxy, sender, new TEvBlobStorage::TEvGet(
         queries, blobCount, TInstant::Max(),
         NKikimrBlobStorage::EGetHandleClass::AsyncRead, false)));
 
@@ -1163,7 +1163,7 @@ Y_UNIT_TEST(TestGivenBlock42IntersectingPutWhenNodataOkThenOk) {
         q.Shift = offsets[i];
         q.Size = sizes[i];
     }
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvGet(
+    runtime.Send(IEventHandle::Create(proxy, sender, new TEvBlobStorage::TEvGet(
         queries, (ui32)logoblobids.size(), TInstant::Max(),
         NKikimrBlobStorage::EGetHandleClass::AsyncRead, false)));
 
@@ -1224,7 +1224,7 @@ Y_UNIT_TEST(TestGivenBlock42PutWhenPartialGetThenSingleDiskRequestOk) {
                 }
                 SetPredictedDelaysForAllQueues({});
                 runtime.Send(
-                    new IEventHandle(
+                    IEventHandle::Create(
                         proxy, sender, new TEvBlobStorage::TEvGet(
                         queries, 1, TInstant::Max(),
                         NKikimrBlobStorage::EGetHandleClass::FastRead, false)));
@@ -1264,7 +1264,7 @@ Y_UNIT_TEST(TestGivenBlock42PutWhenPartialGetThenSingleDiskRequestOk) {
                 result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(sequenceId);
                 result->Record.SetCookie(theRequest.RecordCookie);
                 runtime.Send(
-                    new IEventHandle(theRequest.Sender, theRequest.ActorId, result.release(), 0, theRequest.Cookie));
+                    IEventHandle::Create(theRequest.Sender, theRequest.ActorId, result.release(), 0, theRequest.Cookie));
 
                 // Receive GetResult
                 auto getResult = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(handle);
@@ -1289,7 +1289,7 @@ Y_UNIT_TEST(TestGivenBlock42PutWhenPartialGetThenSingleDiskRequestOk) {
                     result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
                     result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
                     result->Record.SetCookie(request.RecordCookie);
-                    runtime.Send(new IEventHandle(
+                    runtime.Send(IEventHandle::Create(
                         request.Sender, request.ActorId, result.release(), 0, request.Cookie));
                 }
 
@@ -1320,7 +1320,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
     const ui64 tabletId = 1;
     const ui32 minGeneration = 0;
     // Send Discover
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         proxy, sender, new TEvBlobStorage::TEvDiscover(tabletId, minGeneration, true, false, TInstant::Max(), 0, true)));
 
     // Receive VGet
@@ -1356,7 +1356,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
         result->AddResult(NKikimrProto::OK, logoblobid, 0, 0u, &query.QueryCookie, &ingressRaw);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(req.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(req.SequenceId);
-        runtime.Send(new IEventHandle(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
+        runtime.Send(IEventHandle::Create(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
     }
 
     for (auto iter = lastRequest.begin(); iter != lastRequest.end(); ++iter) {
@@ -1372,7 +1372,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(req.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(req.SequenceId);
         runtime.Send(
-            new IEventHandle(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
+            IEventHandle::Create(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
     }
 
     lastRequest.clear();
@@ -1403,7 +1403,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(req.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(req.SequenceId);
         runtime.Send(
-            new IEventHandle(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
+            IEventHandle::Create(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
     }
     */
 
@@ -1442,7 +1442,7 @@ Y_UNIT_TEST(TestBlock42CheckLwtrack) {
             NKikimrBlobStorage::EGetHandleClass::FastRead);
     ev->Orbit = std::move(orbit);
 
-    runtime.Send(new IEventHandle(proxy, sender, ev));
+    runtime.Send(IEventHandle::Create(proxy, sender, ev));
     for (ui32 i = 0; i < 6; ++i) {
         TAutoPtr<IEventHandle> handle;
         auto vget = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(handle);

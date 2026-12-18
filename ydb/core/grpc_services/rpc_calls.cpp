@@ -80,7 +80,7 @@ void RefreshTokenSendRequest(const TActorContext& ctx, IEventBase* refreshTokenR
 }
 
 void RefreshTokenReplyUnauthenticated(TActorId recipient, TActorId sender, NYql::TIssues&& issues) {
-    TActivationContext::Send(new IEventHandle(recipient, sender,
+    TActivationContext::Send(IEventHandle::Create(recipient, sender,
         new TGRpcRequestProxy::TEvRefreshTokenResponse{false, nullptr, false, std::move(issues)}
     ));
 }

@@ -66,7 +66,7 @@ void Respond(NActors::TActorSystem* system, NActors::TActorId recipient, ui64 co
     }
     auto outgoing = request->CreateResponse(::ToString(response.Status), TString(StatusText(response.Status)), headers,
         request->Method == "HEAD" ? TString() : response.Body);
-    system->Send(new NActors::IEventHandle(recipient, {}, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(outgoing)), 0, cookie));
+    system->Send(NActors::IEventHandle::Create(recipient, {}, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(outgoing)), 0, cookie));
 }
 
 TStringBuf HeaderValue(TStringBuf value) {

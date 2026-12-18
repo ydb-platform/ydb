@@ -132,7 +132,7 @@ namespace NActors {
     inline auto ActorRequest(const TActorId& recipient, IEventBase* request, ui32 flags = 0) {
         const TActorId selfId = TActivationContext::AsActorContext().SelfID;
         const ui64 cookie = AllocateWaitCookie();
-        TActivationContext::Send(new IEventHandle(recipient, selfId, request, flags, cookie));
+        TActivationContext::Send(IEventHandle::Create(recipient, selfId, request, flags, cookie));
         return ActorWaitForEvent<TEvent>(cookie);
     }
 

@@ -448,7 +448,7 @@ struct TPDiskMockState::TImpl {
     void TrimQuery() {
         for (auto& [ownerId, owner] : Owners) {
             if (!owner.Log.empty()) {
-                TActivationContext::Send(new IEventHandle(owner.CutLogId, {}, new NPDisk::TEvCutLog(ownerId,
+                TActivationContext::Send(IEventHandle::Create(owner.CutLogId, {}, new NPDisk::TEvCutLog(ownerId,
                     owner.OwnerRound, owner.Log.back().Lsn + 1, 0, 0, 0, 0)));
             }
         }
@@ -865,14 +865,14 @@ public:
     void Handle(NPDisk::TEvLog::TPtr ev) {
         Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(ev->Get()));
         if (LogQ.empty()) {
-            TActivationContext::Send(new IEventHandle(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         LogQ.emplace_back(ev->Sender, ev->Release());
     }
 
     void Handle(NPDisk::TEvMultiLog::TPtr ev) {
         if (LogQ.empty()) {
-            TActivationContext::Send(new IEventHandle(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         for (auto& [msg, _] : ev->Get()->Logs) {
             Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(msg.Get()));
@@ -901,7 +901,7 @@ public:
             auto addRes = [&](NKikimrProto::EReplyStatus status, const TString& errorReason = TString()) {
                 auto p = std::make_unique<NPDisk::TEvLogResult>(status, GetStatusFlags(), errorReason, 0);
                 res = p.get();
-                results.emplace_back(new IEventHandle(recipient, SelfId(), p.release()));
+                results.emplace_back(IEventHandle::Create(recipient, SelfId(), p.release()));
             };
             if (const auto it = Impl.Owners.find(msg->Owner); it == Impl.Owners.end()) {
                 Y_ABORT("invalid Owner");
@@ -1741,7 +1741,7 @@ public:
 
     void FinishShredding() {
         Impl.Shred.Phase = TImpl::TShredState::EPhase::None;
-        Send(new IEventHandle(Impl.Shred.Requester, SelfId(),
+        Send(IEventHandle::Create(Impl.Shred.Requester, SelfId(),
                 new NPDisk::TEvShredPDiskResult(NKikimrProto::OK, Impl.Shred.Generation, ""), 0, Impl.Shred.Cookie));
     }
 

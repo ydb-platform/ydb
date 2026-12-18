@@ -64,7 +64,7 @@ Y_UNIT_TEST_SUITE(TEventPriorityQueueTest) {
         for (size_t i = 0; i < NUM_EVENTS; i++) {
             ui32 priority = (i * i) % 5;
             auto ev = new TEvPriorityTest(priority);
-            auto handle = TAutoPtr(new NActors::IEventHandle({}, {}, ev));
+            auto handle = TAutoPtr(NActors::IEventHandle::Create({}, {}, ev));
             tester.Queue.EnqueueIncomingEvent(handle);
             priorities.push_back(priority);
         }

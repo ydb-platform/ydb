@@ -114,7 +114,7 @@ bool TRetryEventsQueue::Heartbeat() {
 void TRetryEventsQueue::Connect() {
     auto connectEvent = MakeHolder<TEvInterconnect::TEvConnectNode>();
     auto proxyId = TActivationContext::InterconnectProxy(RecipientId.NodeId());
-    TActivationContext::Send(new IEventHandle(proxyId, SenderId, connectEvent.Release(), 0, 0));
+    TActivationContext::Send(IEventHandle::Create(proxyId, SenderId, connectEvent.Release(), 0, 0));
 }
 
 void TRetryEventsQueue::Unsubscribe() {
@@ -122,7 +122,7 @@ void TRetryEventsQueue::Unsubscribe() {
         Connected = false;
         auto unsubscribeEvent = MakeHolder<TEvents::TEvUnsubscribe>();
         TActivationContext::Send(
-            new IEventHandle(TActivationContext::InterconnectProxy(RecipientId.NodeId()), SenderId, unsubscribeEvent.Release(), 0, 0));
+            IEventHandle::Create(TActivationContext::InterconnectProxy(RecipientId.NodeId()), SenderId, unsubscribeEvent.Release(), 0, 0));
     }
 }
 
@@ -155,7 +155,7 @@ void TRetryEventsQueue::ScheduleRetry() {
     }
 
     auto ev = MakeHolder<TEvRetryQueuePrivate::TEvRetry>(EventQueueId);
-    TActivationContext::Schedule(RetryState->GetNextDelay(), new IEventHandle(SelfId, SelfId, ev.Release()));
+    TActivationContext::Schedule(RetryState->GetNextDelay(), IEventHandle::Create(SelfId, SelfId, ev.Release()));
 }
 
 void TRetryEventsQueue::ScheduleHeartbeat() {
@@ -165,7 +165,7 @@ void TRetryEventsQueue::ScheduleHeartbeat() {
 
     HeartbeatScheduled = true;
     auto ev = MakeHolder<TEvRetryQueuePrivate::TEvEvHeartbeat>(EventQueueId);
-    TActivationContext::Schedule(TDuration::Seconds(PING_PERIOD_SECONDS), new IEventHandle(SelfId, SelfId, ev.Release()));
+    TActivationContext::Schedule(TDuration::Seconds(PING_PERIOD_SECONDS), IEventHandle::Create(SelfId, SelfId, ev.Release()));
 }
 
 TDuration TRetryEventsQueue::TRetryState::GetNextDelay() {

@@ -126,7 +126,7 @@ namespace NKikimr::NBlobDepot {
             read.Queued = PendingS3Reads.insert(PendingS3Reads.end(), read.RequestId);
             *S3GetsPendingQueueSizeCounter = PendingS3Reads.size();
             if (timeThrottled && !S3GetWakeupScheduled) {
-                TActivationContext::Schedule(S3GetThrottleUntil, new IEventHandle(TEvPrivate::EvS3GetThrottleWakeup,
+                TActivationContext::Schedule(S3GetThrottleUntil, IEventHandle::Create(TEvPrivate::EvS3GetThrottleWakeup,
                     0, SelfId(), {}, nullptr, 0));
                 S3GetWakeupScheduled = true;
             }
@@ -166,7 +166,7 @@ namespace NKikimr::NBlobDepot {
             .WithKey(read.Key)
             .WithRange(TStringBuilder() << "bytes=" << read.Offset << '-' << ui64(read.Offset) + read.Len - 1);
         request.SetContinueRequestHandler([active = read.weak_from_this()](const auto*) { return !active.expired(); });
-        TActivationContext::Send(new IEventHandle(S3WrapperId, read.ReplyActorId,
+        TActivationContext::Send(IEventHandle::Create(S3WrapperId, read.ReplyActorId,
             new NWrappers::TEvExternalStorage::TEvGetObjectRequest(request,
                 std::make_shared<TS3GetContext>(read.Deadline, TS3GetContext::ESource::Agent)),
             IEventHandle::FlagTrackDelivery));
@@ -252,7 +252,7 @@ namespace NKikimr::NBlobDepot {
             {"queueSize", PendingS3Reads.size()});
 
         if (!S3GetWakeupScheduled) {
-            TActivationContext::Schedule(S3GetThrottleUntil, new IEventHandle(TEvPrivate::EvS3GetThrottleWakeup,
+            TActivationContext::Schedule(S3GetThrottleUntil, IEventHandle::Create(TEvPrivate::EvS3GetThrottleWakeup,
                 0, SelfId(), {}, nullptr, 0));
             S3GetWakeupScheduled = true;
         }
@@ -287,7 +287,7 @@ namespace NKikimr::NBlobDepot {
         const TMonotonic now = TActivationContext::Monotonic();
         if (now < S3GetThrottleUntil) {
             if (!S3GetWakeupScheduled && !PendingS3Reads.empty()) {
-                TActivationContext::Schedule(S3GetThrottleUntil, new IEventHandle(TEvPrivate::EvS3GetThrottleWakeup,
+                TActivationContext::Schedule(S3GetThrottleUntil, IEventHandle::Create(TEvPrivate::EvS3GetThrottleWakeup,
                     0, SelfId(), {}, nullptr, 0));
                 S3GetWakeupScheduled = true;
             }
@@ -381,7 +381,7 @@ namespace NKikimr::NBlobDepot {
                 write->Retried.store(true);
             }
         });
-        TActivationContext::Send(new IEventHandle(Agent.S3WrapperId, writerActorId,
+        TActivationContext::Send(IEventHandle::Create(Agent.S3WrapperId, writerActorId,
             new NWrappers::TEvExternalStorage::TEvPutObjectRequest(request,
                 buffer.ExtractUnderlyingContainerOrCopy<TString>(),
                 std::make_shared<TS3PutContext>(DeadlineMonotonic, TS3PutContext::ESource::Agent)),

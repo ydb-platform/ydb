@@ -63,7 +63,7 @@ inline void SendWithUndeliveryTracking(
     ui64 cookie,
     NWilson::TSpan& span)
 {
-    auto ev = std::make_unique<NActors::IEventHandle>(
+    auto ev = NActors::IEventHandle::CreateUnique(
         recipient,
         ctx.SelfID,
         event.release(),

@@ -113,7 +113,7 @@ void TExecutorBuilder::SendToQueueLeader() {
 
     RLOG_SQS_DEBUG("Sending execute request for query(idx=" << QueryId_ << ") to queue leader");
 
-    TActivationContext::Send(new IEventHandle(QueueLeaderActor_, Parent_, ev.Release()));
+    TActivationContext::Send(IEventHandle::Create(QueueLeaderActor_, Parent_, ev.Release()));
 }
 
 TMiniKqlExecutionActor::TMiniKqlExecutionActor(

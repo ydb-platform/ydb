@@ -168,7 +168,7 @@ public:
 
     void OnBeforeStop(TActorSystem& system) override {
         Stopping->store(true, std::memory_order_release);
-        system.Send(new IEventHandle(Collector, TActorId(), new TEvents::TEvPoison()));
+        system.Send(IEventHandle::Create(Collector, TActorId(), new TEvents::TEvPoison()));
     }
 };
 } // namespace

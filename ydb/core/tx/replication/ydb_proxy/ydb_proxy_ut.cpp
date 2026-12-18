@@ -44,7 +44,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 }
             }
         });
-        runtime.Send(new IEventHandle(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
+        runtime.Send(IEventHandle::Create(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
         TAutoPtr<IEventHandle> response;
         runtime.WaitForEdgeEvents([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
             response = ev;

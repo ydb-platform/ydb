@@ -100,12 +100,12 @@ struct TFixture {
     }
 
     void Send(std::unique_ptr<TEvControllerUpdateSystemViews> update) {
-        Runtime.Send(new IEventHandle(Collector, Edge, update.release()), 0, true);
+        Runtime.Send(IEventHandle::Create(Collector, Edge, update.release()), 0, true);
     }
 
     auto ReadStats() {
         using TEvSysView = NSysView::TEvSysView;
-        Runtime.Send(new IEventHandle(Collector, Edge, new TEvSysView::TEvGetStorageStatsRequest), 0, true);
+        Runtime.Send(IEventHandle::Create(Collector, Edge, new TEvSysView::TEvGetStorageStatsRequest), 0, true);
         return Runtime.GrabEdgeEventRethrow<TEvSysView::TEvGetStorageStatsResponse>(Edge)->Get()->Record;
     }
 

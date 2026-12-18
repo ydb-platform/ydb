@@ -254,7 +254,7 @@ namespace NKikimr::NStorage {
 
                     if (ep.GetLifeCyclePhase() == TBlobStorageGroupInfo::ELCP_IN_TRANSITION) {
                         // re-request group configuration for this group after some timeout
-                        TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvGetGroup, 0,
+                        TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvGetGroup, 0,
                             SelfId(), {}, nullptr, groupId));
                     }
                 }
@@ -289,7 +289,7 @@ namespace NKikimr::NStorage {
             group.Info.Reset();
             group.NodeLayoutInfo.Reset();
             if (group.GroupResolver) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
                 group.GroupResolver = {};
             }
             RequestGroupConfig(groupId, group);
@@ -383,7 +383,7 @@ namespace NKikimr::NStorage {
         }
 
         if (group.GroupResolver && group.Info) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
             group.GroupResolver = {};
         }
 
@@ -479,10 +479,10 @@ namespace NKikimr::NStorage {
                 {"groupId", groupId},
                 {"proxyId", group.ProxyId});
             if (group.ProxyId) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
             }
             if (group.GroupResolver) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
             }
             TVector<TVDiskRecord*> disks;
             for (auto& vdisk : group.VDisksOfGroup) {

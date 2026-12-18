@@ -179,7 +179,7 @@ namespace {
         void CheckCompactionFinished() {
             WaitFor<NFake::TEvCompacted>();
             // Fence the controller mailbox so an extra rollback acknowledgement cannot remain queued
-            Env.SingleSys()->Send(new IEventHandle(NMemory::MakeMemoryControllerId(), Edge, new TEvents::TEvWakeup));
+            Env.SingleSys()->Send(IEventHandle::Create(NMemory::MakeMemoryControllerId(), Edge, new TEvents::TEvWakeup));
             WaitForWakeUp();
             UNIT_ASSERT_VALUES_EQUAL(Consumer->Consumption.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(Consumer->Compactions.load(), 1);

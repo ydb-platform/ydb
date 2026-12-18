@@ -3879,7 +3879,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.SendSync(rows.MakeScheme(std::move(policy)));
         UNIT_ASSERT(leaderSys && followerSys);
 
-        env->Send(new IEventHandle(leaderSys, env.Edge, new TEvTablet::TEvFollowerListRefresh({followerSys})));
+        env->Send(IEventHandle::Create(leaderSys, env.Edge, new TEvTablet::TEvFollowerListRefresh({followerSys})));
         env->SimulateSleep(TDuration::MilliSeconds(100));
 
         // the next update for the follower is answered as if the follower is gone
@@ -3904,7 +3904,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         UNIT_ASSERT_C(updateCookie, "the leader didn't send an update to the follower");
         loseFollower = false;
 
-        env->Send(new IEventHandle(leaderSys, followerSys, new TEvents::TEvUndelivered(
+        env->Send(IEventHandle::Create(leaderSys, followerSys, new TEvents::TEvUndelivered(
             TEvTablet::TEvFollowerUpdate::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 0, *updateCookie));
         env->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(numDetached, 0);
@@ -4030,7 +4030,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             if (Debug) {
                 Cerr << "See follower detach, waking up" << Endl;
             }
-            ctx.Send(new IEventHandle(Edge, Edge, new TEvents::TEvWakeup()), 0, true);
+            ctx.Send(IEventHandle::Create(Edge, Edge, new TEvents::TEvWakeup()), 0, true);
             Detached = true;
         }
 
@@ -4054,7 +4054,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
                 if (Debug) {
                     Cerr << "...killing the follower tablet" << Endl;
                 }
-                ctx.Send(new IEventHandle(FollowerTabletActor, LeaderTabletActor, new TEvents::TEvPoison()), 0, true);
+                ctx.Send(IEventHandle::Create(FollowerTabletActor, LeaderTabletActor, new TEvents::TEvPoison()), 0, true);
             }
         }
 
@@ -4454,7 +4454,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             NFake::TStarter starter;
             auto* info = starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount);
             auto* promote = new TEvTablet::TEvPromoteToLeader(0, info);
-            env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
+            env->Send(IEventHandle::Create(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
         }
         env->WaitFor("promoted shared cache requests", [&]{ return blockedLeaderRequests.size() > 0; });
         UNIT_ASSERT(retiredMetadata);
@@ -8120,7 +8120,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         promoted = true;
         NFake::TStarter starter;
         auto* promote = new TEvTablet::TEvPromoteToLeader(0, starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount));
-        env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, true);
+        env->Send(IEventHandle::Create(followerSysActor, followerSysActor, promote), 0, true);
         env->WaitFor("promotion boot reads", [&] {
             return !blockedBootReads.empty();
         }, TDuration::Seconds(5));
@@ -9019,7 +9019,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
             NFake::TStarter starter;
             auto* info = starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount);
             auto* promote = new TEvTablet::TEvPromoteToLeader(0, info);
-            env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
+            env->Send(IEventHandle::Create(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
         }
 
         Cerr << "... wait secont follower EvAttach" << Endl;

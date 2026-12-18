@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(ViewerSubscriptions) {
             "MakeWhiteboardRequest must record the target node in SubscriptionNodeIds for each subscribed request");
 
         collector.Armed = true;
-        runtime.Send(new IEventHandle(wbActor, TActorId(), new TEvents::TEvPoison()));
+        runtime.Send(IEventHandle::Create(wbActor, TActorId(), new TEvents::TEvPoison()));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         // PassAway sorts+dedups SubscriptionNodeIds, so exactly one unsubscribe
@@ -211,7 +211,7 @@ Y_UNIT_TEST_SUITE(ViewerSubscriptions) {
             "MakeViewerRequest must record the target node in SubscriptionNodeIds");
 
         collector.Armed = true;
-        runtime.Send(new IEventHandle(vActor, TActorId(), new TEvents::TEvPoison()));
+        runtime.Send(IEventHandle::Create(vActor, TActorId(), new TEvents::TEvPoison()));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         UNIT_ASSERT_VALUES_EQUAL_C(collector.CountForNode(remoteNodeId, remoteProxy), 1u,
@@ -270,7 +270,7 @@ Y_UNIT_TEST_SUITE(ViewerSubscriptions) {
 
         collector.Armed = true;
         TAutoPtr<IEventHandle> handle;
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender,
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender,
             new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
         runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         runtime.SimulateSleep(TDuration::Seconds(1));
@@ -356,7 +356,7 @@ Y_UNIT_TEST_SUITE(ViewerSubscriptions) {
 
         collector.Armed = true;
         TAutoPtr<IEventHandle> handle;
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender,
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender,
             new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
         runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         runtime.SimulateSleep(TDuration::Seconds(1));

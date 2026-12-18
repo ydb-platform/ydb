@@ -192,7 +192,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
             const auto lookupEdge = runtime.AllocateEdgeActor();
             auto generation = [&]() {
-                runtime.Send(new IEventHandle(MakeStateStorageProxyID(), lookupEdge,
+                runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), lookupEdge,
                     new TEvStateStorage::TEvLookup(controllerId, 0)));
                 auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
                 return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
@@ -317,7 +317,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
         ui32 Generation() {
             auto& runtime = Env.GetRuntime();
-            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), LookupEdge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
+            runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), LookupEdge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
             const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(LookupEdge);
             return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
         }
@@ -340,7 +340,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
             UNIT_ASSERT_GT(generation, 0);
 
             const auto edge = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeReplicationServiceId(runtime.GetNodeId(0)), edge,
+            runtime.Send(IEventHandle::Create(MakeReplicationServiceId(runtime.GetNodeId(0)), edge,
                 new TEvService::TEvHandshake(ControllerId, generation)));
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStatus>(edge));
             return edge;

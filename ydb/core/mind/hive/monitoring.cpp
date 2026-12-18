@@ -4855,7 +4855,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"user", GetMonUserForLog(Event.Get())},
             {"request", ev->Record.ShortDebugString()});
-        ctx.Send(new IEventHandle(Self->SelfId(), waitActorId, ev.release()));
+        ctx.Send(IEventHandle::Create(Self->SelfId(), waitActorId, ev.release()));
         return true;
     }
 
@@ -4935,7 +4935,7 @@ public:
         waitActor = new TQueryMigrationWaitActor(Source, Self);
         waitActorId = ctx.RegisterWithSameMailbox(waitActor);
         Self->SubActors.emplace_back(waitActor);
-        ctx.Send(new IEventHandle(Self->SelfId(), waitActorId, new TEvHive::TEvQueryMigration()));
+        ctx.Send(IEventHandle::Create(Self->SelfId(), waitActorId, new TEvHive::TEvQueryMigration()));
         return true;
     }
 

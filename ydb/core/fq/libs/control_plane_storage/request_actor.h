@@ -174,7 +174,7 @@ protected:
         status.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = this->SelfId(), resultSets](
                              const NYdb::TAsyncStatus& status) mutable {
             actorSystem->Send(
-                new IEventHandle(selfId, selfId, new TEvControlPlaneStorageInternal::TEvDbRequestResult(status, std::move(resultSets))));
+                IEventHandle::Create(selfId, selfId, new TEvControlPlaneStorageInternal::TEvDbRequestResult(status, std::move(resultSets))));
         });
     }
 

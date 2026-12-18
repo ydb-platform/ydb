@@ -878,7 +878,7 @@ private:
         NActors::TActorId edgeActor = GetRuntime()->AllocateEdgeActor(nodeIndex);
         NActors::TActorId kqpProxy = NKikimr::NKqp::MakeKqpProxyID(GetRuntime()->GetNodeId(nodeIndex));
 
-        GetRuntime()->Send(new NActors::IEventHandle(
+        GetRuntime()->Send(NActors::IEventHandle::Create(
                                kqpProxy, edgeActor, event.Release(), 0, 0, nullptr, trace ? NewTraceId() : NWilson::TTraceId()), nodeIndex);
 
         return GetRuntime()->GrabEdgeEvent<TResponse>(edgeActor);

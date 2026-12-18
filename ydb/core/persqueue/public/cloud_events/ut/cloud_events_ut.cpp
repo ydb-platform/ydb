@@ -234,7 +234,7 @@ Y_UNIT_TEST_SUITE(CloudEventsAuditTest) {
         auto actorId = runtime.Register(new TCloudEventsActor(std::move(writer)));
         runtime.EnableScheduleForActor(actorId);
 
-        runtime.Send(new NActors::IEventHandle(actorId, edgeId, new TCloudEvent(MakeCreateTopicEventInfo("/root/my/topic"))), 0, true);
+        runtime.Send(NActors::IEventHandle::Create(actorId, edgeId, new TCloudEvent(MakeCreateTopicEventInfo("/root/my/topic"))), 0, true);
         runtime.DispatchEvents();
 
         UNIT_ASSERT_VALUES_EQUAL(events->size(), 1u);
@@ -267,7 +267,7 @@ Y_UNIT_TEST_SUITE(CloudEventsAuditTest) {
             auto writer = MakeHolder<TInMemoryEventsWriter>(events);
             auto actorId = runtime.Register(new TCloudEventsActor(std::move(writer)));
             runtime.EnableScheduleForActor(actorId);
-            runtime.Send(new NActors::IEventHandle(actorId, edgeId, new TCloudEvent(std::move(info))), 0, true);
+            runtime.Send(NActors::IEventHandle::Create(actorId, edgeId, new TCloudEvent(std::move(info))), 0, true);
             runtime.DispatchEvents();
 
             UNIT_ASSERT_VALUES_EQUAL(events->size(), 1u);
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(CloudEventsAuditTest) {
         auto actorId = runtime.Register(new TCloudEventsActor(std::move(writer)));
         runtime.EnableScheduleForActor(actorId);
 
-        runtime.Send(new NActors::IEventHandle(actorId, edgeId, new TCloudEvent(MakeDeleteTopicEventInfo("/root/my/deleted_topic"))), 0, true);
+        runtime.Send(NActors::IEventHandle::Create(actorId, edgeId, new TCloudEvent(MakeDeleteTopicEventInfo("/root/my/deleted_topic"))), 0, true);
         runtime.DispatchEvents();
 
         UNIT_ASSERT_VALUES_EQUAL(events->size(), 1u);
@@ -320,7 +320,7 @@ Y_UNIT_TEST_SUITE(CloudEventsAuditTest) {
         auto actorId = runtime.Register(new TCloudEventsActor(std::move(writer)));
         runtime.EnableScheduleForActor(actorId);
 
-        runtime.Send(new NActors::IEventHandle(actorId, edgeId, new TCloudEvent(MakeAlterTopicEventInfo())), 0, true);
+        runtime.Send(NActors::IEventHandle::Create(actorId, edgeId, new TCloudEvent(MakeAlterTopicEventInfo())), 0, true);
         runtime.DispatchEvents();
 
         UNIT_ASSERT_VALUES_EQUAL(events->size(), 1u);
@@ -363,7 +363,7 @@ Y_UNIT_TEST_SUITE(CloudEventsAuditTest) {
         auto actorId = runtime.Register(new TCloudEventsActor(std::move(writer)));
         runtime.EnableScheduleForActor(actorId);
 
-        runtime.Send(new NActors::IEventHandle(actorId, edgeId, new TCloudEvent(MakeCreateTopicEventInfo())), 0, true);
+        runtime.Send(NActors::IEventHandle::Create(actorId, edgeId, new TCloudEvent(MakeCreateTopicEventInfo())), 0, true);
         runtime.DispatchEvents();
 
         UNIT_ASSERT_VALUES_EQUAL(events->size(), 1u);
@@ -396,7 +396,7 @@ Y_UNIT_TEST_SUITE(CloudEventsAuditTest) {
         auto actorId = runtime.Register(new TCloudEventsActor(std::move(writer)));
         runtime.EnableScheduleForActor(actorId);
 
-        runtime.Send(new NActors::IEventHandle(actorId, edgeId, new TCloudEvent(MakeCreateTopicEventInfo())), 0, true);
+        runtime.Send(NActors::IEventHandle::Create(actorId, edgeId, new TCloudEvent(MakeCreateTopicEventInfo())), 0, true);
         runtime.DispatchEvents();
 
         UNIT_ASSERT_VALUES_EQUAL(events->size(), 1u);

@@ -1976,7 +1976,7 @@ void TQueueLeader::PlanningRetentionWakeup() {
     LOG_SQS_DEBUG("Next retantion wakeup for " << TLogQueueName(UserName_, QueueName_) << " planned at " << nextWakeupAt
         << " retention period " << QueueAttributes_->MessageRetentionPeriod);
     RetentionWakeupPlannedAt_ = nextWakeupAt;
-    TActivationContext::Schedule(RetentionWakeupPlannedAt_, new IEventHandle(RetentionActor_, SelfId(), new TEvWakeup()));
+    TActivationContext::Schedule(RetentionWakeupPlannedAt_, IEventHandle::Create(RetentionActor_, SelfId(), new TEvWakeup()));
 }
 
 void TQueueLeader::ReceiveOldestTimestampMetrics(ui64 shard, const TSqsEvents::TEvExecuted::TRecord& reply) {

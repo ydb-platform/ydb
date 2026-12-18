@@ -165,7 +165,7 @@ public:
 
     void PassAway() override {
         if (StorageStatsCalculatorId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, StorageStatsCalculatorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, StorageStatsCalculatorId, {}, nullptr, 0));
         }
 
         TActorBootstrapped::PassAway();

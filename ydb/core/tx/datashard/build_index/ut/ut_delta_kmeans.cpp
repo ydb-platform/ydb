@@ -131,7 +131,7 @@ struct TDeltaTestEnv {
         sequence->SetStartValue(static_cast<i64>(SetPostingParentFlag(1)));
         sequence->SetRestart(true);
 
-        Runtime.Send(new IEventHandle(MakeTxProxyID(), Sender, request.Release()));
+        Runtime.Send(IEventHandle::Create(MakeTxProxyID(), Sender, request.Release()));
         auto response = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(Sender);
         const auto status = static_cast<TEvTxUserProxy::TResultStatus::EStatus>(response->Get()->Record.GetStatus());
         UNIT_ASSERT_VALUES_EQUAL(status, TEvTxUserProxy::TResultStatus::ExecInProgress);

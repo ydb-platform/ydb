@@ -39,7 +39,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
             sender = runtime.AllocateEdgeActor();
         }
 
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, viaActorSystem);
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, viaActorSystem);
         auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         Cerr << (TStringBuilder() << "scheme op " << ev->Get()->Record.ShortDebugString()) << Endl;
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), expectedStatus);
@@ -305,7 +305,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
     {
         auto &runtime = *server->GetRuntime();
         auto request = MakeSQLRequest(sql, dml);
-        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
     }
 
     void ExecSQL(NActors::TTestActorRuntime& runtime,
@@ -317,7 +317,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         TAutoPtr<IEventHandle> handle;
 
         auto request = MakeSQLRequest(sql, dml);
-        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
         auto ev = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetYdbStatus(), code);
     }
@@ -331,7 +331,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         ev->Record.MutableRequest()->SetQuery(queryText);
         ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
         ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-        runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+        runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
     }
 
     void SendScanQuery(TTestActorRuntime* runtime, TActorId kqpProxy, TActorId sender, const TString& queryText) {
@@ -341,7 +341,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         ev->Record.MutableRequest()->SetQuery(queryText);
         ev->Record.MutableRequest()->SetKeepSession(false);
         ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-        runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+        runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
     }
 
     void CollectKeysTo(TVector<ui64>* collectedKeys, TTestActorRuntime* runtime, TActorId sender) {
@@ -355,7 +355,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
                 // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
-                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
+                runtime->SendAsync(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                 return true;
             }
             if (ev->GetTypeRewrite() == NKqp::TEvKqp::TEvQueryResponse::EventType) {
@@ -770,7 +770,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         parameter.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
         parameter.mutable_value()->set_uint64_value(1);
         ActorIdToProto(setup.Sender, ev->Record.MutableRequestActorId());
-        setup.Runtime->Send(new IEventHandle(setup.KqpProxy, setup.Sender, ev.release()));
+        setup.Runtime->Send(IEventHandle::Create(setup.KqpProxy, setup.Sender, ev.release()));
 
         auto reply = setup.Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(setup.Sender);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
@@ -904,7 +904,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         stopped->Record.SetContinuationToken(token.SerializeAsString());
         // The exhausted reader cannot advance while its ACK is held. The retry
         // cancels it; discard that ACK and allow ACKs for the replacement reader.
-        setup.Runtime->Send(new IEventHandle(reader, shard, stopped.Release()));
+        setup.Runtime->Send(IEventHandle::Create(reader, shard, stopped.Release()));
         blockedAcks.Stop();
         setup.AssertSuccess();
         AssertSamplingKeys(setup, 10);
@@ -969,7 +969,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 *record.MutableSnapshot() = ev->Get()->Record.GetSnapshot();
                 record.MutableSamplingStats();
                 record.SetContinuationToken(token.SerializeAsString());
-                setup.Runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.Release()));
+                setup.Runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.Release()));
                 initialRead = std::move(ev);
             } else {
                 UNIT_ASSERT(ev->Get()->Record.GetSampling().HasContinuation());
@@ -993,7 +993,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         stopped->Record.SetSeqNo(2);
         stopped->Record.MutableStatus()->SetCode(Ydb::StatusIds::NOT_FOUND);
         stopped->Record.SetContinuationToken(token.SerializeAsString());
-        setup.Runtime->Send(new IEventHandle(initialRead->Sender, initialRead->GetRecipientRewrite(), stopped.Release()));
+        setup.Runtime->Send(IEventHandle::Create(initialRead->Sender, initialRead->GetRecipientRewrite(), stopped.Release()));
         blockedAcks.Stop();
         setup.AssertSuccess();
         AssertSamplingKeys(setup, 5, 5);

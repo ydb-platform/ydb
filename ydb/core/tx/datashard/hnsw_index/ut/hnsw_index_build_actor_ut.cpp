@@ -270,7 +270,7 @@ namespace NKikimr::NDataShard {
             TReservation reservation;
             const auto job = fixture.Start(Rows(), 0, false, std::move(reservation.Memory), [gate](ui64) { gate->Wait(); });
             fixture.WaitFor("running HNSW CPU job", [&] { return gate->Entered.load() == 1; });
-            fixture.Runtime.Send(new IEventHandle(job.Actor, {}, new TEvents::TEvPoison()));
+            fixture.Runtime.Send(IEventHandle::Create(job.Actor, {}, new TEvents::TEvPoison()));
             const auto& result = fixture.Wait(job);
             UNIT_ASSERT(!result.Index);
             UNIT_ASSERT_STRING_CONTAINS(result.Error, "cancelled");

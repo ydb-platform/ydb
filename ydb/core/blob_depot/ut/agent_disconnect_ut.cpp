@@ -68,7 +68,7 @@ struct TTestEnv {
             switch (ev->GetTypeRewrite()) {
                 case NStorage::TEvNodeWardenAcquireBlobDepotS3Router::EventType: {
                     const auto& msg = *ev->Get<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>();
-                    Runtime.SendAsync(new IEventHandle(ev->Sender, ev->Recipient,
+                    Runtime.SendAsync(IEventHandle::Create(ev->Sender, ev->Recipient,
                         new NStorage::TEvNodeWardenBlobDepotS3RouterReady(msg.TabletId, msg.Generation, router), 0, ev->Cookie));
                     ev.Reset();
                     break;
@@ -512,7 +512,7 @@ void CheckPutCompletesDuringReconnect(bool holdRegistrationResult) {
         return ev->Recipient == agentId;
     });
     const TString data = "test-data";
-    env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvPut(
+    env.Runtime.SendAsync(IEventHandle::Create(agentId, edge, new TEvBlobStorage::TEvPut(
         TLogoBlobID(12345, 1, 1, 0, data.size(), 0), data, TInstant::Max())));
     env.Runtime.WaitFor("storage Put completion", [&] { return !puts.empty(); }, TDuration::Seconds(1));
     UNIT_ASSERT_VALUES_EQUAL(puts.front()->Get()->Status, NKikimrProto::OK);
@@ -545,7 +545,7 @@ void CheckPutCompletesDuringReconnect(bool holdRegistrationResult) {
     commits.Stop();
 
     // A new Put can still succeed after registration completes.
-    env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvPut(
+    env.Runtime.SendAsync(IEventHandle::Create(agentId, edge, new TEvBlobStorage::TEvPut(
         TLogoBlobID(12345, 1, 2, 0, data.size(), 0), data, TInstant::Max())));
     const auto nextResult = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1));
     UNIT_ASSERT(nextResult);
@@ -564,7 +564,7 @@ struct TS3WriteEnv : TTestEnv {
     {}
 
     void Put(TLogoBlobID id, TInstant deadline) {
-        Runtime.SendAsync(new IEventHandle(AgentId, Edge, new TEvBlobStorage::TEvPut(id, "abc", deadline)));
+        Runtime.SendAsync(IEventHandle::Create(AgentId, Edge, new TEvBlobStorage::TEvPut(id, "abc", deadline)));
     }
 
     void FinishPut() {
@@ -575,7 +575,7 @@ struct TS3WriteEnv : TTestEnv {
     }
 
     void ReplyPut(const TStorage::TEvPutObjectRequest::TPtr& put) {
-        Runtime.SendAsync(new IEventHandle(put->Sender, Edge, new TStorage::TEvPutObjectResponse(
+        Runtime.SendAsync(IEventHandle::Create(put->Sender, Edge, new TStorage::TEvPutObjectResponse(
             TString(put->Get()->GetRequest().GetKey()), Aws::S3::Model::PutObjectResult{})));
     }
 
@@ -659,7 +659,7 @@ struct TS3ReadEnv : TS3WriteEnv {
     }
 
     void Get(TActorId agent, ui32 offset, TInstant deadline) {
-        Runtime.SendAsync(new IEventHandle(agent, Edge, new TEvBlobStorage::TEvGet(Id, offset, 1, deadline,
+        Runtime.SendAsync(IEventHandle::Create(agent, Edge, new TEvBlobStorage::TEvGet(Id, offset, 1, deadline,
             NKikimrBlobStorage::FastRead)));
     }
 
@@ -673,11 +673,11 @@ struct TS3ReadEnv : TS3WriteEnv {
         if (slowDown) {
             Aws::S3::S3Error error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                 Aws::S3::S3Errors::SLOW_DOWN, "SlowDown", "slow down", true));
-            Runtime.SendAsync(new IEventHandle(request->Sender, Edge,
+            Runtime.SendAsync(IEventHandle::Create(request->Sender, Edge,
                 new TStorage::TEvGetObjectResponse(TString(get.GetKey()), range, error)));
         } else {
             Aws::S3::Model::GetObjectResult result;
-            Runtime.SendAsync(new IEventHandle(request->Sender, Edge, new TStorage::TEvGetObjectResponse(
+            Runtime.SendAsync(IEventHandle::Create(request->Sender, Edge, new TStorage::TEvGetObjectResponse(
                 TString(get.GetKey()), range, std::move(result), TString(1, "abc"[expectedOffset]))));
         }
     }
@@ -702,7 +702,7 @@ void CheckExpiredS3Reads(bool slowDown) {
     env.Runtime.WaitFor("in-flight S3 GET", [&] { return !env.Reads.empty(); }, TDuration::Seconds(1));
     env.Get(env.AgentId, 1, deadline);
     const auto checkEdge = env.Runtime.AllocateEdgeActor();
-    env.Runtime.SendAsync(new IEventHandle(env.AgentId, checkEdge,
+    env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, checkEdge,
         new TEvBlobStorage::TEvCheckIntegrity(env.Id, deadline, NKikimrBlobStorage::FastRead)));
     env.Get(env.AgentId, 2, TInstant::Max());
     env.Runtime.WaitFor("three queued reads", [&] { return pending->Val() == 3; }, TDuration::MilliSeconds(200));
@@ -747,7 +747,7 @@ void CheckGetCompletesAfterDisconnect(bool nodata) {
         });
     const TString data = "test-data";
     const TLogoBlobID id(12345, 1, 1, 0, data.size(), 0);
-    env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvPut(id, data, TInstant::Max())));
+    env.Runtime.SendAsync(IEventHandle::Create(agentId, edge, new TEvBlobStorage::TEvPut(id, data, TInstant::Max())));
     const auto putResult = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1));
     UNIT_ASSERT(putResult);
     UNIT_ASSERT_VALUES_EQUAL_C(putResult->Get()->Status, NKikimrProto::OK, putResult->Get()->ErrorReason);
@@ -757,7 +757,7 @@ void CheckGetCompletesAfterDisconnect(bool nodata) {
     TBlockEvents<TEvBlobStorage::TEvGetResult> reads(env.Runtime, [&](const auto& ev) {
         return ev->Recipient == agentId;
     });
-    env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+    env.Runtime.SendAsync(IEventHandle::Create(agentId, edge, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
         NKikimrBlobStorage::EGetHandleClass::FastRead)));
     env.Runtime.WaitFor("physical read", [&] { return !reads.empty(); }, TDuration::Seconds(1));
 
@@ -814,7 +814,7 @@ struct TRegisteringAgentEnv : TTestEnv {
     }
 
     void Queue(IEventBase* request) {
-        Runtime.Send(new IEventHandle(Agent, Edge, request));
+        Runtime.Send(IEventHandle::Create(Agent, Edge, request));
     }
 
     template<class TResult>
@@ -877,7 +877,7 @@ void CheckSequentialPuts(ui32 size, TDuration idle) {
             env.Runtime.SimulateSleep(idle);
         }
         const TLogoBlobID id(12345, 1, step, 0, size, 0);
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(
             id, TString(size, 'x'), TInstant::Max())));
         const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(result);
@@ -911,7 +911,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
     Y_UNIT_TEST(GetRejectsValueChainShorterThanLogicalBlob) {
         TS3ReadEnv env;
         TBlockEvents<TEvBlobDepot::TEvResolveResult> resolves(env.Runtime);
-        env.Runtime.SendAsync(new IEventHandle(env.AgentId, env.Edge, new TEvBlobStorage::TEvGet(env.Id, 1, 0,
+        env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, env.Edge, new TEvBlobStorage::TEvGet(env.Id, 1, 0,
             TInstant::Max(), NKikimrBlobStorage::FastRead)));
         env.Runtime.WaitFor("S3 blob mapping", [&] { return !resolves.empty(); }, TDuration::Seconds(1));
         auto& record = resolves.front()->Get()->Record;
@@ -933,7 +933,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         TS3ReadEnv env;
         env.Get(env.AgentId, 0, TInstant::Max());
         env.Runtime.WaitFor("old agent's S3 GET", [&] { return !env.Reads.empty(); }, TDuration::Seconds(1));
-        env.Runtime.SendAsync(new IEventHandle(env.AgentId, env.Edge, new TEvents::TEvPoison));
+        env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, env.Edge, new TEvents::TEvPoison));
         env.Runtime.WaitFor("old agent destroyed", [&] { return !env.Runtime.FindActor(env.AgentId); }, TDuration::Seconds(1));
 
         const auto oldRead = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(env.Edge, TDuration::Seconds(1));
@@ -964,7 +964,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         // Leave room for the incoming multi-GET, but not all of its queued S3 reads.
         const TString data(MaxBlobSize, 'x');
         for (ui32 step = 2; step <= 4; ++step) {
-            env.Runtime.SendAsync(new IEventHandle(env.AgentId, env.Edge, new TEvBlobStorage::TEvPut(
+            env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, env.Edge, new TEvBlobStorage::TEvPut(
                 TLogoBlobID(12345, 1, step, 0, data.size(), 0), data, TInstant::Max())));
         }
         constexpr ui32 count = 4096;
@@ -972,7 +972,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         for (ui32 i = 0; i < count; ++i) {
             queries[i].Set(env.Id, 0, 1);
         }
-        env.Runtime.SendAsync(new IEventHandle(env.AgentId, env.Edge, new TEvBlobStorage::TEvGet(
+        env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, env.Edge, new TEvBlobStorage::TEvGet(
             queries, count, TInstant::Max(), NKikimrBlobStorage::FastRead)));
         const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(env.Edge, TDuration::Seconds(1));
         UNIT_ASSERT(result);
@@ -996,7 +996,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
             env.ExpectPut(id, NKikimrProto::OK);
         }
         TBlockEvents<TS3WriteEnv::TStorage::TEvGetObjectRequest> reads(env.Runtime);
-        env.Runtime.SendAsync(new IEventHandle(env.AgentId, env.Edge,
+        env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, env.Edge,
             new TEvBlobStorage::TEvRange(first.TabletID(), first, last, false, TInstant::Max())));
         env.Runtime.WaitFor("both S3 reads of the range", [&] { return reads.size() == 2; }, TDuration::Seconds(1));
 
@@ -1005,7 +1005,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         const auto canContinue = reads.front()->Get()->GetRequest().GetContinueRequestHandler();
         UNIT_ASSERT(canContinue);
         UNIT_ASSERT(canContinue(nullptr));
-        env.Runtime.SendAsync(new IEventHandle(failed->Sender, env.Edge, new TEvents::TEvUndelivered(
+        env.Runtime.SendAsync(IEventHandle::Create(failed->Sender, env.Edge, new TEvents::TEvUndelivered(
             TS3WriteEnv::TStorage::TEvGetObjectRequest::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)));
         const auto range = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvRangeResult>(env.Edge, TDuration::Seconds(1));
         UNIT_ASSERT(range);
@@ -1154,27 +1154,27 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         const auto start = env.Runtime.GetCurrentTime();
         const auto getDeadline = start + TDuration::MilliSeconds(1200);
         const auto putDeadline = start + TDuration::MilliSeconds(1600);
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(first, data, TInstant::Max())));
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(first, data, TInstant::Max())));
         const auto longWrites = env.Runtime.AllocateEdgeActor();
         const TString large(7'500'000, 'a');
         for (ui32 step = 3; step < 7; ++step) {
             const TLogoBlobID id(12345, 1, step, 0, large.size(), 0);
-            env.Runtime.SendAsync(new IEventHandle(agent, longWrites,
+            env.Runtime.SendAsync(IEventHandle::Create(agent, longWrites,
                 new TEvBlobStorage::TEvPut(id, large, start + TDuration::Minutes(10))));
         }
         const auto probe = env.Runtime.AllocateEdgeActor();
         const TString probeData(2'100'000, 'b');
         const TLogoBlobID probeId(12345, 1, 7, 0, probeData.size(), 0);
         auto sendProbe = [&] {
-            env.Runtime.SendAsync(new IEventHandle(agent, probe, new TEvBlobStorage::TEvPut(probeId, probeData, TInstant::Max())));
+            env.Runtime.SendAsync(IEventHandle::Create(agent, probe, new TEvBlobStorage::TEvPut(probeId, probeData, TInstant::Max())));
         };
         sendProbe();
         const auto overflow = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(probe, TDuration::Seconds(1));
         UNIT_ASSERT(overflow);
         UNIT_ASSERT_VALUES_EQUAL(overflow->Get()->Status, NKikimrProto::ERROR);
         UNIT_ASSERT_STRING_CONTAINS(overflow->Get()->ErrorReason, "pending event queue overflow");
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(second, data, putDeadline)));
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvGet(first, 0, 0, getDeadline,
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(second, data, putDeadline)));
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvGet(first, 0, 0, getDeadline,
             NKikimrBlobStorage::EGetHandleClass::FastRead)));
 
         const auto get = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(edge, TDuration::MilliSeconds(1500));
@@ -1240,7 +1240,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         auto put = [&](ui32 step) {
             writtenId = {};
             const TString data = "test-data";
-            env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvPut(
+            env.Runtime.SendAsync(IEventHandle::Create(agentId, edge, new TEvBlobStorage::TEvPut(
                 TLogoBlobID(12345, 1, step, 0, data.size(), 0), data, TInstant::Max())));
             const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(
                 edge, TDuration::Seconds(1));
@@ -1534,7 +1534,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         const auto edge = env.Runtime.AllocateEdgeActor();
         TBlockEvents<TEvBlobDepot::TEvAllocateIdsResult> ids(env.Runtime);
         const TLogoBlobID id(12345, 1, 1, 0, 100, 0);
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(
             id, TString(id.BlobSize(), 'x'), env.Runtime.GetCurrentTime() + TDuration::Seconds(2))));
         env.Runtime.WaitFor("pending ID allocation", [&] { return !ids.empty(); }, TDuration::Seconds(1));
 
@@ -1555,7 +1555,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         const auto edge = env.Runtime.AllocateEdgeActor();
         const TLogoBlobID id(12345, 1, 1, 0, 2 << 20, 0);
         TBlockEvents<TEvBlobDepot::TEvCommitBlobSeqResult> commits(env.Runtime);
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(
             id, TString(id.BlobSize(), 'x'), env.Runtime.GetCurrentTime() + TDuration::Seconds(2))));
         env.Runtime.WaitFor("hot PUT commit", [&] { return !commits.empty(); }, TDuration::Seconds(1));
         // Only 1 MiB is left below the throttle threshold.
@@ -1581,7 +1581,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
 
         // An admitted PUT can finish its commit after the credit deadline.
         TBlockEvents<TEvBlobDepot::TEvCommitBlobSeqResult> commits(env.Runtime);
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(
             hot, TString(hot.BlobSize(), 'h'), TInstant::Max())));
         env.Runtime.WaitFor("hot PUT commit", [&] { return !commits.empty(); }, TDuration::Seconds(1));
         env.Runtime.AdvanceCurrentTime(timeout);
@@ -1594,7 +1594,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         // The test router never completes cooling. Hold the tablet's reply to exercise the agent watchdog.
         TBlockEvents<TEvBlobDepot::TEvHotWriteCreditResult> replies(env.Runtime);
         const auto start = env.Runtime.GetCurrentTime();
-        env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+        env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(
             waiting, TString(waiting.BlobSize(), 'w'), TInstant::Max())));
         const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, timeout + TDuration::Seconds(1));
         UNIT_ASSERT_C(result, "PUT still waiting for hot write credit");
@@ -1625,7 +1625,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
                 }
             });
         auto put = [&](ui32 step, TInstant deadline = TInstant::Max()) {
-            env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvPut(
+            env.Runtime.SendAsync(IEventHandle::Create(agent, edge, new TEvBlobStorage::TEvPut(
                 TLogoBlobID(12345, 1, step, 0, data.size(), 0), data, deadline)));
         };
         auto expectResult = [&](ui32 step, NKikimrProto::EReplyStatus status, TDuration timeout) {
@@ -1726,7 +1726,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
             auto context = std::make_shared<TS3DeleteContext>(env.Runtime.GetCurrentMonotonicTime() + TDuration::Seconds(10),
                 std::move(route));
             auto request = Aws::S3::Model::DeleteObjectRequest().WithBucket(bucketName).WithKey(key);
-            env.Runtime.SendAsync(new IEventHandle(router, edge, new TEvDeleteObjectRequest(request, std::move(context))));
+            env.Runtime.SendAsync(IEventHandle::Create(router, edge, new TEvDeleteObjectRequest(request, std::move(context))));
             const auto reply = env.Runtime.GrabEdgeEventRethrow<TEvDeleteObjectResponse>(edge, TDuration::Seconds(1));
             UNIT_ASSERT(reply);
             return reply->Get()->IsSuccess();

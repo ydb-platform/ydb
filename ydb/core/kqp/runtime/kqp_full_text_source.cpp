@@ -2394,7 +2394,7 @@ public:
             {"lastSeqNo", readInfo.LastSeqNo});
 
         bool newPipe = PipesCreated.insert(shardId).second;
-        TlsActivationContext->Send(new NActors::IEventHandle(
+        TlsActivationContext->Send(NActors::IEventHandle::Create(
             NKikimr::MakePipePerNodeCacheID(false),
             SelfId,
             new TEvPipeCache::TEvForward(request.Release(), shardId, TEvPipeCache::TEvForwardOptions{
@@ -2426,7 +2426,7 @@ public:
             {"lockTxId", record.GetLockTxId()},
             {"lockNodeId", record.GetLockNodeId()});
 
-        TlsActivationContext->Send(new NActors::IEventHandle(
+        TlsActivationContext->Send(NActors::IEventHandle::Create(
             NKikimr::MakePipePerNodeCacheID(false),
             SelfId,
             new TEvPipeCache::TEvForward(
@@ -3686,7 +3686,7 @@ public:
         auto delay = ReadsState.GetDelay(shardId, allowInstantRetry);
         if (delay > TDuration::Zero()) {
             shardIt->IsScheduledRetry = true;
-            TlsActivationContext->Schedule(delay, new IEventHandle(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetryRead(shardId)));
+            TlsActivationContext->Schedule(delay, IEventHandle::Create(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetryRead(shardId)));
         } else {
             DoRetryRead(shardId);
         }
@@ -4054,7 +4054,7 @@ public:
         }
 
         if (delay > TDuration::Zero()) {
-            TlsActivationContext->Schedule(delay, new IEventHandle(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetrySingleRead(readId)));
+            TlsActivationContext->Schedule(delay, IEventHandle::Create(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetrySingleRead(readId)));
         } else {
             DoRetrySingleRead(readId);
         }

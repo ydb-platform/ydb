@@ -40,7 +40,7 @@ public:
         Trace_.Attribute("query.name", QueryLabel_);
         Trace_.Attribute("query.index", static_cast<i64>(QueryId_));
         NActors::ActorIdToProto(SelfId(), Request_->Record.MutableRequestActorId());
-        Send(new NActors::IEventHandle(
+        Send(NActors::IEventHandle::Create(
             NKikimr::NKqp::MakeKqpProxyID(TargetNode_), SelfId(), Request_.release(), 0, 0, nullptr, Trace_.GetTraceId()));
 
         Become(&TRunScriptActorMock::StateFunc);

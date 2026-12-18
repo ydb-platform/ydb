@@ -151,7 +151,7 @@ public:
     std::string RejectAndGetAuditLine(const NKikimrClient::TSqsRequest& request, const TString& expectedSourceAddress) {
         Run(request, expectedSourceAddress);
         Runtime_.GetAppData().EnforceUserTokenCheckRequirement = true;
-        Runtime_.Send(new IEventHandle(ActionActor_, EdgeActor_, new TEvTicketParser::TEvAuthorizeTicketResult(
+        Runtime_.Send(IEventHandle::Create(ActionActor_, EdgeActor_, new TEvTicketParser::TEvAuthorizeTicketResult(
             Ticket, TEvTicketParser::TError{.Message = "Invalid token", .Retryable = false})));
 
         Runtime_.WaitFor("YMQ audit record", [&] {
@@ -174,7 +174,7 @@ private:
                 configuration->QueueVersion = 1;
                 configuration->Shards = 1;
 
-                Runtime_.Send(new IEventHandle(ev->Sender, ev->Recipient, configuration.Release()));
+                Runtime_.Send(IEventHandle::Create(ev->Sender, ev->Recipient, configuration.Release()));
                 return NActors::TTestActorRuntimeBase::EEventAction::DROP;
             }
             case TEvTicketParser::EvAuthorizeTicket: {

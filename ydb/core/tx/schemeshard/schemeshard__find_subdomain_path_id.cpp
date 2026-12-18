@@ -90,7 +90,7 @@ public:
             // Wait up to a large delay, so requests from shards spread over time
             auto delay = TDuration::MicroSeconds(RandomNumber(MaxFindSubDomainPathIdDelay.MicroSeconds()));
             Timer = CreateLongTimer(TActivationContext::AsActorContext(), delay,
-                new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup));
+                IEventHandle::Create(SelfId(), SelfId(), new TEvents::TEvWakeup));
             Become(&TThis::StateSleep);
         } else {
             DelayNextRequest = true;

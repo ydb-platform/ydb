@@ -73,7 +73,7 @@ ITransaction *TCms::CreateTxUpdateConfig(TEvConsole::TEvConfigNotificationReques
     response->Record.MutableConfigId()->CopyFrom(rec.GetConfigId());
 
     return new TTxUpdateConfig(this, rec.GetConfig().GetCmsConfig(),
-        new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie)
+        IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie)
     );
 }
 
@@ -81,7 +81,7 @@ ITransaction *TCms::CreateTxUpdateConfig(TEvCms::TEvSetConfigRequest::TPtr &ev) 
     TAutoPtr<TEvCms::TEvSetConfigResponse> response = new TEvCms::TEvSetConfigResponse;
     response->Record.MutableStatus()->SetCode(NKikimrCms::TStatus::OK);
     return new TTxUpdateConfig(this, ev->Get()->Record.GetConfig(),
-        new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie)
+        IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie)
     );
 }
 

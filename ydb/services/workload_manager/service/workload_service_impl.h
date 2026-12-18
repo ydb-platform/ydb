@@ -89,7 +89,7 @@ struct TDatabaseState {
         } else {
             // A failed fetch does not confirm deletion. Keep subscribers until an authoritative result arrives.
             TActivationContext::Schedule(
-                POOL_SUBSCRIPTION_RETRY_DELAY, std::make_unique<IEventHandle>(SelfId, SelfId,
+                POOL_SUBSCRIPTION_RETRY_DELAY, IEventHandle::CreateUnique(SelfId, SelfId,
                                                    new TEvPrivate::TEvRetryPoolSubscription(ev->Get()->DatabaseId, poolId, ev->Sender)));
             return;
         }

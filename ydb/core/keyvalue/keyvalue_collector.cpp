@@ -194,7 +194,7 @@ public:
         } else if (++chunk.TryCounter < CollectorMaxErrors) {
             // Keep the mapping until this chunk's timer fires, then assign the retry a fresh cookie.
             TActivationContext::Schedule(TActivationContext::Monotonic() + chunk.BackoffTimer.Next(),
-                new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, ev->Cookie));
+                IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, ev->Cookie));
         } else {
             HandleErrorAndDie();
         }

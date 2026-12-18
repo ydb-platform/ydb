@@ -1043,7 +1043,7 @@ Y_UNIT_TEST_SUITE(TReadOnlyHttp) {
             request->EnsureEnoughSpaceAvailable(wire.size());
             memcpy(request->Pos(), wire.data(), wire.size());
             request->Advance(wire.size());
-            runtime.Send(new NActors::IEventHandle(actor, sender,
+            runtime.Send(NActors::IEventHandle::Create(actor, sender,
                 new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)), 0, true);
             TAutoPtr<NActors::IEventHandle> event;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(event);

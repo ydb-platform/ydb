@@ -50,7 +50,7 @@ namespace {
         void Release() {
             Holding = false;
             for (auto& [recipient, ev] : std::exchange(Held, {})) {
-                Env.Runtime->Send(new IEventHandle(recipient, ev->Sender, ev->ReleaseBase().Release()), NodeId);
+                Env.Runtime->Send(IEventHandle::Create(recipient, ev->Sender, ev->ReleaseBase().Release()), NodeId);
             }
         }
     };
@@ -153,12 +153,12 @@ namespace {
         }
 
         void SendGet(ui64 cookie, TInstant deadline = TInstant::Max()) {
-            Env.Runtime->Send(new IEventHandle(Proxy, Edge, new TEvBlobStorage::TEvGet(
+            Env.Runtime->Send(IEventHandle::Create(Proxy, Edge, new TEvBlobStorage::TEvGet(
                 TLogoBlobID(100500, 1, 1, 0, 10, 0), 0, 0, deadline, NKikimrBlobStorage::FastRead), 0, cookie), 1);
         }
 
         void RepeatConfig() {
-            Env.Runtime->Send(new IEventHandle(Proxy, Edge, new TEvNodeWardenStorageConfig(Config, true, BridgeInfo)), 1);
+            Env.Runtime->Send(IEventHandle::Create(Proxy, Edge, new TEvNodeWardenStorageConfig(Config, true, BridgeInfo)), 1);
         }
 
         void MakeRoutingAvailable() {
@@ -169,7 +169,7 @@ namespace {
 
         void UpdateGroupInfo() {
             Group.SetGroupGeneration(Group.GetGroupGeneration() + 1);
-            Env.Runtime->Send(new IEventHandle(Proxy, Edge, new TEvBlobStorage::TEvConfigureProxy(
+            Env.Runtime->Send(IEventHandle::Create(Proxy, Edge, new TEvBlobStorage::TEvConfigureProxy(
                 TBlobStorageGroupInfo::Parse(Group, nullptr, nullptr), nullptr)), 1);
         }
 
@@ -202,7 +202,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         };
         auto bunch = std::make_unique<TEvBlobStorage::TEvBunchOfEvents>();
         for (const auto& id : {first, second}) {
-            bunch->Bunch.emplace_back(new IEventHandle(MakeBlobStorageProxyID(groupId), edge,
+            bunch->Bunch.emplace_back(IEventHandle::Create(MakeBlobStorageProxyID(groupId), edge,
                 new TEvBlobStorage::TEvPut(id, data, TInstant::Max(), NKikimrBlobStorage::UserData)));
         }
         send(bunch.release());
@@ -271,7 +271,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         request->ExecutionRelay = relay;
         const auto start = test.Env.Runtime->GetClock();
         constexpr ui64 cookie = 42;
-        test.Env.Runtime->Send(new IEventHandle(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
+        test.Env.Runtime->Send(IEventHandle::Create(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
         WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "first pile reply",
             TDuration::MilliSeconds(10), 100);
 
@@ -308,7 +308,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         UNIT_ASSERT(restarts);
         const auto before = restarts->Val();
         request->RestartCounter = 99; // the next RACE exhausts this request's retry budget
-        test.Env.Runtime->Send(new IEventHandle(test.Proxy, test.Edge, request.release(), 0, 1), 1);
+        test.Env.Runtime->Send(IEventHandle::Create(test.Proxy, test.Edge, request.release(), 0, 1), 1);
         WaitUntil(test.Env, [&] { return test.Results.contains(1); }, "restart limit error",
             TDuration::MilliSeconds(10), 100);
         UNIT_ASSERT_VALUES_EQUAL(test.Results.at(1)->Status, NKikimrProto::ERROR);
@@ -695,7 +695,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
                 const auto *pile = bridgeInfo ? bridgeInfo->FindPile(TBridgePileId::FromPileIndex(1)) : nullptr;
                 if (pile && pile->State == NKikimrBridge::TClusterState::DISCONNECTED) {
                     // the proxy is stopped right after it handles the cluster state making it restart the request
-                    env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, *proxyId, {}, nullptr, 0), 1);
+                    env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, *proxyId, {}, nullptr, 0), 1);
                     poisoned = true;
                 }
             }

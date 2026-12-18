@@ -107,7 +107,7 @@ namespace NActors {
         TMonotonic curTime = TMonotonic::Now();
         auto reply = [notify, channel, curTime](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
             TEvRdmaReadDone* rdmaReadDone = new TEvRdmaReadDone(std::unique_ptr<TEvRdmaIoDone>(ioDone), curTime, channel);
-                as->Send(new IEventHandle(notify, TActorId(), rdmaReadDone));
+                as->Send(IEventHandle::Create(notify, TActorId(), rdmaReadDone));
         };
 
         if (!creds.CredsSize()) {
@@ -302,7 +302,7 @@ namespace NActors {
         }
         LastReceiveTimestamp = TActivationContext::Monotonic();
         OnStartRecieveReady();
-        TActivationContext::Send(new IEventHandle(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TInputSessionTCP::OnStartRecieveReady() {
@@ -353,7 +353,7 @@ namespace NActors {
 
     void TInterconnectSessionRdma::OnStartRecieveReady() {
         Become(&TInterconnectSessionRdma::TransitionStateFunc);
-        TActivationContext::Send(new IEventHandle(EvProcessEarlyRdmaRecvs, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(EvProcessEarlyRdmaRecvs, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TInterconnectSessionRdma::ProcessEarlyRdmaRecvs() {
@@ -510,7 +510,7 @@ namespace NActors {
         for (;;) {
             if (progress && limit.CheckExceeded()) {
                 // we have hit processing time limit for this message, send notification to resume processing a bit later
-                TActivationContext::Send(new IEventHandle(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
                 enoughCpu = false;
                 ++CpuStarvationEvents;
                 break;
@@ -1232,7 +1232,7 @@ namespace NActors {
 
             ReallocPayload(payload, Common->Settings.RdmaPayloadCopySizeThreshold);
 
-            auto ev = std::make_unique<IEventHandle>(SessionId,
+            auto ev = IEventHandle::CreateUnique(SessionId,
                 descr.Type,
                 descr.Flags & ~IEventHandle::FlagExtendedFormat,
                 descr.Recipient,
@@ -1727,7 +1727,7 @@ namespace NActors {
             }
         }
 
-        TActivationContext::Send(new IEventHandle(ev->Recipient, ev->Sender, new NMon::TEvHttpInfoRes(str.Str())));
+        TActivationContext::Send(IEventHandle::Create(ev->Recipient, ev->Sender, new NMon::TEvHttpInfoRes(str.Str())));
     }
 
 }

@@ -367,7 +367,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::StartHandlingQueries() {
         InitUring();
-        TActivationContext::Send(new IEventHandle(TEvPrivate::EvHandleSingleQuery, 0, SelfId(), SelfId(), nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvHandleSingleQuery, 0, SelfId(), SelfId(), nullptr, 0));
     }
 
     void TDDiskActor::HandleSingleQuery() {

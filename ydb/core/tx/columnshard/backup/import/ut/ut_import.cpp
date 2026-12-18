@@ -487,7 +487,7 @@ Y_UNIT_TEST_SUITE(Restore) {
 
         // Tablet shutdown stops session actors with PoisonPill. The outstanding reply
         // is dropped above so it cannot finish the operation before the actor stops.
-        runtime.Send(new IEventHandle(importActorId, sender, new TEvents::TEvPoisonPill()));
+        runtime.Send(IEventHandle::Create(importActorId, sender, new TEvents::TEvPoisonPill()));
         TestWaitCondition(runtime, "import actor stopped", [&]() {
             return alive->Val() == 0 && downloaderAlive->Val() == 0;
         });

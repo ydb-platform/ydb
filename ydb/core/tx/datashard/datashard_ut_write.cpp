@@ -1398,13 +1398,13 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         Cout << "========= Send immediate =========\n";
         {
             auto request = MakeWriteRequest(txId, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, tableId, opts.Columns_, rowCount);
-            runtime.Send(new IEventHandle(shardActorId, sender, request.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, request.release()), 0, true);
         }
 
         Cout << "========= Send cancel to tablet =========\n";
         {
             auto request = std::make_unique<TEvDataShard::TEvCancelTransactionProposal>(txId);
-            runtime.Send(new IEventHandle(shardActorId, sender, request.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, request.release()), 0, true);
         }
 
         Cout << "========= Wait for STATUS_CANCELLED result =========\n";
@@ -1442,7 +1442,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
                 NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
                 NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
                 tableId, opts.Columns_, key, value);
-            runtime.Send(new IEventHandle(shardActorId, sender, request.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, request.release()), 0, true);
         };
 
         // All 6 writes and both cancels are sent with viaActorSystem=true — they are
@@ -1470,9 +1470,9 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         Cout << "========= Send cancels for tx2 and tx3 (still not dispatched) =========\n";
         {
             auto cancel2 = std::make_unique<TEvDataShard::TEvCancelTransactionProposal>(txId2);
-            runtime.Send(new IEventHandle(shardActorId, sender, cancel2.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, cancel2.release()), 0, true);
             auto cancel3 = std::make_unique<TEvDataShard::TEvCancelTransactionProposal>(txId3);
-            runtime.Send(new IEventHandle(shardActorId, sender, cancel3.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, cancel3.release()), 0, true);
         }
 
         Cout << "========= Collect 6 write results =========\n";
@@ -1551,13 +1551,13 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
                 txId,
                 /* txBody = */ TString{},
                 NDataShard::TTxFlags::Immediate);
-            runtime.Send(new IEventHandle(shardActorId, sender, request.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, request.release()), 0, true);
         }
 
         Cout << "========= Cancel while still in ProposeQueue =========\n";
         {
             auto cancel = std::make_unique<TEvDataShard::TEvCancelTransactionProposal>(txId);
-            runtime.Send(new IEventHandle(shardActorId, sender, cancel.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, cancel.release()), 0, true);
         }
 
         Cout << "========= Expect CANCELLED TEvProposeTransactionResult =========\n";
@@ -2544,7 +2544,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         } else {
             description->MutablePartitionConfig()->SetFreezeState(NKikimrSchemeOp::EFreezeState::Freeze);
         }
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, alter.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, alter.Release()));
         const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -4641,7 +4641,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto res = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(new IEventHandle(ev->Sender, proxy, res.release()), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, proxy, res.release()), 0, true);
         }
         blockedCommits.clear();
 
@@ -7007,14 +7007,14 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
                 NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
                 NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
                 tableId, columns, 1, 10);
-            runtime.Send(new IEventHandle(shardActorId, sender, req1.release(), 0, cookie1), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, req1.release(), 0, cookie1), 0, true);
 
             auto req2 = MakeWriteRequestOneKeyValue(
                 txId2,
                 NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
                 NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
                 tableId, columns, 2, 20);
-            runtime.Send(new IEventHandle(shardActorId, sender, req2.release(), 0, cookie2), 0, true);
+            runtime.Send(IEventHandle::Create(shardActorId, sender, req2.release(), 0, cookie2), 0, true);
         }
 
         Cout << "========= Check the rejected write result =========\n";

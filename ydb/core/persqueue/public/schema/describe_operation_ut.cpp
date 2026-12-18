@@ -586,7 +586,7 @@ Y_UNIT_TEST(PoisonRepliesCancelled) {
         return env.PipeStats.LocationForwards >= 1;
     };
     runtime.DispatchEvents(options);
-    runtime.Send(new IEventHandle(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
+    runtime.Send(IEventHandle::Create(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
 
     auto handle = runtime.GrabEdgeEvent<TEvDescribeOperationResponse>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(handle);

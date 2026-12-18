@@ -146,7 +146,7 @@ private:
         }
         auto ev = new IDqAsyncLookupSource::TEvLookupResult(Request);
         Request.reset();
-        TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(ParentId, SelfId(), ev));
+        TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(ParentId, SelfId(), ev));
     }
 
     void SendError() {
@@ -157,7 +157,7 @@ private:
                 -1,
                 issues,
                 NYql::NDqProto::StatusIds::GENERIC_ERROR);
-        actorSystem->Send(new NActors::IEventHandle(ParentId, SelfId(), errEv.release()));
+        actorSystem->Send(NActors::IEventHandle::Create(ParentId, SelfId(), errEv.release()));
     }
 
 private:

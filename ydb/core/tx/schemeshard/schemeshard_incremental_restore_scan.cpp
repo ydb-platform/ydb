@@ -1648,10 +1648,10 @@ private:
     void ScheduleAllocatorRetry(ui64 originalOpId, ui32 itemSeq, const TActorContext& ctx) {
         Y_UNUSED(itemSeq);
         const TActorId txAllocator = Self->TxAllocatorClient;
-        std::unique_ptr<IEventHandle> ev(new IEventHandle(
+        auto ev = IEventHandle::CreateUnique(
             txAllocator, Self->SelfId(),
             new TEvTxAllocatorClient::TEvAllocate(),
-            /*flags=*/0, originalOpId));
+            /*flags=*/0, originalOpId);
         ctx.Schedule(TDuration::MilliSeconds(500), std::move(ev));
     }
 };

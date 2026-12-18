@@ -284,7 +284,7 @@ public:
         TString payload = TString::Uninitialized(PayloadSize);
         memset(payload.Detach(), 'x', payload.size());
         for (size_t i = 0; i < Messages; ++i) {
-            TActivationContext::Send(new IEventHandle(TEvents::THelloWorld::Ping, 0, Recipient, SelfId(),
+            TActivationContext::Send(IEventHandle::Create(TEvents::THelloWorld::Ping, 0, Recipient, SelfId(),
                 MakeIntrusive<TEventSerializedData>(TString(payload), TEventSerializationInfo{}), i));
         }
         PassAway();
@@ -791,7 +791,7 @@ public:
             }
             const TSessionToCookie::iterator s2cIt = SessionToCookie.emplace(SessionId, NextCookie);
             InFlight.emplace(NextCookie, std::make_tuple(s2cIt, MD5::CalcRaw(data)));
-            TActivationContext::Send(new IEventHandle(TEvents::THelloWorld::Ping, IEventHandle::FlagTrackDelivery, Recipient,
+            TActivationContext::Send(IEventHandle::Create(TEvents::THelloWorld::Ping, IEventHandle::FlagTrackDelivery, Recipient,
                 SelfId(), MakeIntrusive<TEventSerializedData>(std::move(data), TEventSerializationInfo{}), NextCookie));
 //            Cerr << (TStringBuilder() << "Send# " << NextCookie << Endl);
             ++NextCookie;
@@ -871,7 +871,7 @@ public:
     void HandlePing(TAutoPtr<IEventHandle>& ev) {
         const TString& data = ev->GetChainBuffer()->GetString();
         const TString& response = MD5::CalcRaw(data);
-        TActivationContext::Send(new IEventHandle(TEvents::THelloWorld::Pong, 0, ev->Sender, SelfId(),
+        TActivationContext::Send(IEventHandle::Create(TEvents::THelloWorld::Pong, 0, ev->Sender, SelfId(),
             MakeIntrusive<TEventSerializedData>(response, TEventSerializationInfo{}), ev->Cookie));
         Received.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1510,7 +1510,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         };
 
         auto send = [&](IEventBase* event) {
-            runtime.Send(new IEventHandle(aggregator, sender, event), 0, true);
+            runtime.Send(IEventHandle::Create(aggregator, sender, event), 0, true);
         };
 
         auto waitForPendingSessions = [&](ui64 expected) {

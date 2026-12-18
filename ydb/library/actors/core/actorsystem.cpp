@@ -310,7 +310,7 @@ namespace NActors {
                         // TODO: Support distributed actor liveness checks
                         // through interconnect. Liveness events are local-only
                         // for now.
-                        return Send(std::make_unique<IEventHandle>(
+                        return Send(IEventHandle::CreateUnique(
                             TEvents::TSystem::ActorLivenessUnsure,
                             0,
                             ev->Sender,
@@ -365,7 +365,7 @@ namespace NActors {
                 const TString stackTrace = collectTrace
                     ? ExtractCurrentStackTrace()
                     : TString();
-                auto wrapped = std::make_unique<IEventHandle>(originalRecipient, sender,
+                auto wrapped = IEventHandle::CreateUnique(originalRecipient, sender,
                     new TEvForwardSubscribeSession(ev.release(), activityIndex, eventTypeName, stackTrace),
                     flags, cookie, forwardOnNondelivery, std::move(traceId));
                 wrapped->Rewrite(TEvForwardSubscribeSession::EventType, recipient);
@@ -389,7 +389,7 @@ namespace NActors {
                 }
                 if (target != actorId) {
                     // a race has occured, terminate newly created actor
-                    Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
+                    Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
                 }
             }
             recipient = target;
@@ -415,7 +415,7 @@ namespace NActors {
     bool TActorSystem::GenericSend<&IExecutorPool::SpecificSend>(std::unique_ptr<IEventHandle>&& ev) const;
 
     bool TActorSystem::Send(const TActorId& recipient, IEventBase* ev, ui32 flags, ui64 cookie) const {
-        return this->Send(new IEventHandle(recipient, DefSelfID, ev, flags, cookie));
+        return this->Send(IEventHandle::Create(recipient, DefSelfID, ev, flags, cookie));
     }
 
     bool TActorSystem::SpecificSend(std::unique_ptr<IEventHandle>&& ev) const {

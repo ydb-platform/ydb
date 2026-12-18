@@ -139,7 +139,7 @@ void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
             if (hasValue) {
                 const auto& value = result.GetValue();
                 ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(value);
-                actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
+                actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
                 return;
             }
             try {
@@ -147,7 +147,7 @@ void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
             } catch (...) {
                 ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage());
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
         }
     );
     DescribeTopicRequestInFlight = true;
@@ -194,7 +194,7 @@ void TMirrorDescriber::HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TP
             "Cannot initialize credentials",
             {"provider", ev->Get()->Error.value()}
         );
-        ctx.Schedule(CredentialsInitInterval, std::make_unique<IEventHandle>(
+        ctx.Schedule(CredentialsInitInterval, IEventHandle::CreateUnique(
             SelfId(), SelfId(), new TEvPQ::TEvInitCredentials(), 0, DescribeGeneration
         ));
         CredentialsInitInterval = Min(CredentialsInitInterval * 2, INIT_INTERVAL_MAX);

@@ -3483,7 +3483,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime->Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }
@@ -3553,7 +3553,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime->Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }
@@ -3615,7 +3615,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                     resp->Record.SetEnough(false);
                     resp->Record.SetFreeSpace(100);
-                    runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                    runtime->Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }
@@ -3703,7 +3703,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                         auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                         resp->Record.SetEnough(false);
                         resp->Record.SetFreeSpace(100);
-                        runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                        runtime->Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
                         return TTestActorRuntime::EEventAction::DROP;
                     }
 

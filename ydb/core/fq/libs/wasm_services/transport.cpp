@@ -163,7 +163,7 @@ struct TTransportExecutor::TImpl {
             if (!Closed) {
                 Pending.push_back(std::move(job));
                 if (!std::exchange(WakePosted, true)) {
-                    System->Send(new NActors::IEventHandle(Actor, {}, new TEvRun));
+                    System->Send(NActors::IEventHandle::Create(Actor, {}, new TEvRun));
                 }
                 return;
             }

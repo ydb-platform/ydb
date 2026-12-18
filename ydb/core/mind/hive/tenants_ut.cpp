@@ -25,7 +25,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         auto& entry = request->ResultSet.emplace_back();
         entry.Path = SplitPath(path);
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
+        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
             new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -154,7 +154,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         {
             TAutoPtr<IEventHandle> handle;
             TActorId whiteboard = NNodeWhiteboard::MakeNodeWhiteboardServiceId(nodeId);
-            runtime.Send(new IEventHandle(whiteboard, sender, new NNodeWhiteboard::TEvWhiteboard::TEvTabletStateRequest()));
+            runtime.Send(IEventHandle::Create(whiteboard, sender, new NNodeWhiteboard::TEvWhiteboard::TEvTabletStateRequest()));
             NNodeWhiteboard::TEvWhiteboard::TEvTabletStateResponse* wbResponse = runtime.GrabEdgeEventRethrow<NNodeWhiteboard::TEvWhiteboard::TEvTabletStateResponse>(handle);
             ui64 aliveTablets = 0;
             for (const NKikimrWhiteboard::TTabletStateInfo& tabletInfo : wbResponse->Record.GetTabletStateInfo()) {

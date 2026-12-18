@@ -117,7 +117,7 @@ Y_UNIT_TEST_SUITE(DatabaseNodeDiscovery) {
             if (!noPublisher) {
                 NActors::ActorIdToProto(edge, info->Record.AddInfo()->MutableOwner());
             }
-            runtime.Send(new NActors::IEventHandle(lookup->Sender, replica, info.Release(), 0, lookup->Cookie));
+            runtime.Send(NActors::IEventHandle::Create(lookup->Sender, replica, info.Release(), 0, lookup->Cookie));
 
             if (noPublisher) {
                 const auto error = runtime.GrabEdgeEvent<TEvDiscovery::TEvError>(edge);

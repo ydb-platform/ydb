@@ -29,7 +29,7 @@ void SubscribeRemoteCancel(const NActors::TActorId& service, const NActors::TAct
     // FlagTrackDelivery the actor system bounces TEvUndelivered back to `subscriber`,
     // which can then treat it as client lost. The sender is set to `subscriber` so the
     // undelivered notification is routed there.
-    as->Send(new NActors::IEventHandle(service, subscriber, new TEvSubscribeGrpcCancel(subscriber),
+    as->Send(NActors::IEventHandle::Create(service, subscriber, new TEvSubscribeGrpcCancel(subscriber),
         NActors::IEventHandle::FlagTrackDelivery));
 }
 

@@ -116,7 +116,7 @@ namespace NLongTxService {
                 ++data.NumRetries;
                 if (ToRetry.empty()) {
                     TimeoutTimerActorId = CreateLongTimer(TDuration::MilliSeconds(TRetryData::RetryDelayMs),
-                        new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup()));
+                        IEventHandle::Create(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup()));
                 }
                 ToRetry.insert(tabletId);
                 return true;
@@ -437,7 +437,7 @@ namespace NLongTxService {
 
                 if (ToRetry.empty()) {
                     TimeoutTimerActorId = CreateLongTimer(TDuration::MilliSeconds(TRetryData::RetryDelayMs),
-                        new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup()));
+                        IEventHandle::Create(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup()));
                 }
                 ToRetry.insert(tabletId);
                 return true;

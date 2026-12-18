@@ -138,7 +138,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
                 Send(xpair.second.PublishActor, new TEvents::TEvPoisonPill());
         }
 
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
             nullptr, 0));
 
         TActor::PassAway();
@@ -175,7 +175,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
                 if (usedReplicas.contains(it->first)) {
                     ++it;
                 } else {
-                    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, it->second.PublishActor,
+                    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, it->second.PublishActor,
                         SelfId(), nullptr, 0));
                     ReplicaPublishActors.erase(it++);
                 }

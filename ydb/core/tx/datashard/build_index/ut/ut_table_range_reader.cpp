@@ -87,7 +87,7 @@ TVector<std::pair<ui32, TString>> CollectRows(const TEvReadTableRangeResponse& r
 }
 
 TEvReadTableRangeResponse::TPtr DoRead(TTestActorRuntime& runtime, TActorId reader, TActorId sender, THolder<TEvReadTableRangeRequest> request) {
-    runtime.Send(new IEventHandle(reader, sender, request.Release()));
+    runtime.Send(IEventHandle::Create(reader, sender, request.Release()));
     auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(sender);
     UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());
     return response;
@@ -228,7 +228,7 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
 
         UNIT_ASSERT_VALUES_EQUAL(GetTableShards(server, sender, kReaderTable).size(), 2u);
 
-        runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(31, {}, {}).Release()));
+        runtime.Send(IEventHandle::Create(reader, readerSender, MakeReadRequest(31, {}, {}).Release()));
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
         UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->RequestId, 31u);
@@ -297,10 +297,10 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
             return true;
         });
 
-        runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(61, {}, {}).Release()));
+        runtime.Send(IEventHandle::Create(reader, readerSender, MakeReadRequest(61, {}, {}).Release()));
         runtime.WaitFor("read to the deleted tablet", [&] { return rejectedReads != 0; }, TDuration::Seconds(10));
 
-        runtime.Send(new IEventHandle(reader, readerSender,
+        runtime.Send(IEventHandle::Create(reader, readerSender,
             new TEvPipeCache::TEvDeliveryProblem(shards.at(0), false, true, /* isDeleted */ true)));
 
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
@@ -337,7 +337,7 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
 
         ExecSQL(server, sender, "ALTER TABLE `/Root/table-reader` ADD COLUMN extra Uint32;", false);
 
-        runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(41, {}, {}).Release()));
+        runtime.Send(IEventHandle::Create(reader, readerSender, MakeReadRequest(41, {}, {}).Release()));
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
         UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());
         UNIT_ASSERT_VALUES_EQUAL(CountRows(*response->Get()), 5u);
@@ -379,13 +379,13 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
             return true;
         });
 
-        runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(51, {}, {}).Release()));
+        runtime.Send(IEventHandle::Create(reader, readerSender, MakeReadRequest(51, {}, {}).Release()));
         runtime.WaitFor("read to be intercepted", [&] { return rejectedReadId != 0; }, TDuration::Seconds(10));
 
         auto error = MakeHolder<TEvDataShard::TEvReadResult>();
         error->Record.SetReadId(rejectedReadId);
         error->Record.MutableStatus()->SetCode(Ydb::StatusIds::UNAVAILABLE);
-        runtime.Send(new IEventHandle(reader, rejectedTablet, error.Release()));
+        runtime.Send(IEventHandle::Create(reader, rejectedTablet, error.Release()));
 
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
         UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());
@@ -454,10 +454,10 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
             return false;
         });
 
-        runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(70, {}, {}).Release()));
+        runtime.Send(IEventHandle::Create(reader, readerSender, MakeReadRequest(70, {}, {}).Release()));
         runtime.WaitFor("first batch", [&] { return firstAckDropped; }, TDuration::Seconds(10));
 
-        runtime.Send(new IEventHandle(reader, readerSender,
+        runtime.Send(IEventHandle::Create(reader, readerSender,
             new TEvPipeCache::TEvDeliveryProblem(shards.at(0), false, true, /* isDeleted */ false)));
 
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
@@ -491,7 +491,7 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
 
         auto request = MakeReadRequest(20, {}, {});
         request->Columns = {"key", "no-such-column"};
-        runtime.Send(new IEventHandle(reader, readerSender, request.Release()));
+        runtime.Send(IEventHandle::Create(reader, readerSender, request.Release()));
 
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender);
         UNIT_ASSERT(!response->Get()->Success);

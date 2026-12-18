@@ -239,7 +239,7 @@ IEventHandle* GetRequestAuthAndCheckHandle(
             {"database", database});
     }
 
-    return new NActors::IEventHandle(
+    return NActors::IEventHandle::Create(
         NGRpcService::CreateGRpcRequestProxyId(),
         owner,
         new NKikimr::NGRpcService::TEvHttpRequestAuthAndCheck(
@@ -1358,7 +1358,7 @@ public:
         if (Authorizer) {
             LogAuthorizedHttpRequest(AppData(), GrpcProxyCounters, result, *Request, Event->Get()->Database);
         }
-        Send(new IEventHandle(Fields.Handler, SelfId(), Event->ReleaseBase().Release(), IEventHandle::FlagTrackDelivery, Event->Cookie));
+        Send(IEventHandle::Create(Fields.Handler, SelfId(), Event->ReleaseBase().Release(), IEventHandle::FlagTrackDelivery, Event->Cookie));
     }
 
     void Cancelled() {
@@ -2058,7 +2058,7 @@ void TMon::RegisterActorMonPage(const TActorMonPageInfo& pageInfo) {
         actorMonPage->GrpcProxyCounters = GrpcProxyCounters;
         auto& actorId = ActorServices[pageInfo.Path];
         if (actorId) {
-            ActorSystem->Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
+            ActorSystem->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
         }
         actorId = ActorSystem->Register(
             new THttpMonServiceLegacyActor(actorMonPage, *PathNormalizer),

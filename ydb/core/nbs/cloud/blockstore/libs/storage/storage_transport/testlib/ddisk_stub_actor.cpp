@@ -475,7 +475,7 @@ void ReleaseHeldWritePBuffersFirstHalf(
         *res->MutablePersistentBufferId() = id;
         res->MutableResult()->SetStatus(TReplyStatus::OK);
     }
-    actorSystem->Send(new IEventHandle(
+    actorSystem->Send(IEventHandle::Create(
         request.Sender,
         TActorId(),
         response.release(),
@@ -551,7 +551,7 @@ void ReleaseHeldRequests(
                         data = *payload;
                     }
                 }
-                actorSystem->Send(new IEventHandle(
+                actorSystem->Send(IEventHandle::Create(
                     request.Sender,
                     TActorId(),
                     new NDDisk::TEvReadResult(
@@ -572,7 +572,7 @@ void ReleaseHeldRequests(
                         data = *payload;
                     }
                 }
-                actorSystem->Send(new IEventHandle(
+                actorSystem->Send(IEventHandle::Create(
                     request.Sender,
                     TActorId(),
                     new NDDisk::TEvReadPersistentBufferResult(
@@ -587,7 +587,7 @@ void ReleaseHeldRequests(
                 break;
             }
             case EHeldKind::Write:
-                actorSystem->Send(new IEventHandle(
+                actorSystem->Send(IEventHandle::Create(
                     request.Sender,
                     TActorId(),
                     new NDDisk::TEvWriteResult(TReplyStatus::OK),
@@ -595,7 +595,7 @@ void ReleaseHeldRequests(
                     request.Cookie));
                 break;
             case EHeldKind::WritePBuffer:
-                actorSystem->Send(new IEventHandle(
+                actorSystem->Send(IEventHandle::Create(
                     request.Sender,
                     TActorId(),
                     new NDDisk::TEvWritePersistentBufferResult(
@@ -620,7 +620,7 @@ void ReleaseHeldRequests(
                             request.PersistentBufferIds[i];
                         res->MutableResult()->SetStatus(TReplyStatus::OK);
                     }
-                    actorSystem->Send(new IEventHandle(
+                    actorSystem->Send(IEventHandle::Create(
                         request.Sender,
                         TActorId(),
                         response.release(),
@@ -637,7 +637,7 @@ void ReleaseHeldRequests(
                 break;
             }
             case EHeldKind::Erase:
-                actorSystem->Send(new IEventHandle(
+                actorSystem->Send(IEventHandle::Create(
                     request.Sender,
                     TActorId(),
                     new NDDisk::TEvErasePersistentBufferResult(
@@ -646,7 +646,7 @@ void ReleaseHeldRequests(
                     request.Cookie));
                 break;
             case EHeldKind::Sync:
-                actorSystem->Send(new IEventHandle(
+                actorSystem->Send(IEventHandle::Create(
                     request.Sender,
                     TActorId(),
                     new NDDisk::TEvSyncResult(TReplyStatus::OK),

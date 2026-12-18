@@ -184,10 +184,10 @@ private:
                 if (result.Status.Ok()) {
                     YQL_ENSURE(result.Response, "empty response");
                     auto ev = new TEventPart(std::move(*result.Response));
-                    actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev));
+                    actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
                 } else {
                     auto ev = new TEventFinished(std::move(result.Status));
-                    actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev));
+                    actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
                 }
             });
     }
@@ -199,7 +199,7 @@ private:
         if (result.Status.Ok()) {
             YQL_ENSURE(result.Iterator, "uninitialized iterator");
             auto ev = new TIteratorEvent(std::move(result.Iterator));
-            actorSystem->Send(new NActors::IEventHandle(selfId, {}, ev));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, ev));
         } else {
             NotifyComputeActorWithError(actorSystem, computeActorId, inputIndex, NConnector::ErrorFromGRPCStatus(result.Status));
         }

@@ -283,7 +283,7 @@ Y_UNIT_TEST(EnrichPoisonSendsShutdown) {
     const auto enricherId = runtime.Register(
         CreateMessageEnricher(/*tabletId=*/999999998ull, 0, TString(kConsumer), std::move(replies)));
     runtime.EnableScheduleForActor(enricherId);
-    runtime.Send(new IEventHandle(enricherId, edge, new TEvents::TEvPoison()));
+    runtime.Send(IEventHandle::Create(enricherId, edge, new TEvents::TEvPoison()));
     runtime.DispatchEvents();
 
     auto error = runtime.GrabEdgeEvent<TEvPQ::TEvMLPErrorResponse>(edge, TDuration::Seconds(10));

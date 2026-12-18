@@ -285,7 +285,7 @@ private:
             target.ToString().c_str(),
             cookie);
 
-        auto ev = std::make_unique<IEventHandle>(
+        auto ev = IEventHandle::CreateUnique(
             target,
             ctx.SelfID,
             event.release(),
@@ -429,7 +429,7 @@ private:
                     Params.Generation,
                     std::nullopt,
                     request->DBGIndex);
-                ctx.Send(new IEventHandle(
+                ctx.Send(IEventHandle::Create(
                     request->Target,
                     ctx.SelfID,
                     new NDDisk::TEvUnregisterPersistentBuffer(creds),

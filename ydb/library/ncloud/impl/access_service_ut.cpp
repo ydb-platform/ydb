@@ -58,7 +58,7 @@ struct TTestSetup : public NUnitTest::TBaseFixture {
         auto request = MakeHolder<NNebiusCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token(iamToken);
         request->RequestId = requestId;
-        Runtime.Send(new IEventHandle(AccessServiceActorId, EdgeActor, request.Release()));
+        Runtime.Send(IEventHandle::Create(AccessServiceActorId, EdgeActor, request.Release()));
         NNebiusCloud::TEvAccessService::TEvAuthenticateResponse* result = Runtime.GrabEdgeEvent<NNebiusCloud::TEvAccessService::TEvAuthenticateResponse>(eventHandle ? *eventHandle : EventHandle);
         UNIT_ASSERT_C(result, iamToken << '-' << requestId);
         return result;
@@ -71,7 +71,7 @@ struct TTestSetup : public NUnitTest::TBaseFixture {
         check.mutable_permission()->set_name(permission);
         check.mutable_resource_path()->add_path()->set_id(pathId);
         request->RequestId = requestId;
-        Runtime.Send(new IEventHandle(AccessServiceActorId, EdgeActor, request.Release()));
+        Runtime.Send(IEventHandle::Create(AccessServiceActorId, EdgeActor, request.Release()));
         NNebiusCloud::TEvAccessService::TEvAuthorizeResponse* result = Runtime.GrabEdgeEvent<NNebiusCloud::TEvAccessService::TEvAuthorizeResponse>(eventHandle ? *eventHandle : EventHandle);
         UNIT_ASSERT_C(result, iamToken << '-' << permission << '-' << pathId << '-' << requestId);
         return result;

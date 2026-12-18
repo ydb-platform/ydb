@@ -168,7 +168,7 @@ public:
         Counters.InFlySubscribe->Inc();
         asyncStatus.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = SelfId(), cookie, key, amount](
                                   const NYdb::TAsyncStatus& status) {
-            actorSystem->Send(new NActors::IEventHandle(
+            actorSystem->Send(NActors::IEventHandle::Create(
                 selfId, selfId, new TEvPrivate::TEvQuotaReceived(status.GetValueSync(), key.first, key.second, amount), 0, cookie));
         });
     }

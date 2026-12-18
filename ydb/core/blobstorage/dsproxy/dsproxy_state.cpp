@@ -53,7 +53,7 @@ namespace NKikimr {
         Become(&TThis::StateEstablishingSessionsTimeout);
         ++*NodeMon->EstablishingSessionsTimeout;
         InEstablishingSessionsTimeout = true;
-        TActivationContext::Schedule(TDuration::Minutes(5), new IEventHandle(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
+        TActivationContext::Schedule(TDuration::Minutes(5), IEventHandle::Create(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
         ProcessInitQueue();
     }
 
@@ -79,7 +79,7 @@ namespace NKikimr {
         Become(&TThis::StateUnconfiguredTimeout);
         ++*NodeMon->UnconfiguredTimeout;
         InUnconfiguredTimeout = true;
-        TActivationContext::Schedule(TDuration::Minutes(5), new IEventHandle(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
+        TActivationContext::Schedule(TDuration::Minutes(5), IEventHandle::Create(Ev5min, 0, SelfId(), {}, nullptr, ++Cookie5min));
         ProcessInitQueue();
     }
 
@@ -349,9 +349,9 @@ namespace NKikimr {
             Become(&TThis::StateEjected);
         } else {
             StopPutBatchingEvent = static_cast<TEventHandle<TEvStopBatchingPutRequests>*>(
-                    new IEventHandle(SelfId(), SelfId(), new TEvStopBatchingPutRequests));
+                    IEventHandle::Create(SelfId(), SelfId(), new TEvStopBatchingPutRequests));
             StopGetBatchingEvent = static_cast<TEventHandle<TEvStopBatchingGetRequests>*>(
-                    new IEventHandle(SelfId(), SelfId(), new TEvStopBatchingGetRequests));
+                    IEventHandle::Create(SelfId(), SelfId(), new TEvStopBatchingGetRequests));
             ApplyGroupInfo(std::exchange(Info, {}), std::exchange(NodeLayoutInfo, {}), std::exchange(StoragePoolCounters, {}));
             ScheduleDeadlineCheck();
         }
@@ -359,7 +359,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::PassAway() {
         for (const auto& [actorId, _] : ActiveRequests) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
         }
         if (Sessions) { // may be null if not properly configured yet
             Sessions->Poison();
@@ -384,7 +384,7 @@ namespace NKikimr {
             NodeMon->DecNumUnconnected(NumUnconnectedDisks);
         }
 
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
             nullptr, 0));
 
         TActorBootstrapped::PassAway();

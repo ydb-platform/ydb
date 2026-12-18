@@ -86,7 +86,7 @@ namespace NKikimr::NSQS {
         navigateRequest->ResultSet.back().Path = TablePathFIFO;
         ctx.Schedule(
             runAfter,
-            std::make_unique<IEventHandle>(
+            IEventHandle::CreateUnique(
                 SchemeCacheActor,
                 SelfId(),
                 new TEvTxProxySchemeCache::TEvNavigateKeySet(navigateRequest.release())

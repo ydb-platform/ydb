@@ -320,7 +320,7 @@ void TKafkaMetadataActor::Bootstrap(const TActorContext& ctx) {
 
     Become(&TKafkaMetadataActor::StateWork);
     TimeoutTimerActorId = CreateLongTimer(ctx, RequestTimeout,
-        new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup()));
+        IEventHandle::Create(SelfId(), SelfId(), new TEvents::TEvWakeup()));
     RespondIfRequired(ctx);
 }
 

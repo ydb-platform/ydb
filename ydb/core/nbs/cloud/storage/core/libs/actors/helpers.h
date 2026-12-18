@@ -89,7 +89,7 @@ inline void SendWithUndeliveryTracking(
     if (subscribeOnSession == ESubscribeOnSession::Yes) {
         flags |= NActors::IEventHandle::FlagSubscribeOnSession;
     }
-    auto ev = std::make_unique<NActors::IEventHandle>(
+    auto ev = NActors::IEventHandle::CreateUnique(
         recipient,
         ctx.SelfID,
         event.release(),

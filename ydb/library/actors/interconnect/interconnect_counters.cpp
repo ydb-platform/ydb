@@ -37,7 +37,7 @@ namespace {
             if (!TlsActivationContext || !common->MetricsAggregatorId) {
                 return;
             }
-            TActivationContext::Send(new IEventHandle(common->MetricsAggregatorId, TActorId(),
+            TActivationContext::Send(IEventHandle::Create(common->MetricsAggregatorId, TActorId(),
                 new TEvent(std::forward<TArgs>(args)...)));
         }
 

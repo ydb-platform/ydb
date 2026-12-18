@@ -537,7 +537,7 @@ private:
             FederatedQuery::CreateConnectionRequest proto;
             *proto.mutable_content() = connection.second.content();
             TEvControlPlaneProxy::TEvCreateConnectionRequest::TPtr request =
-                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateConnectionRequest>*)new IEventHandle(
+                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateConnectionRequest>*)IEventHandle::Create(
                     SelfId(), SelfId(), new TEvControlPlaneProxy::TEvCreateConnectionRequest{ {}, proto, {}, {}, {} });
 
             request.Get()->Get()->YDBClient = Client;
@@ -557,7 +557,7 @@ private:
             FederatedQuery::CreateBindingRequest proto;
             *proto.mutable_content() = binding.second.content();
             TEvControlPlaneProxy::TEvCreateBindingRequest::TPtr request =
-                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateBindingRequest>*)new IEventHandle(
+                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateBindingRequest>*)IEventHandle::Create(
                     SelfId(), SelfId(), new TEvControlPlaneProxy::TEvCreateBindingRequest{ {}, proto, {}, {}, {} });
 
             request.Get()->Get()->YDBClient = Client;

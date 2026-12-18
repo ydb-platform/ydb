@@ -176,7 +176,7 @@ void SetupLogLevel(NActors::TTestActorRuntimeBase& runtime, const std::optional<
 void RestartTablet(const NActors::TActorSystem& runtime, ui64 tabletId) {
     runtime.Send(NKikimr::MakeTabletResolverID(),
         new NKikimr::TEvTabletResolver::TEvForward(tabletId,
-            new NActors::IEventHandle(NActors::TActorId(), NActors::TActorId(), new NActors::TEvents::TEvPoisonPill()), {},
+            NActors::IEventHandle::Create(NActors::TActorId(), NActors::TActorId(), new NActors::TEvents::TEvPoisonPill()), {},
             NKikimr::TEvTabletResolver::TEvForward::EActor::Tablet));
     runtime.Send(NKikimr::MakeTabletResolverID(), new NKikimr::TEvTabletResolver::TEvTabletProblem(tabletId, NActors::TActorId()));
 }

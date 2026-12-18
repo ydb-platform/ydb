@@ -203,7 +203,7 @@ class TGcTestBase: public NUnitTest::TTestBase {
 
         auto request = std::make_unique<TEvCheckpointStorage::TEvNewCheckpointSucceeded>(sender, coordinator, checkpointUpperBound, type, 0);
 
-        auto handle = MakeHolder<IEventHandle>(ActorGC, sender, request.release());
+        auto handle = IEventHandle::CreateHolder(ActorGC, sender, request.release());
         GetRuntime()->Send(handle.Release());
     }
 

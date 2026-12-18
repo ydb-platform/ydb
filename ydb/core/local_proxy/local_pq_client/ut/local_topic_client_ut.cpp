@@ -44,7 +44,7 @@ public:
                    mapping.GetRules(0).GetDst() == "/Root/missing-topic";
         }, TEST_TIMEOUT);
         UNIT_ASSERT(update);
-        runtime.Send(new IEventHandle(
+        runtime.Send(IEventHandle::Create(
             notification->Sender, sender, new NConsole::TEvConsole::TEvConfigNotificationResponse(update->Record), 0, notification->Cookie));
         // The dispatcher must enqueue the update to every proxy before the SDK request.
         runtime.Send(dispatcher, sender, new NConsole::TEvConfigsDispatcher::TEvGetConfigRequest(kind));

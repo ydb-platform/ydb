@@ -109,7 +109,7 @@ struct TVDiskDelayEmulator {
         TDuration delay = GetMsgDelay(ev->Sender.NodeId());
 
         Env->Runtime->WrapInActorContext(Edge, [&] {
-            TActivationContext::Schedule(delay, new IEventHandle(
+            TActivationContext::Schedule(delay, IEventHandle::Create(
                     ev->Sender,
                     ev->Recipient,
                     new TEvDelayedMessageWrapper(ev))

@@ -482,7 +482,7 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
         auto& stat = reply->StatResponses.emplace_back();
         stat.Req = item;
         stat.SimpleColumn.Data.emplace().SetCountDistinct(23);
-        runtime.Send(new IEventHandle(request->Sender, statistics, reply.Release()));
+        runtime.Send(IEventHandle::Create(request->Sender, statistics, reply.Release()));
         runtime.WaitFor("snapshot statistics response", [&] { return future.IsReady(); });
         const auto status = transformer->ApplyAsyncChanges(rewritten, output, ctx);
         UNIT_ASSERT(typeCtx.ColumnStatisticsByTableName.at(statTable)->Data.at("value").HyperLogLog == 23);

@@ -272,7 +272,7 @@ private:
 
     void SendToVDisk(const TActorContext& ctx, std::unique_ptr<IEventBase>&& ev, ui64 cookie = 0,
             NWilson::TTraceId&& traceId = {}) {
-        auto handle = std::make_unique<IEventHandle>(RemoteVDisk, SelfId(), ev.release(),
+        auto handle = IEventHandle::CreateUnique(RemoteVDisk, SelfId(), ev.release(),
             IEventHandle::MakeFlags(InterconnectChannel, IEventHandle::FlagTrackDelivery), cookie,
             nullptr, std::move(traceId));
         if (SessionId) {

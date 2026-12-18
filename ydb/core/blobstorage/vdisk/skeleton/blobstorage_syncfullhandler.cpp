@@ -283,7 +283,7 @@ namespace NKikimr {
 
         void SendSessionResult(const TSession& session, ui32 channel, TEvBlobStorage::TEvVSyncFullResult* result,
                 ui32 flags = 0) {
-            auto reply = std::make_unique<IEventHandle>(session.Requester, SelfId(), result,
+            auto reply = IEventHandle::CreateUnique(session.Requester, SelfId(), result,
                     IEventHandle::MakeFlags(channel, flags), session.Cookie);
             if (session.InterconnectSession) {
                 reply->Rewrite(TEvInterconnect::EvForward, session.InterconnectSession);

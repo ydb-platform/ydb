@@ -130,7 +130,7 @@ namespace NKikimr::NStorage {
                     {"request", request});
                 DetachQuery();
                 Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
-                TActivationContext::Schedule(TDuration::Seconds(3), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                TActivationContext::Schedule(TDuration::Seconds(3), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                     SelfId(), {}, nullptr, 0));
                 return;
             }
@@ -328,7 +328,7 @@ namespace NKikimr::NStorage {
             if (ScatterTasks.empty()) {
                 CollectCommittedConfig();
             }
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                                                                               SelfId(), {}, nullptr, 0));
             return;
         }
@@ -361,7 +361,7 @@ namespace NKikimr::NStorage {
         // issue it to the sender
         auto& op = std::get<TInvokeExternalOperation>(Query);
         Y_ABORT_UNLESS(op.Command.HasFetchStorageConfig());
-        auto handle = std::make_unique<IEventHandle>(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
+        auto handle = IEventHandle::CreateUnique(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
         if (op.SessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, op.SessionId);
         }
@@ -901,7 +901,7 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
         HandleFailoverQueued();
-        TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+        TActivationContext::Schedule(TDuration::Minutes(10), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
             NTabletPipe::TClientRetryPolicy::WithRetries()));

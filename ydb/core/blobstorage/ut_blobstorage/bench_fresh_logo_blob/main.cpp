@@ -123,7 +123,7 @@ namespace {
                 if (samples) {
                     sent[slot] = TClock::now();
                 }
-                runtime.Send(new IEventHandle(queue, edge, event.release()), queue.NodeId());
+                runtime.Send(IEventHandle::Create(queue, edge, event.release()), queue.NodeId());
             };
             const ui32 depth = Min(count, QueueDepth);
             for (ui32 slot = 0; slot < depth; ++slot) {

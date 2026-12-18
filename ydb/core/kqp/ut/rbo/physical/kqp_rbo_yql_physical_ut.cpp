@@ -614,7 +614,7 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
         TGUCSettings{});
 
     TIntrusiveConstPtr<NACLib::TUserToken> userToken = new NACLib::TUserToken("root@builtin", {});
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         MakeKqpCompileServiceID(runtime.GetNodeId(nodeIdx)),
         edgeActor,
         new TEvKqp::TEvCompileRequest(

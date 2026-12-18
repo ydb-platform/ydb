@@ -2197,7 +2197,7 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
                     userActors.insert(msg->UserTabletActor);
                     if (!injected) {
                         injected = true;
-                        runtime.Send(new IEventHandle(msg->UserTabletActor, TActorId(),
+                        runtime.Send(IEventHandle::Create(msg->UserTabletActor, TActorId(),
                                          new TEvTxProxySchemeCache::TEvWatchNotifyUnavailable(0, "/Root", TPathId(1, 1))), 0, true);
                     }
                 }
@@ -2239,7 +2239,7 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
                 const auto* msg = ev->Get<TEvTablet::TEvRestored>();
                 if (msg->TabletID == tabletId && !msg->Follower && !injected) {
                     injected = true;
-                    runtime.Send(new IEventHandle(msg->UserTabletActor, TActorId(),
+                    runtime.Send(IEventHandle::Create(msg->UserTabletActor, TActorId(),
                                      new TEvents::TEvUndelivered(NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest,
                                          TEvents::TEvUndelivered::ReasonActorUnknown)), 0, true);
                 }
@@ -4201,7 +4201,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             ui64 sumInsertedRows = 0;
             while (true) {
                 ui32 resultLimit = 1024 * 1024;
-                runtime.Send(new IEventHandle(scanActorId, sender, new NKqp::TEvKqpCompute::TEvScanDataAck(resultLimit, 0, 1)));
+                runtime.Send(IEventHandle::Create(scanActorId, sender, new NKqp::TEvKqpCompute::TEvScanDataAck(resultLimit, 0, 1)));
                 auto scan = runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanData>(handle);
                 if (scan->Finished) {
                     YDB_LOG_VERIFY(!scan->ArrowBatch || !scan->ArrowBatch->num_rows());
@@ -5096,7 +5096,7 @@ Y_UNIT_TEST_SUITE(TColumnShardConfigRuntime) {
         if (nodePortionsCountLimit) {
             columnShardConfig->SetNodePortionsCountLimit(*nodePortionsCountLimit);
         }
-        runtime.Send(new IEventHandle(shardActor, edge, request.Release()));
+        runtime.Send(IEventHandle::Create(shardActor, edge, request.Release()));
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
         UNIT_ASSERT(handle);

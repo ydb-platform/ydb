@@ -622,7 +622,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         }
         pdisk->Stop();
         pdisk->Stop();
-        testCtx.GetRuntime()->Send(new IEventHandle(testCtx.Sender, testCtx.Sender, new TEvents::TEvWakeup));
+        testCtx.GetRuntime()->Send(IEventHandle::Create(testCtx.Sender, testCtx.Sender, new TEvents::TEvWakeup));
         std::set<ui64> replies;
         for (;;) {
             TAutoPtr<IEventHandle> handle;
@@ -2395,7 +2395,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                     NKikimrProto::OK);
 
             TEvents::TEvUndelivered::TPtr ev = reinterpret_cast<TEventHandle<TEvents::TEvUndelivered>*>(
-                new IEventHandle(
+                IEventHandle::Create(
                     testCtx.Sender, testCtx.Sender,
                     new TEvents::TEvUndelivered(0, 0)
                 )
@@ -3012,11 +3012,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         for (const bool restart : {false, true}) {
             TMetadataPDiskPhase disk(ctx.Path, 0, true, true);
             const TString value = restart ? "stale" : latest;
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender,
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender,
                 new NPDisk::TEvWriteMetadata(TRcBuf(value), TRcBuf{})));
             ExpectMetadataWriteResult(disk.Runtime, disk.Sender,
                 restart ? EMetadataOutcome::ERROR : EMetadataOutcome::OK, restart);
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
             ExpectMetadataValue(disk.Runtime, disk.Sender, latest);
         }
     }
@@ -3026,7 +3026,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TTestContext ctx(false, TTestContext::EDiskMode::DM_NONE, metadataOnly ? 8_MB : 1_GB);
             TMetadataPDiskPhase disk(ctx.Path, metadataOnly ? 0 : 12345, metadataOnly, true);
             auto send = [&](IEventBase* request) {
-                disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, request));
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, request));
             };
             send(new NPDisk::TEvReadMetadata);
             const auto initial = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender, TDuration::Seconds(10));
@@ -3058,15 +3058,15 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const TString data(metadataOnly ? 5_MB : 40_MB, 'x');
             {
                 TMetadataPDiskPhase disk(ctx.Path, guid, metadataOnly, true);
-                disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Runtime.AllocateEdgeActor(),
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Runtime.AllocateEdgeActor(),
                     new NPDisk::TEvWriteMetadata(TRcBuf(data))));
-                disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
                 ExpectMetadataValue(disk.Runtime, disk.Sender, data);
             }
 
             TMetadataPDiskPhase disk(ctx.Path, guid, metadataOnly, true);
             const auto retry = [&](const TString& value, NPDisk::TMetadataWriteGuard guard) {
-                disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender,
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender,
                     new NPDisk::TEvWriteMetadata(TRcBuf(value), std::nullopt, guard)));
             };
             const auto allow = [](const TRcBuf*) { return true; };
@@ -3096,12 +3096,12 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto pdisk = fixture.PDisk;
 
             if (phase == EPhase::Write) {
-                runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+                runtime.Send(IEventHandle::Create(pdisk, sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
                 const auto result = runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
                 UNIT_ASSERT(!result->Get()->PDiskGuid);
             }
-            runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvReadMetadata));
+            runtime.Send(IEventHandle::Create(pdisk, sender, new NPDisk::TEvReadMetadata));
             const auto result = runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(
@@ -3306,7 +3306,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TString metadata = PrepareData(5000);
         {
             TMetadataPDiskPhase disk(testCtx.Path, 0, true, true);
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
             auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(disk.Sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
         }
@@ -3322,13 +3322,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         flipPayloadByte();
         {
             TMetadataPDiskPhase disk(testCtx.Path, 12345, false, true);
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
             auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
         }
         flipPayloadByte();
         TMetadataPDiskPhase disk(testCtx.Path, 12345, false, true);
-        disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+        disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
         auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
         UNIT_ASSERT_VALUES_EQUAL(TStringBuf(reply->Get()->Metadata), metadata);
@@ -3352,7 +3352,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             if (phase == EPhase::WrongGuid) {
                 // Reusing the uncleared device is an ordinary disk error, not a process abort or reformat.
-                runtime.Send(new IEventHandle(pdisk, sender,
+                runtime.Send(IEventHandle::Create(pdisk, sender,
                     new NPDisk::TEvYardInit(1, TVDiskID(0, 1, 0, 0, 0), guid, sender)));
                 const auto result = runtime.GrabEdgeEvent<NPDisk::TEvYardInitResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::CORRUPTED);
@@ -3362,11 +3362,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 continue; // the following read verifies that the old GUID and metadata survived rejection
             }
             if (phase == EPhase::Write) {
-                runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+                runtime.Send(IEventHandle::Create(pdisk, sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
                 const auto result = runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             }
-            runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvReadMetadata));
+            runtime.Send(IEventHandle::Create(pdisk, sender, new NPDisk::TEvReadMetadata));
             const auto result = runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(sender);
             const bool erased = phase == EPhase::Obliterate || phase == EPhase::Reuse;
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome,

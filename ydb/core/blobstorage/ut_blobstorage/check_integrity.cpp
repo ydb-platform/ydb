@@ -75,7 +75,7 @@ struct TCheckIntegrityEnvBase {
             VDiskIDFromVDiskID(vDiskId, record.MutableVDiskID());
 
             Env.Runtime->Send(
-                new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
+                IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
                 ev->Sender.NodeId());
             return false;
         }

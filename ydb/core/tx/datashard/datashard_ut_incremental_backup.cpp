@@ -220,7 +220,7 @@ Y_UNIT_TEST_SUITE(IncrementalBackup) {
         auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         request->Record.MutableDescribePath()->SetPath(collectionPath);
         request->Record.MutableDescribePath()->MutableOptions()->SetReturnChildren(true);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(sender);
         
         UNIT_ASSERT_EQUAL(reply->Get()->GetRecord().GetStatus(), NKikimrScheme::EStatus::StatusSuccess);
@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(IncrementalBackup) {
         auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         request->Record.MutableDescribePath()->SetPath(collectionPath);
         request->Record.MutableDescribePath()->MutableOptions()->SetReturnChildren(true);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(sender);
 
         UNIT_ASSERT_EQUAL(reply->Get()->GetRecord().GetStatus(), NKikimrScheme::EStatus::StatusSuccess);
@@ -398,7 +398,7 @@ Y_UNIT_TEST_SUITE(IncrementalBackup) {
         auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         request->Record.MutableDescribePath()->SetPath(collectionPath);
         request->Record.MutableDescribePath()->MutableOptions()->SetReturnChildren(true);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(sender);
         
         UNIT_ASSERT_EQUAL(reply->Get()->GetRecord().GetStatus(), NKikimrScheme::EStatus::StatusSuccess);
@@ -2210,7 +2210,7 @@ Y_UNIT_TEST_SUITE(IncrementalBackup) {
         auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         request->Record.MutableDescribePath()->SetPath(foundIncrementalBackupPath);
         request->Record.MutableDescribePath()->MutableOptions()->SetShowPrivateTable(true);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), edgeActor, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), edgeActor, request.Release()));
         auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(edgeActor);
 
         UNIT_ASSERT_EQUAL(reply->Get()->GetRecord().GetStatus(), NKikimrScheme::EStatus::StatusSuccess);
@@ -3115,7 +3115,7 @@ Y_UNIT_TEST_SUITE(IncrementalBackup) {
         auto tableRequest = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         tableRequest->Record.MutableDescribePath()->SetPath(mainTablePath);
         tableRequest->Record.MutableDescribePath()->MutableOptions()->SetShowPrivateTable(true);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), edgeActor, tableRequest.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), edgeActor, tableRequest.Release()));
         auto tableReply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(edgeActor);
         
         UNIT_ASSERT_EQUAL(tableReply->Get()->GetRecord().GetStatus(), NKikimrScheme::EStatus::StatusSuccess);
@@ -3147,7 +3147,7 @@ Y_UNIT_TEST_SUITE(IncrementalBackup) {
         
         auto indexMetaRequest = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         indexMetaRequest->Record.MutableDescribePath()->SetPath(indexMetaPath);
-        runtime.Send(new IEventHandle(MakeTxProxyID(), edgeActor, indexMetaRequest.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), edgeActor, indexMetaRequest.Release()));
         auto indexMetaReply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(edgeActor);
         
         // With OmitIndexes=true, the __ydb_backup_meta directory should not exist

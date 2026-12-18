@@ -137,7 +137,7 @@ void TKesusQuoterTestSetup::SendGetQuotaRequest(const std::vector<std::tuple<TSt
     for (auto&& [kesusPath, resourcePath, amount] : resources) {
         res.emplace_back("/" + DEFAULT_KESUS_PARENT_PATH, kesusPath, resourcePath, amount);
     }
-    GetServer().GetRuntime()->Send(new IEventHandle(MakeQuoterServiceID(), GetEdgeActor(), new TEvQuota::TEvRequest(operation, std::move(res), deadline)));
+    GetServer().GetRuntime()->Send(IEventHandle::Create(MakeQuoterServiceID(), GetEdgeActor(), new TEvQuota::TEvRequest(operation, std::move(res), deadline)));
 }
 
 void TKesusQuoterTestSetup::SendGetQuotaRequest(const TString& kesusPath, const TString& resourcePath, ui64 amount) {
@@ -244,7 +244,7 @@ void TKesusProxyTestSetup::WaitProxyStart() {
 void TKesusProxyTestSetup::SendNotConnected(TTestTabletPipeFactory::TTestTabletPipe* pipe) {
     WaitProxyStart();
     Runtime->Send(
-        new IEventHandle(
+        IEventHandle::Create(
             KesusProxyId, pipe->GetSelfID(),
             new TEvTabletPipe::TEvClientConnected(KESUS_TABLET_ID, NKikimrProto::ERROR, pipe->GetSelfID(), TActorId(), true, false, 0)
         ),
@@ -255,7 +255,7 @@ void TKesusProxyTestSetup::SendNotConnected(TTestTabletPipeFactory::TTestTabletP
 void TKesusProxyTestSetup::SendConnected(TTestTabletPipeFactory::TTestTabletPipe* pipe) {
     WaitProxyStart();
     Runtime->Send(
-        new IEventHandle(
+        IEventHandle::Create(
             KesusProxyId, pipe->GetSelfID(),
             new TEvTabletPipe::TEvClientConnected(KESUS_TABLET_ID, NKikimrProto::OK, pipe->GetSelfID(), pipe->GetSelfID(), true, false, 0)
         ), 0, true
@@ -264,7 +264,7 @@ void TKesusProxyTestSetup::SendConnected(TTestTabletPipeFactory::TTestTabletPipe
 
 void TKesusProxyTestSetup::SendDestroyed(TTestTabletPipeFactory::TTestTabletPipe* pipe) {
     WaitProxyStart();
-    Runtime->Send(new IEventHandle(KesusProxyId, pipe->GetSelfID(), new TEvTabletPipe::TEvClientDestroyed(KESUS_TABLET_ID, pipe->GetSelfID(), pipe->GetSelfID())), 0, true);
+    Runtime->Send(IEventHandle::Create(KesusProxyId, pipe->GetSelfID(), new TEvTabletPipe::TEvClientDestroyed(KESUS_TABLET_ID, pipe->GetSelfID(), pipe->GetSelfID())), 0, true);
 }
 
 void TKesusProxyTestSetup::WaitPipesCreated(size_t count) {
@@ -316,7 +316,7 @@ void TKesusProxyTestSetup::WaitConnected() {
 
 void TKesusProxyTestSetup::SendProxyRequest(const TString& resourceName) {
     WaitProxyStart();
-    Runtime->Send(new IEventHandle(KesusProxyId, GetEdgeActor(), new TEvQuota::TEvProxyRequest(resourceName)), 0, true);
+    Runtime->Send(IEventHandle::Create(KesusProxyId, GetEdgeActor(), new TEvQuota::TEvProxyRequest(resourceName)), 0, true);
 }
 
 THolder<TEventHandle<TEvQuota::TEvProxySession>> TKesusProxyTestSetup::ProxyRequest(const TString& resourceName, TEvQuota::TEvProxySession::EResult expectedResult) {
@@ -330,7 +330,7 @@ THolder<TEventHandle<TEvQuota::TEvProxySession>> TKesusProxyTestSetup::ProxyRequ
 
 void TKesusProxyTestSetup::SendProxyStats(TDeque<TEvQuota::TProxyStat> stats) {
     WaitProxyStart();
-    Runtime->Send(new IEventHandle(KesusProxyId, GetEdgeActor(), new TEvQuota::TEvProxyStats(std::move(stats))), 0, true);
+    Runtime->Send(IEventHandle::Create(KesusProxyId, GetEdgeActor(), new TEvQuota::TEvProxyStats(std::move(stats))), 0, true);
 }
 
 THolder<TEventHandle<TEvQuota::TEvProxyUpdate>> TKesusProxyTestSetup::GetProxyUpdate() {
@@ -341,7 +341,7 @@ THolder<TEventHandle<TEvQuota::TEvProxyUpdate>> TKesusProxyTestSetup::GetProxyUp
 
 void TKesusProxyTestSetup::SendCloseSession(const TString& resource, ui64 resourceId) {
     WaitProxyStart();
-    Runtime->Send(new IEventHandle(KesusProxyId, GetEdgeActor(), new TEvQuota::TEvProxyCloseSession(resource, resourceId)), 0, true);
+    Runtime->Send(IEventHandle::Create(KesusProxyId, GetEdgeActor(), new TEvQuota::TEvProxyCloseSession(resource, resourceId)), 0, true);
 }
 
 void TKesusProxyTestSetup::SendResourcesAllocated(TTestTabletPipeFactory::TTestTabletPipe* pipe, ui64 resId, double amount, Ydb::StatusIds::StatusCode status) {
@@ -351,7 +351,7 @@ void TKesusProxyTestSetup::SendResourcesAllocated(TTestTabletPipeFactory::TTestT
     resInfo->SetAmount(amount);
     resInfo->MutableStateNotification()->SetStatus(status);
 
-    Runtime->Send(new IEventHandle(KesusProxyId, pipe->GetSelfID(), ev.release(), 0, true));
+    Runtime->Send(IEventHandle::Create(KesusProxyId, pipe->GetSelfID(), ev.release(), 0, true));
 }
 
 bool TKesusProxyTestSetup::ConsumeResource(ui64 resId, double amount, TDuration tickSize, std::function<void()> afterStat, const size_t maxUpdates) {
@@ -531,7 +531,7 @@ void TKesusProxyTestSetup::TTestTabletPipeFactory::TTestTabletPipe::SendUpdateCo
 }
 
 THolder<IEventHandle> TKesusProxyTestSetup::TTestTabletPipeFactory::TTestTabletPipe::GetDestroyedEventHandle() {
-    return MakeHolder<IEventHandle>(Parent->Parent->KesusProxyId, SelfID, new TEvTabletPipe::TEvClientDestroyed(KESUS_TABLET_ID, SelfID, SelfID));
+    return IEventHandle::CreateHolder(Parent->Parent->KesusProxyId, SelfID, new TEvTabletPipe::TEvClientDestroyed(KESUS_TABLET_ID, SelfID, SelfID));
 }
 
 } // namespace NKikimr

@@ -11,7 +11,7 @@ namespace NKikimr::NBlobDepot {
             NTabletPipe::SendData(SelfId(), PipeId, event.release());
         }
 
-        TActivationContext::Schedule(TDuration::MilliSeconds(2500), new IEventHandle(TEvPrivate::EvPushMetrics, 0, SelfId(),
+        TActivationContext::Schedule(TDuration::MilliSeconds(2500), IEventHandle::Create(TEvPrivate::EvPushMetrics, 0, SelfId(),
             {}, nullptr, 0));
     }
 

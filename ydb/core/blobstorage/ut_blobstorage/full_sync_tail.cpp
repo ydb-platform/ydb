@@ -17,7 +17,7 @@ namespace {
         {}
 
         TPDiskCtxPtr InitOwner(ui64 round) {
-            Env.Runtime->Send(new IEventHandle(DiskId, Edge, new NPDisk::TEvYardInit(round,
+            Env.Runtime->Send(IEventHandle::Create(DiskId, Edge, new NPDisk::TEvYardInit(round,
                     TVDiskID(1, 1, 0, 0, 0), 101)), 1);
             const auto reply = Receive<NPDisk::TEvYardInitResult>();
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
@@ -33,7 +33,7 @@ namespace {
         }
 
         void Send(IEventBase* msg) {
-            Env.Runtime->Send(new IEventHandle(Spool, Edge, msg), 1);
+            Env.Runtime->Send(IEventHandle::Create(Spool, Edge, msg), 1);
         }
 
         void Append(ui64 lsn, const TString& data) {
@@ -84,7 +84,7 @@ Y_UNIT_TEST_SUITE(FullSyncTailSpool) {
 
     Y_UNIT_TEST(SpillToStoppedPDiskReportsFailure) {
         TSpoolTest t;
-        t.Env.Runtime->Send(new IEventHandle(t.DiskId, t.Edge, new TEvents::TEvPoison, 0, 1), 1);
+        t.Env.Runtime->Send(IEventHandle::Create(t.DiskId, t.Edge, new TEvents::TEvPoison, 0, 1), 1);
         t.Receive<TEvents::TEvPoisonTaken>();
         t.Send(new TEvTailAppend({7, 10}, TString(3_MB, 'a')));
         UNIT_ASSERT_VALUES_EQUAL(t.Receive<TEvTailSpoolError>()->Get()->Status, NKikimrProto::ERROR);

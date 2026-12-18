@@ -332,11 +332,11 @@ public:
         add->Address = "127.0.0.1";
         add->Secure = true;
         add->SslCertificatePem = server.Certificate + server.PrivateKey;
-        Runtime.Send(new NActors::IEventHandle(ProxyId, Runtime.AllocateEdgeActor(), add), 0, true);
+        Runtime.Send(NActors::IEventHandle::Create(ProxyId, Runtime.AllocateEdgeActor(), add), 0, true);
         TAutoPtr<NActors::IEventHandle> handle;
         UNIT_ASSERT(Runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle));
         HandlerId = Runtime.AllocateEdgeActor();
-        Runtime.Send(new NActors::IEventHandle(ProxyId, HandlerId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/profile", HandlerId)), 0, true);
+        Runtime.Send(NActors::IEventHandle::Create(ProxyId, HandlerId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/profile", HandlerId)), 0, true);
     }
 
     TString Url() const {
@@ -350,7 +350,7 @@ public:
         const TString responseText = TStringBuilder() << "HTTP/1.1 200 OK\r\nContent-Length: " << body.size() << "\r\nConnection: close\r\n\r\n"
                                                       << body;
         auto response = request->Request->CreateResponseString(responseText);
-        Runtime.Send(new NActors::IEventHandle(handle->Sender, HandlerId, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response)), 0, true);
+        Runtime.Send(NActors::IEventHandle::Create(handle->Sender, HandlerId, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response)), 0, true);
     }
 };
 

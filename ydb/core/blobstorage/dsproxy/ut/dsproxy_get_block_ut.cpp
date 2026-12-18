@@ -29,7 +29,7 @@ void TestQuorumResponse(TBlobStorageGroupType::EErasureSpecies erasure) {
     const ui64 tabletId = 123456;
 
     auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
@@ -79,7 +79,7 @@ void TestFailModelViolation(TBlobStorageGroupType::EErasureSpecies erasure) {
     const ui64 tabletId = 123456;
 
     auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
@@ -134,7 +134,7 @@ void TestMaxAllowedFailures(TBlobStorageGroupType::EErasureSpecies erasure) {
     const ui64 tabletId = 123456;
 
     auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
     for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
@@ -192,7 +192,7 @@ void CheckMirror3dcRealms(const TMirror3dcGroupState& realms,
     TTestState state(runtime, env.Info);
     const ui64 tabletId = 123456;
     auto query = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
     ui32 requests = 0;
     for (;;) {
         TAutoPtr<IEventHandle> handle;

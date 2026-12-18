@@ -573,7 +573,7 @@ TEST_P(TCqMode, NotifyErrFromActorNotifiesAllRegisteredQpActors) {
     }
 
     const TActorId notifier = rdma.ActorSystem->Register(new TNotifyCqTerminalErrorActor(rdma.Cq, edge));
-    rdma.ActorSystem->Send(new IEventHandle(notifier, edge, new TEvTriggerCqTerminalError()), 0);
+    rdma.ActorSystem->Send(IEventHandle::Create(notifier, edge, new TEvTriggerCqTerminalError()), 0);
 
     auto triggerResult = rdma.ActorSystem->GrabEdgeEvent<TEvCqTerminalErrorTriggered>(edge, TDuration::Seconds(5));
     ASSERT_TRUE(triggerResult);
@@ -628,7 +628,7 @@ TEST_P(TCqMode, ConcurrentRegisterAndNotifyErrEitherRejectsOrNotifies) {
         });
         registerThread.Start();
 
-        rdma.ActorSystem->Send(new IEventHandle(notifier, edge, new TEvTriggerCqTerminalError(ready, start)), 0);
+        rdma.ActorSystem->Send(IEventHandle::Create(notifier, edge, new TEvTriggerCqTerminalError(ready, start)), 0);
 
         auto triggerResult = rdma.ActorSystem->GrabEdgeEvent<TEvCqTerminalErrorTriggered>(edge, TDuration::Seconds(5));
         registerThread.Join();
@@ -686,7 +686,7 @@ TEST_P(TCqMode, DeregisteredQpDoesNotGetTerminalReceiveError) {
     ASSERT_TRUE(ev);
     EXPECT_TRUE(ev->Get()->IsCqError());
 
-    rdma.ActorSystem->Send(new IEventHandle(deregisteredActor, edge, new TEvents::TEvPing()), 0);
+    rdma.ActorSystem->Send(IEventHandle::Create(deregisteredActor, edge, new TEvents::TEvPing()), 0);
     auto pong = rdma.ActorSystem->GrabEdgeEvent<TEvents::TEvPong>(edge, TDuration::Seconds(5));
     ASSERT_TRUE(pong);
     EXPECT_EQ(receiveCounter->load(std::memory_order_relaxed), 0);

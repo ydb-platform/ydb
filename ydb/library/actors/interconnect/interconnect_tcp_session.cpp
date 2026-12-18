@@ -749,7 +749,7 @@ namespace NActors {
         if (!RamInQueue || (!batching && RamInQueue->Batching && batchPeriod != TDuration())) {
             auto ev = std::make_unique<TEvRam>(batching);
             RamInQueue = ev.get();
-            auto handle = std::make_unique<IEventHandle>(SelfId(), SelfId(), ev.release());
+            auto handle = IEventHandle::CreateUnique(SelfId(), SelfId(), ev.release());
             if (batching && batchPeriod != TDuration()) {
                 TActivationContext::Schedule(batchPeriod, handle.release());
             } else {
@@ -2042,7 +2042,7 @@ namespace NActors {
             renderSubscriberGroups("Subscription history", SubscriberHistory, SubscriberHistoryOverflow);
         }
 
-        auto h = std::make_unique<IEventHandle>(ev->Recipient, ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        auto h = IEventHandle::CreateUnique(ev->Recipient, ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
         if (ReceiverId) {
             h->Rewrite(h->Type, ReceiverId);
         }
@@ -2053,7 +2053,7 @@ namespace NActors {
         auto sender = SelfId();
         const auto eventFabric = [&sender](const TActorId& recp) -> IEventHandle* {
             auto ev = new TEvSessionBufferSizeRequest();
-            return new IEventHandle(recp, sender, ev, IEventHandle::FlagTrackDelivery);
+            return IEventHandle::Create(recp, sender, ev, IEventHandle::FlagTrackDelivery);
         };
         RepliesNumber = TActivationContext::ActorSystem()->BroadcastToProxies(eventFabric);
         Become(&TInterconnectSessionKiller::StateFunc);

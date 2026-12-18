@@ -380,7 +380,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Complete(const TActorContext&) override {
-            TActivationContext::Send(new IEventHandle(Request->Sender, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(
+            TActivationContext::Send(IEventHandle::Create(Request->Sender, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(
                 Stream.Str()), 0, Request->Cookie));
         }
     };
@@ -543,7 +543,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         void Complete(const TActorContext&) override {
-            TActivationContext::Send(new IEventHandle(Request->Sender, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(
+            TActivationContext::Send(IEventHandle::Create(Request->Sender, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(
                 Stream.Str()), 0, Request->Cookie));
         }
     };
@@ -1003,7 +1003,7 @@ document.addEventListener("DOMContentLoaded", ready);
         auto issueResponse = [&](const NJson::TJsonValue& json) {
             TStringStream s;
             NJson::WriteJson(&s, &json);
-            TActivationContext::Send(new IEventHandle(sender, SelfId, new NMon::TEvRemoteJsonInfoRes(s.Str()), 0, cookie));
+            TActivationContext::Send(IEventHandle::Create(sender, SelfId, new NMon::TEvRemoteJsonInfoRes(s.Str()), 0, cookie));
         };
 
         auto issueError = [&](TString message) {
@@ -1033,7 +1033,7 @@ document.addEventListener("DOMContentLoaded", ready);
                 const TMonotonic when = now + LongPollTimeout;
                 LongPolls.emplace_back(TJsonHandler::TLongPoll{when, sender, cookie, seq});
                 if (!LongPollTimerPending) {
-                    TActivationContext::Schedule(when, new IEventHandle(TimerEv, 0, SelfId, {}, nullptr, 0));
+                    TActivationContext::Schedule(when, IEventHandle::Create(TimerEv, 0, SelfId, {}, nullptr, 0));
                     LongPollTimerPending = true;
                 }
                 return;
@@ -1049,7 +1049,7 @@ document.addEventListener("DOMContentLoaded", ready);
         Invalid = true;
         if (!LongPolls.empty() && !UpdateTimerPending) {
             const TMonotonic when = LastUpdatedTimestamp + UpdateTimeout;
-            TActivationContext::Schedule(when, new IEventHandle(UpdateEv, 0, SelfId, {}, nullptr, 0));
+            TActivationContext::Schedule(when, IEventHandle::Create(UpdateEv, 0, SelfId, {}, nullptr, 0));
             UpdateTimerPending = true;
         }
     }
@@ -1064,13 +1064,13 @@ document.addEventListener("DOMContentLoaded", ready);
         const TMonotonic now = TActivationContext::Monotonic();
         for (; !LongPolls.empty() && LongPolls.front().When <= now; LongPolls.pop_front()) {
             const auto& item = LongPolls.front();
-            TActivationContext::Send(new IEventHandle(item.Sender, SelfId, new NMon::TEvRemoteJsonInfoRes(s.Str()), 0, item.Cookie));
+            TActivationContext::Send(IEventHandle::Create(item.Sender, SelfId, new NMon::TEvRemoteJsonInfoRes(s.Str()), 0, item.Cookie));
         }
 
         if (LongPolls.empty()) {
             LongPollTimerPending = false;
         } else {
-            TActivationContext::Schedule(LongPolls.front().When, new IEventHandle(TimerEv, 0, SelfId, {}, nullptr, 0));
+            TActivationContext::Schedule(LongPolls.front().When, IEventHandle::Create(TimerEv, 0, SelfId, {}, nullptr, 0));
         }
     }
 
@@ -1108,7 +1108,7 @@ document.addEventListener("DOMContentLoaded", ready);
         }
         if (Invalid && !UpdateTimerPending) {
             const TMonotonic when = LastUpdatedTimestamp + UpdateTimeout;
-            TActivationContext::Schedule(when, new IEventHandle(UpdateEv, 0, SelfId, {}, nullptr, 0));
+            TActivationContext::Schedule(when, IEventHandle::Create(UpdateEv, 0, SelfId, {}, nullptr, 0));
             UpdateTimerPending = true;
         }
     }
@@ -1129,7 +1129,7 @@ document.addEventListener("DOMContentLoaded", ready);
         auto issueResponse = [&](const NJson::TJsonValue& json) {
             TStringStream s;
             NJson::WriteJson(&s, &json);
-            TActivationContext::Send(new IEventHandle(lp.Sender, SelfId, new NMon::TEvRemoteJsonInfoRes(s.Str()), 0,
+            TActivationContext::Send(IEventHandle::Create(lp.Sender, SelfId, new NMon::TEvRemoteJsonInfoRes(s.Str()), 0,
                 lp.Cookie));
         };
 

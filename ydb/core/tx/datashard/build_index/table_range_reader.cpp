@@ -1011,7 +1011,7 @@ private:
         auto response = MakeHolder<TEvReadTableRangeResponse>(requestId);
         response->Success = false;
         response->Issues.AddIssue(message);
-        TActivationContext::Send(new IEventHandle(sender, TActorId(), response.Release()));
+        TActivationContext::Send(IEventHandle::Create(sender, TActorId(), response.Release()));
     }
 
     void HandleStop() {

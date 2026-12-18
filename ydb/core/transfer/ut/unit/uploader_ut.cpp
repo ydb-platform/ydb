@@ -93,14 +93,14 @@ struct TUploaderEnv {
 
     void DropChildren() {
         for (const auto& child : Children) {
-            Runtime.Send(new IEventHandle(child, Edge, new TEvents::TEvPoison()));
+            Runtime.Send(IEventHandle::Create(child, Edge, new TEvents::TEvPoison()));
         }
         Children.clear();
         Pump();
     }
 
     void SendResponse(ui64 cookie, Ydb::StatusIds::StatusCode status, const TString& issue = {}) {
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             Uploader,
             Edge,
             new TEvTxUserProxy::TEvUploadRowsResponse(status, MakeIssues(issue)),
@@ -200,7 +200,7 @@ Y_UNIT_TEST(TransientErrorRetriesThenSucceeds) {
 Y_UNIT_TEST(UnexpectedRetryFails) {
     TUploaderEnv env;
     env.Start({{"/Root/Table", MakeRows()}});
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.Uploader,
         env.Edge,
         new NTransferPrivate::TEvRetryTable("/Root/Unknown", false)));
@@ -213,7 +213,7 @@ Y_UNIT_TEST(UnexpectedRetryFails) {
 Y_UNIT_TEST(PoisonCancelsInFlightUploads) {
     TUploaderEnv env;
     env.Start({{"/Root/Table", MakeRows()}});
-    env.Runtime.Send(new IEventHandle(env.Uploader, env.Edge, new TEvents::TEvPoison()));
+    env.Runtime.Send(IEventHandle::Create(env.Uploader, env.Edge, new TEvents::TEvPoison()));
     env.Pump();
 }
 

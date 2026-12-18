@@ -65,7 +65,7 @@ struct TTestCtx : public TTestCtxBase {
         TSubsystem subsystem = RandomSubsystem();
         Env->Runtime->WrapInActorContext(Edge, [&]{
             auto ev = std::make_unique<TEvChunkKeeperAllocate>(subsystem);
-            TActivationContext::Send(new IEventHandle(ChunkKeeperId, Edge, ev.release()));
+            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge, ev.release()));
         });
         ADD_TO_HISTORY("TEvChunkKeeperAllocate(" << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
         auto resHandle = Env->WaitForEdgeActorEvent<TEvChunkKeeperAllocateResult>(Edge, false);
@@ -104,7 +104,7 @@ struct TTestCtx : public TTestCtxBase {
 
         Env->Runtime->WrapInActorContext(Edge, [&]{
             auto ev = std::make_unique<TEvChunkKeeperFree>(chunkIdx, subsystem);
-            TActivationContext::Send(new IEventHandle(ChunkKeeperId, Edge, ev.release()));
+            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge, ev.release()));
         });
         ADD_TO_HISTORY("TEvChunkKeeperFree(" << chunkIdx << ","
                 << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
@@ -129,7 +129,7 @@ struct TTestCtx : public TTestCtxBase {
         TSubsystem subsystem = RandomSubsystem();
         Env->Runtime->WrapInActorContext(Edge, [&]{
             auto ev = std::make_unique<TEvChunkKeeperDiscover>(subsystem);
-            TActivationContext::Send(new IEventHandle(ChunkKeeperId, Edge, ev.release()));
+            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge, ev.release()));
         });
         ADD_TO_HISTORY("TEvChunkKeeperDiscover(" << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
 
@@ -148,7 +148,7 @@ struct TTestCtx : public TTestCtxBase {
         TActorId skeletonFront = groupInfo->GetActorId(0);
         AllocateEdgeActorOnSpecificNode(skeletonFront.NodeId());
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            auto ev = std::make_unique<IEventHandle>(skeletonFront, Edge, new TEvGetSkeletonState);
+            auto ev = IEventHandle::CreateUnique(skeletonFront, Edge, new TEvGetSkeletonState);
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, skeletonFront);
             TActivationContext::Send(ev.release());
         });

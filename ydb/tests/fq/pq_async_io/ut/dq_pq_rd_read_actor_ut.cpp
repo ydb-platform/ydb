@@ -128,7 +128,7 @@ public:
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NFq::TEvRowDispatcher::TEvCoordinatorChanged(coordinatorId, 0);
             CaSetup->Runtime->Send(
-                new NActors::IEventHandle(readActorId ? readActorId : *actor.DqAsyncInputActorId, LocalRowDispatcherId, event));
+                NActors::IEventHandle::Create(readActorId ? readActorId : *actor.DqAsyncInputActorId, LocalRowDispatcherId, event));
         });
     }
 
@@ -143,7 +143,7 @@ public:
                 ActorIdToProto(rowDispatcherId, partitions->MutableActorId());
             }
             CaSetup->Runtime->Send(
-                new NActors::IEventHandle(readActorId ? readActorId : *actor.DqAsyncInputActorId, coordinatorId, event, 0, cookie));
+                NActors::IEventHandle::Create(readActorId ? readActorId : *actor.DqAsyncInputActorId, coordinatorId, event, 0, cookie));
         });
     }
 
@@ -155,14 +155,14 @@ public:
             auto event = new NFq::TEvRowDispatcher::TEvStartSessionAck(proto);
             event->Record.MutableTransportMeta()->SetSeqNo(seqNo);
             CaSetup->Runtime->Send(
-                new NActors::IEventHandle(readActorId ? readActorId : *actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+                NActors::IEventHandle::Create(readActorId ? readActorId : *actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
     void MockHeartbeat(NActors::TActorId rowDispatcherId, ui64 generation) const {
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NFq::TEvRowDispatcher::TEvHeartbeat();
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -171,7 +171,7 @@ public:
             auto event = new NFq::TEvRowDispatcher::TEvNewDataArrived();
             event->Record.MutableTransportMeta()->SetSeqNo(seqNo);
             event->Record.SetPartitionId(partitionId);
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -212,7 +212,7 @@ public:
             }
             event->Record.SetPartitionId(partitionId);
             event->Record.SetNextMessageOffset(offset + 1);
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -230,7 +230,7 @@ public:
             }
             event->Record.SetPartitionId(partitionId);
             event->Record.SetNextMessageOffset(offset);
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -253,7 +253,7 @@ public:
             event->Record.SetPartitionId(partitionId);
             event->Record.SetNextMessageOffset(nextOffset.GetOrElse(offset));
             CaSetup->Runtime->Send(
-                new NActors::IEventHandle(readActorId ? readActorId : *actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+                NActors::IEventHandle::Create(readActorId ? readActorId : *actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -276,7 +276,7 @@ public:
             event->Record.SetStatusCode(::NYql::NDqProto::StatusIds::BAD_REQUEST);
             IssueToMessage(
                 TIssue("A problem has been detected and session has been shut down to prevent damage your life"), event->Record.AddIssues());
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, 1));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, 1));
         });
     }
 
@@ -287,7 +287,7 @@ public:
             auto* partitionsProto = event->Record.AddPartition();
             partitionsProto->SetPartitionId(partitionId);
             partitionsProto->SetNextMessageOffset(nextOffset);
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -315,14 +315,14 @@ public:
     void MockDisconnected(NActors::TActorId rowDispatcherId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NActors::TEvInterconnect::TEvNodeDisconnected(CaSetup->Runtime->GetNodeId(0));
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event));
         });
     }
 
     void MockConnected(NActors::TActorId rowDispatcherId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NActors::TEvInterconnect::TEvNodeConnected(CaSetup->Runtime->GetNodeId(0));
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event));
         });
     }
 
@@ -330,7 +330,7 @@ public:
         NActors::TEvents::TEvUndelivered::EReason reason = NActors::TEvents::TEvUndelivered::ReasonActorUnknown) const {
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NActors::TEvents::TEvUndelivered(0, reason);
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 
@@ -373,14 +373,14 @@ public:
     void MockCoordinatorDistributionReset(NActors::TActorId coordinatorId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NFq::TEvRowDispatcher::TEvCoordinatorDistributionReset();
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, coordinatorId, event, 0));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, coordinatorId, event, 0));
         });
     }
 
     void MockNoSession(NActors::TActorId rowDispatcherId, ui64 generation) const {
         CaSetup->Execute([&](TFakeActor& actor) {
             auto event = new NFq::TEvRowDispatcher::TEvNoSession();
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event, 0, generation));
         });
     }
 

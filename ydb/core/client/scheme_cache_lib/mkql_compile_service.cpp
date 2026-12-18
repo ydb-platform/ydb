@@ -111,7 +111,7 @@ private:
         if (!hasErrors || cptr->Retried || cptr->ForceRefresh) {
             auto* compileStatusEv = new TMiniKQLCompileServiceEvents::TEvCompileStatus(cptr->Program, msg->Result);
             compileStatusEv->CompileResolveCookies = std::move(msg->CompileResolveCookies);
-            ctx.Send(new IEventHandle(cptr->ResponseTo, ctx.SelfID, compileStatusEv,
+            ctx.Send(IEventHandle::Create(cptr->ResponseTo, ctx.SelfID, compileStatusEv,
                 0, cptr->Cookie));
             Compile(ctx);
         } else {

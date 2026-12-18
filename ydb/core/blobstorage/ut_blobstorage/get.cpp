@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(Get) {
                         auto result = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         result->MakeError(NKikimrProto::ERROR, "part is unavailable",
                             ev->Get<TEvBlobStorage::TEvVGet>()->Record);
-                        env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
+                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
                             ev->Sender.NodeId());
                         return false;
                     }

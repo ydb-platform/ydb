@@ -31,7 +31,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
                 const auto* msg = event->Get<TEvLocalSyncData>();
                 if (msg->VDiskID == peerVDisk && !msg->Data.empty()) {
                     rejected = true;
-                    env.Runtime->Send(new IEventHandle(event->Sender, event->Recipient,
+                    env.Runtime->Send(IEventHandle::Create(event->Sender, event->Recipient,
                         new TEvLocalSyncDataResult(NKikimrProto::OUT_OF_SPACE,
                             env.Runtime->GetClock(), nullptr, nullptr)), receiverNode);
                     return false;
@@ -595,7 +595,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
                     multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
                 }
 
-                runtime->Send(new IEventHandle(queueId, edge, multiPut.release()), edge.NodeId());
+                runtime->Send(IEventHandle::Create(queueId, edge, multiPut.release()), edge.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(edge, false);
                 if (res->Get()->Record.GetStatus() != NKikimrProto::OK &&
                         (observedDuplicateFreeChunk || observedDuplicateImmediateFree || observedInvalidChunkDelete)) {
@@ -615,7 +615,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
         };
 
         auto requestSyncLogCut = [&](const char *phase) {
-            runtime->Send(new IEventHandle(syncLogId, edge,
+            runtime->Send(IEventHandle::Create(syncLogId, edge,
                 new NPDisk::TEvCutLog(owner, ownerRound, maxObservedDataLsn + 1, 0, 0, 0, 0)), syncLogId.NodeId());
             Y_UNUSED(phase);
             env.Sim(TDuration::MilliSeconds(1));
@@ -729,7 +729,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
                 const TVDiskID vdiskId = info->GetVDiskId(i);
                 const TActorId queueId = queues.at(vdiskId);
                 const TActorId edge = runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-                runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
+                runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
                     vdiskId, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
                     TEvBlobStorage::TEvVGet::EFlags::ShowInternals, {}, {{id}}).release()), queueId.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
@@ -781,7 +781,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
             const TActorId actorId = info->GetActorId(i);
             if (actorId.NodeId() != suspendedNodeId) {
                 const auto& sender = env.Runtime->AllocateEdgeActor(actorId.NodeId());
-                auto ev = std::make_unique<IEventHandle>(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+                auto ev = IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
                 ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
                 runtime->Send(ev.release(), sender.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);

@@ -58,7 +58,7 @@ struct TTestSetup {
 
     template <typename TEvType>
     void RequestCheckActor(std::unique_ptr<TEvType>&& ev) {
-        std::unique_ptr<IEventHandle> ieh = std::make_unique<IEventHandle>(NGRpcService::CreateGRpcRequestProxyId(),
+        std::unique_ptr<IEventHandle> ieh = IEventHandle::CreateUnique(NGRpcService::CreateGRpcRequestProxyId(),
             FakeMonActor,
             ev.release(),
             IEventHandle::FlagTrackDelivery);

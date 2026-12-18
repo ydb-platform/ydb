@@ -86,7 +86,7 @@ public:
     }
 
     void Send(IEventBase *ev, ui64 cookie = 0) {
-        Runtime->Send(new IEventHandle(CollectorId, Sender, ev, 0, cookie));
+        Runtime->Send(IEventHandle::Create(CollectorId, Sender, ev, 0, cookie));
     }
 
     TActorId GetTabletActorId() {

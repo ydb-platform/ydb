@@ -17,6 +17,14 @@
 namespace NKikimr::NArrow::NAccessor {
 
 TMinMax TMinMax::Compute(std::shared_ptr<arrow::Array> arr) {
+    if (arr->type_id() == arrow::Type::DURATION) {
+        // Arrow min_max has no duration kernel. Counts in the same unit preserve ordering.
+        const auto bounds = Compute(arr->View(arrow::int64()).ValueOrDie());
+        const auto& type = arr->type();
+        return *arrow::StructScalar::Make({ bounds.Min()->CastTo(type).ValueOrDie(), bounds.Max()->CastTo(type).ValueOrDie() }, { "min", "max" })
+                    .ValueOrDie();
+    }
+
     struct ArrowArray c_array;
     struct ArrowSchema c_schema;
     namespace arrow5 = arrow;

@@ -128,7 +128,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         auto& result = ev->Get()->Result;
 
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (IsRetryableError(result) || (RetryOnSchemeError && result.GetStatus() == NYdb::EStatus::SCHEME_ERROR)) {
                 YDB_LOG_DEBUG("Retry CreateStream");
                 return Retry();
             }
@@ -218,7 +218,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
 
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (IsRetryableError(result) || (RetryOnSchemeError && result.GetStatus() == NYdb::EStatus::SCHEME_ERROR)) {
                 YDB_LOG_DEBUG("Retry AlterTopic");
                 return Retry();
             }
@@ -264,7 +264,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (IsRetryableError(result) || (RetryOnSchemeError && result.GetStatus() == NYdb::EStatus::SCHEME_ERROR)) {
                 YDB_LOG_WARN("Error of resolving topic",
                     {"streamPath", SrcStreamPath},
                     {"ev", ev->Get()->ToString()},
@@ -344,7 +344,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (IsRetryableError(result) || (RetryOnSchemeError && result.GetStatus() == NYdb::EStatus::SCHEME_ERROR)) {
                 return Retry();
             }
 
@@ -450,6 +450,7 @@ public:
         , ConsumerImportant(settings.ConsumerImportant)
         , NeedCreate(settings.NeedCreate)
         , DescribeOnly(settings.DescribeOnly)
+        , RetryOnSchemeError(settings.RetryOnSchemeError)
         , LogPrefix(CreateActorLogPrefix("StreamCreator", ReplicationId, TargetId))
     {
     }
@@ -503,6 +504,7 @@ private:
     TReceiveFunc ResumeState = nullptr; // the operation to replay once permitted again
     const bool NeedCreate;
     const bool DescribeOnly;
+    const bool RetryOnSchemeError;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
 }; // TStreamCreator
@@ -537,6 +539,10 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : config.GetAvailabilityPeriod().HasDuration() ? GetDuration(config.GetAvailabilityPeriod().GetDuration())
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
+    const auto* base = replication->FindBaseTableTarget(*target);
+    const auto& targetConfig = *target->GetConfig();
+    const bool retryOnSchemeError = (targetConfig.IsFulltextOrJsonIndex() || targetConfig.IsRowIdIndex())
+        && base && base->GetStreamSchemaChanges().value_or(false);
     return CreateStreamCreator({
         .Parent = ctx.SelfID,
         .Proxy = replication->GetYdbProxy(),
@@ -558,6 +564,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         .ConsumerImportant = consumerImportant,
         .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
         .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
+        .RetryOnSchemeError = retryOnSchemeError,
     });
 }
 

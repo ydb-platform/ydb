@@ -55,6 +55,8 @@ struct TDstCreatorSettings {
     bool StrictOwnership = false;
     bool ProbeOnly = false; // report only whether the destination is ours
     std::optional<THashSet<TString>> IndexTargets; // src paths of the table's index targets relative to it; unset skips the check
+    std::optional<THashSet<TString>> DiscoveredIndexes;
+    bool CanDeferIndexCreation = false;
 };
 
 enum class ETopicBootstrap {

@@ -86,7 +86,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             }
             if (ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType) {
                 const auto* result = ev->Get<TEvDataShard::TEvReadResult>();
-                if (result->Record.GetHasVectorScores()) {
+                if (result->Record.VectorScoresSize() != 0) {
                     ++scoredResults;
                     UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), result->GetRowsCount());
                     UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorCosineSimilaritiesSize(),

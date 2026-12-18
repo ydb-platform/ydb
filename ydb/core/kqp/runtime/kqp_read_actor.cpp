@@ -1488,7 +1488,7 @@ public:
         const auto& record = result->Get()->Record;
         const bool returnCosineSimilarity = top.GetReturnCosineSimilarity();
         const bool returnScores = top.GetReturnScores() || returnCosineSimilarity;
-        const bool hasScores = returnScores && record.GetHasVectorScores();
+        const bool hasScores = returnScores && record.VectorScoresSize() != 0;
         const size_t scorePosition = Settings->ColumnsSize();
         const size_t rowColumns = scorePosition + returnScores + returnCosineSimilarity;
         if (hasScores) {

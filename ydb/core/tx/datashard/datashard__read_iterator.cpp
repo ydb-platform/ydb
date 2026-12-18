@@ -158,9 +158,6 @@ struct TReadIteratorVectorTop {
         for (auto it = Rows.end(); it != Rows.begin(); it--) {
             std::pop_heap(Rows.begin(), it);
         }
-        if (ReturnScores) {
-            record.SetHasVectorScores(true);
-        }
         for (auto& item: Rows) {
             if (ReturnScores) {
                 record.AddVectorScores(item.Distance);

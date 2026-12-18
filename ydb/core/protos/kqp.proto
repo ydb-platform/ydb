@@ -980,7 +980,7 @@ message TReadVectorTopK {
     optional uint32 HnswEfSearch = 7 [default = 15];
     // Internal CellVec reads can request a separate canonical ranking score.
     optional bool ReturnScores = 8 [default = false];
-    // The corresponding result cell may be NULL when HasVectorScores is set.
+    // The embedding cell may be NULL when the response contains VectorScores.
     optional bool OmitVectorPayload = 9 [default = false];
     // Request both canonical ranking distances and SQL cosine similarities.
     // Use this in place of ReturnScores so older shards return the embedding.

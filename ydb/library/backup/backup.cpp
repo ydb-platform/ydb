@@ -1,4 +1,5 @@
 #include "backup.h"
+#include "backup_impl.h"
 #include "db_iterator.h"
 #include "util.h"
 
@@ -119,7 +120,7 @@ static TString JoinDatabasePath(const TString& basePath, const TString& path) {
     } else if (path == "/") {
         return basePath;
     } else if (basePath == "/") {
-        return path;
+        return path.StartsWith('/') ? path : basePath + path;
     } else {
         TPathSplitUnix prefixPathSplit(basePath);
         prefixPathSplit.AppendComponent(path);
@@ -1218,7 +1219,12 @@ void RemoveClusterDirectoryRecursive(const TDriver& driver, const TString& path)
     VerifyStatus(status, TStringBuilder() << "Remove temporary directory " << path.Quote() << " failed");
 }
 
-static bool IsExcluded(const TString& path, const TVector<TRegExMatch>& exclusionPatterns) {
+template<ETraverseType Ordering>
+static bool IsExcluded(const TDbIterator<Ordering>& dbIt, const TVector<TRegExMatch>& exclusionPatterns) {
+    if (exclusionPatterns.empty()) {
+        return false;
+    }
+    const TString path = dbIt.GetExclusionPath();
     for (const auto& pattern : exclusionPatterns) {
         if (pattern.Match(path.c_str())) {
             return true;
@@ -1239,7 +1245,7 @@ static void MaybeCreateEmptyFile(const TFsPath& folderPath) {
 bool SkipItem(const TVector<TRegExMatch>& exclusionPatterns, const THashSet<TString>& seenItems,
         TDbIterator<ETraverseType::Postordering>& dbIt
 ) {
-    if (IsExcluded(dbIt.GetFullPath(), exclusionPatterns)) {
+    if (IsExcluded(dbIt, exclusionPatterns)) {
         LOG_D("Skip " << dbIt.GetFullPath().Quote());
         dbIt.Next();
         return true;
@@ -1252,7 +1258,7 @@ bool SkipItem(const TVector<TRegExMatch>& exclusionPatterns, const THashSet<TStr
     return false;
 }
 
-void BackupFolderImpl(TDriver driver, const TString& database, const TString& dbPrefix, const TString& backupPrefix,
+void BackupFolderImpl(TDriver driver, const TString& database, const TString& dbPrefix, const TString& exclusionPrefix, const TString& backupPrefix,
         const TFsPath folderPath, const TVector<TRegExMatch>& exclusionPatterns,
         bool schemaOnly, bool useConsistentCopyTable, bool avoidCopy, bool preservePoolKinds, bool ordered,
         NYql::TIssues& issues
@@ -1277,11 +1283,11 @@ void BackupFolderImpl(TDriver driver, const TString& database, const TString& db
 
     // Validate all tables before starting copies, and back up other scheme objects along the way.
     {
-        TDbIterator<ETraverseType::Preordering> dbIt(driver, dbPrefix);
+        TDbIterator<ETraverseType::Preordering> dbIt(driver, dbPrefix, exclusionPrefix);
         while (dbIt) {
             // Only directly requested topics are already listed. Topics found
             // while traversing directories have directory parents, not tables.
-            if (IsExcluded(dbIt.GetFullPath(), exclusionPatterns)
+            if (IsExcluded(dbIt, exclusionPatterns)
                 || IsPathOmittedFromBackup(driver, dbIt.GetFullPath(), dbIt.GetCurrentNode()->Type, dbIt.IsListed()))
             {
                 LOG_D("Skip " << dbIt.GetFullPath().Quote());
@@ -1345,7 +1351,7 @@ void BackupFolderImpl(TDriver driver, const TString& database, const TString& db
     }
 
     if (schemaOnly) {
-        TDbIterator<ETraverseType::Postordering> dbIt(driver, dbPrefix);
+        TDbIterator<ETraverseType::Postordering> dbIt(driver, dbPrefix, exclusionPrefix);
         while (dbIt) {
             if (SkipItem(exclusionPatterns, seenItems, dbIt)) {
                 continue;
@@ -1398,7 +1404,7 @@ void BackupFolderImpl(TDriver driver, const TString& database, const TString& db
     }
     // Read all tables from temporal folder and delete them
     {
-        TDbIterator<ETraverseType::Postordering> dbIt(driver, dbPrefix);
+        TDbIterator<ETraverseType::Postordering> dbIt(driver, dbPrefix, exclusionPrefix);
         while (dbIt) {
             if (SkipItem(exclusionPatterns, seenItems, dbIt)) {
                 continue;
@@ -1687,6 +1693,7 @@ void BackupDatabaseImpl(TDriver driver, TString dbPath, const TFsPath& folderPat
                 driver,
                 dbPath,
                 dbPath,
+                dbPath,
                 tmpDbFolder,
                 folderPath,
                 /* exclusionPatterns */ {},
@@ -1749,17 +1756,30 @@ void CheckedCreateBackupFolder(const TFsPath& folderPath) {
 void BackupFolder(const TDriver& driver, const TString& database, const TString& relDbPath, TFsPath folderPath,
         const TVector<TRegExMatch>& exclusionPatterns,
         bool schemaOnly, bool useConsistentCopyTable, bool avoidCopy, bool savePartialResult, bool preservePoolKinds, bool ordered) {
+    NPrivate::BackupFolder(driver, database, relDbPath, Nothing(), folderPath, exclusionPatterns,
+        schemaOnly, useConsistentCopyTable, avoidCopy, savePartialResult, preservePoolKinds, ordered);
+}
+
+void NPrivate::BackupFolder(const TDriver& driver, const TString& database, const TString& relDbPath,
+        const TMaybe<TString>& exclusionSource, TFsPath folderPath, const TVector<TRegExMatch>& exclusionPatterns,
+        bool schemaOnly, bool useConsistentCopyTable, bool avoidCopy, bool savePartialResult, bool preservePoolKinds, bool ordered) {
     // Resolve an explicitly specified relative database against the actual
     // cluster root for backup metadata and SQL references.
     const TString canonicalDatabase = database.empty() || database.StartsWith('/')
         ? database
         : JoinDatabasePath(FindClusterRootPath(driver), database);
-    TString dbPrefix = JoinDatabasePath(canonicalDatabase,
+    const TString pathBase = canonicalDatabase == "/" ? TString() : canonicalDatabase;
+    TString dbPrefix = JoinDatabasePath(pathBase,
         !canonicalDatabase.empty() && relDbPath.StartsWith('/') && relDbPath != "/"
             ? RelPathFromAbsolute(canonicalDatabase, relDbPath)
             : relDbPath);
     const TString normalizedPrefix = NConsoleClient::NormalizePath(dbPrefix);
     dbPrefix = normalizedPrefix.empty() && dbPrefix.StartsWith('/') ? "/" : normalizedPrefix;
+    const TString exclusionPrefix = exclusionSource ? *exclusionSource : dbPrefix;
+    if (canonicalDatabase == "/" && relDbPath.StartsWith('/') && !dbPrefix.StartsWith('/') && dbPrefix != ".") {
+        // Keep absolute lookup without changing the historical exclusion spelling.
+        dbPrefix = NConsoleClient::NormalizePath(relDbPath);
+    }
 
     TString temporalBackupPostfix = CreateTemporalBackupName();
     if (!folderPath) {
@@ -1774,12 +1794,12 @@ void BackupFolder(const TDriver& driver, const TString& database, const TString&
     try {
         if (!schemaOnly && !avoidCopy) {
             // Create temporal folder in database's root directory
-            tmpDbFolder = JoinDatabasePath(canonicalDatabase, "~" + temporalBackupPostfix);
+            tmpDbFolder = JoinDatabasePath(pathBase, "~" + temporalBackupPostfix);
             CreateClusterDirectory(driver, tmpDbFolder, true);
         }
 
         NYql::TIssues issues;
-        BackupFolderImpl(driver, canonicalDatabase, dbPrefix, tmpDbFolder, folderPath, exclusionPatterns,
+        BackupFolderImpl(driver, canonicalDatabase, dbPrefix, exclusionPrefix, tmpDbFolder, folderPath, exclusionPatterns,
             schemaOnly, useConsistentCopyTable, avoidCopy, preservePoolKinds, ordered, issues
         );
 

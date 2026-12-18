@@ -1,6 +1,8 @@
 #include <ydb/library/actors/memory_log/memlog.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <new>
+
 #ifdef _linux_
 #include <cerrno>
 #include <sys/mman.h>
@@ -11,6 +13,10 @@ struct TMemoryLogMappingTestAccess {
 #ifdef _win_
     static HANDLE GetMapping(const TArea& area) {
         return area.Mapping;
+    }
+
+    static void* MapViewOrClose(HANDLE mapping, size_t amount) {
+        return TArea::MapViewOrClose(mapping, amount);
     }
 #endif
 };
@@ -42,6 +48,15 @@ Y_UNIT_TEST_SUITE(TMemoryLogMapping) {
         auto error = ::GetLastError();
         UNIT_ASSERT(!result);
         UNIT_ASSERT_VALUES_EQUAL(error, ERROR_INVALID_HANDLE);
+    }
+
+    Y_UNIT_TEST(FailedViewClosesMapping) {
+        // A read-only mapping cannot provide the writable view requested by the log.
+        HANDLE mapping = ::CreateFileMapping(
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, MappingSize, nullptr);
+        UNIT_ASSERT(mapping != nullptr);
+        UNIT_ASSERT_EXCEPTION(TMemoryLogMappingTestAccess::MapViewOrClose(mapping, MappingSize), std::bad_alloc);
+        AssertHandleReleased(mapping);
     }
 #endif
 

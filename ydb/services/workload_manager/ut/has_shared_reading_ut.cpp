@@ -186,6 +186,7 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
         auto prepared = MakePreparedQueryWithSharedReading(true);
         const auto reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
         UNIT_ASSERT_VALUES_EQUAL(reject.Code, Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(reject.Message, R"(You do not have permission to use resource pool "shared_reading_pool".)");
         UNIT_ASSERT_VALUES_EQUAL(reject.Resolver, "ResourcePoolForSharedReading");
     }
 
@@ -213,7 +214,8 @@ Y_UNIT_TEST_SUITE(TQueryClassifierSharedReadingPool) {
         auto prepared = MakePreparedQueryWithSharedReading(true);
         const auto reject = GetPostReject(classifier->PostCompileClassify(prepared, userCtx));
         UNIT_ASSERT_VALUES_EQUAL(reject.Code, Ydb::StatusIds::NOT_FOUND);
-        UNIT_ASSERT_STRING_CONTAINS(reject.Message, SHARED_READING_POOL);
+        UNIT_ASSERT_VALUES_EQUAL(
+            reject.Message, R"(Resource pool "shared_reading_pool" does not exist or you do not have permission to describe it.)");
         UNIT_ASSERT_VALUES_EQUAL(reject.Resolver, "ResourcePoolForSharedReading");
     }
 

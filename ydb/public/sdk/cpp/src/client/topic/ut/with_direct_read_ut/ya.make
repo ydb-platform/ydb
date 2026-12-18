@@ -12,6 +12,8 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    contrib/libs/opentelemetry-cpp
+    ydb/public/sdk/cpp/plugins/metrics/otel
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
 )
 

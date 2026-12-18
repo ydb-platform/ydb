@@ -6803,7 +6803,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         });
         ExecSQL(helper.Server, helper.Sender, R"(
             UPSERT INTO `/Root/table-vector-prefix` (parent, key, emb) VALUES
-                (9223372036854775809ul, 1ul, "\x00\x00\xC8\x42\x00\x00\x00\x00\x01"),
+                (9223372036854775809ul, 2ul, "\x00\x00\xC8\x42\x00\x00\x00\x00\x01"),
                 (9223372036854775810ul, 2ul, "\x00\x00\x00\x40\x00\x00\x00\x00\x01"),
                 (9223372036854775810ul, 3ul, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01"),
                 (9223372036854775811ul, 4ul, "\x00\x00\x48\x43\x00\x00\x00\x00\x01");
@@ -6813,18 +6813,23 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         constexpr ui64 previous = (ui64(1) << 63) + 1;
         constexpr ui64 selected = previous + 1;
         ui64 readId = 0;
-        auto read = [&](bool restricted) {
+        auto read = [&](std::initializer_list<ui64> parents, std::optional<ui64> afterKey = std::nullopt) {
             // Avoid creating a new volatile snapshot on every probe: that
             // advances the follower edge and prevents a repeatable HEAD cache.
             auto request = helper.GetBaseReadRequest("table-vector-prefix", ++readId,
                                                      NKikimrDataEvents::FORMAT_CELLVEC, TRowVersion::Max());
             request->Record.ClearSnapshot();
-            if (restricted) {
-                // Exactly the legacy prefix range produced by VectorSearch:
-                // (previous,+inf) .. (selected,+inf], excluding ALL previous keys.
-                AddRangeQuery<ui64>(*request, {previous}, false, {selected}, true);
-            } else {
+            if (parents.size() == 0) {
                 AddRangeQuery<ui64>(*request, {}, true, {}, true);
+            } else {
+                for (const ui64 parent : parents) {
+                    if (afterKey) {
+                        AddRangeQuery<ui64>(*request, {parent, *afterKey}, false, {parent}, true);
+                    } else {
+                        // The exclusive lower border excludes the entire preceding prefix.
+                        AddRangeQuery<ui64>(*request, {parent - 1}, false, {parent}, true);
+                    }
+                }
             }
             auto* topK = request->Record.MutableVectorTopK();
             topK->SetColumn(2);
@@ -6840,13 +6845,13 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             settings->set_min_rows(1);
             return helper.SendRead("table-vector-prefix", request.release());
         };
-        const auto cold = read(true);
+        const auto cold = read({selected});
         UNIT_ASSERT_VALUES_EQUAL(cold->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(cold->GetRowsCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cold->GetCells(0)[0].template AsValue<ui64>(), selected);
         bool accelerated = false;
         for (ui32 attempt = 0; attempt < 20; ++attempt) {
-            auto result = read(false);
+            auto result = read({});
             UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
             if (result->Record.GetStats().GetRows() == 1) {
                 accelerated = true;
@@ -6855,7 +6860,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             runtime.SimulateSleep(TDuration::MilliSeconds(200));
         }
         UNIT_ASSERT_C(accelerated, "full-range graph did not become ready");
-        auto result = read(true);
+        auto result = read({selected});
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(result->Record.GetFinished());
         CheckResult(helper.Tables.at("table-vector-prefix").UserTable, *result, {
@@ -6865,7 +6870,23 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                     {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64),
                      NScheme::TTypeInfo(NScheme::NTypeIds::Uint64),
                      NScheme::TTypeInfo(NScheme::NTypeIds::String)});
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 1);
+
+        const auto suffixRange = read({selected}, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(suffixRange->Record.GetFinished());
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->GetRowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->GetCells(0)[0].template AsValue<ui64>(), selected);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->GetCells(0)[1].template AsValue<ui64>(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->Record.GetStats().GetRows(), 1);
+
+        const auto multiRange = read({selected, selected + 1});
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(multiRange->Record.GetFinished());
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->GetRowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->GetCells(0)[0].template AsValue<ui64>(), selected + 1);
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->GetCells(0)[1].template AsValue<ui64>(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->Record.GetStats().GetRows(), 2);
     }
 
     void TestHnswDistinctCandidateBudget(ui32 duplicateRows, bool withChanges) {

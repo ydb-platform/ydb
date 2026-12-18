@@ -30,6 +30,14 @@ enum class ECodec : uint32_t {
     CUSTOM = 10000,
 };
 
+inline constexpr uint32_t MinBatchCodecId = 20000;
+inline constexpr uint32_t MaxBatchCodecId = 29999;
+
+inline constexpr bool IsBatchCodec(ECodec codec) {
+    const auto codecId = static_cast<uint32_t>(codec);
+    return codecId >= MinBatchCodecId && codecId <= MaxBatchCodecId;
+}
+
 //! Returns the legacy one-byte ID for RAW, GZIP, LZOP, or ZSTD.
 inline const std::string& GetCodecId(const ECodec codec) {
     static std::unordered_map<ECodec, std::string> idByCodec{

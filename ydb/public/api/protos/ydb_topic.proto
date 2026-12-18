@@ -218,6 +218,9 @@ message StreamWriteMessage {
             // Sample of the partition keys used by the messages of the batch.
             // The simplest way to fill it is to take the key of any single message of the batch.
             repeated string partition_keys_sample = 6;
+
+            // Creation timestamp of the first message in the batch.
+            google.protobuf.Timestamp created_at = 7;
         }
     }
 

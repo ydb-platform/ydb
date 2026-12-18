@@ -36,8 +36,6 @@ constexpr ui64 MAX_WRITE_SPEED_PER_PARTITION = 50 * 1_MB;
 constexpr ui64 MAX_TOPIC_PARTITIONS = 35'000;
 constexpr i32 MAX_READ_RULES_COUNT = 3000;
 constexpr i32 MAX_SUPPORTED_CODECS_COUNT = 100;
-constexpr i32 MIN_BATCH_CODEC_ID = 20000;
-constexpr i32 MAX_BATCH_CODEC_ID = 29999;
 constexpr ui64 DEFAULT_PARTITION_WRITE_SPEED_MESSAGES_PER_SECOND = 1024 * 1024;
 
 // FIFO queues use a lower per-partition message rate because of ordering/dedup work.

@@ -1,6 +1,7 @@
 UNITTEST_FOR(ydb/core/grpc_services/base)
 
 SRCS(
+    audit_log_ut.cpp
     local_grpc_ut.cpp
     path_aliasing_ut.cpp
 )

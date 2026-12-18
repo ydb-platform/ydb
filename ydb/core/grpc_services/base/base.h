@@ -61,6 +61,27 @@ namespace NGRpcService {
 
 using TYdbIssueMessageType = Ydb::Issue::IssueMessage;
 
+class TAuditIssue {
+public:
+    using TMessages = google::protobuf::RepeatedPtrField<TYdbIssueMessageType>;
+
+    void Capture(const TMessages& issues);
+
+    template <typename TResponse>
+    void CaptureResponse(const TResponse& response) {
+        if constexpr (requires { response.operation().issues(); }) {
+            Capture(response.operation().issues());
+        } else if constexpr (requires { response.issues(); }) {
+            Capture(response.issues());
+        }
+    }
+
+    void AddReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode status, NYql::TIssueManager& manager) const;
+
+private:
+    NYql::TIssueCode Code = NYql::DEFAULT_ERROR;
+};
+
 inline void EndGrpcRequestSpanWithStatus(NWilson::TSpan& span, Ydb::StatusIds::StatusCode status) {
     if (!span) {
         return;
@@ -587,6 +608,17 @@ public:
     virtual void SetStreamingNotify(NYdbGrpc::IRequestContextBase::TOnNextReply&& cb) = 0;
     virtual void FinishStream(ui32 status) = 0;
 
+    // Streaming RPCs still have typed issues here. Do not decode the wire payload for audit.
+    template <typename TResponse>
+    void SendStreamResponse(const TResponse& response, EStreamCtrl flag = EStreamCtrl::CONT) {
+        if (response.status() != Ydb::StatusIds::SUCCESS) {
+            CaptureAuditIssues(response.issues());
+        }
+        TString data;
+        Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&data);
+        SendSerializedResult(std::move(data), response.status(), flag);
+    }
+
     virtual void SendSerializedResult(TString&& in, Ydb::StatusIds::StatusCode status, EStreamCtrl flag = EStreamCtrl::CONT) = 0;
     virtual void SendSerializedResult(TRope&& in, Ydb::StatusIds::StatusCode status, EStreamCtrl flag = EStreamCtrl::CONT) {
         SendSerializedResult(in.ExtractUnderlyingContainerOrCopy<TString>(), status, flag);
@@ -597,6 +629,7 @@ public:
     virtual TString GetRpcMethodName() const = 0;
 
 protected:
+    virtual void CaptureAuditIssues(const TAuditIssue::TMessages&) {}
     virtual void FinishRequest() = 0;
 };
 
@@ -1177,8 +1210,12 @@ public:
         return AuditLogParts;
     }
 
-    void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status) {
+    void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status, const TResponse* response = nullptr) {
         if (AuditLogHook) {
+            if (response && status != Ydb::StatusIds::SUCCESS) {
+                AuditIssue.CaptureResponse(*response);
+            }
+            AuditIssue.AddReason(AuditLogParts, status, IssueManager_);
             AuditLogHook(status, GetAuditLogParts());
             // Drop hook to avoid double logging in case when operation implemention
             // invokes both FinishRequest() (indirectly) and FinishStream()
@@ -1196,6 +1233,11 @@ public:
     }
 
     bool Write(TResponse&& message, const grpc::WriteOptions& options = {}) {
+        if constexpr (requires { message.status(); }) {
+            if (AuditLogHook && message.status() != Ydb::StatusIds::SUCCESS) {
+                AuditIssue.CaptureResponse(message);
+            }
+        }
         return Ctx_->Write(std::move(message), options);
     }
 
@@ -1206,13 +1248,13 @@ public:
     }
 
     bool WriteAndFinish(TResponse&& message, Ydb::StatusIds::StatusCode status, const grpc::Status& grpcStatus = grpc::Status::OK) {
-        AuditLogRequestEnd(status);
+        AuditLogRequestEnd(status, &message);
         FinishSpan(status);
         return Ctx_->WriteAndFinish(std::move(message), grpcStatus);
     }
 
     bool WriteAndFinish(TResponse&& message, Ydb::StatusIds::StatusCode status, const grpc::WriteOptions& options, const grpc::Status& grpcStatus = grpc::Status::OK) {
-        AuditLogRequestEnd(status);
+        AuditLogRequestEnd(status, &message);
         FinishSpan(status);
         return Ctx_->WriteAndFinish(std::move(message), options, grpcStatus);
     }
@@ -1235,6 +1277,7 @@ private:
     const TRequestAuxSettings AuxSettings;
 
     TAuditLogParts AuditLogParts;
+    TAuditIssue AuditIssue;
     TAuditLogHook AuditLogHook;
 };
 
@@ -1500,10 +1543,8 @@ public:
 
     void SendSerializedResult(TString&& in, Ydb::StatusIds::StatusCode status, IRequestCtx::EStreamCtrl flag = IRequestCtx::EStreamCtrl::CONT) override {
         auto data = MakeByteBufferFromSerializedResult(std::move(in));
-        if (flag == IRequestCtx::EStreamCtrl::FINISH) {
-            AuditLogRequestEnd(status);
-        }
         if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
+            AuditLogRequestEnd(status);
             FinishSpan(status);
         }
         Ctx_->Reply(&data, status, flag);
@@ -1511,10 +1552,8 @@ public:
 
     void SendSerializedResult(TRope&& in, Ydb::StatusIds::StatusCode status, IRequestCtx::EStreamCtrl flag = IRequestCtx::EStreamCtrl::CONT) override {
         auto data = MakeByteBufferFromSerializedResult(std::move(in));
-        if (flag == IRequestCtx::EStreamCtrl::FINISH) {
-            AuditLogRequestEnd(status);
-        }
         if (flag == IRequestCtx::EStreamCtrl::FINISH || !Ctx_->IsStreamCall()) {
+            AuditLogRequestEnd(status);
             FinishSpan(status);
         }
         Ctx_->Reply(&data, status, flag);
@@ -1645,6 +1684,11 @@ private:
     void Reply(NProtoBuf::Message* resp, ui32 status) override {
         // End Of Request for non streaming requests
         const bool finishRequest = RequestFinished || !Ctx_->IsStreamCall();
+        if (AuditLogHook && status != Ydb::StatusIds::SUCCESS) {
+            if (const auto* response = dynamic_cast<const TResponse*>(resp)) {
+                AuditIssue.CaptureResponse(*response);
+            }
+        }
         if (finishRequest) {
             AuditLogRequestEnd(Ydb::StatusIds::StatusCode(status));
         }
@@ -1668,8 +1712,15 @@ private:
         return Ctx_->Reply(resp, status);
     }
 
+    void CaptureAuditIssues(const TAuditIssue::TMessages& issues) override {
+        if (AuditLogHook) {
+            AuditIssue.Capture(issues);
+        }
+    }
+
     void AuditLogRequestEnd(Ydb::StatusIds::StatusCode status) {
         if (AuditLogHook) {
+            AuditIssue.AddReason(AuditLogParts, status, IssueManager);
             AuditLogHook(status, GetAuditLogParts());
             // Drop hook to avoid double logging in case when operation implemention
             // invokes both FinishRequest() (indirectly) and FinishStream()
@@ -1706,6 +1757,7 @@ private:
     std::function<TFinishWrapper(std::function<void()>&&)> FinishWrapper = &GetStdFinishWrapper;
 
     TAuditLogParts AuditLogParts;
+    TAuditIssue AuditIssue;
     TAuditLogHook AuditLogHook;
     bool RequestFinished = false;
     bool IsTracingDecided_ = false;

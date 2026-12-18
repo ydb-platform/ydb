@@ -454,23 +454,14 @@ private:
 
         // Skip sending empty result in case of success status - simplify client logic
         if (status != Ydb::StatusIds::SUCCESS) {
-            TString out = NullSerializeResponse(message, status);
-            RequestPtr()->SendSerializedResult(std::move(out), status);
+            Ydb::Scripting::ExecuteYqlPartialResponse response;
+            response.set_status(status);
+            response.mutable_issues()->CopyFrom(message);
+            RequestPtr()->SendStreamResponse(response);
         }
 
         RequestPtr()->FinishStream(status);
         this->PassAway();
-    }
-
-    static TString NullSerializeResponse(const google::protobuf::RepeatedPtrField<TYdbIssueMessageType>& message,
-        Ydb::StatusIds::StatusCode status)
-    {
-        TString out;
-        Ydb::Scripting::ExecuteYqlPartialResponse response;
-        response.set_status(status);
-        response.mutable_issues()->CopyFrom(message);
-        Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-        return out;
     }
 
 private:

@@ -1001,9 +1001,7 @@ private:
         issue->set_message(message);
         issue->set_issue_code(issueCode);
 
-        TString serialized;
-        Y_PROTOBUF_SUPPRESS_NODISCARD part.SerializeToString(&serialized);
-        Request->SendSerializedResult(std::move(serialized), status);
+        Request->SendStreamResponse(part);
         Request->FinishStream(status);
         PassAway();
     }

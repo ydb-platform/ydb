@@ -647,4 +647,7 @@ message TTableServiceConfig {
     optional bool EnableFallbackOnRowTables = 157 [default = false, (InvalidateCompileCache) = true];
 
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
+
+    // Let the legacy optimizer execute ANY inside block and scalar hash joins.
+    optional bool EnableHashJoinAny = 165 [default = false, (InvalidateCompileCache) = true];
 };

@@ -149,9 +149,24 @@ TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forc
     TRuntimeNode::TList args;
     args.reserve(columns.size());
     for (TType* column : columns) {
-        args.push_back(Arg(forceOptional && !column->IsOptional() ? NewOptionalType(column) : column));
+        args.push_back(Arg(forceOptional && !column->IsOptional() && !column->IsNull() ? NewOptionalType(column) : column));
     }
     return args;
+}
+
+TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
+    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
+    const bool hasAny = settings.Any != EAnyJoinSettings::None;
+    if (!settings.EqualNullsKeys.empty() || hasAny) {
+        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
+    }
+    if (hasAny) {
+        // Keep the tuple positions used on main. Slots 2 and 3 are reserved for mark joins.
+        settingsNodes.push_back(NewDataLiteral<bool>(false));
+        settingsNodes.push_back(NewEmptyTuple());
+        settingsNodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
+    }
+    return NewTuple(settingsNodes);
 }
 
 void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput,
@@ -206,11 +221,7 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
-    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
-    if (!settings.EqualNullsKeys.empty()) {
-        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
-    }
-    callableBuilder.Add(NewTuple(settingsNodes));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
     AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);
@@ -223,7 +234,7 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
                                                  const TArrayRef<const ui32>& rightRenames, TType* returnType,
                                                  const TJoinFilterLambda& leftFilter,
                                                  const TJoinFilterLambda& rightFilter,
-                                                 const TJoinCommonFilterLambda& commonFilter) {
+                                                 const TJoinCommonFilterLambda& commonFilter, EAnyJoinSettings any) {
 
     ValidateHashJoinKeyColumns(joinKind, leftKeyColumns, rightKeyColumns);
 
@@ -235,6 +246,11 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
+    if (any != EAnyJoinSettings::None) {
+        TBlockHashJoinSettings settings;
+        settings.Any = any;
+        callableBuilder.Add(MakeHashJoinSettings(settings));
+    }
     AddJoinFilters(callableBuilder, leftFlow, rightFlow, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);

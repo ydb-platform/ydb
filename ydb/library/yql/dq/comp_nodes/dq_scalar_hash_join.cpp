@@ -19,6 +19,7 @@ using TDqJoinImplRenames = TDqRenames<ESide>;
 constexpr ui32 BaseInputs = 7;
 
 struct TDqScalarJoinMetadata {
+    TBlockHashJoinSettings Settings;
     TSides<TVector<TType*>> InputTypes;
     TSides<TVector<ui32>> KeyColumns;
     TVector<TType*> ResultItemTypes;
@@ -133,8 +134,15 @@ struct TRenamesScalarOutput : TPackedTupleOutputBase<Join, IScalarLayoutConverte
         , ProbeWidth_(std::ssize(meta->InputTypes.Probe))
     {
         if constexpr (!std::is_same_v<typename TBase::BuildNullIfNeeded, typename TBase::Empty>) {
-            TMKQLVector<NUdf::TUnboxedValue> nulls(BuildWidth_);
-            this->Converters_.Build->Pack(nulls.data(), this->Nulls_);
+            const auto& nullTypes = meta->UserTypes.SelectSide(Join.NullSupplying());
+            for (int i = 0; i < std::ssize(nullTypes); ++i) {
+                auto* type = nullTypes[i];
+                MKQL_ENSURE(type->IsOptional() || type->IsNull(),
+                            Sprintf("expected every type of the null-supplying side to be optional or null when join type is Left, got type #%i: %s",
+                                    i + 1, type->GetKindAsStr().data()));
+            }
+            TMKQLVector<NUdf::TUnboxedValue> nulls(std::ssize(nullTypes));
+            this->Converters_.SelectSide(Join.NullSupplying())->Pack(nulls.data(), this->Nulls_);
         }
     }
 
@@ -226,7 +234,8 @@ private:
                                   Meta_->ColumnPermutation.Probe}},
                     ctx, "ScalarHashJoinPacked",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
-                                                              .Probe = Converters_.Probe->GetTupleLayout()})
+                                                              .Probe = Converters_.Probe->GetTupleLayout()},
+                    AnyJoinSides(meta->Settings))
             , Output_(meta, {.Build = Converters_.Build.get(), .Probe = Converters_.Probe.get()})
             , PairFilter_(std::move(pairFilter))
             , OutputRows_(MakeJoinOutputRowsCounter(ctx))
@@ -329,6 +338,7 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
 
     const auto leftType = callable.GetInput(0).GetStaticType();
     MKQL_ENSURE(leftType->IsFlow(), "Expected WideFlow as a left flow");
+    EnsureNoPgTypes(leftType);
     const auto leftFlowType = AS_TYPE(TFlowType, leftType);
     MKQL_ENSURE(leftFlowType->GetItemType()->IsMulti(), "Expected Multi as a left flow item type");
     const auto leftFlowComponents = GetWideComponents(leftFlowType);
@@ -338,6 +348,7 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
 
     const auto rightType = callable.GetInput(1).GetStaticType();
     MKQL_ENSURE(rightType->IsFlow(), "Expected WideFlow as a right flow");
+    EnsureNoPgTypes(rightType);
     const auto rightFlowType = AS_TYPE(TFlowType, rightType);
     MKQL_ENSURE(rightFlowType->GetItemType()->IsMulti(), "Expected Multi as a right flow item type");
     const auto rightFlowComponents = GetWideComponents(rightFlowType);
@@ -368,13 +379,27 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
     ApplyKeyColumnPermutation(meta.KeyColumns, meta.InputTypes, /* trailingColumns */ 0, meta.Renames,
                               meta.ColumnPermutation);
     meta.UserTypes = ForceOptionalOnNullableSide(meta.InputTypes, joinKind, ESide::Build, ctx.Env);
+    for (ESide side : EachSide) {
+        EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
+    }
+
+    // Older scalar plans have no settings tuple, with or without the five filter inputs.
+    const bool hasSettings = callable.GetInputsCount() == BaseInputs + 1 ||
+                             callable.GetInputsCount() == BaseInputs + 1 + JoinFilterInputs;
+    if (hasSettings) {
+        meta.Settings = ParseHashJoinSettingsTuple(callable.GetInput(BaseInputs));
+        MKQL_ENSURE(!meta.Settings.LeftIsBuild() && meta.Settings.EqualNullsKeys.empty(),
+                    "Unsupported scalar hash join settings");
+    }
+    auto filters = ParseJoinFilters(ctx, callable, BaseInputs + (hasSettings ? 1 : 0));
+    MKQL_ENSURE(meta.Settings.Any == EAnyJoinSettings::None || !filters, "ANY join does not support join filters");
 
     const TSides<IComputationWideFlowNode*> flows{.Build = rightFlow, .Probe = leftFlow};
 
     return DispatchHashJoinByKind<TScalarHashJoinWrapper, IComputationWideFlowNode>(
         joinKind, ESide::Probe, isGrid,
         "unsupported join type in scalar hash join, see gh#26780 for details.", ctx.Mutables, std::move(meta), flows,
-        ParseJoinFilters(ctx, callable, BaseInputs));
+        std::move(filters));
 }
 
 } // namespace NKikimr::NMiniKQL

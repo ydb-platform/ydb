@@ -16,9 +16,14 @@
 #include <ydb/core/protos/sys_view.pb.h>
 #include <ydb/core/tablet_flat/flat_executor_counters.h>
 
+#include <google/protobuf/descriptor.pb.h>
+#include <library/cpp/monlib/consumers/collecting_consumer.h>
+#include <library/cpp/monlib/dynamic_counters/encode.h>
+#include <library/cpp/monlib/encode/spack/spack_v1.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/xrange.h>
+#include <util/stream/str.h>
 
 namespace NKikimr {
 
@@ -260,6 +265,106 @@ Y_UNIT_TEST_SUITE(TTabletCountersPublish) {
         replication.Initialize(&replicationCounters);
         UNIT_ASSERT(!replicationGroup->FindCounter("ReplicationController/TxPrepareAttachDst/RwCompleted"));
         UNIT_ASSERT(replicationGroup->FindCounter("ReplicationController/TxIndexBuild/RwCompleted"));
+    }
+
+    static const NProtoBuf::EnumDescriptor* TestLazyCounters() {
+        static NProtoBuf::DescriptorPool pool(NProtoBuf::DescriptorPool::generated_pool());
+        static const auto* descriptor = [] {
+            NProtoBuf::FileDescriptorProto file;
+            file.set_name("test_lazy_counters.proto");
+            file.add_dependency(TCounterOptions::descriptor()->file()->name());
+            auto* counters = file.add_enum_type();
+            counters->set_name("ETestCounters");
+            auto* counter = counters->add_value();
+            counter->set_name("TEST_BYTES");
+            counter->set_number(0);
+            auto* opts = counter->mutable_options()->MutableExtension(CounterOpts);
+            opts->SetName("TestBytes");
+            opts->SetLazy(true);
+            const auto* built = pool.BuildFile(file);
+            UNIT_ASSERT(built);
+            return built->enum_type(0);
+        }();
+        return descriptor;
+    }
+
+    Y_UNIT_TEST(LazyCounterMetadataSurvivesSliceAndReport) {
+        using TFirst = TAppProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor,
+            NDataShard::ECumulativeCounters_descriptor, NDataShard::EPercentileCounters_descriptor>;
+        using TSecond = TAppProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor,
+            TestLazyCounters, NDataShard::EPercentileCounters_descriptor>;
+        TProtobufTabletCountersPair<TFirst, TSecond> pair;
+        auto& counters = *pair.GetSecondTabletCounters();
+        TTabletCountersBase baseline;
+        counters.RememberCurrentStateAsBaseline(baseline);
+        auto report = counters.MakeDiffForAggr(baseline);
+
+        const THashSet<TString> selected{"TestBytes"};
+        auto group = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        NPrivate::TAggregatedTabletCounters owner(group);
+        owner.Initialize(report.Get(), &selected);
+        const auto rate = group->FindCounter("TestBytes");
+        UNIT_ASSERT(rate && rate->IsIdleLazy());
+        counters.Cumulative()[0].Increment(7);
+        report = counters.MakeDiffForAggr(baseline);
+        owner.Apply(1, report.Get(), TTabletTypes::DataShard, TInstant::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(rate->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 10u);
+
+        NKikimrSysView::TDbCounters sum, max;
+        owner.ToProto(sum, max);
+        group->ResetCounters(true);
+        UNIT_ASSERT(rate->IsIdleLazy());
+        owner.FromProto(sum, max);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 0u);
+        sum.SetCumulative(0, 0);
+        owner.FromProto(sum, max);
+        UNIT_ASSERT(rate->IsIdleLazy());
+    }
+
+    Y_UNIT_TEST(AnnexExportsIdleZeroAndFirstWrite) {
+        using namespace NMonitoring;
+        const TString annex = "DataShard/TxRead/AnnexWrittenBytes";
+        const THashSet<TString> selected{annex};
+        TProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor, NDataShard::ECumulativeCounters_descriptor,
+            NDataShard::EPercentileCounters_descriptor, NDataShard::ETxTypes_descriptor> counters;
+        auto group = MakeIntrusive<TDynamicCounters>();
+        NPrivate::TAggregatedTabletCounters owner(group);
+        owner.Initialize(&counters, &selected);
+
+        auto checkPull = [&](ui64 expected) {
+            TString spack;
+            TStringOutput binary(spack);
+            group->Accept("", "", *CreateEncoder(&binary, EFormat::SPACK));
+            TStringInput input(spack);
+            TCollectingConsumer decoded;
+            DecodeSpackV1(&input, &decoded);
+            const auto rate = FindIf(decoded.Metrics.begin(), decoded.Metrics.end(), [&](const TMetricData& metric) {
+                const auto sensor = metric.Labels.Find("sensor");
+                return sensor && sensor->Value() == annex;
+            });
+            UNIT_ASSERT(rate != decoded.Metrics.end());
+            UNIT_ASSERT_EQUAL(rate->Kind, EMetricType::RATE);
+            UNIT_ASSERT_VALUES_EQUAL(rate->Values->Size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL((*rate->Values)[0].GetValue().AsUint64(), expected);
+
+            TString text;
+            TStringOutput prometheus(text);
+            group->Accept("", "", *CreateEncoder(&prometheus, EFormat::PROMETHEUS));
+            UNIT_ASSERT_STRING_CONTAINS(text, "\nDataShard_TxRead_AnnexWrittenBytes " + ToString(expected) + "\n");
+        };
+        auto report = [&](ui32 seconds, ui64 bytes) {
+            counters.TxCumulative(NDataShard::TXTYPE_READ, COUNTER_TT_ANNEX_WRITTEN_BYTES).Increment(bytes);
+            owner.Apply(1, &counters, TTabletTypes::DataShard, TInstant::Seconds(seconds));
+            counters.Cumulative().ResetCounters();
+        };
+        report(10, 0);
+        checkPull(0);
+        report(20, 4096);
+        checkPull(4096);
+        report(30, 0);
+        checkPull(4096);
     }
 }
 

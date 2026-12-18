@@ -70,6 +70,8 @@ message TCounterOptions {
     repeated TSourceCounter SourceCounters = 5;
 
     optional bool LeaderOnly = 6;
+    // Omit the plain cumulative rate from scrapes until its first positive delta.
+    optional bool Lazy = 7;
 }
 
 message TTxTypeOptions {

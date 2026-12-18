@@ -6,6 +6,12 @@ void TServiceInitializersList::AddServiceInitializer(TIntrusivePtr<IServiceIniti
     ServiceInitializersList.push_back(serviceInitializer);
 }
 
+void TServiceInitializersList::RegisterTablets(TLocalConfig* localConfig, const TAppData* appData) {
+    for (auto& initializer : ServiceInitializersList) {
+        initializer->RegisterTablets(localConfig, appData);
+    }
+}
+
 void TServiceInitializersList::OnActorSystemCreated(NActors::TActorSystem* actorSystem) {
     for (auto& initializer : ServiceInitializersList) {
         initializer->OnActorSystemCreated(actorSystem);

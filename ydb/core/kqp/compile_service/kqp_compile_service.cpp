@@ -633,11 +633,6 @@ private:
         Send(ev->Sender, response.release());
     }
 
-    void UpdatePreCboGraphEnabled() {
-        *Counters->PreCboGraphEnabled = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
-            && TableServiceConfig.GetNewRBORolloutRatio() > 0 && TableServiceConfig.GetEnableNewRboPreCboSnapshot();
-    }
-
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
         auto &event = ev->Get()->Record;
         const bool aliasesChanged = ev->Get()->PathNormalizer.has_value()
@@ -656,11 +651,16 @@ private:
         }
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
-        UpdatePreCboGraphEnabled();
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
+        UpdatePreCboGraphEnabled();
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
+    }
+
+    void UpdatePreCboGraphEnabled() {
+        *Counters->PreCboGraphEnabled = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
+            && TableServiceConfig.GetNewRBORolloutRatio() > 0 && TableServiceConfig.GetEnableNewRboPreCboSnapshot();
     }
 
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev) {

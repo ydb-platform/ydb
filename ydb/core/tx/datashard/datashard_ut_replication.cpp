@@ -6,6 +6,7 @@
 #include "datashard_user_table.h"
 
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tablet_flat/flat_table_observer.h>
@@ -1742,6 +1743,81 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             TChange{.Offset = 1, .WriteTxId = 0, .Key = 1, .Value = 22},
         });
         WaitForContent(server, indexPath, "value = 22, key = 1");
+    }
+
+    Y_UNIT_TEST(ShouldRejectReplicationChangesWhenChangesQueueItemsLimitIsLoweredAtRuntime) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Row)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+
+        NActors::TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedEnqueueRecords(runtime);
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 11},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(blockedEnqueueRecords.size(), 1u);
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->DataShardControls.ChangesQueueItemsLimit);
+
+        // when
+        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 1, .WriteTxId = 0, .Key = 1, .Value = 22},
+        }, TEvResult::STATUS_REJECTED, TEvResult::REASON_OVERLOADED);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 11\n");
+    }
+
+    Y_UNIT_TEST(ShouldApplyReplicationChangesWhenChangesQueueItemsLimitIsRaisedAtRuntime) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root")
+            .SetUseRealThreads(false)
+            .SetChangesQueueItemsLimit(1);
+
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Row)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+
+        NActors::TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blockedEnqueueRecords(runtime);
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 11},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(blockedEnqueueRecords.size(), 1u);
+        TControlBoard::SetValue(2, runtime.GetAppData().Icb->DataShardControls.ChangesQueueItemsLimit);
+
+        // when
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 1, .WriteTxId = 0, .Key = 1, .Value = 22},
+        });
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 22\n");
     }
 
     // The batch must not be applied until the sequence has been advanced past its values: the

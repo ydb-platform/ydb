@@ -437,7 +437,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
     }
 
     Y_UNIT_TEST(SplitterThrowsOnMissingShards) {
-        struct TEmptyBatch : NEvWrite::IShardsSplitter::IEvWriteDataAccessor {
+        struct TEmptyBatch: NEvWrite::IShardsSplitter::IEvWriteDataAccessor {
             using IEvWriteDataAccessor::IEvWriteDataAccessor;
 
             std::shared_ptr<arrow::RecordBatch> GetDeserializedBatch() const override {

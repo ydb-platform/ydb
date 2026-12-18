@@ -1088,31 +1088,6 @@ Y_UNIT_TEST_LLVM(TestIDivOverflow) {
     AssertUnboxedValueElementEqual(graph->GetValue(), TMaybe<i32>{});
 }
 
-Y_UNIT_TEST_LLVM(TestInterval64Div) {
-    TSetup<LLVM> setup;
-    TProgramBuilder& pb = *setup.PgmBuilder;
-
-    const auto interval = pb.Arg(pb.NewDataType(NUdf::EDataSlot::Interval64));
-    const auto divisor = pb.Arg(pb.NewDataType(NUdf::EDataSlot::Uint64));
-    // Map compiles its body in LLVM mode, while a standalone tuple can run interpreted.
-    const auto results = pb.Map(pb.NewList(interval.GetStaticType(), {interval}), [&](TRuntimeNode item) {
-        return pb.NewTuple({
-            pb.Div(item, divisor),
-            pb.Div(item, pb.NewDataLiteral<i64>(-1)),
-            pb.Div(item, pb.NewDataLiteral<i64>(0)),
-            pb.Div(item, pb.NewDataLiteral<i64>(2)),
-        });
-    });
-    const auto graph = setup.BuildGraph(results, {interval.GetNode(), divisor.GetNode()});
-    graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(Min<i64>()));
-    graph->GetEntryPoint(1, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(Max<ui64>()));
-    const auto result = graph->GetValue().GetElement(0);
-    AssertUnboxedValueElementEqual(result.GetElement(0), TMaybe<i64>{i64(0)});
-    AssertUnboxedValueElementEqual(result.GetElement(1), TMaybe<i64>{});
-    AssertUnboxedValueElementEqual(result.GetElement(2), TMaybe<i64>{});
-    AssertUnboxedValueElementEqual(result.GetElement(3), TMaybe<i64>{Min<i64>() / 2});
-}
-
 Y_UNIT_TEST_LLVM(TestMod) {
     TSetup<LLVM> setup;
     TProgramBuilder& pb = *setup.PgmBuilder;

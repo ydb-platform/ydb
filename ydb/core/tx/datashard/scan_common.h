@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/protos/index_builder.pb.h>
+#include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/util/intrusive_heap.h>
@@ -12,6 +13,18 @@
 namespace NKikimr::NDataShard {
 
 using TIndexBuildScanSettings = NKikimrIndexBuilder::TIndexBuildScanSettings;
+
+inline void ApplyDefaultIndexBuildScanSettings(
+    TIndexBuildScanSettings& settings, bool isColumnBuild, const NKikimrConfig::TSchemeShardConfig& config)
+{
+    if (!settings.HasMaxBatchRows()) {
+        settings.SetMaxBatchRows(isColumnBuild ? config.GetBuildColumnsMaxBatchRows() : config.GetBuildIndexMaxBatchRows());
+    }
+    if (!settings.HasMaxBatchBytes()) {
+        settings.SetMaxBatchBytes(isColumnBuild ? config.GetBuildColumnsMaxBatchBytes() : config.GetBuildIndexMaxBatchBytes());
+    }
+}
+
 class TDataShard;
 struct TUserTable;
 

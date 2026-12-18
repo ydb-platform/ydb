@@ -703,6 +703,7 @@ void TDataShard::Handle(TEvDataShard::TEvLocalKMeansRequest::TPtr& ev, const TAc
 void TDataShard::HandleSafe(TEvDataShard::TEvLocalKMeansRequest::TPtr& ev, const TActorContext& ctx)
 {
     auto& request = ev->Get()->Record;
+    ApplyDefaultIndexBuildScanSettings(*request.MutableScanSettings(), false, AppData()->SchemeShardConfig);
     const ui64 id = request.GetId();
     auto rowVersion = request.HasSnapshotStep() || request.HasSnapshotTxId()
         ? TRowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId())

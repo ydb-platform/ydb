@@ -2188,4 +2188,39 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), 2);
         }
     }
+
+    Y_UNIT_TEST(AutoProvision_ColumnBuildUsesSmallerBatchDefaults) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .BuildColumnsMaxBatchRows(7)
+            .BuildColumnsMaxBatchBytes(89)
+            .BuildIndexMaxBatchRows(123)
+            .BuildIndexMaxBatchBytes(456));
+        EnableAutoProvisionFlags(runtime);
+        ui64 txId = 100;
+
+        DoCreateCustomPkTextTable(runtime, env, txId);
+        DoWriteRowsCustomPk(runtime);
+
+        bool sawColumnBuild = false;
+        ui32 maxBatchRows = 0;
+        ui64 maxBatchBytes = 0;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetColumnBuildSettings().columnSize() > 0) {
+                sawColumnBuild = true;
+                maxBatchRows = record.GetScanSettings().GetMaxBatchRows();
+                maxBatchBytes = record.GetScanSettings().GetMaxBatchBytes();
+            }
+        });
+
+        Ydb::Table::TableIndex index = FulltextIndexConfig(/*relevance*/ false);
+        const ui64 buildIndexTx = ++txId;
+        TestBuildIndex(runtime, buildIndexTx, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/texts", index);
+        env.TestWaitNotification(runtime, buildIndexTx);
+
+        UNIT_ASSERT(sawColumnBuild);
+        UNIT_ASSERT_VALUES_EQUAL(maxBatchRows, 7u);
+        UNIT_ASSERT_VALUES_EQUAL(maxBatchBytes, 89u);
+    }
 }

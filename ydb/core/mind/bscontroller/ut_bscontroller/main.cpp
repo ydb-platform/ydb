@@ -347,8 +347,10 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         env.DisableLogging();
         NKikimrBlobStorage::TConfigRequest request;
         request.SetIgnoreGroupReserve(true);
-        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}},
-            env.GetNodes(), request);
+        env.DefineBox(1, "box", {
+            {"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0},
+            {"/dev/ssd", NKikimrBlobStorage::SSD, false, false, 0},
+        }, env.GetNodes(), request);
         env.DefineStoragePool(1, 1, "future filter", 1, NKikimrBlobStorage::ROT, {}, request, "none");
         auto* initialFilter = request.MutableCommand(request.CommandSize() - 1)->MutableDefineStoragePool()->MutablePDiskFilter(0);
         initialFilter->GetReflection()->MutableUnknownFields(initialFilter)->AddLengthDelimited(100, "future metadata");
@@ -415,7 +417,42 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
                 expectedGeneration = FetchBaseConfig(&env).GetGroup(0).GetGroupGeneration();
             }
         }
-        UNIT_ASSERT_VALUES_EQUAL(readPool().GetNumGroups(), 1);
+        auto pool = readPool();
+        UNIT_ASSERT_VALUES_EQUAL(pool.GetNumGroups(), 1);
+
+        // Give the existing VDisk a valid destination while its source still has an unknown constraint.
+        pool.AddPDiskFilter()->AddProperty()->SetType(NKikimrBlobStorage::SSD);
+        request.Clear();
+        request.SetIgnoreGroupReserve(true);
+        *request.AddCommand()->MutableDefineStoragePool() = pool;
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+
+        const auto before = FetchBaseConfig(&env);
+        request.Clear();
+        request.SetIgnoreGroupReserve(true);
+        request.SetIgnoreGroupFailModelChecks(true); // The single mock VDisk never reports ready.
+        auto* reassign = request.AddCommand()->MutableReassignGroupDisk();
+        reassign->SetGroupId(before.GetGroup(0).GetGroupId());
+        reassign->SetGroupGeneration(before.GetGroup(0).GetGroupGeneration());
+        reassign->SetSuppressDonorMode(true); // Exercise the space adjustment on the original PDisk.
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "missing replaced PDiskId#");
+
+        request.SetAllowUnusableDisks(true);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(0).ReassignedItemSize(), 1);
+        const auto& move = response.GetStatus(0).GetReassignedItem(0);
+        UNIT_ASSERT_VALUES_EQUAL(move.GetFromPath(), "/dev/disk");
+        UNIT_ASSERT_VALUES_EQUAL(move.GetToPath(), "/dev/ssd");
+        RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+        const auto after = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetGroup(0).VSlotIdSize(), 1);
+        UNIT_ASSERT(TVSlotId(after.GetGroup(0).GetVSlotId(0)) == TVSlotId(move.GetTo()));
+        UNIT_ASSERT_VALUES_EQUAL(readPool().PDiskFilterSize(), 2);
     }
 
     Y_UNIT_TEST(QueryBaseConfigReportsStaticDonors) {

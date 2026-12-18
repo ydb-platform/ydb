@@ -461,30 +461,21 @@ namespace NKikimr {
                     Mapper.emplace(Geometry, StoragePool.RandomizeGroupMapping, State.Fit.PreferLessOccupiedRack, State.Fit.WithAttentionToReplication);
                     PopulateGroupMapper();
                 }
-                TPDiskSlotTracker& pdiskSlotTracker= Mapper->GetPDiskSlotTracker();
-                TStackVec<TPDiskId, 32> removeQ;
                 if (addExistingDisks) {
-                    for (const auto& realm : group) {
-                        for (const auto& domain : realm) {
-                            for (const TPDiskId id : domain) {
-                                if (id != TPDiskId()) {
-                                    if (auto *info = State.PDisks.Find(id); info && RegisterPDisk(id, *info, false, pdiskSlotTracker, "X")) {
-                                        removeQ.push_back(id);
-                                    }
-                                }
+                    // The proposed layout already omits the disks being replaced. Keep the originals
+                    // registered as unusable through the caller's space accounting.
+                    auto& tracker = Mapper->GetPDiskSlotTracker();
+                    for (const TVSlotInfo *slot : State.Groups.Find(groupId)->VDisksInGroup) {
+                        const auto source = slot->VSlotId.ComprisingPDiskId();
+                        RegisterPDisk(source, *slot->PDisk, false, tracker, "X");
+                        const auto target = group[slot->RingIdx][slot->FailDomainIdx][slot->VDiskIdx];
+                        if (target != TPDiskId() && target != source) {
+                            if (const auto *info = State.PDisks.Find(target)) {
+                                RegisterPDisk(target, *info, false, tracker, "X");
                             }
                         }
                     }
                 }
-                struct TUnregister {
-                    TBlobStorageController::TGroupFitter& Self;
-                    TStackVec<TPDiskId, 32>& RemoveQ;
-                    ~TUnregister() {
-                        for (const TPDiskId pdiskId : RemoveQ) {
-                            Self.UnregisterPDisk(pdiskId);
-                        }
-                    }
-                } unregister{*this, removeQ};
                 return std::invoke(func, Geometry, *Mapper, groupId, group, constraints, replacedDisks, std::move(forbid), requiredSpace);
             }
 
@@ -619,23 +610,12 @@ namespace NKikimr {
 
                 bool populateSlotTracker = State.Fit.PreferLessOccupiedRack || State.Fit.WithAttentionToReplication;
 
-                if (registered && populateSlotTracker) {
+                if (registered && usable && populateSlotTracker) {
                     i32 freeSlots = i32(maxSlots) - numSlots;
                     pdiskSlotTracker.AddFreeSlotsForRack(location.GetRackId(), freeSlots);
                 }
 
                 return registered;
-            }
-
-            void UnregisterPDisk(TPDiskId id) {
-                TGroupMapper::TPDiskRecord rec = Mapper->UnregisterPDisk(id);
-
-                bool populatedSlotTracker = State.Fit.PreferLessOccupiedRack || State.Fit.WithAttentionToReplication;
-
-                if (populatedSlotTracker) {
-                    i32 freeSlots = i32(rec.MaxSlots) - rec.NumSlots;
-                    Mapper->GetPDiskSlotTracker().AddFreeSlotsForRack(rec.Location.GetRackId(), -freeSlots);
-                }
             }
 
             std::map<TVDiskIdShort, TVSlotInfo*> CreateVSlotsForGroup(TGroupInfo *groupInfo,

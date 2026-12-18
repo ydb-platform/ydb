@@ -2856,7 +2856,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         TSharedPageCacheMock sharedCache(config);
         const auto collection = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
         auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
-        sharedCache.Send(sharedCache.Sender1, new NMemory::TEvConsumerRegistered(consumer));
+        sharedCache.Send(sharedCache.Sender1, new NMemory::TEvConsumerRegistered(NMemory::EMemoryConsumerKind::SharedCache, consumer));
         TWaitForFirstEvent<NMemory::TEvConsumerRegistered> registered(sharedCache.Runtime);
         registered.Wait();
 

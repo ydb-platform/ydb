@@ -413,15 +413,22 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     std::shared_ptr<NMetrics::IMetricRegistry> registry,
     NMetrics::TLabels labels)
 {
-    return Adopt(new TReaderMetrics(std::move(exporter), std::move(registry), std::move(labels)));
+    auto metrics = Adopt(new TReaderMetrics(std::move(exporter), std::move(registry), std::move(labels)));
+    if (metrics) {
+        metrics->GetBufferMetrics().MarkDirty(); // schedules a first snapshot of the buffer series, whatever they hold by then
+    }
+    return metrics;
 }
 
 TReaderMetrics::TReaderMetrics(std::shared_ptr<NObs::TMetricExporter> exporter,
     std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : TTopicMetricsSource(std::move(exporter), std::move(registry), std::move(labels),
         NObs::MetricName::kTopicReaderSessionErrors, NObs::MetricDescription::kTopicReaderSessionErrors)
+    , Buffer(std::make_unique<TReaderBufferMetrics>(*this))
 {
 }
+
+TReaderMetrics::~TReaderMetrics() = default;
 
 std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) noexcept {
     try {
@@ -462,6 +469,11 @@ void TReaderMetrics::ResetPartitionAssignments() noexcept {
     for (const auto& [_, topic] : Topics) {
         topic->ClearPartitionAssignments();
     }
+}
+
+void TReaderMetrics::ResetOnAbort() noexcept {
+    ResetPartitionAssignments();
+    Buffer->Clear();
 }
 
 void TReaderMetrics::AddReceivedBytes(std::int64_t bytes) noexcept {

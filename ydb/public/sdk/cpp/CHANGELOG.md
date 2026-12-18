@@ -6,6 +6,8 @@
 
 * Write sessions with a non-empty writer name export `ydb.topic.writer.message.processing.duration` (one sample per message, from admission until its compressed block is ready to send) and `ydb.topic.writer.compression.duration` (one sample per codec call over a block) when the writer's codec is not RAW, in seconds, labeled with `topic`, `writer.name`, `codec` and `outcome`. A codec call that throws is recorded with `outcome=error` and `error.type=compression_error`, for the call and for each message of its block. Messages written with `WriteEncoded` are not measured, and producers do not export these histograms.
 
+* Added two UpDownCounters and one ObservableGauge for named Topic readers: `ydb.topic.reader.local_buffer.messages`, `ydb.topic.reader.credit_balance_bytes` and `ydb.topic.reader.local_buffer.message_age.max`.
+
 * Added `NMetrics::IObservableGaugeRegistry` and `NMetrics::IObservableGauge`. A metric registry that also implements `IObservableGaugeRegistry` gets the Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. `ObservableGauge()` returns null when the registry cannot observe gauges, and the SDK does not ask it again; it throws on a transient failure, which the SDK retries. The OpenTelemetry plugin and the buffered registry implement the interface. The SDK observes points only for topics with active partition assignments; the OpenTelemetry plugin reports one 0 when such a series stops. With cumulative temporality opentelemetry-cpp 1.30.0 keeps exporting a stopped series (as 0) for the lifetime of the meter provider, so reader names or topics that change within a process add series up to the cardinality limit (2000 per gauge by default), beyond which the stopped series fold into one `otel.metric.overflow` point; delta temporality exports only current points.
 
 * Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
@@ -18,7 +20,11 @@
 
 * Added `TListEndpointsResult::GetSelfLocation()` to expose the location of the node that handled discovery.
 
+* Added draft `TRunningState::GetIssues()`: warnings of a running replication, such as degraded schema sync.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
+
+* The C++ SDK now reports `SkipChecksumValidation` in the S3 import response metadata when the server returns the setting as `true`. `SkipChecksumValidation(true)` also skips table checksum validation for S3 and filesystem imports.
 
 ## v3.30.0
 

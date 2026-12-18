@@ -7,6 +7,8 @@
 
 namespace NKikimr::NStorage {
 
+    bool IsOrdinaryMirror3dcGroup(const NKikimrBlobStorage::TGroupInfo& group);
+
     // Bump generation of the bridge proxy group after the groups of its piles got their generations bumped; inline pile
     // is its own pile, so it is not bumped twice. bumpedAsPile tells whether the group was bumped as the pile.
     inline void BumpBridgeProxyGeneration(NKikimrBlobStorage::TGroupInfo *proxyGroup,
@@ -40,7 +42,7 @@ namespace NKikimr::NStorage {
         bool EnablingDistconf = false;
         bool Detached = false;
         bool AdvancesConflictingGeneration = false;
-        bool RecoveryProposition = false;
+        EPropositionMode PropositionMode = EPropositionMode::Normal;
         bool CommitQuorumConfirmed = false;
         bool BridgeFailover = false;
         std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
@@ -115,6 +117,7 @@ namespace NKikimr::NStorage {
         THashMap<TActorId, TVDiskID> ActorToVDisk;
         THashMap<ui32, TVector<std::pair<TActorId, TVDiskID>>> VStatusQueriesAwaitingConnection;
         std::optional<NKikimrBlobStorage::TBaseConfig> BaseConfig;
+        bool WaitingForReassignInputs = false;
         THashSet<TVDiskID> PendingVDiskIds;
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         std::optional<TBlobStorageGroupInfo::TGroupVDisks> SuccessfulVDisks;
@@ -179,12 +182,6 @@ namespace NKikimr::NStorage {
         bool StartWithFullCommitRead = false;
         static constexpr ui64 ConfigValidationTimeoutCookie = 1;
         static constexpr ui64 VStatusTimeoutCookie = 2;
-        static constexpr ui64 DataCenterRetryCookie = 3;
-        static constexpr ui64 DataCenterTimeoutCookie = 4;
-        TMonotonic DataCenterReconciliationDeadline;
-        std::optional<TStorageConfigMeta> DataCenterConfigToConfirm;
-        std::optional<NKikimrBlobStorage::TDataCenterStates> AppliedDataCenterStates;
-        bool DataCenterPreflight = false;
         bool WaitingForConfigValidation = false;
 
         TActorId ControllerPipeId;
@@ -219,7 +216,7 @@ namespace NKikimr::NStorage {
         void ReplaceStorageConfigExecute();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
         void RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason);
-        void FinishConfigChange();
+        void FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed);
         void CollectCommittedConfig();
         void TryEnableDistconf();
         void HandleFailoverQueued() const;
@@ -276,9 +273,10 @@ namespace NKikimr::NStorage {
         // Configuration proposition
 
         void AdvanceGeneration();
-        void StartDataCenterReconciliation(TStorageConfigMeta config);
-        void SendDataCenterSnapshot();
-        void ApplyDataCenterStates(const NKikimrBlobStorage::TDataCenterStates& command);
+        bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
+        void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
+        void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
+            const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;
         void PromoteStaticGroup(const TPromoteStaticGroup& op);
         void QueryConfig(const TQuery::TQueryConfig& request);
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);

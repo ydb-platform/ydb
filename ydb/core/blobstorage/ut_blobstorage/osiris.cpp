@@ -1026,11 +1026,16 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Runtime->FilterFunction = {};
     }
 
-    Y_UNIT_TEST(Mirror3dcRestoresDurabilityBeyondWriteQuorum) {
+    void CheckMirror3dcOsirisWithTwoPlusTwo(bool allowNormalOsiris22) {
+        TFeatureFlags flags;
+        if (allowNormalOsiris22) {
+            flags.SetEnableMirror3DCNormalOsirisLayout111Or22(true);
+        }
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
             .VDiskReplPausedAtStart = true,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
         });
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
@@ -1040,7 +1045,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         TBlobStorageGroupInfo::TOrderNums subgroup;
         info->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
 
-        // 2+2 satisfies W, but D=1+1+1 still requires ingress in the third realm.
+        // Only the 1+1+1 policy requires ingress in the third realm for this 2+2 layout.
         TSubgroupPartLayout initialLayout;
         for (const ui32 disk : {0u, 3u, 1u, 4u}) {
             const TVDiskID vdiskId = info->GetVDiskId(subgroup[disk]);
@@ -1094,8 +1099,16 @@ Y_UNIT_TEST_SUITE(Osiris) {
             env.Sim(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_C(osirisDone, "Lost-data recovery must complete its Osiris pass");
-        UNIT_ASSERT_VALUES_EQUAL(osirisWrites, 1);
+        UNIT_ASSERT_VALUES_EQUAL(osirisWrites, allowNormalOsiris22 ? 0u : 1u);
         env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(Mirror3dcRestoresDurabilityBeyondWriteQuorum) {
+        CheckMirror3dcOsirisWithTwoPlusTwo(false);
+    }
+
+    Y_UNIT_TEST(Mirror3dcAcceptsTwoPlusTwoInNormal) {
+        CheckMirror3dcOsirisWithTwoPlusTwo(true);
     }
 
     Y_UNIT_TEST(mirror3dc) { DoTest(TBlobStorageGroupType::ErasureMirror3dc); }

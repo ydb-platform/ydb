@@ -27,6 +27,8 @@ class TGRpcConnectionsImpl;
 
 namespace NTopic {
 
+class TReaderBufferMetrics;
+
 // Topic reader metrics of the SDK metrics contract.
 //
 // The state is shared by everything that can still record: the session and, through TTopic,
@@ -149,6 +151,15 @@ public:
         TCounter CommitQueued{*this};
         TCounter CommitAcknowledged{*this};
 
+        // Delivery points reach the reader's buffer through a partition stream's topic.
+        TReaderBufferMetrics& GetBufferMetrics() const noexcept {
+            return static_cast<TReaderMetrics&>(Owner).GetBufferMetrics();
+        }
+
+        // Reader threads, under the session lock: the data of `info`, a TDataDecompressionInfo<false>, is received.
+        template <class TInfo>
+        void Receive(const TInfo& info, std::chrono::steady_clock::time_point receivedAt) noexcept;
+
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
         // `replacedId` names the stream this one replaces when the server starts a partition session it
         // has not stopped; that removal and this start are one step for the gauges.
@@ -220,9 +231,6 @@ public:
     std::shared_ptr<TTopic> StartPartitionAssignment(const std::string& path, std::uint64_t incarnationId,
         std::int64_t committedOffset, std::optional<std::uint64_t> replacedId) noexcept;
 
-    // Reader threads, under the session lock.
-    void ResetPartitionAssignments() noexcept;
-
     // Session lock. Direct Read: the control session hands over the time the subsession stamped.
     void SetDirectReceivedAt(std::chrono::steady_clock::time_point receivedAt) noexcept {
         DirectReceivedAt = receivedAt;
@@ -233,6 +241,15 @@ public:
     std::chrono::steady_clock::time_point ResponseReceivedAt() noexcept {
         const auto direct = std::exchange(DirectReceivedAt, {});
         return direct == std::chrono::steady_clock::time_point{} ? std::chrono::steady_clock::now() : direct;
+    }
+
+    // Reader threads, under the session lock.
+    void ResetPartitionAssignments() noexcept;
+    // Reader threads, under the session lock, when the session aborts: nothing stays assigned or buffered.
+    void ResetOnAbort() noexcept;
+
+    TReaderBufferMetrics& GetBufferMetrics() noexcept {
+        return *Buffer;
     }
 
     // Reader threads, any lock.
@@ -256,6 +273,7 @@ private:
 
     TReaderMetrics(std::shared_ptr<NObservability::TMetricExporter> exporter,
         std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
+    ~TReaderMetrics() override; // out of line: Buffer's type is completed after this class
 
     std::mutex TopicsLock; // GetTopic and ResetPartitionAssignments only
     std::unordered_map<std::string, std::unique_ptr<TTopic>> Topics;
@@ -263,9 +281,13 @@ private:
     std::chrono::steady_clock::time_point DirectReceivedAt; // session lock
 
     TReceivedBytes ReceivedBytes{*this}; // enlists itself: the base is constructed first
+    const std::unique_ptr<TReaderBufferMetrics> Buffer; // last: its constructor enlists it
 };
 
 using TReaderDecompressionMetrics = TReaderMetrics::TDurations;
 
 } // namespace NTopic
 } // namespace NYdb
+
+// Completes TReaderBufferMetrics for the session's hooks; it needs the complete TReaderMetrics::TNode.
+#include "reader_buffer_metrics.h"

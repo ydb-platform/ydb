@@ -205,6 +205,55 @@ void TestDistributionScenario(TKeyTypes types, ui64 samples, bool largeValues) {
 }
 
 Y_UNIT_TEST_SUITE(TDqRhHashTest) {
+    Y_UNIT_TEST(ThrowingKeyCreation) {
+        const auto equal = [](ui64 a, ui64 b) { return a == b; };
+        TDqRobinHoodHashSet<ui64, decltype(equal), std::allocator<char>> map(equal, 128);
+        for (ui64 key = 0; key < 60; ++key) {
+            const ui32 hash = key * 2654435761U;
+            bool isNew = false;
+            UNIT_ASSERT_EXCEPTION(map.InsertWithEqual(key, hash, isNew, equal, [](ui64) -> ui64 {
+                ythrow yexception() << "key allocation failed";
+            }), yexception);
+            UNIT_ASSERT(!isNew);
+            UNIT_ASSERT_VALUES_EQUAL(map.GetSize(), key);
+            for (ui64 old = 0; old < key; ++old) {
+                map.InsertWithEqual(old, ui32(old * 2654435761U), isNew, equal, [](ui64) -> ui64 {
+                    UNIT_FAIL("Existing key must not be copied");
+                    return 0;
+                });
+                UNIT_ASSERT(!isNew);
+            }
+            map.InsertWithEqual(key, hash, isNew, equal, [](ui64 value) { return value; });
+            UNIT_ASSERT(isNew);
+        }
+    }
+
+    Y_UNIT_TEST(ThrowingKeyCreationDuringDisplacement) {
+        const auto equal = [](ui64 a, ui64 b) { return a == b; };
+        TDqRobinHoodHashSet<ui64, decltype(equal), std::allocator<char>> map(equal, 4);
+        constexpr ui32 secondBucket = 1U << 30;
+        bool isNew = false;
+        map.Insert(1, 0, isNew);
+        auto* occupied = map.Insert(2, secondBucket, isNew);
+
+        UNIT_ASSERT_EXCEPTION(map.InsertWithEqual(3, 0, isNew, equal, [](ui64) -> ui64 {
+            ythrow yexception() << "key allocation failed";
+        }), yexception);
+        UNIT_ASSERT(!isNew);
+        UNIT_ASSERT_VALUES_EQUAL(map.GetSize(), 2);
+        map.Insert(1, 0, isNew);
+        UNIT_ASSERT(!isNew);
+        map.Insert(2, secondBucket, isNew);
+        UNIT_ASSERT(!isNew);
+
+        auto* inserted = map.Insert(3, 0, isNew);
+        UNIT_ASSERT(isNew);
+        UNIT_ASSERT(inserted == occupied);
+        UNIT_ASSERT_VALUES_EQUAL(map.GetSize(), 3);
+        map.Insert(2, secondBucket, isNew);
+        UNIT_ASSERT(!isNew);
+    }
+
     Y_UNIT_TEST_TWIN(TestDistribution, LargeValues) {
         // The test should run the initialization/verification loop for every single-value case
         // (nullable and non-nullable types - 9 types each currently excluding bool which has too few values to compute any distributions)

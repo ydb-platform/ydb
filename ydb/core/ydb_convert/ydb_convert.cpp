@@ -1386,8 +1386,11 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
                 return false;
             }
         }
-        const auto valueInPool = valueDataPool.AppendString(TStringBuf(binary));
-        c = TCell(valueInPool.data(), valueInPool.size());
+        TStringBuf value(binary);
+        if (!TCell::CanInline(value.size())) {
+            value = valueDataPool.AppendString(value);
+        }
+        c = TCell(value.data(), value.size());
         break;
     }
     default:

@@ -1308,8 +1308,8 @@ Y_UNIT_TEST_SUITE(CellsFromTupleTest) {
     }
 
     Y_UNIT_TEST(CellFromProtoValPgBinaryLifetime) {
-        const TString expected(80, 'x');
-        auto check = [&](const NPg::ITypeDesc* pgType, i32 typmod) {
+        auto check = [](const NPg::ITypeDesc* pgType, i32 typmod, size_t size) {
+            const TString expected(size, 'x');
             TMemoryPool valueDataPool(256);
             TCell cell;
             {
@@ -1321,16 +1321,22 @@ Y_UNIT_TEST_SUITE(CellsFromTupleTest) {
                 TString err;
                 const NScheme::TTypeInfo typeInfo(pgType);
                 UNIT_ASSERT_C(CellFromProtoVal(typeInfo, typmod, &protoValue, false, cell, err, valueDataPool), err);
-                UNIT_ASSERT(valueDataPool.MemoryAllocated() >= parsed.Str.size());
+                if (TCell::CanInline(size)) {
+                    UNIT_ASSERT_VALUES_EQUAL(valueDataPool.MemoryAllocated(), 0);
+                } else {
+                    UNIT_ASSERT(valueDataPool.MemoryAllocated() >= parsed.Str.size());
+                }
             }
             UNIT_ASSERT_VALUES_EQUAL(expected, cell.AsBuf());
         };
 
-        check(NPg::TypeDescFromPgTypeName("pgtext"), -1);
+        const auto* text = NPg::TypeDescFromPgTypeName("pgtext");
+        check(text, -1, TCell::MaxInlineSize());
+        check(text, -1, TCell::MaxInlineSize() + 1);
         const auto* varchar = NPg::TypeDescFromPgTypeName("pgvarchar");
         const auto limit = NPg::BinaryTypeModFromTextTypeMod("100", varchar);
         UNIT_ASSERT(!limit.Error && limit.Typmod != -1);
-        check(varchar, limit.Typmod);
+        check(varchar, limit.Typmod, 80);
     }
 
     Y_UNIT_TEST(CellsFromTupleSuccess) {

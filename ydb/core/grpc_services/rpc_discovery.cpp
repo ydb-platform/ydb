@@ -15,6 +15,8 @@
 
 #include <util/random/shuffle.h>
 
+#include <algorithm>
+
 namespace NKikimr::NGRpcService {
 
 using namespace NActors;
@@ -25,6 +27,7 @@ class TListEndpointsRPC : public TActorBootstrapped<TListEndpointsRPC> {
     THolder<TEvListEndpointsRequest> Request;
     const TActorId CacheId;
     TActorId Discoverer;
+    TString HostnamePrefix;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvInterconnect::TEvNodeInfo> NameserviceResponse;
@@ -47,7 +50,22 @@ public:
         // request endpoints
         const auto& request = *Request->GetProtoRequest();
         const bool longPolling = IsDiscoveryLongPollingEnabled();
-        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
+        if (AppData()->FeatureFlags.GetEnableBalancerNodeSplit()) {
+            const auto& config = AppData()->PQConfig;
+            const TString authority = Request->GetAuthority();
+            const auto matchesAuthority = [&authority](const auto& balancers) {
+                return std::any_of(balancers.begin(), balancers.end(), [&authority](const auto& balancer) {
+                    return balancer == authority;
+                });
+            };
+            if (matchesAuthority(config.GetTemporaryBalancers())) {
+                HostnamePrefix = "tmp-";
+            } else if (!matchesAuthority(config.GetGoodBalancers())) {
+                HostnamePrefix = "bad-";
+            }
+        }
+        // Request-specific hostnames need raw entries and cannot use the shared snapshot hash.
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty() && HostnamePrefix.empty();
         NDiscovery::TDiscoveryPoll poll;
         if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
             poll = {request.snapshot_hash(), Request->SslServer()};
@@ -157,6 +175,15 @@ public:
             cachedMessage = LookupResponse->CachedMessage;
             cachedMessageSsl = LookupResponse->CachedMessageSsl;
         } else {
+            if (!HostnamePrefix.empty()) {
+                for (auto& [actorId, info] : LookupResponse->InfoEntries) {
+                    NKikimrStateStorage::TEndpointBoardEntry entry;
+                    if (entry.ParseFromString(info.Payload)) {
+                        entry.SetAddress(TStringBuilder() << HostnamePrefix << entry.GetAddress());
+                        info.Payload = entry.SerializeAsString();
+                    }
+                }
+            }
             NDiscovery::TCachedMessageData cachedMessageData(
                 LookupResponse->InfoEntries,
                 NameserviceResponse, LookupResponse->BridgeInfo,

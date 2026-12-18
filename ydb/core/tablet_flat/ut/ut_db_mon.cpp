@@ -576,6 +576,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         AssertRenderedWindow(env.Follow(earlier, "Next"), 50, 100);
         auto empty = env.Follow(env.Request("Key=0"), "Prev");
         UNIT_ASSERT_STRING_CONTAINS(empty, "No earlier rows.");
+        UNIT_ASSERT_STRING_CONTAINS(empty, "id='db-exhausted' role='status'");
         AssertRenderedWindow(env.Follow(empty, "First"), 0, 100);
         AssertRenderedWindow(env.Follow(env.Request("Key=7000"), "Prev"), 5900, 100);
         const auto exact = env.Request("Key=5000&Lookup=Exact&MaxRows=1");
@@ -691,6 +692,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         UNIT_ASSERT_STRING_CONTAINS(control, "id='key1' value='\\u0085'");
         UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "\\xED\\xA0\\x80"}, {"KeyPart", ""}}, 106), "Invalid or unsupported key value.");
         UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "é"}, {"KeyPart", ""}, {"Lookup", "Exact"}}, 106), "Invalid or unsupported key value.");
+        UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "alpha"}}, 107), "<td>alpha</td><td><i>&lt;null&gt;</i></td>");
         UNIT_ASSERT_STRING_CONTAINS(post({{"KeyPart", "alpha"}, {"KeyPart", "\\N"}, {"Lookup", "Exact"}}, 107), "<td>alpha</td><td><i>&lt;null&gt;</i></td>");
         const auto emptySuffix = post({{"KeyPart", "alpha"}, {"KeyPart", ""}, {"Lookup", "Exact"}}, 107);
         UNIT_ASSERT_STRING_CONTAINS(emptySuffix, "<td>alpha</td><td></td>");

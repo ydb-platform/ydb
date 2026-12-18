@@ -210,7 +210,7 @@ void RenderControls(IOutputStream& out, const TTableInfo& table, const TCgiParam
     }
     out << "</select><p class='help-block'>Find one row requires an exact key match. "
            "Browse starts at the entered key or the next higher key. "
-           "Use <code>\\N</code> for NULL. Blank trailing fields after the first mean NULL. Use <code>\\E</code> for an empty string suffix.</p></form>";
+           "Use <code>\\N</code> for NULL. When browsing, blank trailing fields after the first mean NULL. Use <code>\\E</code> for an empty string suffix.</p></form>";
 }
 
 constexpr TStringBuf PageScript = R"js(
@@ -274,9 +274,12 @@ constexpr TStringBuf PageScript = R"js(
         event.preventDefault();
         const params = new URLSearchParams(form.dataset.query);
         const parts = new FormData(form).getAll('KeyPart');
-        for (let i = parts.length - 1; i > 0 && !parts[i]; --i) parts[i] = '\\N';
+        if (event.submitter?.value === 'browse') {
+            while (parts.length > 1 && !parts[parts.length - 1]) parts.pop();
+        } else {
+            params.set('Lookup', 'Exact');
+        }
         parts.forEach((value, i) => params.append('KeyPart', i && value === '\\E' ? '' : value));
-        if (event.submitter?.value !== 'browse') params.set('Lookup', 'Exact');
         params.set('MaxRows', size.value);
         navigate(params);
     };

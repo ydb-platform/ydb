@@ -21,7 +21,9 @@ SRCS(
     ydb_debug.cpp
     ydb_diagnostics.cpp
     ydb_diagnostics.h
+    ydb_default_codecs.cpp
     ydb_dynamic_config.cpp
+    ydb_embedded.cpp
     ydb_latency.cpp
     ydb_node_config.cpp
     ydb_ping.cpp
@@ -80,6 +82,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/debug
     ydb/public/sdk/cpp/src/client/draft
     ydb/public/sdk/cpp/src/client/export
+    ydb/public/sdk/cpp/src/client/iam
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/monitoring
     ydb/public/sdk/cpp/src/client/operation

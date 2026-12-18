@@ -131,7 +131,7 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
+    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
     // std::nullopt means there was no explicit decision.
     // Empty vector means shuffle is eliminated.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
@@ -1145,6 +1145,9 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 
@@ -1332,6 +1335,8 @@ private:
 enum class ELookupStrategy : ui32 {
     LookupRows,
     LookupJoinRows,
+    // Bind the list of distinct keys from an earlier transaction before looking up rows.
+    LookupRowsWithMaterializedKeys,
 };
 
 class TOpTableLookup: public IUnaryOperator {

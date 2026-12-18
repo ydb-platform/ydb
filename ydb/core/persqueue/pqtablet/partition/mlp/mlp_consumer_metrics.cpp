@@ -9,6 +9,16 @@
 
 namespace NKikimr::NPQ::NMLP {
 
+static ui64 SaturatedDiff(ui64 a, ui64 b) {
+    return a >= b ? a - b : 0;
+}
+
+static ui64 GetMessageCountInQueue(const TMetrics& metrics, const TStorage& storage, ui64 partitionEndOffset) {
+    ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
+    ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
+    return uncommited + unreaded;
+}
+
 void TConsumerActor::UpdateMetrics() {
     auto& metrics = Storage->GetMetrics();
 
@@ -25,6 +35,7 @@ void TConsumerActor::UpdateMetrics() {
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_SCHEDULED_TO_DLQ_COUNT, metrics.DLQMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_COMMITTED_COUNT, metrics.TotalCommittedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_PURGED_COUNT, metrics.TotalPurgedMessageCount);
+    values->Set(EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT, GetMessageCountInQueue(metrics, *Storage, PartitionEndOffset));
 
     for (size_t i = 0; i < metrics.MessageLocks.GetRangeCount(); ++i) {
         counters.AddMessageLocksValues(metrics.MessageLocks.GetRangeValue(i));

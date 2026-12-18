@@ -7,6 +7,12 @@
 
 #include <thread>
 
+#if defined(_unix_)
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace NActors;
 
 namespace {
@@ -28,6 +34,34 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TLogBackendContractTest) {
+#if defined(_unix_)
+    Y_UNIT_TEST(StderrBackendPropagatesPermanentWriteFailure) {
+        TAutoPtr<TLogBackend> backend = CreateStderrBackend();
+        // Isolate stderr from the test runner and bound the old busy loop.
+        pid_t child = fork();
+        UNIT_ASSERT(child >= 0);
+        if (child == 0) {
+            alarm(5);
+            close(STDERR_FILENO);
+            try {
+                backend->WriteData(TLogRecord(TLOG_INFO, "message", 7));
+            } catch (const TSystemError& error) {
+                _exit(error.Status() == EBADF ? 0 : 1);
+            }
+            _exit(2);
+        }
+
+        int status = 0;
+        pid_t result;
+        do {
+            result = waitpid(child, &status, 0);
+        } while (result == -1 && errno == EINTR);
+        UNIT_ASSERT_VALUES_EQUAL(result, child);
+        UNIT_ASSERT_C(WIFEXITED(status), "stderr writer did not exit normally, status: " << status);
+        UNIT_ASSERT_VALUES_EQUAL(WEXITSTATUS(status), 0);
+    }
+#endif
+
     Y_UNIT_TEST(FileBackendAppendsExactlyOneNewlineAndPreservesRecordLength) {
         TTempDir temp;
         const TString path = temp.Path().Child("actor.log").GetPath();

@@ -35,7 +35,7 @@ namespace NKikimr::NStorage {
         const bool accept = proposed && !commit;
         if (!SelfManagementEnabled || !LocalCommittedStorageConfig || !UsesConfigBallot(*LocalCommittedStorageConfig)
                 || (accept && proposed->GetPrevConfig().GetGeneration() <= LocalCommittedStorageConfig->GetGeneration()
-                    && TStorageConfigMeta(proposed->GetPrevConfig()) != TStorageConfigMeta(*LocalCommittedStorageConfig))) {
+                    && !MatchesConfigOrParent(*proposed, *LocalCommittedStorageConfig))) {
             return;
         }
 
@@ -102,11 +102,10 @@ namespace NKikimr::NStorage {
             if (ok) {
                 const auto& record = *result.Record;
                 const TStorageConfigMeta value(proposal.GetConfig());
-                const bool matches = proposal.GetCommit()
-                    ? (TStorageConfigMeta(record.GetCommittedStorageConfig()) == value ||
-                        (TStorageConfigMeta(record.GetProposedStorageConfig()) == value && record.GetCommitPendingFingerprint() == value.GetFingerprint()))
-                    : (ConfigBallotOrder(record.GetAcceptedBallot()) == ConfigBallotOrder(ballot) &&
-                        TStorageConfigMeta(record.GetProposedStorageConfig()) == value);
+                const bool matches = TStorageConfigMeta(record.GetCommittedStorageConfig()) == value ||
+                    (TStorageConfigMeta(record.GetProposedStorageConfig()) == value && (proposal.GetCommit()
+                        ? record.GetCommitPendingFingerprint() == value.GetFingerprint()
+                        : ConfigBallotOrder(record.GetAcceptedBallot()) == ConfigBallotOrder(ballot)));
                 if (matches) {
                     SetDiskPathAndGuid(GetLocalProposeStatus(task)->AddSuccessfulDrives(), result.VotePath, result.Guid);
                 }

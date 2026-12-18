@@ -78,6 +78,8 @@ namespace NTable {
 
     enum EHint : ui64 {
         NoByKey = 0x1,
+        FirstSliceOnly = 0x2, // Limit speculative precharge to one slice per level.
+        ExclusiveStart = 0x4, // Skip slices ending at the starting key in scan order.
     };
 
     struct TLargeObj {

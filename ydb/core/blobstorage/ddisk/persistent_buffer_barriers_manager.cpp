@@ -190,8 +190,12 @@ namespace NKikimr::NDDisk {
             const TPersistentBufferSectorInfo barrierSector{.ChunkIdx = b.ChunkIdx, .SectorIdx = b.SectorIdx};
             allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&barrierSector, 1));
             ui32 endPosition = TPersistentBufferBarriers::MaxBarriersPerHeader;
-            while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
-                --endPosition;
+            // Only the last header's free tail is reachable through FreeBarrierPosition.
+            // An index with no recovered header contributes no reusable slots.
+            if (pos + 1 == PersistentBufferBarriers.size() || !b.Header.Header.RecordLsn) {
+                while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
+                    --endPosition;
+                }
             }
             for (FreeBarrierPosition = 0; FreeBarrierPosition < endPosition; FreeBarrierPosition++) {
                 auto& barrier = b.Header.Barriers[FreeBarrierPosition];

@@ -19,16 +19,25 @@ def add_options(p):
 
 
 def create_request(args, storage_pools):
-    if args.retain_pile and not args.ordinary:
-        raise Exception('--retain-pile requires --ordinary')
+    if args.retain_pile is not None:
+        if not args.ordinary:
+            raise ValueError('--retain-pile requires --ordinary')
+        if not args.retain_pile:
+            raise ValueError('--retain-pile must not be empty')
     request = common.create_bsc_request(args)
+    seen_pools = set()
     for sp in storage_pools:
+        pool_id = (sp.BoxId, sp.StoragePoolId)
+        if pool_id in seen_pools:
+            continue
+        seen_pools.add(pool_id)
+
         cmd = request.Command.add().ChangeStoragePoolBridgeMode
         cmd.BoxId = sp.BoxId
         cmd.StoragePoolId = sp.StoragePoolId
         cmd.BridgeMode = args.bridged
         cmd.ItemConfigGeneration = sp.ItemConfigGeneration
-        if args.retain_pile:
+        if args.retain_pile is not None:
             cmd.RetainPileName = args.retain_pile
     return request
 
@@ -59,5 +68,5 @@ def do(args):
         if not is_successful_response(response):
             sys.exit(1)
     except Exception as e:
-        common.print_status(args, success=False, error_reason=e)
+        common.print_status(args, success=False, error_reason=str(e))
         sys.exit(1)

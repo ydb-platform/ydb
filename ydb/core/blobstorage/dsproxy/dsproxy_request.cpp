@@ -4,6 +4,14 @@
 
 namespace NKikimr {
 
+    static TMirror3dcPutOptions GetMirror3dcPutOptions() {
+        const auto& flags = NKikimr::AppData(TActivationContext::AsActorContext())->FeatureFlags;
+        return {
+            .EnableRequestMod3x3ForMinLatency = flags.GetEnable3x3RequestsForMirror3DCMinLatencyPut(),
+            .Enable3Plus3ForMinLatency = flags.GetEnable3Plus3RequestsForMirror3DCMinLatencyPut(),
+        };
+    }
+
     void TBlobStorageGroupProxy::PushRequest(IActor *actor, TInstant deadline) {
         const TActorId actorId = Register(actor);
         if (deadline != TInstant::Max()) {
@@ -303,9 +311,6 @@ namespace NKikimr {
         } else {
             TMaybe<TGroupStat::EKind> kind = PutHandleClassToGroupStatKind(ev->Get()->HandleClass);
 
-            TAppData *app = NKikimr::AppData(TActivationContext::AsActorContext());
-            bool enableRequestMod3x3ForMinLatency = app->FeatureFlags.GetEnable3x3RequestsForMirror3DCMinLatencyPut();
-            // TODO(alexvru): MinLatency support
             PushRequest(CreateBlobStorageGroupPutRequest(
                 TBlobStorageGroupPutParameters{
                     .Common = {
@@ -328,7 +333,7 @@ namespace NKikimr {
                     },
                     .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                     .Stats = PerDiskStats,
-                    .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                    .Mirror3dcPutOptions = GetMirror3dcPutOptions(),
                     .AccelerationParams = GetAccelerationParams(),
                     .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                     .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -647,10 +652,8 @@ namespace NKikimr {
 
         if (Info) {
             if (CurrentStateFunc() == &TThis::StateWork) {
-                TAppData *app = NKikimr::AppData(TActivationContext::AsActorContext());
-                bool enableRequestMod3x3ForMinLatency = app->FeatureFlags.GetEnable3x3RequestsForMirror3DCMinLatencyPut();
+                const auto mirror3dcPutOptions = GetMirror3dcPutOptions();
                 TInstant now = TActivationContext::Now();
-                // TODO(alexvru): MinLatency support
                 auto process = [&](std::optional<ui32> forceGroupGeneration, TBatchedPutQueue& batch) {
                     if (batch.Queue.size() == 1) {
                         auto& ev = batch.Queue.front();
@@ -676,7 +679,7 @@ namespace NKikimr {
                                 },
                                 .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                                 .Stats = PerDiskStats,
-                                .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                                .Mirror3dcPutOptions = mirror3dcPutOptions,
                                 .AccelerationParams = GetAccelerationParams(),
                                 .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                                 .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -704,7 +707,7 @@ namespace NKikimr {
                                 .Stats = PerDiskStats,
                                 .HandleClass = handleClass,
                                 .Tactic = tactic,
-                                .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                                .Mirror3dcPutOptions = mirror3dcPutOptions,
                                 .AccelerationParams = GetAccelerationParams(),
                                 .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                                 .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -869,8 +872,13 @@ namespace NKikimr {
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
-                setRaceToError = true;
-                return false;
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {

@@ -10,8 +10,7 @@
 namespace NKikimr::NKqp {
 namespace {
 
-TEvKqpNode::TEvStartKqpTasksRequest MakeRequest(ui32 taskCount, ui32 payloadSize) {
-    TEvKqpNode::TEvStartKqpTasksRequest request;
+void FillRequest(TEvKqpNode::TEvStartKqpTasksRequest& request, ui32 taskCount, ui32 payloadSize) {
     request.Record.SetTxId(1);
     request.Record.SetDatabase("/Root");
     for (ui32 i = 0; i < taskCount; ++i) {
@@ -19,7 +18,6 @@ TEvKqpNode::TEvStartKqpTasksRequest MakeRequest(ui32 taskCount, ui32 payloadSize
         task->SetId(10 + i);
         (*task->MutableTaskParams())["payload"] = TString(payloadSize, 'x');
     }
-    return request;
 }
 
 ui32 FreshSerializedSize(const NKikimrKqp::TEvStartKqpTasksRequest& record) {
@@ -33,7 +31,8 @@ ui32 FreshSerializedSize(const NKikimrKqp::TEvStartKqpTasksRequest& record) {
 Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
 
     Y_UNIT_TEST(OnePassMatchesWireSizeAndIsReused) {
-        auto request = MakeRequest(3, 4096);
+        TEvKqpNode::TEvStartKqpTasksRequest request;
+        FillRequest(request, 3, 4096);
         const ui32 measured = request.CalculateSerializedSize();
         UNIT_ASSERT_VALUES_EQUAL(measured, FreshSerializedSize(request.Record));
 
@@ -55,7 +54,8 @@ Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
     }
 
     Y_UNIT_TEST(AggregateOverLimitFailsWithoutFailingASingleTask) {
-        auto request = MakeRequest(4, 2048);
+        TEvKqpNode::TEvStartKqpTasksRequest request;
+        FillRequest(request, 4, 2048);
         const ui32 wire = FreshSerializedSize(request.Record);
         UNIT_ASSERT(wire > 2048u);
 
@@ -64,7 +64,8 @@ Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
         UNIT_ASSERT(!withinTasks.InterconnectLimitExceeded);
         UNIT_ASSERT_VALUES_EQUAL(withinTasks.SerializedSize, wire);
 
-        auto again = MakeRequest(4, 2048);
+        TEvKqpNode::TEvStartKqpTasksRequest again;
+        FillRequest(again, 4, 2048);
         const auto over = CheckStartRequestSize(again, true, wire, wire - 1);
         UNIT_ASSERT(!over.TaskLimitExceeded);
         UNIT_ASSERT(over.InterconnectLimitExceeded);
@@ -74,7 +75,8 @@ Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
     }
 
     Y_UNIT_TEST(LocalDeliveryIgnoresInterconnectLimit) {
-        auto request = MakeRequest(2, 1024);
+        TEvKqpNode::TEvStartKqpTasksRequest request;
+        FillRequest(request, 2, 1024);
         const auto check = CheckStartRequestSize(request, false, 48_MB, 1);
         UNIT_ASSERT(!check.TaskLimitExceeded);
         UNIT_ASSERT(!check.InterconnectLimitExceeded);
@@ -82,7 +84,8 @@ Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
     }
 
     Y_UNIT_TEST(SingleTaskOverLimitKeepsProgramSizeError) {
-        auto request = MakeRequest(2, 3000);
+        TEvKqpNode::TEvStartKqpTasksRequest request;
+        FillRequest(request, 2, 3000);
         const auto check = CheckStartRequestSize(request, true, 100, Max<ui64>());
         UNIT_ASSERT(check.TaskLimitExceeded);
         UNIT_ASSERT(!check.InterconnectLimitExceeded);

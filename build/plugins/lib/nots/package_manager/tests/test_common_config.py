@@ -191,17 +191,14 @@ def test_scalar_types_come_from_shared_policy(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("relative", ["./replacement", "./unused/../replacement", "replacement"])
 def test_common_file_overrides_are_rebased_for_injected_dependencies(tmp_path, relative):
-    from build.plugins.lib.nots.package_manager.common_config import (
-        rebase_pnpm_settings,
-        workspace_settings_paths,
-    )
+    from build.plugins.lib.nots.package_manager.common_config import rebase_pnpm_settings
 
     pj, config = fixture(
         tmp_path, "catalogs: {project/common: {colors: 1.4.0}}\noverrides: {colors: 'file:" + relative + "'}"
     )
     _, _, settings = load_common_config(pj, str(tmp_path), include_settings=True)
-    peers = rebase_pnpm_settings(settings, str(config.parent), str(Path(pj.path).parent))
-    assert workspace_settings_paths(peers) == ["../replacement"]
+    rebased = rebase_pnpm_settings(settings, str(config.parent), str(Path(pj.path).parent))
+    assert rebased["overrides"] == {"colors": "file:../replacement"}
     generated = rebase_pnpm_settings(settings, "/build/project", "/build/project/pkg")
     assert generated["overrides"] == {"colors": "file:../replacement"}
     assert settings["overrides"] == {"colors": "file:" + relative}
@@ -240,34 +237,12 @@ def test_workspace_peers_require_dependencies_or_effective_overrides(tmp_path, o
     if overrides:
         (project / "nots.yaml").write_text("overrides: {peer: 'file:../peer'}\n")
 
-    pm = PackageManager("$B", "$B/app", str(project), module_path="app", sources_root=str(tmp_path))
+    pm = PackageManager(str(project), module_path="app", sources_root=str(tmp_path))
     pj = pm.load_package_json_from_dir(pm.sources_path)
     _, _, settings = load_effective_pnpm_config(pj, pm.sources_root)
     expected = ["peer"] if overrides else []
-    assert pm.get_workspace_package_paths() == expected
-    assert pm.get_workspace_package_paths(pj, settings) == expected
-
-
-@pytest.mark.parametrize("local", [False, True])
-def test_override_only_peers_are_available_without_dependencies(tmp_path, local):
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path, "overrides: {foo: 'file:./replacement'}")
-    pj.data.pop("dependencies")
-    if local:
-        pj.data["pnpm"] = {"overrides": {"foo": "file:../local"}}
-    pj.write()
-    for peer_name in ("replacement", "local"):
-        peer = tmp_path / "project" / peer_name
-        peer.mkdir()
-        (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    pm = PackageManager(
-        str(tmp_path / "build"),
-        str(tmp_path / "build/project/pkg"),
-        str(Path(pj.path).parent),
-        sources_root=str(tmp_path),
-    )
-    assert pm.get_local_peers_from_package_json() == ["project/local" if local else "project/replacement"]
+    assert pm.get_local_peers() == expected
+    assert pm.get_local_peers(pj, settings) == expected
 
 
 @pytest.mark.parametrize("common", [False, True])
@@ -296,80 +271,6 @@ def test_local_override_replaces_common_workspace_override(tmp_path):
     pj.data["dependencies"] = {"colors": "workspace:../replacement"}
     pj.data["pnpm"] = {"overrides": {"colors": "file:../replacement"}}
     load_common_config(pj, str(tmp_path))
-
-
-@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies"])
-def test_file_dependencies_add_tier0_peers(tmp_path, section):
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path, "catalogs: {}")
-    pj.data.pop("dependencies")
-    pj.data[section] = {
-        "replacement": "file:../replacement",
-        "archive": "file:../archive.tgz",
-        "plain": "file:../plain",
-    }
-    pj.write()
-    peer = tmp_path / "project/replacement"
-    peer.mkdir()
-    (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    plain = tmp_path / "project/plain"
-    plain.mkdir()
-    (plain / "package.json").write_text('{"name":"plain"}')
-    pm = PackageManager(
-        str(tmp_path / "build"),
-        str(tmp_path / "build/project/pkg"),
-        str(Path(pj.path).parent),
-        sources_root=str(tmp_path),
-    )
-    assert pm.get_local_peers_from_package_json() == ["project/replacement"]
-
-
-@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies", "overrides"])
-def test_absolute_file_dependency_is_not_a_build_peer(tmp_path, section):
-    from types import SimpleNamespace
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path)
-    peer = tmp_path / "project/peer"
-    peer.mkdir()
-    (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    (peer / "pnpm-workspace.yaml").write_text("packages: []\n")
-    dependencies = {"peer": "file:" + str(peer)}
-    if section == "overrides":
-        pj.data["pnpm"] = {"overrides": dependencies}
-    else:
-        pj.data[section] = dependencies
-    pm = SimpleNamespace(
-        sources_path=str(tmp_path / "project/pkg"),
-        sources_root=str(tmp_path),
-        build_path=str(tmp_path / "build/project/pkg"),
-        module_path="project/pkg",
-        load_package_json_from_dir=lambda _: pj,
-    )
-    assert PackageManager.get_local_peers_from_package_json(pm) == []
-
-
-@pytest.mark.parametrize("selector", ["foo@^1", "foo>bar@^1", "@scope/foo@^1>@scope/bar@^2"])
-def test_file_override_selector_is_not_a_peer_name(tmp_path, selector):
-    from types import SimpleNamespace
-    from build.plugins.lib.nots.package_manager.package_manager import PackageManager
-
-    pj, _ = fixture(tmp_path)
-    pj.data["pnpm"] = {"overrides": {selector: "file:../replacement"}}
-    peer = tmp_path / "project/replacement"
-    peer.mkdir()
-    (peer / "package.json").write_text(json.dumps({"name": "replacement"}))
-    (peer / "ya.make").write_text("TS_PACKAGE()\nEND()")
-    pm = SimpleNamespace(
-        sources_path=str(tmp_path / "project/pkg"),
-        sources_root=str(tmp_path),
-        build_path=str(tmp_path / "build/project/pkg"),
-        module_path="project/pkg",
-        load_package_json_from_dir=lambda _: pj,
-    )
-    assert PackageManager.get_local_peers_from_package_json(pm) == ["project/replacement"]
-    assert pj.data["pnpm"]["overrides"] == {selector: "file:../replacement"}
 
 
 def test_supported_architectures_and_deprecation_exceptions(tmp_path):

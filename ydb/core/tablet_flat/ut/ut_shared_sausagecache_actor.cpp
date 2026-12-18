@@ -114,6 +114,14 @@ private:
     std::deque<NSharedCache::TEvResult::TPtr>& Results;
 };
 
+struct TRecordingMemoryConsumer : public NMemory::IMemoryConsumer {
+    void SetReport(NMemory::TConsumerReport report) override {
+        Report = report;
+    }
+
+    NMemory::TConsumerReport Report;
+};
+
 struct TSharedPageCacheMock {
     static TSharedCacheConfig DefaultConfig() {
         TSharedCacheConfig config;
@@ -153,6 +161,12 @@ struct TSharedPageCacheMock {
         waiter.Wait();
 
         return *this;
+    }
+
+    void SetMemoryConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer) {
+        Send(Sender1, new NMemory::TEvConsumerRegistered(std::move(consumer)));
+        TWaitForFirstEvent<NMemory::TEvConsumerRegistered> registered(Runtime);
+        registered.Wait();
     }
 
     TSharedPageCacheMock& SetLimit(ui64 limitBytes) {
@@ -480,6 +494,66 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckResults({ TFetch{ 0, sharedCache.Collection1, { 0 } } });
         UNIT_ASSERT_VALUES_EQUAL(counters.ActiveInMemoryBytes->Val(), PAGE_TOTAL_SIZE);
         UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), 3 * PAGE_TOTAL_SIZE + 1);
+    }
+
+    Y_UNIT_TEST(Metadata_PreloadReservationReportedOnAttach) {
+        for (ui32 reservationPercent : { 0u, 50u }) {
+            auto config = TSharedPageCacheMock::DefaultConfig();
+            config.SetMemoryLimit(4096);
+            config.SetActivePagesReservationPercent(reservationPercent);
+            TSharedPageCacheMock sharedCache(config);
+            constexpr ui64 metadataBytes = 104;
+            const auto collection = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u, metadataBytes);
+            const auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+            sharedCache.SetMemoryConsumer(consumer);
+
+            sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory);
+            const auto& counters = *sharedCache.Counters;
+            const ui64 usedBytes = metadataBytes + PAGE_TOTAL_SIZE;
+            UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyBytes->Val(), PAGE_TOTAL_SIZE);
+            UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), usedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, usedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, usedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.MetadataBytes, metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, 0);
+
+            sharedCache.CheckFetches({ TFetch{ 10, collection, { 0 } } });
+            sharedCache.Provide(collection, { 0 }, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
+            sharedCache.CheckResults({ TFetch{ 0, collection, { 0 } } });
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, usedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, usedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.MetadataBytes, metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, PAGE_TOTAL_SIZE);
+        }
+    }
+
+    Y_UNIT_TEST(InMemory_ReportsPreloadAndActiveBytes) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(4096);
+        config.SetActivePagesReservationPercent(50);
+        TSharedPageCacheMock sharedCache(config);
+        const auto collection = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
+        const auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+        sharedCache.SetMemoryConsumer(consumer);
+
+        sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory);
+        const auto& counters = *sharedCache.Counters;
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyBytes->Val(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, 0);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.ActivePagesReservationPercent, 50u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.LimitCap, config.GetMemoryLimit());
+
+        sharedCache.CheckFetches({ TFetch{ 10, collection, { 0 } } });
+        sharedCache.Provide(collection, { 0 }, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 0, collection, { 0 } } });
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyBytes->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, PAGE_TOTAL_SIZE);
     }
 
     Y_UNIT_TEST(Request_Basics) {

@@ -269,16 +269,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         EvictCachePages(0);
     }
 
-    ui64 GetActivePagesReservationBytes(ui64 cacheLimit) const {
-        if (cacheLimit == Max<ui64>()) {
-            return cacheLimit;
-        }
-        const auto bytes = static_cast<unsigned __int128>(cacheLimit)
-            * Config.GetActivePagesReservationPercent()
-            / 100;
-        return static_cast<ui64>(Min<unsigned __int128>(bytes, Max<ui64>()));
-    }
-
     bool CanEvictRegularForPreload(ui64 usageLimit, ui64 reservation) const {
         const ui64 retainedBytes = Max(reservation, ActiveInMemoryBytes + StatMetadataBytes);
         if (!Cache.GetTierSize(static_cast<ui32>(ECacheMode::Regular))
@@ -291,7 +281,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
     void EvictCachePages(ui64 preloadHeadroom) {
         const ui64 cacheLimit = Cache.GetLimit();
-        const ui64 configActiveReservedBytes = GetActivePagesReservationBytes(cacheLimit);
+        const ui64 configActiveReservedBytes = NMemory::GetActivePagesReservationBytes(
+            cacheLimit, Config.GetActivePagesReservationPercent());
         const ui64 preloadUsageLimit = cacheLimit - Min(cacheLimit, preloadHeadroom);
 
         THashSet<TCollection*> recheck;
@@ -1983,6 +1974,9 @@ public:
                     .Used = usedBytes,
                     .Demand = usedBytes,
                     .Reclaimable = StatActiveBytes,
+                    .MetadataBytes = StatMetadataBytes,
+                    .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
+                    .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
                 });
         }
     }

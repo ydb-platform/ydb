@@ -1265,6 +1265,9 @@ message TCreateCdcStream {
     // Topic autopartitioning settings
     optional bool TopicAutoPartitioning = 5 [default = false]; // we always can split and merge of topic partitions
     optional uint32 MaxPartitionCount = 6;
+
+    // Exclusive upper bounds of static topic partitions, serialized as TSerializedCellVec.
+    repeated bytes TopicPartitionBoundaries = 7;
 }
 
 message TAlterCdcStream {

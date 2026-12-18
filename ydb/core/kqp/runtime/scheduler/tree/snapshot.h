@@ -24,7 +24,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 MemoryFairShare = 0;
         ui64 MemoryStartShare = 0; // fallback weighted share for cold-starting a query when MemoryFairShare is 0
         ui64 AllMemoryDemand = 0;
-        ui64 LocalMemoryDemand = 0; // registered on the pool itself rather than a query
         ui64 AllMemoryUsage = 0;
         bool HasActiveMemoryConsumer = false;
 
@@ -33,7 +32,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 GetChildrenCpuGuarantee() const;
 
         virtual void AccountSnapshotDuration(TDuration period);
-        virtual void UpdateBottomUp(ui64 totalCpuLimit, TDuration period);
+        // Returns unclamped memory demand of the subtree (including default pools).
+        virtual ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period);
         TQueriesToResume UpdateTopDown();
 
     protected:
@@ -50,12 +50,14 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     public:
         explicit TQuery(const NDynamic::TQueryPtr& origin);
 
-        void UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
+        ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
         NDynamic::TQueryPtr PublishSnapshot();
 
         bool IsDetached() const {
             return !Parent;
         }
+
+        bool IsClosing() const;
 
         ui64 CpuUsage = 0;
         ui64 CpuThrottle = 0;
@@ -65,6 +67,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 PrevRawCpuActualDemand = 0; // copied from the previous snapshot by NDynamic::TQuery::TakeSnapshot()
 
     private:
+        NDynamic::TQueryPtr GetOrigin() const;
         ui64 CalculateRawCpuActualDemand(TDuration period) const;
     };
 
@@ -81,12 +84,15 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
+        ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
     };
 
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.
     class TDefaultPool : public TPool {
     public:
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
+
+        ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
 
     protected:
         void PublishMemoryFairShare() override {}
@@ -123,6 +129,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         const NStatic::TRootPtr StaticTree;
         ui64 TotalCpuLimit = Infinity();
         ui64 TotalMemoryLimit = Infinity();
+        ui64 TotalMemoryDemand = 0;
     };
 
 } // namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot

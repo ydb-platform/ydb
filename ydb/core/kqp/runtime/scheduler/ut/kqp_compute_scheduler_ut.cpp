@@ -3540,10 +3540,14 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             Scenario:
             - Pool-level TSchedulableMemory without a query is only allowed for TDefaultPool;
               constructing it on a named pool throws.
-            - When a named pool has pool-local usage/demand (e.g., a removed query still draining
-              memory), DistributeMemoryFairShare() reserves LocalMemoryDemand before splitting
+            - When RemoveQuery() is called while a query or its memory consumers are still alive,
+              the query is unregistered by ID, but remains attached as a closing child until no
+              external references remain and AllMemoryUsage returns to 0.
+            - DistributeMemoryFairShare() reserves the closing query's held usage before splitting
               the remaining pool fair-share among live child queries.
-            - If draining memory exhausts the pool fair-share, live queries get 0 until it is freed.
+            - Re-registering a new query with the same ID while the old one is still closing works
+              without collision, and once draining memory and external handles are released the
+              closing query is detached.
         */
         auto scheduler = MakeScheduler(1'000);
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 600});
@@ -3563,33 +3567,55 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto q2 = scheduler->AddOrUpdateQuery("db1", "pool1", 3);
         auto qOther = scheduler->AddOrUpdateQuery("db1", "pool2", 4);
 
-        TSchedulableMemory mDraining(draining);
+        auto mDraining = std::make_unique<TSchedulableMemory>(draining);
         TSchedulableMemory m1(q1);
         TSchedulableMemory m2(q2);
         TSchedulableMemory mOther(qOther);
 
-        mDraining.IncreaseDemand(200);
+        mDraining->IncreaseDemand(200);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT(mDraining.TryIncreaseUsage(200));
-        // Detach draining query while it still holds 200 bytes -> becomes pool-local usage on pool1.
+        UNIT_ASSERT(mDraining->TryIncreaseUsage(200));
+        // Remove draining query while it still holds 200 bytes -> stays attached as closing child until freed.
         UNIT_ASSERT(scheduler->RemoveQuery(1));
-        mDraining.DecreaseDemand(200);
+        UNIT_ASSERT(draining->IsClosing());
+        UNIT_ASSERT(!namedPool->GetQuery(1));
+        UNIT_ASSERT_VALUES_EQUAL(namedPool->QueriesSize(), 3);  // read query + q1 + q2
+        UNIT_ASSERT_VALUES_EQUAL(namedPool->ChildrenSize(), 4); // + closing draining query
+        mDraining->DecreaseDemand(200);
 
         m1.IncreaseDemand(100);
         m2.IncreaseDemand(400);
         mOther.IncreaseDemand(400);
         scheduler->UpdateFairShare();
 
-        // pool1 gets its full 600 limit (200 local + 400 live children); 200 is reserved for draining
-        // memory, so q1 and q2 split only the remaining 400 (100 and 300) without overpromising.
+        // pool1 gets its full 600 limit (200 closing + 500 live children clamped to 600); 200 is reserved
+        // for the closing query, so q1 and q2 split only the remaining 400 (100 and 300) without overpromising.
         const auto pool1Snap = scheduler->GetSnapshotPool("db1", "pool1");
+        UNIT_ASSERT(!pool1Snap->GetQuery(1));
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->ChildrenSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->AllMemoryDemand, 600);
         UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryFairShare, 600);
-        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->LocalMemoryDemand, 200);
+        UNIT_ASSERT_VALUES_EQUAL(draining->MemoryFairShare.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 100);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
         UNIT_ASSERT_VALUES_EQUAL(q1->MemoryFairShare.load(), 100);
         UNIT_ASSERT_VALUES_EQUAL(q2->MemoryFairShare.load(), 300);
         UNIT_ASSERT_VALUES_EQUAL(namedPool->MemoryFairShare.load(), 600);
+
+        // Reusing queryId = 1 while the old query is still draining works without ID collision.
+        {
+            auto qReused = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
+            UNIT_ASSERT_UNEQUAL(qReused, draining);
+            UNIT_ASSERT_EQUAL(namedPool->GetQuery(1), qReused);
+            UNIT_ASSERT_VALUES_EQUAL(namedPool->ChildrenSize(), 5);
+            scheduler->UpdateFairShare();
+            UNIT_ASSERT(scheduler->GetSnapshotPool("db1", "pool1")->GetQuery(1));
+        }
+        // Removing a zero-usage query with no external handles detaches it immediately.
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        UNIT_ASSERT(!namedPool->GetQuery(1));
+        UNIT_ASSERT_VALUES_EQUAL(namedPool->ChildrenSize(), 4);
+        scheduler->UpdateFairShare();
 
         // Both live queries can allocate their full promised share without hitting the pool cap early.
         UNIT_ASSERT(m1.TryIncreaseUsage(100));
@@ -3600,22 +3626,29 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m2.DecreaseUsage(300);
 
         // If draining usage fills the entire pool fair-share (600), live queries get 0 share and 0 start share.
-        mDraining.IncreaseUsage(400);
+        mDraining->IncreaseUsage(400);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->LocalMemoryDemand, 600);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->AllMemoryDemand, 600);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 0);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryStartShare, 0);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 0);
         UNIT_ASSERT(!m1.TryIncreaseUsage(1));
 
         // Once draining memory is released, pool1 gets 550 (500 demand + 50 headroom vs pool2's 400),
-        // split among live queries as 125 / 425.
-        mDraining.DecreaseUsage(600);
+        // split among live queries as 125 / 425; dropping external handles then detaches the closing query.
+        mDraining->DecreaseUsage(600);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->LocalMemoryDemand, 0);
+        UNIT_ASSERT_VALUES_EQUAL(namedPool->ChildrenSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->AllMemoryDemand, 500);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->MemoryFairShare, 550);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MemoryFairShare, 125);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 425);
+
+        mDraining.reset();
+        draining.reset();
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(namedPool->ChildrenSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->ChildrenSize(), 3);
 
         m1.DecreaseDemand(100);
         m2.DecreaseDemand(400);
@@ -3790,21 +3823,23 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         {
             TSchedulableMemory other(scheduler->GetOrCreateMemoryPool("db1", ""));
             other.IncreaseDemand(2'000);
+            scheduler->UpdateFairShare();
             UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 2'350);
         }
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 350);
-
         scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 350);
         UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->AllMemoryDemand, 100);
         auto poolSnapshot = scheduler->GetSnapshotPool(query1);
         UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->AllMemoryDemand, 300);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotDatabase(query1)->AllMemoryDemand, 300);
 
         UNIT_ASSERT(scheduler->RemoveQuery(1));
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 250);
         memory1.DecreaseDemand(100);
         memory2.DecreaseDemand(200);
         defaultMemory.DecreaseDemand(50);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 
@@ -3913,9 +3948,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(defaultMemory.TryIncreaseUsage(200));
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 710);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
 
         scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
         const auto poolSnap = scheduler->GetSnapshotPool("db1", "pool1");
         const auto dbSnap = scheduler->GetSnapshotDatabase("db1");
         const auto rootSnap = scheduler->GetLastSnapshot();
@@ -3926,8 +3961,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
 
         // Removing query1 while its memory is still held keeps those 500 bytes in pool-local demand.
         UNIT_ASSERT(scheduler->RemoveQuery(1));
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
         scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->AllMemoryDemand, 1'000);
 
         memory1.DecreaseUsage(500);
@@ -3936,6 +3971,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         memory1.DecreaseDemand(10);
         memory2.DecreaseDemand(500);
         defaultMemory.DecreaseDemand(50);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
@@ -4168,9 +4204,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto [q2, init2] = scheduler->AddOrUpdateQuery("db1", "p1", 2, /* initialMemoryDemand = */ 300);
         UNIT_ASSERT(init2);
         UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryDemand.load(), 300);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'300);
 
         scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'300);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->AllMemoryDemand, 300);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
         TSchedulableMemory m2(q2);
@@ -4180,6 +4216,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m2.IncreaseDemand(250);
         init2.reset();
         UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryDemand.load(), 250);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'250);
 
         m2.DecreaseUsage(50);
@@ -4235,13 +4272,16 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         init3.reset();
         UNIT_ASSERT(scheduler->RemoveQuery(3));
         UNIT_ASSERT_VALUES_EQUAL(q3->AllMemoryDemand.load(), 0);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
 
         // Removing a query and dropping its startup guard leaves zero demand.
         {
             auto [q4, init4] = scheduler->AddOrUpdateQuery("db1", "p1", 4, /* initialMemoryDemand = */ 400);
+            scheduler->UpdateFairShare();
             UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'000);
             UNIT_ASSERT(scheduler->RemoveQuery(4));
+            scheduler->UpdateFairShare();
             UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
             init4.reset();
             UNIT_ASSERT_VALUES_EQUAL(q4->AllMemoryDemand.load(), 0);
@@ -4252,30 +4292,34 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto [q5b, init5b] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 200);
         UNIT_ASSERT_EQUAL(q5b, q5);
         UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 500);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'100);
 
         TSchedulableMemory m5(q5);
         m5.IncreaseDemand(250);
         init5a.reset();
         UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 450);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'050);
 
         // Channel quota step on wave 1 does not clobber wave 2's pending 200.
         m5.IncreaseDemand(50);
         UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 500);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'100);
 
         // Wave 2 fails AllocateTasks and drops only its own 200 guard.
         init5b.reset();
         UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 300);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 900);
 
         // Sequential wave 3 arrives while wave 1 already holds usage and live demand.
         scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 900);
         UNIT_ASSERT(m5.TryIncreaseUsage(50));
         auto [q5c, init5c] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 150);
         UNIT_ASSERT_EQUAL(q5c, q5);
         UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 450);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'050);
         init5c.reset();
         UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 300);
@@ -4287,6 +4331,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(scheduler->RemoveQuery(3));
         m1.DecreaseUsage(200);
         m1.DecreaseDemand(600);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 
@@ -4527,6 +4572,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         std::atomic<bool> anomaly = false;
         std::thread reader([&] {
             while (!done.load(std::memory_order_relaxed)) {
+                scheduler->UpdateFairShare();
                 const ui64 total = scheduler->GetTotalMemoryDemand();
                 const ui64 qDemand = query->AllMemoryDemand.load();
                 const ui64 dDemand = defaultPool->AllMemoryDemand.load();
@@ -4559,6 +4605,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         reader.join();
 
         UNIT_ASSERT(!anomaly);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
@@ -4568,7 +4615,10 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             TSchedulableMemory transient(defaultPool);
             transient.IncreaseDemand(777);
             UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 777);
+            scheduler->UpdateFairShare();
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 777);
         }
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }

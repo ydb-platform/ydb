@@ -3615,6 +3615,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 250);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 250);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryUsage.load(), 250);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 250 + 300);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 550);
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 2);
@@ -3632,6 +3633,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT(cm->AllocateQuota(100, /* isOptional = */ false));
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 314);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 314);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 550);
 
         // a task grows past its initial limit: 150 - 100 = 50, aligned to 64
@@ -3679,6 +3681,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 2);
         AssertSchedulerTxStats(rm, 128, 98);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 378);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 550);
 
         // the one the resource manager refuses takes no memory
@@ -3695,6 +3698,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         weak.lock()->FreeTasks(1, 100, 150);
         UNIT_ASSERT_VALUES_EQUAL(weak.lock()->GetCurrentQuota(), 278);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 278);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 300);
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 1);
         AssertSchedulerTxStats(rm, 128, 99);
@@ -3711,6 +3715,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         cm.reset();
         UNIT_ASSERT(weak.expired());
         UNIT_ASSERT_VALUES_EQUAL(usage(), 0);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 0);
@@ -3742,32 +3747,37 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         // Light task with zero elastic estimate grows via TaskQuotaManager allocations.
         UNIT_ASSERT(query->AllocateTasks(1, 100, /* elasticMemory = */ 0));
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 100);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
 
         auto t1 = CreateTaskQuotaManager(query, 1, 100, 16);
         UNIT_ASSERT(t1->AllocateQuota(300, /* isOptional = */ false)); // +208 aligned to 16 -> 308
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 308);
-        // Declared demand stays lock-free at 100 while live total demand and snapshots see Max(demand, usage) = 308.
+        // Declared demand stays lock-free at 100 while snapshots see Max(demand, usage) = 308.
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 100);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 308);
         scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 308);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->AllMemoryDemand, 308);
 
         // Shrinking back lowers demand down to the remaining allocated/expected floor.
         t1.reset();
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 100);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 100);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
 
-        // Channel step growth beyond declared demand also updates live demand purely via AllMemoryUsage.
+        // Channel step growth beyond declared demand also updates snapshot demand purely via AllMemoryUsage.
         auto cm = CreateChannelQuotaManager(query, 0, 16);
         UNIT_ASSERT(cm->AllocateQuota(250, /* isOptional = */ false)); // +256 aligned to 16 -> 356
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 100);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 356);
         cm->FreeQuota(250); // drains excess steps back down to 10 * 16 = 160 prepaid -> 260
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryDemand.load(), 100);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 260);
         cm.reset();
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
     }
 
@@ -3784,14 +3794,17 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 700);
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 500);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
 
         q1->FreeQuota(500);
         UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 500);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 500);
     }
 
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
+    scheduler->UpdateFairShare();
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     AssertSchedulerTxStats(rm, 0, 100);
 }
@@ -3816,6 +3829,7 @@ void KqpRm::SchedulerQueryQuotaManagerDefaultPool() {
         UNIT_ASSERT(query->AllocateTasks(1, 700));
         UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), 700);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 700);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryAvailability(), 100);
 
@@ -3842,6 +3856,7 @@ void KqpRm::SchedulerQueryQuotaManagerDefaultPool() {
 
     UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), 0);
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
+    scheduler->UpdateFairShare();
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     AssertSchedulerTxStats(rm, 0, 100);
 }
@@ -3992,6 +4007,7 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
         }
     }
 
+    scheduler->UpdateFairShare();
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     AssertSchedulerTxStats(rm, 0, 100);
 }
@@ -4044,6 +4060,7 @@ void KqpRm::SchedulerConcurrentChannels() {
             // and multi-step FreeQuota drains all excess steps back down to the 10-step cache threshold (160)
             UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), scheduler->GetTotalMemoryUsage());
             UNIT_ASSERT_LE(scheduler->GetTotalMemoryUsage(), 160u);
+            scheduler->UpdateFairShare();
             UNIT_ASSERT_LE(scheduler->GetTotalMemoryDemand(), 160u);
             UNIT_ASSERT_GT(query->GetMaxMemorySize(), 0);
 
@@ -4051,6 +4068,7 @@ void KqpRm::SchedulerConcurrentChannels() {
                 UNIT_ASSERT_GT(scheduler->GetTotalMemoryUsage(), 160u);
                 qm->FreeQuota(320);
                 UNIT_ASSERT_LE(scheduler->GetTotalMemoryUsage(), 160u);
+                scheduler->UpdateFairShare();
                 UNIT_ASSERT_LE(scheduler->GetTotalMemoryDemand(), 160u);
             }
 
@@ -4066,6 +4084,7 @@ void KqpRm::SchedulerConcurrentChannels() {
 
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 

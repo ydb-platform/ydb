@@ -47,57 +47,19 @@ ui64 TTreeElement::GetChildrenCpuGuarantee() const {
     return reserved;
 }
 
-void TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
+ui64 TTreeElement::UpdateBottomUp(ui64 totalCpuLimit, TDuration) {
     CpuLimit = Min<ui64>(GetCpuLimit(), totalCpuLimit);
-
-    if (IsPool()) {
-        CpuMaxDemand = 0;
-        PreciseCpuActualDemand = 0;
-        CpuBurstUsage = 0;
-        CpuBurstThrottle = 0;
-        ui64 childrenMemoryUsage = 0;
-        ui64 childrenMemoryDemand = 0;
-        bool hasActiveMemoryChild = false;
-        ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
-            child->UpdateBottomUp(totalCpuLimit, period);
-            CpuMaxDemand += child->CpuMaxDemand;
-            PreciseCpuActualDemand += child->PreciseCpuActualDemand;
-            CpuBurstUsage += child->CpuBurstUsage;
-            CpuBurstThrottle += child->CpuBurstThrottle;
-            childrenMemoryUsage += Min(child->AllMemoryUsage, Infinity() - childrenMemoryUsage);
-            if (!dynamic_cast<const TDefaultPool*>(child)) {
-                childrenMemoryDemand += Min(child->AllMemoryDemand, Infinity() - childrenMemoryDemand);
-                hasActiveMemoryChild |= child->HasActiveMemoryConsumer;
-            }
-        });
-        const ui64 localMemoryUsage = IsLeaf() && AllMemoryUsage > childrenMemoryUsage
-            ? AllMemoryUsage - childrenMemoryUsage : 0;
-        LocalMemoryDemand = Max(LocalMemoryDemand, localMemoryUsage);
-        AllMemoryDemand = LocalMemoryDemand + Min(childrenMemoryDemand, Infinity() - LocalMemoryDemand);
-        HasActiveMemoryConsumer = (LocalMemoryDemand > 0 || hasActiveMemoryChild) && GetMemoryLimit() > 0;
-
-        if (CpuMaxDemand > 0) {
-            PreciseCpuActualDemand = Max<ui64>(PreciseCpuActualDemand, MicroCoresPerCore);
-        }
-    } else {
-        AllMemoryDemand = Max(AllMemoryDemand, AllMemoryUsage);
-        HasActiveMemoryConsumer = GetMemoryLimit() > 0;
-    }
 
     CpuMaxDemand = Min<ui64>(CpuMaxDemand, GetCpuLimit());
 
     CpuActualDemand = Min<ui64>(CeilToCpu(PreciseCpuActualDemand), GetCpuLimit());
     PreciseCpuActualDemand = Min<ui64>(PreciseCpuActualDemand, CpuActualDemand * MicroCoresPerCore);
 
-    // The guarantee is configured for the leaves, an intermediate element reserves what its children reserve.
-    if (!IsLeaf()) {
-        CpuGuarantee = GetChildrenCpuGuarantee();
-    }
-
     // Nothing is reserved beyond CpuActualDemand - an idle guarantee is left to the others.
     CpuGuarantee = Min<ui64>(GetCpuGuarantee(), CpuActualDemand);
 
     AllMemoryDemand = Min<ui64>(AllMemoryDemand, GetMemoryLimit());
+    return AllMemoryDemand;
 }
 
 namespace {
@@ -267,11 +229,22 @@ void TTreeElement::PublishMemoryFairShare() {
 
 void TTreeElement::DistributeMemoryFairShare() {
     std::vector<TTreeElement*> children;
-    ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
-        if (!dynamic_cast<const TDefaultPool*>(child)) {
-            children.push_back(child);
-        }
-    });
+    ui64 closingUsage = 0;
+    if (IsLeaf()) {
+        ForEachChild<TQuery>([&](TQuery* query, size_t) {
+            if (query->IsClosing()) {
+                closingUsage += Min(query->AllMemoryUsage, Infinity() - closingUsage);
+            } else {
+                children.push_back(query);
+            }
+        });
+    } else {
+        ForEachChild<TPool>([&](TPool* pool, size_t) {
+            if (!dynamic_cast<const TDefaultPool*>(pool)) {
+                children.push_back(pool);
+            }
+        });
+    }
 
     if (children.empty()) {
         return;
@@ -284,10 +257,10 @@ void TTreeElement::DistributeMemoryFairShare() {
         return;
     }
 
-    // Reserve pool-local demand/usage (e.g., draining removed queries) before splitting
-    // the remaining pool fair-share among live child queries.
-    const ui64 localReserved = IsLeaf() ? Min(LocalMemoryDemand, MemoryFairShare) : 0;
-    const ui64 distributableShare = MemoryFairShare - localReserved;
+    // Reserve memory still held by closing queries before splitting the remaining pool fair-share
+    // among live child queries.
+    const ui64 closingReserved = Min(closingUsage, MemoryFairShare);
+    const ui64 distributableShare = MemoryFairShare - closingReserved;
 
     std::vector<ui64> unsatisfiedDemand;
     unsatisfiedDemand.reserve(children.size());
@@ -320,8 +293,8 @@ void TTreeElement::DistributeMemoryFairShare() {
     // (idle or out-demanded) so newly arriving queries can start before the next snapshot
     // while still respecting weights and configured MemoryLimit.
     ui64 startBudget = MemoryFairShare > 0 ? distributableShare : MemoryStartShare;
-    if (IsLeaf() && MemoryFairShare == 0 && startBudget != Infinity()) {
-        startBudget -= Min(LocalMemoryDemand, startBudget);
+    if (MemoryFairShare == 0 && startBudget != Infinity()) {
+        startBudget -= Min(closingUsage, startBudget);
     }
     double activeWeightSum = 0;
     for (const auto* child : children) {
@@ -391,8 +364,17 @@ TQuery::TQuery(const NDynamic::TQueryPtr& origin)
 {
 }
 
+NDynamic::TQueryPtr TQuery::GetOrigin() const {
+    return std::static_pointer_cast<NDynamic::TQuery>(Origin.lock());
+}
+
+bool TQuery::IsClosing() const {
+    const auto origin = GetOrigin();
+    return !origin || origin->IsClosing();
+}
+
 NDynamic::TQueryPtr TQuery::PublishSnapshot() {
-    if (auto origin = std::static_pointer_cast<NDynamic::TQuery>(Origin.lock())) {
+    if (auto origin = GetOrigin()) {
         const auto previous = origin->SetSnapshot(shared_from_this());
         if (CpuFairShare > 0 && previous && previous->CpuFairShare == 0) {
             return origin;
@@ -401,7 +383,7 @@ NDynamic::TQueryPtr TQuery::PublishSnapshot() {
     return {};
 }
 
-void TQuery::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
+ui64 TQuery::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
     RawCpuActualDemand = CalculateRawCpuActualDemand(period);
 
     // The actual demand grows immediately, but falls only when it stays low for two snapshots in a row: otherwise
@@ -412,7 +394,17 @@ void TQuery::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
     // Every task is able to use at most one CPU - and the departed tasks don't want anything anymore.
     PreciseCpuActualDemand = Min<ui64>(PreciseCpuActualDemand, CpuMaxDemand * MicroCoresPerCore);
 
+    if (IsClosing()) {
+        AllMemoryDemand = AllMemoryUsage;
+        HasActiveMemoryConsumer = false;
+    } else {
+        AllMemoryDemand = Max(AllMemoryDemand, AllMemoryUsage);
+        HasActiveMemoryConsumer = GetMemoryLimit() > 0;
+    }
+    const ui64 unclampedDemand = GetMemoryLimit() > 0 ? AllMemoryDemand : 0;
+
     TTreeElement::UpdateBottomUp(totalCpuLimit, period);
+    return unclampedDemand;
 }
 
 ui64 TQuery::CalculateRawCpuActualDemand(TDuration period) const {
@@ -511,6 +503,42 @@ void TPool::AccountSnapshotDuration(TDuration period) {
     TTreeElement::AccountSnapshotDuration(period);
 }
 
+ui64 TPool::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
+    CpuMaxDemand = 0;
+    PreciseCpuActualDemand = 0;
+    CpuBurstUsage = 0;
+    CpuBurstThrottle = 0;
+    ui64 childrenMemoryDemand = 0;
+    ui64 unclampedMemoryDemand = 0;
+    bool hasActiveMemoryChild = false;
+    ForEachChild<TTreeElement>([&](TTreeElement* child, size_t) {
+        const ui64 childUnclampedDemand = child->UpdateBottomUp(totalCpuLimit, period);
+        unclampedMemoryDemand += Min(childUnclampedDemand, Infinity() - unclampedMemoryDemand);
+        CpuMaxDemand += child->CpuMaxDemand;
+        PreciseCpuActualDemand += child->PreciseCpuActualDemand;
+        CpuBurstUsage += child->CpuBurstUsage;
+        CpuBurstThrottle += child->CpuBurstThrottle;
+        if (!dynamic_cast<const TDefaultPool*>(child)) {
+            childrenMemoryDemand += Min(child->AllMemoryDemand, Infinity() - childrenMemoryDemand);
+            hasActiveMemoryChild |= child->HasActiveMemoryConsumer;
+        }
+    });
+    AllMemoryDemand = childrenMemoryDemand;
+    HasActiveMemoryConsumer = hasActiveMemoryChild && GetMemoryLimit() > 0;
+
+    if (CpuMaxDemand > 0) {
+        PreciseCpuActualDemand = Max<ui64>(PreciseCpuActualDemand, MicroCoresPerCore);
+    }
+
+    // The guarantee is configured for the leaves, an intermediate element reserves what its children reserve.
+    if (!IsLeaf()) {
+        CpuGuarantee = GetChildrenCpuGuarantee();
+    }
+
+    TTreeElement::UpdateBottomUp(totalCpuLimit, period);
+    return unclampedMemoryDemand;
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // TDefaultPool
 ///////////////////////////////////////////////////////////////////////////////
@@ -521,11 +549,25 @@ TDefaultPool::TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional
 {
 }
 
+ui64 TDefaultPool::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
+    const ui64 poolDemand = AllMemoryDemand;
+    ui64 childrenUsage = 0;
+    ForEachChild<TQuery>([&](const TQuery* query, size_t) {
+        childrenUsage += Min(query->AllMemoryUsage, Infinity() - childrenUsage);
+    });
+    const ui64 directUsage = AllMemoryUsage > childrenUsage ? AllMemoryUsage - childrenUsage : 0;
+    const ui64 directDemand = Max(poolDemand, directUsage);
+
+    const ui64 childrenDemand = TPool::UpdateBottomUp(totalCpuLimit, period);
+    AllMemoryDemand = directDemand + Min(childrenDemand, Infinity() - directDemand);
+    return AllMemoryDemand;
+}
+
 void TDefaultPool::DistributeMemoryFairShare() {
     // Queries in the default pool are not isolated from each other by memory - each is limited
     // only by the node budget already stored in MemoryFairShare.
     ForEachChild<TQuery>([&](TQuery* query, size_t) {
-        if (query->GetMemoryLimit() > 0) {
+        if (!query->IsClosing() && query->GetMemoryLimit() > 0) {
             query->MemoryFairShare = MemoryFairShare;
             query->MemoryStartShare = MemoryFairShare;
         }
@@ -571,7 +613,7 @@ TDatabasePtr TRoot::GetDatabase(const TDatabaseId& databaseId) const {
 TQueriesToResume TRoot::Update(const TRootPtr& previous) {
     const auto period = previous && Timestamp > previous->Timestamp ? Timestamp - previous->Timestamp : TDuration::Zero();
 
-    UpdateBottomUp(TotalCpuLimit, period);
+    TotalMemoryDemand = UpdateBottomUp(TotalCpuLimit, period);
 
     // Only a finite effective limit tells us how much idle CPU is available.
     CpuFairShare = GetCpuLimit() == Infinity() ? ui64(CpuMaxDemand) : GetCpuLimit();

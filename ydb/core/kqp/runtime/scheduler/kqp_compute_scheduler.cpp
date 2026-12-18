@@ -105,24 +105,8 @@ ui64 TComputeScheduler::GetTotalMemoryUsage() const {
 }
 
 ui64 TComputeScheduler::GetTotalMemoryDemand() const {
-    // Report live, unclamped demand, including transactions accounted directly on a pool.
-    // Every active leaf demands at least the memory it currently holds.
-    TReadGuard lock(Mutex);
-    const auto sum = [](auto&& self, const TTreeElement* node) -> std::pair<ui64, ui64> {
-        const ui64 usage = node->AllMemoryUsage;
-        ui64 childrenDemand = 0;
-        ui64 childrenUsage = 0;
-        node->ForEachChild<TTreeElement>([&](const TTreeElement* child, size_t) {
-            const auto [childDemand, childUsage] = self(self, child);
-            childrenDemand += Min(childDemand, NHdrf::Infinity() - childrenDemand);
-            childrenUsage += Min(childUsage, NHdrf::Infinity() - childrenUsage);
-        });
-        const ui64 localUsage = node->IsLeaf() && usage > childrenUsage ? usage - childrenUsage : 0;
-        const ui64 localDemand = Max<ui64>(node->AllMemoryDemand, localUsage);
-        const ui64 totalDemand = localDemand + Min(childrenDemand, NHdrf::Infinity() - localDemand);
-        return {totalDemand, usage};
-    };
-    return sum(sum, Root.get()).first;
+    const auto snapshot = Root->GetSnapshot();
+    return snapshot ? snapshot->TotalMemoryDemand : 0;
 }
 
 TPoolPtr TComputeScheduler::GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId) {
@@ -292,8 +276,15 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId, const bool i
         auto& state = queryIt->second;
         Y_ENSURE(state.AddQueryCount > 0, "Query has no registrations: " << queryId);
         if (isForceRemove || --state.AddQueryCount == 0) {
-            state.Query->GetParent()->RemoveQuery(queryId);
+            auto query = std::move(state.Query);
             Queries.erase(queryIt);
+            query->MarkClosing();
+            auto* pool = query->GetParent();
+            pool->UnregisterQuery(queryId);
+            // 1 reference in local `query` + 1 reference in `TPool::Children`: no external consumer remains.
+            if (query.use_count() == 2 && query->AllMemoryUsage == 0) {
+                pool->DetachQuery(query);
+            }
         }
         return true;
     }

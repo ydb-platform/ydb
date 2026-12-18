@@ -163,6 +163,19 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return Children;
         }
 
+        template <class T, class Fn>
+        void EraseChildrenIf(Fn fn) requires (TreeType == ETreeType::DYNAMIC) {
+            for (auto it = Children.begin(); it != Children.end(); ) {
+                auto* ptr = dynamic_cast<T*>(it->get());
+                Y_ASSERT(ptr);
+                if (fn(ptr, it->use_count())) {
+                    it = Children.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
         const TId Id;
         TTreeElementBase* Parent = nullptr; // TODO: init parent in ctor and make it const.
 
@@ -178,7 +191,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
     bool TTreeElementBase<T>::TCompareChildren::operator() (
         const TTreeElementBase<T>::TPtr& left, const TTreeElementBase<T>::TPtr& right
     ) const {
-        return left->GetId() < right->GetId();
+        if (left->GetId() != right->GetId()) {
+            return left->GetId() < right->GetId();
+        }
+        return left.get() < right.get();
     }
 
     template <ETreeType T>
@@ -236,12 +252,26 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             AddChild(query);
         }
 
-        void RemoveQuery(const TQueryId& queryId) {
+        void AddClosingQuery(const TQuery<T>::TPtr& query) {
+            Y_ENSURE(Pools.empty());
+            AddChild(query);
+        }
+
+        void UnregisterQuery(const TQueryId& queryId) {
             Y_ENSURE(Pools.empty());
             auto queryIt = Queries.find(queryId);
             Y_ENSURE(queryIt != Queries.end());
-            RemoveChild(queryIt->second);
             Queries.erase(queryIt);
+        }
+
+        void DetachQuery(const TQuery<T>::TPtr& query) {
+            Y_ENSURE(Pools.empty());
+            Y_ENSURE(query);
+            const auto queryId = std::get<TQueryId>(query->GetId());
+            if (const auto it = Queries.find(queryId); it != Queries.end()) {
+                Y_ENSURE(it->second != query);
+            }
+            RemoveChild(query);
         }
 
         TQuery<T>::TPtr GetQuery(const TQueryId& queryId) const {
@@ -250,15 +280,19 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return it == Queries.end() ? nullptr : it->second;
         }
 
+        size_t QueriesSize() const {
+            return Queries.size();
+        }
+
         void AddPool(const TPool::TPtr& pool) {
-            Y_ENSURE(Queries.empty());
+            Y_ENSURE(Queries.empty() && Pools.size() == this->ChildrenSize());
             Y_ENSURE(!Pools.contains(std::get<TPoolId>(pool->GetId())));
             Pools.emplace(std::get<TPoolId>(pool->GetId()), pool);
             AddChild(pool);
         }
 
         void RemovePool(const TPoolId& poolId) {
-            Y_ENSURE(Queries.empty());
+            Y_ENSURE(Queries.empty() && Pools.size() == this->ChildrenSize());
             auto poolIt = Pools.find(poolId);
             Y_ENSURE(poolIt != Pools.end());
             RemoveChild(poolIt->second);
@@ -266,7 +300,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         }
 
         TPool::TPtr GetPool(const TPoolId& poolId) const {
-            Y_ENSURE(Queries.empty());
+            Y_ENSURE(Queries.empty() && Pools.size() == this->ChildrenSize());
             auto it = Pools.find(poolId);
             return it == Pools.end() ? nullptr : it->second;
         }
@@ -276,7 +310,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         }
 
         bool IsLeaf() const final {
-            return this->ChildrenSize() == 0 || !Queries.empty();
+            return Pools.empty();
         }
 
     protected:

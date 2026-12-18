@@ -79,6 +79,14 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         ui32 ResumeTasks(ui32 count);
         void ResumeAfterCpuRelease();
 
+        bool IsClosing() const {
+            return Closing;
+        }
+
+        void MarkClosing() {
+            Closing = true;
+        }
+
     public:
         std::atomic<ui64> CurrentTasksTime = 0; // sum of average execution time for all active tasks
         std::atomic<ui64> WaitingTasksTime = 0; // sum of average execution time for all throttled tasks
@@ -91,6 +99,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         bool InitializeCpuDemand; // consumed by the first full or detached snapshot
         const bool ReadOnly;
+        std::atomic<bool> Closing = false;
 
         // used to calculate adjusted satisfaction and actual demand between snapshots
         ui64 PrevCpuBurstUsage = 0;

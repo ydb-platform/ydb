@@ -136,7 +136,7 @@ ui64 TQuery::GetCpuLimit() const {
 
 ui64 TQuery::TakeCpuMaxDemand() {
     const ui64 demand = CpuMaxDemand;
-    if (std::exchange(InitializeCpuDemand, false) && demand == 0) {
+    if (std::exchange(InitializeCpuDemand, false) && demand == 0 && !IsClosing()) {
         const ui64 limit = GetCpuLimit();
         // An entirely unbounded policy has no finite headroom estimate; retain a one-slot start.
         return limit == Infinity() ? 1 : limit;
@@ -270,7 +270,6 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
     }
 
     newPool->AllMemoryUsage = AllMemoryUsage;
-    newPool->LocalMemoryDemand = AllMemoryDemand;
 
     if (Counters) {
         const auto& attrs = newPool->GetConfiguredAttributes();
@@ -287,11 +286,19 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
     }
 
     if (IsLeaf()) {
+        EraseChildrenIf<TQuery>([](const TQuery* query, long useCount) {
+            return query->IsClosing() && useCount == 1 && query->AllMemoryUsage == 0;
+        });
         if (Counters) {
-            Counters->Queries->Set(ChildrenSize());
+            Counters->Queries->Set(QueriesSize());
         }
         ForEachChild<TQuery>([&](TQuery* query, size_t) {
-            newPool->AddQuery(NSnapshot::TQueryPtr(query->TakeSnapshot()));
+            auto snapshot = NSnapshot::TQueryPtr(query->TakeSnapshot());
+            if (query->IsClosing()) {
+                newPool->AddClosingQuery(snapshot);
+            } else {
+                newPool->AddQuery(snapshot);
+            }
         });
     } else {
         ForEachChild<TPool>([&](TPool* pool, size_t) {
@@ -317,7 +324,9 @@ TDefaultPool::TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounter
 }
 
 NSnapshot::TPool* TDefaultPool::CreateSnapshot(const NStatic::TPoolPtr& pool) {
-    return new NSnapshot::TDefaultPool(shared_from_this(), Counters, pool);
+    auto* snapshot = new NSnapshot::TDefaultPool(shared_from_this(), Counters, pool);
+    snapshot->AllMemoryDemand = AllMemoryDemand;
+    return snapshot;
 }
 
 ///////////////////////////////////////////////////////////////////////////////

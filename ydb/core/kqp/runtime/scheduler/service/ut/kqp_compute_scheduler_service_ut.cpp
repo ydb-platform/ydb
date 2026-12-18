@@ -909,6 +909,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
 
         response->Get()->InitialMemory.reset();
         UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 0u);
+        scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0u);
     }
 

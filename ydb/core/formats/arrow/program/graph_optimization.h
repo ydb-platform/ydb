@@ -8,6 +8,7 @@
 #include <util/digest/fnv.h>
 #include <util/digest/numeric.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 class TCalculationProcessor;
@@ -140,7 +141,11 @@ public:
     TGraphNode(const ui32 id, const std::shared_ptr<IResourceProcessor>& processor)
         : Identifier(id)
         , Processor(processor) {
+<<<<<<< HEAD
         AFL_VERIFY(Processor);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Processor);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     template <class TProcessor>
@@ -162,7 +167,11 @@ private:
     ui32 NodeId = 0;
     TGraphNode* GetProducerVerified(const TResourceAddress& resourceId) const {
         auto it = Producers.find(resourceId);
+<<<<<<< HEAD
         AFL_VERIFY(it != Producers.end());
+=======
+        YDB_LOG_VERIFY_OR_THROW(it != Producers.end());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return it->second;
     }
     std::optional<TResourceAddress> GetOriginalAddress(TGraphNode* condNode) const;
@@ -209,17 +218,25 @@ private:
         return result;
     }
 
-    std::shared_ptr<NExecution::TCompiledGraph> Compile();
+    [[nodiscard]] TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> Compile();
 
     TConclusionStatus Collapse();
 
     void RegisterProducer(const TResourceAddress& resourceId, TGraphNode* node) {
+<<<<<<< HEAD
         AFL_VERIFY(Producers.emplace(resourceId, node).second);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Producers.emplace(resourceId, node).second);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     void ResetProducer(const TResourceAddress& resourceId, TGraphNode* node) {
         auto it = Producers.find(resourceId);
+<<<<<<< HEAD
         AFL_VERIFY(it != Producers.end());
+=======
+        YDB_LOG_VERIFY_OR_THROW(it != Producers.end());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         it->second = node;
     }
 
@@ -227,7 +244,10 @@ private:
         return ++NextResourceId;
     }
 
-    TGraph(std::vector<std::shared_ptr<IResourceProcessor>>&& processors, const IColumnResolver& resolver, const bool reserveIndexMemory);
+    TGraph(const IColumnResolver& resolver, const bool reserveIndexMemory);
+    // Builds the nodes and the edges of the wire program. A malformed program (a resource assigned twice, an argument
+    // without a producer) is reported as a failed conclusion.
+    [[nodiscard]] TConclusionStatus Initialize(std::vector<std::shared_ptr<IResourceProcessor>>&& processors);
 
 public:
     const std::map<ui64, std::shared_ptr<TGraphNode>>& GetNodes() const {
@@ -247,20 +267,46 @@ public:
         }
 
         void Add(const std::shared_ptr<IResourceProcessor>& processor) {
+<<<<<<< HEAD
             AFL_VERIFY(!Finished);
             Processors.emplace_back(processor);
         }
 
         void EnableIndexMemoryReserve() {
             AFL_VERIFY(!Finished);
+=======
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
+            Processors.emplace_back(processor);
+        }
+
+        void EnableDeduplication() {
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
+            DeduplicationEnabled = true;
+        }
+
+        void EnableIndexMemoryReserve() {
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             ReserveIndexMemory = true;
         }
 
         TConclusion<std::shared_ptr<NExecution::TCompiledGraph>> Finish() {
+<<<<<<< HEAD
             AFL_VERIFY(!Finished);
             Finished = true;
             TGraph graph(std::move(Processors), Resolver, ReserveIndexMemory);
             graph.Collapse();
+=======
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
+            Finished = true;
+            TGraph graph(Resolver, ReserveIndexMemory);
+            if (auto status = graph.Initialize(std::move(Processors)); status.IsFail()) {
+                return status;
+            }
+            if (auto status = graph.Collapse(DeduplicationEnabled); status.IsFail()) {
+                return status;
+            }
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             return graph.Compile();
         }
     };

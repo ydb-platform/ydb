@@ -17,6 +17,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -37,16 +38,24 @@ protected:
         return result;
     }
     virtual ui32 DoGetNullsCount() const override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
         return 0;
     }
     virtual ui32 DoGetValueRawBytes() const override {
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+        return 0;
+    }
+    virtual ui32 DoGetValueRawBytes() const override {
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return 0;
     }
 
     virtual TMinMax DoGetMinMaxScalars() const override { 
-        Y_ABORT("Not implemented");
+        YDB_ABORT_OR_THROW("Not implemented");
     }
 
     virtual TLocalDataAddress DoGetLocalData(const std::optional<TCommonChunkAddress>& chunkCurrent, const ui64 position) const override;
@@ -70,7 +79,11 @@ protected:
 
 public:
     virtual void DoVisitValues(const std::function<void(std::shared_ptr<arrow::Array>)>& /*visitor*/) const override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     bool HasSubColumn(const TString& subColumnName) const {
@@ -79,7 +92,11 @@ public:
     }
 
     void StoreSourceString(const TString& sourceDeserializationString) {
+<<<<<<< HEAD
         AFL_VERIFY(!SourceDeserializationString);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!SourceDeserializationString);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         SourceDeserializationString = sourceDeserializationString;
     }
 

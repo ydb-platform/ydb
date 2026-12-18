@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/accessor/common/additional_data.h>
 #include <ydb/core/formats/arrow/accessor/composite/accessor.h>
 #include <ydb/core/formats/arrow/save_load/loader.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -28,11 +29,19 @@ protected:
         return GetLocalChunkedArray(std::nullopt, 0).GetArray()->VisitDistinctValues(visitor);
     }
     virtual ui32 DoGetNullsCount() const override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
         return 0;
     }
     virtual ui32 DoGetValueRawBytes() const override {
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+        return 0;
+    }
+    virtual ui32 DoGetValueRawBytes() const override {
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return 0;
     }
 
@@ -40,23 +49,36 @@ protected:
         const std::optional<TCommonChunkAddress>& chunkCurrent, const ui64 position) const override;
     virtual TLocalDataAddress DoGetLocalData(
         const std::optional<TCommonChunkAddress>& /*chunkCurrent*/, const ui64 /*position*/) const override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return TLocalDataAddress(nullptr, 0, 0);
     }
 
     virtual std::shared_ptr<arrow::Scalar> DoGetScalar(const ui32 /*index*/) const override {
+<<<<<<< HEAD
         AFL_VERIFY(false)("problem", "cannot use method");
+=======
+        YDB_LOG_VERIFY_OR_THROW(false,
+            {"problem", "cannot use method"});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return nullptr;
     }
     virtual std::optional<ui64> DoGetRawSize() const override {
         return {};
     }
     virtual TMinMax DoGetMinMaxScalars() const override {
-        Y_ABORT("Not implemented");
+        YDB_ABORT_OR_THROW("Not implemented");
     }
     virtual std::shared_ptr<arrow::ChunkedArray> GetChunkedArrayTrivial() const override {
         if (!ForLazyInitialization) {
+<<<<<<< HEAD
             AFL_VERIFY(false);
+=======
+            YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             return nullptr;
         } else {
             return TBase::GetChunkedArrayTrivial();
@@ -73,7 +95,11 @@ public:
         , ForLazyInitialization(forLazyInitialization)
         , AdditionalAccessorData(std::move(additionalAccessorData))
     {
+<<<<<<< HEAD
         AFL_VERIFY(Loader);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Loader);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     TDeserializeChunkedArray(const ui64 recordsCount, const std::shared_ptr<TColumnLoader>& loader, const TStringBuf data,
@@ -84,7 +110,11 @@ public:
         , ForLazyInitialization(forLazyInitialization)
         , AdditionalAccessorData(std::move(additionalAccessorData))
     {
+<<<<<<< HEAD
         AFL_VERIFY(Loader);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Loader);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     TDeserializeChunkedArray(const ui64 recordsCount, const std::shared_ptr<TColumnLoader>& loader, const std::shared_ptr<IChunkedArray>& data,
@@ -94,7 +124,11 @@ public:
         , PredefinedArray(data)
         , ForLazyInitialization(forLazyInitialization)
     {
+<<<<<<< HEAD
         AFL_VERIFY(Loader);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Loader);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 };
 

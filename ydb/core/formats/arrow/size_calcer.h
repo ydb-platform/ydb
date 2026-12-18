@@ -9,6 +9,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_binary.h>
 #include <util/system/types.h>
 #include <util/generic/string.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -46,12 +47,20 @@ public:
     }
 
     const TString& GetSpecialKeysPayloadSafe() const {
+<<<<<<< HEAD
         AFL_VERIFY(SpecialKeysPayload);
+=======
+        YDB_LOG_VERIFY_OR_THROW(SpecialKeysPayload);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *SpecialKeysPayload;
     }
 
     const TString& GetSpecialKeysFullSafe() const {
+<<<<<<< HEAD
         AFL_VERIFY(SpecialKeysFull);
+=======
+        YDB_LOG_VERIFY_OR_THROW(SpecialKeysFull);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *SpecialKeysFull;
     }
 
@@ -72,7 +81,11 @@ public:
         , RawBytes(rawBytes)
         , SpecialKeysFull(specialKeysFull)
         , SpecialKeysPayload(specialKeysPayload) {
+<<<<<<< HEAD
         AFL_VERIFY(!!SpecialKeysPayload == !!SpecialKeysFull);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!SpecialKeysPayload == !!SpecialKeysFull);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 };
 

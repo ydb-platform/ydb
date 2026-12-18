@@ -62,6 +62,7 @@ private:
             {"txId", TxId},
             {"scanGen", ScanGen},
             {"taskIdentifier", ReadMetadataRange->GetScanIdentifier()});
+<<<<<<< HEAD
         switch (ev->GetTypeRewrite()) {
             hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleScan);
             hFunc(NKqp::TEvKqpCompute::TEvScanPing, HandleScan);
@@ -72,8 +73,30 @@ private:
             hFunc(NColumnShard::TEvPrivate::TEvTaskProcessedResult, HandleScan);
             default:
                 AFL_VERIFY(false)("unexpected_event", ev->GetTypeName());
+=======
+        try {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleScan);
+                hFunc(NKqp::TEvKqpCompute::TEvScanPing, HandleScan);
+                hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleScan);
+                hFunc(NActors::TEvents::TEvPoison, HandleScan);
+                hFunc(TEvents::TEvUndelivered, HandleScan);
+                hFunc(TEvents::TEvWakeup, HandleScan);
+                hFunc(NColumnShard::TEvPrivate::TEvTaskProcessedResult, HandleScan);
+                default:
+                    YDB_LOG_VERIFY(false,
+                        {"unexpectedEvent", ev->GetTypeName()});
+            }
+        } catch (...) {
+            // Release builds report the violated invariants of the data processing (ydb/core/formats) as exceptions:
+            // the scan fails, the node stays alive.
+            OnUnexpectedException(CurrentExceptionMessage());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
     }
+
+    // Fails the scan with the message of the exception caught on the scan path (noop after Finish()).
+    void OnUnexpectedException(const TString& message);
 
     void HandleScan(NColumnShard::TEvPrivate::TEvTaskProcessedResult::TPtr& ev);
 
@@ -83,6 +106,7 @@ private:
 
     // Returns true if it was able to produce new batch
     bool ProduceResults() noexcept;
+    bool ProduceResultsImpl();
 
     void ContinueProcessing();
 

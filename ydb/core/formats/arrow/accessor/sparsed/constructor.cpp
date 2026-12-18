@@ -2,6 +2,7 @@
 #include "constructor.h"
 
 #include <ydb/core/formats/arrow/serializer/abstract.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSparsed {
 
@@ -24,7 +25,13 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
             << " original data: " << Base64Encode(originalData));
     }
     auto rb = *rbParsed;
+<<<<<<< HEAD
     AFL_VERIFY(rb->num_columns() == 2)("count", rb->num_columns())("schema", rb->schema()->ToString());
+=======
+    YDB_LOG_VERIFY_OR_THROW(rb->num_columns() == 2,
+        {"count", rb->num_columns()},
+        {"schema", rb->schema()->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     NArrow::NAccessor::TSparsedArray::TBuilder builder(externalInfo.GetDefaultValue(), externalInfo.GetColumnType());
     builder.AddChunk(externalInfo.GetRecordsCount(), rb);
     return builder.Finish();

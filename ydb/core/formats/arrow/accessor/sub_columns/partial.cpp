@@ -1,11 +1,16 @@
 #include "constructor.h"
 #include "partial.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
 void TSubColumnsPartialArray::InitOthers(const TString& blob, const TChunkConstructionData& externalInfo,
     const std::shared_ptr<NArrow::TColumnFilter>& applyFilter, const bool deserialize) {
+<<<<<<< HEAD
     AFL_VERIFY(!OthersData);
+=======
+    YDB_LOG_VERIFY_OR_THROW(!OthersData);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto container = NSubColumns::TConstructor::BuildOthersContainer(blob, Header.GetAddressesProto(), externalInfo, deserialize);
     OthersData = NSubColumns::TOthersData(Header.GetOtherStats(), container.DetachResult());
     if (applyFilter) {
@@ -53,8 +58,13 @@ TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialA
     }
     // A matching path must be loaded before accessor creation.
     // Fetch planning and lookup use the same canonical path resolution.
+<<<<<<< HEAD
     AFL_VERIFY(!headerColumnsResult.DetachResult());
     AFL_VERIFY(!headerOthersResult.DetachResult());
+=======
+    YDB_LOG_VERIFY_OR_THROW(!headerColumnsResult.DetachResult());
+    YDB_LOG_VERIFY_OR_THROW(!headerOthersResult.DetachResult());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
 }
 

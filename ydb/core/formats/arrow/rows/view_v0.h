@@ -7,6 +7,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <util/generic/string.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -64,7 +65,11 @@ private:
         }
 
         [[nodiscard]] TConclusionStatus Next() {
+<<<<<<< HEAD
             AFL_VERIFY(!IsFinishedFlag);
+=======
+            YDB_LOG_VERIFY_OR_THROW(!IsFinishedFlag);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             if (!!CurrentValue) {
                 Values.Skip(CurrentValue->size());
             }
@@ -201,7 +206,11 @@ public:
             if (fieldIndex != ColumnIndex) {
                 return false;
             }
+<<<<<<< HEAD
             AFL_VERIFY(fieldIndex == ColumnIndex);
+=======
+            YDB_LOG_VERIFY_OR_THROW(fieldIndex == ColumnIndex);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             if (!data) {
                 return true;
             }
@@ -210,7 +219,11 @@ public:
                     Result = std::string_view(data, size);
                     return true;
                 }
+<<<<<<< HEAD
                 AFL_VERIFY(false);
+=======
+                YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
             if constexpr (arrow::has_c_type<typename TWrap::T>() && !std::is_base_of<arrow::HalfFloatType, typename TWrap::T>()) {
                 using CType = typename arrow::TypeTraits<typename TWrap::T>::CType;
@@ -218,7 +231,11 @@ public:
                     Result = *(CType*)(data);
                     return true;
                 }
+<<<<<<< HEAD
                 AFL_VERIFY(false);
+=======
+                YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
             return true;
         }

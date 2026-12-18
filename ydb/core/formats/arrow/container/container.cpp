@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/formats/arrow/common/vector_operations.h>
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -30,8 +31,13 @@ TConclusionStatus TGeneralContainer::MergeColumnsStrictly(const TGeneralContaine
 }
 
 TConclusionStatus TGeneralContainer::AddField(const std::shared_ptr<arrow::Field>& f, const std::shared_ptr<NAccessor::IChunkedArray>& data) {
+<<<<<<< HEAD
     AFL_VERIFY(f);
     AFL_VERIFY(data);
+=======
+    YDB_LOG_VERIFY_OR_THROW(f);
+    YDB_LOG_VERIFY_OR_THROW(data);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (RecordsCount && data->GetRecordsCount() != *RecordsCount) {
         return TConclusionStatus::Fail(TStringBuilder() << "inconsistency records count in new column: " << f->name()
                                                         << ". expected: " << RecordsCount << ", reality: " << data->GetRecordsCount());
@@ -69,6 +75,7 @@ void TGeneralContainer::Initialize() {
     if (Schema->num_fields() == 0) {
         recordsCount = 0;
     }
+<<<<<<< HEAD
     AFL_VERIFY(Schema->num_fields() == (i32)Columns.size())("schema", Schema->num_fields())("columns", Columns.size());
     for (i32 i = 0; i < Schema->num_fields(); ++i) {
         AFL_VERIFY(Columns[i]);
@@ -83,6 +90,26 @@ void TGeneralContainer::Initialize() {
     }
     AFL_VERIFY(recordsCount);
     AFL_VERIFY(!RecordsCount || *RecordsCount == *recordsCount);
+=======
+    YDB_LOG_VERIFY_OR_THROW(Schema->num_fields() == (i32)Columns.size(),
+        {"schema", Schema->num_fields()},
+        {"columns", Columns.size()});
+    for (i32 i = 0; i < Schema->num_fields(); ++i) {
+        YDB_LOG_VERIFY_OR_THROW(Columns[i]);
+        YDB_LOG_VERIFY_OR_THROW(Schema->field(i)->type()->Equals(Columns[i]->GetDataType()));
+        if (!recordsCount) {
+            recordsCount = Columns[i]->GetRecordsCount();
+        } else {
+            YDB_LOG_VERIFY_OR_THROW(*recordsCount == Columns[i]->GetRecordsCount(),
+                {"event", "inconsistency_records_count"},
+                {"expect", *recordsCount},
+                {"real", Columns[i]->GetRecordsCount()},
+                {"fieldName", Schema->field(i)->name()});
+        }
+    }
+    YDB_LOG_VERIFY_OR_THROW(recordsCount);
+    YDB_LOG_VERIFY_OR_THROW(!RecordsCount || *RecordsCount == *recordsCount);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     RecordsCount = *recordsCount;
 }
 
@@ -110,7 +137,11 @@ TGeneralContainer::TGeneralContainer(
 TGeneralContainer::TGeneralContainer(const std::shared_ptr<arrow::Table>& table)
     : RecordsCount(TValidator::CheckNotNull(table)->num_rows())
     , Schema(std::make_shared<NModifier::TSchema>(TValidator::CheckNotNull(table)->schema())) {
+<<<<<<< HEAD
     AFL_VERIFY(table);
+=======
+    YDB_LOG_VERIFY_OR_THROW(table);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     for (auto&& i : table->columns()) {
         if (i->num_chunks() == 1) {
             Columns.emplace_back(std::make_shared<NAccessor::TTrivialArray>(i->chunk(0)));
@@ -124,7 +155,11 @@ TGeneralContainer::TGeneralContainer(const std::shared_ptr<arrow::Table>& table)
 TGeneralContainer::TGeneralContainer(const std::shared_ptr<arrow::RecordBatch>& table)
     : RecordsCount(TValidator::CheckNotNull(table)->num_rows())
     , Schema(std::make_shared<NModifier::TSchema>(TValidator::CheckNotNull(table)->schema())) {
+<<<<<<< HEAD
     AFL_VERIFY(table);
+=======
+    YDB_LOG_VERIFY_OR_THROW(table);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     for (auto&& i : table->columns()) {
         Columns.emplace_back(std::make_shared<NAccessor::TTrivialArray>(i));
     }
@@ -138,7 +173,14 @@ TGeneralContainer::TGeneralContainer(const ui32 recordsCount)
 
 std::shared_ptr<NAccessor::IChunkedArray> TGeneralContainer::GetAccessorByNameVerified(const std::string& fieldId) const {
     auto result = GetAccessorByNameOptional(fieldId);
+<<<<<<< HEAD
     AFL_VERIFY(result)("event", "cannot_find_accessor_in_general_container")("field_id", fieldId)("schema", Schema->ToString());
+=======
+    YDB_LOG_VERIFY_OR_THROW(result,
+        {"event", "cannot_find_accessor_in_general_container"},
+        {"fieldId", fieldId},
+        {"schema", Schema->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return result;
 }
 
@@ -162,21 +204,36 @@ std::shared_ptr<arrow::Table> TGeneralContainer::BuildTableOptional(const TTable
         if (!count) {
             count = columns.back()->length();
         } else {
+<<<<<<< HEAD
             AFL_VERIFY(*count == columns.back()->length())("count", count)("local", columns.back()->length());
+=======
+            YDB_LOG_VERIFY_OR_THROW(*count == columns.back()->length(),
+                {"count", count},
+                {"local", columns.back()->length()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
         fields.emplace_back(Schema->field(i));
     }
     if (fields.empty()) {
         return nullptr;
     }
+<<<<<<< HEAD
     AFL_VERIFY(count);
+=======
+    YDB_LOG_VERIFY_OR_THROW(count);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return arrow::Table::Make(std::make_shared<arrow::Schema>(fields), columns, *count);
 }
 
 std::shared_ptr<arrow::Table> TGeneralContainer::BuildTableVerified(const TTableConstructionContext& context) const {
     auto result = BuildTableOptional(context);
+<<<<<<< HEAD
     AFL_VERIFY(result);
     AFL_VERIFY(!context.GetColumnNames() || result->schema()->num_fields() == (i32)context.GetColumnNames()->size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(result);
+    YDB_LOG_VERIFY_OR_THROW(!context.GetColumnNames() || result->schema()->num_fields() == (i32)context.GetColumnNames()->size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return result;
 }
 
@@ -185,7 +242,13 @@ std::shared_ptr<NArrow::NAccessor::IChunkedArray> TGeneralContainer::GetAccessor
     if (idx == -1) {
         return nullptr;
     }
+<<<<<<< HEAD
     AFL_VERIFY((ui32)idx < Columns.size())("idx", idx)("count", Columns.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW((ui32)idx < Columns.size(),
+        {"idx", idx},
+        {"count", Columns.size()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return Columns[idx];
 }
 
@@ -242,7 +305,11 @@ NJson::TJsonValue TGeneralContainer::DebugJson(const bool withData) const {
 
 TConclusion<std::shared_ptr<arrow::Scalar>> IFieldsConstructor::GetDefaultColumnElementValue(
     const std::shared_ptr<arrow::Field>& field, const bool force) const {
+<<<<<<< HEAD
     AFL_VERIFY(field);
+=======
+    YDB_LOG_VERIFY_OR_THROW(field);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto result = DoGetDefaultColumnElementValue(field->name());
     if (result) {
         return result;

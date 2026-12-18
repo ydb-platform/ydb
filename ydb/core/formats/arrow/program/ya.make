@@ -8,7 +8,15 @@ PEERDIR(
     ydb/core/formats/arrow/accessor/plain
     ydb/core/formats/arrow/accessor/sub_columns
     ydb/core/formats/arrow/filter
+<<<<<<< HEAD
 
+=======
+    ydb/core/formats/arrow/program/index_check
+    ydb/library/actors/core
+    ydb/library/conclusion
+    ydb/library/conclusion/verify
+    ydb/library/services
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     yql/essentials/core/arrow_kernels/registry
     yql/essentials/core/arrow_kernels/request
     yql/essentials/minikql/comp_nodes/llvm16

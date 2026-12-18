@@ -22,12 +22,18 @@ void TPredicateFilter::ReportTracing(NCommon::IDataSource& source, const TFetchi
 }
 
 TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
-    auto filter = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
+    auto filterConclusion = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
         source.GetStageData().GetTable().ToGeneralContainer(source.GetContext()->GetCommonContext()->GetResolver(),
             source.GetContext()->GetReadMetadata()->GetPKRangesFilter().GetColumnIds(
                 source.GetContext()->GetReadMetadata()->GetResultSchema()->GetIndexInfo()), true));
+    if (filterConclusion.IsFail()) {
+        return filterConclusion.GetError();
+    }
+    const auto& filter = *filterConclusion;
     const ui32 filteredRows = filter.GetFilteredCount().value_or(source.GetRecordsCount());
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     source.GetContext()->GetCommonContext()->GetCounters().OnPredicateFilterInvocation();
     ReportTracing(source, step, filteredRows);
     return TExecutionResult::Done();
@@ -71,7 +77,9 @@ TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSo
             filter.Add(!filterFlags->GetView(i));
         }
     }
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     ReportTracing(source, step);
     return TExecutionResult::Done();
 }
@@ -87,7 +95,9 @@ TConclusion<TExecutionResult> TShardingFilter::DoExecuteInplace(NCommon::IDataSo
     const auto& shardingInfo = source.GetContext()->GetReadMetadata()->GetRequestShardingInfo()->GetShardingInfo();
     const std::set<ui32> ids = source.GetContext()->GetCommonContext()->GetResolver()->GetColumnIdsSetVerified(shardingInfo->GetColumnNames());
     auto filter = shardingInfo->GetFilter(source.GetStageData().GetTable().ToTable(ids, source.GetContext()->GetCommonContext()->GetResolver()));
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = source.MutableStageData().AddFilter(filter); status.IsFail()) {
+        return status;
+    }
     ReportTracing(source, step);
     return TExecutionResult::Done();
 }
@@ -99,7 +109,9 @@ void TFilterCutLimit::ReportTracing(NCommon::IDataSource& source, const TFetchin
 }
 
 TConclusion<TExecutionResult> TFilterCutLimit::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
-    source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse);
+    if (const auto status = source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse); status.IsFail()) {
+        return status;
+    }
     ReportTracing(source, step);
     return TExecutionResult::Done();
 }
@@ -418,8 +430,29 @@ void TDuplicateFilter::TFilterSubscriber::OnFilterReady(NArrow::TColumnFilter&& 
 
     ReportTracing(source);
 
+<<<<<<< HEAD
     if (const std::shared_ptr<NArrow::TColumnFilter> appliedFilter = source.GetStageData().GetAppliedFilter()) {
         filter = filter.ApplyFilterFrom(*appliedFilter);
+=======
+    if (OutputResourceId) {
+        auto& resources = source.GetExecutionContext().GetExecutionVisitorVerified()->MutableContext().MutableResources();
+        const auto status = NArrow::NSSA::TDeduplicationProcessor::SetResult(resources, *OutputResourceId, std::move(filter));
+        if (status.IsFail()) {
+            OnFailure(status.GetErrorMessage());
+            return;
+        }
+        // Resume the same fetching-script step. TProgramStep advances the
+        // completed SSA node and evaluates the remaining AND/filter/projection.
+    } else {
+        if (const auto appliedFilter = source.GetStageData().GetAppliedFilter()) {
+            filter = filter.ApplyFilterFrom(*appliedFilter);
+        }
+        if (const auto status = source.MutableStageData().AddFilter(std::move(filter)); status.IsFail()) {
+            OnFailure(status.GetErrorMessage());
+            return;
+        }
+        Step.Next();
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
     source.MutableStageData().AddFilter(std::move(filter));
     Step.Next();

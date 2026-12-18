@@ -11,6 +11,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <util/string/builder.h>
 #include <util/system/types.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -49,7 +50,11 @@ public:
     }
 
     ui32 GetRecordsCount() const {
+<<<<<<< HEAD
         AFL_VERIFY(RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(RecordsCount);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *RecordsCount;
     }
 
@@ -71,7 +76,11 @@ public:
     }
 
     ui64 num_rows() const {
+<<<<<<< HEAD
         AFL_VERIFY(RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(RecordsCount);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *RecordsCount;
     }
 
@@ -80,7 +89,11 @@ public:
     }
 
     const std::shared_ptr<NAccessor::IChunkedArray>& GetColumnVerified(const ui32 idx) const {
+<<<<<<< HEAD
         AFL_VERIFY(idx < Columns.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(idx < Columns.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Columns[idx];
     }
 

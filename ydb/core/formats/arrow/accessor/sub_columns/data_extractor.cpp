@@ -7,12 +7,18 @@
 #include <yql/essentials/types/binary_json/format.h>
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/binary_json/write.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 TConclusionStatus TJsonScanExtractor::DoAddDataToBuilders(const std::shared_ptr<arrow::Array>& sourceArray, TDataBuilder& dataBuilder) const {
+<<<<<<< HEAD
     AFL_VERIFY(sourceArray->type()->id() == arrow::binary()->id())
               ("sourceArray->type()->id()", (int)sourceArray->type()->id());
+=======
+    YDB_LOG_VERIFY_OR_THROW(sourceArray->type()->id() == arrow::binary()->id(),
+        {"sourceArrayTypeId", (int)sourceArray->type()->id()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (!sourceArray->length()) {
         return TConclusionStatus::Success();
     }

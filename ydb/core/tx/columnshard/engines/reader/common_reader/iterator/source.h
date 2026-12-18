@@ -74,7 +74,7 @@ public:
         OnFinishProgramStepExecution();
     }
 
-    void Start(IDataSource& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program,
+    [[nodiscard]] TConclusionStatus Start(IDataSource& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program,
         const TFetchingScriptCursor& step);
 
     void Stop();

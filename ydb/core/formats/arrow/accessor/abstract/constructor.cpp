@@ -1,5 +1,6 @@
 #include "constructor.h"
 #include <ydb/core/formats/arrow/accessor/plain/constructor.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #include <google/protobuf/util/message_differencer.h>
 
@@ -28,10 +29,20 @@ TConclusion<std::shared_ptr<IChunkedArray>> IConstructor::Reconstruct(
 
 TBlobWithAdditionalAccessorData IConstructor::SerializeToBlobAndMeta(
     const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const {
+<<<<<<< HEAD
     AFL_VERIFY(columnData);
     AFL_VERIFY(columnData->GetType() == Type)("column", columnData->GetType())("current", Type);
     AFL_VERIFY(columnData->GetDataType()->Equals(externalInfo.GetColumnType()))("column", columnData->GetDataType()->ToString())(
         "external", externalInfo.GetColumnType()->ToString());
+=======
+    YDB_LOG_VERIFY_OR_THROW(columnData);
+    YDB_LOG_VERIFY_OR_THROW(columnData->GetType() == Type,
+        {"column", columnData->GetType()},
+        {"current", Type});
+    YDB_LOG_VERIFY_OR_THROW(columnData->GetDataType()->Equals(externalInfo.GetColumnType()),
+        {"column", columnData->GetDataType()->ToString()},
+        {"external", externalInfo.GetColumnType()->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return DoSerializeToBlobAndMeta(columnData, externalInfo);
 }
 

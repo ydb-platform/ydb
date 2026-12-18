@@ -1,7 +1,11 @@
 YQL_LIBRARY()
 
 PEERDIR(
+<<<<<<< HEAD
     contrib/libs/protobuf
+=======
+    ydb/library/conclusion/verify
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     contrib/libs/apache/arrow
     contrib/libs/apache/arrow_next
     ydb/library/conclusion

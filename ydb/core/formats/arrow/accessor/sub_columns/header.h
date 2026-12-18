@@ -2,6 +2,7 @@
 #include "stats.h"
 
 #include <ydb/core/formats/arrow/accessor/common/chunk_data.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -62,7 +63,13 @@ public:
     }
 
     TReadRange GetColumnReadRange(const ui32 idx) const {
+<<<<<<< HEAD
         AFL_VERIFY(idx < (ui32)AddressesProto.GetKeyColumns().size())("count", AddressesProto.GetKeyColumns().size())("idx", idx);
+=======
+        YDB_LOG_VERIFY_OR_THROW(idx < (ui32)AddressesProto.GetKeyColumns().size(),
+            {"count", AddressesProto.GetKeyColumns().size()},
+            {"idx", idx});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         ui32 idxLocal = 0;
         ui32 predShift = 0;
         for (auto&& i : AddressesProto.GetKeyColumns()) {
@@ -72,7 +79,11 @@ public:
             ++idxLocal;
             predShift += i.GetSize();
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return TReadRange(0, 0);
     }
 

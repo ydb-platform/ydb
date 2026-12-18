@@ -1671,8 +1671,10 @@ private:
             switch (exportInfo->State) {
             case EState::Cancellation:
                 if (itemIdx < exportInfo->Items.size()) {
-                    if (isMultipleMods) {
-                        txId = GetActiveBackupTxId(*exportInfo, itemIdx);
+                    // A different backup may be holding the table. Only cancel our proposal.
+                    const TTxId proposedTxId(record.GetTxId());
+                    if (isMultipleMods && GetActiveBackupTxId(*exportInfo, itemIdx) == proposedTxId) {
+                        txId = proposedTxId;
                     }
                     break;
                 }

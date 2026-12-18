@@ -3229,9 +3229,9 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         CheckNoS3Prefix({ "/backup/" });
     }
 
-    Y_UNIT_TEST(ChecksumExportRejectsUnrelatedBackup) {
+    Y_UNIT_TEST_TWIN(ChecksumExportRejectsUnrelatedBackup, CancelBeforeReply) {
         Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(false);
+        Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(CancelBeforeReply);
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(Runtime(), [](auto& ev) {
             return ev->Get()->Record.GetTransaction(0).GetBackup().GetComputeTableChecksum();
@@ -3257,13 +3257,38 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             return !competingShards.empty();
         });
 
+        const auto backupTxId = proposals.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(Runtime(), [backupTxId](auto& ev) {
+            return ev->Get()->Record.GetTxId() == backupTxId;
+        });
         proposals.Stop().Unblock();
+        Runtime().WaitFor("backup conflict", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusMultipleModifications);
+
+        if (CancelBeforeReply) {
+            auto observer = Runtime().template AddObserver<TEvSchemeShard::TEvCancelTx>([&](auto& ev) {
+                UNIT_ASSERT_VALUES_UNEQUAL(ev->Get()->Record.GetTargetTxId(), competingTxId);
+            });
+            TestCancelExport(Runtime(), 103, "/MyRoot", exportId);
+            TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> subscriptions(Runtime(), [](auto& ev) {
+                return ev->Get()->Record.GetTxId() == competingTxId;
+            });
+            replies.Stop().Unblock();
+            Runtime().WaitFor("cleanup waiting for competing backup", [&] { return !subscriptions.empty(); });
+            subscriptions.Stop().Unblock();
+            competingShards.Stop().Unblock();
+        } else {
+            replies.Stop().Unblock();
+        }
         Env().TestWaitNotification(Runtime(), exportId);
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         CheckNoSuchS3Files({ "/backup/table/data_complete.json", "/backup/export_complete.json" });
 
-        competingShards.Stop().Unblock();
+        if (!CancelBeforeReply) {
+            competingShards.Stop().Unblock();
+        }
         Env().TestWaitNotification(Runtime(), competingTxId);
+        CheckHasAllS3Files({ "/other-destination/data_00.csv", "/other-destination/data_01.csv" });
     }
 
     Y_UNIT_TEST(CompletionMarkerLateCancellation) {

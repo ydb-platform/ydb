@@ -15,7 +15,6 @@
 
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/util/backoff.h>
-#include <library/cpp/json/json_value.h>
 #include <util/generic/hash_multi_map.h>
 #include <ydb/core/mind/bscontroller/group_mapper.h>
 
@@ -392,11 +391,10 @@ namespace NKikimr::NStorage {
 
         // currently active storage config
         TStorageConfigPtr StorageConfig;
-        TString MainConfigYaml; // the part we have to push (unless this is storage-only) to console
+        TString MainConfigYaml; // YAML sent to Console
         std::optional<ui64> MainConfigYamlVersion;
-        TString MainConfigFetchYaml; // the part we would get is we fetch from console
+        TString MainConfigFetchYaml; // YAML returned by Console
         ui64 MainConfigFetchYamlHash = 0;
-        std::optional<TString> StorageConfigYaml; // set if dedicated storage yaml is enabled; otherwise nullopt
 
         // base config from config file
         TStorageConfigPtr BaseConfig;
@@ -1264,7 +1262,8 @@ namespace NKikimr::NStorage {
     std::optional<TString> DecomposeConfig(const TString& configComposite, TString *mainConfigYaml,
         ui64 *mainConfigVersion, TString *mainConfigFetchYaml);
 
-    std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config);
+    inline constexpr char UnsupportedStorageYaml[] = "Dedicated storage configuration (storage.yaml) is no longer supported. "
+        "Switch to a single config.yaml with the previous version before upgrading.";
 
     void UpdateClusterStateGuid(NKikimrBridge::TClusterState *clusterState);
 
@@ -1323,11 +1322,6 @@ namespace NKikimr::NStorage {
     // resolved.
     std::optional<TBridgePileId> ResolveNodePileId(const std::optional<NKikimrBridge::TPileRegistry>& registry,
         const TNodeLocation& location);
-
-    // Bridge config nodes get from the main config merged with the storage one, where the main config has precedence;
-    // storageConfig is null when there is no dedicated storage config. Empty when neither of them has the section.
-    NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
-        const NJson::TJsonValue *storageConfig, bool allowUnknownFields);
 
     std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
         const NKikimrBridge::TBackupPileConfig *backup);

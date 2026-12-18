@@ -570,4 +570,7 @@ message TFeatureFlags {
     optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
      // Skip topics with restricted write mode when starting a read session with eligible topics.
     optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+    // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
+    // Until either layout is complete, handoffs can also restore a missing copy.
+    optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
 }

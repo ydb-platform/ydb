@@ -139,6 +139,10 @@ inline constexpr std::string_view kTopicReaderCommitAcknowledged    = "ydb.topic
 inline constexpr std::string_view kTopicReaderPartitionSessionCount = "ydb.topic.reader.partition_session.count";
 inline constexpr std::string_view kTopicReaderCommitOffsetLagMax    = "ydb.topic.reader.commit_offset.lag.max";
 
+inline constexpr std::string_view kTopicReaderLocalBufferMessages = "ydb.topic.reader.local_buffer.messages";
+inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax = "ydb.topic.reader.local_buffer.message_age.max";
+inline constexpr std::string_view kTopicReaderCreditBalanceBytes = "ydb.topic.reader.credit_balance_bytes";
+
 inline constexpr std::string_view kTopicReaderCompressionDuration = "ydb.topic.reader.compression.duration";
 inline constexpr std::string_view kTopicReaderMessageProcessingDuration = "ydb.topic.reader.message.processing.duration";
 
@@ -164,6 +168,13 @@ inline constexpr std::string_view kTopicReaderCommitOffsetLagMax =
     "Maximum current offset distance between a Topic commit request end and its acknowledged committed offset across active partition sessions.";
 inline constexpr std::string_view kTopicReaderPartitionSessionCount =
     "Current number of partition sessions assigned to the reader, including sessions awaiting start confirmation or graceful release; terminal readers contribute zero.";
+
+inline constexpr std::string_view kTopicReaderLocalBufferMessages =
+    "Current number of logical messages across all topics owned by the Reader and not yet delivered to the application.";
+inline constexpr std::string_view kTopicReaderLocalBufferMessageAgeMax =
+    "Current age in seconds of the oldest logical message across all topics owned by the Reader and not yet delivered to the application.";
+inline constexpr std::string_view kTopicReaderCreditBalanceBytes =
+    "Reader-wide signed sum of requested bytes minus received bytes for active Topic read streams.";
 
 inline constexpr std::string_view kTopicReaderCompressionDuration =
     "Elapsed seconds inside one Topic codec decompression call, excluding SDK queue wait and all work before and after the codec call.";

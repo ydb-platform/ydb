@@ -21,6 +21,8 @@
 
 #include <google/protobuf/util/time_util.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
 namespace NKikimr {
@@ -622,6 +624,58 @@ THolder<TEvIndexBuilder::TEvCancelRequest> CancelIndexBuildPropose(
     return MakeHolder<TEvIndexBuilder::TEvCancelRequest>(ui64(indexBuildId), domainPath.PathString(), ui64(indexBuildId));
 }
 
+static bool HasSavedTopicRanges(const Ydb::Topic::DescribeTopicResult& topic) {
+    // A single partition covers the whole key space and has no explicit bounds.
+    if (topic.partitions_size() == 1 && topic.partitioning_settings().min_active_partitions() == 1) {
+        return true;
+    }
+
+    return AnyOf(topic.partitions(), [](const auto& partition) {
+        return partition.has_key_range();
+    });
+}
+
+static bool RestoreTopicPartitionBoundaries(
+    const Ydb::Topic::DescribeTopicResult& topic,
+    NKikimrSchemeOp::TCreateCdcStream& stream,
+    TString& error)
+{
+    if (topic.partitions_size() != topic.partitioning_settings().min_active_partitions()) {
+        error = "CDC topic partition count does not match min_active_partitions";
+        return false;
+    }
+
+    TStringBuf previousEnd;
+    for (int i = 0; i < topic.partitions_size(); ++i) {
+        const auto& partition = topic.partitions(i);
+        if (partition.partition_id() != i) {
+            error = TStringBuilder() << "Unexpected CDC topic partition id " << partition.partition_id() << " at position " << i;
+            return false;
+        }
+
+        const auto& range = partition.key_range();
+        if (range.from_bound() != previousEnd) {
+            error = TStringBuilder() << "Unexpected lower bound for CDC topic partition " << i;
+            return false;
+        }
+
+        const bool last = i + 1 == topic.partitions_size();
+        const bool unbounded = range.to_bound().empty();
+        if (unbounded != last) {
+            error = TStringBuilder() << "Invalid upper bound for CDC topic partition " << i;
+            return false;
+        }
+
+        if (!last) {
+            stream.AddTopicPartitionBoundaries(range.to_bound());
+            previousEnd = range.to_bound();
+        }
+    }
+
+    stream.SetTopicPartitions(topic.partitions_size());
+    return true;
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -635,6 +689,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     const auto& changefeed = importChangefeedTopic.GetChangefeed();
     const auto& topic = importChangefeedTopic.GetTopic();
 
+    const TPath dstPath = TPath::Init(item.DstPathId, ss);
+    if (!dstPath->IsTable()) {
+        error = TStringBuilder() << "Cannot restore a changefeed on " << dstPath.PathString()
+            << ": changefeeds require a row table";
+        return nullptr;
+    }
+
     auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
     auto& record = propose->Record;
 
@@ -643,7 +704,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     modifyScheme.SetInternal(true);
     auto& cdcStream = *modifyScheme.MutableCreateCdcStream();
 
-    const TPath dstPath = TPath::Init(item.DstPathId, ss);
     modifyScheme.SetWorkingDir(dstPath.Parent().PathString());
     cdcStream.SetTableName(dstPath.LeafName());
 
@@ -657,45 +717,39 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
 
-    auto tableDesc = GetTableDescription(ss, dstPath->PathId);
-    Y_ABORT_UNLESS(!tableDesc.GetKeyColumnIds().empty());
-    const auto& keyId = tableDesc.GetKeyColumnIds()[0];
-    bool isPartitioningAvailable = false;
-
-    // Explicit specification of the number of partitions when creating CDC
-    // is possible only if the first component of the primary key
-    // of the source table is Uint32 or Uint64
-    for (const auto& column : tableDesc.GetColumns()) {
-        if (column.GetId() == keyId) {
-            isPartitioningAvailable = column.GetType() == "Uint32" || column.GetType() == "Uint64";
-            break;
-        }
-    }
-
     if (topic.has_partitioning_settings()) {
-        if (isPartitioningAvailable) {
-            i64 minActivePartitions =
-                topic.partitioning_settings().min_active_partitions();
+        const auto& settings = topic.partitioning_settings();
+        const bool topicAutoPartitioning = settings.has_auto_partitioning_settings()
+            && settings.auto_partitioning_settings().strategy() != Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED;
+        const i64 minActivePartitions = settings.min_active_partitions();
+        const bool staticJsonTopic = !topicAutoPartitioning
+            && cdcStreamDescription.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatProto;
+
+        const auto& table = *ss->Tables.at(dstPath->PathId);
+        Y_ABORT_UNLESS(!table.KeyColumnIds.empty());
+        const auto keyType = table.Columns.at(table.KeyColumnIds.front()).PType.GetTypeId();
+
+        if (staticJsonTopic && HasSavedTopicRanges(topic)) {
+            if (!RestoreTopicPartitionBoundaries(topic, cdcStream, error)) {
+                return nullptr;
+            }
+        } else if (EqualToOneOf(keyType, NScheme::NTypeIds::Uint32, NScheme::NTypeIds::Uint64)) {
             if (minActivePartitions < 0) {
                 error = "minActivePartitions must be >= 0";
                 return nullptr;
-            } else if (minActivePartitions == 0) {
-                minActivePartitions = 1;
             }
             if (minActivePartitions > Max<ui32>()) {
                 // Internal fields are uint32, a larger value would silently truncate.
                 error = TStringBuilder() << "min_active_partitions must not exceed " << Max<ui32>();
                 return nullptr;
             }
-            cdcStream.SetTopicPartitions(minActivePartitions);
+            cdcStream.SetTopicPartitions(std::max<i64>(minActivePartitions, 1));
         }
 
-        if (topic.partitioning_settings().has_auto_partitioning_settings()) {
-            auto& partitioningSettings = topic.partitioning_settings().auto_partitioning_settings();
-            cdcStream.SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
+        if (settings.has_auto_partitioning_settings()) {
+            cdcStream.SetTopicAutoPartitioning(topicAutoPartitioning);
 
-            i64 maxActivePartitions =
-                topic.partitioning_settings().max_active_partitions();
+            i64 maxActivePartitions = settings.max_active_partitions();
             if (maxActivePartitions < 0) {
                 error = "maxActivePartitions must be >= 0";
                 return nullptr;

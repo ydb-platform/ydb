@@ -588,6 +588,9 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.HasCompressedStorageYaml()) {
+            return UnsupportedStorageYaml;
+        }
         if (config.GetSchemeBoardReplicaGroup() == 1) {
             return "The original SchemeBoard replica group must use the default identifier";
         }

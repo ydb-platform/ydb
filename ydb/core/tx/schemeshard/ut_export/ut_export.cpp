@@ -811,10 +811,10 @@ namespace {
             TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_TRACE);
             TTestEnv::SetVerboseLogPriority(Runtime(), NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
 
-            THolder<IEventHandle> delayed;
+            TVector<THolder<IEventHandle>> delayed;
             auto prevObserver = Runtime().SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
                 if (delayFunc(ev)) {
-                    delayed.Reset(ev.Release());
+                    delayed.emplace_back(ev.Release());
                     return TTestActorRuntime::EEventAction::DROP;
                 }
                 return TTestActorRuntime::EEventAction::PROCESS;
@@ -839,10 +839,10 @@ namespace {
                 UNIT_ASSERT(!line.contains("end_time"));
             }
 
-            if (!delayed) {
+            if (delayed.empty()) {
                 TDispatchOptions opts;
                 opts.FinalEvents.emplace_back([&delayed](IEventHandle&) -> bool {
-                    return bool(delayed);
+                    return !delayed.empty();
                 });
                 Runtime().DispatchEvents(opts);
             }
@@ -850,7 +850,9 @@ namespace {
             Runtime().SetObserverFunc(prevObserver);
 
             TestCancelExport(Runtime(), ++txId, "/MyRoot", exportId);
-            Runtime().Send(delayed.Release(), 0, true);
+            for (auto& event : delayed) {
+                Runtime().Send(event.Release(), 0, true);
+            }
             Env().TestWaitNotification(Runtime(), exportId);
 
             // Check audit record for export end

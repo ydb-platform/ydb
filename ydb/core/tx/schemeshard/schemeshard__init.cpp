@@ -18,6 +18,8 @@
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/util/pb.h>
 
+#include <ydb/library/aclib/protos/acl/acl.pb.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -955,6 +957,85 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         return true;
     }
 
+    static bool HasValidSnapshotKeyColumns(const NKikimrSchemeOp::TTableDescription& table, bool skipBuildInProgress = false) {
+        if (!table.KeyColumnNamesSize() || table.KeyColumnNamesSize() != table.KeyColumnIdsSize()) {
+            return false;
+        }
+
+        THashMap<ui32, TStringBuf> keys;
+        for (size_t i = 0; i < table.KeyColumnIdsSize(); ++i) {
+            if (!keys.emplace(table.GetKeyColumnIds(i), table.GetKeyColumnNames(i)).second) {
+                return false;
+            }
+        }
+
+        for (const auto& column : table.GetColumns()) {
+            const auto it = keys.find(column.GetId());
+            if (it != keys.end()) {
+                if (it->second != column.GetName() || (skipBuildInProgress && column.GetIsBuildInProgress())) {
+                    return false;
+                }
+                keys.erase(it);
+            }
+        }
+        return keys.empty();
+    }
+
+    static bool HasValidSnapshotAcl(const NKikimrSchemeOp::TDirEntry& entry) {
+        NACLibProto::TACL acl;
+        return acl.ParseFromString(entry.GetACL()) && acl.ParseFromString(entry.GetEffectiveACL());
+    }
+
+    static TString ValidateSnapshotRowTable(const NKikimrSchemeOp::TTableDescription& table) {
+        // Split key conversion requires a type for every key column ID.
+        if (!HasValidSnapshotKeyColumns(table)) {
+            return "invalid primary key column IDs in row table description";
+        }
+
+        for (const auto& index : table.GetTableIndexes()) {
+            if (index.GetType() == NKikimrSchemeOp::EIndexTypeInvalid) {
+                return TStringBuilder() << "invalid type of index '" << index.GetName() << "'";
+            }
+
+            for (const auto& implTable : index.GetIndexImplTableDescriptions()) {
+                // Global index settings convert split keys using DescribeTableResult, which skips building columns.
+                if (implTable.SplitBoundarySize() && !HasValidSnapshotKeyColumns(implTable, /*skipBuildInProgress*/ true)) {
+                    return TStringBuilder() << "invalid primary key column IDs in implementation table for index '" << index.GetName() << "'";
+                }
+            }
+        }
+
+        THashSet<TStringBuf> sequences;
+        for (const auto& sequence : table.GetSequences()) {
+            sequences.insert(sequence.GetName());
+        }
+        for (const auto& column : table.GetColumns()) {
+            if (column.HasDefaultFromSequence() && !sequences.contains(column.GetDefaultFromSequence())) {
+                return TStringBuilder() << "missing sequence '" << column.GetDefaultFromSequence()
+                    << "' referenced by column '" << column.GetName() << "'";
+            }
+        }
+        return {};
+    }
+
+    static TString ValidateTableSchemeSnapshot(const NKikimrSchemeOp::TPathDescription& description,
+            const NKikimrSchemeOp::TChangefeedUnderlyingTopics& topics) {
+        if (description.HasTable() && description.HasColumnTableDescription()) {
+            return "contains both row and column table descriptions";
+        }
+        // ACL conversion constructs TACL with a fatal check on protobuf parsing.
+        if (!HasValidSnapshotAcl(description.GetSelf())) {
+            return "malformed table ACL";
+        }
+        for (const auto& topic : topics.GetChangefeedUnderlyingTopics()) {
+            if (!HasValidSnapshotAcl(topic.GetSelf())) {
+                return "malformed changefeed topic ACL";
+            }
+        }
+
+        return description.HasTable() ? ValidateSnapshotRowTable(description.GetTable()) : TString{};
+    }
+
     static TString ParseTableSchemeSnapshot(const TString& tableDesc, const TString& changefeedUnderlyingTopics,
             NKikimrSchemeOp::TPathDescription& description, NKikimrSchemeOp::TChangefeedUnderlyingTopics& topics) {
         if (!ParseFromStringNoSizeLimit(description, tableDesc)) {
@@ -962,6 +1043,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
         if (changefeedUnderlyingTopics && !ParseFromStringNoSizeLimit(topics, changefeedUnderlyingTopics)) {
             return "Cannot parse changefeed topics in persisted table scheme snapshot";
+        }
+        if (auto error = ValidateTableSchemeSnapshot(description, topics)) {
+            return TStringBuilder() << "Invalid persisted table scheme snapshot: " << error;
         }
         return {};
     }

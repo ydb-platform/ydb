@@ -107,6 +107,10 @@ static const NKikimrSchemeOp::TBackupTask* FindTableSchemeSnapshot(TSchemeShard*
 
 static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
     for (const auto& index : table.GetTableIndexes()) {
+        if (index.GetType() == NKikimrSchemeOp::EIndexTypeInvalid) {
+            error = TStringBuilder() << "Invalid type of index '" << index.GetName() << "' in table description";
+            return false;
+        }
         if (!NBackup::RequiresIndexRebuild(index.GetType()) && !HasCompleteIndexImplTableDescriptions(index, &error)) {
             return false;
         }
@@ -115,29 +119,29 @@ static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableD
 }
 
 static TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(const NKikimrSchemeOp::TTableDescription& table, bool encrypted) {
-    TString error;
-    if (!ValidateMaterializedIndexDescriptions(table, error)) {
-        return TConclusionStatus::Fail(error);
-    }
-
-    if (!encrypted) {
-        // Plaintext exports use the impl table paths directly.
-        return TVector<NBackup::TIndexMetadata>{};
-    }
-
-    Ydb::Table::CreateTableRequest scheme;
-    NKikimrMiniKQL::TType mkqlKeyType;
     try {
+        TString error;
+        if (!ValidateMaterializedIndexDescriptions(table, error)) {
+            return TConclusionStatus::Fail(error);
+        }
+
+        if (!encrypted) {
+            // Plaintext exports use the impl table paths directly.
+            return TVector<NBackup::TIndexMetadata>{};
+        }
+
+        Ydb::Table::CreateTableRequest scheme;
+        NKikimrMiniKQL::TType mkqlKeyType;
         FillColumnDescription(scheme, mkqlKeyType, table);
         FillTableBoundary(scheme, table, mkqlKeyType);
         FillIndexDescription(scheme, table);
+
+        const auto& featureFlags = AppData()->FeatureFlags;
+        const ui32 changefeedsCount = featureFlags.GetEnableChangefeedsExport() ? table.CdcStreamsSize() : 0;
+        return NBackup::MakeIndexesMetadata(NBackup::GetBackupIndexes(scheme), changefeedsCount + 1, encrypted);
     } catch (const yexception& e) {
         return TConclusionStatus::Fail(TStringBuilder() << "Cannot convert table description for index export: " << e.what());
     }
-
-    const auto& featureFlags = AppData()->FeatureFlags;
-    const ui32 changefeedsCount = featureFlags.GetEnableChangefeedsExport() ? table.CdcStreamsSize() : 0;
-    return NBackup::MakeIndexesMetadata(NBackup::GetBackupIndexes(scheme), changefeedsCount + 1, encrypted);
 }
 
 TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {
@@ -223,8 +227,12 @@ TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& export
 
         const auto* planned = itemsByTable.FindPtr(itemIdx);
         const auto* prefixes = GetPersistedIndexExportPrefixes(exportInfo, itemIdx);
-        if (auto error = CheckTableIndexCopies(copy, item.SourcePathName, snapshot->GetTable().GetTable(), planned, prefixes)) {
-            return error;
+        try {
+            if (auto error = CheckTableIndexCopies(copy, item.SourcePathName, snapshot->GetTable().GetTable(), planned, prefixes)) {
+                return error;
+            }
+        } catch (const yexception& e) {
+            return TStringBuilder() << "Cannot validate indexes in table scheme snapshot: " << e.what();
         }
     }
 
@@ -461,7 +469,9 @@ static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
     THashMap<TStringBuf, const TColumn*> copiedColumns;
     copiedColumns.reserve(copy.ColumnsSize());
     for (const auto& column : copy.GetColumns()) {
-        copiedColumns.emplace(column.GetName(), &column);
+        if (!copiedColumns.emplace(column.GetName(), &column).second) {
+            return false;
+        }
     }
 
     for (const auto& column : source.GetColumns()) {
@@ -478,7 +488,50 @@ static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
             || column.GetNotNull() != copiedColumn.GetNotNull()) {
             return false;
         }
+        copiedColumns.erase(it);
     }
+
+    return copiedColumns.empty();
+}
+
+static bool ValidateChangefeedTopics(const NKikimrSchemeOp::TBackupTask& snapshot, TString& error) {
+    const auto& streams = snapshot.GetTable().GetTable().GetCdcStreams();
+    const auto& topics = snapshot.GetChangefeedUnderlyingTopics();
+    if (streams.size() != topics.size()) {
+        error = "Table scheme snapshot does not contain all changefeed topics";
+        return false;
+    }
+
+    THashSet<TPathId> topicIds;
+    for (int i = 0; i < streams.size(); ++i) {
+        const auto& stream = streams.Get(i);
+        const auto& topic = topics.Get(i);
+        const auto& self = topic.GetSelf();
+        const auto& group = topic.GetPersQueueGroup();
+
+        if (!topic.HasPersQueueGroup() || !group.HasPathId() || group.GetPathId() != self.GetPathId()
+            || !group.GetTotalGroupCount() || !group.GetPQTabletConfig().HasPartitionConfig()) {
+            error = TStringBuilder() << "Table scheme snapshot contains incomplete changefeed topics: " << stream.GetName();
+            return false;
+        }
+
+        const auto& streamId = stream.GetPathId();
+        const TPathId topicId(self.GetSchemeshardId(), self.GetPathId());
+        const TPathId topicParentId(topicId.OwnerId, self.GetParentPathId());
+
+        // The stream and its private topic are created by the same SchemeShard.
+        if (!streamId.HasOwnerId() || !streamId.HasLocalId() || !self.HasSchemeshardId() || !self.HasPathId() || !self.HasParentPathId()
+            || !topicId || !topicParentId || self.GetPathType() != NKikimrSchemeOp::EPathTypePersQueueGroup
+            || TPathId::FromProto(streamId) != topicParentId) {
+            error = TStringBuilder() << "Table scheme snapshot contains mismatched changefeed topics: " << stream.GetName();
+            return false;
+        }
+        if (!topicIds.insert(topicId).second) {
+            error = TStringBuilder() << "Table scheme snapshot contains duplicate changefeed topics: " << topicId;
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -488,8 +541,7 @@ static bool PrepareRowTableDescription(TSchemeShard* ss, const TPathId& copyPath
         error = "Table scheme snapshot does not contain a row table description";
         return false;
     }
-    if (description.GetTable().GetCdcStreams().size() != snapshot.GetChangefeedUnderlyingTopics().size()) {
-        error = "Table scheme snapshot does not contain all changefeed topics";
+    if (!ValidateChangefeedTopics(snapshot, error)) {
         return false;
     }
 

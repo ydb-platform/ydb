@@ -2733,10 +2733,17 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         // the live portions' schema versions at the shard's last reply (background compaction may go on afterwards)
         std::optional<std::set<ui64>> VersionsOnReply;
 
-        explicit TForcedCompactionTest(const TString& planner)
+        // defaultStorageOnly: no column is kept in another storage, as in a table created by a user. Only then a rewrite
+        // may run several tasks at once (TController::GetLimitForAddress).
+        explicit TForcedCompactionTest(const TString& planner, const bool defaultStorageOnly = false)
             : Specials(TTestSchema::TTableSpecials().WithCompactionPlanner(planner))
             , Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
         {
+            if (defaultStorageOnly) {
+                for (auto& column : Schema) {
+                    column.SetStorageId("");
+                }
+            }
             TTester::Setup(Runtime);
             Controller->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
             Controller->SetOverrideTasksActualizationLag(TDuration::Zero());
@@ -3148,6 +3155,32 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         t.SendCompact(3, true);   // a new operation: its threshold is the new current schema
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TResult::OK);
         t.AssertVersionsOnReply({ 5 });
+    }
+
+    Y_UNIT_TEST(ForcedCompactionCascadeRewritesInSeveralTasks) {
+        // A rewrite task takes 999 portions. The portions beyond that go to the next tasks of the same round, and all
+        // of the tasks complete.
+        using TResult = TForcedCompactionTest::TResult;
+        using EBackground = TForcedCompactionTest::EBackground;
+        const ui32 portionsCount = 1001;
+        TForcedCompactionTest t("lc-buckets", /*defaultStorageOnly=*/true);
+        t.DisableBackground(EBackground::Compaction);   // the portions stay as written
+        for (ui32 i = 0; i < portionsCount; ++i) {
+            t.WriteBatch({ i * 10, i * 10 + 10 });
+        }
+        t.Runtime.SimulateSleep(TDuration::Seconds(3));   // the writes become portions
+        UNIT_ASSERT_EQUAL(t.PortionsByVersion(), (std::map<ui64, i64>{ { 1, portionsCount } }));
+        t.AlterSchema();   // version 2
+
+        // the queue sizes seen between the events: every portion leaves the queue in one round
+        std::set<i64> queued;
+        const auto observer = t.Runtime.AddObserver([&](IEventHandle::TPtr&) {
+            queued.emplace(t.QueuedForActualization());
+        });
+        t.SendCompact(1, true);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TResult::OK);
+        t.AssertVersionsOnReply({ 2 });
+        UNIT_ASSERT_EQUAL_C(queued, (std::set<i64>{ 0, portionsCount }), JoinSeq(",", queued));
     }
 
     Y_UNIT_TEST(WriteReadDuplicate) {

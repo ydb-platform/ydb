@@ -303,7 +303,8 @@ namespace NKikimr::NKqp {
                 return nullptr;
             }
             const auto& statements = ast.GetRule_sql_query().GetAlt_sql_query1().GetRule_sql_stmt_list1();
-            if (!statements.HasBlock2() || statements.GetBlock2().Block2Size() != 0) {
+            if (!statements.HasBlock2() || statements.GetBlock2().Block2Size() != 0
+                || statements.GetBlock2().Block3Size() != 1) {
                 return nullptr;
             }
             const auto& statement = statements.GetBlock2().GetRule_sql_stmt1();
@@ -353,51 +354,40 @@ namespace NKikimr::NKqp {
     }
 
     TMaybe<TTableBindingsPragma> SplitTableBindings(TStringBuf sql) {
-        const TString query(sql);
-        NSQLTranslation::TTranslationSettings settings;
-        NYql::TIssues issues;
-        // ANSI string literals escape quotes differently; such queries are compiled as a whole.
-        if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues) || settings.PgParser || settings.AnsiLexer) {
+        // Use the YQL literal decoder to skip escaped quotes and semicolons in the JSON.
+        // The parser below must confirm both the exact token and the statement terminator.
+        const auto begin = sql.find_first_of("'\";");
+        if (begin == TStringBuf::npos || sql[begin] == ';') {
             return Nothing();
         }
-        // The tokens cover the whole text, so their lengths give the offset where the first statement
-        // ends. A pragma has no nested semicolons: the first one ends it.
-        NSQLTranslationV1::TLexers lexers;
-        lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
-        size_t end = 0;
-        bool ended = false;
-        const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
-            if (!ended) {
-                end += token.Content.size();
-                ended = token.Name == "SEMICOLON";
-            }
-        };
-        if (!NSQLTranslationV1::MakeLexer(lexers, /*ansi=*/false)->Tokenize(query, "query", onToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)
-            || !ended) {
+        TTableBindingsPragma result;
+        TStringOutput out(result.Value);
+        size_t consumed = 0;
+        if (NYql::UnescapeArbitraryAtom(sql.Tail(begin + 1), sql[begin], &out, &consumed) != NYql::EUnescapeResult::OK) {
+            return Nothing();
+        }
+        const auto literal = sql.SubStr(begin, consumed + 1);
+        const auto end = sql.find(';', begin + literal.size());
+        if (end == TStringBuf::npos) {
+            return Nothing();
+        }
+
+        const TString statement(sql.Head(end + 1));
+        NSQLTranslation::TTranslationSettings settings;
+        NYql::TIssues issues;
+        if (!NSQLTranslation::ParseTranslationSettings(statement, settings, issues) || settings.PgParser || settings.AnsiLexer) {
             return Nothing();
         }
         NSQLTranslationV1::TParsers parsers;
         parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory();
         google::protobuf::Arena arena;
-        const auto* ast = NSQLTranslationV1::SqlAST(parsers, query.substr(0, end), "query", issues,
+        const auto* ast = NSQLTranslationV1::SqlAST(parsers, statement, "query", issues,
             NSQLTranslation::SQL_MAX_PARSER_ERRORS, /*ansiLexer=*/false, &arena);
         const auto* token = ast ? TableBindingsValue(static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast)) : nullptr;
-        if (!token) {
+        if (!token || TStringBuf(token->GetValue()) != literal) {
             return Nothing();
         }
-        // The translator decodes string literals the same way. A typed literal (a suffix) is not a binding.
-        TStringBuf literal = token->GetValue();
-        const char quote = literal.empty() ? 0 : literal.front();
-        if (quote != '\'' && quote != '"') {
-            return Nothing();
-        }
-        literal.Skip(1);
-        TTableBindingsPragma result{.Rest = sql.Tail(end)};
-        TStringOutput out(result.Value);
-        size_t consumed = 0;
-        if (NYql::UnescapeArbitraryAtom(literal, quote, &out, &consumed) != NYql::EUnescapeResult::OK || consumed != literal.size()) {
-            return Nothing();
-        }
+        result.Rest = sql.Tail(end + 1);
         return result;
     }
 

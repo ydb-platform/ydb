@@ -29,6 +29,7 @@
 #include <library/cpp/cache/cache.h>
 
 #include <util/generic/algorithm.h>
+#include <util/string/ascii.h>
 #include <util/string/escape.h>
 
 #include <algorithm>
@@ -179,9 +180,17 @@ struct TKqpCompileRequest {
             return false;
         }
         const auto& settings = Query.Settings();
-        return settings.Syntax == Ydb::Query::Syntax::SYNTAX_YQL_V1
-            && (settings.QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
-                || settings.QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY);
+        if (settings.Syntax != Ydb::Query::Syntax::SYNTAX_YQL_V1
+            || (settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+                && settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
+            return false;
+        }
+        // Only a prefix filter. The SQL parser validates the pragma and finds its end.
+        const TStringBuf sql = Query.Text();
+        return AsciiHasPrefixIgnoreCase(sql, "PRAGMA ydb.TableBindings")
+            || AsciiHasPrefixIgnoreCase(sql, "PRAGMA ydb.table_bindings")
+            || AsciiHasPrefixIgnoreCase(sql, "PRAGMA kikimr.TableBindings")
+            || AsciiHasPrefixIgnoreCase(sql, "PRAGMA kikimr.table_bindings");
     }
 
     bool CanUseSourceGraph(ui64 configGeneration, TKqpQueryCache& cache) const {

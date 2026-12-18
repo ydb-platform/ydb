@@ -31,6 +31,8 @@ namespace NKikimr::NKqp {
                      // ydb_fdw sends the remaining settings on the same line.
                      {"PRAGMA ydb.TableBindings = '{\"version\":1}'; PRAGMA TablePathPrefix = '/Root';\nSELECT 1",
                       "{\"version\":1}", " PRAGMA TablePathPrefix = '/Root';\nSELECT 1"},
+                     // Only the binding statement is parsed, even if the rest is not valid SQL.
+                     {"PRAGMA ydb.TableBindings = '{}'; SELECT 'unfinished", "{}", " SELECT 'unfinished"},
                      {"pragma YDB.table_bindings='{}';\r\nSELECT 1", "{}", "\r\nSELECT 1"},
                      {"/* bindings */ PRAGMA kikimr.TableBindings = \"{\\\"a\\\":\\\"b'c;\\\"}\"; -- note\nSELECT 1",
                       "{\"a\":\"b'c;\"}", " -- note\nSELECT 1"},
@@ -42,6 +44,7 @@ namespace NKikimr::NKqp {
             }
             for (const auto* query : {
                      "PRAGMA ydb.TableBindings = '{}'",
+                     "PRAGMA ydb.TableBindings = '{}' -- ;\nSELECT 1",
                      "PRAGMA ydb.TablePathPrefix = '/Root'; SELECT 1",
                      "PRAGMA TableBindings = '{}'; SELECT 1",
                      "PRAGMA yt.TableBindings = '{}'; SELECT 1",

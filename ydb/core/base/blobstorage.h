@@ -777,9 +777,10 @@ struct TEvBlobStorage {
             : DataKind(dataKind)
         {}
 
-        // A clone keeps the admission hint, but starts its own restart counter and execution relay.
+        // Clones keep the generation fence and admission hint. Each has its own restart counter and execution relay.
         TEvRequestCommon(TCloneEventPolicy, const TEvRequestCommon& origin)
-            : DataKind(origin.DataKind)
+            : ForceGroupGeneration(origin.ForceGroupGeneration)
+            , DataKind(origin.DataKind)
             , IsProxySubrequest(origin.IsProxySubrequest)
         {}
 
@@ -1157,9 +1158,6 @@ struct TEvBlobStorage {
             , ReaderTabletData(origin.ReaderTabletData)
             , ForceBlockTabletData(origin.ForceBlockTabletData)
         {
-            if (ReplicationTarget) {
-                ForceGroupGeneration = origin.ForceGroupGeneration;
-            }
             std::copy(&origin.Queries[0], &origin.Queries[QuerySize], &Queries[0]);
         }
 

@@ -782,13 +782,19 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[0].Id, part);
         }
 
-        // and the generation of such request is a fence which must not be replaced
+        // Cloning a physical request must preserve its generation fence through bridge routing.
+        {
+            TEvBlobStorage::TEvGet get(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+            get.ForceGroupGeneration = generation - 1;
+            send(new TEvBlobStorage::TEvGet(TEvBlobStorage::CloneEventPolicy, get));
+            auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::RACE, res->Get()->ToString());
+        }
         {
             const TString data = "data with stale generation";
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TLogoBlobID(100501, 1, 2, 0, data.size(), 0), data,
-                TInstant::Max());
-            ev->ForceGroupGeneration = generation - 1;
-            send(ev.release());
+            TEvBlobStorage::TEvPut put(TLogoBlobID(100501, 1, 2, 0, data.size(), 0), data, TInstant::Max());
+            put.ForceGroupGeneration = generation - 1;
+            send(new TEvBlobStorage::TEvPut(TEvBlobStorage::CloneEventPolicy, put));
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::RACE, res->Get()->ToString());
         }

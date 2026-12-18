@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <variant>
 
 struct ibv_qp;
 struct ibv_cq;

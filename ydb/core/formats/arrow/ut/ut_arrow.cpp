@@ -637,7 +637,8 @@ Y_UNIT_TEST_SUITE(ArrowTest) {
         const auto singleResult = NArrow::InplaceConvertColumns(single, types);
         UNIT_ASSERT_C(singleResult.ok(), singleResult.status().ToString());
 
-        const auto batch = arrow::RecordBatch::Make(arrow::schema({field, field}), 1, {values, values});
+        const auto key = arrow::field("key", arrow::int64(), false);
+        const auto batch = arrow::RecordBatch::Make(arrow::schema({key, field, field}), 1, {values, values, values});
         UNIT_ASSERT(batch->ValidateFull().ok());
         const auto result = NArrow::InplaceConvertColumns(batch, types);
         UNIT_ASSERT_C(result.status().IsInvalid(), result.status().ToString());

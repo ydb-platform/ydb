@@ -37,7 +37,8 @@ class TDqProgramBuilder : public TProgramBuilder {
                                   const TArrayRef<const ui32>& leftRenames, const TArrayRef<const ui32>& rightRenames,
                                   TType* returnType, const TJoinFilterLambda& leftFilter = {},
                                   const TJoinFilterLambda& rightFilter = {},
-                                  const TJoinCommonFilterLambda& commonFilter = {});
+                                  const TJoinCommonFilterLambda& commonFilter = {},
+                                  EAnyJoinSettings any = EAnyJoinSettings::None);
 
     TType* LastScalarIndexBlock();
 
@@ -53,6 +54,7 @@ class TDqProgramBuilder : public TProgramBuilder {
     );
 
   protected:
+    TRuntimeNode MakeHashJoinSettings(const TBlockHashJoinSettings& settings);
     TRuntimeNode::TList MakeRowArgs(TRuntimeNode input, bool forceOptional);
 
     void AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput, TRuntimeNode rightInput,

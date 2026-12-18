@@ -1057,6 +1057,7 @@ TExprBase DqPeepholeRewriteScalarHashJoin(const TExprBase& node, TExprContext& c
         .RightKeyColumns(ctx.NewList(pos, std::move(inputs.RightKeyColumns)))
         .LeftKeysColumnNames(join.LeftJoinKeyNames())
         .RightKeysColumnNames(join.RightJoinKeyNames())
+        .Settings(join.Settings())
         .Done();
 
     return TExprBase(NarrowHashJoinCoreOutput(joinCore.Ptr(), inputs, pos, ctx));

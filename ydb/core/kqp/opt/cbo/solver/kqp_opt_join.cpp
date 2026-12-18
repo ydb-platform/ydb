@@ -79,10 +79,12 @@ TMaybeNode<TExprBase> KqpRewriteEquiJoin(
     TTypeAnnotationContext& typeCtx,
     TKqpStatsStore& kqpStats,
     int& joinCounter,
-    const TOptimizerHints& kqpHints)
+    const TOptimizerHints& kqpHints,
+    bool useScalarHashJoinForAny)
 {
-    return NYql::NDq::DqRewriteEquiJoin(node, mode, useCBO, ctx, typeCtx, joinCounter,
-        MakeCallbacks(kqpStats, kqpHints));
+    auto callbacks = MakeCallbacks(kqpStats, kqpHints);
+    callbacks.UseScalarHashJoinForAny = useScalarHashJoinForAny;
+    return NYql::NDq::DqRewriteEquiJoin(node, mode, useCBO, ctx, typeCtx, joinCounter, callbacks);
 }
 
 } // namespace NKikimr::NKqp

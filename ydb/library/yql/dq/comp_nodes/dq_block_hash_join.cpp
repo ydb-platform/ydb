@@ -254,7 +254,8 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                                                     .Probe = {ctx, streams, meta, Converters_, ESide::Probe}},
                     ctx, "BlockHashJoin",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
-                                                              .Probe = Converters_.Probe->GetTupleLayout()})
+                                                              .Probe = Converters_.Probe->GetTupleLayout()},
+                    AnyJoinSides(meta->Settings))
             , Ctx_(&ctx)
             , Output_(meta, {.Build = Converters_.Build.get(), .Probe = Converters_.Probe.get()}, userBuildTypes, ctx.ArrowMemoryPool)
             , PairFilter_(std::move(pairFilter))
@@ -416,6 +417,7 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
         : TSides<IComputationNode*>{.Build = rightStream, .Probe = leftStream};
 
     TJoinFilters filters = ParseJoinFilters(ctx, callable, BaseInputs);
+    MKQL_ENSURE(meta.Settings.Any == EAnyJoinSettings::None || !filters, "ANY join does not support join filters");
     if (meta.Settings.LeftIsBuild()) {
         // Filters are parsed as left/right, so they have to follow the inputs swapped above
         filters.SwapSides();

@@ -15,6 +15,7 @@
 #include <ydb/core/kqp/common/kqp_tx.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/services/workload_manager/events.h>
+#include <ydb/core/kqp/common/simple/mvcc_version.h>
 #include <ydb/core/kqp/common/simple/query_ast.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
@@ -534,6 +535,10 @@ public:
         YQL_ENSURE(QueryState->GetDatabase() == Settings.Database,
                 "Wrong database, expected:" << Settings.Database << ", got: " << QueryState->GetDatabase());
 
+        if (!ValidateMvccVersion()) {
+            return;
+        }
+
         auto action = QueryState->GetAction();
 
         LWTRACK(KqpSessionQueryRequest,
@@ -625,6 +630,10 @@ public:
         auto classifier = QueryState->QueryClassifier;
 
         if (!classifier) {
+            // A local internal query can inherit its parent's resolved pool and admission.
+            if (QueryState->RequestEv->IsInternalCall() && QueryState->UserRequestContext->PoolConfig) {
+                return false;
+            }
             QueryState->UserRequestContext->PoolId = NResourcePool::DEFAULT_POOL_ID;
             return false;
         }
@@ -1275,6 +1284,26 @@ public:
             co_return;
         }
 
+        // Publication acquires its own checkpoint, including for scan queries.
+        if (auto tx = QueryState->PreparedQuery->GetPhyTxOrEmpty(0); tx && tx->GetSchemeOperation().HasPublishChecksum()) {
+            if ((QueryState->HasTxControl() && (!QueryState->Commit || QueryState->GetTxControl().has_tx_id())) ||
+                QueryState->SplittedExprs.size() > 1 || QueryState->PreparedQuery->GetPhysicalQuery().TransactionsSize() != 1) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Checksum publication requires a standalone statement");
+                co_return;
+            }
+            if (QueryState->TxCtx->Readonly) {
+                ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication cannot be executed in a read-only transaction");
+                co_return;
+            }
+            // The proxy delivers CancelAfter via TEvAbortExecution. Only an operation timeout should expire the scan.
+            ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
+                QueryState->QueryDeadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
+                QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
+            ++QueryState->CurrentTx;
+            QueryState->Commited = QueryState->Commit;
+            co_return;
+        }
+
         if (QueryState->NeedPersistentSnapshot()) {
             AcquirePersistentSnapshot();
             co_return;
@@ -1577,9 +1606,89 @@ public:
         return true;
     }
 
+    bool ValidateMvccVersion() {
+        const auto value = QueryState->RequestEv->GetMvccVersion();
+        if (!value) {
+            return true;
+        }
+        if (!QueryState->IsInternalCall()) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "x-ydb-mvcc-version is only supported for internal calls");
+            return false;
+        }
+        const auto version = ParseMvccVersion(*value);
+        if (!version) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                "Invalid x-ydb-mvcc-version: expected <step>:<txId> with unsigned 64-bit decimal components, "
+                "a finite step, and a nonzero version");
+            return false;
+        }
+        const auto action = QueryState->GetAction();
+        if (action != NKikimrKqp::QUERY_ACTION_EXECUTE && action != NKikimrKqp::QUERY_ACTION_EXECUTE_PREPARED) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "x-ydb-mvcc-version is only supported for query execution");
+            return false;
+        }
+        switch (QueryState->GetType()) {
+            case NKikimrKqp::QUERY_TYPE_SQL_DML:
+            case NKikimrKqp::QUERY_TYPE_AST_DML:
+            case NKikimrKqp::QUERY_TYPE_PREPARED_DML:
+                if (!QueryState->HasTxControl()
+                    || (QueryState->GetTxControl().has_begin_tx()
+                        && !QueryState->GetTxControl().begin_tx().has_snapshot_read_only()))
+                {
+                    ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                        "x-ydb-mvcc-version requires a snapshot-read-only transaction");
+                    return false;
+                }
+                break;
+            default:
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                    "x-ydb-mvcc-version is only supported for Table Service data queries");
+                return false;
+        }
+        QueryState->ExternalMvccVersion = *version;
+        return true;
+    }
+
+    bool ApplyMvccVersion() {
+        if (!QueryState->ExternalMvccVersion) {
+            return true;
+        }
+
+        auto& txCtx = *QueryState->TxCtx;
+        if (txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_SNAPSHOT_RO) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                "x-ydb-mvcc-version requires a snapshot-read-only transaction");
+            return false;
+        }
+        for (const auto& tx : QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions()) {
+            if (tx.GetHasEffects() || tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "x-ydb-mvcc-version does not support writes");
+                return false;
+            }
+        }
+
+        const auto& version = *QueryState->ExternalMvccVersion;
+        const IKqpGateway::TKqpSnapshot snapshot(version.Step, version.TxId);
+        const bool continuing = QueryState->HasTxControl() && QueryState->GetTxControl().has_tx_id();
+        if (continuing || txCtx.GetSnapshot().IsValid()) {
+            if (!(txCtx.GetSnapshot() == snapshot)) {
+                ReplyQueryError(Ydb::StatusIds::BAD_REQUEST,
+                    "x-ydb-mvcc-version cannot change the snapshot of an existing transaction");
+                return false;
+            }
+        } else {
+            // Retention belongs to the caller; do not acquire a handle or a managing actor.
+            txCtx.SnapshotHandle.Snapshot = snapshot;
+        }
+        return true;
+    }
+
     bool PrepareQueryContext() {
         YQL_ENSURE(QueryState);
         if (!PrepareQueryTransaction()) {
+            return false;
+        }
+        if (!ApplyMvccVersion()) {
             return false;
         }
 
@@ -1611,6 +1720,14 @@ public:
                     std::vector<TIssue> issues{YqlIssue(pos, TIssuesIds::KIKIMR_PRECONDITION_FAILED,
                         "Client data writes are disabled")};
                     ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "", MessageFromIssues(issues));
+                    return false;
+                }
+            }
+
+            // These writes are represented by physical operations outside TableOps.
+            for (const auto& tx : phyQuery.GetTransactions()) {
+                if (tx.GetSchemeOperation().HasPublishChecksum()) {
+                    ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Client data writes are disabled");
                     return false;
                 }
             }
@@ -2988,6 +3105,18 @@ public:
             QueryState->QueryStats.Executions.emplace_back();
             QueryState->QueryStats.Executions.back().Swap(executerResults.MutableStats());
         }
+        if (auto& subquery = ev->SubqueryStats) {
+            for (auto& execution : *subquery->MutableExecutions()) {
+                QueryState->QueryStats.Executions.emplace_back().Swap(&execution);
+            }
+            QueryState->CpuTime += TDuration::MicroSeconds(subquery->GetWorkerCpuTimeUs());
+            if (subquery->HasCompilation()) {
+                const auto& compilation = subquery->GetCompilation();
+                QueryState->CompileStats.FromCache &= compilation.GetFromCache();
+                QueryState->CompileStats.DurationUs += compilation.GetDurationUs();
+                QueryState->CompileStats.CpuTimeUs += compilation.GetCpuTimeUs();
+            }
+        }
 
         QueryState->QueryStats.LocksBrokenAsBreaker += ev->LocksBrokenAsBreaker;
         QueryState->QueryStats.LocksBrokenAsVictim += ev->LocksBrokenAsVictim;
@@ -3047,6 +3176,17 @@ public:
 
                 default:
                     break;
+            }
+
+            if (status == Ydb::StatusIds::ABORTED && QueryState->ExternalMvccVersion) {
+                // A new attempt cannot restore a caller-owned snapshot that is no longer readable.
+                for (const auto& issue : issues) {
+                    WalkThroughIssues(issue, false, [&](const TIssue& nested, ui16) {
+                        if (nested.GetCode() == TIssuesIds::KIKIMR_PRECONDITION_FAILED) {
+                            status = Ydb::StatusIds::PRECONDITION_FAILED;
+                        }
+                    });
+                }
             }
 
             ReplyQueryError(status, "", MessageFromIssues(issues));
@@ -3255,9 +3395,9 @@ public:
                 record->SetConsumedRu(ru);
             }
 
-            auto now = TInstant::Now();
-            auto queryDuration = now - QueryState->StartTime;
-            CollectSystemViewQueryStats(stats, queryDuration, QueryState->GetDatabase(), ru);
+            if (!QueryState->RequestEv->ParentReportsSysViewStats) {
+                CollectSystemViewQueryStats(stats, TInstant::Now() - QueryState->StartTime, QueryState->GetDatabase(), ru);
+            }
         }
     }
 

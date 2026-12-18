@@ -318,6 +318,11 @@ private:
             }
         }
 
+        const auto& physical = queryCtx->PreparingQuery->GetPhysicalQuery();
+        if (physical.TransactionsSize() && physical.GetTransactions(0).GetSchemeOperation().HasPublishChecksum()) {
+            return MakeKikimrResultHolder(PrepareChecksumPublication(*SessionCtx, cluster, dataQueryBlocks, ctx));
+        }
+
         const bool sysColumnsEnabled = TransformCtx->Config->SystemColumnsEnabled();
         auto kqlQueryBlocks = BuildKqlQuery(dataQueryBlocks, *TransformCtx->Tables, ctx, sysColumnsEnabled, OptimizeCtx, TypesCtx);
         if (!kqlQueryBlocks) {

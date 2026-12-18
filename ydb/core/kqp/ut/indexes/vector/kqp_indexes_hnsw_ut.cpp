@@ -415,8 +415,13 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                     NJson::ReadJsonTree(explained.GetPlan(), &plan, true);
                     UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Node Type", "VectorSearch"), 1u,
                         explained.GetPlan());
-                    const auto localTop = CountPlanNodesByKv(plan, "Name", "Top");
-                    UNIT_ASSERT_VALUES_EQUAL_C(localTop > 0, !fuse, explained.GetPlan());
+                    // Sorting on a materialized score lets the unfused plan
+                    // use TopSort followed by Merge.
+                    const auto merge = FindPlanNodeByKv(plan, "Node Type", "Merge");
+                    const bool mergesVectorResults = merge.IsDefined()
+                        && CountPlanNodesByKv(merge, "Node Type", "VectorSearch") > 0;
+                    const bool hasSeparateSortStage = CountPlanNodesByKv(plan, "Name", "Top") > 0 || mergesVectorResults;
+                    UNIT_ASSERT_VALUES_EQUAL_C(hasSeparateSortStage, !fuse, explained.GetPlan());
                     for (const ui64 limit : {0ul, 2ul, 3ul}) {
                         auto builder = db.GetParamsBuilder();
                         if (lookup) {
@@ -664,6 +669,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT_VALUES_EQUAL(status, NMsgBusProxy::MSTATUS_OK);
             UNIT_ASSERT_VALUES_EQUAL(GetTableShards(&kikimr.GetTestServer(), sender, posting).size(), 2u);
         }
+        const auto postingId = Navigate(*runtime, sender, posting,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown)->ResultSet.at(0).TableId.PathId.LocalPathId;
         const auto statsSettings = TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic);
         ui32 expectedPostingEf = 15;
         ui64 adaptivePostingReads = 0;
@@ -672,8 +679,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         const auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
-                // Posting ranks emb at column 0; level reads rank column 2.
-                if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() == 0) {
+                if (read.GetTableId().GetTableId() == postingId && read.HasVectorTopK()) {
                     const ui32 ef = read.GetVectorTopK().GetHnswEfSearch();
                     if (allowPostingFallback && ef == 15) {
                         ++fallbackPostingReads;
@@ -824,6 +830,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT(!createText.Contains("hnsw_search_candidates"));
 
         const TString posting = "/Root/HnswView/vidx/indexImplPostingTable";
+        const auto postingId = Navigate(*runtime, runtime->AllocateEdgeActor(), posting,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown)->ResultSet.at(0).TableId.PathId.LocalPathId;
         ui32 expectedEfSearch = 15;
         ui64 vectorReads = 0;
         ui64 routedPostingReads = 0;
@@ -832,14 +840,13 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
-                if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() != 2) {
+                if (read.GetTableId().GetTableId() == postingId && read.HasVectorTopK()) {
                     observedEfSearch.emplace_back(read.GetVectorTopK().GetHnswEfSearch(), expectedEfSearch);
                     ++vectorReads;
-                    // The level read ranks column 2; the covered posting read
-                    // ranks emb at column 0. Two semantic clusters share this shard.
-                    if (checkRoutedPosting && read.GetVectorTopK().GetColumn() == 0) {
+                    if (checkRoutedPosting) {
                         ++routedPostingReads;
                         const auto* request = ev->Get<TEvDataShard::TEvRead>();
+                        // Two semantic clusters share this shard.
                         UNIT_ASSERT_VALUES_EQUAL(request->Ranges.size(), 1u);
                         // The read actor normalizes unbounded wire ranges to
                         // empty prefix keys, rather than a NULL-padded lower key.

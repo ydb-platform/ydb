@@ -3000,6 +3000,37 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         TestDescribeResult(DescribePath(Runtime(), "/MyRoot/Table"), {NLs::PathExist});
     }
 
+    Y_UNIT_TEST_QUAD(CancelDuringPreparationWithoutAutoDropping, CopyTables, DelayProposalReply) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(false);
+        constexpr auto operation = CopyTables
+            ? NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables
+            : NKikimrSchemeOp::ESchemeOpMkDir;
+        ui64 prepareTxId = 0;
+        auto observer = Runtime().template AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTransaction(0).GetOperationType() == operation) {
+                prepareTxId = record.GetTxId();
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(Runtime(), [&](auto& ev) {
+            return DelayProposalReply && prepareTxId && ev->Get()->Record.GetTxId() == prepareTxId;
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> subscriptions(Runtime(), [&](auto& ev) {
+            return !DelayProposalReply && prepareTxId && ev->Get()->Record.GetTxId() == prepareTxId;
+        });
+
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("pending export preparation", [&] { return !replies.empty() || !subscriptions.empty(); });
+        TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestForgetExport(Runtime(), 103, "/MyRoot", exportId);
+        replies.Stop().Unblock();
+        subscriptions.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+    }
+
     Y_UNIT_TEST(CancelledExportAutoDroppingDisabledByDefault) {
         using namespace NKikimr::NWrappers::NExternalStorage;
         Env();

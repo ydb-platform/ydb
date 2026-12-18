@@ -114,13 +114,21 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
             exportInfo->State = TExportInfo::EState::Cancelled;
 
             // A proposal may already be sent, but its result has not arrived yet.
-            // Wait for it before cleaning up: it can still create temporary paths.
-            for (const auto& [txId, target] : Self->TxIdToExport) {
-                if (target.first == exportInfo->Id && target.second == Max<ui32>()) {
-                    exportInfo->WaitTxId = txId;
-                    exportInfo->State = TExportInfo::EState::Cancellation;
-                    break;
+            if (exportInfo->WaitTxId == InvalidTxId) {
+                for (const auto& [txId, target] : Self->TxIdToExport) {
+                    if (target.first == exportInfo->Id && target.second == Max<ui32>()) {
+                        exportInfo->WaitTxId = txId;
+                        break;
+                    }
                 }
+            }
+
+            if (!IsCancelledExportDroppingEnabled()) {
+                Self->TxIdToExport.erase(exportInfo->WaitTxId);
+                exportInfo->WaitTxId = InvalidTxId;
+            } else if (exportInfo->WaitTxId != InvalidTxId) {
+                // Wait before cleaning up: the transaction can still create temporary paths.
+                exportInfo->State = TExportInfo::EState::Cancellation;
             }
         } else {
             exportInfo->State = TExportInfo::EState::Cancelled;

@@ -26,6 +26,10 @@ struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
 
+    static TString NormalizeStoragePoolName(const TString& storagePool) {
+        return storagePool.empty() ? DEFAULT_STORAGE_POOL_NAME : storagePool;
+    }
+
     struct TChannel {
         TTabletId TabletId;
         ui32 ChannelId;
@@ -223,6 +227,7 @@ public:
         TTabletInfo::SendStopTablet(sideEffects);
     }
 
+    ui32 GetBlockStorageGeneration() const;
     bool InitiateBlockStorage(TSideEffects& sideEffects);
     bool InitiateBlockStorage(TSideEffects& sideEffects, ui32 generation);
     bool InitiateDeleteStorage(TSideEffects& sideEffects);
@@ -263,7 +268,7 @@ public:
 
     TFollowerTabletInfo& SpawnFollower(TFollowerGroup& followerGroup) {
         TFollowerTabletInfo& follower = AddFollower(followerGroup);
-        follower.BecomeStopped();
+        follower.BecomeStopped(EHiveEventReason::InitialState);
         return follower;
     }
 

@@ -961,6 +961,8 @@ TEMPLATE_SCHEMA = {
         },
         "auth": {"type": "object"},
         "log": copy.deepcopy(LOG_SCHEMA),
+        "node_broker_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "node_broker_use_tls": {"type": "boolean"},
         "grpc": {"type": "object"},
         "kqp": copy.deepcopy(KQP_SCHEMA),
         "ic": {"type": "object"},
@@ -983,7 +985,11 @@ TEMPLATE_SCHEMA = {
         "resource_broker": {"type": "object"},
         "state_storages": {
             "type": "array",
-            "items": {"type": "object", "properties": {}, "additionalProperties": True},
+            "items": {
+                "type": "object",
+                "properties": {"use_ring_index_for_node_selection": {"type": "boolean"}},
+                "additionalProperties": True,
+            },
         },
         "metering": copy.deepcopy(METERING_SCHEMA),
         "yql_analytics": copy.deepcopy(YQL_SCHEMA),

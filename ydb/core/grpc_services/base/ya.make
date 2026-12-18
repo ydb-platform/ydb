@@ -1,13 +1,16 @@
 LIBRARY()
 
 SRCS(
+    base.cpp
     path_aliasing.cpp
     base_service.h
     base.h
+    request_paths.h
     http_database_access_verdict.h
 )
 
 PEERDIR(
+    ydb/core/audit
     ydb/core/path_aliasing
     ydb/library/grpc/server
     library/cpp/string_utils/quote
@@ -19,8 +22,6 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/resources
     yql/essentials/public/issue
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(http_database_access_verdict.h)
 

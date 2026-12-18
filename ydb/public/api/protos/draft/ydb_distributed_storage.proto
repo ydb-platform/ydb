@@ -245,6 +245,10 @@ message PDisk {
     uint64 max_read_throughput_bytes_per_second = 22;
     uint64 max_write_throughput_bytes_per_second = 23;
     uint32 max_iops = 24;
+    // Fixed quota per allocation unit in bytes; zero selects slot-weight-based quotas.
+    uint64 expected_slot_size = 25;
+    // Physical upper bound for one VDisk's quota, in bytes; unset on older servers.
+    optional uint64 user_chunk_pool_size = 26;
 }
 
 // A former replica of a VDisk that keeps serving reads until the new replica
@@ -357,6 +361,16 @@ message PDiskFilter {
     optional bool shared_with_os = 2;
     optional bool read_centric = 3;
     optional uint64 kind = 4;
+    // Exact match on supplied string fields; omitted fields are unconstrained.
+    Ydb.Discovery.NodeLocation location = 5;
+}
+
+message PDiskFilterList {
+    enum Purpose {
+        TARGET_LOCATIONS = 0;
+    }
+    repeated PDiskFilter filters = 1;
+    Purpose purpose = 2;
 }
 
 enum EncryptionMode {
@@ -387,6 +401,11 @@ message StoragePool {
     // Configuration item generation, used for optimistic concurrency control
     // in configuration updates.
     uint64 config_generation = 12;
+    // At most one list per purpose. A disk must match the configured pdisk_filters and an alternative in every list.
+    repeated PDiskFilterList additional_pdisk_filters = 13;
+    // Set when this API omits unsupported branches from pdisk_filters or additional_pdisk_filters.
+    // Those branches match no disk. An additional list with no remaining branches still matches no disk.
+    bool has_unsupported_pdisk_filters = 14;
 }
 
 // A cluster node as known to the storage controller.

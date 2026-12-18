@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/driver_lib/run/service_mask.h>
+#include <ydb/core/driver_lib/service_initializer/service_mask.h>
 #include <ydb/core/base/event_filter.h>
 #include <ydb/core/util/source_location.h>
 #include <ydb/core/protos/config.pb.h>
@@ -16,6 +16,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace NKikimr::NConfig {
 
@@ -31,6 +33,8 @@ struct TConfigItemInfo {
         LoadYamlConfigFromFile,
         SetExplicitly,
         UpdateExplicitly,
+        NameserviceNodesFromConsoleYaml,
+        NameserviceNodesFromNodeRegistration,
     };
 
     struct TUpdate {
@@ -194,6 +198,12 @@ public:
     virtual bool IsTransient() const = 0;
 };
 
+struct TSeedNodeFetchSettings {
+    std::vector<TString> HostOptions;
+    ui32 InterconnectPort = 0;
+    std::optional<TString> NodeRegistrationToken;
+};
+
 class IConfigClient {
 public:
     virtual ~IConfigClient() {}
@@ -202,8 +212,7 @@ public:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort) const = 0;
+        const TSeedNodeFetchSettings& settings) const = 0;
 };
 
 // ===

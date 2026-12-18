@@ -11,6 +11,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/disk_description.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/log_title.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/dirty_map/pbuffer_key_test_helpers.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/dirty_map/write_hosts_test_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_roles.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/region_geometry.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
@@ -135,9 +136,9 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
     }
 
     // Must be invoked on the vchunk's executor thread.
-    static void InvokeStartPersist(TVChunk& vchunk)
+    static void InvokeMaybeStartPersist(TVChunk& vchunk)
     {
-        vchunk.StartPersist();
+        vchunk.MaybeStartPersist();
     }
 
     // Must be invoked on the vchunk's executor thread.

@@ -5,8 +5,33 @@
 using namespace NSQLTranslationV1;
 
 Y_UNIT_TEST_SUITE(Symlink) {
+Y_UNIT_TEST(CreateSymlinkDoesntWorkOnOldLangVersion) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::MakeLangVersion(2026, 2);
+    ExpectFailWithError("USE plato; CREATE SYMLINK link TO target;",
+                        "<main>:1:12: Error: CREATE/DROP SYMLINK is not available before language version 2026.03\n",
+                        settings);
+}
+
+Y_UNIT_TEST(DropSymlinkDoesntWorkOnOldLangVersion) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::MakeLangVersion(2026, 2);
+    ExpectFailWithError("USE plato; DROP SYMLINK link;",
+                        "<main>:1:12: Error: CREATE/DROP SYMLINK is not available before language version 2026.03\n",
+                        settings);
+}
+
+Y_UNIT_TEST(SymlinkRequiresCluster) {
+    ExpectFailWithError("CREATE SYMLINK\n    link TO target;",
+                        "<main>:2:5: Error: No cluster name given and no default cluster is selected\n");
+    ExpectFailWithError("DROP SYMLINK\n    link;",
+                        "<main>:2:5: Error: No cluster name given and no default cluster is selected\n");
+}
+
 Y_UNIT_TEST(CreateSymlink) {
-    NYql::TAstParseResult res = SqlToYql("USE plato; CREATE SYMLINK link TO target;");
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings("USE plato; CREATE SYMLINK link TO target;", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -22,7 +47,9 @@ Y_UNIT_TEST(CreateSymlink) {
 }
 
 Y_UNIT_TEST(CreateSymlinkIfNotExists) {
-    NYql::TAstParseResult res = SqlToYql("USE plato; CREATE SYMLINK IF NOT EXISTS link TO target;");
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings("USE plato; CREATE SYMLINK IF NOT EXISTS link TO target;", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -38,7 +65,9 @@ Y_UNIT_TEST(CreateSymlinkIfNotExists) {
 }
 
 Y_UNIT_TEST(DropSymlink) {
-    NYql::TAstParseResult res = SqlToYql("USE plato; DROP SYMLINK link;");
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings("USE plato; DROP SYMLINK link;", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -54,7 +83,9 @@ Y_UNIT_TEST(DropSymlink) {
 }
 
 Y_UNIT_TEST(DropSymlinkIfExists) {
-    NYql::TAstParseResult res = SqlToYql("USE plato; DROP SYMLINK IF EXISTS link;");
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings("USE plato; DROP SYMLINK IF EXISTS link;", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -70,7 +101,9 @@ Y_UNIT_TEST(DropSymlinkIfExists) {
 }
 
 Y_UNIT_TEST(SymlinkReferenceForms) {
-    NYql::TAstParseResult res = SqlToYql(R"sql(
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
         USE plato;
         DECLARE $cluster AS String;
         DECLARE $link AS String;
@@ -78,16 +111,18 @@ Y_UNIT_TEST(SymlinkReferenceForms) {
         CREATE SYMLINK $link TO $target;
         CREATE SYMLINK yt:$cluster.$link TO $target;
         DROP SYMLINK plato.$link;
-    )sql");
+    )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 }
 
 Y_UNIT_TEST(CreateSymlinkWithTablePathPrefix) {
-    NYql::TAstParseResult res = SqlToYql(R"sql(
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
         USE plato;
         PRAGMA TablePathPrefix = "/prefix";
         CREATE SYMLINK link TO target;
-    )sql");
+    )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -103,11 +138,13 @@ Y_UNIT_TEST(CreateSymlinkWithTablePathPrefix) {
 }
 
 Y_UNIT_TEST(CreateSymlinkWithTablePathPrefixKeepsAbsolutePaths) {
-    NYql::TAstParseResult res = SqlToYql(R"sql(
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
         USE plato;
         PRAGMA TablePathPrefix = "/prefix";
         CREATE SYMLINK `//home/link` TO `//home/target`;
-    )sql");
+    )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -123,11 +160,13 @@ Y_UNIT_TEST(CreateSymlinkWithTablePathPrefixKeepsAbsolutePaths) {
 }
 
 Y_UNIT_TEST(DropSymlinkWithTablePathPrefix) {
-    NYql::TAstParseResult res = SqlToYql(R"sql(
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
         USE plato;
         PRAGMA TablePathPrefix = "/prefix";
         DROP SYMLINK link;
-    )sql");
+    )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -143,13 +182,15 @@ Y_UNIT_TEST(DropSymlinkWithTablePathPrefix) {
 }
 
 Y_UNIT_TEST(SymlinkParametersWithTablePathPrefix) {
-    NYql::TAstParseResult res = SqlToYql(R"sql(
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
+    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
         USE plato;
         PRAGMA TablePathPrefix = "/prefix";
         DECLARE $link AS String;
         DECLARE $target AS String;
         CREATE SYMLINK $link TO $target;
-    )sql");
+    )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
@@ -168,6 +209,8 @@ Y_UNIT_TEST(SymlinkParametersWithTablePathPrefix) {
 }
 
 Y_UNIT_TEST(SymlinkDoesNotAcceptAtPrefix) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
     const TVector<TString> queries = {
         "USE plato; CREATE SYMLINK @link TO target;",
         "USE plato; CREATE SYMLINK link TO @target;",
@@ -175,19 +218,21 @@ Y_UNIT_TEST(SymlinkDoesNotAcceptAtPrefix) {
     };
 
     for (const auto& query : queries) {
-        const auto res = SqlToYql(query);
+        const auto res = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(!res.IsOk(), query);
     }
 }
 
 Y_UNIT_TEST(CreateSymlinkUsesClusterFromLinkOrUse) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
     const TVector<TString> queries = {
         "USE plato; CREATE SYMLINK hahn.link TO target;",
         "USE hahn; CREATE SYMLINK link TO target;",
     };
 
     for (const auto& query : queries) {
-        const auto res = SqlToYql(query);
+        const auto res = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
         TWordCountHive elementStat = {"Write!"};
@@ -198,6 +243,8 @@ Y_UNIT_TEST(CreateSymlinkUsesClusterFromLinkOrUse) {
 }
 
 Y_UNIT_TEST(CreateSymlinkTargetDoesNotAcceptCluster) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtSymlinks.MinLangVer;
     const TVector<TString> queries = {
         "CREATE SYMLINK plato.link TO plato.target;",
         "USE plato; CREATE SYMLINK link TO hahn.target;",
@@ -205,7 +252,7 @@ Y_UNIT_TEST(CreateSymlinkTargetDoesNotAcceptCluster) {
     };
 
     for (const auto& query : queries) {
-        const auto res = SqlToYql(query);
+        const auto res = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(!res.IsOk(), query);
     }
 }
@@ -674,7 +721,7 @@ Y_UNIT_TEST(CreateExternalDataSourceWithBadArguments) {
                     LOCATION="my-bucket",
                     AUTH_METHOD="NONE"
                 );
-            )sql", "<main>:5:33: Error: SOURCE_TYPE requires key\n");
+            )sql", "<main>:3:58: Error: SOURCE_TYPE requires key\n");
 
     ExpectFailWithError(R"sql(
                 USE plato;
@@ -1066,11 +1113,11 @@ Y_UNIT_TEST(TopicBadRequests) {
     TestQuery(R"(
             CREATE TOPIC topic1 (CONSUMER cons1 WITH (bad_option = false));
         )", /*expectOk=*/false,
-              {"3:68: Error: BAD_OPTION: unknown option for consumer"});
+              {"3:55: Error: BAD_OPTION: unknown option for consumer"});
     TestQuery(R"(
             CREATE TOPIC topic1 (CONSUMER cons1 WITH (important = false, important = true));
         )", /*expectOk=*/false,
-              {"3:86: Error: IMPORTANT specified multiple times in CONSUMER statement for single consumer"});
+              {"3:74: Error: IMPORTANT specified multiple times in CONSUMER statement for single consumer"});
     TestQuery(R"(
             CREATE TOPIC topic1 WITH (metrics_level = "");
         )", /*expectOk=*/false,
@@ -1098,7 +1145,7 @@ Y_UNIT_TEST(TopicBadRequests) {
                 ALTER CONSUMER consumer3 SET (supported_codecs = "RAW", read_from = 1),
                 ALTER CONSUMER consumer3 SET (read_from = 2);
         )", /*expectOk=*/false,
-              {"5:59: Error: READ_FROM specified multiple times in CONSUMER statement for single consumer"});
+              {"5:47: Error: READ_FROM specified multiple times in CONSUMER statement for single consumer"});
     TestQuery(R"(
             CREATE TOPIC topic1 (CONSUMER cons1 WITH (availability_period = 3600));
         )", /*expectOk=*/false,
@@ -1187,6 +1234,13 @@ Y_UNIT_TEST(AlterResourcePool) {
     VerifyProgram(res, elementStat, verifyLine);
 
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+}
+
+Y_UNIT_TEST(ResourcePoolSettingValuePosition) {
+    ExpectFailWithError("USE plato; CREATE RESOURCE POOL pool WITH (setting =\n    TRUE);",
+                        "<main>:2:5: Error: SETTING value should be a string literal or integer\n");
+    ExpectFailWithError("USE plato; ALTER RESOURCE POOL pool SET (setting =\n    TRUE);",
+                        "<main>:2:5: Error: SETTING value should be a string literal or integer\n");
 }
 
 Y_UNIT_TEST(DropResourcePool) {
@@ -1322,7 +1376,7 @@ Y_UNIT_TEST(CreateBackupCollectionWithBadArguments) {
                 CREATE BACKUP COLLECTION TestCollection WITH (
                     INT_SETTING=1
                 );
-            )sql", "<main>:4:21: Error: INT_SETTING value should be a string literal\n");
+            )sql", "<main>:4:33: Error: INT_SETTING value should be a string literal\n");
 }
 
 Y_UNIT_TEST(AlterBackupCollection) {
@@ -1459,6 +1513,13 @@ Y_UNIT_TEST(AlterResourcePoolClassifier) {
     VerifyProgram(res, elementStat, verifyLine);
 
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+}
+
+Y_UNIT_TEST(ResourcePoolClassifierSettingValuePosition) {
+    ExpectFailWithError("USE plato; CREATE RESOURCE POOL CLASSIFIER classifier WITH (setting =\n    TRUE);",
+                        "<main>:2:5: Error: SETTING value should be a string literal or integer\n");
+    ExpectFailWithError("USE plato; ALTER RESOURCE POOL CLASSIFIER classifier SET (setting =\n    TRUE);",
+                        "<main>:2:5: Error: SETTING value should be a string literal or integer\n");
 }
 
 Y_UNIT_TEST(DropResourcePoolClassifier) {
@@ -1622,7 +1683,144 @@ Y_UNIT_TEST(InvalidExpression) {
 
 } // Y_UNIT_TEST_SUITE(Analyze)
 
+Y_UNIT_TEST_SUITE(ChecksumTable) {
+Y_UNIT_TEST(DefaultAndAlgorithms) {
+    for (const TString algorithm : {"CityHash64", "CityHash128", "Sha256"}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input WITH (ALGORITHM = \"" + algorithm + "\");", 10, "kikimr");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+        const auto ast = GetPrettyPrint(result);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "KiChecksumTable!");
+        UNIT_ASSERT(!ast.Contains("Read!"));
+        UNIT_ASSERT_STRING_CONTAINS(ast, algorithm);
+        UNIT_ASSERT(!ast.Contains("Aggregate"));
+    }
+    const auto result = SqlToYql("CHECKSUM TABLE plato.Input;", 10, "kikimr");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    UNIT_ASSERT(!GetPrettyPrint(result).Contains("CityHash64"));
+}
+
+Y_UNIT_TEST(AlgorithmValidationBelongsToProvider) {
+    for (const TString algorithm : {"Unknown", "sha256"}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input WITH (ALGORITHM = '" + algorithm + "');", 10, "kikimr");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+        UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(result), algorithm);
+    }
+}
+
+Y_UNIT_TEST(SystemColumnPrefixesArePassedToProvider) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.ExtraSystemColumnPrefixes = {"__ydb_row_id", "__internal_"};
+    const auto result = SqlToYqlWithMode("CHECKSUM TABLE plato.Input;", NSQLTranslation::ESqlMode::QUERY,
+                                         10, "kikimr", EDebugOutput::None, /*ansiLexer=*/false, settings);
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    const auto ast = GetPrettyPrint(result);
+    UNIT_ASSERT_STRING_CONTAINS(ast, "KiChecksumTable!");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "__ydb_row_id");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "__internal_");
+    UNIT_ASSERT(!ast.Contains("RemoveSystemMembers"));
+    UNIT_ASSERT(!ast.Contains("RemovePrefixMembers"));
+}
+
+Y_UNIT_TEST(ContextReadHintsArePreserved) {
+    const auto result = SqlToYql("PRAGMA DirectRead; CHECKSUM TABLE plato.Input;", 10, "kikimr");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    const auto ast = GetPrettyPrint(result);
+    UNIT_ASSERT_STRING_CONTAINS(ast, "KiChecksumTable!");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "directread");
+}
+
+Y_UNIT_TEST(TableReferencesAndOptionCase) {
+    for (const TString query : {
+             "USE plato; CHECKSUM TABLE Input;",
+             "CHECKSUM TABLE plato.`path with spaces` WITH (algorithm = 'Sha256');",
+             "USE plato; DECLARE $table AS String; CHECKSUM TABLE $table WITH (aLgOrItHm = 'CityHash128',);",
+             "USE plato; PRAGMA TablePathPrefix = '/Root'; CHECKSUM TABLE my_table;"}) {
+        const auto result = SqlToYql(query, 10, "kikimr");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    }
+    const auto result = SqlToYqlWithAnsiLexer("CHECKSUM TABLE plato.\"my table\" WITH (ALGORITHM = 'Sha256');", 10, "kikimr");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+}
+
+Y_UNIT_TEST(InvalidOptions) {
+    for (const auto& [options, error] : TVector<std::pair<TString, TString>>{
+             {"PUBLISH_TO_CHANGEFEEDS = true", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = false", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = 'a,b'", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = (('a'), ('b'))", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('a', 1)", "string literal"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('')", "nonempty"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('a', 'a')", "Duplicate changefeed name"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('a'), publish_to_changefeeds = ('b')", "Duplicate CHECKSUM TABLE setting"},
+             {"UNKNOWN = 'Sha256'", "Unknown CHECKSUM TABLE setting"},
+             {"ALGORITHM = 'Sha256', algorithm = 'CityHash64'", "Duplicate CHECKSUM TABLE setting"},
+             {"ALGORITHM = 1", "CHECKSUM TABLE ALGORITHM value should be a string literal"},
+             {"ALGORITHM = Sha256", "CHECKSUM TABLE ALGORITHM value should be a string literal"}}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input WITH (" + options + ");");
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), error);
+    }
+    for (const TString options :
+         {"PUBLISH_TO_CHANGEFEEDS = ()", "PUBLISH_TO_CHANGEFEEDS = (a, b)", "ALGORITHM = $algorithm", "ALGORITHM = 'Sha' || '256'"}) {
+        const auto result = SqlToYql("$algorithm = 'Sha256'; CHECKSUM TABLE plato.Input WITH (" + options + ");");
+        UNIT_ASSERT(!result.IsOk());
+    }
+}
+
+Y_UNIT_TEST(PublishOptionIsAnExecutionHint) {
+    const auto publish = SqlToYql("CHECKSUM TABLE plato.Input WITH (PUBLISH_TO_CHANGEFEEDS = ('audit,EU', 'Orders-v1'));", 10, "kikimr");
+    UNIT_ASSERT_C(publish.IsOk(), Err2Str(publish));
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(publish), "publishtochangefeeds");
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(publish), "audit,EU");
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(publish), "Orders-v1");
+
+    const auto withAlgorithm = SqlToYql("CHECKSUM TABLE plato.Input WITH (PUBLISH_TO_CHANGEFEEDS = ('a'), ALGORITHM = 'Sha256');", 10, "kikimr");
+    UNIT_ASSERT_C(withAlgorithm.IsOk(), Err2Str(withAlgorithm));
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(withAlgorithm), "Sha256");
+
+    const auto local = SqlToYql("CHECKSUM TABLE plato.Input;", 10, "kikimr");
+    UNIT_ASSERT_C(local.IsOk(), Err2Str(local));
+    UNIT_ASSERT(!GetPrettyPrint(local).Contains("publishtochangefeeds"));
+}
+
+Y_UNIT_TEST(ChecksumRemainsAnIdentifier) {
+    const auto result = SqlToYql("SELECT checksum AS checksum FROM plato.checksum;");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+}
+
+Y_UNIT_TEST(RejectsOtherProviders) {
+    for (const TString provider : {"yt", "solomon"}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input;", 10, provider);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "CHECKSUM TABLE");
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), provider);
+    }
+}
+
+Y_UNIT_TEST(RejectsViewAndSubqueryDefinitions) {
+    for (const auto mode : {NSQLTranslation::ESqlMode::LIMITED_VIEW, NSQLTranslation::ESqlMode::SUBQUERY}) {
+        const auto result = SqlToYqlWithMode("CHECKSUM TABLE plato.Input;", mode);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "CHECKSUM TABLE statement is not supported");
+    }
+}
+
+} // Y_UNIT_TEST_SUITE(ChecksumTable)
+
 Y_UNIT_TEST_SUITE(Transfer) {
+Y_UNIT_TEST(SettingsErrorPositions) {
+    const TString create = "USE plato; CREATE TRANSFER transfer FROM topic TO tab USING ($x) -> { RETURN $x; } WITH (\n";
+    ExpectFailWithError(create + "    UNKNOWN =\n        'value');",
+                        "<main>:2:5: Error: Unknown transfer setting: UNKNOWN\n");
+    ExpectFailWithError(create + "    STATE =\n        'paused');",
+                        "<main>:2:5: Error: STATE is not supported in CREATE\n");
+    ExpectFailWithError(create + "    METRICS_LEVEL = 'default',\n    METRICS_LEVEL = 'object');",
+                        "<main>:3:5: Error: Duplicate transfer setting: METRICS_LEVEL\n");
+    ExpectFailWithError(create + "    METRICS_LEVEL =\n        -1);",
+                        "<main>:3:9: Error: Invalid numeric value for metrics_value: negative numbers are not allowed\n");
+    ExpectFailWithError("USE plato; ALTER TRANSFER transfer SET (\n    CONSUMER =\n        'consumer');",
+                        "<main>:2:5: Error: CONSUMER is not supported in ALTER\n");
+}
 
 Y_UNIT_TEST(Lambda) {
     NYql::TAstParseResult res = SqlToYql(R"( use plato;

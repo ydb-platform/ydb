@@ -1,11 +1,13 @@
 #pragma once
 
+#include <util/datetime/base.h>
 #include <util/system/types.h>
 
 namespace NKikimr::NDDisk {
 
 struct TDDiskConfig {
     bool ForcePDiskFallback = false;
+    bool DevNullMode = false;
     bool EnableChecksums = true;
 
     // When EnableChecksums is true, recompute payload checksums and reject a write
@@ -26,6 +28,9 @@ struct TDDiskConfig {
     // TIntegrityManager::DefaultChecksumCacheBytes by default. Zero disables caching;
     // state needed by in-flight operations is retained until they complete.
     ui64 IntegrityChecksumCacheBytes = 64ull << 20;
+
+    // Whiteboard health reporting interval for DDisk and PersistentBuffer.
+    TDuration HealthReportPeriod = TDuration::Seconds(5);
 };
 
 } // NKikimr::NDDisk

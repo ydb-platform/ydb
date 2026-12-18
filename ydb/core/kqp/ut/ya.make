@@ -15,6 +15,7 @@ RECURSE_FOR_TESTS(
     join
     knn
     olap
+    new_parser
     opt
     perf
     rbo
@@ -25,6 +26,7 @@ RECURSE_FOR_TESTS(
     stream_lookup
     runtime
     sysview
+    digest
     tli
     topics
     tx

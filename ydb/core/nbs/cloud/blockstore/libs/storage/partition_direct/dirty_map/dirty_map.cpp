@@ -50,6 +50,11 @@ TBlocksDirtyMap::TBlocksDirtyMap(
         DDiskStates[ddisk].Load(ddiskState);
         ++ddisk;
     }
+
+    RestoreBarrier = TPBufferKey{
+        .Generation = state.GetRestoreBarrier().GetGeneration(),
+        .Lsn = state.GetRestoreBarrier().GetLsn()};
+    TargetRestoreBarrier = RestoreBarrier;
 }
 
 TBlocksDirtyMap::~TBlocksDirtyMap()
@@ -99,7 +104,9 @@ void TBlocksDirtyMap::UpdateConfig(
         {
             TInflightInfo& inflightItem = item.Value;
             inflightItem.UpdateHosts(added, removed, DisabledHosts);
-            if (inflightItem.GetState() == TInflightInfo::EState::PBufferErased)
+            if (inflightItem.GetState() ==
+                    TInflightInfo::EState::PBufferErased ||
+                inflightItem.TryCoverByRestoreBarrier(RestoreBarrier))
             {
                 erased.push_back(item.Key);
             }
@@ -111,6 +118,8 @@ void TBlocksDirtyMap::UpdateConfig(
         ReadyToErase.erase(pBufferKey);
         ReadyToFlush.erase(pBufferKey);
     }
+
+    MaybeAdvanceRestoreBarrier();
 }
 
 void TBlocksDirtyMap::RestorePBuffer(
@@ -119,6 +128,11 @@ void TBlocksDirtyMap::RestorePBuffer(
     THostIndex host)
 {
     Y_ABORT_UNLESS(host < PBufferCounters.size());
+
+    if (pBufferKey <= RestoreBarrier) {
+        // The copy under the persisted restore barrier is garbage.
+        return;
+    }
 
     if (auto item = Inflight.GetValue(pBufferKey)) {
         Y_ABORT_UNLESS(item->Range == range);
@@ -304,36 +318,11 @@ TEraseHints TBlocksDirtyMap::MakeEraseHint(size_t batchSize)
 
         for (THostIndex host: val.GetEraseNeeded()) {
             val.RequestErase(host);
-
-            if (DisabledHosts.Get(host)) {
-                // We can't handle this situation properly. Barrier cleanup
-                // will help us.
-                val.ConfirmErase(host);
-                if (val.GetState() == TInflightInfo::EState::PBufferErased) {
-                    RemovePBuffer(pBufferKey);
-                    break;
-                }
-            } else {
-                result.AddHint(host, item->Key);
-            }
+            result.AddHint(host, item->Key);
         }
     }
 
-    return result;
-}
-
-TEraseHints TBlocksDirtyMap::MakeEraseBelatedHint()
-{
-    TEraseHints result;
-
-    TInfoEraseBelatedSet readyToEraseBelated{ArenaAllocatorPool.get()};
-    readyToEraseBelated.swap(ReadyToEraseBelated);
-    for (const auto& item: readyToEraseBelated) {
-        auto hostMask = item.Hosts;
-        for (auto host: hostMask) {
-            result.AddHint(host, item.PBufferKey);
-        }
-    }
+    MaybeAdvanceRestoreBarrier();
 
     return result;
 }
@@ -352,9 +341,15 @@ void TBlocksDirtyMap::RegisterInflightWrite(
 void TBlocksDirtyMap::WriteFinished(
     TPBufferKey pBufferKey,
     TBlockRange16 range,
-    THostMask requested,
-    THostMask confirmed)
+    TWriteHostsState hosts)
 {
+    if (hosts.Requested.Empty()) {
+        // No request was sent, so there is no copy to erase or to cover.
+        RemovePBuffer(pBufferKey);
+        MaybeAdvanceRestoreBarrier();
+        return;
+    }
+
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
     auto item = Inflight.GetValue(pBufferKey);
@@ -363,16 +358,13 @@ void TBlocksDirtyMap::WriteFinished(
 
     auto& inflightItem = item->Value;
 
-    if (confirmed.Count() < QuorumDirectBlockGroupHostCount) {
-        // The write request did not reach the quorum. We responded to the
-        // client with an error. The written PBuffers will be cleared through a
-        // barrier garbage collection later. For now, we will forget about this
-        // request as if it never existed.
-        RemovePBuffer(pBufferKey);
+    if (hosts.WithCopy.Count() < QuorumDirectBlockGroupHostCount) {
+        inflightItem.OnWriteWithoutQuorum(hosts);
+        MaybeAdvanceRestoreBarrier();
         return;
     }
 
-    inflightItem.OnWritten(requested, confirmed);
+    inflightItem.OnWritten(hosts);
 }
 
 void TBlocksDirtyMap::FlushFinished(
@@ -413,6 +405,8 @@ void TBlocksDirtyMap::FlushFinished(
 
         inflight.FlushFailed(route.DestinationHostIndex);
     }
+
+    MaybeAdvanceRestoreBarrier();
 }
 
 void TBlocksDirtyMap::EraseFinished(
@@ -430,7 +424,9 @@ void TBlocksDirtyMap::EraseFinished(
         }
         auto& inflight = item->Value;
         inflight.ConfirmErase(host);
-        if (inflight.GetState() == TInflightInfo::EState::PBufferErased) {
+        if (inflight.GetState() == TInflightInfo::EState::PBufferErased ||
+            inflight.TryCoverByRestoreBarrier(RestoreBarrier))
+        {
             ReadyToErase.erase(pBufferKey);
             RemovePBuffer(pBufferKey);
         }
@@ -448,24 +444,26 @@ void TBlocksDirtyMap::EraseFinished(
 
         inflight.EraseFailed(host);
     }
+
+    MaybeAdvanceRestoreBarrier();
 }
 
-void TBlocksDirtyMap::UpdateBelatedEraseQueue(
-    THostMask completedWrites,
-    TPBufferKey pBufferKey)
+void TBlocksDirtyMap::OnBelatedWrite(
+    TPBufferKey pBufferKey,
+    TWriteHostsState hosts)
 {
-    const auto item = Inflight.GetValue(pBufferKey);
-    const bool unknownLsn = item == std::nullopt;
-    const bool erasingInProgress =
-        item &&
-        (item->Value.GetState() == TInflightInfo::EState::PBufferErasing ||
-         item->Value.GetState() == TInflightInfo::EState::PBufferErased);
-
-    if (unknownLsn || erasingInProgress) {
-        ReadyToEraseBelated.emplace(TInfoEraseBelated{
-            .PBufferKey = pBufferKey,
-            .Hosts = completedWrites});
+    auto item = Inflight.GetValue(pBufferKey);
+    if (!item) {
+        // The record is forgotten. With a write still in flight that happens
+        // only under the persisted restore barrier, so a restart ignores this
+        // copy.
+        return;
     }
+
+    item->Value.OnBelatedWrite(hosts);
+    // An error leaves nothing to erase by lsn, so no erase completion will
+    // finish the record.
+    FinishByRestoreBarrier(pBufferKey, item->Value);
 }
 
 void TBlocksDirtyMap::SetReadablePrefixDebugOnly(
@@ -568,11 +566,6 @@ size_t TBlocksDirtyMap::GetErasePendingCount() const
     return ReadyToErase.size();
 }
 
-size_t TBlocksDirtyMap::GetEraseBelatedCount() const
-{
-    return ReadyToEraseBelated.size();
-}
-
 ui64 TBlocksDirtyMap::GetMinFlushPendingLsn() const
 {
     if (ReadyToFlush.empty()) {
@@ -608,6 +601,7 @@ void TBlocksDirtyMap::UnlockPBuffer(TPBufferKey pBufferKey)
     auto item = Inflight.GetValue(pBufferKey);
     Y_ABORT_UNLESS(item.has_value());
     item->Value.UnlockPBuffer();
+    FinishByRestoreBarrier(pBufferKey, item->Value);
 }
 
 ILockableRanges::TLockRangeHandle TBlocksDirtyMap::LockDDiskRange(
@@ -787,7 +781,7 @@ bool TBlocksDirtyMap::NeedFlush() const
 
 bool TBlocksDirtyMap::NeedErase() const
 {
-    return !ReadyToErase.empty() || !ReadyToEraseBelated.empty();
+    return !ReadyToErase.empty();
 }
 
 bool TBlocksDirtyMap::NeedPersist() const
@@ -806,6 +800,9 @@ TDirtyMapStateProto TBlocksDirtyMap::GetStateForPersist() const
     }
 
     TDirtyMapStateProto result;
+    auto* restoreBarrier = result.MutableRestoreBarrier();
+    restoreBarrier->SetGeneration(TargetRestoreBarrier.Generation);
+    restoreBarrier->SetLsn(TargetRestoreBarrier.Lsn);
     if (!hasFreshDDisk) {
         return result;
     }
@@ -815,6 +812,11 @@ TDirtyMapStateProto TBlocksDirtyMap::GetStateForPersist() const
     }
 
     return result;
+}
+
+TPBufferKey TBlocksDirtyMap::GetTargetRestoreBarrier() const
+{
+    return TargetRestoreBarrier;
 }
 
 TDirtyMapStateProto TBlocksDirtyMap::MakeFutureState(
@@ -842,10 +844,18 @@ TDirtyMapStateProto TBlocksDirtyMap::MakeFutureState(
     return result;
 }
 
-void TBlocksDirtyMap::StatePersisted(ui32 persistGeneration)
+void TBlocksDirtyMap::StatePersisted(
+    ui32 persistGeneration,
+    TPBufferKey persistedRestoreBarrier)
 {
     Y_ABORT_UNLESS(persistGeneration <= StateGeneration);
+    Y_ABORT_UNLESS(persistedRestoreBarrier <= TargetRestoreBarrier);
     PersistedStateGeneration = Max(PersistedStateGeneration, persistGeneration);
+
+    if (persistedRestoreBarrier > RestoreBarrier) {
+        RestoreBarrier = persistedRestoreBarrier;
+        ForgetBelowRestoreBarrier();
+    }
 }
 
 ui32 TBlocksDirtyMap::GetCurrentGeneration() const
@@ -1023,7 +1033,9 @@ TString TBlocksDirtyMap::DebugPrintBehindBrief() const
 {
     TStringBuilder result;
     result << "Current gen:" << GetCurrentGeneration()
-           << ", Persisted gen:" << PersistedStateGeneration << " ";
+           << ", Persisted gen:" << PersistedStateGeneration
+           << ", Barrier:" << TargetRestoreBarrier.Print() << "/"
+           << RestoreBarrier.Print() << " ";
     for (THostIndex h = 0; h < GetHostCount(); ++h) {
         auto brief = DDiskStates[h].DebugPrintBehindBrief();
         if (brief) {
@@ -1090,7 +1102,7 @@ TReadRangeHint TBlocksDirtyMap::MakeReadRangeHint(
     }
     mask = mask.Exclude(DisabledHosts);
     if (mask.Empty()) {
-        mask = mask.Include(DesiredDDisks);
+        mask = mask.Union(DesiredDDisks);
         // If we don't have enabled hosts, we can return error or fail on
         // assert. Or we can try to use disabled hosts because it could return
         // to life. We choose 2 option and try to read from desired hosts.
@@ -1122,9 +1134,7 @@ void TBlocksDirtyMap::UpdateBehindOnFlushCompleted(
 
     const auto state = inflight.GetState();
     const auto range = TInflightMap::GetRangeByValue(inflight);
-    Y_ABORT_UNLESS(
-        state == TInflightInfo::EState::PBufferFlushed ||
-        state == TInflightInfo::EState::PBufferErasing);
+    Y_ABORT_UNLESS(state == TInflightInfo::EState::PBufferFlushed);
 
     for (THostIndex host = 0; host < GetHostCount(); ++host) {
         DDiskStates[host].OnRangeFlushed(
@@ -1143,12 +1153,7 @@ bool TBlocksDirtyMap::HasOlderUnflushedOverlap(
         range,
         [&](TInflightMap::TFindItem& overlap)
         {
-            const auto state = overlap.Value.GetState();
-            const bool onDDisk =
-                state == TInflightInfo::EState::PBufferFlushed ||
-                state == TInflightInfo::EState::PBufferErasing ||
-                state == TInflightInfo::EState::PBufferErased;
-            if (overlap.Key < pBufferKey && !onDDisk) {
+            if (overlap.Key < pBufferKey && overlap.Value.HasUnflushedData()) {
                 found = true;
                 return TInflightMap::EEnumerateContinuation::Stop;
             }
@@ -1242,17 +1247,68 @@ void TBlocksDirtyMap::RemovePBuffer(TPBufferKey pBufferKey)
     Y_ABORT_UNLESS(removed);
 }
 
-////////////////////////////////////////////////////////////////////////////////
-
-bool TBlocksDirtyMap::TInfoEraseBelated::operator<(
-    const TInfoEraseBelated& other) const
+void TBlocksDirtyMap::MaybeAdvanceRestoreBarrier()
 {
-    auto makeTuple = [](const TInfoEraseBelated& info)
-    {
-        return std::tie(info.PBufferKey, info.Hosts);
-    };
+    std::optional<TPBufferKey> minUnflushed;
+    TVector<TPBufferKey> coverable;
+    Inflight.Enumerate(
+        [&](TInflightMap::TFindItem& item)
+        {
+            const auto& inflight = item.Value;
+            if (inflight.HasUnflushedData()) {
+                if (!minUnflushed || item.Key < *minUnflushed) {
+                    minUnflushed = item.Key;
+                }
+            } else if (inflight.CanBeCoveredByRestoreBarrier()) {
+                coverable.push_back(item.Key);
+            }
+            return TInflightMap::EEnumerateContinuation::Continue;
+        });
 
-    return makeTuple(*this) < makeTuple(other);
+    TPBufferKey target;
+    for (const auto pBufferKey: coverable) {
+        // The barrier stays below every record not yet flushed.
+        if ((!minUnflushed || pBufferKey < *minUnflushed) &&
+            pBufferKey > target)
+        {
+            target = pBufferKey;
+        }
+    }
+
+    if (target > TargetRestoreBarrier) {
+        TargetRestoreBarrier = target;
+        ++StateGeneration;
+    }
+}
+
+void TBlocksDirtyMap::FinishByRestoreBarrier(
+    TPBufferKey pBufferKey,
+    TInflightInfo& inflight)
+{
+    if (inflight.TryCoverByRestoreBarrier(RestoreBarrier)) {
+        ReadyToErase.erase(pBufferKey);
+        RemovePBuffer(pBufferKey);
+    } else {
+        MaybeAdvanceRestoreBarrier();
+    }
+}
+
+void TBlocksDirtyMap::ForgetBelowRestoreBarrier()
+{
+    TVector<TPBufferKey> forgotten;
+    Inflight.Enumerate(
+        [&](TInflightMap::TFindItem& item)
+        {
+            if (item.Value.TryCoverByRestoreBarrier(RestoreBarrier)) {
+                forgotten.push_back(item.Key);
+            }
+            return TInflightMap::EEnumerateContinuation::Continue;
+        });
+
+    for (const auto pBufferKey: forgotten) {
+        ReadyToErase.erase(pBufferKey);
+        RemovePBuffer(pBufferKey);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

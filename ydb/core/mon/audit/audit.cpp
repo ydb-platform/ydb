@@ -6,10 +6,14 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/actors/core/log.h>
 
-#include <util/generic/is_in.h>
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/writer/json.h>
+
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
+#include <util/stream/str.h>
 
 namespace NMonitoring::NAudit {
 
@@ -23,6 +27,12 @@ namespace {
 
     // audit event has limit of 4 MB, but we limit body size to 2 MB
     const size_t MAX_AUDIT_BODY_SIZE = 2_MB - TRUNCATED_SUFFIX.size();
+
+    const NJson::TJsonReaderConfig JSON_READER_CONFIG = [] {
+        NJson::TJsonReaderConfig config;
+        config.MaxDepth = 3;
+        return config;
+    }();
 
     ERequestStatus GetStatus(const NHttp::THttpOutgoingResponsePtr response) {
         auto status = response.Get()->Status;
@@ -59,6 +69,37 @@ namespace {
     }
 }
 
+TString ExtractAuditBody(const NHttp::THttpRequest& request) {
+    TStringStream maskedBody;
+    TStringBuf body = request.Body;
+    // POST /login authenticates with the top-level JSON password.
+    if (!body.empty() &&
+        request.Method == "POST" &&
+        request.GetURI() == "/login" &&
+        NHttp::THeaders(request.Headers).Get("Content-Type").Before(';') == "application/json" &&
+        !body.Contains('\0') // NJson treats a literal NUL as end-of-input.
+    ) {
+        NJson::TJsonValue json;
+        const bool parsed = NJson::ReadJsonTree(body, &JSON_READER_CONFIG, &json);
+        if (parsed && json.Has("password")) {
+            json["password"] = "***";
+            NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
+            try {
+                writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+            } catch (const NJsonWriter::TError&) {
+                YDB_LOG_WARN_COMP(NActorsServices::HTTP, "Failed to serialize masked POST /login body for audit");
+                // An empty result omits the body from both audit phases.
+                return {};
+            }
+            body = maskedBody.Str();
+        }
+    }
+    if (body.size() > MAX_AUDIT_BODY_SIZE) {
+        return TStringBuilder() << body.Head(MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
+    }
+    return TString(body);
+}
+
 TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
     if (!request) {
         return {};
@@ -79,11 +120,6 @@ bool TAuditCtx::AuditEnabled(NKikimrConfig::TAuditConfig::TLogClassConfig::ELogP
                                                              logPhase, subjectType);
     }
     return false;
-}
-
-
-void TAuditCtx::AddAuditLogPart(TStringBuf name, const TString& value) {
-    Parts.emplace_back(name, value);
 }
 
 bool TAuditCtx::AuditableRequest(const NHttp::THttpIncomingRequestPtr& request) const {
@@ -114,57 +150,32 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     }
 
     const auto& request = ev->Get()->Request;
-    const TString method(request->Method);
-    const TString url(request->URL.Before('?'));
-    const auto params = request->URL.After('?');
-    const auto cgiParams = TCgiParameters(params);
-
-    if (!(Auditable = AuditableRequest(ev->Get()->Request))) {
+    if (!(Auditable = AuditableRequest(request))) {
         return;
     }
 
-    TString remoteAddress = ExtractRemoteAddress(request.Get());
-
-    AddAuditLogPart("component", MONITORING_COMPONENT_NAME);
-    AddAuditLogPart("remote_address", remoteAddress ? remoteAddress : EMPTY_VALUE);
-    AddAuditLogPart("operation", DEFAULT_OPERATION);
-    AddAuditLogPart("method", method);
-    AddAuditLogPart("url", url);
-    if (!params.Empty()) {
-        AddAuditLogPart("params", ToString(params));
-    }
-    if (!request->Body.Empty()) {
-        TStringBuilder auditBody;
-        TStringBuf body = request->Body;
-        if (body.size() > MAX_AUDIT_BODY_SIZE) {
-            auditBody << body.SubString(0, MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
-        } else {
-            auditBody << body;
-        }
-
-        AddAuditLogPart("body", auditBody);
-    }
+    RemoteAddress = ExtractRemoteAddress(request.Get());
+    Method = TString(request->Method);
+    Url = TString(request->URL.Before('?'));
+    Params = ToString(request->URL.After('?'));
+    Body = ExtractAuditBody(*request);
 }
 
 void TAuditCtx::AddAuditLogParts(const TAuditParts& parts) {
     if (!Auditable) {
         return;
     }
-    // TODO: refactor so that all the parts are logged
-    static const THashSet<TString> ALLOWED_PARTS = {
-        "subject",
-        "sanitized_token",
-        // "start_time",
-        // "end_time",
-        // "database",
-        // "remote_address",
-        "cloud_id",
-        "folder_id",
-        "resource_id",
-    };
-    for (const auto& [k, v] : parts) {
-        if (IsIn(ALLOWED_PARTS, k)) {
-            Parts.emplace_back(k, v);
+    for (const auto& [name, value] : parts) {
+        if (name == "subject") {
+            Subject = value;
+        } else if (name == "sanitized_token") {
+            SanitizedToken = value;
+        } else if (name == "cloud_id") {
+            CloudId = value;
+        } else if (name == "folder_id") {
+            FolderId = value;
+        } else if (name == "resource_id") {
+            ResourceId = value;
         }
     }
 }
@@ -179,10 +190,18 @@ void TAuditCtx::LogAudit(ERequestStatus status, const TString& reason, NKikimrCo
     }
 
     AUDIT_LOG(
-        for (const auto& [name, value] : Parts) {
-            AUDIT_PART(name, (!value.empty() ? value : EMPTY_VALUE));
-        }
-
+        AUDIT_PART("component", MONITORING_COMPONENT_NAME);
+        AUDIT_PART("remote_address", (!RemoteAddress.empty() ? RemoteAddress : EMPTY_VALUE));
+        AUDIT_PART("operation", DEFAULT_OPERATION);
+        AUDIT_PART("method", (!Method.empty() ? Method : EMPTY_VALUE));
+        AUDIT_PART("url", (!Url.empty() ? Url : EMPTY_VALUE));
+        AUDIT_PART("params", Params);
+        AUDIT_PART("body", Body);
+        AUDIT_PART("cloud_id", CloudId);
+        AUDIT_PART("folder_id", FolderId);
+        AUDIT_PART("resource_id", ResourceId);
+        AUDIT_PART("subject", (!Subject.empty() ? Subject : EMPTY_VALUE));
+        AUDIT_PART("sanitized_token", (!SanitizedToken.empty() ? SanitizedToken : EMPTY_VALUE));
         AUDIT_PART("status", ToString(status));
         AUDIT_PART("reason", reason, !reason.empty());
     );

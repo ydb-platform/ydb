@@ -31,11 +31,7 @@
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] " << stream)
-#define LOG_N(stream) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] " << stream)
-#define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] " << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] " << stream)
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
 
 namespace NKikimr::NNbsDbgLike {
 
@@ -142,6 +138,10 @@ TEvLoad::TEvLoadTestFinished* BuildNbsDbgLikeFinishEvent(
     const TString& errorReason,
     TNbsDbgLikeFinishStats stats)
 {
+    NKikimr::TEvNodeFinishResponse::TNbsDbgLikeNodeStats tabletStats;
+    FillNbsDbgLikeLoadStats(stats, tabletStats);
+    tabletStats.SetTabletId(tabletId);
+    tabletStats.SetNodeId(TActivationContext::AsActorContext().SelfID.NodeId());
     const ui64 durationMs = stats.RunningMs;
     const ui64 measuredMs = stats.MeasuredMs;
     const double measuredSec = measuredMs > 0 ? measuredMs / 1000.0 : 1.0;
@@ -154,24 +154,25 @@ TEvLoad::TEvLoadTestFinished* BuildNbsDbgLikeFinishEvent(
     const ui64 readP95Us  = stats.ReadPbUs.GetValueAtPercentile(95.0);
     const ui64 readP99Us  = stats.ReadPbUs.GetValueAtPercentile(99.0);
 
-    LOG_I("Run finished Tag# " << tag
-        << " Status# " << (errorReason.empty() ? "OK" : errorReason)
-        << " DurationMs# " << durationMs
-        << " MeasuredMs# " << measuredMs
-        << " WritesIssued# " << stats.WritesIssued
-        << " WritesOk# " << stats.WritesOkTotal
-        << " MeasuredWritesOk# " << stats.WritesOk
-        << " WriteBytes# " << stats.WriteBytesTotal
-        << " MeasuredWriteBytes# " << stats.WriteBytes
-        << " WriteLatencyP50Us# " << writeP50Us
-        << " WriteLatencyP99Us# " << writeP99Us
-        << " ReadsIssued# " << stats.ReadsIssuedTotal
-        << " ReadsOk# " << stats.ReadsOkTotal
-        << " MeasuredReadsOk# " << stats.ReadsPbOk
-        << " ReadBytes# " << stats.ReadBytesTotal
-        << " MeasuredReadBytes# " << stats.ReadsPbBytes
-        << " ReadLatencyP50Us# " << readP50Us
-        << " ReadLatencyP99Us# " << readP99Us);
+    YDB_LOG_INFO("[NbsDbgLikeLoad] Run finished",
+        {"tag", tag},
+        {"status", (errorReason.empty() ? "OK" : errorReason)},
+        {"durationMs", durationMs},
+        {"measuredMs", measuredMs},
+        {"writesIssued", stats.WritesIssued},
+        {"writesOk", stats.WritesOkTotal},
+        {"measuredWritesOk", stats.WritesOk},
+        {"writeBytes", stats.WriteBytesTotal},
+        {"measuredWriteBytes", stats.WriteBytes},
+        {"writeLatencyP50Us", writeP50Us},
+        {"writeLatencyP99Us", writeP99Us},
+        {"readsIssued", stats.ReadsIssuedTotal},
+        {"readsOk", stats.ReadsOkTotal},
+        {"measuredReadsOk", stats.ReadsPbOk},
+        {"readBytes", stats.ReadBytesTotal},
+        {"measuredReadBytes", stats.ReadsPbBytes},
+        {"readLatencyP50Us", readP50Us},
+        {"readLatencyP99Us", readP99Us});
 
     auto report = MakeIntrusive<TEvLoad::TLoadReport>();
     report->Duration = TDuration::MilliSeconds(durationMs);
@@ -183,6 +184,8 @@ TEvLoad::TEvLoadTestFinished* BuildNbsDbgLikeFinishEvent(
         tag,
         report,
         errorReason.empty() ? TString{} : errorReason);
+
+    if (tabletId) { finishEv->NbsDbgLikeLoadTablets.push_back(std::move(tabletStats)); }
 
     // Build a minimal JsonResult compatible with service_actor's aggregation.
     // The service actor will further enrich this from WorkerStats below.
@@ -263,20 +266,24 @@ public:
     }
 
     void Bootstrap() {
-        LOG_I("Bootstrap Tag# " << Tag
-            << " TabletId# " << TabletId
-            << " DurationSeconds# " << Config.GetDurationSeconds()
-            << " MaxInFlight# " << Config.GetMaxInFlight()
-            << " ReadRatio# " << Config.GetReadRatio()
-            << " Sequential# " << Config.GetSequential()
-            << " Worker# " << WorkerIndex << "/" << NumWorkers);
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Bootstrap ",
+            {"tag", Tag},
+            {"tabletId", TabletId},
+            {"durationSeconds", Config.GetDurationSeconds()},
+            {"maxInFlight", Config.GetMaxInFlight()},
+            {"readRatio", Config.GetReadRatio()},
+            {"sequential", Config.GetSequential()},
+            {"worker", WorkerIndex},
+            {"numWorkers", NumWorkers});
 
         // Compute this worker's slice of the flat io-unit address space.
         // The summary fields (EffectiveDbgCount, VChunkSizeBytes, etc.) were
         // already validated by the proxy.
         ComputeWorkerSlice();
         if (!ErrorReason.empty()) {
-            LOG_N("ComputeWorkerSlice error Tag# " << Tag << " " << ErrorReason);
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] ComputeWorkerSlice error",
+                {"tag", Tag},
+                {"errorReason", ErrorReason});
             FinishRun();
             return;
         }
@@ -302,19 +309,23 @@ private:
         if (ev->Get()->Status != NKikimrProto::OK) {
             ErrorReason = TStringBuilder()
                 << "pipe connect failed: status=" << static_cast<int>(ev->Get()->Status);
-            LOG_N("Pipe connect error Tag# " << Tag << " " << ErrorReason);
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] Pipe connect error",
+                {"tag", Tag},
+                {"errorReason", ErrorReason});
             FinishRun();
             return;
         }
 
-        LOG_N("Worker ready Tag# " << Tag
-            << " EffectiveDbgCount# " << EffectiveDbgCount
-            << " VChunkSizeBytes# " << VChunkSizeBytes
-            << " TargetNumVChunks# " << TargetNumVChunks
-            << " IoSizeBytes# " << IoSizeBytes
-            << " Worker# " << WorkerIndex << "/" << NumWorkers
-            << " UnitRange# [" << UnitRangeStart << "," << UnitRangeStart + UnitRangeCount << ")"
-            << " — starting load");
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Worker ready",
+            {"tag", Tag},
+            {"effectiveDbgCount", EffectiveDbgCount},
+            {"VChunkSizeBytes", VChunkSizeBytes},
+            {"targetNumVChunks", TargetNumVChunks},
+            {"ioSizeBytes", IoSizeBytes},
+            {"workerIndex", WorkerIndex},
+            {"numWorkers", NumWorkers},
+            {"unitRangeStart", UnitRangeStart},
+            {"unitRangeStartPlusCount", UnitRangeStart + UnitRangeCount});
 
         InitCounters();
         WritePayload = BuildWritePayload(IoSizeBytes, Rng);
@@ -350,9 +361,10 @@ private:
 
     void HandleInitWakeup(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == kWakeupInitTimeoutTag) {
-            LOG_N("Pipe connect timeout after " << kInitTimeout
-                << " Tag# " << Tag
-                << " TabletId# " << TabletId);
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] Pipe connect timeout after",
+                {"kInitTimeout", kInitTimeout},
+                {"tag", Tag},
+                {"tabletId", TabletId});
             ErrorReason = TStringBuilder()
                 << "pipe connect timed out after " << kInitTimeout
                 << " (TabletId " << TabletId << ")";
@@ -494,7 +506,9 @@ private:
         auto res = Inflight.Emplace(addr, size, sentAt, /*IsRead=*/false,
             "NbsDbgLikeLoad.Write", TActivationContext::ActorSystem());
         if (!res) {
-            LOG_D("IssueWrite queue full Tag# " << Tag << " " << res.error());
+            YDB_LOG_DEBUG("[NbsDbgLikeLoad] IssueWrite queue full",
+                {"tag", Tag},
+                {"resError", res.error()});
             return false;
         }
         const ui64 cookie = res->first;
@@ -506,7 +520,11 @@ private:
         ev->Payload = TRope(WritePayload);
         NTabletPipe::SendData(SelfId(), PipeClient, ev.release(), cookie, std::move(traceId));
         ++WriteInFlight;
-        LOG_T("IssueWrite Cookie# " << cookie << " Addr# " << addr << " Size# " << size << " WriteInFlight# " << WriteInFlight);
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] IssueWrite",
+            {"cookie", cookie},
+            {"addr", addr},
+            {"size", size},
+            {"writeInFlight", WriteInFlight});
         ++WritesIssued;
         if (Writes.Requests) {
             Writes.Requests->Inc();
@@ -526,7 +544,9 @@ private:
         auto res = Inflight.Emplace(addr, size, sentAt, /*IsRead=*/true,
             "NbsDbgLikeLoad.Read", TActivationContext::ActorSystem());
         if (!res) {
-            LOG_D("IssueRead queue full Tag# " << Tag << " " << res.error());
+            YDB_LOG_DEBUG("[NbsDbgLikeLoad] IssueRead queue full",
+                {"tag", Tag},
+                {"resError", res.error()});
             return false;
         }
         const ui64 cookie = res->first;
@@ -534,7 +554,11 @@ private:
         auto ev = std::make_unique<TEvLoad::TEvNbsRead>(addr, size);
         NTabletPipe::SendData(SelfId(), PipeClient, ev.release(), cookie, std::move(traceId));
         ++ReadInFlight;
-        LOG_T("IssueRead Cookie# " << cookie << " Addr# " << addr << " Size# " << size << " ReadInFlight# " << ReadInFlight);
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] IssueRead",
+            {"cookie", cookie},
+            {"addr", addr},
+            {"size", size},
+            {"readInFlight", ReadInFlight});
         ++ReadsIssued;
         if (Reads.Requests) {
             Reads.Requests->Inc();
@@ -549,14 +573,23 @@ private:
         const ui64 cookie = ev->Cookie;
         auto* entry = Inflight.Find(cookie);
         if (!entry) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() != NBSIO_OK) {
+                YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleWriteResult unknown cookie",
+                    {"tag", Tag},
+                    {"cookie", cookie},
+                    {"status", ENbsIoResultStatus_Name(record.GetStatus())},
+                    {"reason", record.GetReason()});
+            }
             return;
         }
         // Guard against cross-type replies. Should be unreachable with
         // monotonic cookies; if it ever fires, erase the entry and release
         // its inflight budget so the queue front can't be pinned forever.
         if (entry->IsRead) {
-            LOG_E("HandleWriteResult cookie type mismatch Tag# " << Tag
-                << " Cookie# " << cookie << " expected write but IsRead=true");
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleWriteResult cookie type mismatch expected write but IsRead=true",
+                {"tag", Tag},
+                {"cookie", cookie});
             Y_DEBUG_ABORT_UNLESS(false, "cookie type mismatch in HandleWriteResult");
             const ui32 sizeBytes = entry->SizeBytes;
             NWilson::TSpan span = std::move(entry->Span);
@@ -584,9 +617,11 @@ private:
             e.Span.EndError(ev->Get()->Record.GetReason());
         }
         const bool measure = InMeasurementWindow();
-        LOG_T("HandleWriteResult Cookie# " << cookie << " Status# "
-            << ENbsIoResultStatus_Name(ev->Get()->Record.GetStatus()) << " LatencyUs# "
-            << latencyUs << " WriteInFlight# " << WriteInFlight);
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] HandleWriteResult",
+            {"cookie", cookie},
+            {"status", ENbsIoResultStatus_Name(ev->Get()->Record.GetStatus())},
+            {"latencyUs", latencyUs},
+            {"writeInFlight", WriteInFlight});
 
         if (WriteInFlight > 0) {
             --WriteInFlight;
@@ -610,17 +645,22 @@ private:
             }
             const ui32 stopCount = Config.GetStopOnWritesDoneCount();
             if (stopCount > 0 && WritesOk >= stopCount && !Draining) {
-                LOG_N("StopOnWritesDoneCount reached Tag# " << Tag << " WritesOk# " << WritesOk);
+                YDB_LOG_NOTICE("[NbsDbgLikeLoad] StopOnWritesDoneCount reached",
+                    {"tag", Tag},
+                    {"writesOk", WritesOk});
                 BeginDraining();
                 Schedule(kDrainTimeout, new TEvents::TEvWakeup(kWakeupDrainTimeoutTag));
             }
         } else {
             const auto& record = ev->Get()->Record;
-            LOG_D("HandleWriteResult error Tag# " << Tag
-                << " Cookie# " << cookie
-                << " LatencyUs# " << latencyUs
-                << " Status# " << ENbsIoResultStatus_Name(record.GetStatus())
-                << " Reason# " << record.GetReason());
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleWriteResult error",
+                {"tag", Tag},
+                {"cookie", cookie},
+                {"addr", e.Address},
+                {"size", e.SizeBytes},
+                {"latencyUs", latencyUs},
+                {"status", ENbsIoResultStatus_Name(record.GetStatus())},
+                {"reason", record.GetReason()});
             if (Writes.ReplyErr) {
                 Writes.ReplyErr->Inc();
             }
@@ -645,14 +685,23 @@ private:
         const ui64 cookie = ev->Cookie;
         auto* entry = Inflight.Find(cookie);
         if (!entry) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetStatus() != NBSIO_OK) {
+                YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleReadResult unknown cookie",
+                    {"tag", Tag},
+                    {"cookie", cookie},
+                    {"status", ENbsIoResultStatus_Name(record.GetStatus())},
+                    {"reason", record.GetReason()});
+            }
             return;
         }
         // Guard against cross-type replies. Should be unreachable with
         // monotonic cookies; if it ever fires, erase the entry and release
         // its inflight budget so the queue front can't be pinned forever.
         if (!entry->IsRead) {
-            LOG_E("HandleReadResult cookie type mismatch Tag# " << Tag
-                << " Cookie# " << cookie << " expected read but IsRead=false");
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleReadResult cookie type mismatch expected read but IsRead=false",
+                {"tag", Tag},
+                {"cookie", cookie});
             Y_DEBUG_ABORT_UNLESS(false, "cookie type mismatch in HandleReadResult");
             const ui32 sizeBytes = entry->SizeBytes;
             NWilson::TSpan span = std::move(entry->Span);
@@ -680,9 +729,11 @@ private:
             e.Span.EndError(ev->Get()->Record.GetReason());
         }
         const bool measure = InMeasurementWindow();
-        LOG_T("HandleReadResult Cookie# " << cookie << " Status# "
-            << ENbsIoResultStatus_Name(ev->Get()->Record.GetStatus()) << " LatencyUs# " << latencyUs
-            << " ReadInFlight# " << ReadInFlight);
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] HandleReadResult",
+            {"cookie", cookie},
+            {"status", ENbsIoResultStatus_Name(ev->Get()->Record.GetStatus())},
+            {"latencyUs", latencyUs},
+            {"readInFlight", ReadInFlight});
 
         if (ReadInFlight > 0) {
             --ReadInFlight;
@@ -706,12 +757,15 @@ private:
             }
         } else {
             const auto& record = ev->Get()->Record;
-            LOG_D("HandleReadResult error Tag# " << Tag
-                << " Cookie# " << cookie
-                << " LatencyUs# " << latencyUs
-                << " PayloadCount# " << ev->Get()->GetPayloadCount()
-                << " Status# " << ENbsIoResultStatus_Name(record.GetStatus())
-                << " Reason# " << record.GetReason());
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleReadResult error",
+                {"tag", Tag},
+                {"cookie", cookie},
+                {"addr", e.Address},
+                {"size", e.SizeBytes},
+                {"latencyUs", latencyUs},
+                {"payloadCount", ev->Get()->GetPayloadCount()},
+                {"status", ENbsIoResultStatus_Name(record.GetStatus())},
+                {"reason", record.GetReason()});
             if (Reads.ReplyErr) {
                 Reads.ReplyErr->Inc();
             }
@@ -733,9 +787,10 @@ private:
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr&) {
-        LOG_N("Drain start Tag# " << Tag
-            << " WriteInFlight# " << WriteInFlight
-            << " ReadInFlight# " << ReadInFlight);
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Drain start",
+            {"tag", Tag},
+            {"writeInFlight", WriteInFlight},
+            {"readInFlight", ReadInFlight});
         BeginDraining();
         Schedule(kDrainTimeout, new TEvents::TEvWakeup(kWakeupDrainTimeoutTag));
         CheckDrainComplete();
@@ -748,10 +803,10 @@ private:
             return;
         }
         if (ev->Get()->Tag == kWakeupDrainTimeoutTag) {
-            LOG_E("Drain timeout Tag# " << Tag
-                << " WriteInFlight# " << WriteInFlight
-                << " ReadInFlight# " << ReadInFlight
-                << " — forcing finish");
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Drain timeout — forcing finish",
+                {"tag", Tag},
+                {"writeInFlight", WriteInFlight},
+                {"readInFlight", ReadInFlight});
             if (ErrorReason.empty()) {
                 ErrorReason = "drain timeout";
             }
@@ -764,9 +819,11 @@ private:
             return;
         }
         PipeClient = TActorId();
-        LOG_E("Pipe to tablet " << TabletId << " destroyed during run Tag# " << Tag
-            << " WriteInFlight# " << WriteInFlight
-            << " ReadInFlight# " << ReadInFlight);
+        YDB_LOG_ERROR("[NbsDbgLikeLoad] Pipe to tablet destroyed during run",
+            {"tabletId", TabletId},
+            {"tag", Tag},
+            {"writeInFlight", WriteInFlight},
+            {"readInFlight", ReadInFlight});
         if (ErrorReason.empty()) {
             ErrorReason = "tablet pipe lost during run";
         }
@@ -831,6 +888,7 @@ private:
         stats.ReadPbUs         = std::move(MeasuredReadLatencyUs);
 
         auto* finishEv = BuildNbsDbgLikeFinishEvent(Tag, TabletId, ErrorReason, std::move(stats));
+        finishEv->TerminationConfirmed = WriteInFlight + ReadInFlight == 0;
 
         Send(Parent, finishEv);
 
@@ -985,9 +1043,10 @@ public:
         const auto& config = Cmd.GetWorkloadConfig();
         TotalMaxInFlight = config.GetMaxInFlight();
 
-        LOG_I("Proxy bootstrap Tag# " << Tag
-            << " TabletId# " << TabletId
-            << " TotalMaxInFlight# " << TotalMaxInFlight);
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Proxy bootstrap",
+            {"tag", Tag},
+            {"tabletId", TabletId},
+            {"totalMaxInFlight", TotalMaxInFlight});
 
         NTabletPipe::TClientConfig pipeConfig{
             .RetryPolicy = {.RetryLimitCount = kPipeRetryLimit}
@@ -997,7 +1056,7 @@ public:
         auto req = std::make_unique<TEvLoad::TEvNbsLoadTabletGetSummary>();
         NTabletPipe::SendData(SelfId(), ProxyPipeClient, req.release());
 
-        Schedule(kInitTimeout, new TEvents::TEvWakeup(kWakeupInitTimeoutTag));
+        Schedule(Cmd.GetRequireReady() ? TDuration::Seconds(Cmd.GetStartupTimeoutSeconds()) : kInitTimeout, new TEvents::TEvWakeup(kWakeupInitTimeoutTag));
         Become(&TNbsDbgLikeLoadActorProxy::StateInit);
     }
 
@@ -1037,6 +1096,20 @@ private:
         const ui32 mDbg = config.GetNumDirectBlockGroupsToUse();
         if (mDbg > 0 && mDbg < effectiveDbgCount) {
             effectiveDbgCount = mDbg;
+        }
+
+        if (Cmd.GetRequireReady()) {
+            if (rec.GetAutomationProtocolVersion() < 1) {
+                return EmitError("tablet does not support automation configuration acknowledgements");
+            }
+            effectiveDbgCount = mDbg ? mDbg : totalDbgs;
+            if (mDbg > totalDbgs) {
+                return EmitError("requested DBG prefix exceeds allocation");
+            }
+            if (!effectiveDbgCount || readyDbgs < effectiveDbgCount) {
+                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(100));
+                return;
+            }
         }
 
         // Validate everything the workers would have validated.
@@ -1113,17 +1186,19 @@ private:
             * static_cast<ui64>(targetNumVChunks) * (vChunkSizeBytes / ioBytes);
         numWorkers = static_cast<ui32>(Min<ui64>(numWorkers, addressSpaceIoUnits));
 
-        LOG_N("Proxy GetSummary OK Tag# " << Tag
-            << " TotalDbgCount# " << totalDbgs
-            << " ReadyDbgCount# " << readyDbgs
-            << " EffectiveDbgCount# " << effectiveDbgCount
-            << " VChunkSizeBytes# " << vChunkSizeBytes
-            << " TargetNumVChunks# " << targetNumVChunks
-            << " IoSizeBytes# " << ioSizeBytes
-            << " NumWorkers# " << numWorkers
-            << " TotalMaxInFlight# " << TotalMaxInFlight
-            << " TotalStopOnWritesDoneCount# " << totalStopCount);
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Proxy GetSummary OK",
+            {"tag", Tag},
+            {"totalDbgCount", totalDbgs},
+            {"readyDbgCount", readyDbgs},
+            {"effectiveDbgCount", effectiveDbgCount},
+            {"VChunkSizeBytes", vChunkSizeBytes},
+            {"targetNumVChunks", targetNumVChunks},
+            {"ioSizeBytes", ioSizeBytes},
+            {"numWorkers", numWorkers},
+            {"totalMaxInFlight", TotalMaxInFlight},
+            {"totalStopOnWritesDoneCount", totalStopCount});
 
+        ConfigurationSent = true;
         // Send a single ConfigureTablet. The proxy's pipe stays open until
         // PassAway() to ensure delivery.
         {
@@ -1131,12 +1206,31 @@ private:
             cfg->Record = config.GetTabletConfig();
             cfg->Record.SetNumDirectBlockGroupsToUse(effectiveDbgCount);
             cfg->Record.SetIoSizeBytes(ioSizeBytes);
+            cfg->Record.SetConfigurationId(Max<ui64>(1, Tag));
             NTabletPipe::SendData(SelfId(), ProxyPipeClient, cfg.release());
         }
 
-        // Spawn workers and switch to StateWork.
-        const TResolvedTabletInfo resolved{effectiveDbgCount, vChunkSizeBytes,
-                                           targetNumVChunks, ioSizeBytes};
+        PendingResolved = {effectiveDbgCount, vChunkSizeBytes, targetNumVChunks, ioSizeBytes};
+        PendingNumWorkers = numWorkers;
+    }
+
+    void HandleConfigured(TEvLoad::TEvConfigureTabletResult::TPtr& ev) {
+        if (!ConfigurationSent || ev->Get()->Record.GetConfigurationId() != Max<ui64>(1, Tag)) {
+            return;
+        }
+        ConfigurationSent = false;
+        if (!ev->Get()->Record.GetSuccess()) {
+            return EmitError(ev->Get()->Record.GetError());
+        }
+        if (InitStopping) { return EmitError("stopped before start"); }
+        SpawnWorkers();
+    }
+
+    void SpawnWorkers() {
+        const auto& config = Cmd.GetWorkloadConfig();
+        const ui32 totalStopCount = config.GetStopOnWritesDoneCount();
+        const ui32 numWorkers = PendingNumWorkers;
+        const auto& resolved = PendingResolved;
         for (ui32 i = 0; i < numWorkers; ++i) {
             auto workerCmd = Cmd;
             auto& wc = *workerCmd.MutableWorkloadConfig();
@@ -1180,16 +1274,25 @@ private:
     }
 
     void HandleInitPoison(TEvents::TEvPoisonPill::TPtr&) {
+        if (Cmd.GetRequireReady() && ConfigurationSent) {
+            InitStopping = true;
+            return;
+        }
         EmitError("stopped before start");
     }
 
     void HandleInitWakeup(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == 100) {
+            NTabletPipe::SendData(SelfId(), ProxyPipeClient, new TEvLoad::TEvNbsLoadTabletGetSummary);
+        }
         if (ev->Get()->Tag == kWakeupInitTimeoutTag) {
-            LOG_N("Proxy GetSummary timeout after " << kInitTimeout
-                << " Tag# " << Tag
-                << " TabletId# " << TabletId);
+            const TDuration budget = Cmd.GetRequireReady() ? TDuration::Seconds(Cmd.GetStartupTimeoutSeconds()) : kInitTimeout;
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] Proxy initialization timeout after",
+                {"budget", budget},
+                {"tag", Tag},
+                {"tabletId", TabletId});
             EmitError(TStringBuilder()
-                << "GetSummary timed out after " << kInitTimeout
+                << "readiness/configuration timed out after " << budget
                 << " (TabletId " << TabletId << ")");
         }
     }
@@ -1202,6 +1305,7 @@ private:
             return;
         }
 
+        TerminationConfirmed = TerminationConfirmed && ev->Get()->TerminationConfirmed;
         if (!ev->Get()->ErrorReason.empty()) {
             if (!CombinedError.empty()) {
                 CombinedError += "; ";
@@ -1215,8 +1319,9 @@ private:
             }
         }
 
-        LOG_I("Proxy worker finished Tag# " << Tag
-            << " RemainingWorkers# " << Workers.size());
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Proxy worker finished",
+            {"tag", Tag},
+            {"remainingWorkers", Workers.size()});
 
         if (Workers.empty()) {
             EmitCombined();
@@ -1230,7 +1335,9 @@ private:
         ProxyPipeClient = TActorId();
         // The proxy pipe dying during the run is benign: ConfigureTablet was
         // already delivered. Workers have their own pipes and self-manage.
-        LOG_D("Proxy pipe to tablet " << TabletId << " destroyed during run Tag# " << Tag);
+        YDB_LOG_DEBUG("[NbsDbgLikeLoad] Proxy pipe to tablet destroyed during run",
+            {"tabletId", TabletId},
+            {"tag", Tag});
     }
 
     void HandleWorkPipeConnected(TEvTabletPipe::TEvClientConnected::TPtr&) {
@@ -1241,14 +1348,16 @@ private:
         // The init-timeout wakeup scheduled in Bootstrap() is not cancelled
         // on the success path and fires here; ignore it.
         if (ev->Get()->Tag != kWakeupInitTimeoutTag) {
-            LOG_D("Proxy unexpected wakeup Tag# " << Tag
-                << " WakeupTag# " << ev->Get()->Tag);
+            YDB_LOG_DEBUG("[NbsDbgLikeLoad] Proxy unexpected wakeup",
+                {"tag", Tag},
+                {"wakeupTag", ev->Get()->Tag});
         }
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr&) {
-        LOG_I("Proxy poison Tag# " << Tag
-            << " forwarding to " << Workers.size() << " worker(s)");
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Proxy poison forwarding to worker(s)",
+            {"tag", Tag},
+            {"workersSize", Workers.size()});
         for (const TActorId& worker : Workers) {
             Send(worker, new TEvents::TEvPoisonPill);
         }
@@ -1295,12 +1404,15 @@ private:
         Merged.MaxInFlight = TotalMaxInFlight;
         auto* finishEv = BuildNbsDbgLikeFinishEvent(
             Tag, TabletId, CombinedError, std::move(Merged));
+        finishEv->TerminationConfirmed = TerminationConfirmed && (!Cmd.GetRequireReady() || !ConfigurationSent);
         Send(Parent, finishEv);
         PassAway();
     }
 
     void EmitError(TString reason) {
-        LOG_N("Proxy error Tag# " << Tag << " " << reason);
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Proxy error",
+            {"tag", Tag},
+            {"reason", reason});
         if (ProxyPipeClient) {
             NTabletPipe::CloseClient(SelfId(), ProxyPipeClient);
             ProxyPipeClient = TActorId();
@@ -1308,12 +1420,14 @@ private:
         TNbsDbgLikeFinishStats stats;
         stats.MaxInFlight = TotalMaxInFlight;
         auto* finishEv = BuildNbsDbgLikeFinishEvent(Tag, TabletId, reason, std::move(stats));
+        finishEv->TerminationConfirmed = TerminationConfirmed && (!Cmd.GetRequireReady() || !ConfigurationSent);
         Send(Parent, finishEv);
         PassAway();
     }
 
     STRICT_STFUNC(StateInit,
         hFunc(TEvLoad::TEvNbsLoadTabletGetSummaryResult, HandleProxySummaryResult)
+        hFunc(TEvLoad::TEvConfigureTabletResult, HandleConfigured)
         hFunc(TEvTabletPipe::TEvClientConnected, HandleInitPipeConnected)
         hFunc(TEvTabletPipe::TEvClientDestroyed, HandleInitPipeDestroyed)
         hFunc(TEvents::TEvPoisonPill, HandleInitPoison)
@@ -1335,10 +1449,15 @@ private:
     const ui64 TabletId;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
 
+    TResolvedTabletInfo PendingResolved{};
+    ui32 PendingNumWorkers = 0;
     TActorId ProxyPipeClient;
     ui32 TotalMaxInFlight = 0;
     THashSet<TActorId> Workers;
 
+    bool ConfigurationSent = false;
+    bool InitStopping = false;
+    bool TerminationConfirmed = true;
     bool HasMerged = false;
     TNbsDbgLikeFinishStats Merged;
     TString CombinedError;
@@ -1430,7 +1549,9 @@ public:
             return;
         }
 
-        LOG_I("Multi bootstrap Tag# " << Tag << " Targets# " << Cmd.TargetsSize());
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Multi bootstrap",
+            {"tag", Tag},
+            {"targets", Cmd.TargetsSize()});
 
         ui32 maxDurationSeconds = 0;
         const int targetsCount = static_cast<int>(Cmd.TargetsSize());
@@ -1461,10 +1582,11 @@ public:
                     : nullptr;
                 child.ActorId = Register(
                     CreateNbsDbgLikeLoadActor(childCmd, SelfId(), childCounters, child.ChildTag));
-                LOG_D("Multi local child Tag# " << Tag
-                    << " TabletId# " << child.TabletId
-                    << " ChildTag# " << child.ChildTag
-                    << " Actor# " << child.ActorId);
+                YDB_LOG_DEBUG("[NbsDbgLikeLoad] Multi local child",
+                    {"tag", Tag},
+                    {"tabletId", child.TabletId},
+                    {"childTag", child.ChildTag},
+                    {"actor", child.ActorId});
             } else {
                 child.Uuid = CreateGuidAsString();
                 auto req = std::make_unique<TEvLoad::TEvLoadTestRequest>();
@@ -1475,11 +1597,12 @@ public:
                 rec.SetTimestamp(TInstant::Now().Seconds());
                 rec.SetCookie(child.NodeId);
                 Send(MakeLoadServiceID(child.NodeId), req.release());
-                LOG_D("Multi remote child Tag# " << Tag
-                    << " TabletId# " << child.TabletId
-                    << " NodeId# " << child.NodeId
-                    << " ChildTag# " << child.ChildTag
-                    << " Uuid# " << child.Uuid);
+                YDB_LOG_DEBUG("[NbsDbgLikeLoad] Multi remote child",
+                    {"tag", Tag},
+                    {"tabletId", child.TabletId},
+                    {"nodeId", child.NodeId},
+                    {"childTag", child.ChildTag},
+                    {"uuid", child.Uuid});
             }
 
             Children.push_back(std::move(child));
@@ -1490,6 +1613,7 @@ public:
         // Safety timeout: children stop on DurationSeconds; allow generous slack
         // (warmup + drain) before forcing a finish with whatever has arrived.
         const TDuration timeout = TDuration::Seconds(maxDurationSeconds)
+            + (Cmd.GetRequireReady() ? TDuration::Seconds(Cmd.GetStartupTimeoutSeconds()) : kInitTimeout)
             + kInitTimeout + kDrainTimeout + TDuration::Seconds(60);
         Schedule(timeout, new TEvents::TEvWakeup(kWakeupDrainTimeoutTag));
 
@@ -1529,10 +1653,12 @@ private:
             }
         }
         if (!child) {
-            LOG_E("Multi unexpected local finish Tag# " << Tag
-                << " Sender# " << ev->Sender);
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi unexpected local finish",
+                {"tag", Tag},
+                {"sender", ev->Sender});
             return;
         }
+        TerminationConfirmed = TerminationConfirmed && ev->Get()->TerminationConfirmed;
         child->ErrorReason = ev->Get()->ErrorReason;
         if (auto* s = GetNbsDbgLikeFinishStats(*ev->Get())) {
             child->Stats = std::move(*s);
@@ -1551,9 +1677,13 @@ private:
             }
         }
         if (!child) {
-            LOG_E("Multi unexpected remote finish Tag# " << Tag
-                << " Uuid# " << rec.GetUuid());
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi unexpected remote finish",
+                {"tag", Tag},
+                {"uuid", rec.GetUuid()});
             return;
+        }
+        if (Cmd.GetRequireReady()) {
+            TerminationConfirmed = TerminationConfirmed && rec.GetNbsTerminationConfirmed();
         }
         child->ErrorReason = rec.GetErrorReason();
         if (rec.HasNbsDbgLikeStats()) {
@@ -1566,11 +1696,17 @@ private:
     void HandleLoadTestResponse(TEvLoad::TEvLoadTestResponse::TPtr& ev) {
         // Ack from a remote load service that it accepted (or rejected) the run.
         const auto& rec = ev->Get()->Record;
+        // Start requests carry a node cookie; scoped stop requests do not.
+        // A stop acknowledgement must never stand in for a drained child result.
+        if (!rec.HasCookie()) {
+            return;
+        }
         if (rec.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
-            LOG_E("Multi remote rejected child Tag# " << Tag
-                << " Cookie# " << rec.GetCookie()
-                << " RejectedTag# " << rec.GetTag()
-                << " Reason# " << rec.GetErrorReason());
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi remote rejected child",
+                {"tag", Tag},
+                {"cookie", rec.GetCookie()},
+                {"rejectedTag", rec.GetTag()},
+                {"reason", rec.GetErrorReason()});
             // Match by the echoed child tag (the ack carries back rec.SetTag from
             // the request). Matching by node id (cookie) would incorrectly mark
             // only the first unfinished child when multiple tablets share a node.
@@ -1588,7 +1724,13 @@ private:
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr&) {
-        LOG_I("Multi poison Tag# " << Tag << " forwarding to children");
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Multi poison forwarding to children",
+            {"tag", Tag});
+        StopUnfinishedChildren();
+        // Children will report their results; EmitCombined fires when all done.
+    }
+
+    void StopUnfinishedChildren() {
         for (size_t i = 0; i < Children.size(); ++i) {
             const TChild& c = Children[i];
             if (c.Finished) {
@@ -1602,28 +1744,27 @@ private:
                 // DurationSeconds, and the safety timeout backstops either way.
                 auto req = std::make_unique<TEvLoad::TEvLoadTestRequest>();
                 auto& rec = req->Record;
-                // Stop.Tag selects the child load actor to kill on the remote
-                // node. The request's own Tag must be distinct from the child
-                // tag (still in the remote's RequestSender map) to pass its
-                // duplicate-tag guard; set the top bit so it never collides
-                // with any MakeChildTag value (which uses at most 64 bits with
-                // top bit clear since node ids fit in 20 bits in practice).
+                // Stop requests do not occupy the remote sender map.
                 rec.MutableStop()->SetTag(c.ChildTag);
-                rec.SetTag(c.ChildTag | (1ULL << 63));
+                rec.SetTag(c.ChildTag);
                 rec.SetUuid(CreateGuidAsString());
                 rec.SetTimestamp(TInstant::Now().Seconds());
                 Send(MakeLoadServiceID(c.NodeId), req.release());
             }
         }
-        // Children will report their results; EmitCombined fires when all done.
     }
 
     void HandleWakeup(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag != kWakeupDrainTimeoutTag) {
             return;
         }
-        LOG_E("Multi timeout Tag# " << Tag << " Pending# " << Pending
-            << " — forcing finish");
+        TerminationConfirmed = false;
+        YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi timeout — forcing finish",
+            {"tag", Tag},
+            {"pending", Pending});
+        // This actor dies below, so children must be stopped here; otherwise
+        // local children keep generating load with no one to report to.
+        StopUnfinishedChildren();
         for (auto& c : Children) {
             if (!c.Finished) {
                 if (c.ErrorReason.empty()) {
@@ -1646,10 +1787,11 @@ private:
         if (Pending > 0) {
             --Pending;
         }
-        LOG_I("Multi child finished Tag# " << Tag
-            << " TabletId# " << child.TabletId
-            << " Remaining# " << Pending
-            << " Status# " << (child.ErrorReason.empty() ? "OK" : child.ErrorReason));
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Multi child finished",
+            {"tag", Tag},
+            {"tabletId", child.TabletId},
+            {"remaining", Pending},
+            {"status", (child.ErrorReason.empty() ? "OK" : child.ErrorReason)});
         if (Pending == 0) {
             EmitCombined();
         }
@@ -1727,6 +1869,13 @@ private:
 
         auto* finishEv = BuildNbsDbgLikeFinishEvent(
             Tag, /*tabletId=*/0, combinedError, std::move(Merged));
+        finishEv->TerminationConfirmed = TerminationConfirmed;
+        for (const auto& child : Children) {
+            auto& stats = finishEv->NbsDbgLikeLoadTablets.emplace_back();
+            FillNbsDbgLikeLoadStats(child.Stats, stats);
+            stats.SetTabletId(child.TabletId);
+            stats.SetNodeId(child.NodeId);
+        }
         finishEv->JsonResult["tablets"] = std::move(tablets);
         Send(Parent, finishEv);
         PassAway();
@@ -1737,7 +1886,9 @@ private:
             return;
         }
         Emitted = true;
-        LOG_N("Multi error Tag# " << Tag << " " << reason);
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Multi error",
+            {"tag", Tag},
+            {"reason", reason});
         TNbsDbgLikeFinishStats stats;
         auto* finishEv = BuildNbsDbgLikeFinishEvent(Tag, /*tabletId=*/0, reason, std::move(stats));
         finishEv->JsonResult["tablets"] = NJson::TJsonValue(NJson::JSON_ARRAY);
@@ -1759,6 +1910,7 @@ private:
     const ui64 Tag;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
 
+    bool TerminationConfirmed = true;
     TVector<TChild> Children;
     size_t Pending = 0;
     bool HasMerged = false;

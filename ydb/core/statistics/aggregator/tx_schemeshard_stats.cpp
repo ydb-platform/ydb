@@ -7,6 +7,7 @@ namespace NKikimr::NStat {
 struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
     NKikimrStat::TEvSchemeShardStats Record;
     std::shared_ptr<TString> UpdatedStats;
+    TBaseStatisticsTotals UpdatedTotals;
 
     TTxSchemeShardStats(TSelf* self, NKikimrStat::TEvSchemeShardStats&& record)
         : TTxBase(self)
@@ -44,26 +45,9 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
             !statRecord.HasAreAllStatsFull() || statRecord.GetAreAllStatsFull();
         if (areAllStatsFull) {
             UpdatedStats = std::make_shared<TString>(stats);
+            UpdatedTotals = CalculateBaseStatisticsTotals(statRecord);
         } else if (existingStats.Latest) {
-            NKikimrStat::TSchemeShardStats oldStatRecord;
-            Y_PROTOBUF_SUPPRESS_NODISCARD oldStatRecord.ParseFromString(*existingStats.Latest);
-
-            struct TOldStats {
-                ui64 RowCount = 0;
-                ui64 RowUpdates = 0;
-                ui64 RowDeletes = 0;
-                ui64 BytesSize = 0;
-            };
-            THashMap<TPathId, TOldStats> oldStatsMap;
-
-            for (const auto& entry : oldStatRecord.GetEntries()) {
-                auto& oldEntry = oldStatsMap[TPathId::FromProto(entry.GetPathId())];
-                oldEntry.RowCount = entry.GetRowCount();
-                oldEntry.RowUpdates = entry.GetRowUpdates();
-                oldEntry.RowDeletes = entry.GetRowDeletes();
-                oldEntry.BytesSize = entry.GetBytesSize();
-            }
-
+            const auto& oldTables = existingStats.GetTables();
             NKikimrStat::TSchemeShardStats newStatRecord;
             for (const auto& entry : statRecord.GetEntries()) {
                 auto* newEntry = newStatRecord.AddEntries();
@@ -75,31 +59,30 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
                     newEntry->SetRowCount(entry.GetRowCount());
                     newEntry->SetRowUpdates(entry.GetRowUpdates());
                     newEntry->SetRowDeletes(entry.GetRowDeletes());
-                    newEntry->SetBytesSize(entry.GetBytesSize());
+                    if (entry.HasBytesSize()) {
+                        newEntry->SetBytesSize(entry.GetBytesSize());
+                    }
                 } else {
-                    auto oldIter = oldStatsMap.find(TPathId::FromProto(entry.GetPathId()));
-                    if (oldIter != oldStatsMap.end()) {
-                        newEntry->SetRowCount(oldIter->second.RowCount);
-                        newEntry->SetRowUpdates(oldIter->second.RowUpdates);
-                        newEntry->SetRowDeletes(oldIter->second.RowDeletes);
-                        newEntry->SetBytesSize(oldIter->second.BytesSize);
-                    } else {
-                        newEntry->SetRowCount(0);
-                        newEntry->SetRowUpdates(0);
-                        newEntry->SetRowDeletes(0);
-                        newEntry->SetBytesSize(0);
+                    const auto old = oldTables.Value(TPathId::FromProto(entry.GetPathId()), TTableBaseStats{});
+                    newEntry->SetRowCount(old.Counters.RowCount);
+                    newEntry->SetRowUpdates(old.Counters.RowUpdates);
+                    newEntry->SetRowDeletes(old.Counters.RowDeletes);
+                    if (old.BytesSize) {
+                        newEntry->SetBytesSize(*old.BytesSize);
                     }
                 }
             }
 
             UpdatedStats = std::make_shared<TString>();
             Y_PROTOBUF_SUPPRESS_NODISCARD newStatRecord.SerializeToString(UpdatedStats.get());
+            UpdatedTotals = CalculateBaseStatisticsTotals(newStatRecord);
         }
 
         if (UpdatedStats) {
             db.Table<Schema::BaseStatistics>().Key(schemeShardId).Update(
                 NIceDb::TUpdate<Schema::BaseStatistics::Stats>(*UpdatedStats));
             existingStats.Latest = UpdatedStats;
+            existingStats.ParsedTables.reset();
         }
 
         if (!Self->EnableColumnStatistics) {
@@ -158,12 +141,18 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
         YDB_LOG_DEBUG("TTxSchemeShardStats::Complete",
             {"tabletId", Self->TabletID()});
         if (UpdatedStats) {
-            Self->BaseStatistics[Record.GetSchemeShardId()].Committed = UpdatedStats;
+            auto& stats = Self->BaseStatistics[Record.GetSchemeShardId()];
+            // Latest may already contain a later transaction's update.
+            Self->BaseStatisticsTotals.RowCount -= stats.CommittedTotals.RowCount;
+            Self->BaseStatisticsTotals.BytesSize -= stats.CommittedTotals.BytesSize;
+            Self->BaseStatisticsTotals.RowCount += UpdatedTotals.RowCount;
+            Self->BaseStatisticsTotals.BytesSize += UpdatedTotals.BytesSize;
+            stats.Committed = UpdatedStats;
+            stats.CommittedTotals = UpdatedTotals;
+            Self->ReportBaseStatisticsCounters();
         }
 
-        Self->InvalidateCachedChangeCounters();
-        Self->ReportBaseStatisticsCounters();
-        Self->ReportAnalyzeCounters();
+        Self->AnalyzeCountersDirty = true;
     }
 };
 

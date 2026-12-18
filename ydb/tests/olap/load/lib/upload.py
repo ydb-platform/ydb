@@ -2,22 +2,23 @@ from __future__ import annotations
 from .conftest import LoadSuiteBase
 from .tpch import TpchSuiteBase
 from time import time, sleep
+from ydb.tests.olap.lib.compaction import wait_column_compaction
 from ydb.tests.olap.lib.ydb_cli import YdbCliHelper
+from ydb.tests.olap.lib.fill_tables import Dataset, TableFiller
+from ydb.tests.olap.lib.workload_result import Iteration, WorkloadRunResult
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 from ydb.tests.olap.scenario.helpers.scenario_tests_helper import ScenarioTestHelper
 import allure
 import json
 import logging
-import os
 import pytest
 import yatest.common
 import ydb
-import ydb.tests.olap.lib.remote_execution as re
 
 
 class UploadSuiteBase(LoadSuiteBase):
     query_name = 'Upload'
-    upload_result: YdbCliHelper.WorkloadRunResult = None
+    upload_result: WorkloadRunResult = None
 
     @classmethod
     def init(cls):
@@ -44,19 +45,18 @@ class UploadSuiteBase(LoadSuiteBase):
         pass
 
     @classmethod
-    def validate(cls, result: YdbCliHelper.WorkloadRunResult):
+    def validate(cls, result: WorkloadRunResult):
         pass
 
     @classmethod
-    def save_result_additional_info(cls, result: YdbCliHelper.WorkloadRunResult):
+    def save_result_additional_info(cls, result: WorkloadRunResult):
         pass
 
     @classmethod
     def do_setup_class(cls) -> None:
         start_time = time()
-        result = YdbCliHelper.WorkloadRunResult()
-        result.iterations[0] = YdbCliHelper.Iteration()
-        result.traceback = None
+        result = WorkloadRunResult()
+        result.iterations[0] = Iteration()
         nodes_start_time = [n.start_time for n in YdbCluster.get_cluster_nodes(db_only=False)]
         first_node_start_time = min(nodes_start_time) if len(nodes_start_time) > 0 else 0
         result.start_time = max(start_time - 600, first_node_start_time)
@@ -73,8 +73,6 @@ class UploadSuiteBase(LoadSuiteBase):
                 cls.after_compaction()
         except BaseException as e:
             logging.error(f'Error: {e}')
-            result.add_error(str(e))
-            result.traceback = e.__traceback__
             raise e
         result.iterations[0].time = time() - start_time
         cls.validate(result)
@@ -103,23 +101,6 @@ class UploadClusterBase(UploadSuiteBase):
             'written_bytes': {'Consumer': 'WRITING_OPERATOR', 'component': 'Writer', 'sensor': 'Deriviative/Requests/Bytes'},
             'compacted_bytes': {'Consumer': 'GENERAL_COMPACTION', 'component': 'Writer', 'sensor': 'Deriviative/Requests/Bytes'},
         })
-
-    @classmethod
-    def __compaction_complete_for_table(cls, table_full_path: str) -> bool:
-        sth = ScenarioTestHelper(None)
-        result = sth.execute_query(f'''
-            SELECT COUNT(*)
-            FROM `{table_full_path}/.sys/primary_index_optimizer_stats`
-            WHERE CAST(JSON_VALUE(CAST(Details AS JsonDocument), "$.weight") AS Uint64) > 0
-        ''')
-        return result[0].rows[0][0] == 0
-
-    @classmethod
-    def __compaction_complete(cls) -> bool:
-        for table in YdbCluster.get_tables(cls.get_path()):
-            if not cls.__compaction_complete_for_table(table):
-                return False
-        return True
 
     @classmethod
     @allure.step
@@ -155,8 +136,12 @@ class UploadClusterBase(UploadSuiteBase):
     @classmethod
     @allure.step
     def wait_compaction(cls):
-        while not cls.__compaction_complete():
-            sleep(1)
+        helper = ScenarioTestHelper(None)
+
+        def execute_query(query, _remaining):
+            return helper.execute_query(query)[0].rows
+
+        wait_column_compaction(YdbCluster.get_tables(cls.get_path()), execute_query)
 
     @classmethod
     def before_import_data(cls):
@@ -178,7 +163,7 @@ class UploadClusterBase(UploadSuiteBase):
         cls.__saved_metrics = metrics
 
     @classmethod
-    def save_result_additional_info(cls, result: YdbCliHelper.WorkloadRunResult):
+    def save_result_additional_info(cls, result: WorkloadRunResult):
         result.add_stat(cls.query_name, 'GrossTime', int(cls.__gross_time * 1000))
         result.add_stat(cls.query_name, 'time_with_compaction', int(cls.__gross_time * 1000))
         result.add_stat(cls.query_name, 'import_time', int(cls.__import_time * 1000))
@@ -203,78 +188,35 @@ class UploadClusterBase(UploadSuiteBase):
 
 
 class UploadTpchBase(UploadClusterBase):
-    __static_nodes: list[YdbCluster.Node] = []
     workload_type = TpchSuiteBase.workload_type
     iterations = TpchSuiteBase.iterations
     tables_size = TpchSuiteBase.tables_size
     check_canonical = TpchSuiteBase.check_canonical
 
     @classmethod
-    def __execute_on_nodes(cls, cmd):
-        execs = []
-        for i in range(len(cls.__static_nodes)):
-            node = cls.__static_nodes[i]
-            execs.append(cls.execute_ssh(node.host, cmd))
-        for e in execs:
-            e.wait()
-
-    @classmethod
     def get_path(cls):
         return f'upload/tpch/s{cls.scale}'
 
     @classmethod
-    def get_remote_tmpdir(cls):
-        tmpdir = '/tmp'
-        for node in cls.__static_nodes:
-            if re.is_localhost(node.host):
-                tmpdir = os.getenv('TMP') or os.getenv('TMPDIR') or yatest.common.work_path()
-                break
-        return os.path.join(tmpdir, 'scripts', cls.get_path())
-
-    @classmethod
     def do_setup_class(cls) -> None:
-        cls.__static_nodes = YdbCluster.get_cluster_nodes(role=YdbCluster.Node.Role.STORAGE, db_only=False)
-        results = re.deploy_binaries_to_hosts(
-            [YdbCliHelper.get_cli_path()],
-            [n.host for n in cls.__static_nodes],
-            cls.get_remote_tmpdir()
-        )
-        for host, host_results in results.items():
-            for bin, res in host_results.items():
-                assert res.get('success', False), f'host: {host}, bin: {bin}, path: {res.get('path')}, error: {res.get('error')}'
-        for i in range(len(cls.__static_nodes)):
-            node = cls.__static_nodes[i]
-            script_path = yatest.common.work_path('ydb_upload_tpch.sh')
-            with open(script_path, 'w') as script_file:
-                script_file.write(f'''#!/bin/bash
-
-                    rm -f {cls.get_remote_tmpdir()}/state.json
-                    RET_CODE=1
-                    while [ $RET_CODE -ne 0 ]
-                    do
-                        {cls.get_remote_tmpdir()}/ydb -e grpc://{node.host}:{node.grpc_port} -d /{YdbCluster.ydb_database} \\
-                            workload tpch -p {YdbCluster.get_tables_path(cls.get_path())} \\
-                            import --bulk-size 50000 \\
-                            generator --scale {cls.scale} -i {i} -C {len(cls.__static_nodes)} --state {cls.get_remote_tmpdir()}/state.json
-                        RET_CODE="$?"
-                    done
-                ''')
-            res = re.deploy_binary(script_path, node.host, cls.get_remote_tmpdir())
-            assert res.get('success', False), f'slot: {node.slot}, bin: ydb_upload_tpch.sh, path: {res.get('path')}, error: {res.get('error')}'
-        super().do_setup_class()
+        cls.dataset = Dataset('tpch', YdbCluster.get_tables_path(cls.get_path()),
+                              scale=cls.scale, datetime_types='', clear=True,
+                              import_options=('--bulk-size', '50000'))
+        # Keep CLI deployment out of the measured import interval.
+        with TableFiller(YdbCliHelper.get_cli_path(), key_file=YdbCluster.ydb_iam_file) as cls.filler:
+            super().do_setup_class()
 
     @classmethod
     def init(cls):
-        yatest.common.execute(YdbCliHelper.get_cli_command() + ['workload', 'tpch', '-p', YdbCluster.get_tables_path(cls.get_path()), 'init', '--store=column', '--clear'])
+        cls.filler.init(cls.dataset)
 
     @classmethod
     def import_data(cls):
-        cls.__execute_on_nodes(f'{cls.get_remote_tmpdir()}/ydb_upload_tpch.sh')
+        cls.filler.fill([cls.dataset], initialize=False, compaction_timeout=0)
 
     @classmethod
     def do_teardown_class(cls) -> None:
         yatest.common.execute(YdbCliHelper.get_cli_command() + ['workload', 'tpch', '-p', YdbCluster.get_tables_path(cls.get_path()), 'clean'])
-        cls.__execute_on_nodes(f'rm -rf {cls.get_remote_tmpdir()}')
 
     @pytest.mark.parametrize('query_num', [i for i in range(1, 23)])
     def test_tpch(self, query_num: int):

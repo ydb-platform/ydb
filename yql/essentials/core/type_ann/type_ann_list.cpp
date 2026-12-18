@@ -29,7 +29,7 @@ namespace {
         return x->GetTypeAnn() && x->GetTypeAnn()->GetKind() == ETypeAnnotationKind::EmptyList;
     };
 
-    TExprNode::TPtr RewriteMultiAggregate(const TExprNode& node, TExprContext& ctx, bool& isUniversal) {
+    TExprNode::TPtr RewriteMultiAggregate(const TExprNode& node, TExprContext& ctx, TTypeAnnotationContext& types, bool& isUniversal) {
         isUniversal = false;
         auto exprLambda = node.Child(1);
         const TStructExprType* structType = nullptr;
@@ -158,7 +158,7 @@ namespace {
 
             auto traits = ctx.ReplaceNodes(TExprNode::TPtr(traitsFactoryBody), factoryReplaces);
             ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
-            auto status = ExpandApplyNoRepeat(traits, traits, ctx);
+            auto status = ExpandApplyNoRepeat(traits, traits, ctx, types);
             if (status == IGraphTransformer::TStatus::Error) {
                 return nullptr;
             }
@@ -716,11 +716,7 @@ namespace {
                     return IGraphTransformer::TStatus::Error;
                 }
 
-                auto newDefault = defaultValue->ChildPtr(1);
-                if (defaultValue->Head().ChildrenSize() == 1) {
-                    newDefault = ctx.Expr.ReplaceNode(std::move(newDefault), defaultValue->Head().Head(),
-                        ExpandType(input->Pos(), finishType, ctx.Expr));
-                }
+                auto newDefault = ExpandTraitsDefaultLambda(*defaultValue, ExpandType(input->Pos(), finishType, ctx.Expr), ctx.Expr);
 
                 output = ctx.Expr.ChangeChild(*input, defaultValueIndex, std::move(newDefault));
                 return IGraphTransformer::TStatus::Repeat;
@@ -3385,7 +3381,8 @@ namespace {
                 return nullptr;
             }
             const auto itemType = input.GetTypeAnn()->Cast<TListExprType>()->GetItemType();
-            if (itemType->GetKind() == ETypeAnnotationKind::UniversalStruct) {
+            if (itemType->GetKind() == ETypeAnnotationKind::UniversalStruct ||
+                itemType->GetKind() == ETypeAnnotationKind::Universal) {
                 isUniversal = true;
                 return nullptr;
             }
@@ -4500,7 +4497,7 @@ namespace {
     }
 
     template<bool LPartitionsByKeys>
-    IGraphTransformer::TStatus PartitionsByKeysWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    IGraphTransformer::TStatus PartitionsByKeysWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
         Y_UNUSED(output);
         if (!EnsureArgsCount(*input, 5, ctx.Expr)) {
             return IGraphTransformer::TStatus::Error;
@@ -4612,13 +4609,24 @@ namespace {
         if constexpr (LPartitionsByKeys) {
             input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(&GetSeqItemType(*lambdaFinalHandler->GetTypeAnn())));
         } else {
-            input->SetTypeAnn(lambdaFinalHandler->GetTypeAnn());
+            if (!ctx.Types.FixedPartitionsByKeysAndLMapBehavior) {
+                input->SetTypeAnn(lambdaFinalHandler->GetTypeAnn());
+                return IGraphTransformer::TStatus::Ok;
+            }
+            const auto inputKind = input->Head().GetTypeAnn()->GetKind();
+            const auto resultType = lambdaFinalHandler->GetTypeAnn();
+            if (inputKind == ETypeAnnotationKind::List && resultType->GetKind() != ETypeAnnotationKind::List) {
+                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(lambdaFinalHandler->Pos()), TStringBuilder() <<
+                    "PartitionsByKeys handler must return a List for List input, but got: " << *resultType));
+                return IGraphTransformer::TStatus::Error;
+            }
+            input->SetTypeAnn(MakeSequenceType(inputKind, GetSeqItemType(*resultType), ctx.Expr));
         }
         return IGraphTransformer::TStatus::Ok;
     }
 
-    template IGraphTransformer::TStatus PartitionsByKeysWrapper<true>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
-    template IGraphTransformer::TStatus PartitionsByKeysWrapper<false>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
+    template IGraphTransformer::TStatus PartitionsByKeysWrapper<true>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
+    template IGraphTransformer::TStatus PartitionsByKeysWrapper<false>(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
     IGraphTransformer::TStatus ReverseWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
         if (!EnsureArgsCount(*input, 1, ctx.Expr)) {
@@ -5619,12 +5627,11 @@ namespace {
             }
 
             extractedType = tupleType->GetItems()[index];
-        }
-        else if (itemType->GetKind() == ETypeAnnotationKind::UniversalStruct) {
+        } else if (itemType->GetKind() == ETypeAnnotationKind::UniversalStruct ||
+                   itemType->GetKind() == ETypeAnnotationKind::Universal) {
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
             return IGraphTransformer::TStatus::Ok;
-        }
-        else {
+        } else {
             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Head().Pos()), TStringBuilder() <<
                 "Expected either list of struct or list tuples, but got list of " << itemType->GetKind() << ", type: " << *input->Head().GetTypeAnn()));
             return IGraphTransformer::TStatus::Error;
@@ -6068,7 +6075,7 @@ namespace {
         return IGraphTransformer::TStatus::Ok;
     }
 
-    IGraphTransformer::TStatus MultiAggregateWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+    IGraphTransformer::TStatus MultiAggregateWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
         if (!EnsureArgsCount(*input, 3, ctx.Expr)) {
             return IGraphTransformer::TStatus::Error;
         }
@@ -6133,7 +6140,7 @@ namespace {
             return IGraphTransformer::TStatus::Error;
         }
 
-        output = RewriteMultiAggregate(*input, ctx.Expr, isUniversal);
+        output = RewriteMultiAggregate(*input, ctx.Expr, ctx.Types, isUniversal);
         if (isUniversal) {
             output = input;
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());

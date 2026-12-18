@@ -9,6 +9,8 @@
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <library/cpp/yson/node/node_io.h>
+
 #include <util/generic/set.h>
 #include <util/string/type.h>
 
@@ -21,6 +23,23 @@ const char KeepWorldOptName[] = "KeepWorld";
 using namespace NNodes;
 
 namespace {
+
+bool RemovePartOfConstraints(TConstraintSet& constraints, TExprContext& ctx) {
+    bool changed = constraints.FilterConstraints([](const std::string_view& name) { return !name.starts_with("PartOf"); });
+    if (const auto* multi = constraints.GetConstraint<TMultiConstraintNode>()) {
+        auto items = multi->GetItems();
+        bool itemsChanged = false;
+        for (auto& item : items) {
+            itemsChanged |= RemovePartOfConstraints(item.second, ctx);
+        }
+        if (itemsChanged) {
+            constraints.RemoveConstraint<TMultiConstraintNode>();
+            constraints.AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(std::move(items)));
+            changed = true;
+        }
+    }
+    return changed;
+}
 
 template <bool Distinct>
 TExprNode::TPtr KeepUniqueConstraint(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx) {
@@ -160,6 +179,107 @@ TExprNode::TPtr MakeIdentityLambda(TPositionHandle position, TExprContext& ctx) 
         .Seal()
         .Build();
     // clang-format on
+}
+
+TExprNode::TPtr MakeFirstRowFlatMap(const TExprNode::TPtr& handler, TExprContext& ctx) {
+    // clang-format off
+    return ctx.Builder(handler->Pos())
+        .Lambda()
+            .Param("input")
+            .Callable("OrderedFlatMap")
+                .Callable(0, "Take")
+                    .Arg(0, "input")
+                    .Callable(1, "Uint64")
+                        .Atom(0, "1")
+                    .Seal()
+                .Seal()
+                .Add(1, handler)
+            .Seal()
+        .Seal()
+        .Build();
+    // clang-format on
+}
+
+TExprNode::TPtr MakeSingleGroupChopper(const TExprNode::TPtr& handler, TExprContext& ctx) {
+    // clang-format off
+    return ctx.Builder(handler->Pos())
+        .Lambda()
+            .Param("input")
+            .Callable("Chopper")
+                .Arg(0, "input")
+                .Lambda(1)
+                    .Param("row")
+                    .Callable("Bool")
+                        .Atom(0, "false")
+                    .Seal()
+                .Seal()
+                .Lambda(2)
+                    .Param("key")
+                    .Param("row")
+                    .Callable("Bool")
+                        .Atom(0, "false")
+                    .Seal()
+                .Seal()
+                .Lambda(3)
+                    .Param("key")
+                    .Param("group")
+                    .Apply(*handler)
+                        .With(0, "group")
+                    .Seal()
+                .Seal()
+            .Seal()
+        .Seal()
+        .Build();
+    // clang-format on
+}
+
+TExprNode::TPtr MakeNonEmptyLMapHandler(const TExprNode::TPtr& handler, TExprContext& ctx) {
+    YQL_ENSURE(handler->IsLambda() && handler->Head().ChildrenSize() == 1, "LMap handler must take one stream argument");
+    const auto& arg = handler->Head().Head();
+    if (!IsDepended(handler->Tail(), arg)) {
+        return MakeFirstRowFlatMap(ctx.DeepCopyLambda(*handler), ctx);
+    }
+
+    const auto pos = handler->Pos();
+    // Take the single group's result before flattening it so Chopper never drains the unread input.
+    // clang-format off
+    auto groupResult = ctx.Builder(pos)
+        .Lambda()
+            .Param("group")
+            .Callable("ToStream")
+                .Callable(0, "Just")
+                    .Apply(0, *handler)
+                        .With(0, "group")
+                    .Seal()
+                .Seal()
+            .Seal()
+        .Seal()
+        .Build();
+    auto chopper = MakeSingleGroupChopper(groupResult, ctx);
+    return ctx.Builder(pos)
+        .Lambda()
+            .Param("input")
+            .Apply(*MakeFirstRowFlatMap(MakeIdentityLambda(pos, ctx), ctx))
+                .With(0)
+                    .Apply(*chopper)
+                        .With(0, "input")
+                    .Seal()
+                .Done()
+            .Seal()
+        .Seal()
+        .Build();
+    // clang-format on
+}
+
+TExprNode::TPtr ExpandTraitsDefaultLambda(const TExprNode& lambda, TExprNode::TPtr finishType, TExprContext& ctx) {
+    YQL_ENSURE(lambda.IsLambda());
+    YQL_ENSURE(lambda.Head().ChildrenSize() <= 1, "Traits default lambda accepts at most one type argument");
+
+    if (lambda.Head().ChildrenSize() == 0) {
+        return lambda.TailPtr();
+    }
+
+    return ctx.ReplaceNode(lambda.TailPtr(), lambda.Head().Head(), std::move(finishType));
 }
 
 bool IsJustOrSingleAsList(const TExprNode& node) {
@@ -1668,6 +1788,19 @@ TExprNode::TPtr OptimizeIfPresent(const TExprNode::TPtr& node, TExprContext& ctx
     auto optionals = node->ChildrenList();
     optionals.resize(optionals.size() - 2U);
     const auto& lambda = *node->Child(optionals.size());
+    bool requiresEvaluation = false;
+    for (const auto& optional : optionals) {
+        requiresEvaluation = requiresEvaluation || optional->HasSideEffects() || optional->GetWorldLinks();
+        if (optional->GetConstraint<TEmptyConstraintNode>() || optional->IsCallable({"Nothing", "EmptyFrom"})) {
+            // Inputs after the first empty optional are not evaluated.
+            if (requiresEvaluation) {
+                return node;
+            }
+            YQL_CLOG(DEBUG, Core) << node->Content() << " over " << optional->Content();
+            return node->TailPtr();
+        }
+    }
+
     if (lambda.Tail().GetDependencyScope()->second != &lambda) {
         YQL_CLOG(DEBUG, Core) << node->Content() << " where then branch isn't depended on optional";
         if (1U == optionals.size()) {
@@ -1697,11 +1830,6 @@ TExprNode::TPtr OptimizeIfPresent(const TExprNode::TPtr& node, TExprContext& ctx
                 .Add(2, node->TailPtr())
             .Seal().Build();
         // clang-format on
-    }
-
-    if (std::any_of(optionals.cbegin(), optionals.cend(), [](const TExprNode::TPtr& node) { return node->IsCallable({"Nothing", "EmptyFrom"}); })) {
-        YQL_CLOG(DEBUG, Core) << node->Content() << " over Nothing.";
-        return node->TailPtr();
     }
 
     if (std::any_of(optionals.cbegin(), optionals.cend(), [](const TExprNode::TPtr& node) { return node->IsCallable("Just"); })) {
@@ -2370,6 +2498,23 @@ TExprNode::TPtr MakeSortByConstraint(TExprNode::TPtr node, const TSortedConstrai
     return MakeSortConstraintImpl<false>(std::move(node), sorted, rowType, ctx);
 }
 
+TExprNode::TPtr PreserveConstraints(TExprNode::TPtr result, const TExprNode& source, TExprContext& ctx) {
+    auto constraints = source.GetConstraintSet();
+    RemovePartOfConstraints(constraints, ctx);
+    if (!constraints) {
+        return result;
+    }
+
+    // clang-format off
+    return ctx.Builder(source.Pos())
+        .Callable("AssumeConstraints")
+            .Add(0, std::move(result))
+            .Atom(1, NYT::NodeToYsonString(constraints.ToYson(), NYson::EYsonFormat::Text), TNodeFlags::MultilineContent)
+        .Seal()
+        .Build();
+    // clang-format on
+}
+
 TExprNode::TPtr KeepConstraints(TExprNode::TPtr node, const TExprNode& src, TExprContext& ctx) {
     auto res = KeepSortedConstraint(node, src.GetConstraint<TSortedConstraintNode>(), GetSeqItemType(src.GetTypeAnn()), ctx);
     res = KeepChoppedConstraint(std::move(res), src, ctx);
@@ -2977,7 +3122,7 @@ bool CanPushdownFiltersOverWindow(const TTypeAnnotationContext* types)
 {
     YQL_ENSURE(types);
     static const char OptName[] = "PushdownFiltersOverWindow";
-    return IsOptimizerEnabled<OptName>(*types) && !IsOptimizerDisabled<OptName>(*types);
+    return !IsOptimizerDisabled<OptName>(*types);
 }
 
 } // namespace NYql

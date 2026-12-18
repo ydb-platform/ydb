@@ -75,10 +75,15 @@ public:
 
     virtual NYdbGrpc::TAuthState& GetAuthState() const = 0;
     virtual TString GetPeerName() const = 0;
+    // HTTP/2 :authority of the stream. Empty for contexts without an incoming RPC.
+    virtual TString GetAuthority() const { return {}; }
     virtual TVector<TStringBuf> GetPeerMetaValues(TStringBuf key) const = 0;
     virtual grpc_compression_level GetCompressionLevel() const = 0;
     virtual void UseDatabase(const TString& database) = 0;
     virtual TString GetRpcMethodName() const = 0;
+
+    //! Returns a borrowed counter block owned by this context, if available
+    virtual NYdbGrpc::ICounterBlock* GetCounterBlock() const { return nullptr; }
 };
 
 /**
@@ -736,6 +741,10 @@ private:
             return Self->GetPeer();
         }
 
+        TString GetAuthority() const override {
+            return Self->GetAuthority();
+        }
+
         TVector<TStringBuf> GetPeerMetaValues(TStringBuf key) const override {
             return Self->GetPeerMetaValues(key);
         }
@@ -750,6 +759,10 @@ private:
 
         TString GetRpcMethodName() const override {
             return Self->GetRpcMethodName();
+        }
+
+        NYdbGrpc::ICounterBlock* GetCounterBlock() const override {
+            return Self->Counters.Get();
         }
 
     private:

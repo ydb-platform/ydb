@@ -6,10 +6,15 @@
 
 
 ```yql
-CREATE TABLE table_name (
-    PRIMARY KEY ( column, ... )
+CREATE TABLE <table_name> (
+  PRIMARY KEY ( <column>[, ...])
+  [, INDEX <index_name> LOCAL USING <index_type>
+      ON ( <index_columns> )
+      [WITH ( <parameter_name> = <parameter_value>[, ...])]
+    [, ...]]
 )
-WITH ( key = value, ... )
+[PARTITION BY HASH ( <column>[, ...])]
+WITH (STORE = COLUMN[, <setting_name> = <setting_value>[, ...]])
 AS SELECT ...
 ```
 
@@ -17,7 +22,11 @@ AS SELECT ...
 Names and types of columns will correspond to the `SELECT` results.
 [Non-optional](../../types/optional.md) columns will also have the `NOT NULL` constraint.
 
-The `CREATE TABLE AS` syntax allows you to specify only the primary key and `WITH` parameters, so when creating a table, specifying column names, [secondary indexes](secondary_index.md), [vector indexes](vector_index.md), [full-text indexes](fulltext_index.md), [local bloom indexes](bloom_skip_index.md), [local min_max indexes](min_max_index.md), and [column groups](family.md) is not supported. The column names and data types of the new table are automatically inherited from the result set of the SELECT query. You can change all of the above using [`ALTER TABLE`](../alter_table/index.md) after creating the table. Additionally, [additional parameters](with.md) are supported.
+This form does not allow explicit column declarations (with or without types) or [column groups](family.md). The primary key, partitioning keys, and indexes refer to column names in the `SELECT` result. [Additional table parameters](with.md) are supported.
+
+Column-oriented tables do not support [secondary indexes](secondary_index.md), [vector indexes](vector_index.md), or [full-text indexes](fulltext_index.md).
+
+For `<index_type>`, you can specify [`bloom_filter` or `bloom_ngram_filter`](bloom_skip_index.md), or [`min_max`](min_max_index.md).
 
 ## Considerations
 

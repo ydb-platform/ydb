@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
@@ -333,6 +334,14 @@ std::shared_ptr<arrow::RecordBatch> MakeHappyPathBatch() {
     return MakeTestBatch<arrow::UInt64Type>({ "id" }, std::vector<uint64_t>{ 42 });
 }
 
+i64 ReadUploadRequests(TTestBasicRuntime& runtime) {
+    return GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
+        ->GetSubgroup("subsystem", "columnshard")
+        ->GetSubgroup("module_id", "CSUpload")
+        ->GetCounter("Deriviative/Requests", true)
+        ->Val();
+}
+
 using TFakeShardWriteResultFactory = std::function<std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>(ui64 shardTabletId)>;
 
 std::unique_ptr<NEvents::TDataEvents::TEvWriteResult> MakeFakeShardWriteCompleted(ui64 shardTabletId) {
@@ -407,6 +416,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
 
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 0);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenSplitterIsMissing) {
@@ -423,7 +433,11 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         TTestBasicRuntime runtime;
         const ui64 shardTabletId = TTestTxConfig::TxTablet0;
         bool writeObserved = false;
-        InstallFakeShardWriteResponder(runtime, shardTabletId, MakeFakeShardWriteCompleted, &writeObserved);
+        auto replyToWrite = [&runtime](ui64 tabletId) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
+            return MakeFakeShardWriteCompleted(tabletId);
+        };
+        InstallFakeShardWriteResponder(runtime, shardTabletId, replyToWrite, &writeObserved);
 
         TFlowControlManagerTestEnv env(runtime);
         env.StartLongTxWrite(env.BuildLongTxWrite(MakeNavigateForSingleColumnShard(shardTabletId), MakeHappyPathBatch()));
@@ -431,6 +445,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesWhenShardOverloaded) {
@@ -447,6 +462,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(GatesWhenTabletMappedToHotNode) {
@@ -2014,8 +2030,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
             if (event->GetTypeRewrite() == TEvNodeOverloadStatus::EventType) {
                 const auto& record = event->Get<TEvNodeOverloadStatus>()->Record;
                 if (event->Sender.NodeId() == localNodeId &&
-                    record.GetStatus() == NKikimrTxColumnShard::TEvNodeOverloadStatus::STATUS_OVERLOADED)
-                {
+                    record.GetStatus() == NKikimrTxColumnShard::TEvNodeOverloadStatus::STATUS_OVERLOADED) {
                     statusSeen = true;
                 }
             }
@@ -2153,6 +2168,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT(writeObserved);
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 1);
     }
 
     Y_UNIT_TEST(RequestResourcesPublishesOverloadAndReady) {
@@ -2187,6 +2203,40 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
                              TRequestReleaseResourcesActor::EMode::ReleaseOnly), 0, runtime.GetAppData(0).UserPoolId);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
         UNIT_ASSERT(readySeen);
+    }
+
+    // Catches SendToOverloadManager calling TActivationContext::ActorSystem() with no TLS.
+    // That is the ydb-olap-perf shutdown crash: ~TWritesMonitor releases in-flight writes
+    // on the stop thread, and the notify dereferences a null activation context.
+    Y_UNIT_TEST(ReleaseResourcesWithoutActivationContextDoesNotCrash) {
+        TTestBasicRuntime runtime;
+        TFlowControlManagerTestEnv env(runtime);
+        runtime.GetAppData(0).FeatureFlags.SetEnableCsFlowControl(false);
+        runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestsCountLimit(1);
+
+        runtime.Register(new TRequestReleaseResourcesActor(/*writesCount=*/1, /*writesSize=*/0,
+                             TRequestReleaseResourcesActor::EMode::RequestOnly), 0, runtime.GetAppData(0).UserPoolId);
+        runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
+        UNIT_ASSERT(NOverload::TOverloadManagerServiceOperator::IsWriteSideOverloaded());
+        UNIT_ASSERT_VALUES_EQUAL(NOverload::TOverloadManagerServiceOperator::GetShardWritesInFly(), 1);
+
+        // Same situation as mailbox cleanup during TActorSystem::Stop: this thread has no activation context.
+        UNIT_ASSERT(!TlsActivationContext);
+        NOverload::TOverloadManagerServiceOperator::ReleaseResources(1, 0);
+
+        UNIT_ASSERT_VALUES_EQUAL(NOverload::TOverloadManagerServiceOperator::GetShardWritesInFly(), 0);
+        UNIT_ASSERT(!NOverload::TOverloadManagerServiceOperator::IsWriteSideOverloaded());
+    }
+
+    // ReportCompactionOverload -> TrySendToOverloadManager from the stop thread.
+    // IsEnabled() is false without TLS, so this returns before the send; it must not dereference the activation context.
+    Y_UNIT_TEST(ReportCompactionOverloadWithoutActivationContextDoesNotCrash) {
+        TTestBasicRuntime runtime;
+        TFlowControlManagerTestEnv env(runtime);
+        runtime.GetAppData(0).FeatureFlags.SetEnableCsFlowControl(true);
+
+        UNIT_ASSERT(!TlsActivationContext);
+        UNIT_ASSERT(!NOverload::TOverloadManagerServiceOperator::ReportCompactionOverload(/*tabletId=*/42, /*overloaded=*/false));
     }
 
     Y_UNIT_TEST(OverloadManagerRefreshesNodesListOnWakeup) {

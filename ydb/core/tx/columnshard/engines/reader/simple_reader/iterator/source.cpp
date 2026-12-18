@@ -1,8 +1,8 @@
 #include "fetched_data.h"
+#include "fetching.h"
 #include "plain_read_data.h"
 #include "source.h"
 
-#include <ydb/core/formats/arrow/accessor/sub_columns/accessor.h>
 #include <ydb/core/tx/columnshard/blobs_reader/actor.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
@@ -11,8 +11,11 @@
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/default_fetching.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/dictionary_fetching.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/fetch_steps.h>
+#include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/index_fetching.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/sub_columns_fetching.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
+#include <ydb/core/tx/columnshard/engines/scheme/indexes/abstract/abstract.h>
+#include <ydb/core/tx/columnshard/engines/scheme/indexes/abstract/checker.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/skip_index/meta.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
@@ -26,15 +29,20 @@ namespace NKikimr::NOlap::NReader::NSimple {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
 
+TConclusion<NArrow::NSSA::TExecutionResult> TPortionDataSource::DoStartDeduplication(
+    const NArrow::NSSA::TProcessorContext& /*context*/, const ui32 outputId) {
+    return TDuplicateFilter::StartInProgram(*this, outputId);
+}
+
 void IDataSource::InitFetchingPlan(const std::shared_ptr<TFetchingScript>& fetching) {
-    AFL_VERIFY(fetching);
-    //    AFL_VERIFY(!FetchingPlan);
+    YDB_LOG_VERIFY(fetching);
+    //    YDB_LOG_VERIFY(!FetchingPlan);
     FetchingPlan = fetching;
 }
 
 void IDataSource::StartProcessing(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) {
     auto& self = *sourceLease->GetSource().MutableAs<IDataSource>();
-    AFL_VERIFY(self.FetchingPlan);
+    YDB_LOG_VERIFY(self.FetchingPlan);
     TFetchingScriptCursor cursor(self.FetchingPlan, 0);
     const auto& commonContext = *self.GetContext()->GetCommonContext();
     auto task = std::make_shared<TStepAction>(std::move(sourceLease), std::move(cursor), commonContext.GetScanActorId(), true);
@@ -43,7 +51,7 @@ void IDataSource::StartProcessing(std::unique_ptr<NCommon::TDataSourceLease> sou
 
 void IDataSource::InitializeProcessing() {
     if (!ProcessingStarted) {
-        AFL_VERIFY(FetchingPlan);
+        YDB_LOG_VERIFY(FetchingPlan);
         InitStageData(std::make_unique<TFetchedData>(
             GetContext()->GetReadMetadata()->GetProgram().GetGraphOptional() &&
                 GetContext()->GetReadMetadata()->GetProgram().GetChainVerified()->HasAggregations(), GetRecordsCountOptional()));
@@ -62,7 +70,8 @@ void IDataSource::InitializeProcessing() {
 
 void IDataSource::ContinueCursor(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) {
     auto& self = *sourceLease->GetSource().MutableAs<IDataSource>();
-    AFL_VERIFY(!!self.ScriptCursor)("source_idx", self.GetSourceIdx());
+    YDB_LOG_VERIFY(!!self.ScriptCursor,
+        {"sourceIdx", self.GetSourceIdx()});
     if (self.ScriptCursor->Next()) {
         YDB_LOG_DEBUG("",
             {"sourceIdx", self.GetSourceIdx()},
@@ -105,11 +114,11 @@ void IDataSource::DoBuildStageResult() {
 
 void IDataSource::Finalize(const std::optional<ui64> memoryLimit) {
     TMemoryProfileGuard mpg("SCAN_PROFILE::STAGE_RESULT", IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY));
-    AFL_VERIFY(!GetStageData().IsEmptyWithData());
+    YDB_LOG_VERIFY(!GetStageData().IsEmptyWithData());
     if (memoryLimit && !IsSourceInMemory()) {
         const auto accessor = ExtractPortionAccessor();
         StageResult = std::make_unique<TFetchedResult>(ExtractStageData(), *GetContext()->GetCommonContext()->GetResolver());
-        StageResult->SetPages(accessor->BuildReadPages(*memoryLimit, GetContext()->GetProgramInputColumns()->GetColumnIds()));
+        StageResult->BuildResultPages(*accessor, *memoryLimit, GetContext()->GetProgramInputColumns()->GetColumnIds());
     } else {
         StageResult = std::make_unique<TFetchedResult>(ExtractStageData(), *GetContext()->GetCommonContext()->GetResolver());
         if (StageResult->IsEmpty()) {
@@ -135,20 +144,23 @@ void TPortionDataSource::NeedFetchColumns(const std::set<ui32>& columnIds, TBlob
         auto itFilter = cFilter.GetBegin(false, Portion->GetRecordsCount());
         bool itFinished = false;
         for (auto&& c : columnChunks) {
-            AFL_VERIFY(!itFinished);
+            YDB_LOG_VERIFY(!itFinished);
             if (!itFilter.IsBatchForSkip(c->GetMeta().GetRecordsCount())) {
                 auto reading = blobsAction.GetReading(Portion->GetColumnStorageId(c->GetColumnId(), Schema->GetIndexInfo()));
                 reading->SetIsBackgroundProcess(false);
                 reading->AddRange(GetPortionAccessor().RestoreBlobRange(c->BlobRange));
                 ++fetchedChunks;
             } else {
-                defaultBlocks.emplace(c->GetAddress(), TPortionDataAccessor::TAssembleBlobInfo(c->GetMeta().GetRecordsCount(),
-                                                           Schema->GetExternalDefaultValueVerified(c->GetColumnId())));
+                defaultBlocks.emplace(c->GetAddress(),
+                    TPortionDataAccessor::TAssembleBlobInfo(c->GetMeta().GetRecordsCount(),
+                        ISnapshotSchema::GetAbsentColumnFill(*Schema, *GetContext()->GetReadMetadata()->GetResultSchema(), c->GetColumnId())));
                 ++nullChunks;
             }
             itFinished = !itFilter.Next(c->GetMeta().GetRecordsCount());
         }
-        AFL_VERIFY(itFinished)("filter", itFilter.DebugString())("count", Portion->GetRecordsCount());
+        YDB_LOG_VERIFY(itFinished,
+            {"filter", itFilter.DebugString()},
+            {"count", Portion->GetRecordsCount()});
     }
     YDB_LOG_DEBUG("",
         {"event", "chunks_stats"},
@@ -161,8 +173,8 @@ void TPortionDataSource::NeedFetchColumns(const std::set<ui32>& columnIds, TBlob
 NCommon::TExecutionResult TPortionDataSource::DoStartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) {
     YDB_LOG_DEBUG("",
         {"event", step.GetName()});
-    AFL_VERIFY(columns.GetColumnsCount());
-    AFL_VERIFY(!GetStageData().GetAppliedFilter() || !GetStageData().GetAppliedFilter()->IsTotalDenyFilter());
+    YDB_LOG_VERIFY(columns.GetColumnsCount());
+    YDB_LOG_VERIFY(!GetStageData().GetAppliedFilter() || !GetStageData().GetAppliedFilter()->IsTotalDenyFilter());
     auto& columnIds = columns.GetColumnIds();
     YDB_LOG_DEBUG("",
         {"event", step.GetName()},
@@ -208,54 +220,99 @@ TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartFetchImpl(
             NBlobOperations::NRead::TCompositeReadBlobs blobs;
             i->OnDataReceived(readActions, blobs);
             MutableStageData().AddFetcher(i);
-            AFL_VERIFY(readActions.IsEmpty());
+            YDB_LOG_VERIFY(readActions.IsEmpty());
         }
         return NCommon::TExecutionResult::Done();
     }
     THashMap<ui32, std::shared_ptr<NCommon::IKernelFetchLogic>> fetchers;
     for (auto&& i : fetchersExt) {
-        AFL_VERIFY(fetchers.emplace(i->GetEntityId(), i).second);
+        YDB_LOG_VERIFY(fetchers.emplace(i->GetEntityId(), i).second);
     }
     return NCommon::TExecutionResult::Pending(std::make_shared<NCommon::TColumnsFetcherTask::TStartJob>(
         std::move(readActions), fetchers, GetExecutionContext().GetCursorStep(), "fetcher"));
+}
+
+THashMap<IDataSource::TCheckIndexContext, std::shared_ptr<NIndexes::IIndexMeta>> TPortionDataSource::SelectIndexesForFetch(
+    const TFetchIndexContext& indexContext) const {
+    THashMap<TCheckIndexContext, std::shared_ptr<NIndexes::IIndexMeta>> result;
+    for (auto&& i : indexContext.GetOperationsBySubColumn().GetData()) {
+        NIndexes::NRequest::TOriginalDataAddress addr(indexContext.GetColumnId(), i.first);
+        for (auto&& op : i.second) {
+            TCheckIndexContext checkAddr(indexContext.GetColumnId(), i.first, op);
+            std::shared_ptr<NIndexes::IIndexMeta> indexMeta = GetStageData().GetIndexes()->FindIndexFor(addr, op);
+            if (!indexMeta) {
+                indexMeta = SelectOptimalIndex(GetSourceSchema()->GetIndexInfo().FindSkipIndexes(addr, op), op);
+            }
+            YDB_LOG_VERIFY(result.emplace(checkAddr, indexMeta).second);
+        }
+    }
+    return result;
+}
+
+// Re-runs the same resolution as DoStartFetchIndex. They agree only while the stage-data index
+// collection is still empty: reserve runs before the index fetch, FindIndexFor misses, and the schema
+// FindSkipIndexes path decides. A reserve after fetched index data has landed can pick a different meta.
+//
+// Addresses match TIndexFetcherLogic: one per distinct category. An in-place chunk is copied once per
+// address, and an ordinary bloom header names the whole chunk for every category. A blob chunk is read
+// by unique ranges, so its stored size stays the upper bound.
+ui64 TPortionDataSource::GetIndexesDataSizeForFetch(const THashMap<ui32, TFetchIndexContext>& indexes) const {
+    struct TSelected {
+        std::shared_ptr<NIndexes::IIndexMeta> Meta;
+        THashSet<NIndexes::TIndexDataAddress> Addresses;
+    };
+
+    THashMap<ui32, TSelected> selected;
+    for (auto&& [_, indexContext] : indexes) {
+        for (auto&& [check, indexMeta] : SelectIndexesForFetch(indexContext)) {
+            if (!indexMeta) {
+                continue;
+            }
+            auto& item = selected[indexMeta->GetIndexId()];
+            item.Meta = indexMeta;
+            item.Addresses.emplace(NIndexes::TIndexDataAddress(indexMeta->GetIndexId(), indexMeta->CalcCategory(check.GetSubColumnName())));
+        }
+    }
+    ui64 result = 0;
+    for (auto&& [indexId, item] : selected) {
+        YDB_LOG_VERIFY(item.Meta);
+        YDB_LOG_VERIFY(!item.Addresses.empty());
+        for (const auto* chunk : GetPortionAccessor().GetIndexChunksPointers(indexId)) {
+            if (!chunk->HasBlobData()) {
+                result += chunk->GetDataSize();
+                continue;
+            }
+            const auto header = item.Meta->BuildHeader(NIndexes::TChunkOriginalData(chunk->GetBlobDataVerified()));
+            if (header.IsFail() || !(*header)) {
+                result += chunk->GetDataSize() * item.Addresses.size();
+                continue;
+            }
+            for (auto&& address : item.Addresses) {
+                if (const auto range = (*header)->GetAddressForCategory(address.GetCategory())) {
+                    result += range->GetSize();
+                }
+            }
+        }
+    }
+    return result;
 }
 
 TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> TPortionDataSource::DoStartFetchIndex(
     const NArrow::NSSA::TProcessorContext& /*context*/, const TFetchIndexContext& indexContext) {
     YDB_LOG_DEBUG("",
         {"sourceIdx", GetSourceIdx()});
-    THashMap<TCheckIndexContext, std::shared_ptr<NIndexes::IIndexMeta>> indexInfo;
-    for (auto&& i : indexContext.GetOperationsBySubColumn().GetData()) {
-        NIndexes::NRequest::TOriginalDataAddress addr(indexContext.GetColumnId(), i.first);
-        for (auto&& op : i.second) {
-            auto indexMeta = MutableStageData().GetIndexes()->FindIndexFor(addr, op);
-            TCheckIndexContext checkAddr(indexContext.GetColumnId(), i.first, op);
-            if (!indexMeta) {
-                const auto indexesMeta = GetSourceSchema()->GetIndexInfo().FindSkipIndexes(addr, op);
-                if (indexesMeta.empty()) {
-                    MutableStageData().AddRemapDataToIndex(checkAddr, nullptr);
-                    continue;
-                }
-                indexMeta = SelectOptimalIndex(indexesMeta, op);
-                if (!indexMeta) {
-                    MutableStageData().AddRemapDataToIndex(checkAddr, nullptr);
-                    continue;
-                }
-            }
-            AFL_VERIFY(indexInfo.emplace(checkAddr, indexMeta).second);
-            MutableStageData().AddRemapDataToIndex(checkAddr, indexMeta);
-        }
-    }
     THashMap<ui32, THashSet<NIndexes::NRequest::TOriginalDataAddress>> addresses;
-    for (auto&& [check, index] : indexInfo) {
-        const NIndexes::NRequest::TOriginalDataAddress addr(check.GetColumnId(), check.GetSubColumnName());
-        addresses[index->GetIndexId()].emplace(addr);
+    for (auto&& [check, index] : SelectIndexesForFetch(indexContext)) {
+        MutableStageData().AddRemapDataToIndex(check, index);
+        if (index) {
+            addresses[index->GetIndexId()].emplace(NIndexes::NRequest::TOriginalDataAddress(check.GetColumnId(), check.GetSubColumnName()));
+        }
     }
     std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>> result;
     for (auto&& i : addresses) {
         auto indexMeta = GetSourceSchema()->GetIndexInfo().GetIndexVerified(i.first);
-        result.emplace_back(
-            indexMeta->BuildFetchTask(i.second, indexMeta.GetObjectPtrVerified(), GetContext()->GetCommonContext()->GetStoragesManager()));
+        result.emplace_back(std::make_shared<NIndexes::TIndexFetcherLogic>(
+            i.second, indexMeta.GetObjectPtrVerified(), GetContext()->GetCommonContext()->GetStoragesManager()));
     }
     return result;
 }
@@ -268,7 +325,7 @@ TConclusion<NArrow::TColumnFilter> TPortionDataSource::DoCheckIndex(
         GetContext()->GetCommonContext()->GetCounters().OnNoIndex(GetRecordsCount());
         return NArrow::TColumnFilter::BuildAllowFilter();
     }
-    AFL_VERIFY(meta->IsSkipIndex());
+    YDB_LOG_VERIFY(meta->IsSkipIndex());
 
     if (auto fetcher = MutableStageData().ExtractFetcherOptional(meta->GetIndexId())) {
         auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
@@ -307,67 +364,6 @@ TConclusion<NArrow::TColumnFilter> TPortionDataSource::DoCheckIndex(
 void TPortionDataSource::DoAbort() {
 }
 
-TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoStartFetchHeader(
-    const NArrow::NSSA::TProcessorContext& context, const TFetchHeaderContext& fetchContext) {
-    YDB_LOG_DEBUG("",
-        {"sourceIdx", GetSourceIdx()});
-    if (context.GetResources().GetAccessorOptional(fetchContext.GetColumnId())) {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-    std::shared_ptr<NCommon::IKernelFetchLogic> fetcher;
-    const ui32 columnId = fetchContext.GetColumnId();
-    auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
-    if (GetPortionAccessor().GetColumnChunksPointers(columnId).size() &&
-        GetSourceSchema()->GetColumnLoaderVerified(columnId)->GetAccessorConstructor()->GetType() ==
-            NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
-        return std::make_shared<NCommon::TSubColumnsFetchLogic>(columnId, source, std::vector<TString>());
-    } else {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-}
-
-TConclusion<NArrow::TColumnFilter> TPortionDataSource::DoCheckHeader(
-    const NArrow::NSSA::TProcessorContext& context, const TCheckHeaderContext& fetchContext) {
-    auto result = NArrow::TColumnFilter::BuildAllowFilter();
-    auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
-    {
-        if (auto fetcher = MutableStageData().ExtractFetcherOptional(fetchContext.GetColumnId())) {
-            NCommon::TFetchingResultContext fetchContext(context.MutableResources(), *GetStageData().GetIndexes(), source);
-            auto conclusion = fetcher->OnDataCollected(fetchContext);
-            if (conclusion.IsFail()) {
-                return conclusion;
-            }
-        } else {
-            NYDBTest::TControllers::GetColumnShardController()->OnHeaderSelectProcessed({});
-            return result;
-        }
-    }
-
-    auto acc = context.GetResources().GetAccessorVerified(fetchContext.GetColumnId());
-    NArrow::NAccessor::IChunkedArray::VisitDataOwners<bool>(acc, [&](const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& arrData) {
-        bool isAllowed = false;
-        if (arrData->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsPartialArray) {
-            const auto* data = static_cast<const NArrow::NAccessor::TSubColumnsPartialArray*>(arrData.get());
-            isAllowed = data->GetHeader().HasSubColumn(fetchContext.GetSubColumnName());
-        } else if (arrData->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
-            const auto* data = static_cast<const NArrow::NAccessor::TSubColumnsArray*>(arrData.get());
-            isAllowed = data->HasSubColumn(fetchContext.GetSubColumnName());
-        } else {
-            AFL_VERIFY(false);
-        }
-        result.Add(isAllowed, arrData->GetRecordsCount());
-        NYDBTest::TControllers::GetColumnShardController()->OnHeaderSelectProcessed(isAllowed);
-        if (isAllowed) {
-            GetContext()->GetCommonContext()->GetCounters().OnAcceptedByHeader(source.GetRecordsCount());
-        } else {
-            GetContext()->GetCommonContext()->GetCounters().OnDeniedByHeader(source.GetRecordsCount());
-        }
-
-        return false;
-    });
-    return result;
-}
-
 TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoStartFetchData(
     const NArrow::NSSA::TProcessorContext& context, const TDataAddress& addr) {
     YDB_LOG_DEBUG("",
@@ -386,18 +382,23 @@ TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> TPortionDataSource::DoSt
     const auto accessorType = GetSourceSchema()->GetColumnLoaderVerified(addr.GetColumnId())->GetAccessorConstructor()->GetType();
     // Dictionary-only accessors are indexed by dictionary entries, not portion rows: only when no row-level filter
     // (PK range, duplicates, deletions) has to be applied to this portion.
-    const bool dictionaryOnlyAllowed = addr.GetUseDictionaryOnly() && UsageClass == TPKRangeFilter::EUsageClass::FullUsage && !IsConflicting() &&
-                                       readContext->GetDuplicateFilterPortionCount() <= 1 &&
-                                       NCommon::IsDictionaryOnlyFetchCompatible(columnFilter);
+    const bool dictionaryOnlyAllowed =
+        addr.GetUseDictionaryOnly() && !GetIsStartedByCursor() && UsageClass == TPKRangeFilter::EUsageClass::FullUsage && !IsConflicting() &&
+        readContext->GetDuplicateFilterPortionCount() <= 1 && NCommon::IsDictionaryOnlyFetchCompatible(columnFilter);
     if (dictionaryOnlyAllowed && accessorType == NArrow::NAccessor::IChunkedArray::EType::Dictionary) {
         GetContext()->GetCommonContext()->GetCounters().OnDictionaryOnlyOptimization();
         return std::make_shared<NCommon::TDictionaryFetchLogic>(addr.GetColumnId(), source);
     } else if (addr.HasSubColumns() && accessorType == NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray) {
         // A single dictionary encoded sub-column may be fetched as its dictionary values only (DISTINCT over JSON_VALUE);
         // the fetch logic decides per chunk from the sub-columns header.
-        const bool subColumnDictionaryOnly = dictionaryOnlyAllowed && addr.GetSubColumnNames(false).size() == 1;
-        return std::make_shared<NCommon::TSubColumnsFetchLogic>(addr.GetColumnId(), source,
-            std::vector<TString>(addr.GetSubColumnNames(false).begin(), addr.GetSubColumnNames(false).end()), subColumnDictionaryOnly);
+        const auto& requestedSubColumns = addr.GetSubColumnNames(false);
+        const bool subColumnDictionaryOnly = dictionaryOnlyAllowed && requestedSubColumns.size() == 1;
+        std::vector<TString> subColumnNames;
+        subColumnNames.reserve(requestedSubColumns.size());
+        for (auto&& name : requestedSubColumns) {
+            subColumnNames.emplace_back(name.GetValue());
+        }
+        return std::make_shared<NCommon::TSubColumnsFetchLogic>(addr.GetColumnId(), source, std::move(subColumnNames), subColumnDictionaryOnly);
     } else {
         return std::make_shared<NCommon::TDefaultFetchLogic>(addr.GetColumnId(), GetContext()->GetCommonContext()->GetStoragesManager());
     }
@@ -436,7 +437,7 @@ void TPortionDataSource::DoAssembleColumns(const std::shared_ptr<TColumnsSet>& c
 }
 
 NCommon::TExecutionResult TPortionDataSource::DoStartFetchingAccessor(const TFetchingScriptCursor& step) {
-    AFL_VERIFY(!HasPortionAccessor());
+    YDB_LOG_VERIFY(!HasPortionAccessor());
     YDB_LOG_DEBUG("",
         {"event", step.GetName()},
         {"fetchingInfo", step.DebugString()});
@@ -459,7 +460,9 @@ TPortionDataSource::TPortionDataSource(const ui32 sourceIdx, const std::shared_p
     , Start(TReplaceKeyAdapter::BuildStart(*portion, context->GetReadMetadata()->GetRequestSorting()))
     , Finish(TReplaceKeyAdapter::BuildFinish(*portion, context->GetReadMetadata()->GetRequestSorting()))
 {
-    AFL_VERIFY_DEBUG(Start.Compare(Finish) != std::partial_ordering::greater)("start", Start.DebugString())("finish", Finish.DebugString());
+    YDB_LOG_VERIFY_DEBUG(Start.Compare(Finish) != std::partial_ordering::greater,
+        {"start", Start.DebugString()},
+        {"finish", Finish.DebugString()});
     if (context->GetReadMetadata()->IsDescSorted()) {
         UsageClass = GetContext()->GetReadMetadata()->GetPKRangesFilter().GetUsageClass(
             Finish.GetValue().BuildSortablePosition(), Start.GetValue().BuildSortablePosition());
@@ -467,7 +470,7 @@ TPortionDataSource::TPortionDataSource(const ui32 sourceIdx, const std::shared_p
         UsageClass = GetContext()->GetReadMetadata()->GetPKRangesFilter().GetUsageClass(
             Start.GetValue().BuildSortablePosition(), Finish.GetValue().BuildSortablePosition());
     }
-    AFL_VERIFY(UsageClass != TPKRangeFilter::EUsageClass::NoUsage);
+    YDB_LOG_VERIFY(UsageClass != TPKRangeFilter::EUsageClass::NoUsage);
     YDB_LOG_DEBUG("",
         {"event", "portions_for_merge"},
         {"start", Start.DebugString()},
@@ -475,8 +478,8 @@ TPortionDataSource::TPortionDataSource(const ui32 sourceIdx, const std::shared_p
 }
 
 TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
-    const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& /*indexes*/,
-    const THashMap<ui32, IDataSource::TFetchHeaderContext>& /*headers*/, const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
+    const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,
+    const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
     class TEntitySize {
     private:
         YDB_READONLY(ui64, BlobsSize, 0);
@@ -508,8 +511,12 @@ TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartReserveMemory(
 
     auto& source = context.GetDataSourceVerifiedAs<NCommon::IDataSource>();
 
-    const ui64 sizeToReserve = policy->GetReserveMemorySize(
-        result.GetBlobsSize(), result.GetRawSize(), GetContext()->GetReadMetadata()->GetLimitRobustOptional(), GetRecordsCount());
+    // Upper bound, not the category slice a header may name: the fetcher can still read the rest of the chunk.
+    // Not scaled by LIMIT. indexes is empty unless the scan graph was built with EnableCsIndexReadMemoryTracking,
+    // which is what attaches an index reserve node.
+    // SSA can disable its input limit when aggregation needs all matching rows.
+    const ui64 sizeToReserve = policy->GetReserveMemorySize(result.GetBlobsSize(), result.GetRawSize(), context.GetLimit(), GetRecordsCount()) +
+                               GetIndexesDataSizeForFetch(indexes);
 
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, AddEvent("mr"));
     return NCommon::StartProgramStepReserveMemory(source, sizeToReserve, policy->GetStage());

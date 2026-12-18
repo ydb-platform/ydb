@@ -11,6 +11,8 @@
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 
+#include <util/string/builder.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace NKikimr {
@@ -25,6 +27,7 @@ using TEvDescribeTableRequest = TGrpcRequestOperationCall<Ydb::Table::DescribeTa
 class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest> {
     using TBase = TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest>;
 
+    TString LogicalPath;
     const TString TablePath;
     TString OverrideName;
     NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr PendingDescribeResult;
@@ -49,7 +52,7 @@ class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDe
 public:
     TDescribeTableRPC(IRequestOpCtx* msg)
         : TBase(msg)
-        , TablePath(Request_->NormalizePath(GetProtoRequest()->path()))
+        , TablePath(Request_->NormalizePath(GetProtoRequest()->path(), {}, &LogicalPath))
     {}
 
     void Bootstrap(const TActorContext &ctx) {
@@ -144,17 +147,27 @@ private:
                 if (OverrideName) {
                     selfEntry->set_name(OverrideName);
                 }
+                if (TablePath != GetProtoRequest()->path()) {
+                    const auto parts = NKikimr::SplitPath(LogicalPath);
+                    selfEntry->set_name(parts.empty() ? TString("/") : parts.back());
+                }
+
+                FillAttributes(describeTableResult, pathDescription);
 
                 if (pathDescription.HasColumnTableDescription()) {
                     const auto& tableDescription = pathDescription.GetColumnTableDescription();
                     FillColumnDescription(describeTableResult, tableDescription);
 
+                    // The actual number of partitions is always available,
+                    // no need to request shard boundaries or table stats
+                    const auto shardCount = tableDescription.GetSharding().GetColumnShards().size();
+                    describeTableResult.set_partition_count(shardCount);
+
                     try {
                         if (GetProtoRequest()->include_table_stats()) {
                             FillTableStats(describeTableResult, pathDescription, false, {});
 
-                            describeTableResult.mutable_table_stats()->set_partitions(
-                                tableDescription.GetColumnShardCount());
+                            describeTableResult.mutable_table_stats()->set_partitions(shardCount);
                         }
                     } catch (const std::exception& ex) {
                         return ReplyOnException(ex, "Unable to fill table stats");
@@ -164,6 +177,28 @@ private:
                 }
 
                 const auto& tableDescription = pathDescription.GetTable();
+                const TString requestType = Request_->GetRequestType().GetOrElse("");
+                if (requestType == "dump" && HasDataTieringSettings(tableDescription)) {
+                    Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                        << "Cannot dump table " << TablePath.Quote()
+                        << ": exporting tables with data tiering settings is not supported"));
+                    return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
+                }
+                // Neither the dump schema nor replication's public schema can represent expressions.
+                if (requestType == "dump" || requestType == "replication") {
+                    for (const auto& column : tableDescription.GetColumns()) {
+                        if (column.HasDefaultFromExpression()) {
+                            const bool replication = requestType == "replication";
+                            Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
+                                << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
+                                << ": " << (replication ? "replicating" : "exporting") << " tables with "
+                                << (column.GetDefaultFromExpression().GetWritable()
+                                    ? "DEFAULT expressions" : "generated columns") << " is not supported"));
+                            return Reply(replication ? Ydb::StatusIds::BAD_REQUEST : Ydb::StatusIds::UNSUPPORTED, ctx);
+                        }
+                    }
+                }
+
                 NKikimrMiniKQL::TType splitKeyType;
 
                 try {
@@ -182,6 +217,14 @@ private:
                 }
 
                 describeTableResult.mutable_primary_key()->CopyFrom(tableDescription.GetKeyColumnNames());
+
+                // Fallback to the partitions list keeps compatibility
+                // with an older schemeshard that does not fill the field yet.
+                if (tableDescription.HasPartitionCount()) {
+                    describeTableResult.set_partition_count(tableDescription.GetPartitionCount());
+                } else {
+                    describeTableResult.set_partition_count(pathDescription.TablePartitionsSize());
+                }
 
                 try {
                     FillTableBoundary(describeTableResult, tableDescription, splitKeyType);
@@ -214,7 +257,6 @@ private:
 
                 FillStorageSettings(describeTableResult, tableDescription);
                 FillColumnFamilies(describeTableResult, tableDescription);
-                FillAttributes(describeTableResult, pathDescription);
                 FillPartitioningSettings(describeTableResult, tableDescription);
                 FillKeyBloomFilter(describeTableResult, tableDescription);
                 FillReadReplicasSettings(describeTableResult, tableDescription);

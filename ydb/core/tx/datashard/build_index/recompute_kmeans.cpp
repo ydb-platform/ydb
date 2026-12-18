@@ -41,7 +41,7 @@ using namespace NKMeans;
  * - Mean value is calculated for each centroid and returned in the response
  */
 
-class TRecomputeKMeansScan: public TActor<TRecomputeKMeansScan>, public IActorExceptionHandler, public NTable::IScan {
+class TRecomputeKMeansScan: public NActors::TActorWithExceptionHandler<TActor<TRecomputeKMeansScan>>, public NTable::IScan {
 protected:
     const ui64 TabletId = 0;
     const ui64 BuildId = 0;
@@ -75,7 +75,7 @@ public:
         const NKikimrTxDataShard::TEvRecomputeKMeansRequest& request,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvRecomputeKMeansResponse>&& response,
         std::unique_ptr<IClusters>&& clusters)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , TabletId(tabletId)
         , BuildId(request.GetId())
         , Response(std::move(response))
@@ -261,6 +261,8 @@ public:
     {
     }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {
         Self->HandleSafe(Ev, ctx);
@@ -327,7 +329,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvRecomputeKMeansRequest::TPtr& ev, c
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         const auto pathId = TPathId::FromProto(request.GetPathId());
@@ -397,4 +399,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvRecomputeKMeansRequest::TPtr& ev, c
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

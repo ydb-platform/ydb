@@ -28,7 +28,6 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static constexpr i64 ContextBufferSize = 7 * 128_KBs;
 static constexpr i64 ContextBufferCapacity = 1_MBs;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -117,7 +116,7 @@ TBlob TSchemalessFormatWriterBase::GetContext() const
 
 void TSchemalessFormatWriterBase::MaybeFlushBuffer(bool force)
 {
-    if (CurrentBuffer_.Size() > ContextBufferSize || (!EnableContextSaving_ && force)) {
+    if (CurrentBuffer_.Size() > RowBufferFlushThreshold || (!EnableContextSaving_ && force)) {
         DoFlushBuffer();
     }
 }

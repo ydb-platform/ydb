@@ -21,9 +21,10 @@ std::string ParseYaml(const std::string& yaml, EYsonType ysonType)
 {
     TMemoryInput inputStream(yaml);
     TStdStringStream outputStream;
-    TYsonWriter writer(&outputStream, EYsonFormat::Pretty, ysonType);
+    TBufferedYsonWriter writer(&outputStream, EYsonFormat::Pretty, ysonType);
     auto config = New<TYamlFormatConfig>();
     ParseYaml(&inputStream, &writer, config, ysonType);
+    writer.Flush();
     return outputStream.Str();
 }
 

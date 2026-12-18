@@ -1,0 +1,2 @@
+PRAGMA YqlSelect = 'force';
+select sum(distinct t1.c) as r0, sum(t1.a) as r1 from `/Root/t1` as t1 group by t1.b order by r0, r1;

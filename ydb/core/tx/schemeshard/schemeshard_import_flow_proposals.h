@@ -5,12 +5,24 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateKesusPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
     ui32 itemIdx,
     TString& error
+);
+
+// `indexesToBuild` receives the names of the indexes whose materialized data from the backup is
+// incompatible with the layout created in this database: they are left out of the create request
+// and must be built from the restored table data.
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
+    TSchemeShard* ss,
+    TTxId txId,
+    const TImportInfo& importInfo,
+    ui32 itemIdx,
+    TString& error,
+    TVector<TString>& indexesToBuild
 );
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
@@ -19,6 +31,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     const TImportInfo& importInfo,
     ui32 itemIdx
 );
+
+// The compaction policy an index impl table inherits from its base table (the base table's
+// explicit policy, its named preset, or the domain default).
+NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
+    const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig);
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     TSchemeShard* ss,

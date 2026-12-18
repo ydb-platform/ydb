@@ -22,10 +22,12 @@ RECURSE(
     benchmark_base
     clickbench
     fulltext
+    imdb
     kv
     log
     mixed
     query
+    scheme
     stock
     tpcc
     tpc_base

@@ -11,7 +11,12 @@
 #include <util/stream/buffer.h>
 #include <util/system/unaligned_mem.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
+#include <limits>
+#include <utility>
 
 namespace NYT::NYson {
 
@@ -46,6 +51,24 @@ static inline bool IsOctDigit(char c) {
 }
 
 static const size_t ESCAPE_C_BUFFER_SIZE = 4;
+static constexpr size_t IntegerToStringBufferSize = 32;
+static constexpr size_t DoubleToStringBufferSize = 32;
+static constexpr size_t ShortStringMaxLength = 15;
+
+struct TEscapeNeededTable
+{
+    std::array<bool, 256> Data;
+
+    constexpr TEscapeNeededTable()
+        : Data()
+    {
+        for (int value = 0; value < 256; ++value) {
+            Data[value] = value == '"' || value == '\\' || !(value >= 32 && value <= 126);
+        }
+    }
+};
+
+constexpr TEscapeNeededTable EscapeNeededTable;
 
 static inline size_t EscapeC(unsigned char c, char next, char r[ESCAPE_C_BUFFER_SIZE]) {
     // (1) Printable characters go as-is, except backslash and double quote.
@@ -93,42 +116,58 @@ static inline size_t EscapeC(unsigned char c, char next, char r[ESCAPE_C_BUFFER_
     }
 }
 
-void EscapeC(const char* str, size_t len, IOutputStream& output) {
-    char buffer[ESCAPE_C_BUFFER_SIZE];
-
-    size_t i, j;
-    for (i = 0, j = 0; i < len; ++i) {
-        size_t rlen = EscapeC(str[i], (i + 1 < len ? str[i + 1] : 0), buffer);
-
-        if (rlen > 1) {
-            output.Write(str + j, i - j);
-            j = i + 1;
-            output.Write(buffer, rlen);
-        }
-    }
-
-    if (j > 0) {
-        output.Write(str + j, len - j);
-    } else {
-        output.Write(str, len);
-    }
+Y_FORCE_INLINE char GetNextCharOrZero(const char* str, size_t len, size_t index)
+{
+    return index + 1 < len ? str[index + 1] : 0;
 }
 
-void WriteUtf8String(const char* str, size_t len, IOutputStream& output)
+Y_NO_INLINE size_t EscapeShortStringToBuffer(char* buffer, TStringBuf value, size_t escapedPosition)
 {
-    char buffer[ESCAPE_C_BUFFER_SIZE];
+    char* current = buffer + escapedPosition + 1;
+    for (size_t index = escapedPosition; index < value.length(); ++index) {
+        current += EscapeC(
+            static_cast<unsigned char>(value[index]),
+            GetNextCharOrZero(value.data(), value.length(), index),
+            current);
+    }
+    *current++ = '"';
+    return current - buffer;
+}
+
+template <class TOutput>
+void BufferedEscapeC(const char* str, size_t len, TOutput* output)
+{
+    size_t literalBegin = 0;
+    for (size_t index = 0; index < len; ++index) {
+        if (str[index] != '"' && str[index] != '\\' && IsPrintable(str[index])) {
+            continue;
+        }
+
+        output->Write(str + literalBegin, index - literalBegin);
+        literalBegin = index + 1;
+
+        auto* buffer = output->GetDirectWriteBuffer();
+        output->AdvanceDirectWrite(EscapeC(str[index], GetNextCharOrZero(str, len, index), buffer));
+    }
+
+    output->Write(str + literalBegin, len - literalBegin);
+}
+
+template <class TOutput>
+void BufferedWriteUtf8String(const char* str, size_t len, TOutput* output)
+{
     const auto* ustr = reinterpret_cast<const unsigned char*>(str);
     for (size_t i = 0; i < len;) {
         size_t runeLen;
         YT_VERIFY(RECODE_OK == GetUTF8CharLen(runeLen, ustr + i, ustr + len));
         if (runeLen > 1) {
-            output.Write(ustr + i, runeLen);
+            output->Write(ustr + i, runeLen);
             i += runeLen;
         } else {
             YT_ASSERT(1 == runeLen);
-            // `EscapeC` must be called for case of non-ascii characters like `\t` and `\n`.
-            runeLen = EscapeC(ustr[i], (i + 1 < len ? ustr[i + 1] : 0), buffer);
-            output.Write(buffer, runeLen);
+            // #EscapeC() handles single-byte characters, including control ones like `\t` and `\n`.
+            auto* buffer = output->GetDirectWriteBuffer();
+            output->AdvanceDirectWrite(EscapeC(ustr[i], GetNextCharOrZero(str, len, i), buffer));
             ++i;
         }
     }
@@ -138,221 +177,449 @@ void WriteUtf8String(const char* str, size_t len, IOutputStream& output)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TYsonWriter::TYsonWriter(
+TBufferedYsonWriter::TInlineBuffer::TInlineBuffer(IOutputStream* underlyingStream)
+    : UnderlyingStream_(underlyingStream)
+{
+    YT_ASSERT(UnderlyingStream_);
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::TInlineBuffer::Write(const void* data, size_t length)
+{
+    if (length == 0) [[unlikely]] {
+        return;
+    }
+
+    if (length < FlushThreshold - Size_) [[likely]] {
+        std::memcpy(GetDirectWriteBuffer(), data, length);
+        Size_ += length;
+    } else {
+        WriteSlow(data, length);
+    }
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::TInlineBuffer::Write(TStringBuf value)
+{
+    Write(value.data(), value.length());
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::TInlineBuffer::Write(char value)
+{
+    *GetDirectWriteBuffer() = value;
+    if (++Size_ == FlushThreshold) [[unlikely]] {
+        Flush();
+    }
+}
+
+Y_FORCE_INLINE char* TBufferedYsonWriter::TInlineBuffer::GetDirectWriteBuffer()
+{
+    return Buffer_ + Size_;
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::TInlineBuffer::AdvanceDirectWrite(size_t length)
+{
+    YT_ASSERT(Size_ < FlushThreshold);
+    YT_ASSERT(length <= MaxDirectWriteSize);
+    YT_ASSERT(length <= BufferCapacity - Size_);
+    Size_ += length;
+    if (Size_ >= FlushThreshold) [[unlikely]] {
+        Flush();
+    }
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::TInlineBuffer::WriteRepeated(char value, size_t length)
+{
+    while (length != 0) {
+        size_t chunkLength = std::min(length, MaxDirectWriteSize);
+        std::memset(GetDirectWriteBuffer(), value, chunkLength);
+        AdvanceDirectWrite(chunkLength);
+        length -= chunkLength;
+    }
+}
+
+void TBufferedYsonWriter::TInlineBuffer::WriteSlow(const void* data, size_t length)
+{
+    if (length >= FlushThreshold) {
+        Flush();
+        UnderlyingStream_->Write(data, length);
+    } else {
+        YT_ASSERT(length <= MaxDirectWriteSize);
+        std::memcpy(GetDirectWriteBuffer(), data, length);
+        AdvanceDirectWrite(length);
+    }
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::TInlineBuffer::Flush()
+{
+    if (Size_ != 0) {
+        size_t size = std::exchange(Size_, 0);
+        UnderlyingStream_->Write(Buffer_, size);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TBufferedYsonWriter::TBufferedYsonWriter(
     IOutputStream* stream,
     EYsonFormat format,
     EYsonType type,
     bool enableRaw,
     int indent,
     bool passThroughUtf8Characters)
-    : Stream_(stream)
-    , Format_(format)
+    : Format_(format)
     , Type_(type)
     , EnableRaw_(enableRaw)
-    , IndentSize_(indent)
+    , IndentSize_(std::max(indent, 0))
     , PassThroughUtf8Characters_(passThroughUtf8Characters)
-{
-    YT_ASSERT(Stream_);
-}
+    , Buffer_(stream)
+{ }
 
-void TYsonWriter::WriteIndent()
+TBufferedYsonWriter::~TBufferedYsonWriter()
 {
-    for (int i = 0; i < IndentSize_ * Depth_; ++i) {
-        Stream_->Write(' ');
+    try {
+        Buffer_.Flush();
+    } catch (...) {
     }
 }
 
-void TYsonWriter::EndNode()
+void TBufferedYsonWriter::WriteIndent()
 {
-    if (Depth_ > 0 || Type_ != EYsonType::Node) {
-        Stream_->Write(NDetail::ItemSeparatorSymbol);
-        if ((Depth_ > 0 && Format_ == EYsonFormat::Pretty) ||
-            (Depth_ == 0 && Format_ != EYsonFormat::Binary))
-        {
-            Stream_->Write('\n');
+    if (Depth_ <= 0) {
+        return;
+    }
+    Buffer_.WriteRepeated(' ', static_cast<size_t>(IndentSize_) * Depth_);
+}
+
+Y_FORCE_INLINE void TBufferedYsonWriter::EndNode()
+{
+    if (Depth_ == 0) {
+        if (Type_ != EYsonType::Node) {
+            Buffer_.Write(NDetail::ItemSeparatorSymbol);
+            if (Format_ != EYsonFormat::Binary) {
+                Buffer_.Write('\n');
+            }
+        }
+    } else {
+        Buffer_.Write(NDetail::ItemSeparatorSymbol);
+        if (Format_ == EYsonFormat::Pretty) {
+            Buffer_.Write('\n');
         }
     }
 }
 
-void TYsonWriter::BeginCollection(char ch)
+void TBufferedYsonWriter::BeginCollection(char ch)
 {
     ++Depth_;
-    EmptyCollection_ = true;
-    Stream_->Write(ch);
+    EmptyPrettyCollection_ = true;
+    Buffer_.Write(ch);
 }
 
-void TYsonWriter::CollectionItem()
+void TBufferedYsonWriter::CollectionItem()
 {
     if (Format_ == EYsonFormat::Pretty) {
-        if (EmptyCollection_ && Depth_ > 0) {
-            Stream_->Write('\n');
+        if (EmptyPrettyCollection_ && Depth_ > 0) {
+            Buffer_.Write('\n');
         }
         WriteIndent();
     }
-    EmptyCollection_ = false;
+    EmptyPrettyCollection_ = false;
 }
 
-void TYsonWriter::EndCollection(char ch)
+void TBufferedYsonWriter::EndCollection(char ch)
 {
     --Depth_;
-    if (Format_ == EYsonFormat::Pretty && !EmptyCollection_) {
+    if (Format_ == EYsonFormat::Pretty && !EmptyPrettyCollection_) {
         WriteIndent();
     }
-    EmptyCollection_ = false;
-    Stream_->Write(ch);
+    EmptyPrettyCollection_ = false;
+    Buffer_.Write(ch);
 }
 
-void TYsonWriter::WriteStringScalar(TStringBuf value)
+void TBufferedYsonWriter::WriteStringScalar(TStringBuf value)
 {
     if (Format_ == EYsonFormat::Binary) {
-        Stream_->Write(NDetail::StringMarker);
-        WriteVarInt32(Stream_, static_cast<i32>(value.length()));
-        Stream_->Write(value.begin(), value.length());
-    } else {
-        Stream_->Write('"');
-        if (PassThroughUtf8Characters_ && IsUtf(value)) {
-            WriteUtf8String(value.data(), value.length(), *Stream_);
-        } else {
-            EscapeC(value.data(), value.length(), *Stream_);
+        if (value.length() > std::numeric_limits<i32>::max()) [[unlikely]] {
+            THROW_ERROR_EXCEPTION("Binary YSON string length exceeds the signed 32-bit limit")
+                .With("length", value.length())
+                .With("limit", std::numeric_limits<i32>::max());
         }
-        Stream_->Write('"');
+
+        static_assert(MaxDirectWriteSize >= 1 + MaxVarInt32Size);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        buffer[0] = NDetail::StringMarker;
+        size_t length = 1 + WriteVarInt32(buffer + 1, static_cast<i32>(value.length()));
+        Buffer_.AdvanceDirectWrite(length);
+        Buffer_.Write(value.begin(), value.length());
+        return;
+    }
+
+    if (!PassThroughUtf8Characters_ && value.length() <= ShortStringMaxLength) {
+        static_assert(MaxDirectWriteSize >= 2 + ESCAPE_C_BUFFER_SIZE * ShortStringMaxLength);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        buffer[0] = '"';
+
+        size_t index = 0;
+        for (; index < value.length(); ++index) {
+            if (EscapeNeededTable.Data[static_cast<ui8>(value[index])]) [[unlikely]] {
+                break;
+            }
+            buffer[index + 1] = value[index];
+        }
+
+        if (index == value.length()) [[likely]] {
+            buffer[value.length() + 1] = '"';
+            Buffer_.AdvanceDirectWrite(value.length() + 2);
+        } else {
+            Buffer_.AdvanceDirectWrite(EscapeShortStringToBuffer(buffer, value, index));
+        }
+    } else {
+        WriteTextStringScalarSlow(value);
     }
 }
 
-void TYsonWriter::OnStringScalar(TStringBuf value)
+Y_NO_INLINE void TBufferedYsonWriter::WriteTextStringScalarSlow(TStringBuf value)
+{
+    Buffer_.Write('"');
+    if (PassThroughUtf8Characters_ && IsUtf(value)) {
+        BufferedWriteUtf8String(value.data(), value.length(), &Buffer_);
+    } else {
+        BufferedEscapeC(value.data(), value.length(), &Buffer_);
+    }
+    Buffer_.Write('"');
+}
+
+void TBufferedYsonWriter::OnStringScalar(TStringBuf value)
 {
     WriteStringScalar(value);
     EndNode();
 }
 
-void TYsonWriter::OnInt64Scalar(i64 value)
+void TBufferedYsonWriter::OnInt64Scalar(i64 value)
+{
+    if (Format_ != EYsonFormat::Binary || Depth_ == 0) [[unlikely]] {
+        DoOnInt64Scalar(value);
+        return;
+    }
+
+    static_assert(MaxDirectWriteSize >= MaxVarInt64Size + 2);
+    auto* buffer = Buffer_.GetDirectWriteBuffer();
+    buffer[0] = NDetail::Int64Marker;
+    size_t length = 1 + WriteVarInt64(buffer + 1, value);
+    buffer[length++] = NDetail::ItemSeparatorSymbol;
+    Buffer_.AdvanceDirectWrite(length);
+}
+
+Y_NO_INLINE void TBufferedYsonWriter::DoOnInt64Scalar(i64 value)
 {
     if (Format_ == EYsonFormat::Binary) {
-        Stream_->Write(NDetail::Int64Marker);
-        WriteVarInt64(Stream_, value);
+        static_assert(MaxDirectWriteSize >= MaxVarInt64Size);
+        Buffer_.Write(NDetail::Int64Marker);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        Buffer_.AdvanceDirectWrite(WriteVarInt64(buffer, value));
     } else {
-        char buffer[32];
-        Stream_->Write(buffer, ::ToString(value, buffer, sizeof(buffer)));
+        static_assert(MaxDirectWriteSize >= IntegerToStringBufferSize);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        Buffer_.AdvanceDirectWrite(::ToString(value, buffer, IntegerToStringBufferSize));
     }
     EndNode();
 }
 
-void TYsonWriter::OnUint64Scalar(ui64 value)
+void TBufferedYsonWriter::OnUint64Scalar(ui64 value)
+{
+    if (Format_ != EYsonFormat::Binary || Depth_ == 0) [[unlikely]] {
+        DoOnUint64Scalar(value);
+        return;
+    }
+
+    static_assert(MaxDirectWriteSize >= MaxVarUint64Size + 2);
+    auto* buffer = Buffer_.GetDirectWriteBuffer();
+    buffer[0] = NDetail::Uint64Marker;
+    size_t length = 1 + WriteVarUint64(buffer + 1, value);
+    buffer[length++] = NDetail::ItemSeparatorSymbol;
+    Buffer_.AdvanceDirectWrite(length);
+}
+
+Y_NO_INLINE void TBufferedYsonWriter::DoOnUint64Scalar(ui64 value)
 {
     if (Format_ == EYsonFormat::Binary) {
-        Stream_->Write(NDetail::Uint64Marker);
-        WriteVarUint64(Stream_, value);
+        static_assert(MaxDirectWriteSize >= MaxVarUint64Size);
+        Buffer_.Write(NDetail::Uint64Marker);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        Buffer_.AdvanceDirectWrite(WriteVarUint64(buffer, value));
     } else {
-        char buffer[32];
-        Stream_->Write(buffer, ::ToString(value, buffer, sizeof(buffer)));
-        Stream_->Write("u");
+        static_assert(MaxDirectWriteSize >= IntegerToStringBufferSize);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        size_t length = ::ToString(value, buffer, IntegerToStringBufferSize);
+        buffer[length++] = 'u';
+        Buffer_.AdvanceDirectWrite(length);
     }
     EndNode();
 }
 
-void TYsonWriter::OnDoubleScalar(double value)
+void TBufferedYsonWriter::OnDoubleScalar(double value)
+{
+    if (Format_ != EYsonFormat::Binary || Depth_ == 0) [[unlikely]] {
+        DoOnDoubleScalar(value);
+        return;
+    }
+
+    static_assert(MaxDirectWriteSize >= sizeof(double) + 2);
+    auto* buffer = Buffer_.GetDirectWriteBuffer();
+    buffer[0] = NDetail::DoubleMarker;
+    std::memcpy(buffer + 1, &value, sizeof(value));
+    buffer[sizeof(value) + 1] = NDetail::ItemSeparatorSymbol;
+    Buffer_.AdvanceDirectWrite(sizeof(value) + 2);
+}
+
+Y_NO_INLINE void TBufferedYsonWriter::DoOnDoubleScalar(double value)
 {
     if (Format_ == EYsonFormat::Binary) {
-        Stream_->Write(NDetail::DoubleMarker);
-        Stream_->Write(&value, sizeof(double));
+        Buffer_.Write(NDetail::DoubleMarker);
+        Buffer_.Write(&value, sizeof(double));
     } else {
-        char buf[256];
-        auto str = TStringBuf(buf, NYT::NDetail::FloatToStringWithNanInf(value, buf, sizeof(buf)));
-        Stream_->Write(str);
-        if (str.find('.') == std::string::npos && str.find('e') == std::string::npos && std::isfinite(value)) {
-            Stream_->Write(".");
+        static_assert(MaxDirectWriteSize >= DoubleToStringBufferSize);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        auto str = TStringBuf(
+            buffer,
+            NYT::NDetail::FloatToStringWithNanInf(value, buffer, DoubleToStringBufferSize));
+        const bool addDecimalPoint =
+            str.find('.') == std::string::npos &&
+            str.find('e') == std::string::npos &&
+            std::isfinite(value);
+        Buffer_.AdvanceDirectWrite(str.length());
+        if (addDecimalPoint) {
+            Buffer_.Write(".");
         }
     }
     EndNode();
 }
 
-void TYsonWriter::OnBooleanScalar(bool value)
+void TBufferedYsonWriter::OnBooleanScalar(bool value)
+{
+    if (Format_ != EYsonFormat::Binary || Depth_ == 0) [[unlikely]] {
+        DoOnBooleanScalar(value);
+        return;
+    }
+
+    static_assert(MaxDirectWriteSize >= 2);
+    auto* buffer = Buffer_.GetDirectWriteBuffer();
+    buffer[0] = value ? NDetail::TrueMarker : NDetail::FalseMarker;
+    buffer[1] = NDetail::ItemSeparatorSymbol;
+    Buffer_.AdvanceDirectWrite(2);
+}
+
+Y_NO_INLINE void TBufferedYsonWriter::DoOnBooleanScalar(bool value)
 {
     if (Format_ == EYsonFormat::Binary) {
-        Stream_->Write(value ? NDetail::TrueMarker : NDetail::FalseMarker);
+        Buffer_.Write(value ? NDetail::TrueMarker : NDetail::FalseMarker);
     } else {
-        Stream_->Write(value ? TStringBuf("%true") : TStringBuf("%false"));
+        Buffer_.Write(value ? TStringBuf("%true") : TStringBuf("%false"));
     }
     EndNode();
 }
 
-void TYsonWriter::OnEntity()
+void TBufferedYsonWriter::OnEntity()
 {
-    Stream_->Write(NDetail::EntitySymbol);
+    if (Format_ != EYsonFormat::Binary || Depth_ == 0) [[unlikely]] {
+        DoOnEntity();
+        return;
+    }
+
+    static_assert(MaxDirectWriteSize >= 2);
+    auto* buffer = Buffer_.GetDirectWriteBuffer();
+    buffer[0] = NDetail::EntitySymbol;
+    buffer[1] = NDetail::ItemSeparatorSymbol;
+    Buffer_.AdvanceDirectWrite(2);
+}
+
+Y_NO_INLINE void TBufferedYsonWriter::DoOnEntity()
+{
+    Buffer_.Write(NDetail::EntitySymbol);
     EndNode();
 }
 
-void TYsonWriter::OnBeginList()
+void TBufferedYsonWriter::OnBeginList()
 {
     BeginCollection(NDetail::BeginListSymbol);
 }
 
-void TYsonWriter::OnListItem()
+void TBufferedYsonWriter::OnListItem()
 {
-    CollectionItem();
+    if (Format_ != EYsonFormat::Binary || Depth_ == 0) [[unlikely]] {
+        CollectionItem();
+    }
 }
 
-void TYsonWriter::OnEndList()
+void TBufferedYsonWriter::OnEndList()
 {
     EndCollection(NDetail::EndListSymbol);
     EndNode();
 }
 
-void TYsonWriter::OnBeginMap()
+void TBufferedYsonWriter::OnBeginMap()
 {
     BeginCollection(NDetail::BeginMapSymbol);
 }
 
-void TYsonWriter::OnKeyedItem(TStringBuf key)
+void TBufferedYsonWriter::OnKeyedItem(TStringBuf key)
 {
     CollectionItem();
 
     WriteStringScalar(key);
 
     if (Format_ == EYsonFormat::Pretty) {
-        Stream_->Write(' ');
-    }
-    Stream_->Write(NDetail::KeyValueSeparatorSymbol);
-    if (Format_ == EYsonFormat::Pretty) {
-        Stream_->Write(' ');
+        static_assert(MaxDirectWriteSize >= 3);
+        auto* buffer = Buffer_.GetDirectWriteBuffer();
+        buffer[0] = ' ';
+        buffer[1] = NDetail::KeyValueSeparatorSymbol;
+        buffer[2] = ' ';
+        Buffer_.AdvanceDirectWrite(3);
+    } else {
+        Buffer_.Write(NDetail::KeyValueSeparatorSymbol);
     }
 }
 
-void TYsonWriter::OnEndMap()
+void TBufferedYsonWriter::OnEndMap()
 {
     EndCollection(NDetail::EndMapSymbol);
     EndNode();
 }
 
-void TYsonWriter::OnBeginAttributes()
+void TBufferedYsonWriter::OnBeginAttributes()
 {
     BeginCollection(NDetail::BeginAttributesSymbol);
 }
 
-void TYsonWriter::OnEndAttributes()
+void TBufferedYsonWriter::OnEndAttributes()
 {
     EndCollection(NDetail::EndAttributesSymbol);
     if (Format_ == EYsonFormat::Pretty) {
-        Stream_->Write(' ');
+        Buffer_.Write(' ');
     }
 }
 
-void TYsonWriter::OnRaw(TStringBuf yson, EYsonType type)
+void TBufferedYsonWriter::OnRaw(TStringBuf yson, EYsonType type)
 {
-    if (EnableRaw_) {
-        Stream_->Write(yson);
-        if (type == EYsonType::Node) {
-            EndNode();
-        }
-    } else {
+    if (!EnableRaw_) {
         TYsonConsumerBase::OnRaw(yson, type);
+        return;
     }
+
+    // A dedicated fragment path allows large writes to tail-call #WriteSlow().
+    if (type != EYsonType::Node) {
+        Buffer_.Write(yson);
+        return;
+    }
+
+    Buffer_.Write(yson);
+    EndNode();
 }
 
-void TYsonWriter::Flush()
-{ }
+void TBufferedYsonWriter::Flush()
+{
+    Buffer_.Flush();
+}
 
-int TYsonWriter::GetDepth() const
+int TBufferedYsonWriter::GetDepth() const
 {
     return Depth_;
 }
@@ -519,7 +786,7 @@ std::unique_ptr<IFlushableYsonConsumer> CreateYsonWriter(
             type,
             enableRaw);
     } else {
-        return std::make_unique<TYsonWriter>(
+        return std::make_unique<TBufferedYsonWriter>(
             output,
             format,
             type,

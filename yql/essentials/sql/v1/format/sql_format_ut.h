@@ -1,6 +1,14 @@
 // NOLINTBEGIN(misc-definitions-in-headers)
 #pragma once
 
+Y_UNIT_TEST(KeywordSpellings) {
+    const auto keywords = NSQLFormat::GetKeywords();
+    UNIT_ASSERT(keywords.contains("SELECT"));
+    UNIT_ASSERT(keywords.contains("SKIP"));
+    UNIT_ASSERT(!keywords.contains("TSKIP"));
+    UNIT_ASSERT(!keywords.contains("ID_PLAIN"));
+}
+
 Y_UNIT_TEST(Syntax) {
     TCases cases = {
         {"--!syntax_v0\nselect 1", "--!syntax_v0\nselect 1"},
@@ -262,6 +270,17 @@ Y_UNIT_TEST(ShowCreateExternalTable) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(ShowCreateStreamingQuery) {
+    TCases cases = {
+        {"show create streaming query my_query;", "SHOW CREATE STREAMING QUERY my_query;\n"},
+        {"use ydb;show create streaming query `/Root/MyFolder/MyQuery`;",
+         "USE ydb;\n\nSHOW CREATE STREAMING QUERY `/Root/MyFolder/MyQuery`;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 Y_UNIT_TEST(Use) {
     TCases cases = {
         {"use user;", "USE user;\n"},
@@ -497,6 +516,17 @@ Y_UNIT_TEST(CreateTable) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(KillSession) {
+    TCases cases = {
+        {"kill session `ydb://session/3?node_id=1&id=test`",
+         "KILL SESSION `ydb://session/3?node_id=1&id=test`;\n"},
+        {"KiLl SeSsIoN $session_id", "KILL SESSION $session_id;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 Y_UNIT_TEST(ObjectOperations) {
     TCases cases = {
         {"alter oBject usEr (TYpe abcde) Set (a = b)",
@@ -563,6 +593,26 @@ Y_UNIT_TEST(AsyncReplication) {
          "DROP ASYNC REPLICATION user;\n"},
         {"drop async replication user cascade",
          "DROP ASYNC REPLICATION user CASCADE;\n"},
+        {"drop async replication user force",
+         "DROP ASYNC REPLICATION user FORCE;\n"},
+        {"drop async replication user cascade force",
+         "DROP ASYNC REPLICATION user CASCADE FORCE;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ForceIdentifier) {
+    TCases cases = {
+        {"drop async replication fOrCe",
+         "DROP ASYNC REPLICATION fOrCe;\n"},
+        {"drop async replication fOrCe force",
+         "DROP ASYNC REPLICATION fOrCe FORCE;\n"},
+        {"drop async replication fOrCe cascade force",
+         "DROP ASYNC REPLICATION fOrCe CASCADE FORCE;\n"},
+        {"create topic fOrCe (consumer fOrCe)",
+         "CREATE TOPIC fOrCe (\n\tCONSUMER fOrCe\n);\n"},
     };
 
     TSetup setup;
@@ -1937,6 +1987,32 @@ Y_UNIT_TEST(MatchRecognize) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(MatchRecognizeSkipKeywordCase) {
+    const TString expected = TrimIndent(R"sql(
+        SELECT
+            *
+        FROM
+            plato.Input MATCH_RECOGNIZE (
+                AFTER MATCH SKIP TO NEXT ROW
+                PATTERN (a)
+                DEFINE
+                    a AS TRUE
+            )
+        ;
+
+    )sql");
+    TCases cases;
+    for (const TString& keyword : {"skip", "sKiP", "SKIP"}) {
+        TString query = "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH {skip} TO NEXT ROW PATTERN (a) DEFINE a AS TRUE);";
+        SubstGlobal(query, "{skip}", keyword);
+        cases.emplace_back(query, expected);
+    }
+    for (bool ansiLexer : {false, true}) {
+        TSetup setup(ansiLexer);
+        setup.Run(cases);
+    }
+}
+
 Y_UNIT_TEST(CreateTableTrailingComma) {
     TCases cases = {
         {"CREATE TABLE tableName (Key Uint32, PRIMARY KEY (Key),);",
@@ -2322,6 +2398,19 @@ Y_UNIT_TEST(Analyze) {
          "ANALYZE table SAMPLE (0.1 / 2);\n"},
         {"analyze table sample $rate",
          "ANALYZE table SAMPLE $rate;\n"}};
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ChecksumTable) {
+    TCases cases = {
+        {"checkSUM table my_table", "CHECKSUM TABLE my_table;\n"},
+        {"checksum table plato.`some/path` with(ALGORITHM=\"Sha256\")",
+         "CHECKSUM TABLE plato.`some/path` WITH (ALGORITHM = 'Sha256');\n"},
+        {"checksum table $table with (algorithm='CityHash128',)",
+         "CHECKSUM TABLE $table WITH (algorithm = 'CityHash128',\n);\n"},
+    };
 
     TSetup setup;
     setup.Run(cases);

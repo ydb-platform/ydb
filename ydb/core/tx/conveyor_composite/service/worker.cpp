@@ -5,20 +5,23 @@
 namespace NKikimr::NConveyorComposite {
 
 TDuration TWorker::GetWakeupDuration() const {
-    AFL_VERIFY(ExecutionDuration);
+    YDB_LOG_VERIFY(ExecutionDuration);
     return (*ExecutionDuration) * (1 - CPULimit) / CPULimit;
 }
 
-void TWorker::ExecuteTask(std::vector<TWorkerTask>&& workerTasks) {
-    AFL_VERIFY(!ExecutionDuration && Results.empty());
+void TWorker::ExecuteTask(std::vector<TWorkerTask>&& workerTasks, TSchedulerLease schedulerLease) {
+    YDB_LOG_VERIFY(!ExecutionDuration && Results.empty());
     std::vector<TWorkerTaskResult> results;
     results.reserve(workerTasks.size());
     const TMonotonic startGlobal = TMonotonic::Now();
-    for (auto&& t : workerTasks) {
-        const TMonotonic start = TMonotonic::Now();
-        t.GetTask()->OnAssignedToWorker(WorkerIdx);
-        t.GetTask()->Execute(t.GetTaskSignals(), t.GetTask());
-        results.emplace_back(t.GetResult(start, TMonotonic::Now()));
+    {
+        auto executionLease = std::move(schedulerLease);
+        for (auto&& t : workerTasks) {
+            const TMonotonic start = TMonotonic::Now();
+            t.GetTask()->OnAssignedToWorker(WorkerIdx);
+            t.GetTask()->Execute(t.GetTaskSignals(), t.GetTask());
+            results.emplace_back(t.GetResult(start, TMonotonic::Now()));
+        }
     }
     if (CPULimit < 1) {
         YDB_LOG_DEBUG("",
@@ -30,13 +33,13 @@ void TWorker::ExecuteTask(std::vector<TWorkerTask>&& workerTasks) {
         Schedule(GetWakeupDuration(), new NActors::TEvents::TEvWakeup());
         WaitWakeUp = true;
     } else {
-        AFL_VERIFY(!!ForwardDuration);
+        YDB_LOG_VERIFY(!!ForwardDuration);
         YDB_LOG_DEBUG("",
             {"action", "to_result"},
             {"id", SelfId()},
             {"count", results.size()},
             {"d", TMonotonic::Now() - startGlobal});
-        TBase::Sender<TEvInternal::TEvTaskProcessedResult>(std::move(results), *ForwardDuration, WorkerIdx, WorkersPoolId).SendTo(DistributorId);
+        TBase::Sender<TEvInternal::TEvTaskProcessedResult>(std::move(results), *ForwardDuration, WorkerIdx, WorkersPoolId, QueryIdentity).SendTo(DistributorId);
         ForwardDuration.reset();
     }
 }
@@ -46,14 +49,14 @@ void TWorker::HandleMain(NActors::TEvents::TEvWakeup::TPtr& /*ev*/) {
 }
 
 void TWorker::OnWakeup() {
-    AFL_VERIFY(ExecutionDuration);
-    AFL_VERIFY(Results.size());
-    AFL_VERIFY(!!ForwardDuration);
+    YDB_LOG_VERIFY(ExecutionDuration);
+    YDB_LOG_VERIFY(Results.size());
+    YDB_LOG_VERIFY(!!ForwardDuration);
     YDB_LOG_DEBUG("",
         {"action", "wake_up"},
         {"id", SelfId()},
         {"count", Results.size()});
-    TBase::Sender<TEvInternal::TEvTaskProcessedResult>(std::move(Results), *ForwardDuration, WorkerIdx, WorkersPoolId).SendTo(DistributorId);
+    TBase::Sender<TEvInternal::TEvTaskProcessedResult>(std::move(Results), *ForwardDuration, WorkerIdx, WorkersPoolId, QueryIdentity).SendTo(DistributorId);
     ForwardDuration.reset();
     Results.clear();
     ExecutionDuration.reset();
@@ -62,13 +65,14 @@ void TWorker::OnWakeup() {
 }
 
 void TWorker::HandleMain(TEvInternal::TEvNewTask::TPtr& ev) {
-    AFL_VERIFY(!WaitWakeUp);
+    YDB_LOG_VERIFY(!WaitWakeUp);
     const double newLimit = ev->Get()->GetCPULimit();
     Y_ENSURE(std::isfinite(newLimit) && 0 < newLimit && newLimit <= 1, "invalid worker CPU limit: " << newLimit);
     CPULimit = newLimit;
+    QueryIdentity = ev->Get()->GetQueryIdentity();
     const TMonotonic now = TMonotonic::Now();
     ForwardDuration = now - ev->Get()->GetConstructInstant();
-    ExecuteTask(ev->Get()->ExtractTasks());
+    ExecuteTask(ev->Get()->ExtractTasks(), ev->Get()->ExtractSchedulerLease());
 }
 
 void TWorker::HandleMain(NActors::TEvents::TEvPoisonPill::TPtr& /*ev*/) {

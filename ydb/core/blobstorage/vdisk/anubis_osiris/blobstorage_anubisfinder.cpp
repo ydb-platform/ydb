@@ -1,6 +1,4 @@
 #include "blobstorage_anubisfinder.h"
-// FIXME: snapshot is enough
-#include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullmergeits.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_SYNCER
 
@@ -69,50 +67,17 @@ namespace NKikimr {
             // free barriers snapshot
             BarriersSnap.Destroy();
 
-            // the subset we processing
-            TLogoBlobsIt subsIt(HullCtx, &LogoBlobsSnap);
-            subsIt.Seek(Pos);
-            // for the whole level index
-            TLogoBlobsIt dbIt(HullCtx, &LogoBlobsSnap);
-
-
-            //////////////// HANDLERS /////////////////////////////////////////
-            auto newItem = [] (const TLogoBlobsIt &subsIt, const TIndexRecordMerger &subsMerger) {
-                Y_UNUSED(subsIt);
-                Y_UNUSED(subsMerger);
-            };
-
-            auto doMerge = [this, &brs, &candidates] (const TLogoBlobsIt &subsIt,
-                                                      const TLogoBlobsIt &dbIt,
-                                                      const TIndexRecordMerger &subsMerger,
-                                                      const TIndexRecordMerger &dbMerger) {
-                Y_UNUSED(subsIt);
-                Y_UNUSED(subsMerger);
-                // calculate keep status
-                bool allowKeepFlags = HullCtx->AllowKeepFlags;
-                NGc::TKeepStatus keep = brs->Keep(dbIt.GetCurKey(), dbMerger.GetMemRec(), {subsMerger.GetNumKeepFlags(),
-                    subsMerger.GetNumDoNotKeepFlags(), dbMerger.GetNumKeepFlags(), dbMerger.GetNumDoNotKeepFlags()},
-                    allowKeepFlags, true /*allowGarbageCollection*/);
+            TLogoBlobsIt it(HullCtx, &LogoBlobsSnap);
+            TIndexRecordMerger merger(HullCtx->VCtx->Top->GType);
+            it.Walk(Pos, &merger, [&](const TKeyLogoBlob& key, const auto* record) {
+                // The subset is the whole snapshot. No keep flag can come from outside it.
+                const auto keep = brs->Keep(key, record->GetMemRec(), {}, HullCtx->AllowKeepFlags,
+                    true /*allowGarbageCollection*/);
                 if (keep.KeepIndex && !keep.KeepByBarrier) {
-                    // we keep this record because of keep flags
-                    candidates.AddCandidate(dbIt.GetCurKey().LogoBlobID());
+                    candidates.AddCandidate(key.LogoBlobID());
                 }
-            };
-
-            auto crash = [this] (const TLogoBlobsIt &subsIt, const TLogoBlobsIt &dbIt) {
-                TStringStream str;
-                str << MergeIteratorWithWholeDbDefaultCrashReport(HullCtx->VCtx->VDiskLogPrefix,
-                                                                  subsIt, dbIt);
-                return str.Str();
-            };
-
-            // run process of finding candidates
-            MergeIteratorWithWholeDb<TLogoBlobsIt, TLogoBlobsIt, TIndexRecordMerger>(HullCtx->VCtx->Top->GType,
-                                                                                     subsIt,
-                                                                                     dbIt,
-                                                                                     newItem,
-                                                                                     doMerge,
-                                                                                     crash);
+                return true;
+            });
             candidates.FinishTime = TAppData::TimeProvider->Now();
             return candidates;
         }

@@ -1,97 +1,35 @@
 #include "kqp_rbo_utils.h"
 #include "kqp_operator.h"
+#include "copy_logical_subtree.h"
+
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 
 namespace NKikimr {
 namespace NKqp {
 
 using namespace NYql;
 
-namespace {
-
-constexpr TStringBuf IgnoreArgPrefix = "__kqp_rbo_ignore_arg_";
-
-} // namespace
-
-const TInfoUnitSet& EmptyInfoUnitSet() {
-    static const TInfoUnitSet empty;
-    return empty;
-}
-
-bool ContainsInfoUnit(const TVector<TInfoUnit>& units, const TInfoUnit& unit) {
-    return std::find(units.begin(), units.end(), unit) != units.end();
-}
-
-bool AddInfoUnit(TInfoUnitSet& target, const TInfoUnit& iu) {
-    return target.insert(iu).second;
-}
-
-bool AddInfoUnits(TInfoUnitSet& target, const TVector<TInfoUnit>& ius) {
-    bool changed = false;
-    for (const auto& iu : ius) {
-        changed |= AddInfoUnit(target, iu);
+void FinalizeRoot(TOpRoot& root, TPlanProps&& props) {
+    root.PlanProps = std::move(props);
+    for (const auto& item : IterateSubtreeWithSubplans(&root, root.PlanProps)) {
+        item.Current->BindExpressionPlanProps(&root.PlanProps);
     }
-    return changed;
-}
-
-bool AddInfoUnits(TInfoUnitSet& target, const TInfoUnitSet& ius) {
-    bool changed = false;
-    for (const auto& iu : ius) {
-        changed |= AddInfoUnit(target, iu);
-    }
-    return changed;
-}
-
-TInfoUnitSet MakeInfoUnitSet(const TVector<TInfoUnit>& ius) {
-    TInfoUnitSet result;
-    AddInfoUnits(result, ius);
-    return result;
-}
-
-bool IsGeneratedIgnoreIU(const TInfoUnit& iu) {
-    return iu.GetAlias().empty() && iu.GetColumnName().StartsWith(IgnoreArgPrefix);
-}
-
-TInfoUnit MakeGeneratedIgnoreIU(TPlanProps& props) {
-    TStringBuilder name;
-    name << IgnoreArgPrefix << props.InternalVarIdx++;
-    return TInfoUnit(TString(name));
+    root.RecomputeOutputIUsSubtree();
+    root.ComputeParents();
 }
 
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props) {
-    if (props.Subplans.Empty()) {
-        return false;
-    }
-    for (const auto& iu : expr.GetRawInputIUs()) {
-        if (props.Subplans.Find(iu)) {
-            return true;
-        }
-    }
-    return false;
+    return expr.GetRawInputIUs().HasAny(props.Subplans.Bindings());
 }
 
-TVector<TInfoUnit> GetSubplanResultIUs(const TIntrusivePtr<IOperator>& op) {
-    if (!op) {
-        return {};
-    }
+bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx) {
+    const auto& config = *kqpCtx.Config;
+    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 3;
+}
 
-    if (op->Kind == EOperator::Map) {
-        TVector<TInfoUnit> result;
-        for (const auto& mapElement : CastOperator<TOpMap>(op)->GetMapElements()) {
-            const auto element = mapElement.GetElementName();
-            if (!IsGeneratedIgnoreIU(element)) {
-                result.push_back(element);
-            }
-        }
-        if (!result.empty()) {
-            return result;
-        }
-    }
-
-    if (op->Kind == EOperator::Filter || op->Kind == EOperator::AddDependencies || op->Kind == EOperator::Limit || op->Kind == EOperator::Sort) {
-        return GetSubplanResultIUs(CastOperator<IUnaryOperator>(op)->GetInput());
-    }
-
-    return op->GetOutputIUs();
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx) {
+    const auto& config = *kqpCtx.Config;
+    return config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) >= 4;
 }
 
 bool JoinOutputsLeft(const TString& joinKind) {
@@ -99,7 +37,7 @@ bool JoinOutputsLeft(const TString& joinKind) {
 }
 
 bool JoinOutputsRight(const TString& joinKind) {
-    return joinKind != "LeftOnly" && joinKind != "LeftSemi";
+    return joinKind != "LeftOnly" && joinKind != "LeftSemi" && joinKind != "LeftMark";
 }
 
 TString GetValidJoinKind(const TString& joinKind) {
@@ -114,8 +52,50 @@ TString GetValidJoinKind(const TString& joinKind) {
     return joinKind;
 }
 
-TVector<TInfoUnit> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
-    if (aggregate.KeyColumns.empty()) {
+TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
+    const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
+    const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);
+    Y_ENSURE(left && right, "No types for join keys");
+
+    const auto kind = GetValidJoinKind(join.JoinKind);
+    const bool keepOptional = key.EqualNulls || !(kind == "Inner" || kind.EndsWith("Semi"));
+    const TTypeAnnotationNode* common;
+    if (kind.StartsWith("Left")) {
+        common = JoinDryKeyType(keepOptional, left, right, ctx);
+    } else if (kind.StartsWith("Right")) {
+        common = JoinDryKeyType(keepOptional, right, left, ctx);
+    } else {
+        common = JoinCommonDryKeyType(join.Pos, keepOptional, left, right, ctx, typesCtx);
+    }
+    return {left, right, common};
+}
+
+TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {
+    if (!aggregate.IsDistinctAll()) {
+        return aggregate.GetKeyColumns();
+    }
+
+    TOrderedIUs<> result;
+    for (const auto& [output, trait] : aggregate.GetAggregationTraits().Items()) {
+        result.Append(trait.Input);
+    }
+    return result;
+}
+
+TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate) {
+    if (!aggregate.IsDistinctAll()) {
+        return aggregate.GetKeyColumns();
+    }
+
+    TOrderedIUs<> result;
+    for (const auto output : aggregate.GetAggregationTraits().Keys()) {
+        result.Append(output);
+    }
+    return result;
+}
+
+TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
+    if (aggregate.GetKeyColumns().Items().empty()) {
         return {};
     }
 
@@ -125,15 +105,15 @@ TVector<TInfoUnit> GetAggregatePreservedShuffling(const TOpAggregate& aggregate,
         return {};
     }
 
-    const auto& input = aggregate.GetInput();
-    if (!input->Props.Metadata || input->Props.Metadata->ShuffledByColumns.empty()) {
+    const auto& input = *aggregate.GetInput();
+    if (!input.Props.Metadata || input.Props.Metadata->ShuffledByColumns.Items().empty()) {
         return {};
     }
 
     // Example: input partitioned by {id} needs no reshuffle for GROUP BY {id, date},
     // because every group has a single id and is already colocated.
-    const auto& shuffledBy = input->Props.Metadata->ShuffledByColumns;
-    if (!IUIsSubset(shuffledBy, aggregate.KeyColumns)) {
+    const auto& shuffledBy = input.Props.Metadata->ShuffledByColumns;
+    if (!shuffledBy.Unordered().IsSubsetOf(aggregate.GetKeyColumns().Unordered())) {
         return {};
     }
 
@@ -143,100 +123,87 @@ TVector<TInfoUnit> GetAggregatePreservedShuffling(const TOpAggregate& aggregate,
 
     // DISTINCT returns the trait results, not the grouping keys. Preserve the
     // hash key order while translating through the intermediate/final aliases.
-    TVector<TInfoUnit> result;
-    result.reserve(shuffledBy.size());
-    const auto& traits = aggregate.AggregationTraitsList;
-    for (const auto& key : shuffledBy) {
-        const auto it = std::find_if(traits.begin(), traits.end(), [&](const auto& trait) {
-            return trait.OriginalColName == key && trait.AggFunction == "distinct";
-        });
-        if (it == traits.end()) {
+    TOrderedIUs<> result;
+    for (const auto key : shuffledBy.Items()) {
+        bool found = false;
+        for (const auto& [output, trait] : aggregate.GetAggregationTraits().Items()) {
+            if (trait.Input == key && trait.AggFunction == "distinct") {
+                result.Append(output);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
             return {};
         }
-        result.push_back(it->ResultColName);
     }
     return result;
 }
 
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx) {
-    return !GetAggregatePreservedShuffling(aggregate, ctx).empty();
+    return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
 }
 
-TVector<TInfoUnit> IUSetDiff(TVector<TInfoUnit> left, TVector<TInfoUnit> right) {
-    TVector<TInfoUnit> res;
-    for (const auto& unit : left) {
-        if (std::find(right.begin(), right.end(), unit) == right.end()) {
-            if (std::find(res.begin(), res.end(), unit) == res.end()) {
-                res.push_back(unit);
-            }
+const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
+    for (size_t i = 0; i < mainMeta.Indexes.size() && i < mainMeta.ImplTables.size(); ++i) {
+        const auto& implTable = mainMeta.ImplTables[i];
+        if (implTable && implTable->Name == indexTable) {
+            return &mainMeta.Indexes[i];
         }
     }
-    return res;
+    return nullptr;
 }
 
-TVector<TInfoUnit> IUSetIntersect(TVector<TInfoUnit> left, TVector<TInfoUnit> right) {
-    TVector<TInfoUnit> res;
-    for (const auto& unit : left) {
-        if (std::find(right.begin(), right.end(), unit) != right.end()) {
-            if (std::find(res.begin(), res.end(), unit) == res.end()) {
-                res.push_back(unit);
-            }
-        }
-    }
-    return res;
+bool CanEvaluateRowReadLimit(const TExpression& limit) {
+    // The source evaluates the count independently of the final limit, before any rows are available.
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
 }
 
-TVector<TInfoUnit> IUSetIntersect(TVector<TInfoUnit> left, const TInfoUnitSet& right) {
-    TVector<TInfoUnit> res;
-    for (const auto& unit : left) {
-        if (right.contains(unit)) {
-            if (std::find(res.begin(), res.end(), unit) == res.end()) {
-                res.push_back(unit);
-            }
-        }
-    }
-    return res;
-}
-
-TVector<TInfoUnit> IUSetUnion(TVector<TInfoUnit> left, TVector<TInfoUnit> right) {
-    TVector<TInfoUnit> res;
-    for (const auto& unit : left) {
-        if (std::find(res.begin(), res.end(), unit) == res.end()) {
-            res.push_back(unit);
-        }
-    }
-    for (const auto& unit : right) {
-        if (std::find(res.begin(), res.end(), unit) == res.end()) {
-            res.push_back(unit);
-        }
-    }
-    return res;
-}
-
-bool IUIsSubset(TVector<TInfoUnit> left, TVector<TInfoUnit> right) {
-    return IUSetDiff(left, right).empty();
-}
-
-bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
     if (sortColumns.empty() || pointPrefixLen > keyColumns.size()) {
-        return false;
+        return std::nullopt;
     }
 
     const THashSet<TString> pointKeys(keyColumns.begin(), keyColumns.begin() + pointPrefixLen);
     size_t next = pointPrefixLen;
     for (const auto& sortColumn : sortColumns) {
+        // The key is unique, so sort columns after the full key cannot change the order.
+        if (next == keyColumns.size()) {
+            break;
+        }
         if (sortColumn.empty()) {
-            return false;
+            return std::nullopt;
         }
         if (pointKeys.contains(sortColumn)) {
             continue;
         }
-        if (next >= keyColumns.size() || keyColumns[next] != sortColumn) {
-            return false;
+        if (keyColumns[next] != sortColumn) {
+            return std::nullopt;
         }
         ++next;
     }
-    return true;
+    return next - pointPrefixLen;
+}
+
+bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {
+    return MatchSortToKey(sortColumns, keyColumns, pointPrefixLen).has_value();
+}
+
+std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements) {
+    const auto& items = sortElements.Items();
+    if (items.empty()) {
+        return std::nullopt;
+    }
+    // The nulls order of a sort does not matter: the physical sort orders by the direction only, with NULLs smaller
+    // than any value, as in the key order of a datashard table. A read in the reverse order returns NULLs last, as
+    // a descending sort does, although the YQL translator always marks NULLs first.
+    const bool ascending = items.front().second.Ascending;
+    for (const auto& [column, order] : items) {
+        if (order.Ascending != ascending) {
+            return std::nullopt;
+        }
+    }
+    return ascending;
 }
 
 }

@@ -4,6 +4,14 @@
 
 namespace NKikimr {
 
+    static TMirror3dcPutOptions GetMirror3dcPutOptions() {
+        const auto& flags = NKikimr::AppData(TActivationContext::AsActorContext())->FeatureFlags;
+        return {
+            .EnableRequestMod3x3ForMinLatency = flags.GetEnable3x3RequestsForMirror3DCMinLatencyPut(),
+            .Enable3Plus3ForMinLatency = flags.GetEnable3Plus3RequestsForMirror3DCMinLatencyPut(),
+        };
+    }
+
     void TBlobStorageGroupProxy::PushRequest(IActor *actor, TInstant deadline) {
         const TActorId actorId = Register(actor);
         if (deadline != TInstant::Max()) {
@@ -39,6 +47,8 @@ namespace NKikimr {
 
         if (Mon) {
             Mon->CountDormancyTransition(IsDormant);
+            // Reset before the first Put of the new active period can record bytes.
+            Mon->ResetThroughput();
         }
         if (MonActor) {
             Send(MonActor, new TEvSetProxyDormant(IsDormant));
@@ -260,7 +270,7 @@ namespace NKikimr {
         }
         BatchedPutRequestCount++;
 
-        Send(MonActor, new TEvThroughputAddRequest(ev->Get()->HandleClass, bytes));
+        Mon->CountThroughput(ev->Get()->HandleClass, bytes);
         EnableWilsonTracing(ev, Mon->PutSamplePPM);
 
         Y_DEBUG_ABORT_UNLESS(MinHugeBlobInBytes);
@@ -269,7 +279,12 @@ namespace NKikimr {
         TInstant now = TActivationContext::Now();
 
         if (Controls.EnablePutBatching.Update(now) && partSize < MinHugeBlobInBytes && partSize <= MaxBatchedPutSize &&
-                !BatchedPutIds.contains(ev->Get()->Id)) {
+                !BatchedPutIds.contains(ev->Get()->Id) &&
+                // A restarted cancellable put needs its own watcher when it sends requests to BSQueue.
+                !(ev->Get()->RestartCounter && ev->Get()->ExternalRelevanceWatcher)) {
+            if (AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                Sessions->EnablePerPoolHugeBlobSize();
+            }
             NKikimrBlobStorage::EPutHandleClass handleClass = ev->Get()->HandleClass;
             TEvBlobStorage::TEvPut::ETactic tactic = ev->Get()->Tactic;
             const bool reduceInterpileTraffic = ev->Get()->ReduceInterpileTraffic;
@@ -296,9 +311,6 @@ namespace NKikimr {
         } else {
             TMaybe<TGroupStat::EKind> kind = PutHandleClassToGroupStatKind(ev->Get()->HandleClass);
 
-            TAppData *app = NKikimr::AppData(TActivationContext::AsActorContext());
-            bool enableRequestMod3x3ForMinLatency = app->FeatureFlags.GetEnable3x3RequestsForMirror3DCMinLatencyPut();
-            // TODO(alexvru): MinLatency support
             PushRequest(CreateBlobStorageGroupPutRequest(
                 TBlobStorageGroupPutParameters{
                     .Common = {
@@ -312,7 +324,6 @@ namespace NKikimr {
                         .RestartCounter = ev->Get()->RestartCounter,
                         .TraceId = std::move(ev->TraceId),
                         .Event = ev->Get(),
-                        .ExecutionRelay = ev->Get()->ExecutionRelay,
                         .LatencyQueueKind = kind,
                         .ForceGroupGeneration = ev->Get()->ForceGroupGeneration,
                         .EnableStorageRetroTraceGeneration = static_cast<bool>(Controls.EnableStorageRetroTraceGeneration.Update(now)),
@@ -322,7 +333,7 @@ namespace NKikimr {
                     },
                     .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                     .Stats = PerDiskStats,
-                    .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                    .Mirror3dcPutOptions = GetMirror3dcPutOptions(),
                     .AccelerationParams = GetAccelerationParams(),
                     .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                     .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -606,6 +617,9 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::Handle(TEvDeathNote::TPtr ev) {
+        if (const auto& latency = ev->Get()->Latency; latency.Count) {
+            latency.ApplyTo(Stat, TActivationContext::Now());
+        }
         const bool wasEmpty = ResponsivenessTracker.IsEmpty();
         for (const auto &item : ev->Get()->Responsiveness) {
             ResponsivenessTracker.Register(item.first, TActivationContext::Now(), item.second);
@@ -638,10 +652,8 @@ namespace NKikimr {
 
         if (Info) {
             if (CurrentStateFunc() == &TThis::StateWork) {
-                TAppData *app = NKikimr::AppData(TActivationContext::AsActorContext());
-                bool enableRequestMod3x3ForMinLatency = app->FeatureFlags.GetEnable3x3RequestsForMirror3DCMinLatencyPut();
+                const auto mirror3dcPutOptions = GetMirror3dcPutOptions();
                 TInstant now = TActivationContext::Now();
-                // TODO(alexvru): MinLatency support
                 auto process = [&](std::optional<ui32> forceGroupGeneration, TBatchedPutQueue& batch) {
                     if (batch.Queue.size() == 1) {
                         auto& ev = batch.Queue.front();
@@ -658,7 +670,6 @@ namespace NKikimr {
                                     .RestartCounter = ev->Get()->RestartCounter,
                                     .TraceId = std::move(ev->TraceId),
                                     .Event = ev->Get(),
-                                    .ExecutionRelay = ev->Get()->ExecutionRelay,
                                     .LatencyQueueKind = kind,
                                     .ForceGroupGeneration = forceGroupGeneration,
                                     .EnableStorageRetroTraceGeneration = static_cast<bool>(Controls.EnableStorageRetroTraceGeneration.Update(now)),
@@ -668,7 +679,7 @@ namespace NKikimr {
                                 },
                                 .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                                 .Stats = PerDiskStats,
-                                .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                                .Mirror3dcPutOptions = mirror3dcPutOptions,
                                 .AccelerationParams = GetAccelerationParams(),
                                 .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                                 .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -696,7 +707,7 @@ namespace NKikimr {
                                 .Stats = PerDiskStats,
                                 .HandleClass = handleClass,
                                 .Tactic = tactic,
-                                .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                                .Mirror3dcPutOptions = mirror3dcPutOptions,
                                 .AccelerationParams = GetAccelerationParams(),
                                 .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                                 .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -706,6 +717,25 @@ namespace NKikimr {
                         );
                     }
                 };
+
+                if (InlinePileBridgeProxyId) {
+                    // requests batched before the bridge proxy was put in front of us go to the actor in front of the
+                    // group, just like the ones handled by HandleWork
+                    auto& queue = batchedPuts.Queue;
+                    const auto newEnd = std::remove_if(queue.begin(), queue.end(), [&](auto& ev) {
+                        const ui64 partSize = Info->Type.PartSize(ev->Get()->Id);
+                        if (!ResendToGroupService(ev)) {
+                            return false;
+                        }
+                        batchedPuts.Bytes -= partSize;
+                        return true;
+                    });
+                    queue.erase(newEnd, queue.end());
+                    if (queue.empty()) {
+                        batchedPuts.Bytes = 0;
+                        return;
+                    }
+                }
 
                 std::optional<std::optional<ui32>> forceGroupGeneration;
                 bool split = false;
@@ -842,8 +872,13 @@ namespace NKikimr {
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
-                setRaceToError = true;
-                return false;
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {
@@ -864,6 +899,9 @@ namespace NKikimr {
                 << " Type# " << type);
             return done(NKikimrProto::RACE, "forced group generation mismatch");
         } else {
+            if (CancelIfIrrelevant()) {
+                return true;
+            }
             Y_DEBUG_ABORT_UNLESS(RestartCounter < 100);
             auto q = RestartQuery(RestartCounter + 1);
             if (q->Type() != TEvBlobStorage::EvBunchOfEvents) {
@@ -876,6 +914,7 @@ namespace NKikimr {
                 Y_DEBUG_ABORT_UNLESS(common);
                 if (common) {
                     common->DataKind = DataKind;
+                    common->IsProxySubrequest = IsProxySubrequest;
                 }
             }
             ++*Mon->NodeMon->RestartHisto[Min<size_t>(Mon->NodeMon->RestartHisto.size() - 1, RestartCounter)];
@@ -988,16 +1027,6 @@ namespace NKikimr {
         return LogoBlobIDFromLogoBlobID(ev.Record.GetPatchedPartBlobId());
     }
 
-    void TBlobStorageGroupRequestActor::SendToProxy(std::unique_ptr<IEventBase> event, ui64 cookie, NWilson::TTraceId traceId) {
-        if (ForceGroupGeneration || DataKind != NKikimrBlobStorage::TDataKind::USER) {
-            if (auto *common = dynamic_cast<TEvBlobStorage::TEvRequestCommon*>(event.get())) {
-                common->ForceGroupGeneration = ForceGroupGeneration;
-                common->DataKind = DataKind;
-            }
-        }
-        Send(ProxyActorId, event.release(), 0, cookie, std::move(traceId));
-    }
-
     void TBlobStorageGroupRequestActor::SendResponseAndDie(std::unique_ptr<IEventBase>&& ev,
             TBlobStorageGroupProxyTimeStats *timeStats, TActorId source, ui64 cookie) {
         SendResponse(std::move(ev), timeStats, source, cookie);
@@ -1009,6 +1038,13 @@ namespace NKikimr {
         SendResponseAndDie(std::move(ev), timeStats, Source, Cookie);
     }
 
+    void TBlobStorageGroupRequestActor::SendLatencyReport() {
+        if (Latency.Count) {
+            SendToProxy(std::make_unique<TEvLatencyReport>(Latency));
+            Latency.Count = 0;
+        }
+    }
+
     void TBlobStorageGroupRequestActor::PassAway() {
         // ensure we didn't keep execution relay on occasion
         Y_VERIFY_DEBUG_S(!ExecutionRelay, LogCtx.RequestPrefix << " actor died without properly sending response");
@@ -1017,7 +1053,9 @@ namespace NKikimr {
         Y_ABORT_UNLESS(!std::exchange(Dead, true));
         GetActiveCounter()->Dec();
         if (DoSendDeathNote) {
-            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness));
+            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness, Latency));
+        } else {
+            SendLatencyReport();
         }
         for (auto& [nodeId, sessionId] : NodeSubscriptions) {
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
@@ -1078,9 +1116,8 @@ namespace NKikimr {
             SendToProxy(std::make_unique<TEvTimeStats>(std::move(*timeStats)));
         }
 
-        if (LatencyQueueKind) {
-            SendToProxy(std::make_unique<TEvLatencyReport>(*LatencyQueueKind,
-                    TActivationContext::Monotonic() - RequestStartTime));
+        if (Latency.Kind) {
+            Latency.Add(TActivationContext::Monotonic() - RequestStartTime);
         }
 
         // KIKIMR-6737
@@ -1245,7 +1282,13 @@ namespace NKikimr {
             ReplyAndDie(NKikimrProto::RACE);
             return false;
         }
-        Y_VERIFY_S(!Info->Group || !Info->Group->HasBridgeProxyGroupId() || ForceGroupGeneration, "Type# " << TypeName(*this));
+        if (Info->Group && Info->Group->HasBridgeProxyGroupId() && !ForceGroupGeneration) {
+            // a part of bridged group is reached through its bridge proxy, which fences every request with the
+            // generation of the part; a request addressed to the part directly (e.g. from a monitoring page) is refused
+            ErrorReason = "request to a part of bridged group without forced generation";
+            ReplyAndDie(NKikimrProto::ERROR);
+            return false;
+        }
         return true;
     }
 

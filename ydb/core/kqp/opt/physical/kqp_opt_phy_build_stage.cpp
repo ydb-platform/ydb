@@ -1,9 +1,11 @@
 #include "kqp_opt_phy_rules.h"
 
+#include <ydb/core/kqp/common/kqp_expr_helpers.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/opt/physical/kqp_opt_phy_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/library/yql/dq/opt/dq_opt_phy.h>
@@ -265,6 +267,31 @@ TExprBase KqpBuildReadTableFullTextIndexStage(TExprBase node, TExprContext& ctx,
 
     auto phyRead = ctx.RenameNode(*node.Raw(), TKqpReadTableFullTextIndex::CallableName());
 
+    // Materialize computed patterns as parameters before the fulltext source runs.
+    TVector<TExprBase> query;
+    query.reserve(read.Query().Size());
+    for (auto expr : read.Query()) {
+        auto pattern = expr;
+        const auto patternQuery = TryParseFulltextPatternQuery(expr.Ptr());
+        if (patternQuery) {
+            pattern = TExprBase(patternQuery->Pattern);
+        }
+        if (auto just = pattern.Maybe<TCoJust>()) {
+            pattern = just.Cast().Input();
+        }
+        if (!pattern.Maybe<TCoDataCtor>() && !pattern.Maybe<TCoParameter>() &&
+            !pattern.Maybe<TDqPhyPrecompute>() && !pattern.Maybe<TKqpTxResultBinding>())
+        {
+            pattern = KqpPrecomputeParameter(pattern, ctx);
+        }
+        expr = patternQuery
+            ? TExprBase(ctx.ChangeChild(expr.Ref(), 0, pattern.Ptr()))
+            : pattern;
+        query.push_back(expr);
+    }
+    phyRead = ctx.ChangeChild(*phyRead, TKqpReadTableFullTextIndex::idx_Query,
+        Build<TExprList>(ctx, read.Query().Pos()).Add(query).Done().Ptr());
+
     auto stage = Build<TDqStage>(ctx, read.Pos())
         .Inputs()
             .Build()
@@ -357,6 +384,17 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
 
     auto inputStage = inputStageMaybe.Cast();
 
+    // LIMIT (top-K) may be an arbitrary expression (e.g. `$topK + 1`). The vector search
+    // actor receives it as a TKqpPhyValue, which can only carry a literal or a query
+    // parameter, so wrap any other expression in a precompute. The build-txs pass turns that
+    // precompute into a parameter binding materialized before the search runs.
+    auto topK = read.TopK();
+    if (!topK.Maybe<TCoUint64>() && !topK.Maybe<TCoParameter>() &&
+        !topK.Maybe<TDqPhyPrecompute>() && !topK.Maybe<TKqpTxResultBinding>())
+    {
+        topK = KqpPrecomputeParameter(topK, ctx);
+    }
+
     auto connection = Build<TKqpCnVectorSearch>(ctx, pos)
         .Output<TDqOutput>()
             .Stage(inputStage)
@@ -366,9 +404,17 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
         .InputType(ExpandType(pos, *inputType, ctx))
         .Index(read.Index())
         .Columns(read.Columns())
-        .TopK(read.TopK())
+        .TopK(topK)
         .HasPrefix(ctx.NewAtom(pos, hasPrefix ? "true" : "false"))
         .Done();
+
+    TDqStageSettings searchStageSettings;
+    if (!hasPrefix && indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+            && kqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
+        // The vector transform merges all selected posting shards into one
+        // stream, including full-range search. Make its single task explicit.
+        searchStageSettings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
+    }
 
     auto readStage = Build<TDqStage>(ctx, pos)
         .Inputs()
@@ -380,7 +426,7 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
                 .Input("rows")
                 .Build()
             .Build()
-        .Settings().Build()
+        .Settings(searchStageSettings.BuildNode(ctx, pos))
         .Done();
 
     return Build<TDqCnUnionAll>(ctx, pos)
@@ -743,10 +789,10 @@ NYql::NNodes::TExprBase KqpRewriteLookupTablePhy(NYql::NNodes::TExprBase node, N
         .Done();
 }
 
-NYql::NNodes::TExprBase KqpPrecomputeParameter(NYql::NNodes::TExprBase param, NYql::TExprContext& ctx) {
+NYql::NNodes::TExprBase KqpPrecomputeParameter(NYql::NNodes::TExprBase param, NYql::TExprContext& ctx, bool unwrapOptional) {
     auto type = param.Raw()->GetTypeAnn();
     YQL_ENSURE(type);
-    if (type->GetKind() == ETypeAnnotationKind::Optional) {
+    if (unwrapOptional && type->GetKind() == ETypeAnnotationKind::Optional) {
         param = Build<TCoUnwrap>(ctx, param.Pos())
             .Optional(param)
             .Done();

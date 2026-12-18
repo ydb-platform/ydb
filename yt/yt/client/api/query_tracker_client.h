@@ -52,6 +52,7 @@ DEFINE_REFCOUNTED_TYPE(TQuerySecret)
 struct TStartQueryOptions
     : public TTimeoutOptions
     , public TQueryTrackerOptions
+    , public TMutatingOptions
 {
     NYTree::INodePtr Settings;
     bool Draft = false;
@@ -72,7 +73,9 @@ struct TAbortQueryOptions
 struct TGetQueryResultOptions
     : public TTimeoutOptions
     , public TQueryTrackerOptions
-{ };
+{
+    bool UseRawResult = false;
+};
 
 struct TReadQueryResultOptions
     : public TTimeoutOptions
@@ -81,12 +84,15 @@ struct TReadQueryResultOptions
     std::optional<std::vector<std::string>> Columns;
     std::optional<i64> LowerRowIndex;
     std::optional<i64> UpperRowIndex;
+    bool UseRawResult = false;
 };
 
 struct TGetQueryOptions
     : public TTimeoutOptions
     , public TQueryTrackerOptions
 {
+    NYTree::IMapNodePtr ProgressOptions;
+
     NYTree::TAttributeFilter Attributes;
     NTransactionClient::TTimestamp Timestamp = NTransactionClient::NullTimestamp;
 };

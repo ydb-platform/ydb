@@ -15,7 +15,6 @@ from google.protobuf import struct_pb2
 
 from . import table
 
-
 try:
     from ydb.public.api.protos import ydb_value_pb2
 except ImportError:
@@ -638,3 +637,10 @@ class BulkUpsertColumns(AbstractTypeBuilder):
 class TypedValue:
     value: typing.Any
     value_type: typing.Optional[typing.Union[PrimitiveType, AbstractTypeBuilder]] = None
+
+
+def convert_floats_to_embedding_bytes(values: typing.Sequence[typing.Union[int, float]]) -> bytes:
+    """Encode numeric values as a YDB FloatVector for a Bytes query parameter."""
+    if len(values) == 0:
+        raise ValueError("embedding must not be empty")
+    return struct.pack(f"<{len(values)}f", *values) + b"\x01"

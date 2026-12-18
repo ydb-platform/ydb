@@ -1,4 +1,6 @@
 #include "defs.h"
+#include "subsystems/allocation_cache.h"
+#include <ydb/library/actors/core/subsystems/async_frame_cache.h>
 #include "debug.h"
 #include "activity_guard.h"
 #include "actorsystem.h"
@@ -26,6 +28,7 @@
 #include <ydb/library/actors/util/rc_buf.h>
 
 namespace NActors {
+
 
     namespace {
         template<class TCallback>
@@ -177,6 +180,12 @@ namespace NActors {
     {
         ServiceMap.Reset(new TServiceMap());
         SubSystems = std::move(SystemSetup->SubSystems);
+        if (!GetSubSystem<TAllocationCacheSubSystem>()) {
+            RegisterSubSystem(std::unique_ptr<TAllocationCacheSubSystem>(new TAllocationCacheSubSystem));
+        }
+        if (!GetSubSystem<TAsyncFrameCache>()) {
+            RegisterSubSystem(std::make_unique<TAsyncFrameCache>());
+        }
         if (!GetSubSystem<TActorSystemStatsSubSystem>()) {
             RegisterSubSystem(MakeActorSystemStatsSubSystem(CpuManager.Get()));
         }
@@ -473,9 +482,10 @@ namespace NActors {
     }
 
     TActorId TActorSystem::InterconnectProxy(ui32 destinationNode) const {
-        if (destinationNode < InterconnectCount)
+        // Sparse startup tables may have no proxy for a node added later.
+        if (destinationNode < InterconnectCount && Interconnect[destinationNode])
             return Interconnect[destinationNode];
-        else if (destinationNode != NodeId)
+        else if (destinationNode && destinationNode != NodeId)
             return MakeInterconnectProxyId(destinationNode);
         else
             return TActorId();
@@ -557,6 +567,7 @@ namespace NActors {
         }
 
         Scheduler->PrepareStart();
+        ExecutorThreadsPrepared = true;
         CpuManager->Start();
         Send(MakeSchedulerActorId(), new TEvSchedulerInitialize(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
         Scheduler->Start();
@@ -615,6 +626,25 @@ namespace NActors {
 
     TVector<IExecutorPool*> TActorSystem::GetBasicExecutorPools() const {
         return CpuManager->GetBasicExecutorPools();
+    }
+
+    void TActorSystem::PrepareExecutorThread(TThreadContext* context) {
+        Y_ABORT_UNLESS(!ExecutorThreadsPrepared, "executor contexts must be prepared before threads start");
+        ForEachSubSystem(SubSystems, SubSystemOrder, [context](ISubSystem& subsystem) {
+            subsystem.OnExecutorThreadPrepare(context);
+        });
+    }
+
+    void TActorSystem::InitializeExecutorThread(TThreadContext* context) {
+        ForEachSubSystem(SubSystems, SubSystemOrder, [context](ISubSystem& subsystem) {
+            subsystem.OnExecutorThreadStart(context);
+        });
+    }
+
+    void TActorSystem::CleanupExecutorThread(TThreadContext* context) {
+        ForEachSubSystemReverse(SubSystems, SubSystemOrder, [context](ISubSystem& subsystem) {
+            subsystem.OnExecutorThreadStop(context);
+        });
     }
 
 }

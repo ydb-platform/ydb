@@ -16,6 +16,7 @@ from ydb.tests.fq.streaming_common.common import (
     MessageAcceptor,
     YdbClient,
     read_and_check_data,
+    wait_zero_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,7 +33,7 @@ class StreamingTestBase:
         extra_feature_flags = [
             "enable_external_data_sources",
             "enable_streaming_queries",
-            "enable_shared_reading_in_streaming_queries",
+            "enable_streaming_queries_counters",
         ]
 
         os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = "200"
@@ -113,7 +114,7 @@ class StreamingTestBase:
         logger.debug("create_streaming_query")
         self.query_name = "my_queries/query_name"
         self.ydb_client.query(f"""
-            CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+            CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
             $precompute_data = SELECT value FROM table_name LIMIT 1;
 
             $input = (
@@ -146,12 +147,13 @@ class StreamingTestBase:
             FROM $output;
             END DO;
         """)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_simple_streaming_query(self: Self) -> None:
         logger.debug("create_simple_streaming_query")
         self.query_name = "my_queries/query_name"
         self.ydb_client.query(f"""
-            CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+            CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
             $precompute_data = SELECT value FROM table_name LIMIT 1;
 
             $input = (
@@ -170,6 +172,7 @@ class StreamingTestBase:
             FROM $input;
             END DO;
         """)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def do_write_read(self: Self, input_data: list[str], acceptor: MessageAcceptor) -> None:
         logger.debug("do_write_read")

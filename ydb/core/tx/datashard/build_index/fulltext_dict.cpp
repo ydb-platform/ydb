@@ -68,7 +68,7 @@ using namespace NKikimr::NFulltext;
  *     each of the resulting segments doesn't exceed MaxSegmentDocuments and inserted into PostingTable.
  */
 
-class TBuildFulltextDictScan: public TActor<TBuildFulltextDictScan>, public IActorExceptionHandler, public NTable::IScan {
+class TBuildFulltextDictScan: public NActors::TActorWithExceptionHandler<TActor<TBuildFulltextDictScan>>, public NTable::IScan {
 protected:
     using EState = NKikimrTxDataShard::EKMeansState;
 
@@ -139,7 +139,7 @@ public:
     TBuildFulltextDictScan(ui64 tabletId, const TUserTable& table,
         const NKikimrTxDataShard::TEvBuildFulltextDictRequest& request,
         const TActorId& responseActorId, TAutoPtr<TEvDataShard::TEvBuildFulltextDictResponse>&& response)
-        : TActor(&TThis::StateWork)
+        : TActorWithExceptionHandler(&TThis::StateWork)
         , TabletId(tabletId)
         , BuildId(request.GetId())
         , Uploader(request.GetDatabaseName(), request.GetScanSettings())
@@ -562,6 +562,8 @@ public:
     {
     }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext&, const TActorContext& ctx) final
     {
         Self->HandleSafe(Ev, ctx);
@@ -628,7 +630,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildFulltextDictRequest::TPtr& ev,
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         const auto pathId = TPathId::FromProto(request.GetPathId());
@@ -708,4 +710,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildFulltextDictRequest::TPtr& ev,
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

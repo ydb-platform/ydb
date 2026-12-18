@@ -6,6 +6,8 @@
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 
+#include <string_view>
+
 namespace NYdb::inline Dev::NTopic {
 
 class TReadSession : public IReadSession {
@@ -63,6 +65,19 @@ private:
     void AbortImpl(EStatus statusCode, const std::string& message, TDeferredActions<false>& deferred);
 
 private:
+    class TReaderNameLease {
+    public:
+        TReaderNameLease() = default;
+        ~TReaderNameLease();
+        TReaderNameLease(const TReaderNameLease&) = delete;
+        TReaderNameLease& operator=(const TReaderNameLease&) = delete;
+
+        bool TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name);
+
+    private:
+        const NMetrics::IMetricRegistry* Registry = nullptr;
+        std::string_view Name;
+    };
 
     TReadSessionSettings Settings;
     const std::string SessionId;
@@ -71,6 +86,9 @@ private:
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
     TDbDriverStatePtr DbDriverState;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TReaderNameLease ReaderNameLease;
+    std::shared_ptr<TReaderMetrics> ReaderMetrics;
     TAdaptiveLock Lock;
     std::shared_ptr<TReadSessionEventsQueue<false>> EventsQueue;
 

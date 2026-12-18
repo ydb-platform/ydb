@@ -10,6 +10,8 @@
 #include "blobstorage_pdisk_impl_metadata.h"
 
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
+
+#include <atomic>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/crypto/secured_block.h>
 #include <ydb/library/schlab/schine/job_kind.h>
@@ -139,6 +141,7 @@ public:
     ui32 GroupSizeInUnits;
     bool GetUringRouterClient;
     ui32 UringIdleSpinUs;
+    bool UringDevNullMode;
 
     TYardInit(const NPDisk::TEvYardInit &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::YardInit, reqIdx), 0, ev.OwnerRound, NPriInternal::Other)
@@ -150,6 +153,7 @@ public:
         , GroupSizeInUnits(ev.GroupSizeInUnits)
         , GetUringRouterClient(ev.GetUringRouterClient)
         , UringIdleSpinUs(ev.UringIdleSpinUs)
+        , UringDevNullMode(ev.UringDevNullMode)
     {}
 
     ERequestType GetType() const override {
@@ -171,6 +175,7 @@ public:
         str << " GroupSizeInUnits# " << GroupSizeInUnits;
         str << " GetUringRouterClient# " << GetUringRouterClient;
         str << " UringIdleSpinUs# " << UringIdleSpinUs;
+        str << " UringDevNullMode# " << UringDevNullMode;
         str << "}";
         return str.Str();
     }
@@ -447,6 +452,7 @@ public:
     ui64 RemainingSize;
     TCompletionChunkRead *FinalCompletion = nullptr;
     bool ChunkEncrypted = true;
+    bool RawSectors = false; // see TEvChunkRead::RawSectors; read then as a plain chunk would be
     bool IsReplied = false;
 
     ui64 SlackSize;
@@ -470,6 +476,7 @@ public:
         , Cookie(ev.Cookie)
         , BlobId(ev.BlobId)
         , RemainingSize(ev.Size)
+        , RawSectors(ev.RawSectors)
         , SlackSize(Max<ui32>())
         , DoubleFreeCanary(ReferenceCanary)
     {
@@ -562,6 +569,13 @@ public:
     bool IsSeqWrite;
     bool IsReplied = false;
     bool ChunkEncrypted = true;
+    bool PreformattedSectors = false; // see TEvChunkWrite::PreformattedSectors
+    ui64 FirstSectorNonce = 0;
+    // A preformatted write goes to the device in pieces; Completion waits for the pieces and, once all are submitted, the device fence.
+    std::atomic<ui32> PreformattedPiecesInFlight = 0;
+    std::atomic<bool> PreformattedPieceFailed = false;
+    ui32 PreformattedPieceCount = 0; // set when the write is cut into pieces
+    ui32 PreformattedPiecesSubmitted = 0; // in the PDisk thread
 
     TLogoBlobID BlobId;
 
@@ -584,11 +598,16 @@ public:
         AtomicIncrement(Pieces);
     }
 
-    void AbortPiece(TActorSystem *actorSystem) {
-        if (AtomicDecrement(Pieces) == 0) {
-            this->Abort(actorSystem);
-        }
-    }
+    // Each piece, sent or dropped, is accounted for exactly once, as the pieces of a read are: a write that lost a
+    // piece is answered once, with an error, when the last of its pieces is done or dropped.
+    void AbortPiece(TActorSystem *actorSystem); // a piece dropped unsent, when the PDisk stops
+    void PieceDone(TActorSystem *actorSystem); // a piece of an ordinary write was executed
+    std::atomic<bool> PieceAborted = false;
+
+private:
+    void ReplyAborted(TActorSystem *actorSystem);
+
+public:
 
     ERequestType GetType() const override {
         return ERequestType::RequestChunkWrite;
@@ -792,14 +811,16 @@ class TChunkReserve : public TRequestBase {
 public:
     ui32 SizeChunks;
     bool ForHousekeeping;
-    bool IsDDisk;
+    EAllocationPurpose Purpose;
+    bool ReplyOnStop;
     NKikimrBlobStorage::TPDiskSpaceColor::E RefuseAtColor;
 
     TChunkReserve(const NPDisk::TEvChunkReserve &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChunkReserve, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::Other)
         , SizeChunks(ev.SizeChunks)
         , ForHousekeeping(ev.ForHousekeeping)
-        , IsDDisk(ev.IsDDisk)
+        , Purpose(ev.Purpose)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
         , RefuseAtColor(ev.RefuseAtColor)
     {}
 
@@ -808,7 +829,7 @@ public:
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        if (!IsDDisk) {
+        if (!ReplyOnStop) {
             return;
         }
         TString errorReason = "PDisk stopped before processing chunk reserve";
@@ -824,19 +845,23 @@ class TChunkForget : public TRequestBase {
 public:
     TVector<TChunkIdx> ForgetChunks;
     bool IsDDisk;
+    bool ReplyOnStop;
 
     TChunkForget(const NPDisk::TEvChunkForget &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChunkForget, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::LogWrite)
         , ForgetChunks(std::move(ev.ForgetChunks))
         , IsDDisk(ev.IsDDisk)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
     {}
+
+    void DeduplicateChunks();
 
     ERequestType GetType() const override {
         return ERequestType::RequestChunkForget;
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        if (!IsDDisk) {
+        if (!ReplyOnStop) {
             return;
         }
         TString errorReason = "PDisk stopped before processing chunk forget";
@@ -1153,7 +1178,9 @@ class TInitialReadMetadataResult : public TRequestBase {
 public:
     const NMeta::TSlotKey Key;
     std::optional<TString> ErrorReason;
-    TMetadataHeader Header;
+    bool UnknownSequenceNumber = false;
+    ui64 LastPartSequence = 0;
+    std::optional<TMetadataHeader> Header;
     TRcBuf Payload;
 
     TInitialReadMetadataResult(NMeta::TSlotKey key, TAtomicBase reqIdx)
@@ -1169,11 +1196,16 @@ public:
 class TWriteMetadata : public TRequestBase {
 public:
     TRcBuf Metadata;
+    std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
     TMainKey MainKey;
 
-    TWriteMetadata(TActorId sender, TRcBuf&& metadata, const TMainKey& mainKey, TAtomicBase reqIdx)
+    TWriteMetadata(TActorId sender, TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata,
+            TMetadataWriteGuard guard, const TMainKey& mainKey, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::WriteMetadata, reqIdx), OwnerSystem, 0, NPriInternal::Other)
         , Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
         , MainKey(mainKey)
     {}
 

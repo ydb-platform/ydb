@@ -340,6 +340,23 @@ namespace NKikimr {
     };
 
     namespace NTabletPipe {
+
+        struct TEventPayloadOwner {
+            TIntrusivePtr<TThrRefBase> PayloadOwner;
+        };
+
+        class TPushWithPayloadOwner final : private TEventPayloadOwner, public TEvTabletPipe::TEvPush {
+        public:
+            TPushWithPayloadOwner(ui64 tabletId, ui32 type, const TActorId& sender,
+                const TIntrusivePtr<TEventSerializedData>& buffer, ui64 cookie, bool supportsDataInPayload,
+                TIntrusivePtr<TThrRefBase> payloadOwner)
+                : TEventPayloadOwner{std::move(payloadOwner)}
+                , TEvPush(tabletId, type, sender, buffer, cookie, buffer->GetSerializationInfo(), supportsDataInPayload)
+            {}
+
+            bool SerializeToArcadiaStream(NActors::TChunkSerializer* serializer) const override;
+            std::optional<TRope> SerializeToRope(IRcBufAllocator* allocator) const override;
+        };
         class IConnectAcceptor {
         public:
             virtual ~IConnectAcceptor() {}

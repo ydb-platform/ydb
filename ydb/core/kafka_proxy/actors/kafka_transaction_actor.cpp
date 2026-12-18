@@ -164,7 +164,7 @@ namespace NKafka {
         bool producerCreated = TryRequestProducerMetadataTablesCreation(ydbStatus, metadataDatabasePath, ResourceDatabasePath, ctx);
         bool consumerCreated = TryRequestConsumerMetadataTablesCreation(ydbStatus, metadataDatabasePath, ResourceDatabasePath, ctx);
         if (producerCreated || consumerCreated) {
-            SendFailResponse<TEndTxnResponseData>(EndTxnRequestPtr, EKafkaErrors::INVALID_TXN_STATE,
+            SendFailResponse<TEndTxnResponseData>(PendingEndTxnRequest, EKafkaErrors::INVALID_TXN_STATE,
                 "Kafka metadata tables are not initialized yet. Please retry.");
             Die(ctx);
             return;

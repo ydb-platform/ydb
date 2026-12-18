@@ -681,49 +681,6 @@ void TController::Handle(TEvPrivate::TEvExpireWorkerLag::TPtr&, const TActorCont
     ScheduleLagExpiry(ctx);
 }
 
-void TController::InvalidateLag(const TWorkerId& id) {
-    LagExpiryQueue.Remove(id);
-    if (auto* target = FindTarget(id)) {
-        target->InvalidateLag(id.WorkerId());
-    }
-}
-
-void TController::ScheduleLagExpiry(const TActorContext& ctx) {
-    if (LagExpiryScheduled) {
-        // Receipt times only advance, so refreshed and newly added deadlines
-        // cannot precede the wakeup already pending, even if the queue was emptied.
-        return;
-    }
-
-    const auto deadline = LagExpiryQueue.GetNextDeadline();
-    if (!deadline) {
-        return;
-    }
-
-    LagExpiryScheduled = true;
-    if (*deadline <= ctx.Monotonic()) {
-        // Yield the mailbox between batches when many workers expire together.
-        Send(SelfId(), new TEvPrivate::TEvExpireWorkerLag());
-    } else {
-        ctx.Schedule(*deadline, new TEvPrivate::TEvExpireWorkerLag());
-    }
-}
-
-void TController::Handle(TEvPrivate::TEvExpireWorkerLag::TPtr&, const TActorContext& ctx) {
-    LagExpiryScheduled = false;
-    const auto now = ctx.Monotonic();
-    for (ui32 i = 0; i < ProcessBatchLimit; ++i) {
-        const auto id = LagExpiryQueue.PopExpired(now);
-        if (!id) {
-            break;
-        }
-
-        InvalidateLag(*id);
-    }
-
-    ScheduleLagExpiry(ctx);
-}
-
 void TController::UpdateStats(const TWorkerId& id, const NKikimrReplication::TWorkerStats& stats) {
     auto* target = FindTarget(id);
     if (!target) {

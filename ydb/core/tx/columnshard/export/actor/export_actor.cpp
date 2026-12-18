@@ -154,7 +154,6 @@ void TActor::PassAway() {
     }
     KillExporter();
     AbortScanIfKnown("export actor destroyed");
-    Counters.OnActorDead();
     TBase::PassAway();
 }
 

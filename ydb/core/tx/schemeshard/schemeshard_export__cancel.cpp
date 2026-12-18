@@ -94,25 +94,6 @@ struct TSchemeShard::TExport::TTxCancel: public TSchemeShard::TXxport::TTxBase {
             }
         }
 
-        NIceDb::TNiceDb db(txc.DB);
-        if (auto uploader = std::exchange(exportInfo->ExportMetadataUploader, {})) {
-            Send(uploader, new TEvents::TEvPoisonPill());
-            Self->RunningExportSchemeUploaders.erase(uploader);
-        }
-        for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
-            auto& item = exportInfo->Items[itemIdx];
-            if (auto uploader = std::exchange(item.SchemeUploader, {})) {
-                Send(uploader, new TEvents::TEvPoisonPill());
-                Self->RunningExportSchemeUploaders.erase(uploader);
-                // A retained tx id belongs to an already completed backup whose
-                // marker was being published; there is no backup left to cancel.
-                Self->TxIdToExport.erase(item.WaitTxId);
-                item.WaitTxId = InvalidTxId;
-                item.State = TExportInfo::EState::Cancelled;
-                Self->PersistExportItemState(db, *exportInfo, itemIdx);
-            }
-        }
-
         if (exportInfo->State < TExportInfo::EState::Transferring) {
             exportInfo->State = TExportInfo::EState::Cancelled;
 

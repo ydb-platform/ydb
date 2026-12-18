@@ -133,7 +133,6 @@ bool DescribeBinding(const TString& logical, const TKikimrTableMetadata& root, T
     return true;
 }
 
-// A hit cannot request column statistics without the query, so such a plan is not stored.
 bool HasColumnStatistics(const TTypeAnnotationContext& types) {
     for (const auto& [_, stats] : types.ColumnStatisticsByTableName) {
         if (!stats) {
@@ -549,6 +548,8 @@ void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKi
     if (!Bindings || !ProgramFits || !InputFits || Result.Reused) {
         return;
     }
+    // Lookup runs before SQL translation, so it cannot tell which column statistics to request.
+    // Skip plans built with column statistics. Statistics collected after capture still go unnoticed.
     if (CompareStatistics && Types && HasColumnStatistics(*Types)) {
         return;
     }

@@ -12269,6 +12269,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // Bootstrap a new DDisk with the previous PB instance's chunk IDs and unique ID in StartingPoints.
     TDiskHandle BootstrapDDiskToPendingRestore(TTestContext& ctx, ui32 pdiskId, ui32 slotId,
             const std::vector<ui32>& preExistingChunkIds, ui64 persistentBufferUniqueId,
+            ui64 writeSequenceFloor = 0,
             NDDisk::TPersistentBufferFormat pbFormat = {256, 4, BlockSize * 128, 8, 5000, 512 * 1024}
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> router = {}
@@ -12354,6 +12355,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 pbChunkMap.AddChunkIdxs(chunkIdx);
             }
             pbChunkMap.SetUniqueId(persistentBufferUniqueId);
+            pbChunkMap.SetWriteSequenceFloor(writeSequenceFloor);
 
             TString pbChunkMapData;
             const bool serializeOk = pbChunkMap.SerializeToString(&pbChunkMapData);
@@ -12416,7 +12418,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 format.MaxChunkRestoreInflight = 2;
                 auto router = useRouter ? std::make_shared<TScriptedUringClient>(ctx) : nullptr;
                 const auto disk = BootstrapDDiskToPendingRestore(ctx, 108, 1,
-                    {100, 101, 102, 103}, 123, format, router);
+                    {100, 101, 102, 103}, 123, 0, format, router);
                 struct TRead {
                     std::unique_ptr<TEventHandle<NPDisk::TEvChunkReadRaw>> Raw;
                     NPDisk::TUringOperationBase* Op = nullptr;
@@ -12853,6 +12855,257 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("AllocatedChunks", false)->Val(),
             persistentBufferChunks.size());
         readRestored(disk2, creds2, 1, firstPayload);
+    }
+
+    // Stops a DDisk with its persistent buffer and starts a new instance that restores the buffer
+    // from chunkData. Reads of the chunks for which readLast returns true complete last.
+    TDiskHandle RestartPersistentBuffer(TTestContext& ctx, const TDiskHandle& disk, ui64 persistentBufferUniqueId,
+            ui64 writeSequenceFloor, const std::unordered_map<ui32, TString>& chunkData,
+            const std::function<bool(ui32)>& readLast)
+    {
+        const TActorId ddiskActorId =
+            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.ServiceId);
+        const TActorId persistentBufferActorId =
+            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+        SendToDDisk(ctx, disk.ServiceId, new TEvents::TEvPoison());
+        UNIT_ASSERT_VALUES_EQUAL(WaitFromDDisk<TEvents::TEvGone>(ctx)->Sender, ddiskActorId);
+        ui32 eventsProcessed = 0;
+        ctx.Runtime.Sim([&] {
+            return (ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {})
+                    || ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}))
+                && ++eventsProcessed <= 200;
+        });
+        UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {}));
+        UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}));
+
+        std::vector<ui32> persistentBufferChunks;
+        for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+            persistentBufferChunks.push_back(disk.FirstChunkId + i);
+        }
+        const TDiskHandle restarted = BootstrapDDiskToPendingRestore(ctx, disk.PDiskId, disk.SlotId,
+            persistentBufferChunks, persistentBufferUniqueId, writeSequenceFloor);
+        std::vector<std::unique_ptr<TEventHandle<NPDisk::TEvChunkReadRaw>>> reads;
+        for (ui32 i = 0; i < persistentBufferChunks.size(); ++i) {
+            reads.push_back(ctx.WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(restarted));
+        }
+        std::stable_partition(reads.begin(), reads.end(), [&](const auto& read) {
+            return !readLast(read->Get()->ChunkIdx);
+        });
+        for (const auto& read : reads) {
+            const auto it = chunkData.find(read->Get()->ChunkIdx);
+            const TString data = it != chunkData.end() ? it->second : TString(TTestContext::ChunkSize, '\0');
+            ctx.SendPDiskResponse(restarted, *read, new NPDisk::TEvChunkReadRawResult(TRope(data)));
+        }
+        return restarted;
+    }
+
+    // Drives persistent buffer writes against a disk image kept by the test: a write's parts reach
+    // the image only when the test persists them, and its completion can be turned into a failure.
+    struct TPersistentBufferImageWriter {
+        TTestContext& Ctx;
+        TDiskHandle Disk;
+        NDDisk::TQueryCredentials Creds;
+        std::unordered_map<ui32, TString> ChunkData;
+        ui32 FailWriteParts = 0;
+
+        TPersistentBufferImageWriter(TTestContext& ctx, ui32 pdiskId, ui64 tabletId)
+            : Ctx(ctx)
+        {
+            Ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), Ctx.Edge);
+            Ctx.Runtime.FilterFunction = [this](ui32 /*nodeId*/, std::unique_ptr<IEventHandle>& ev) -> bool {
+                using TPart = NDDisk::TDDiskActor::TEvPrivate::TEvWritePersistentBufferPart;
+                if (FailWriteParts && ev->GetTypeRewrite() == TPart::EventType) {
+                    auto* orig = reinterpret_cast<TEventHandle<TPart>*>(ev.get());
+                    if (!orig->Get()->IsErase) {
+                        --FailWriteParts;
+                        auto failed = std::make_unique<TPart>(orig->Get()->InflightCookie, orig->Get()->PartCookie,
+                            TReplyStatus::ERROR, "injected write failure");
+                        ev.reset(new IEventHandle(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
+                    }
+                }
+                return true;
+            };
+            Disk = Ctx.CreateDDisk(pdiskId, 1);
+            Creds = Connect(Ctx, Disk.PBServiceId, tabletId, 1);
+            ChunkData = Ctx.RegistrationImages.at(Disk.PBServiceId);
+        }
+
+        ~TPersistentBufferImageWriter() {
+            Ctx.Runtime.FilterFunction = {};
+        }
+
+        void Persist(const NPDisk::TEvChunkWriteRaw& raw, size_t bytes) {
+            const TString data = raw.Data.ConvertToString();
+            UNIT_ASSERT(bytes <= data.size());
+            auto& chunk = ChunkData.try_emplace(raw.ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+            UNIT_ASSERT(raw.Offset + bytes <= chunk.size());
+            memcpy(chunk.Detach() + raw.Offset, data.data(), bytes);
+        }
+
+        std::unique_ptr<TEventHandle<NPDisk::TEvChunkWriteRaw>> SendWrite(ui64 lsn, const TString& data) {
+            auto event = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                Creds, NDDisk::TBlockSelector{1, 0, BlockSize}, lsn, NDDisk::TWriteInstruction(0));
+            event->AddPayloadThenChecksum(TRope(data));
+            SendToDDisk(Ctx, Disk.PBServiceId, event.release());
+            auto raw = Ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(Disk);
+            UNIT_ASSERT_VALUES_EQUAL(raw->Get()->Data.size(), 2 * BlockSize);
+            return raw;
+        }
+
+        void CompleteWrite(const TEventHandle<NPDisk::TEvChunkWriteRaw>& raw, bool fail) {
+            FailWriteParts = fail ? 1 : 0;
+            Ctx.SendPDiskResponse(Disk, raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(Ctx);
+            UNIT_ASSERT_VALUES_EQUAL(FailWriteParts, 0u);
+            if (fail) {
+                UNIT_ASSERT(static_cast<TReplyStatus::E>(result->Get()->Record.GetStatus()) != TReplyStatus::OK);
+            } else {
+                AssertStatus(result, TReplyStatus::OK);
+            }
+        }
+
+        // A single-LSN batch erase never uses a fast erase: it zeroes the record's first data sector.
+        void ZeroingErase(ui64 lsn) {
+            auto erase = std::make_unique<NDDisk::TEvBatchErasePersistentBuffer>(Creds);
+            erase->AddErase(lsn, Creds.Generation);
+            SendToDDisk(Ctx, Disk.PBServiceId, erase.release());
+            auto raw = Ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(Disk);
+            Persist(*raw->Get(), raw->Get()->Data.size());
+            Ctx.SendPDiskResponse(Disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(Ctx), TReplyStatus::OK);
+        }
+    };
+
+    NDDisk::TPersistentBufferHeader WrittenHeader(const NPDisk::TEvChunkWriteRaw& raw) {
+        const TString data = raw.Data.ConvertToString();
+        UNIT_ASSERT(data.size() >= sizeof(NDDisk::TPersistentBufferHeader));
+        NDDisk::TPersistentBufferHeader header;
+        memcpy(&header, data.data(), sizeof(header));
+        return header;
+    }
+
+    // A failed attempt of a key leaves its header on disk, and an acknowledged retry of the key gets
+    // a new header elsewhere. Restore must follow the retry, whichever header it reads last:
+    //  - S1: only the header of the attempt reached the disk; the retry must survive;
+    //  - S2: the whole attempt reached the disk and the retry was then erased by a zeroing erase;
+    //    the key must stay erased.
+    void CheckRestoreAfterFailedAttempt(bool erasedRetryOverCompleteAttempt, bool attemptReadLast) {
+        TTestContext ctx;
+        constexpr ui64 Lsn = 1;
+        constexpr ui64 OtherLsn = 2;
+        const TString payload = MakeData('L', BlockSize);
+        TPersistentBufferImageWriter writer(ctx, 91, 91);
+
+        // A concurrent write keeps its sectors allocated while the first attempt of Lsn runs,
+        // so that attempt and its retry land in different chunks.
+        auto otherRaw = writer.SendWrite(OtherLsn, MakeData('O', BlockSize));
+        auto attemptRaw = writer.SendWrite(Lsn, payload);
+        const ui64 persistentBufferUniqueId =
+            WrittenHeader(*attemptRaw->Get()).PersistentBufferUniqueId;
+        UNIT_ASSERT(persistentBufferUniqueId);
+        writer.Persist(*attemptRaw->Get(), erasedRetryOverCompleteAttempt ? 2 * BlockSize : BlockSize);
+        writer.CompleteWrite(*attemptRaw, true);
+        // The concurrent write fails without reaching the disk and releases its sectors.
+        writer.CompleteWrite(*otherRaw, true);
+
+        auto retryRaw = writer.SendWrite(Lsn, payload);
+        writer.Persist(*retryRaw->Get(), retryRaw->Get()->Data.size());
+        writer.CompleteWrite(*retryRaw, false);
+        if (erasedRetryOverCompleteAttempt) {
+            writer.ZeroingErase(Lsn);
+        }
+
+        const ui32 attemptChunkIdx = attemptRaw->Get()->ChunkIdx;
+        const ui32 retryChunkIdx = retryRaw->Get()->ChunkIdx;
+        UNIT_ASSERT_VALUES_UNEQUAL_C(attemptChunkIdx, retryChunkIdx,
+            "the read order is controlled per chunk");
+
+        const TDiskHandle disk2 = RestartPersistentBuffer(ctx, writer.Disk, persistentBufferUniqueId, 0,
+            writer.ChunkData, [&](ui32 chunkIdx) {
+                return (chunkIdx == attemptChunkIdx) == attemptReadLast;
+            });
+
+        const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, 91, 1);
+        auto list = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
+            ctx, disk2.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds2));
+        AssertStatus(list, TReplyStatus::OK);
+        const NDDisk::TBlockSelector selector{1, 0, BlockSize};
+        if (erasedRetryOverCompleteAttempt) {
+            UNIT_ASSERT_VALUES_EQUAL_C(list->Get()->Record.RecordsSize(), 0, "the erased record must stay erased");
+            AssertStatus(SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(ctx, disk2.PBServiceId,
+                new NDDisk::TEvReadPersistentBuffer(creds2, selector, Lsn, 1, {true})), TReplyStatus::MISSING_RECORD);
+            return;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(list->Get()->Record.RecordsSize(), 1,
+            "the acknowledged record must survive restore");
+
+        SendToDDisk(ctx, disk2.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds2, selector, Lsn, 1, {true}));
+        auto readRaw = ctx.WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(disk2);
+        UNIT_ASSERT_VALUES_EQUAL(readRaw->Get()->ChunkIdx, retryChunkIdx);
+        const TString data = writer.ChunkData.at(readRaw->Get()->ChunkIdx).substr(readRaw->Get()->Offset, readRaw->Get()->Size);
+        ctx.SendPDiskResponse(disk2, *readRaw, new NPDisk::TEvChunkReadRawResult(TRope(data)));
+        auto read = WaitFromDDisk<NDDisk::TEvReadPersistentBufferResult>(ctx);
+        AssertStatus(read, TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(read->Get()->GetPayload(0).ConvertToString(), payload);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryOverTornAttemptReadLast) {
+        CheckRestoreAfterFailedAttempt(false, true);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryOverTornAttemptReadFirst) {
+        CheckRestoreAfterFailedAttempt(false, false);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryEraseOverCompleteAttemptReadLast) {
+        CheckRestoreAfterFailedAttempt(true, true);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryEraseOverCompleteAttemptReadFirst) {
+        CheckRestoreAfterFailedAttempt(true, false);
+    }
+
+    // New data headers continue the write sequence found at restore: past every data header on
+    // disk, including headers of failed writes, and past the floor kept in the chunk map.
+    void CheckWriteSequenceAfterRestore(bool raiseFloor) {
+        TTestContext ctx;
+        TPersistentBufferImageWriter writer(ctx, 92, 92);
+
+        auto acknowledgedRaw = writer.SendWrite(1, MakeData('A', BlockSize));
+        writer.Persist(*acknowledgedRaw->Get(), acknowledgedRaw->Get()->Data.size());
+        writer.CompleteWrite(*acknowledgedRaw, false);
+        auto tornRaw = writer.SendWrite(2, MakeData('T', BlockSize));
+        writer.Persist(*tornRaw->Get(), BlockSize);
+        writer.CompleteWrite(*tornRaw, true);
+
+        const ui64 acknowledgedSequence = WrittenHeader(*acknowledgedRaw->Get()).RecordLsn;
+        const ui64 tornSequence = WrittenHeader(*tornRaw->Get()).RecordLsn;
+        UNIT_ASSERT_C(acknowledgedSequence > 0, "data headers carry a write sequence");
+        UNIT_ASSERT_VALUES_EQUAL(tornSequence, acknowledgedSequence + 1);
+
+        const ui64 floor = raiseFloor ? tornSequence + 100 : 0;
+        const TDiskHandle disk2 = RestartPersistentBuffer(ctx, writer.Disk,
+            WrittenHeader(*tornRaw->Get()).PersistentBufferUniqueId, floor,
+            writer.ChunkData, [](ui32) { return false; });
+
+        const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, 92, 1);
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds2, NDDisk::TBlockSelector{1, 0, BlockSize}, 3, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(TRope(MakeData('N', BlockSize)));
+        SendToDDisk(ctx, disk2.PBServiceId, write.release());
+        auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk2);
+        UNIT_ASSERT_VALUES_EQUAL(WrittenHeader(*raw->Get()).RecordLsn,
+            Max(tornSequence, floor) + 1);
+        ctx.SendPDiskResponse(disk2, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(PersistentBufferWriteSequenceContinuesAfterRestore) {
+        CheckWriteSequenceAfterRestore(false);
+    }
+
+    Y_UNIT_TEST(PersistentBufferWriteSequenceRespectsChunkMapFloor) {
+        CheckWriteSequenceAfterRestore(true);
     }
 
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {
@@ -16105,6 +16358,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(log->Get()->CommitRecord.DeleteChunks[0], extraChunk);
         UNIT_ASSERT_C(log->Get()->CommitRecord.CommitChunks.empty(),
             "the deallocated chunk must not appear in CommitChunks");
+        // A released chunk is not read at restore, so the chunk map keeps the write sequence its
+        // data headers may have reached: one for each of the 12 data headers written above.
+        {
+            NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord chunkMap;
+            UNIT_ASSERT(chunkMap.ParseFromArray(log->Get()->Data.data(), log->Get()->Data.size()));
+            UNIT_ASSERT_VALUES_EQUAL(chunkMap.GetWriteSequenceFloor(), 12u);
+        }
         auto logReply = std::make_unique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, "", 0);
         logReply->Results.emplace_back(log->Get()->Lsn, log->Get()->Cookie);
         ctx.SendPDiskResponse(disk, *log, logReply.release());

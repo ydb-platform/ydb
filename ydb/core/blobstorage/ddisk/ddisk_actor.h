@@ -9,6 +9,7 @@
 #include "integrity_manager.h"
 #include "persistent_buffer.h"
 #include "persistent_buffer_header.h"
+#include "persistent_buffer_restore.h"
 #include "persistent_buffer_barriers_manager.h"
 #include "persistent_buffer_space_allocator.h"
 #include "span_utils.h"
@@ -331,9 +332,12 @@ namespace NKikimr::NDDisk {
 
             struct TEvDeallocatePersistentBufferChunk : TEventLocal<TEvDeallocatePersistentBufferChunk, EvDeallocatePersistentBufferChunk> {
                 ui32 ChunkIdx;
+                // Every data header in the released chunk has a lower or equal write sequence.
+                ui64 WriteSequence;
 
-                TEvDeallocatePersistentBufferChunk(ui32 chunkIdx)
+                TEvDeallocatePersistentBufferChunk(ui32 chunkIdx, ui64 writeSequence)
                     : ChunkIdx(chunkIdx)
+                    , WriteSequence(writeSequence)
                 {}
             };
 
@@ -487,7 +491,8 @@ namespace NKikimr::NDDisk {
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
             TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequenceFloor,
+            TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
 #endif
@@ -1471,6 +1476,10 @@ namespace NKikimr::NDDisk {
         ui32 PersistentBufferRestoreChunksInflight = 0;
         std::vector<ui32> PersistentBufferChunks;
         ui64 PersistentBufferUniqueId = 0;
+        // DDisk: the write sequence floor persisted in the chunk map.
+        // PersistentBuffer: the write sequence of the last data header issued or found at restore.
+        ui64 PersistentBufferWriteSequenceFloor = 0;
+        ui64 PersistentBufferWriteSequence = 0;
 
         TPersistentBufferSpaceAllocator PersistentBufferSpaceAllocator;
         TPersistentBufferBarriersManager PersistentBufferBarriersManager;
@@ -1515,6 +1524,8 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferReady = false;
 
         absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferDataSectorChecksums;
+        // Records parsed during restore, in scan order, before data validation.
+        std::vector<TPersistentBufferRestoreCandidate> PersistentBufferRestoreRecords;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 

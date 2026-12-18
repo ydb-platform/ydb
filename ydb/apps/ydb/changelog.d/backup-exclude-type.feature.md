@@ -1,0 +1,1 @@
+Added the repeatable `--exclude-type` option to `ydb export s3`, `ydb export nfs`, and `ydb import s3 --item`. When the server disables a type, including it in a mixed request can fail the entire operation. Use options such as `--exclude-type coordination-node` to omit those objects explicitly.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "backup_type_filter.h"
 #include "ydb_command.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/import/import.h>
@@ -45,6 +46,7 @@ protected:
 
     TVector<TItem> Items;
     TVector<TRegExMatch> ExclusionPatterns;
+    TBackupTypeFilter TypeFilter;
     TVector<TString> IncludePaths;
     TString Description;
     ui32 NumberOfRetries = 10;

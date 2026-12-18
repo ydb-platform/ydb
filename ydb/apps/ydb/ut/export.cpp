@@ -555,6 +555,35 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(ExcludeTypesFromDirectory, TExportFixture) {
+        for (const bool nfs : {false, true}) {
+            Service<TSchemeImpl>().ExpectListDirectory(GetDatabase())
+                .ExpectChild(GetDatabase(), "orders", Ydb::Scheme::Entry::TABLE)
+                .ExpectChild(GetDatabase(), "changes", Ydb::Scheme::Entry::TOPIC)
+                .ExpectChild(GetDatabase(), "nested", Ydb::Scheme::Entry::DIRECTORY)
+                .ExpectListDirectory(GetDatabase() + "/nested")
+                .ExpectChild(GetDatabase() + "/nested", "report", Ydb::Scheme::Entry::VIEW)
+                .ExpectChild(GetDatabase() + "/nested", "locks", Ydb::Scheme::Entry::COORDINATION_NODE);
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                .ExpectItem(GetDatabase() + "/orders", nfs ? "" : "dst/orders");
+            RunCli(ExportArgs({"--exclude-type", "topic", "--exclude-type", "view",
+                "--exclude-type", "coordination-node"}, GetDatabase(), nfs));
+        }
+    }
+
+    Y_UNIT_TEST_F(ExcludeTableTypeDoesNotStartEmptyExport, TExportFixture) {
+        Service<TSchemeImpl>().ExpectListDirectory(GetDatabase())
+            .ExpectChild(GetDatabase(), "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(GetDatabase(), "history", Ydb::Scheme::Entry::COLUMN_TABLE);
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        TString error;
+        RunCli(ExportArgs({"--exclude-type", "table"}), {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "No items to export after applying exclude filters");
+    }
+
     Y_UNIT_TEST_F(RejectEmptyExcludePattern, TExportFixture) {
         const TList<TString> cases[] = {{"--exclude", ""}, {"--exclude="}};
         for (bool nfs : {false, true}) {

@@ -11223,7 +11223,7 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
 
     class TKesusImportEnv {
     public:
-        explicit TKesusImportEnv(bool enableImport = true)
+        TKesusImportEnv()
             : Port(Ports.GetPort())
             , S3({}, TS3Mock::TSettings(Port))
             , Env(Runtime, TTestEnvOptions().EnablePermissionsExport(true).EnableChecksumsExport(true))
@@ -11232,10 +11232,6 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
             Runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
             Runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
             Runtime.GetAppData().FeatureFlags.SetEnableExportFiltering(true);
-            TControlBoard::SetValue(1, Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
-            if (enableImport) {
-                TControlBoard::SetValue(1, Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport);
-            }
         }
 
         ui64 CreateNode(const TString& name = "Original") {
@@ -11606,11 +11602,13 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
         }
     }
 
-    Y_UNIT_TEST_FLAGS(KesusImportDisabledByDefault, Fs, Encrypted) {
-        TKesusImportEnv t(false);
+    Y_UNIT_TEST_FLAGS(KesusImportDisabled, Fs, Encrypted) {
+        TKesusImportEnv t;
         t.CreateNode();
         t.Export(Fs, Encrypted);
-        UNIT_ASSERT_VALUES_EQUAL(t.Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get(), 0);
+        auto& control = t.Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport;
+        UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, control);
         const ui64 id = t.StartImport(t.MakeImport(Fs, Encrypted));
         t.Finish(id, Ydb::StatusIds::CANCELLED, "unsupported scheme object type");
         t.AssertNotCreated();

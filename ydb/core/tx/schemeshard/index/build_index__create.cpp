@@ -98,6 +98,29 @@ public:
         }
 
         const auto tablePath = TPath::Resolve(settings.source_path(), Self);
+        ui64 expectedSchemaVersion = 0;
+        const bool storedGenerated = AnyOf(settings.column_build_operation().column(), [](const auto& column) {
+            const auto& expression = column.default_from_expression();
+            return column.has_default_from_expression() && expression.GetStored() && !expression.GetWritable();
+        });
+        if (storedGenerated) {
+            NKikimrSchemeOp::TModifyScheme alter;
+            if (!settings.GetAlterMainTablePayload().UnpackTo(&alter) || alter.ApplyIfSize() != 1) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Missing generated-column table schema guard (ApplyIf)");
+            }
+            const auto& guard = alter.GetApplyIf(0);
+            if (!guard.HasPathOwnerId() || !guard.HasPathId() || !guard.GetPathVersion()
+                || !guard.GetCheckEntityVersion() || !tablePath.IsResolved()
+                || TPathId(guard.GetPathOwnerId(), guard.GetPathId()) != tablePath.Base()->PathId)
+            {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Generated-column table identity changed (ApplyIf)");
+            }
+            TString guardError;
+            if (!Self->CheckApplyIf(alter, guardError)) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, guardError);
+            }
+            expectedSchemaVersion = guard.GetPathVersion();
+        }
         {
             const auto checks = tablePath.Check();
             checks
@@ -305,6 +328,7 @@ public:
             const auto& columns = settings.column_build_operation().column();
             const bool generated = AnyOf(columns, [](const auto& column) { return column.has_default_from_expression(); });
             if (generated) {
+                buildInfo->ExpectedTableSchemaVersion = expectedSchemaVersion;
                 const auto validation = ValidateGeneratedColumnBuild(settings.column_build_operation(), buildInfo->TablePathId);
                 if (validation.IsFail()) {
                     if (validation.GetStatus() == Ydb::StatusIds::BAD_REQUEST) {

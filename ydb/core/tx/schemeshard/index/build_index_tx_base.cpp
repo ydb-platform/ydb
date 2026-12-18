@@ -343,7 +343,7 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
 
 void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuildSettings& settings, const TIndexBuildInfo& info) {
     TPath table = TPath::Init(info.TablePathId, Self);
-    settings.set_source_path(table.PathString());
+    settings.set_source_path(!table.IsResolved() && info.ExpectedTableSchemaVersion ? info.TargetName : table.PathString());
 
     if (info.IsBuildIndex()) {
         Ydb::Table::TableIndex& index = *settings.mutable_index();

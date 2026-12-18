@@ -634,9 +634,14 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 0);
         f.SendByUid(uid);
-        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
-        f.Send();
-        UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
+        if (LegacyFallback) {
+            // The uncacheable fallback result keeps the query under the UID of the rejected graph.
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+            f.Send();
+            UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
+        }
     }
 
     Y_UNIT_TEST(FailedRecompileFromTextEvictsRejectedGraph) {
@@ -987,12 +992,16 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             const auto execution = f.Receive(false);
             const auto prepared = f.Receive(false);
             UNIT_ASSERT_VALUES_EQUAL(execution->AllowCache, cacheable);
-            UNIT_ASSERT_VALUES_EQUAL(execution->Uid == prepared->Uid, !CompileCacheV2 || cacheable);
+            // V2 publishes the shared result for the queued PREPARE: the plan, or only the query of an
+            // uncacheable plan.
+            UNIT_ASSERT_VALUES_EQUAL(execution->Uid, prepared->Uid);
             f.SendByUid(prepared->Uid);
-            if (CompileCacheV2) {
+            if (!CompileCacheV2) {
+                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+            } else if (cacheable) {
                 UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
             } else {
-                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+                UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, prepared->Uid);
             }
         }
     }
@@ -1020,9 +1029,31 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto second = uncacheableRecompile(cached);
         f.SendByUid(old->Uid);
         if (CompileCacheV2) {
-            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+            // The rejected plan leaves its query under the UID: EXECUTE compiles it again, and a
+            // cacheable result takes the UID back as a plan.
+            f.Hold();
+            f.ReleaseUncacheable();
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, old->Uid);
+            f.SendByUid(old->Uid);
+            const auto replanned = f.Receive(false);
+            UNIT_ASSERT_VALUES_EQUAL(replanned->Uid, old->Uid);
+            f.SendByUid(old->Uid);
+            UNIT_ASSERT_EQUAL(f.Receive(true), replanned);
         } else {
             UNIT_ASSERT_EQUAL(f.Receive(true), second);
+        }
+
+        // An EXECUTE kept in cache hands its UID to the client. V2 keeps the query of an uncacheable
+        // plan under it; V1 stores nothing.
+        f.Send("root@builtin", nullptr, "SELECT 43;");
+        f.Hold();
+        f.ReleaseUncacheable();
+        const TString executed = f.Receive(false)->Uid;
+        f.SendByUid(executed);
+        if (CompileCacheV2) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, executed);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
         }
     }
 
@@ -1038,24 +1069,27 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT(!f.Receive(false)->AllowCache);
             f.SendByUid(plan->Uid);
             if (schemaRejected) {
-                UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+                // Only the rejected plan goes: the UID keeps its query, which compiles again.
+                UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, plan->Uid);
             } else {
                 UNIT_ASSERT_EQUAL(f.Receive(true), plan);
             }
         }
 
-        // A PREPARE recompile that discards the rejected plan does not answer with that erased UID: it
-        // compiles the text again and returns a live one (ydb-platform/ydb#63057).
+        // A PREPARE recompile that rejects the plan answers with the same UID, live even when the
+        // result stays uncacheable on every compilation (ydb-platform/ydb#63057).
         f.Send();
-        const auto replacement = f.Receive(false);
+        const auto replacement = f.Receive(true);
+        UNIT_ASSERT_VALUES_EQUAL(replacement->Uid, plan->Uid);
         f.SendRecompile(replacement->Uid, "root@builtin", replacement, /*prepare=*/true, std::make_shared<TGUCSettings>(),
             false, NTest::SomeTempTables());
         f.Hold();
         f.ReleaseUncacheable();
-        const auto prepared = f.Receive(false);
-        UNIT_ASSERT_VALUES_UNEQUAL(prepared->Uid, replacement->Uid);
-        f.SendByUid(prepared->Uid);
-        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, replacement->Uid);
+        f.SendByUid(replacement->Uid);
+        f.Hold();
+        f.ReleaseUncacheable();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, replacement->Uid);
     }
 
     Y_UNIT_TEST(UncacheablePrepareKeepsSourceSnapshotUid) {
@@ -1074,14 +1108,18 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(response->Uid, uid);
         UNIT_ASSERT_EQUAL(f.Receive(false), response);
 
-        // The same handle survives until RBO reports that its input failed schema validation.
+        // RBO rejects the graph and the result is uncacheable: the UID keeps only the query, which
+        // then compiles from text.
         f.RejectInput = true;
         f.SendByUid(uid);
         f.Hold();
         f.ReleaseUncacheable();
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        bool fromText = false;
+        f.RboHook = [&](const TOptimizerInput& input, TOptimizerCacheOutput&) { fromText = !input.PreCboGraph; };
         f.SendByUid(uid);
-        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT(fromText);
     }
 
     Y_UNIT_TEST(OnlyPublishedSnapshotCanBeInvalidated) {
@@ -1271,6 +1309,21 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
+
+        // An uncacheable PREPARE keeps its query under the UID it returns: EXECUTE compiles it again
+        // until a result is cacheable.
+        f.Send("root@builtin", nullptr, "SELECT 43;", true);
+        f.Hold();
+        f.ReleaseUncacheable();
+        const TString query = f.Receive(false)->Uid;
+        f.SendByUid(query);
+        f.Hold();
+        f.ReleaseUncacheable();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, query);
+        f.SendByUid(query);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, query);
+        f.SendByUid(query);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, query);
     }
 
     Y_UNIT_TEST(AbandonedQueuedPreparePreservesCachedUid) {

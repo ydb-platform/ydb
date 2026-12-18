@@ -598,6 +598,18 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(!cache.EraseIfCurrent("a", graphToken));
         UNIT_ASSERT(cache.EraseIfCurrent("a", recompiled));
         UNIT_ASSERT(!cache.LookupByUid("a", false));
+
+        // An uncacheable result keeps only its query: a source record without a graph, which takes no
+        // graph budget and leads both lookups to a compilation from text.
+        const auto bytes = cache.Bytes();
+        cache.Publish(MakeResult("d", "SELECT 3", 50), {.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert,
+            .QueryOnly = true});
+        const auto queryOnly = cache.LookupByUid("d", false);
+        UNIT_ASSERT(queryOnly.GetPreCboEntry() && !queryOnly.GetPreCboEntry()->PreCboGraph);
+        UNIT_ASSERT(!queryOnly.GetPlan());
+        UNIT_ASSERT(cache.LookupByQuery(MakeQueryId("SELECT 3"), false).MatchesSource(queryOnly.GetPreCboEntry()->Info));
+        UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "d").GetAccessCount(), 1);
     }
 
     // Lookup serves sessions (plans only) and the compile service, and counts the accesses.

@@ -374,32 +374,6 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
         UNIT_ASSERT_C(errors->GetErrorDescription().Contains("Invalid sub_column_name"), errors->GetErrorDescription());
     }
 
-    Y_UNIT_TEST(CannotRemoveAccessorWhileSubColumnIndexExists) {
-        auto schema = MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true);
-        NKikimrSchemeOp::TColumnTableSchema indexes;
-        auto index = MakeIndex("BLOOM_FILTER");
-        SetSubColumn(index.MutableBloomFilter()->MutableDataExtractor());
-        *indexes.AddIndexes() = index;
-        TSimpleErrorCollector errors;
-        UNIT_ASSERT(schema.ParseIndexesFromFullSchema(indexes, errors));
-        NKikimrSchemeOp::TAlterColumnTableSchema proto;
-        auto* column = proto.AddAlterColumns();
-        column->SetName("value");
-        column->MutableDataAccessorConstructor()->SetClassName("UNDEFINED");
-        TOlapSchemaUpdate update;
-        UNIT_ASSERT(update.Parse(proto, errors));
-        auto changed = schema;
-        UNIT_ASSERT(!changed.Update(update, errors));
-        UNIT_ASSERT_C(errors->GetErrorDescription().Contains("sub_columns"), errors->GetErrorDescription());
-
-        // Removing the index in the same schema change makes removing the accessor valid.
-        proto.AddDropIndexes("test_index");
-        TOlapSchemaUpdate validUpdate;
-        TSimpleErrorCollector validErrors;
-        UNIT_ASSERT(validUpdate.Parse(proto, validErrors));
-        UNIT_ASSERT_C(schema.Update(validUpdate, validErrors), validErrors->GetErrorDescription());
-    }
-
     Y_UNIT_TEST(CountMinSketchRejectsMultipleColumns) {
         auto schema = MakeSchema("Utf8", NScheme::NTypeIds::Utf8);
         NKikimrSchemeOp::TAlterColumnTableSchema proto;

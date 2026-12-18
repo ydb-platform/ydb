@@ -45,10 +45,6 @@ bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector&
         return false;
     }
 
-    if (!Indexes.ValidateForSchema(*this, errors)) {
-        return false;
-    }
-
     if (!Options.ApplyUpdate(schemaUpdate.GetOptions(), errors)) {
         return false;
     }

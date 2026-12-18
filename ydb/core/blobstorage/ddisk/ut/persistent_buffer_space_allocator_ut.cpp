@@ -36,27 +36,23 @@ Y_UNIT_TEST_SUITE(TPersistentBufferSpaceAllocatorLockDeallocateTest) {
         ui32 locked = alloc.LockedChunkIdx;
         alloc.LockNextChunk();
         UNIT_ASSERT_VALUES_EQUAL(locked, alloc.LockedChunkIdx);
+
+        alloc.UnlockChunk();
+        alloc.LockNextChunk();
+        UNIT_ASSERT_VALUES_EQUAL(alloc.LockedChunkIdx, 1u);
     }
 
     Y_UNIT_TEST(LockNextChunkRoundRobinsThroughOwnedChunks) {
         auto alloc = MakeAllocator();
-        alloc.AddNewChunk(0);
-        alloc.AddNewChunk(1);
-        alloc.AddNewChunk(2);
+        alloc.AddNewChunk(41);
+        alloc.AddNewChunk(7);
+        alloc.AddNewChunk(92);
 
-        std::vector<ui32> lockedOrder;
-        for (ui32 i = 0; i < 3; ++i) {
+        for (ui32 expected : {41u, 7u, 92u, 41u, 7u, 92u}) {
             alloc.LockNextChunk();
-            lockedOrder.push_back(alloc.LockedChunkIdx);
+            UNIT_ASSERT_VALUES_EQUAL(alloc.LockedChunkIdx, expected);
             alloc.UnlockChunk();
         }
-        // The three chunks should each be visited exactly once as we round-robin.
-        std::vector<ui32> sorted = lockedOrder;
-        std::sort(sorted.begin(), sorted.end());
-        UNIT_ASSERT_VALUES_EQUAL(sorted.size(), 3u);
-        UNIT_ASSERT_VALUES_EQUAL(sorted[0], 0u);
-        UNIT_ASSERT_VALUES_EQUAL(sorted[1], 1u);
-        UNIT_ASSERT_VALUES_EQUAL(sorted[2], 2u);
     }
 
     Y_UNIT_TEST(UnlockChunkResetsLock) {

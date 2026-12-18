@@ -5242,8 +5242,9 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         AssertTableReads(result, "/Root/SecondaryKeys/Index/indexImplTable", 2);
         AssertTableReads(result, "/Root/SecondaryKeys", 1);
     }
-    Y_UNIT_TEST(IndexTopSortPushDown) {
-        TKikimrRunner kikimr;
+
+    Y_UNIT_TEST_TWIN(IndexTopSortPushDown, NewRbo) {
+        TKikimrRunner kikimr(IndexReadSettings(NewRbo));
 
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -5253,17 +5254,17 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
 
         auto result = session.ExecuteDataQuery(Q1_(R"(
-            REPLACE INTO `/Root/SecondaryWithDataColumns` (Key, Index2, Value) VALUES
-                ("0",    "0",    "Value2"),
-                ("1",    "0",    "Value1"),
-                ("2",    "1",    "Value0"),
-                ("3",    "1",    "Value0"),
-                ("4",    "1",    "Value0");
+            REPLACE INTO `/Root/SecondaryWithDataColumns` (Key, Index2, Value, ExtPayload) VALUES
+                ("0",    "0",    "Value2", NULL),
+                ("1",    "0",    "Value1", NULL),
+                ("2",    "1",    "Value0", NULL),
+                ("3",    "1",    "Value0", NULL),
+                ("4",    "1",    "Value0", "payload");
         )"), TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
         {
-            // Use top without sort if ORDER BY is index key columns
+            // The index key supplies the full order.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT Index2, Key, Value, ExtPayload FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Index2, Key
@@ -5282,7 +5283,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             ])", FormatResultSetYson(result.GetResultSet(0)));
         }
         {
-            // Use top without sort if ORDER BY is prefix of index key columns
+            // A prefix of the index key also supplies the order.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT Index2, Key, Value, ExtPayload FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Index2
@@ -5297,7 +5298,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             });
         }
         {
-            // Use push down for top sort if ORDER BY exist column from idex data columns
+            // Value cannot break ties after the full unique key.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT Index2, Key, Value, ExtPayload FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Index2, Key, Value
@@ -5312,7 +5313,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             });
         }
         {
-            // Use push down for top sort if ORDER BY exist column from idex data columns
+            // Ranking by Value within Index2 still requires scanning the index.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT * FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Index2, Value
@@ -5327,7 +5328,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             });
         }
         {
-            // Use push down for top sort if all columns in ORDER BY are in data columns
+            // Sorting by a covered column alone can also bound the lookup.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT * FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Value
@@ -5342,7 +5343,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             });
         }
         {
-            // Use push down for top sort if columns in ORDER BY in wrong order
+            // The index supplies all sort columns in a different order.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT * FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Key, Index2, Value
@@ -5357,7 +5358,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             });
         }
         {
-            // Don't use push down for top sort if columns in ORDER BY in wrong order
+            // Value is stored in the index but does not follow Index2 in the key order.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT * FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Index2, Value, Key
@@ -5372,7 +5373,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             });
         }
         {
-            // Don't use push down if ORDER BY exists column not from index
+            // ExtPayload is available only after lookup.
             result = session.ExecuteDataQuery(Q1_(R"(
                 SELECT * FROM `/Root/SecondaryWithDataColumns` VIEW Index
                 ORDER BY Index2, Key, Value, ExtPayload
@@ -5385,6 +5386,30 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             AssertTableStats(result, "/Root/SecondaryWithDataColumns/Index/indexImplTable", {
                 .ExpectedReads = 5
             });
+        }
+        {
+            // The chosen range starts with Key 0, but Key 1 ranks first by the covered column.
+            result = session.ExecuteDataQuery(Q1_(R"(
+                SELECT Key, ExtPayload, Value AS sort_value FROM `/Root/SecondaryWithDataColumns` VIEW Index
+                WHERE Index2 = "0"
+                ORDER BY sort_value
+                LIMIT 1;
+            )"), TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[["1"];#;["Value1"]]])", FormatResultSetYson(result.GetResultSet(0)));
+            AssertTableReads(result, "/Root/SecondaryWithDataColumns/Index/indexImplTable", 2);
+            AssertTableReads(result, "/Root/SecondaryWithDataColumns", 1);
+        }
+        {
+            // Pushing the top below a filter on the base table would discard the only matching row.
+            result = session.ExecuteDataQuery(Q1_(R"(
+                SELECT Key FROM `/Root/SecondaryWithDataColumns` VIEW Index
+                WHERE Index2 = "1" AND ExtPayload = "payload"
+                ORDER BY Value, Key
+                LIMIT 1;
+            )"), TTxControl::BeginTx().CommitTx(), execSettings).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[["4"]]])", FormatResultSetYson(result.GetResultSet(0)));
         }
     }
     Y_UNIT_TEST_TWIN(UpdateOnReadColumns, UseStreamIndex) {

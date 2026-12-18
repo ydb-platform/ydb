@@ -50,6 +50,11 @@ double EstimateAccessPathCost(const TReadCandidate& candidate, double mainRows);
 bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, const std::shared_ptr<TTreeNode>& predicate,
                             double mainRows, TRBOContext& rboCtx, TPlanProps& props);
 
+// The share of the main table's rows each predicate selects, estimated as the candidate costs are.
+// Nothing for a null predicate or without statistics.
+TVector<TMaybe<double>> EstimatePredicateSelectivities(const TVector<std::shared_ptr<TTreeNode>>& predicates, TOpRead& read,
+                                                       double mainRows, TRBOContext& rboCtx, TPlanProps& props);
+
 // The candidates from best to worst, by cost or by score. The main table wins ties.
 TVector<size_t> OrderCandidates(const TVector<TReadCandidate>& candidates, bool costBased);
 

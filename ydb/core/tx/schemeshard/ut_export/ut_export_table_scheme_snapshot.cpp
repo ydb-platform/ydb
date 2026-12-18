@@ -40,6 +40,7 @@ enum class ETableKind {
 enum class EWideTableFeature {
     Sequence,
     SplitIndexes,
+    FullCoverage,
 };
 
 struct TExportEnv {
@@ -168,9 +169,12 @@ struct TExportEnv {
             indexed.AddSequenceDescription()->SetName("seq");
         }
 
-        for (ui32 i = 0; i < 180; ++i) {
+        const bool fullCoverage = feature == EWideTableFeature::FullCoverage;
+        const ui32 columnCount = fullCoverage ? 199 : 180;
+        for (ui32 i = 0; i < columnCount; ++i) {
             auto& column = *table.AddColumns();
-            column.SetName(TStringBuilder() << "column" << i << '_' << TString(230, 'x'));
+            const TString prefix = TStringBuilder() << "column" << i << '_';
+            column.SetName(prefix + TString(fullCoverage ? 255 - prefix.size() : 230, 'x'));
             column.SetType("Utf8");
         }
 
@@ -178,9 +182,13 @@ struct TExportEnv {
             auto& index = *indexed.AddIndexDescription();
             index.SetName(TStringBuilder() << "index" << i);
             index.AddKeyColumnNames(table.GetColumns(i + 1).GetName());
-            for (ui32 j = indexCount + 1; j < table.ColumnsSize(); ++j) {
-                index.AddDataColumnNames(table.GetColumns(j).GetName());
+            const ui32 firstDataColumn = fullCoverage ? 1 : indexCount + 1;
+            for (ui32 j = firstDataColumn; j < table.ColumnsSize(); ++j) {
+                if (j != i + 1) {
+                    index.AddDataColumnNames(table.GetColumns(j).GetName());
+                }
             }
+
             if (feature == EWideTableFeature::SplitIndexes) {
                 auto& impl = *index.AddIndexImplTableDescriptions();
                 impl.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetText("M");
@@ -1383,10 +1391,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
     }
 
-    Y_UNIT_TEST_TWIN(ExportFitsCompactSnapshotRedoBudget, IsFs) {
+    Y_UNIT_TEST_QUAD(ExportFitsCompactSnapshotRedoBudget, IsFs, SplitIndexes) {
         TExportEnv test(IsFs);
-        test.CreateWideIndexedTable("Table", 8, EWideTableFeature::Sequence);
-        test.CreateWideIndexedTable("Other", 8, EWideTableFeature::Sequence);
+        const auto feature = SplitIndexes ? EWideTableFeature::SplitIndexes : EWideTableFeature::Sequence;
+        test.CreateWideIndexedTable("Table", 8, feature);
+        test.CreateWideIndexedTable("Other", 8, feature);
 
         TDelayedCopy copy(test);
         const ui64 exportId = test.Export("", {"Other"});
@@ -1527,13 +1536,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
 
     Y_UNIT_TEST_TWIN(ExportRejectsSingleBackupOverRedoBudget, IsFs) {
         TExportEnv test(IsFs);
-        test.CreateWideIndexedTable("Table", 16, EWideTableFeature::SplitIndexes);
+        test.CreateWideIndexedTable("Table", 20, EWideTableFeature::FullCoverage);
 
         TDelayedCopy copy(test);
         const ui64 exportId = test.Export();
         copy.WaitForProposal();
 
-        // Descriptions of split implementation tables still exceed the effective 1 MiB limit.
+        // Even compact descriptions of these covering indexes exceed the effective 1 MiB limit.
         TControlWrapper maxCommitRedoMB;
         TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
         const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
@@ -1552,7 +1561,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
         const ui64 retryId = test.Export();
         test.WaitForExport(retryId);
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 16);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 20);
 
         test.Forget(retryId);
     }
@@ -2348,11 +2357,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             const auto& impl = index.GetIndexImplTableDescriptions(0);
             const bool split = index.GetName() == "split";
             UNIT_ASSERT_VALUES_EQUAL(impl.SplitBoundarySize(), split ? 1 : 0);
-            UNIT_ASSERT_VALUES_EQUAL(impl.ColumnsSize(), split ? 3 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(impl.ColumnsSize(), split ? 2 : 0);
+            if (split) {
+                THashSet<TString> columnNames;
+                for (const auto& column : impl.GetColumns()) {
+                    columnNames.insert(column.GetName());
+                }
+                UNIT_ASSERT(columnNames.contains("value"));
+                UNIT_ASSERT(columnNames.contains("key"));
+            }
+
             if (IncludeIndexData) {
                 const TString path = test.TableCopyPath(exportId) + "/" + index.GetName() + "/indexImplTable";
                 const auto implSnapshot = ReadTableSchemeSnapshot(test, DescribePrivatePath(test.Runtime, path).GetPathId());
                 UNIT_ASSERT_VALUES_EQUAL(implSnapshot.GetTable().ColumnsSize(), 3);
+                UNIT_ASSERT(AnyOf(implSnapshot.GetTable().GetColumns(), [](const auto& column) {
+                    return column.GetName() == "payload";
+                }));
             }
         }
 
@@ -2370,6 +2391,35 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             UNIT_ASSERT_VALUES_EQUAL(index.data_columns(0), "payload");
             UNIT_ASSERT_VALUES_EQUAL(index.global_index().settings().partition_at_keys().split_points_size(), index.name() == "split" ? 1 : 0);
         }
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(SequenceValueSurvivesSourceDrop, IsFs) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        TestCreateIndexedTable(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Int64" DefaultFromSequence: "seq" }
+                KeyColumnNames: ["key"]
+            }
+            SequenceDescription { Name: "seq" StartValue: 13 Increment: 5 Cache: 1 }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(test.Runtime, "/MyRoot/Table/seq"), 13);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(test.Runtime, "/MyRoot/Table/seq"), 18);
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy();
+
+        TestDropTable(test.Runtime, ++test.TxId, "/MyRoot", "Table");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        copy.RebootAndResume();
+        test.WaitForExport(exportId);
+
+        test.ImportWithSchemeShardReboot();
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(test.Runtime, "/MyRoot/Restored/seq"), 23);
+
         test.Forget(exportId);
     }
 

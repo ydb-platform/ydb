@@ -12,6 +12,7 @@
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <util/generic/hash_set.h>
 #include <util/stream/format.h>
 #include <util/string/cast.h>
 
@@ -1928,10 +1929,17 @@ void FilterExportIndexes(const TSchemeShard* ss, const TPathId& tablePathId, NKi
 static void CompactIndexImplTableDescriptions(NKikimrSchemeOp::TTableDescription& table) {
     for (auto& index : *table.MutableTableIndexes()) {
         for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
-            // Nested descriptions need columns only for converting split boundary types.
+            // Nested descriptions need only the key columns for converting split boundaries.
             if (!implTable.SplitBoundarySize()) {
                 implTable.ClearColumns();
+                continue;
             }
+
+            const THashSet<ui32> keyIds(implTable.GetKeyColumnIds().begin(), implTable.GetKeyColumnIds().end());
+            auto& columns = *implTable.MutableColumns();
+            columns.erase(std::remove_if(columns.begin(), columns.end(), [&](const auto& column) {
+                return !keyIds.contains(column.GetId());
+            }), columns.end());
         }
     }
 }

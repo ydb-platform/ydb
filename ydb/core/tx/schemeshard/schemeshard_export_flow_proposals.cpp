@@ -80,16 +80,17 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
     return propose;
 }
 
-static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId) {
+static THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribeExportTable(TSchemeShard* ss, const TPathId& pathId,
+        bool returnSetVal = false) {
     NKikimrSchemeOp::TDescribeOptions opts;
     opts.SetReturnPartitioningInfo(false);
     opts.SetReturnPartitionConfig(true);
     opts.SetReturnBoundaries(true);
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
+    opts.SetReturnSetVal(returnSetVal);
 
-    const auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
-    return desc->GetRecord().GetPathDescription();
+    return DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
 }
 
 static const NKikimrSchemeOp::TBackupTask* FindTableSchemeSnapshot(TSchemeShard* ss, const TPath& path) {
@@ -145,8 +146,8 @@ static TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(
 }
 
 TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {
-    auto description = GetDescription(ss, tablePathId);
-    auto& table = *description.MutableTable();
+    auto result = DescribeExportTable(ss, tablePathId);
+    auto& table = *result->MutableRecord()->MutablePathDescription()->MutableTable();
     FilterExportIndexes(ss, tablePathId, table, /*includeIndexData=*/ true);
     return PrepareIndexExportMetadata(table, encrypted);
 }
@@ -426,23 +427,11 @@ TString RestoreExportBackupEncoding(
         : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
 }
 
-static bool FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description, const TPathId& exportItemPathId,
-        TString& error) {
-    NKikimrSchemeOp::TDescribeOptions opts;
-    opts.SetReturnSetVal(true);
-    opts.SetShowPrivateTable(true);
-
-    auto pathDescription = DescribePath(ss, TlsActivationContext->AsActorContext(), exportItemPathId, opts);
-    const auto& record = pathDescription->GetRecord();
-    if (record.GetStatus() != NKikimrScheme::StatusSuccess || !record.GetPathDescription().HasTable()) {
-        error = TStringBuilder() << "Cannot describe backup table sequences: " << exportItemPathId << ", reason: " << record.GetReason();
-        return false;
-    }
-    const auto& tableDescription = record.GetPathDescription().GetTable();
-
+static void FillSetValForSequences(NKikimrSchemeOp::TTableDescription& description,
+        const google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TSequenceDescription>& copiedSequences) {
     THashMap<TString, NKikimrSchemeOp::TSequenceDescription::TSetVal> setValForSequences;
 
-    for (const auto& sequenceDescription : tableDescription.GetSequences()) {
+    for (const auto& sequenceDescription : copiedSequences) {
         if (sequenceDescription.HasSetVal()) {
             setValForSequences[sequenceDescription.GetName()] = sequenceDescription.GetSetVal();
         }
@@ -454,7 +443,6 @@ static bool FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDesc
             *sequenceDescription.MutableSetVal() = it->second;
         }
     }
-    return true;
 }
 
 template <typename TSchema>
@@ -545,7 +533,14 @@ static bool PrepareRowTableDescription(TSchemeShard* ss, const TPathId& copyPath
         return false;
     }
 
-    const auto copiedPath = GetDescription(ss, copyPathId);
+    const auto result = DescribeExportTable(ss, copyPathId, /*returnSetVal=*/ true);
+    const auto& record = result->GetRecord();
+    if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+        error = TStringBuilder() << "Cannot describe consistent copy: " << copyPathId << ", reason: " << record.GetReason();
+        return false;
+    }
+
+    const auto& copiedPath = record.GetPathDescription();
     if (!copiedPath.HasTable()) {
         error = "Consistent copy does not contain a row table description";
         return false;
@@ -558,9 +553,7 @@ static bool PrepareRowTableDescription(TSchemeShard* ss, const TPathId& copyPath
         return false;
     }
 
-    if (!FillSetValForSequences(ss, table, copyPathId, error)) {
-        return false;
-    }
+    FillSetValForSequences(table, copiedTable.GetSequences());
     *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
     *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
 
@@ -577,8 +570,8 @@ static bool ValidateColumnTableDescription(TSchemeShard* ss, const TPathId& copy
         return true;
     }
 
-    const auto copiedPath = GetDescription(ss, copyPathId);
-    const auto& copiedTable = copiedPath.GetColumnTableDescription();
+    const auto result = DescribeExportTable(ss, copyPathId);
+    const auto& copiedTable = result->GetRecord().GetPathDescription().GetColumnTableDescription();
     const auto& sourceSchema = description.GetColumnTableDescription().GetSchema();
     if (!copiedTable.HasSchema() || !HasSameTableLayout(sourceSchema, copiedTable.GetSchema())) {
         error = layoutMismatchError;

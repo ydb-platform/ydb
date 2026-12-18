@@ -7,12 +7,17 @@
    partitions. Preload writes enough data that Head compactifies (8 MiB).
 2. For `--duration` seconds rewind consumers independently: each consumer has
    its own reset loop with a random start delay and pause, so rewinds are not
-   aligned. Kinds: earliest, latest, a timestamp inside the written range, and
-   timestamps before/after that range. Only that consumer's readers pause around
-   its reset; writers pause only for latest/ts_after. After every successful CLI
-   call, describe_consumer must show the expected committed_offset.
+   aligned. Kinds: earliest, latest, a timestamp in a preload gap, timestamps
+   before/after the written range, and a timestamp reset overlapped with a write
+   that has not been acknowledged yet. Only that consumer's readers pause around
+   its reset. Writers pause for latest, both timestamp edges, the in-range
+   check, and the in-flight overlap. After every successful CLI call,
+   describe_consumer must show the expected committed_offset, and a rewind that
+   leaves messages must be followed by an acknowledged commit.
 3. A light reader and optional live small-message writer run in parallel so
-   session drops and unpersisted NewHead are exercised.
+   session drops are exercised. The in-flight kind sends its own write and
+   resets before that write is acknowledged, so FROM_WRITTEN_AT has to see the
+   message while it is still only in NewHead.
 
 TODO: rewrite onto Python SDK TopicClient.reset_offset when it exists. Drop the
 bundled ydb CLI after that.
@@ -39,8 +44,25 @@ MEDIUM_SIZE = 64 * 1024
 MEGABYTE = 1024 * 1024
 # PQ compactifies Head into a body blob at this size (THead / MAX_BLOB_SIZE).
 MAX_PQ_BLOB_SIZE = 8 * MEGABYTE
-RESET_KINDS = ("earliest", "latest", "ts_before", "ts_in_range", "ts_after")
+RESET_KINDS = ("earliest", "latest", "ts_before", "ts_in_range", "ts_after", "ts_inflight")
+# These rewinds leave at least one readable message, so the consumer must ack a commit afterwards.
+READABLE_KINDS = ("earliest", "ts_before", "ts_in_range", "ts_inflight")
+WRITER_PAUSE_KINDS = ("latest", "ts_after", "ts_in_range", "ts_inflight")
 END_OFFSET = object()
+VERIFY_SECONDS = 15
+WRITE_ACK_TIMEOUT = 5
+# Statuses that may clear on the next attempt. Anything else fails the run immediately.
+TRANSIENT_RESET_MARKERS = (
+    "OVERLOADED",
+    "UNAVAILABLE",
+    "TIMEOUT",
+    "DEADLINE",
+    "too big inflight",
+    "RESOURCE_EXHAUSTED",
+    "TRANSPORT",
+    "ECONNRESET",
+    "Connection refused",
+)
 
 
 class Workload:
@@ -73,6 +95,7 @@ class Workload:
         self.writer_pause_gens = 0
         self.writer_pause_mu = threading.Lock()
         self.reader_pause = {name: threading.Event() for name in self.consumers}
+        self.ack_needed = {name: threading.Event() for name in self.consumers}
         self.consumer_locks = {name: threading.Lock() for name in self.consumers}
         self.started_at = 0.0
         self.first_write_ts = 0.0
@@ -87,10 +110,16 @@ class Workload:
             "written": 0,
             "preloaded": 0,
             "read_commits": 0,
-            "reset_ok": {kind: 0 for kind in RESET_KINDS},
-            "reset_fail": {kind: 0 for kind in RESET_KINDS},
+            "reset_ok": {name: {kind: 0 for kind in RESET_KINDS} for name in self.consumers},
+            "reset_fail": {name: {kind: 0 for kind in RESET_KINDS} for name in self.consumers},
+            "ack_commits": {name: 0 for name in self.consumers},
             "reader_reconnects": 0,
         }
+        self.inflight_lock = threading.Lock()
+        self.inflight_checks = 0
+        self.unresolved_mu = threading.Lock()
+        self.unresolved_writes = 0
+        self.last_live_write_ts = 0.0
         self._large_payload = bytes(max(self.large_message_bytes, 1))
         self._unpack_resource("ydb_cli")
 
@@ -170,9 +199,28 @@ class Workload:
             return self._large_payload[:size]
         return f"{seq}".encode().ljust(size, b"x")
 
-    def _wait_while_paused(self, pause):
-        while pause.is_set() and not self.stop.is_set():
+    def _reader_running(self, consumer):
+        # A rewind that still needs an acknowledged commit keeps its reader alive
+        # after --duration so shutdown cannot skip that check.
+        return not self.stop.is_set() or self.ack_needed[consumer].is_set()
+
+    def _wait_while_paused(self, pause, consumer=None):
+        while pause.is_set():
+            if self.stop.is_set() and not (consumer and self.ack_needed[consumer].is_set()):
+                return
             time.sleep(0.05)
+
+    def _ack_count(self, consumer):
+        with self.stats_lock:
+            return self.stats["ack_commits"][consumer]
+
+    def _wait_ack(self, consumer, baseline):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self._ack_count(consumer) > baseline:
+                return True
+            time.sleep(0.05)
+        return False
 
     def _close_quietly(self, session, **close_kwargs):
         if session is None:
@@ -315,10 +363,15 @@ class Workload:
                         if self.writer_pause.is_set() or self.stop.is_set():
                             continue
                         seqno += 1
+                        # A timeout releases this lock while the RPC can still be appended.
+                        # The write stays unresolved until a stable-end reset sees the end stop moving.
+                        self._begin_unresolved_write()
                         writer.write_with_ack(
                             ydb.TopicWriterMessage(f"live-{writer_id}-{seqno}"),
-                            timeout=5,
+                            timeout=WRITE_ACK_TIMEOUT,
                         )
+                        self._end_unresolved_write()
+                        self.last_live_write_ts = time.time()
                     self._inc("written")
             except Exception as exc:
                 if self.stop.is_set():
@@ -332,13 +385,17 @@ class Workload:
         name = f"reader-{consumer}-{session_id}"
         pause = self.reader_pause[consumer]
         consumer_lock = self.consumer_locks[consumer]
-        while not self.stop.is_set():
+        while self._reader_running(consumer):
             reader = None
             try:
                 reader = self.driver.topic_client.reader(self.topic_name, consumer=consumer)
-                while not self.stop.is_set():
-                    self._wait_while_paused(pause)
-                    if self.stop.is_set():
+                while self._reader_running(consumer):
+                    # Wait outside the lock. A rewind that lands during the wait must not
+                    # dequeue the first batch of the new session: MakeCommit requires the
+                    # next range to start at the committed offset, and dropping that batch
+                    # stalls the partition until another reset.
+                    self._wait_while_paused(pause, consumer)
+                    if not self._reader_running(consumer):
                         return
                     try:
                         reader.async_wait_message().result(timeout=0.2)
@@ -347,31 +404,32 @@ class Workload:
                     except ydb.TopicReaderPartitionExpiredError:
                         self._inc("reader_reconnects")
                         break
-                    try:
-                        batch = reader.receive_batch(max_messages=32, timeout=0)
-                    except TimeoutError:
-                        continue
-                    except ydb.TopicReaderPartitionExpiredError:
-                        self._inc("reader_reconnects")
-                        break
-                    if batch is None:
-                        continue
                     with consumer_lock:
-                        if pause.is_set():
+                        if pause.is_set() or not self._reader_running(consumer):
                             continue
                         try:
-                            reader.commit(batch)
+                            batch = reader.receive_batch(max_messages=32, timeout=0)
+                        except TimeoutError:
+                            continue
+                        except ydb.TopicReaderPartitionExpiredError:
+                            self._inc("reader_reconnects")
+                            break
+                        if batch is None:
+                            continue
+                        try:
+                            reader.commit_with_ack(batch, timeout=WRITE_ACK_TIMEOUT)
                         except ydb.TopicReaderPartitionExpiredError:
                             self._inc("reader_reconnects")
                             break
                     self._inc("read_commits")
+                    self._inc("ack_commits", consumer)
             except ydb.TopicReaderPartitionExpiredError:
-                if self.stop.is_set():
+                if not self._reader_running(consumer):
                     return
                 self._inc("reader_reconnects")
                 time.sleep(0.1)
             except Exception as exc:
-                if self.stop.is_set():
+                if not self._reader_running(consumer):
                     return
                 logger.info("%s reconnect after %s", name, exc)
                 self._inc("reader_reconnects")
@@ -396,101 +454,104 @@ class Workload:
         # the tablet will not Kafka-batch across.
         return cur_before - prev_after >= 1.0
 
-    def _expected_range_for_ts(self, partition_id, t_sec):
-        # Client t_after is after ack, so slightly after WriteTimestamp.
-        # Compactified PQ blobs and Kafka batches are atomic, so the tablet may
-        # skip to a later blob start. Lower bound is the start of the write burst
-        # that first may match; upper bound is the last preloaded offset.
-        writes = self.writes[partition_id]
-        lo_i = None
-        for i, (_, _, t_after) in enumerate(writes):
-            if t_after >= t_sec:
-                lo_i = i
-                break
-        if lo_i is None:
-            return END_OFFSET, END_OFFSET
+    def _gap_cutoffs(self, prev_after, cur_before):
+        # Whole seconds strictly after the previous ack and at or before the next send.
+        # The server truncates FROM_WRITTEN_AT down to a second, and WriteTimestamp sits
+        # inside (t_before, t_after] on this host's clock.
+        if not self._is_write_gap(prev_after, cur_before):
+            return []
+        first = int(prev_after) + 1
+        last = int(cur_before)
+        if first > last:
+            return []
+        return list(range(first, last + 1))
 
-        start_i = lo_i
-        while start_i > 0 and not self._is_write_gap(writes[start_i - 1][2], writes[start_i][1]):
-            start_i -= 1
-        return writes[start_i][0], writes[-1][0]
+    def _exact_offset(self, partition_id, cutoff):
+        # None means this partition cannot be checked exactly: the cutoff falls inside
+        # a burst (Kafka batch) or a live write may have landed after the preload.
+        writes = self.writes[partition_id]
+        for i, (offset, t_before, t_after) in enumerate(writes):
+            if t_after < cutoff:
+                continue
+            if t_before >= cutoff and (i == 0 or self._is_write_gap(writes[i - 1][2], t_before)):
+                return offset
+            return None
+        if self.last_live_write_ts >= cutoff:
+            return None
+        return END_OFFSET
 
     def _pick_random_timestamp(self):
-        partition_id = random.randrange(self.partitions)
-        lo = self.partition_first_ts[partition_id] or self.first_write_ts
-        hi = (self.partition_last_ts[partition_id] or self.last_write_ts) + random.uniform(2, 8)
-        if hi <= lo:
-            hi = lo + 5
-        writes = self.writes[partition_id]
-        gap_windows = []
-        for i in range(1, len(writes)):
-            prev_after = writes[i - 1][2]
-            cur_before = writes[i][1]
-            if self._is_write_gap(prev_after, cur_before) and cur_before - prev_after > 1.2:
-                gap_windows.append((prev_after + 0.2, cur_before - 0.2))
-        if gap_windows and random.random() < 0.7:
-            gap_lo, gap_hi = random.choice(gap_windows)
-            epoch = random.uniform(gap_lo, gap_hi) if gap_hi > gap_lo else (gap_lo + gap_hi) / 2
-        else:
-            epoch = random.uniform(lo, hi)
-        t_sec = int(epoch)
-        expected = {
-            pid: self._expected_range_for_ts(pid, t_sec)
-            for pid in range(self.partitions)
-        }
-
-        def _fmt(value):
-            lo_off, hi_off = value
-            if lo_off is END_OFFSET:
-                return "end"
-            if hi_off is END_OFFSET:
-                return f"[{lo_off},end]"
-            return f"[{lo_off},{hi_off}]"
-
+        candidates = []
+        for writes in self.writes.values():
+            for i in range(1, len(writes)):
+                candidates.extend(self._gap_cutoffs(writes[i - 1][2], writes[i][1]))
+        if not candidates:
+            raise AssertionError("preload produced no whole-second gap to check FROM_WRITTEN_AT")
+        cutoff = random.choice(candidates)
+        expected = {pid: self._exact_offset(pid, cutoff) for pid in range(self.partitions)}
+        if not any(value is not None for value in expected.values()):
+            raise AssertionError(f"cutoff {cutoff} is ambiguous on every partition")
         logger.info(
-            "FROM_WRITTEN_AT partition=%s range=[%.3f, %.3f] t_sec=%s expected=%s",
-            partition_id, lo, hi, t_sec,
-            {pid: _fmt(value) for pid, value in expected.items()},
+            "FROM_WRITTEN_AT t_sec=%s expected=%s",
+            cutoff,
+            {pid: ("skip" if value is None else "end" if value is END_OFFSET else value) for pid, value in expected.items()},
         )
-        return str(t_sec), float(t_sec), expected
+        return str(cutoff), expected
 
     def _position_for(self, kind):
-        empty = {}
+        # Callers that pause writers invoke this only after the pause has settled.
         if kind == "earliest":
-            return "earliest", None, empty
+            return "earliest", {}
         if kind == "latest":
-            return "latest", None, empty
-        lo, hi = self._preload_time_range()
+            return "latest", {}
+        lo, _hi = self._preload_time_range()
         if kind == "ts_before":
-            epoch = lo - 3600
-            return self._format_ts(epoch), epoch, empty
+            return self._format_ts(lo - 3600), {}
         if kind == "ts_after":
-            epoch = hi + 3600
-            return self._format_ts(epoch), epoch, empty
+            # Strictly later than any write that has already been acknowledged.
+            # A fixed preload+1h cutoff becomes an in-range timestamp once a long run crosses it.
+            return str(int(time.time()) + 2), {}
         return self._pick_random_timestamp()
 
-    def _expected_committed(self, kind, partition_id, start, end, expected_map):
+    def _expected_point(self, kind, partition_id, start, end, expected_map):
         if kind in ("earliest", "ts_before"):
-            return start, start
+            return start
         if kind in ("latest", "ts_after"):
-            return end, end
-        expected = expected_map.get(partition_id, (END_OFFSET, END_OFFSET))
-        lo, hi = expected if isinstance(expected, tuple) else (expected, expected)
-        if lo is END_OFFSET or lo is None:
-            writes = self.writes[partition_id]
-            if not writes:
-                return end, end
-            # T is after the last preloaded message. Live writes after preload
-            # may still match, so accept anything from the first live offset to end.
-            return min(writes[-1][0] + 1, end), end
-        if hi is END_OFFSET or hi is None:
-            hi = end
-        return lo, hi
+            return end
+        expected = expected_map.get(partition_id)
+        if expected is None:
+            return None
+        if expected is END_OFFSET:
+            return end
+        return expected
 
-    def _consumer_offsets(self, consumer):
-        desc = self.driver.topic_client.describe_consumer(
-            self.topic_name, consumer, include_stats=True,
+    def _describe_consumer(self, consumer, timeout):
+        # The public describe_consumer helper has no RPC deadline (the driver default is 600s).
+        # Bound the call so a single describe cannot outlive verification or shutdown.
+        from ydb._apis import TopicService
+        from ydb._grpc.grpcwrapper import ydb_topic as topic_pb
+        from ydb._grpc.grpcwrapper.ydb_topic_public_types import DescribeConsumerRequestParams
+        from ydb._topic_common.common import create_result_wrapper
+
+        timeout = max(0.05, float(timeout))
+        request = DescribeConsumerRequestParams(
+            path=self.topic_name,
+            consumer=consumer,
+            include_stats=True,
+            include_location=False,
         )
+        settings = ydb.BaseRequestSettings().with_timeout(timeout)
+        result = self.driver.topic_client._driver(
+            request.to_proto(),
+            TopicService.Stub,
+            TopicService.DescribeConsumer,
+            create_result_wrapper(topic_pb.DescribeConsumerResult),
+            settings=settings,
+        )
+        return result.to_public()
+
+    def _consumer_offsets(self, consumer, timeout):
+        desc = self._describe_consumer(consumer, timeout)
         states = {}
         for partition in desc.partitions:
             if partition.partition_stats is None or partition.partition_consumer_stats is None:
@@ -504,42 +565,53 @@ class Workload:
 
     def _offset_mismatches(self, kind, states, expected_map):
         mismatches = []
+        checked = 0
         for partition_id in range(self.partitions):
             if partition_id not in states:
                 mismatches.append(f"partition={partition_id} missing from describe")
                 continue
             start, end, committed = states[partition_id]
-            lo, hi = self._expected_committed(kind, partition_id, start, end, expected_map)
-            if not (lo <= committed <= hi):
+            expected = self._expected_point(kind, partition_id, start, end, expected_map)
+            if expected is None:
+                continue
+            checked += 1
+            if committed != expected:
                 mismatches.append(
-                    f"partition={partition_id} committed={committed} expected=[{lo},{hi}] "
+                    f"partition={partition_id} committed={committed} expected={expected} "
                     f"start={start} end={end}"
                 )
+        if kind == "ts_in_range" and checked == 0 and not mismatches:
+            mismatches.append("no partition had an exact written-at expectation")
         return mismatches
 
-    def _wait_committed(self, kind, consumer, target_epoch, position, expected_map):
-        deadline = time.time() + 15
+    def _wait_committed(self, kind, consumer, position, expected_map):
+        deadline = time.time() + VERIFY_SECONDS
         last_states = {}
         mismatches = ["describe not received"]
-        while time.time() < deadline and not self.stop.is_set():
-            last_states = self._consumer_offsets(consumer)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                last_states = self._consumer_offsets(consumer, timeout=remaining)
+            except (ydb.DeadlineExceed, ydb.Timeout, TimeoutError):
+                mismatches = ["describe timed out"]
+                break
             mismatches = self._offset_mismatches(kind, last_states, expected_map)
             if not mismatches:
                 logger.info(
                     "reset verified kind=%s consumer=%s position=%s partitions=%s",
                     kind, consumer, position, last_states,
                 )
-                return True
-            time.sleep(0.2)
-        if self.stop.is_set():
-            return False
+                return
+            time.sleep(min(0.2, max(0.0, deadline - time.time())))
         raise AssertionError(
             f"reset did not apply kind={kind} consumer={consumer} position={position}: "
             + "; ".join(mismatches)
             + f" states={last_states}"
         )
 
-    def _run_reset_cli(self, kind, consumer, position):
+    def _run_reset_cli(self, consumer, position):
         # TODO: call Python SDK reset_offset here instead of spawning ydb CLI.
         cmd = [
             self.cli_path,
@@ -555,36 +627,87 @@ class Workload:
         stdout = stderr = ""
         while True:
             remaining = deadline - time.time()
-            if remaining <= 0 or self.stop.is_set():
+            if remaining <= 0:
                 proc.kill()
                 try:
                     proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                if self.stop.is_set():
-                    return False
-                self._inc("reset_fail", kind)
-                logger.info("reset %s consumer=%s position=%s timed out", kind, consumer, position)
-                return False
+                return False, True, "timed out"
             try:
                 stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
                 break
             except subprocess.TimeoutExpired:
                 continue
         if proc.returncode == 0:
-            return True
-        self._inc("reset_fail", kind)
+            return True, False, ""
+        detail = (stderr or stdout or "")[-500:]
+        transient = any(marker.lower() in detail.lower() for marker in TRANSIENT_RESET_MARKERS)
+        return False, transient, f"rc={proc.returncode} {detail}"
+
+    def _note_reset_failure(self, kind, consumer, position, transient, detail):
+        self._inc("reset_fail", consumer, kind)
         logger.info(
-            "reset %s consumer=%s position=%s failed rc=%s stderr=%s",
-            kind, consumer, position, proc.returncode, (stderr or stdout or "")[-500:],
+            "reset %s consumer=%s position=%s transient=%s %s",
+            kind, consumer, position, transient, detail,
         )
-        return False
+        if not transient:
+            self._add_error(f"reset-{kind}-{consumer}", RuntimeError(detail))
+
+    def _begin_unresolved_write(self):
+        with self.unresolved_mu:
+            self.unresolved_writes += 1
+
+    def _end_unresolved_write(self):
+        with self.unresolved_mu:
+            self.unresolved_writes = max(0, self.unresolved_writes - 1)
+
+    def _settle_unresolved_writes(self):
+        with self.unresolved_mu:
+            pending = self.unresolved_writes
+        if pending <= 0:
+            return
+        # A timed-out write_with_ack may still be appended. Wait until partition ends
+        # stay put, then drop the marker. Checking latest/ts_after before that reports
+        # a false mismatch when the write lands after the reset.
+        deadline = time.time() + WRITE_ACK_TIMEOUT + 2
+        previous = None
+        stable_since = None
+        consumer = self.consumers[0]
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            try:
+                states = self._consumer_offsets(consumer, timeout=min(2.0, max(0.05, remaining)))
+            except (ydb.DeadlineExceed, ydb.Timeout, TimeoutError):
+                time.sleep(0.1)
+                continue
+            ends = tuple(states[pid][1] if pid in states else None for pid in range(self.partitions))
+            if None in ends:
+                time.sleep(0.1)
+                continue
+            if ends == previous:
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= 1.0:
+                    with self.unresolved_mu:
+                        self.unresolved_writes = 0
+                    return
+            else:
+                previous = ends
+                stable_since = None
+            time.sleep(0.2)
+        raise AssertionError("in-flight write did not settle before a stable-end reset")
 
     def _pause_writers(self):
         with self.writer_pause_mu:
             self.writer_pause_gens += 1
             self.writer_pause.set()
         self.writer_lock.acquire()
+        try:
+            self._settle_unresolved_writes()
+        except Exception:
+            self._unpause_writers()
+            raise
 
     def _unpause_writers(self):
         self.writer_lock.release()
@@ -593,46 +716,225 @@ class Workload:
             if self.writer_pause_gens == 0:
                 self.writer_pause.clear()
 
-    def _reset_and_verify(self, kind, consumer):
-        position, epoch, expected = self._position_for(kind)
-        pause_writers = kind in ("latest", "ts_after", "ts_in_range")
+    def _enter_inflight_check(self):
+        with self.inflight_lock:
+            self.inflight_checks += 1
+
+    def _exit_inflight_check(self):
+        with self.inflight_lock:
+            self.inflight_checks -= 1
+
+    def _ack_one_batch(self, consumer):
+        # Own reader, while the background readers of this consumer stay paused.
+        # commit() only queues, so this waits until the server acks the offset.
+        deadline = time.time() + 10
+        reader = None
+        try:
+            reader = self.driver.topic_client.reader(self.topic_name, consumer=consumer)
+            while time.time() < deadline:
+                remaining = deadline - time.time()
+                try:
+                    batch = reader.receive_batch(max_messages=1, timeout=min(1.0, remaining))
+                except (TimeoutError, concurrent.futures.TimeoutError):
+                    continue
+                except ydb.TopicReaderPartitionExpiredError:
+                    self._inc("reader_reconnects")
+                    self._close_quietly(reader, flush=False, timeout=1)
+                    reader = self.driver.topic_client.reader(self.topic_name, consumer=consumer)
+                    continue
+                if not batch:
+                    continue
+                try:
+                    reader.commit_with_ack(
+                        batch, timeout=min(WRITE_ACK_TIMEOUT, max(0.05, deadline - time.time())),
+                    )
+                except (TimeoutError, concurrent.futures.TimeoutError, ydb.DeadlineExceed, ydb.Timeout):
+                    continue
+                self._inc("read_commits")
+                self._inc("ack_commits", consumer)
+                return True
+            return False
+        finally:
+            self._close_quietly(reader, flush=False, timeout=1)
+
+    def _wait_next_second(self):
+        # Settle has already finished. Step into the following second so every
+        # acknowledged write has WriteTimestamp strictly below the cutoff.
+        target = int(time.time()) + 1 + 0.05
+        while time.time() < target:
+            time.sleep(min(0.05, target - time.time()))
+        return int(time.time())
+
+    def _write_offset(self, result):
+        if isinstance(result, list):
+            if len(result) != 1:
+                raise AssertionError(f"expected one write result, got {result!r}")
+            result = result[0]
+        offset = getattr(result, "offset", None)
+        if offset is None:
+            raise AssertionError(f"inflight write was not assigned an offset: {result!r}")
+        return offset
+
+    def _reset_inflight(self, consumer):
+        # Writers are paused and their acks have settled. Send one more message and reset
+        # to this second before that ack returns. If FROM_WRITTEN_AT ignores NewHead, the
+        # tablet still counts the message in the accepted end and commits one past it.
+        partition_id = 0
+        cutoff = self._wait_next_second()
+        before = self._consumer_offsets(consumer, timeout=5)
+        previous_ends = {}
+        for pid in range(self.partitions):
+            if pid not in before:
+                raise AssertionError(f"partition={pid} missing before inflight reset")
+            previous_ends[pid] = before[pid][1]
+        writer = self.driver.topic_client.writer(
+            self.topic_name,
+            producer_id=f"inflight-{consumer}-{uuid.uuid4().hex}",
+            partition_id=partition_id,
+            codec=ydb.TopicCodec.RAW,
+        )
+        try:
+            payload = bytes(min(MEGABYTE, max(self.large_message_bytes, 1)))
+            pending = writer.async_write_with_ack(ydb.TopicWriterMessage(payload))
+            position = str(cutoff)
+            ok, transient, detail = self._run_reset_cli(consumer, position)
+            try:
+                offset = self._write_offset(pending.result(timeout=30))
+            except Exception as exc:
+                if ok:
+                    raise
+                logger.info("inflight write failed after reset error: %s", exc)
+                self._note_reset_failure("ts_inflight", consumer, position, transient, detail)
+                return "retry" if transient else None
+            self.last_live_write_ts = max(self.last_live_write_ts, time.time())
+            if not ok:
+                self._note_reset_failure("ts_inflight", consumer, position, transient, detail)
+                return "retry" if transient else None
+            if offset != previous_ends[partition_id]:
+                raise AssertionError(
+                    f"inflight write offset {offset} != pre-reset end {previous_ends[partition_id]}"
+                )
+            self._enter_inflight_check()
+            try:
+                self._wait_inflight_committed(consumer, partition_id, offset, previous_ends, position)
+            finally:
+                self._exit_inflight_check()
+            return "ok"
+        finally:
+            self._close_quietly(writer, flush=False, timeout=1)
+
+    def _wait_inflight_committed(self, consumer, partition_id, message_offset, previous_ends, position):
+        deadline = time.time() + VERIFY_SECONDS
+        last_states = {}
+        mismatches = ["describe not received"]
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                last_states = self._consumer_offsets(consumer, timeout=remaining)
+            except (ydb.DeadlineExceed, ydb.Timeout, TimeoutError):
+                mismatches = ["describe timed out"]
+                break
+            mismatches = []
+            for pid in range(self.partitions):
+                if pid not in last_states:
+                    mismatches.append(f"partition={pid} missing from describe")
+                    continue
+                _start, end, committed = last_states[pid]
+                expected = message_offset if pid == partition_id else previous_ends[pid]
+                if committed != expected:
+                    mismatches.append(
+                        f"partition={pid} committed={committed} expected={expected} "
+                        f"end={end} previous_end={previous_ends[pid]}"
+                    )
+            if not mismatches:
+                logger.info(
+                    "reset verified kind=ts_inflight consumer=%s position=%s offset=%s",
+                    consumer, position, message_offset,
+                )
+                return
+            time.sleep(min(0.2, max(0.0, deadline - time.time())))
+        raise AssertionError(
+            f"inflight reset did not apply consumer={consumer} position={position} "
+            f"offset={message_offset}: " + "; ".join(mismatches) + f" states={last_states}"
+        )
+
+    def _reset_and_verify(self, kind, consumer, respect_stop=True):
+        if respect_stop and self.stop.is_set():
+            return
+        pause_writers = kind in WRITER_PAUSE_KINDS
         reader_pause = self.reader_pause[consumer]
         reader_pause.set()
-        if pause_writers:
-            self._pause_writers()
+        paused = False
         try:
+            if pause_writers:
+                self._pause_writers()
+                paused = True
+            needs_ack = False
             with self.consumer_locks[consumer]:
-                if self.stop.is_set():
-                    return
-                if not self._run_reset_cli(kind, consumer, position):
-                    return
-                if not self._wait_committed(kind, consumer, epoch, position, expected):
-                    return
-            self._inc("reset_ok", kind)
+                if kind == "ts_inflight":
+                    outcome = self._reset_inflight(consumer)
+                    if outcome != "ok":
+                        return outcome
+                    needs_ack = True
+                else:
+                    position, expected = self._position_for(kind)
+                    ok, transient, detail = self._run_reset_cli(consumer, position)
+                    if not ok:
+                        self._note_reset_failure(kind, consumer, position, transient, detail)
+                        return "retry" if transient else None
+                    self._enter_inflight_check()
+                    try:
+                        self._wait_committed(kind, consumer, position, expected)
+                    finally:
+                        self._exit_inflight_check()
+                    if kind == "ts_in_range":
+                        needs_ack = any(isinstance(value, int) for value in expected.values())
+                    else:
+                        needs_ack = kind in READABLE_KINDS
+            # The background reader is still paused, so the baseline does not include a
+            # commit queued before this rewind. It checks pause before receive_batch.
+            if needs_ack:
+                if self.readers_per_consumer > 0:
+                    baseline = self._ack_count(consumer)
+                    self.ack_needed[consumer].set()
+                    reader_pause.clear()
+                    try:
+                        acked = self._wait_ack(consumer, baseline)
+                    finally:
+                        self.ack_needed[consumer].clear()
+                else:
+                    acked = self._ack_one_batch(consumer)
+                if not acked:
+                    raise AssertionError(f"no acknowledged commit after {kind} reset for {consumer}")
+            self._inc("reset_ok", consumer, kind)
         except Exception as exc:
-            if self.stop.is_set():
-                return
-            self._inc("reset_fail", kind)
+            self._inc("reset_fail", consumer, kind)
             self._add_error(f"reset-{kind}-{consumer}", exc)
         finally:
-            if pause_writers:
+            if paused:
                 self._unpause_writers()
             reader_pause.clear()
 
     def _reset_loop(self, consumer):
+        # The first pass ignores the duration stop so every kind runs once per consumer.
+        # The random tail is the stress overlap and ends with --duration.
         kinds = list(RESET_KINDS)
-        random.shuffle(kinds)
         try:
-            if self.stop.wait(timeout=random.uniform(0.1, 1.5)):
+            if self.stop.wait(timeout=random.uniform(0.05, 0.3)):
                 return
+            for kind in kinds:
+                for _attempt in range(3):
+                    if self._reset_and_verify(kind, consumer, respect_stop=False) != "retry":
+                        break
+            random.shuffle(kinds)
             i = 0
-            while not self.stop.wait(timeout=random.uniform(0.3, 1.2)):
-                kind = kinds[i % len(kinds)]
+            while not self.stop.wait(timeout=random.uniform(0.2, 0.6)):
+                self._reset_and_verify(kinds[i % len(kinds)], consumer, respect_stop=True)
                 i += 1
-                self._reset_and_verify(kind, consumer)
         except Exception as exc:
-            if not self.stop.is_set():
-                self._add_error(f"reset-loop-{consumer}", exc)
+            self._add_error(f"reset-loop-{consumer}", exc)
 
     def _log_stats(self):
         with self.stats_lock:
@@ -666,18 +968,16 @@ class Workload:
 
         deadline = time.time() + self.duration
         while time.time() < deadline and not self.stop.is_set():
-            time.sleep(min(5, deadline - time.time()))
+            time.sleep(min(5, max(0.0, deadline - time.time())))
             self._log_stats()
 
         self.stop.set()
-        self.writer_pause.clear()
-        for pause in self.reader_pause.values():
-            pause.clear()
+        # Leave pauses set. _wait_while_paused returns once stop is set, and an in-progress
+        # reset still needs writers quiet until it finishes verification.
+        join_timeout = VERIFY_SECONDS + WRITE_ACK_TIMEOUT + 70
         for thread in threads:
-            thread.join(timeout=5)
+            thread.join(timeout=join_timeout)
         stuck = [thread.name for thread in threads if thread.is_alive()]
-        if stuck:
-            logger.warning("daemon threads still running after stop: %s", stuck)
         self._log_stats()
 
         with self.stats_lock:
@@ -685,10 +985,13 @@ class Workload:
                 "written": self.stats["written"],
                 "preloaded": self.stats["preloaded"],
                 "read_commits": self.stats["read_commits"],
-                "reset_ok": dict(self.stats["reset_ok"]),
-                "reset_fail": dict(self.stats["reset_fail"]),
+                "reset_ok": {name: dict(kinds) for name, kinds in self.stats["reset_ok"].items()},
+                "reset_fail": {name: dict(kinds) for name, kinds in self.stats["reset_fail"].items()},
+                "ack_commits": dict(self.stats["ack_commits"]),
                 "reader_reconnects": self.stats["reader_reconnects"],
             }
+        with self.inflight_lock:
+            inflight_checks = self.inflight_checks
 
         expected_preloaded = self.partitions * self.messages_per_partition
         problems = []
@@ -696,11 +999,16 @@ class Workload:
             problems.append("worker failures:\n" + "\n\n".join(self.errors))
         if stats["preloaded"] < expected_preloaded:
             problems.append(f"preload incomplete: {stats['preloaded']} < {expected_preloaded}")
-        if self.readers_per_consumer > 0 and stats["read_commits"] == 0:
-            problems.append("no messages were read/committed after reset")
-        for kind in RESET_KINDS:
-            if stats["reset_ok"][kind] == 0:
-                problems.append(f"no successful reset to {kind}")
+        if stats["read_commits"] == 0:
+            problems.append("no acknowledged commits")
+        if inflight_checks:
+            problems.append(f"unfinished offset verification: {inflight_checks}")
+        if stuck:
+            problems.append(f"workers still running after stop: {stuck}")
+        for consumer in self.consumers:
+            for kind in RESET_KINDS:
+                if stats["reset_ok"][consumer][kind] == 0:
+                    problems.append(f"{consumer} has no successful reset to {kind}")
         if problems:
             raise AssertionError("\n".join(problems) + f"\nstats={stats}")
         logger.info("workload finished stats=%s", stats)

@@ -83,6 +83,7 @@ class ExecutableTest(ExecutableCase):
             status, _, headers = await asyncio.to_thread(http_request, e.controller.url + "/?mode=auto", method)
             self.assertEqual(status, 200)
             self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertEqual(headers.get("cache-control"), "no-store")
             observed = await e.controller.state()
             self.assertEqual((observed["mode"], observed["mode_revision"]), ("observe", mode_revision))
         status, exported, headers = await asyncio.to_thread(

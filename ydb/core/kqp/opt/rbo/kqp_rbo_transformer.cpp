@@ -771,6 +771,9 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     physicalJoinRules.emplace_back(std::make_unique<TRewriteJoinToIndexLookupJoinRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Physical rewrites II", std::move(physicalJoinRules)));
 
+    // Cast the final join keys on their producers before deriving input distributions.
+    RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
+
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());
 

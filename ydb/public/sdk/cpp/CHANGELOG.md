@@ -1,6 +1,7 @@
 * Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
+* Added draft `TRunningState::GetIssues()`: warnings of a running replication, such as degraded schema sync.
 
 * Added draft replication item checksum status and retained comparison history.
 

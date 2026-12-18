@@ -494,6 +494,8 @@ public:
 
         if (Replication) {
             Replication->Progress(ctx);
+        } else if (auto replication = Self->Find(TPathId::FromProto(Ev->Get()->Record.GetPathId()))) {
+            Self->UpdateSchemaSyncCounters(replication->GetId());
         }
 
         if (ChecksumsAborted) {

@@ -133,6 +133,7 @@ STFUNC(TController::StateWork) {
 void TController::Cleanup(const TActorContext& ctx) {
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
         replication->Shutdown(ctx);
     }
 
@@ -225,11 +226,14 @@ void TController::Reset() {
     ReplicationsWithSourceOffsetMismatch.clear();
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
     }
     Replications.clear();
     ReplicationsByPathId.clear();
     UpdateLagCounters();
     UnresolvedDatabaseReplications.clear();
+    SchemaSyncCounts.clear();
+    UpdateSchemaSyncCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
     ReplicationsWithProposedFirstCommit.clear();
@@ -1496,9 +1500,12 @@ void TController::Remove(ui64 id) {
     ReplicationsWithProposedFirstCommit.erase(id);
     DoneWaits.erase(id);
     it->second->SetLagChangedCallback({});
+    it->second->SetProgressCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);
     UpdateLagCounters();
+    SchemaSyncCounts.erase(id);
+    UpdateSchemaSyncCounters();
 }
 
 } // NController

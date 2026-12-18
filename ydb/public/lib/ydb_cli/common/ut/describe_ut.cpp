@@ -12,7 +12,9 @@ namespace {
 
 TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto) {
     proto.mutable_connection_params()->set_database("/src_db");
-    proto.mutable_running();
+    if (!proto.has_running()) {
+        proto.mutable_running();
+    }
     TDriver driver(TDriverConfig().SetEndpoint("localhost:2135"));
     TStringStream out;
     TDescribeLogic logic(driver, out);
@@ -30,6 +32,14 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
     Y_UNIT_TEST(NoSchemaSync) {
         const auto out = PrintPretty({});
         UNIT_ASSERT_C(!out.Contains("Schema sync"), out);
+    }
+
+    Y_UNIT_TEST(RunningWarnings) {
+        UNIT_ASSERT_C(!PrintPretty({}).Contains("Warnings"), PrintPretty({}));
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_running()->add_issues()->set_message("Schema sync degraded: 1 target(s) failed");
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("Warnings: ") && out.Contains("Schema sync degraded: 1 target(s) failed"), out);
     }
 
     Y_UNIT_TEST(SchemaSync) {

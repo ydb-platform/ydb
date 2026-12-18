@@ -126,12 +126,15 @@ private:
 class TRunningState {
 public:
     TRunningState() = default;
-    explicit TRunningState(const TStats& stats);
+    explicit TRunningState(const TStats& stats, NYdb::NIssue::TIssues&& issues = {});
 
     const TStats& GetStats() const;
+    // Warnings: running, but degraded.
+    const NYdb::NIssue::TIssues& GetIssues() const;
 
 private:
     TStats Stats_;
+    NYdb::NIssue::TIssues Issues_;
 };
 
 struct TDoneState {};

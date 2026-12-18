@@ -91,13 +91,18 @@ const std::optional<float>& TStats::GetInitialScanProgress() const {
     return InitialScanProgress_;
 }
 
-TRunningState::TRunningState(const TStats& stats)
+TRunningState::TRunningState(const TStats& stats, NYdb::NIssue::TIssues&& issues)
     : Stats_(stats)
+    , Issues_(std::move(issues))
 {
 }
 
 const TStats& TRunningState::GetStats() const {
     return Stats_;
+}
+
+const NYdb::NIssue::TIssues& TRunningState::GetIssues() const {
+    return Issues_;
 }
 
 class TErrorState::TImpl {
@@ -248,7 +253,7 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
 
     switch (desc.state_case()) {
     case Ydb::Replication::DescribeReplicationResult::kRunning:
-        State_ = TRunningState(desc.running().stats());
+        State_ = TRunningState(desc.running().stats(), IssuesFromMessage(desc.running().issues()));
         break;
 
     case Ydb::Replication::DescribeReplicationResult::kError:

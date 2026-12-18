@@ -1015,6 +1015,9 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
         } else {
             Out << desc.GetState();
         }
+        if (const auto& issues = desc.GetRunningState().GetIssues(); !issues.Empty()) {
+            Out << Endl << "Warnings: " << issues.ToOneLineString();
+        }
         break;
     case NReplication::TReplicationDescription::EState::Error:
         Out << "Error: " << desc.GetErrorState().GetIssues().ToOneLineString();

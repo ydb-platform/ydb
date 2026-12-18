@@ -2,7 +2,6 @@
 #include "distconf_quorum.h"
 #include "node_warden_impl.h"
 
-#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
 
@@ -287,21 +286,6 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup(STFUNC_SIG) {
-        if (ev->Cookie == DataCenterRetryCookie) {
-            if (DataCenterReconciliationDeadline) {
-                SendDataCenterSnapshot();
-            }
-            return;
-        }
-        if (ev->Cookie == DataCenterTimeoutCookie) {
-            if (DataCenterReconciliationDeadline && TActivationContext::Monotonic() >= DataCenterReconciliationDeadline) {
-                if (DataCenterPreflight) {
-                    throw TExError() << "Timed out waiting for BSC to acknowledge the previous DC state snapshot";
-                }
-                throw TExError() << "Timed out waiting for BSC to acknowledge the committed DC state snapshot";
-            }
-            return;
-        }
         if (ev->Cookie == VStatusTimeoutCookie) {
             if (!PendingVDiskIds.empty()) {
                 if (DropAllDonorsBase) {
@@ -322,7 +306,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup() {
-        if (RecoveryProposition) {
+        if (PropositionMode == EPropositionMode::Recovery) {
             return;
         }
         if (ConfigAwaitingCommit) {
@@ -427,7 +411,7 @@ namespace NKikimr::NStorage {
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
                 if (Self->UsesConfigBallot(*Self->StorageConfig)) {
                     if (CommitQuorumConfirmed) {
-                        return FinishConfigChange();
+                        return FinishConfigChange(*Self->StorageConfig);
                     }
                     ConfigAwaitingCommit = Self->StorageConfig;
                     return PrepareConfigBallot();
@@ -701,11 +685,11 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfigExecute() {
         Y_ABORT_UNLESS(!LifetimeToken.expired());
-        WaitingForConfigValidation = false;
-
         if (IsDryRun) {
             return Finish(TResult::OK, std::nullopt);
         }
+        HandleFailoverQueued();
+        WaitingForConfigValidation = false;
 
         if (!Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
             for (const auto& actorId : Self->DetachedQueries) {
@@ -865,7 +849,7 @@ namespace NKikimr::NStorage {
                 }
             }
             if (committedQuorum) {
-                FinishConfigChange();
+                FinishConfigChange(*ConfigAwaitingCommit);
             }
         }, CommitConfirmationDeadline);
     }
@@ -895,33 +879,22 @@ namespace NKikimr::NStorage {
         });
     }
 
-    void TInvokeRequestHandlerActor::StartDataCenterReconciliation(TStorageConfigMeta config) {
-        DataCenterConfigToConfirm = std::move(config);
-        DataCenterReconciliationDeadline = TActivationContext::Monotonic() + TDuration::Minutes(10);
-        TActivationContext::Schedule(DataCenterReconciliationDeadline, new IEventHandle(TEvents::TSystem::Wakeup, 0,
-            SelfId(), {}, nullptr, DataCenterTimeoutCookie));
-        ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
-            NTabletPipe::TClientRetryPolicy::WithRetries()));
-        SendDataCenterSnapshot();
-    }
-
-    void TInvokeRequestHandlerActor::SendDataCenterSnapshot() {
-        if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
-            throw TExRace() << "Configuration changed while reconciling DC state with BSC";
-        }
-        auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
-        auto *command = request->Record.MutableRequest()->AddCommand()->MutableDefineDataCenterStates();
-        command->MutableDataCenter()->CopyFrom(Self->StorageConfig->GetDataCenterStates().GetDataCenter());
-        NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
-    }
-
     void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
-        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+        using EKind = TInvokeOperation::EKind;
+        std::optional<EKind> failover = Self->QueuedFailover(SelfId());
+        if (!failover) {
+            return;
+        }
+        if (OnLeasesRetired && failover == EKind::BridgeFailover) {
             // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
-        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
-                ControllerOp == EControllerOp::OTHER) {
-            throw TExRace() << "Config validation interrupted by bridge failover";
+        }
+        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER) {
+            const char *kind = failover == EKind::BridgeFailover ? "bridge" : "data center";
+            throw TExRace() << "Config validation interrupted by " << kind << " failover";
+        }
+        if (WaitingForReassignInputs && failover == EKind::DataCenterFailover) {
+            throw TExRace() << "Disk reassignment interrupted by data center failover";
         }
     }
 
@@ -993,30 +966,6 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr ev) {
         const auto& response = ev->Get()->Record.GetResponse();
-        if (DataCenterReconciliationDeadline) {
-            if (!response.GetSuccess()) {
-                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
-                    SelfId(), {}, nullptr, DataCenterRetryCookie));
-                return;
-            }
-            if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
-                throw TExRace() << "Configuration changed while reconciling DC state with BSC";
-            }
-            std::expected<TDataCenterStates, TString> applied = ParseDataCenterStates(response.GetAppliedDataCenterStates());
-            std::expected<TDataCenterStates, TString> desired = ParseDataCenterStates(Self->StorageConfig->GetDataCenterStates());
-            if (!response.HasAppliedDataCenterStates() || !applied || !desired || *applied != *desired) {
-                throw TExError() << "BSC did not acknowledge the current DC state snapshot";
-            }
-            DataCenterReconciliationDeadline = {};
-            if (DataCenterPreflight) {
-                DataCenterPreflight = false;
-                NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId);
-                return StartProposition(&ProposedStorageConfig);
-            }
-            AppliedDataCenterStates.emplace(response.GetAppliedDataCenterStates());
-            return StartCommitConfirmation();
-        }
-
         YDB_LOG_DEBUG("Received TEvControllerConfigResponse",
             {"marker", "NWDC80"},
             {"selfId", SelfId()},

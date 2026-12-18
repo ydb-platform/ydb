@@ -574,5 +574,5 @@ message TFeatureFlags {
     // Until either layout is complete, handoffs can also restore a missing copy.
     optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
-    optional bool EnableExportCancelledAutoDropping = 439 [default = false];
+    optional bool EnableExportCancelledAutoDropping = 440 [default = false];
 }

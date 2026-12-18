@@ -581,7 +581,9 @@ public:
                 {"#_this->SelfId", this->SelfId()},
                 {"txId", TxId});
         } else {
-            LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "TS3FileQueueActor" << ": " << this->SelfId() << ", TxId: " << TxId << ". " << "HandlePoison: owner passed away, shutting down");
+            YDB_LOG_INFO("TS3FileQueueActor HandlePoison: owner passed away, shutting down",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
         }
         AnswerPendingRequests();
         PassAway();

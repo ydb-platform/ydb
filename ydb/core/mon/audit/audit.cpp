@@ -86,7 +86,7 @@ TString ExtractAuditBody(const NHttp::THttpRequest& request) {
             json["password"] = "***";
             NJsonWriter::TBuf writer(NJsonWriter::HEM_UNSAFE, &maskedBody);
             try {
-                writer.WriteJsonValue(&json, false, PREC_AUTO_KEEP_FLOAT);
+                writer.WriteJsonValue(&json, false, PREC_AUTO);
             } catch (const NJsonWriter::TError&) {
                 YDB_LOG_WARN_COMP(NActorsServices::HTTP, "Failed to serialize masked POST /login body for audit");
                 // An empty result omits the body from both audit phases.
@@ -165,7 +165,6 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
         return;
     }
 
-<<<<<<< HEAD
     TString remoteAddress = ExtractRemoteAddress(request.Get());
 
     AddAuditLogPart("component", MONITORING_COMPONENT_NAME);
@@ -176,24 +175,9 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     if (!params.Empty()) {
         AddAuditLogPart("params", ToString(params));
     }
-    if (!request->Body.Empty()) {
-        TStringBuilder auditBody;
-        TStringBuf body = request->Body;
-        if (body.size() > MAX_AUDIT_BODY_SIZE) {
-            auditBody << body.SubString(0, MAX_AUDIT_BODY_SIZE) << TRUNCATED_SUFFIX;
-        } else {
-            auditBody << body;
-        }
-
+    if (const TString auditBody = ExtractAuditBody(*request); !auditBody.empty()) {
         AddAuditLogPart("body", auditBody);
     }
-=======
-    RemoteAddress = ExtractRemoteAddress(request.Get());
-    Method = TString(request->Method);
-    Url = TString(request->URL.Before('?'));
-    Params = ToString(request->URL.After('?'));
-    Body = ExtractAuditBody(*request);
->>>>>>> b484c89a2d0 (Mask passwords in monitoring audit logs for POST /login (#62749))
 }
 
 void TAuditCtx::AddAuditLogParts(const TAuditParts& parts) {

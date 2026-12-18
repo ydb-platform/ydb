@@ -1082,6 +1082,24 @@ private:
         }
 
         if (!Batch->num_rows()) {
+            // Empty batches skip the key type check in ISnapshotSchema::PrepareForModification.
+            for (const auto& key : KeyColumnPositions) {
+                const auto column = Batch->GetColumnByName(key.ColName);
+                if (!column) {
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Missing key column: " + key.ColName, ctx);
+                }
+                // ColumnShard stores Interval as int64 after in-place conversion.
+                const auto type = key.Type.GetTypeId() == NScheme::NTypeIds::Interval
+                    ? NScheme::TTypeInfo(NScheme::NTypeIds::Int64) : key.Type;
+                const auto expected = NArrow::GetArrowType(type);
+                if (!expected.ok()) {
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, expected.status().ToString(), ctx);
+                }
+                if (!(*expected)->Equals(column->type())) {
+                    return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "not equal type for column: "
+                        << key.ColName << ": " << (*expected)->ToString() << " vs " << column->type()->ToString(), ctx);
+                }
+            }
             return ReplyIfDone(ctx);
         }
         WriteBatchInLongTx(ctx);

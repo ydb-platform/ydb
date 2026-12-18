@@ -204,6 +204,18 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
         auto invalid = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
             NArrow::SerializeBatchNoCompression(missingKey), NArrow::SerializeSchema(*missingKey->schema())).GetValueSync();
         UNIT_ASSERT_EQUAL_C(invalid.GetStatus(), EStatus::SCHEME_ERROR, invalid.GetIssues().ToString());
+
+        auto msKey = batch->schema()->field(0)->WithType(arrow::timestamp(arrow::TimeUnit::MILLI));
+        auto msSchema = NArrow::SerializeSchema(*batch->schema()->SetField(0, msKey).ValueOrDie());
+        for (const auto& data : {TTestOlap::SampleBatch(false, 1), batch}) {
+            auto mismatch = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
+                NArrow::SerializeBatchNoCompression(data), msSchema).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(mismatch.GetStatus(), EStatus::BAD_REQUEST,
+                "rows: " << data->num_rows() << ", issues: " << mismatch.GetIssues().ToString());
+            if (!data->num_rows()) {
+                UNIT_ASSERT_STRING_CONTAINS(mismatch.GetIssues().ToString(), "timestamp[us] vs timestamp[ms]");
+            }
+        }
     }
 
     Y_UNIT_TEST(UpsertArrowBatch) {

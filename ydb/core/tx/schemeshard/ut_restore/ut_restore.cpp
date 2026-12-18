@@ -8625,6 +8625,21 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )");
     }
 
+    Y_UNIT_TEST(ChangefeedWithInvalidPartitionBoundary) {
+        const auto addArchive = [](auto& bucket, const TString& pkType, const TString& table) {
+            auto feed = GenChangefeed();
+            feed.Changefeed.second.Changefeed.Topic = R"(
+                partitioning_settings { min_active_partitions: 2 }
+                partitions { partition_id: 0 active: true key_range { to_bound: "invalid" } }
+                partitions { partition_id: 1 active: true key_range { from_bound: "invalid" } }
+                retention_period { seconds: 86400 }
+            )";
+            bucket.emplace(feed.Changefeed);
+            return AddedScheme(bucket, pkType, table);
+        };
+        TestImportChangefeeds({{"Table", "UTF8", 0, addArchive, 3}}, false, "", Ydb::StatusIds::CANCELLED);
+    }
+
     Y_UNIT_TEST_FLAG(ChangefeedTopicWithInvalidKnownField, EnableDataShardDirectPartImport) {
         TestImportChangefeeds({{"Table", "UTF8", 1, AddedScheme, 3}}, EnableDataShardDirectPartImport, R"(
             partition_write_speed_messages_per_second: "invalid"
@@ -12047,7 +12062,7 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
 
     class TKesusImportEnv {
     public:
-        explicit TKesusImportEnv(bool enableImport = true)
+        TKesusImportEnv()
             : Port(Ports.GetPort())
             , S3({}, TS3Mock::TSettings(Port))
             , Env(Runtime, TTestEnvOptions().EnablePermissionsExport(true).EnableChecksumsExport(true))
@@ -12056,10 +12071,6 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
             Runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
             Runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
             Runtime.GetAppData().FeatureFlags.SetEnableExportFiltering(true);
-            TControlBoard::SetValue(1, Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
-            if (enableImport) {
-                TControlBoard::SetValue(1, Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport);
-            }
         }
 
         ui64 CreateNode(const TString& name = "Original") {
@@ -12430,11 +12441,13 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
         }
     }
 
-    Y_UNIT_TEST_FLAGS(KesusImportDisabledByDefault, Fs, Encrypted) {
-        TKesusImportEnv t(false);
+    Y_UNIT_TEST_FLAGS(KesusImportDisabled, Fs, Encrypted) {
+        TKesusImportEnv t;
         t.CreateNode();
         t.Export(Fs, Encrypted);
-        UNIT_ASSERT_VALUES_EQUAL(t.Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get(), 0);
+        auto& control = t.Runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport;
+        UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, control);
         const ui64 id = t.StartImport(t.MakeImport(Fs, Encrypted));
         t.Finish(id, Ydb::StatusIds::CANCELLED, "unsupported scheme object type");
         t.AssertNotCreated();

@@ -413,6 +413,24 @@ selector_config:
         assert restored["config"]["log_config"] == overrides["log_config"]
 
 
+def test_node_config_init_preserves_split_config(tmp_path):
+    main = tmp_path / "config.yaml"
+    storage = tmp_path / "storage.yaml"
+    candidate = tmp_path / "candidate.yaml"
+    main.write_text("config: {}")
+    storage.write_text("config: {domain_name: StorageRoot}")
+    candidate.write_text("config: {domain_name: NewRoot}")
+    rejected = yatest.common.execute(
+        [ydb_bin(), "-y", "admin", "node", "config", "init", "--config-dir", str(tmp_path),
+         "--from-config", str(candidate)],
+        check_exit_code=False,
+    )
+    assert rejected.exit_code != 0
+    assert b"storage.yaml" in rejected.std_err
+    assert main.read_text() == "config: {}"
+    assert storage.read_text() == "config: {domain_name: StorageRoot}"
+
+
 class TestNodeConfigBootstrap(BaseCliTestWithDatabase):
     @classmethod
     def get_cluster_configurator(cls):
@@ -420,7 +438,7 @@ class TestNodeConfigBootstrap(BaseCliTestWithDatabase):
 
     def test_prepare_config_for_replacement_node(self, tmp_path):
         execute = self.execute_ydb_cli_command
-        fetch = ["-y", "admin", "storage", "fetch", "--dedicated-cluster-section"]
+        fetch = ["-y", "admin", "storage", "fetch"]
         original = yaml.safe_load(execute(fetch).stdout)
         config = yaml.safe_load(execute(["admin", "cluster", "config", "fetch"]).stdout)
         assert config["config"] == original["config"]

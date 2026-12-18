@@ -253,9 +253,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
         struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct NotReplicatedCount: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         using TKey = TableKey<ReplicationId>;
-        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId,
+            NotReplicatedCount>;
     };
 
     struct ChecksumResults: Table<14> {

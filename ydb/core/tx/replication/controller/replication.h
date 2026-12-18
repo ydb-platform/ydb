@@ -217,6 +217,7 @@ public:
     const TString& GetIssue() const;
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);
+    void SetProgressCallback(std::function<void()> callback);
     const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
 
     void SetNextTargetId(ui64 value);

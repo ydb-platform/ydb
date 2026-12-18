@@ -159,9 +159,11 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
     }
 
     Y_UNIT_TEST(NumericAndTypedValidationCannotBeBypassed) {
-        for (const auto value : {"0", "-1", "1.5", "null", "true", "+1", "18446744073709551616", "18446744073709551615"}) {
+        for (const auto value : {"0", "-1", "1.5", "null", "true", "+1", "18446744073709551616"}) {
             UNIT_ASSERT_EXCEPTION(ParseConfig(Minimal(TStringBuilder() << "timing: {state_poll_interval_seconds: " << value << "}\n")), yexception);
         }
+        Reject(Minimal("timing: {state_poll_interval_seconds: 18446744073709551615}\n"),
+            "state_poll_interval_seconds is too large");
         Reject(Minimal("health_endpoints_per_pile: 0\n"), "positive decimal integer");
         Reject(Minimal("health_endpoints_per_pile: 4294967296\n"), "too large");
         Reject(Minimal("logging: {level: unknown}\n"), "unsupported logging.level");

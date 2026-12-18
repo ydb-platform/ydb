@@ -29,6 +29,7 @@
 #include <ydb/core/tx/scheme_board/events_schemeshard.h>
 
 #include <ydb/library/pdisk_io/sector_map.h>
+#include <ydb/library/yaml_config/yaml_config_compress.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/util/random.h>
 
@@ -37,6 +38,7 @@
 
 #include <util/folder/tempdir.h>
 #include <util/generic/scope.h>
+#include <util/stream/file.h>
 #if defined(__linux__)
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_test_peer.h>
 #include <ydb/core/blobstorage/ddisk/ddisk.h>
@@ -1981,7 +1983,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
                     auto* proposed = oversized.MutableProposedStorageConfig();
                     *proposed = successor(*config);
-                    proposed->SetCompressedStorageYaml(TString(8_MB, 'x'));
+                    proposed->SetConfigComposite(TString(8_MB, 'x'));
                     NStorage::TDistributedConfigKeeper::UpdateFingerprint(proposed);
                     runtime.Send(new IEventHandle(warden, edge, new TWrite(path, std::move(oversized), true)));
                     const auto failed = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
@@ -2029,7 +2031,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             write(new TWrite(path, checkpoint, true), true);
             const auto child = successor(next);
             config->CopyFrom(child);
-            config->SetCompressedStorageYaml(TString(8_MB, 'x'));
+            config->SetConfigComposite(TString(8_MB, 'x'));
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
             runtime.Send(new IEventHandle(warden, edge, new TWrite(path, checkpoint, true)));
             const auto full = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
@@ -4924,7 +4926,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         ui32 StaticGroupId;
         TActorId NodeWardenId;
 
-        TStaticGroupProxyTestSetup(ui32 maxStaticNodeId, bool enableProxyMock = false)
+        TStaticGroupProxyTestSetup(ui32 maxStaticNodeId, bool enableProxyMock = false, const TString& configDirPath = {})
             : Runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>())
             , StaticGroupId(TGroupID(EGroupConfigurationType::Static, 1, 0).GetRaw())
         {
@@ -4939,6 +4941,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             appData.DynamicNameserviceConfig->MaxStaticNodeId = maxStaticNodeId;
 
             TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig(new TNodeWardenConfig());
+            nodeWardenConfig->ConfigDirPath = configDirPath;
             ObtainStaticKey(&nodeWardenConfig->StaticKey);
 
             auto* serviceSet = nodeWardenConfig->BlobStorageConfig->MutableServiceSet();
@@ -4994,6 +4997,37 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             });
         }
     };
+
+    Y_UNIT_TEST(RejectSplitControllerYaml) {
+        TTempDir dir;
+        TStaticGroupProxyTestSetup setup(100, false, dir.Name());
+        setup.Bootstrap();
+        const auto send = [&](const NKikimrBlobStorage::TYamlConfig& yaml) {
+            auto ev = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, setup.NodeId);
+            ev->Record.MutableYamlConfig()->CopyFrom(yaml);
+            setup.Runtime.Send(new IEventHandle(setup.NodeWardenId, {}, ev.release()), setup.NodeId);
+            setup.Runtime.Sim([&] { return setup.Runtime.HasImmediateEvents(); });
+        };
+
+        const TString original = "metadata: {kind: MainConfig, cluster: test, version: 1}\nconfig: {}\n";
+        const auto main = (dir.Path() / "config.yaml").GetPath();
+        NKikimrBlobStorage::TYamlConfig yaml;
+        yaml.SetMainConfigVersion(1);
+        yaml.SetCompressedMainConfig(NYamlConfig::CompressYamlString(original));
+        send(yaml);
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(main).ReadAll(), original);
+
+        yaml.SetMainConfigVersion(2);
+        yaml.SetCompressedMainConfig(NYamlConfig::CompressYamlString("metadata: {kind: MainConfig, cluster: test, version: 2}\nconfig: {}\n"));
+        // The controller can send only the version when the storage section hasn't changed.
+        yaml.SetStorageConfigVersion(0);
+        send(yaml);
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(main).ReadAll(), original);
+        yaml.SetCompressedStorageConfig(NYamlConfig::CompressYamlString("metadata: {kind: StorageConfig, cluster: test, version: 0}\nconfig: {}\n"));
+        send(yaml);
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(main).ReadAll(), original);
+        UNIT_ASSERT(!(dir.Path() / "storage.yaml").Exists());
+    }
 
     Y_UNIT_TEST(TestDynamicNodeLazyStaticGroupProxyCreation) {
         // MaxStaticNodeId = 0 means node 1 is a dynamic node

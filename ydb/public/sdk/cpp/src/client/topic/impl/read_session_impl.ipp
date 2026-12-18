@@ -424,6 +424,9 @@ bool TSingleClusterReadSessionImpl<UseMigrationProtocol>::Reconnect(const TPlain
         if (Aborting) {
             return false;
         }
+        if (ReaderMetrics) {
+            ReaderMetrics->GetBufferMetrics().FinishCreditStream(ConnectionGeneration);
+        }
         connectContext = ClientContext->CreateContext();
         connectTimeoutContext = ClientContext->CreateContext();
         if (!connectContext || !connectTimeoutContext) {
@@ -593,6 +596,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnConnect(
 
             if (st.Ok()) {
                 Processor = std::move(processor);
+                if (ReaderMetrics) {
+                    ReaderMetrics->GetBufferMetrics().StartCreditStream(ConnectionGeneration);
+                }
                 ConnectionAttemptsDone = 0;
                 InitImpl(deferred);
                 return;
@@ -723,6 +729,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ContinueReadingDataImp
                 return;
             }
             req.mutable_read_request()->set_bytes_size(ReadSizeBudget);
+            if (ReaderMetrics) {
+                ReaderMetrics->GetBufferMetrics().AdjustCredit(ConnectionGeneration, ReadSizeBudget);
+            }
             ReadSizeServerDelta += ReadSizeBudget;
             UpdateReadSizeBudgetCounter(ReadSizeBudget = 0);
         }
@@ -1122,6 +1131,8 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::T
                         break;
                     case TServerMessage<false>::kReadResponse:
                         if (ReaderMetrics) {
+                            ReaderMetrics->GetBufferMetrics().AdjustCredit(
+                                connectionGeneration, -ServerMessage->read_response().bytes_size());
                             ReaderMetrics->AddReceivedBytes(ServerMessage->read_response().bytes_size());
                         }
                         OnReadDoneImpl(std::move(*ServerMessage->mutable_read_response()), deferred);
@@ -1161,6 +1172,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::OnReadDone(NYdbGrpc::T
                     ReadFromProcessorImpl(deferred); // Read next.
                 }
             }
+        }
+        if (ReaderMetrics && !errorStatus.Ok()) {
+            ReaderMetrics->GetBufferMetrics().FinishCreditStream(connectionGeneration);
         }
     }
     if (!errorStatus.Ok()) {
@@ -1533,7 +1547,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         serverBytesSize = 0;
         Y_ABORT_UNLESS(decompressionInfo);
         if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
-            metricsTopic->ReceivedMessages.Add(static_cast<ui64>(decompressionInfo->GetMessagesInflight()));
+            metricsTopic->Receive(*decompressionInfo, receivedAt);
         }
 
         if (!decompressionInfo->PlanDecompressionTasks(AverageCompressionRatio,
@@ -1611,6 +1625,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
             return;
         }
 
+        if (ReaderMetrics) {
+            ReaderMetrics->GetBufferMetrics().AdjustCredit(ConnectionGeneration, -response.bytes_size());
+        }
         {
             // Send DirectReadAck.
             TClientMessage<false> req;
@@ -2211,7 +2228,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
     if (!Aborting) {
         Aborting = true;
         if (ReaderMetrics) {
-            ReaderMetrics->ResetPartitionAssignments();
+            ReaderMetrics->ResetOnAbort();
             ReaderMetrics->MarkSessionErrorsTerminal();
         }
         CallCloseCallbackImpl(deferred);
@@ -2277,6 +2294,9 @@ template<bool UseMigrationProtocol>
 void TSingleClusterReadSessionImpl<UseMigrationProtocol>::CallCloseCallbackImpl(TDeferredActions<UseMigrationProtocol>* deferred) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
+    if (ReaderMetrics) {
+        ReaderMetrics->GetBufferMetrics().FinishCreditStream(ConnectionGeneration);
+    }
     if (CloseCallback) {
         CloseCallback();
         CloseCallback = {};
@@ -3005,6 +3025,9 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvents(bool block, std::option
         } while (block && eventInfos.empty());
     }
 
+    if constexpr (!UseMigrationProtocol) {
+        ReleaseLocalBuffer(eventInfos, accumulator);
+    }
     accumulator.OnUserRetrievedEvent();
 
     std::vector<typename TAReadSessionEvent<UseMigrationProtocol>::TEvent> result;
@@ -3040,6 +3063,9 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvent(bool block, size_t maxBy
         } while (block && !eventInfo);
     }
 
+    if constexpr (!UseMigrationProtocol) {
+        ReleaseLocalBuffer(eventInfo, accumulator);
+    }
     accumulator.OnUserRetrievedEvent();
 
     if (eventInfo) {
@@ -3107,7 +3133,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
-                CountDeliveredMessages(data);
+                OnHandlerStart<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
@@ -3119,7 +3145,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
-                CountDeliveredMessages(data);
+                OnHandlerStart<TPartitionStreamImpl<false>>(data, eventsInfo);
             }
             typename TParent::TEvent event(std::move(data));
 
@@ -3206,6 +3232,9 @@ TDataDecompressionInfo<UseMigrationProtocol>::~TDataDecompressionInfo()
 {
     if (auto session = CbContext->LockShared()) {
         session->OnDecompressionInfoDestroy(CompressedDataSize, DecompressedDataSize, MessagesInflight, ServerBytesSize);
+        if (session->ReaderMetrics) {
+            session->ReaderMetrics->GetBufferMetrics().Release(this);
+        }
     }
 }
 
@@ -3752,6 +3781,11 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
 
                 if (auto session = parent->CbContext->LockShared()) {
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
+                    if constexpr (!UseMigrationProtocol) {
+                        if (session->ReaderMetrics) {
+                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), data.data());
+                        }
+                    }
                 }
 
                 if (codecResult.Messages.empty()) {

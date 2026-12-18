@@ -3,7 +3,10 @@
 #include "dq_block_hash_join_settings.h"
 #include "dq_join_filters.h"
 #include "dq_mark_join.h"
+#include "dq_rh_hash.h"
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -17,6 +20,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <util/str_stl.h>
 
@@ -410,6 +414,181 @@ template <typename Source> class TInMemoryHashJoin {
     size_t BuildCursor_ = 0;
 };
 
+// Keeps the first row of each key of an ANY input. The rows are split into hash buckets that spill
+// like the build side of the join.
+template <TSpillerSettings Settings> class TAnyRows {
+    struct TRowRef {
+        ui32 Page;
+        ui32 Row;
+    };
+    struct TNeverEqual {
+        bool operator()(TRowRef, TRowRef) const {
+            return false;
+        }
+    };
+    using TKeys = TDqRobinHoodHashSet<TRowRef, TNeverEqual, TMKQLAllocator<char>>;
+
+  public:
+    TAnyRows(ISpiller::TPtr spiller, const NPackedTuple::TTupleLayout* layout)
+        : Spiller_(spiller)
+        , Layout_(layout)
+        , Input_(std::in_place, std::move(spiller), layout)
+    {}
+
+    FetchResult<TPackResult> FetchRow(auto& source, std::predicate auto lowMemory) {
+        while (Input_) {
+            if (Input_->SpillWhile(lowMemory) == ESpillResult::Spilling) {
+                return Yield{};
+            }
+            for (int index = 0; index < Settings.Buckets; ++index) {
+                if (Input_->GetBuckets()[index].IsSpilled()) {
+                    Keys_[index].reset();
+                }
+            }
+            FetchResult<TPackResult> page = source.FetchRow();
+            switch (AsStatus(page)) {
+            case NYql::NUdf::EFetchStatus::Yield:
+                return Yield{};
+            case NYql::NUdf::EFetchStatus::Ok:
+                for (TSingleTuple row : GetPayload(page)) {
+                    AddRow(row, lowMemory);
+                }
+                break;
+            case NYql::NUdf::EFetchStatus::Finish:
+                for (std::optional<TKeys>& keys : Keys_) {
+                    keys.reset();
+                }
+                Buckets_ = std::move(Input_->GetBuckets());
+                Input_.reset();
+                break;
+            }
+        }
+        while (Ready_.empty()) {
+            if (BucketIndex_ == std::ssize(Buckets_)) {
+                return Finish{};
+            }
+            TBucket& bucket = Buckets_[BucketIndex_];
+            bucket.DetatchBuildingPage();
+            if (!bucket.IsSpilled()) {
+                std::ranges::move(bucket.ReleaseInMemoryPages(), std::back_inserter(Ready_));
+                ++BucketIndex_;
+                continue;
+            }
+            if (!Unique_) {
+                Unique_.emplace();
+                Keys_[BucketIndex_].emplace(TNeverEqual{}, InitialKeysCapacity);
+                NextRead_ = 0;
+            }
+            while (std::ssize(Reads_) < Settings.SpillingPagesAtTime && NextRead_ < std::ssize(*bucket.SpilledPages)) {
+                Reads_.push_back(Spiller_->Extract((*bucket.SpilledPages)[NextRead_++]));
+            }
+            if (!Reads_.empty()) {
+                if (!Reads_.front().IsReady()) {
+                    return Yield{};
+                }
+                std::optional<NYql::TChunkedBuffer> buffer = Reads_.front().ExtractValueSync();
+                Reads_.pop_front();
+                MKQL_ENSURE(buffer, "spilled ANY join page is lost");
+                AddUniqueRows(Parse(std::move(*buffer), Layout_));
+                continue;
+            }
+            // Spilled pages are older than the ones left in memory.
+            for (const TPackResult& page : bucket.ReleaseInMemoryPages()) {
+                AddUniqueRows(page);
+            }
+            Unique_->DetatchBuildingPage();
+            std::ranges::move(Unique_->ReleaseInMemoryPages(), std::back_inserter(Ready_));
+            Unique_.reset();
+            Keys_[BucketIndex_].reset();
+            ++BucketIndex_;
+        }
+        TPackResult page = std::move(Ready_.front());
+        Ready_.pop_front();
+        return One<TPackResult>{std::move(page)};
+    }
+
+  private:
+    static constexpr ui64 InitialKeysCapacity = 64;
+
+    void AddRow(TSingleTuple row, std::predicate auto lowMemory) {
+        const int index = Settings.BucketIndex(row);
+        TBucket& bucket = Input_->GetBuckets()[index];
+        std::optional<TKeys>& keys = Keys_[index];
+        if (!bucket.IsSpilled() && CanMatch(row)) {
+            if (!keys) {
+                keys.emplace(TNeverEqual{}, InitialKeysCapacity);
+            }
+            if (!InsertKey(*keys, bucket, row)) {
+                return;
+            }
+            if (!TryGrow(*keys, lowMemory)) {
+                keys.reset();
+                bucket.SpilledPages.emplace();
+            }
+        }
+        Input_->AddRow(row);
+    }
+
+    void AddUniqueRows(const TPackResult& page) {
+        TKeys& keys = *Keys_[BucketIndex_];
+        for (TSingleTuple row : page) {
+            if (!CanMatch(row) || InsertKey(keys, *Unique_, row)) {
+                Unique_->BuildingPage.AppendTuple(row, Layout_);
+                Unique_->DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>();
+                keys.CheckGrow();
+            }
+        }
+    }
+
+    bool CanMatch(TSingleTuple row) const {
+        return Layout_->KeysEqual(row.PackedData, row.OverflowBegin, row.PackedData, row.OverflowBegin);
+    }
+
+    bool InsertKey(TKeys& keys, const TBucket& bucket, TSingleTuple row) const {
+        const TRowRef ref{static_cast<ui32>(bucket.InMemoryPages().size()), static_cast<ui32>(bucket.BuildingPage.NTuples)};
+        bool isNew = false;
+        keys.InsertWithEqual(ref, NPackedTuple::Hash(row.PackedData), isNew, [&](TRowRef stored, TRowRef) {
+            const TSingleTuple first = Resolve(bucket, stored);
+            return Layout_->KeysEqual(first.PackedData, first.OverflowBegin, row.PackedData, row.OverflowBegin);
+        });
+        return isNew;
+    }
+
+    TSingleTuple Resolve(const TBucket& bucket, TRowRef ref) const {
+        const TPackResult& page = ref.Page < bucket.InMemoryPages().size() ? bucket.InMemoryPages()[ref.Page] : bucket.BuildingPage;
+        return {page.PackedTuples.data() + ref.Row * Layout_->TotalRowSize, page.Overflow.data()};
+    }
+
+    static bool TryGrow(TKeys& keys, std::predicate auto lowMemory) {
+        const ui64 capacity = keys.GetCapacity();
+        if (!RHHashTableNeedsGrow(keys.GetSize(), capacity)) {
+            return true;
+        }
+        const ui64 bytes = capacity * CalculateRHHashTableGrowFactor(capacity) * TKeys::GetCellSize();
+        const ui64 limit = TlsAllocState->GetLimit();
+        if (lowMemory() || (limit != 0 && TlsAllocState->GetAllocated() + bytes > limit)) {
+            return false;
+        }
+        try {
+            keys.CheckGrow();
+        } catch (const TMemoryLimitExceededException&) {
+            return false;
+        }
+        return true;
+    }
+
+    ISpiller::TPtr Spiller_;
+    const NPackedTuple::TTupleLayout* Layout_;
+    std::optional<TBucketsSpiller<Settings>> Input_;
+    std::array<std::optional<TKeys>, Settings.Buckets> Keys_;
+    TBuckets Buckets_;
+    int BucketIndex_ = 0;
+    std::optional<TBucket> Unique_;
+    int NextRead_ = 0;
+    TMKQLDeque<TFuturePage> Reads_;
+    TMKQLDeque<TPackResult> Ready_;
+};
+
 constexpr size_t PrefetchBatchRows = 32;
 
 template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class THybridHashJoin {
@@ -629,13 +808,15 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     };
 
     THybridHashJoin(TSides<Source> sources, TComputationContext& ctx, TString componentName,
-                    TSides<const NPackedTuple::TTupleLayout*> layouts,
+                    TSides<const NPackedTuple::TTupleLayout*> layouts, TSides<bool> any,
                     std::optional<TMarkJoinKeys> markKeys = std::nullopt)
         : Logger_(ctx, componentName)
         , Layouts_(layouts)
+        , Any_(any)
         , Spiller_(ctx.SpillerFactory ? ctx.SpillerFactory->CreateSpiller() : nullptr)
         , Sources_(std::move(sources))
     {
+        MKQL_ENSURE(!IsGrid || (!Any_.Build && !Any_.Probe), "ANY join requires equality keys");
         MKQL_ENSURE(Join.Mark == markKeys.has_value(), "mark keys must be set only for a mark join");
         if constexpr (Join.Mark) {
             Mark_.emplace(Spiller_, layouts, std::move(*markKeys));
@@ -671,6 +852,20 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
         return Layouts_.Build->Flatten(tuples);
+    }
+
+    FetchResult<TPackResult> FetchInput(Source& source, ESide side, std::predicate auto lowMemory) {
+        if (!Any_.SelectSide(side)) {
+            return source.FetchRow();
+        }
+        if (!AnyRows_) {
+            AnyRows_.emplace(Spiller_, Layouts_.SelectSide(side));
+        }
+        auto result = AnyRows_->FetchRow(source, lowMemory);
+        if (std::holds_alternative<NMiniKQL::Finish>(result)) {
+            AnyRows_.reset();
+        }
+        return result;
     }
 
     EFetchResult WaitWhileSpilling() {
@@ -798,7 +993,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         } else if (auto* s = std::get_if<FetchingBuild>(&State_)) {
             FetchingBuild& state = *s;
             if (!state.Pack.has_value()) {
-                FetchResult<TPackResult> var = state.Build.FetchRow();
+                FetchResult<TPackResult> var = FetchInput(state.Build, ESide::Build, notEnoughMemory);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
@@ -878,7 +1073,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         } else if (auto* s = std::get_if<Probing>(&State_)) {
             Probing& state = *s;
             if (!state.FetchedPack.has_value()) {
-                FetchResult<TPackResult> var = state.Probe.FetchRow();
+                FetchResult<TPackResult> var = FetchInput(state.Probe, ESide::Probe, notEnoughMemory);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
@@ -1264,6 +1459,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
   private:
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
+    const TSides<bool> Any_;
+    std::optional<TAnyRows<Settings>> AnyRows_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
     std::optional<TMarkJoin<Settings>> Mark_;
@@ -1301,6 +1498,9 @@ inline TBlockHashJoinSettings ParseHashJoinSettingsTuple(TRuntimeNode node) {
         for (ui32 i = 0; i < keys->GetValuesCount(); ++i) {
             settings.MarkKeys.push_back(AS_VALUE(TDataLiteral, keys->GetValue(i))->AsValue().Get<ui32>());
         }
+    }
+    if (settingsTuple->GetValuesCount() >= 5) {
+        settings.Any = GetAnyJoinSettings(AS_VALUE(TDataLiteral, settingsTuple->GetValue(4))->AsValue().Get<ui32>());
     }
     return settings;
 }
@@ -1408,6 +1608,7 @@ inline void ValidateMarkJoin(const TBlockHashJoinSettings& settings, EJoinKind k
     MKQL_ENSURE(!settings.LeftIsBuild(), "mark join requires the right side to be the build side");
     MKQL_ENSURE(keyCount > 0, "mark join requires join keys");
     MKQL_ENSURE(!filters, "mark join does not support join filters");
+    MKQL_ENSURE(settings.Any == EAnyJoinSettings::None, "mark join does not support ANY");
     MKQL_ENSURE(settings.MarkKeys.size() <= MaxMarkKeys, "too many mark keys");
     for (ui32 key : settings.MarkKeys) {
         MKQL_ENSURE(key < keyCount, "mark key index is out of range");

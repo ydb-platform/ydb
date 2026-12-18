@@ -242,6 +242,9 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     TPathId DomainPathId;
     TPathId TablePathId;
+    // Schema version resolved by KQP before compiling a STORED expression.
+    // Zero for builds created without a schema guard.
+    ui64 ExpectedTableSchemaVersion = 0;
     NKikimrSchemeOp::EIndexType IndexType = NKikimrSchemeOp::EIndexTypeInvalid;
 
     EBuildKind BuildKind = EBuildKind::BuildKindUnspecified;
@@ -715,6 +718,8 @@ public:
             TPathId(row.template GetValue<Schema::IndexBuild::TableOwnerId>(),
                     row.template GetValue<Schema::IndexBuild::TableLocalId>());
 
+        indexInfo->ExpectedTableSchemaVersion = row.template GetValueOrDefault<Schema::IndexBuild::ExpectedTableSchemaVersion>();
+        indexInfo->TargetName = row.template GetValueOrDefault<Schema::IndexBuild::ColumnBuildTargetName>();
         indexInfo->IndexName = row.template GetValue<Schema::IndexBuild::IndexName>();
         indexInfo->RebuildIndexName = row.template GetValueOrDefault<Schema::IndexBuild::RebuildIndexName>();
         indexInfo->IndexType = row.template GetValue<Schema::IndexBuild::IndexType>();

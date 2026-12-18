@@ -1542,6 +1542,8 @@ struct Schema : NIceDb::Schema {
         struct HnswWaitStartedAt : Column<61, NScheme::NTypeIds::Uint64> {};
         struct HnswPhase : Column<62, NScheme::NTypeIds::Uint32> {};
         struct HnswProbeRound : Column<63, NScheme::NTypeIds::Uint64> {};
+        struct ExpectedTableSchemaVersion : Column<64, NScheme::NTypeIds::Uint64> {};
+        struct ColumnBuildTargetName : Column<65, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -1607,7 +1609,9 @@ struct Schema : NIceDb::Schema {
             RebuildIndexName,
             HnswWaitStartedAt,
             HnswPhase,
-            HnswProbeRound
+            HnswProbeRound,
+            ExpectedTableSchemaVersion,
+            ColumnBuildTargetName
         >;
     };
 

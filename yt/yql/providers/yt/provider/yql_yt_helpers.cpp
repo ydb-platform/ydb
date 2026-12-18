@@ -6,12 +6,14 @@
 #include <functional>
 
 #include <yt/yql/providers/yt/lib/mkql_helpers/mkql_helpers.h>
+#include <yt/yql/providers/yt/lib/schema/schema.h>
+#include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yt/yql/providers/yt/provider/yql_yt_layers_integration.h>
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/opt/yql_yt_key_selector.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/config/yql_setting.h>
-#include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yql/essentials/core/dq_expr_nodes/dq_expr_nodes.h>
 #include <yql/essentials/core/dqs_expr_nodes/dqs_expr_nodes.h>
@@ -32,6 +34,7 @@
 #include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/yson/node/node_io.h>
+#include <library/cpp/yson/node/node_builder.h>
 
 #include <util/string/cast.h>
 #include <util/string/builder.h>
@@ -45,6 +48,13 @@ namespace NYql {
 
 using namespace NNodes;
 using namespace NNodes::NDq;
+
+TString GetTypeV3String(const TTypeAnnotationNode& type, ui64 nativeTypeCompatibility) {
+    NYT::TNode typeNode;
+    NYT::TNodeBuilder nodeBuilder(&typeNode);
+    NCommon::WriteTypeToYson(nodeBuilder, &type);
+    return NYT::NodeToCanonicalYsonString(RowSpecYqlTypeToYtComplexType(typeNode, nativeTypeCompatibility));
+}
 
 namespace {
 

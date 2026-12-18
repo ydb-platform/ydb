@@ -96,6 +96,8 @@ struct TNumDivInterval {
     static_assert(TOutput::Features & NYql::NUdf::TimeIntervalType, "Output must be interval type");
     static_assert(std::is_same_v<typename TOutput::TLayout, i64>, "Output layout type must be i64");
 
+    using TDivImpl = TIntegralDiv<typename TLeft::TLayout, typename TRight::TLayout, typename TOutput::TLayout>;
+
     static constexpr auto NullMode = TKernel::ENullMode::AlwaysNull;
 
     static NUdf::TUnboxedValuePod Execute(const NUdf::TUnboxedValuePod& left, const NUdf::TUnboxedValuePod& right)
@@ -106,50 +108,32 @@ struct TNumDivInterval {
             }
         }
 
-        const auto lv = static_cast<typename TOutput::TLayout>(left.template Get<typename TLeft::TLayout>());
-        const auto rv = static_cast<typename TOutput::TLayout>(right.template Get<typename TRight::TLayout>());
-
-        if (rv == 0) {
-            return NUdf::TUnboxedValuePod();
-        }
-
-        return NUdf::TUnboxedValuePod(lv / rv);
+        return TDivImpl::Execute(left, right);
     }
 
 #ifndef MKQL_DISABLE_CODEGEN
     static Value* Generate(Value* left, Value* right, const TCodegenContext& ctx, BasicBlock*& block)
     {
-        auto& context = ctx.Codegen.GetContext();
-        const auto bbMain = BasicBlock::Create(context, "bbMain", ctx.Func);
-        const auto bbDone = BasicBlock::Create(context, "bbDone", ctx.Func);
-        const auto resultType = Type::getInt128Ty(context);
-        const auto null = ConstantInt::get(resultType, 0);
-        const auto result = PHINode::Create(resultType, 3, "result", bbDone);
+        if constexpr (std::is_same_v<ui64, typename TRight::TLayout>) {
+            auto& context = ctx.Codegen.GetContext();
+            const auto rv = GetterFor<ui64>(right, context, block);
+            const auto rvOverflow = GenIsInt64Overflow<ui64>(rv, context, block);
+            const auto zero = SetterFor<i64>(ConstantInt::get(Type::getInt64Ty(context), 0), context, block);
+            const auto bbMain = BasicBlock::Create(context, "bbMain", ctx.Func);
+            const auto bbDone = BasicBlock::Create(context, "bbDone", ctx.Func);
+            const auto result = PHINode::Create(Type::getInt128Ty(context), 2, "result", bbDone);
+            BranchInst::Create(bbDone, bbMain, rvOverflow, block);
+            result->addIncoming(zero, block);
 
-        const auto rv = GetterFor<typename TRight::TLayout>(right, context, block);
-        const auto rvZero = CmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_EQ,
-                                            rv, ConstantInt::get(rv->getType(), 0), "rvZero", block);
-
-        BranchInst::Create(bbDone, bbMain, rvZero, block);
-        result->addIncoming(null, block);
-
-        block = bbMain;
-
-        const auto rvOverflow = GenIsInt64Overflow<typename TRight::TLayout>(rv, context, block);
-        const auto zero = SetterFor<typename TOutput::TLayout>(
-            ConstantInt::get(Type::getInt64Ty(context), 0), context, block);
-        const auto lval = StaticCast<typename TLeft::TLayout, typename TOutput::TLayout>(
-            GetterFor<typename TLeft::TLayout>(left, context, block), context, block);
-        const auto rval = StaticCast<typename TRight::TLayout, typename TOutput::TLayout>(
-            rv, context, block);
-        const auto div = BinaryOperator::CreateSDiv(lval, rval, "div", block);
-        const auto divResult = SetterFor<typename TOutput::TLayout>(div, context, block);
-        const auto res = SelectInst::Create(rvOverflow, zero, divResult, "res", block);
-
-        result->addIncoming(res, block);
-        BranchInst::Create(bbDone, block);
-        block = bbDone;
-        return result;
+            block = bbMain;
+            const auto div = TDivImpl::Generate(left, right, ctx, block);
+            result->addIncoming(div, block);
+            BranchInst::Create(bbDone, block);
+            block = bbDone;
+            return result;
+        } else {
+            return TDivImpl::Generate(left, right, ctx, block);
+        }
     }
 #endif
 };

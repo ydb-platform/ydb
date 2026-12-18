@@ -1,5 +1,6 @@
 #include "column_type_scenarios.h"
 #include "column_type_test_base.h"
+#include <yql/essentials/public/udf/udf_data_type.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -284,6 +285,113 @@ Y_UNIT_TEST_SUITE(KqpIntervalColumnShard) {
     }
 
     }   // namespace
+
+    Y_UNIT_TEST_TWIN(BulkUpsertTemporalValidation, Enabled) {
+        auto settings = TIntervalTraits::CreateSettings();
+        settings.AppConfig.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(Enabled);
+        TTestHelper helper(settings);
+        auto client = helper.GetKikimr().GetTableClient();
+        const auto invalidStatus = Enabled ? EStatus::BAD_REQUEST : EStatus::SUCCESS;
+        const auto check = [&](auto typeId, const std::shared_ptr<arrow::DataType>& type, i64 max) {
+            TTestHelper::TColumnTable table;
+            table.SetName(TStringBuilder() << "/Root/Temporal" << typeId << "_" << type->name())
+                .SetPrimaryKey({"id"}).SetSharding({"id"}).SetSchema({
+                    TTestHelper::TColumnSchema().SetName("id").SetType(NScheme::NTypeIds::Int32).SetNullable(false),
+                    TTestHelper::TColumnSchema().SetName("v").SetType(typeId),
+                });
+            helper.CreateTable(table);
+            for (const i64 value : {max, max + 1}) {
+                TTestHelper::TUpdatesBuilder updates(arrow::schema({
+                    arrow::field("id", arrow::int32(), false), arrow::field("v", type)}));
+                updates.AddRow().Add(1).AddNull();
+                updates.AddRow().Add(2).Add(value);
+                const auto batch = updates.BuildArrow();
+                const auto result = client.BulkUpsert(table.GetName(), EDataFormat::ApacheArrow,
+                    NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*batch->schema())).GetValueSync();
+                const auto expected = value == max ? EStatus::SUCCESS : invalidStatus;
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, table.GetName() << " " << result.GetIssues().ToString());
+                if (expected == EStatus::BAD_REQUEST) {
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "value in column v at row 1");
+                }
+            }
+            if (typeId == NScheme::NTypeIds::Interval64) {
+                const auto result = client.BulkUpsert(table.GetName(), EDataFormat::CSV, "3,-9223372036854775808\n").GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), invalidStatus, result.GetIssues().ToString());
+            }
+        };
+        check(NScheme::NTypeIds::Date, arrow::uint16(), NUdf::MAX_DATE - 1);
+        check(NScheme::NTypeIds::Datetime, arrow::uint32(), NUdf::MAX_DATETIME - 1);
+        check(NScheme::NTypeIds::Timestamp, arrow::uint64(), NUdf::MAX_TIMESTAMP - 1);
+        check(NScheme::NTypeIds::Timestamp, arrow::timestamp(arrow::TimeUnit::MICRO), NUdf::MAX_TIMESTAMP - 1);
+        check(NScheme::NTypeIds::Interval, arrow::duration(arrow::TimeUnit::MICRO), MaxValidInterval);
+        check(NScheme::NTypeIds::Date32, arrow::int32(), NUdf::MAX_DATE32);
+        check(NScheme::NTypeIds::Datetime64, arrow::int64(), NUdf::MAX_DATETIME64);
+        check(NScheme::NTypeIds::Timestamp64, arrow::int64(), NUdf::MAX_TIMESTAMP64);
+        check(NScheme::NTypeIds::Interval64, arrow::int64(), NUdf::MAX_INTERVAL64);
+    }
+
+    Y_UNIT_TEST_TWIN(BulkUpsertIntervalBounds, Wide) {
+        TTestHelper helper(TIntervalTraits::CreateSettings());
+        TTestHelper::TColumnTable table;
+        const auto typeId = Wide ? NScheme::NTypeIds::Interval64 : NScheme::NTypeIds::Interval;
+        table.SetName("/Root/Intervals").SetPrimaryKey({"id"}).SetSharding({"id"}).SetSchema({
+            TTestHelper::TColumnSchema().SetName("id").SetType(NScheme::NTypeIds::Int32).SetNullable(false),
+            TTestHelper::TColumnSchema().SetName("ival").SetType(typeId),
+        });
+        helper.CreateTable(table);
+        auto client = helper.GetKikimr().GetTableClient();
+
+        const auto checkArrow = [&](const std::shared_ptr<arrow::DataType>& type, i64 value, EStatus expected, i32 id = 2,
+                                    const char* issue = "Invalid Interval") {
+            TTestHelper::TUpdatesBuilder updates(arrow::schema({
+                arrow::field("id", arrow::int32(), false), arrow::field("ival", type)}));
+            updates.AddRow().Add(1).AddNull();
+            updates.AddRow().Add(id).Add(value);
+            const auto batch = updates.BuildArrow();
+            const auto result = client.BulkUpsert(table.GetName(), EDataFormat::ApacheArrow,
+                NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*batch->schema())).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+            if (expected == EStatus::BAD_REQUEST) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), issue);
+            }
+        };
+
+        const auto check = [&](i64 value, EStatus expected) {
+            TValueBuilder rows;
+            rows.BeginList()
+                .AddListItem().BeginStruct().AddMember("id").Int32(1)
+                    .AddMember("ival").EmptyOptional(Wide ? EPrimitiveType::Interval64 : EPrimitiveType::Interval).EndStruct()
+                .AddListItem().BeginStruct().AddMember("id").Int32(2).AddMember("ival");
+            if (Wide) {
+                rows.OptionalInterval64(TWideMicroseconds(value));
+            } else {
+                rows.OptionalInterval(value);
+            }
+            rows.EndStruct().EndList();
+            const auto proto = client.BulkUpsert(table.GetName(), rows.Build()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(proto.GetStatus(), expected, proto.GetIssues().ToString());
+
+            checkArrow(arrow::int64(), value, expected);
+            if (!Wide) {
+                checkArrow(arrow::duration(arrow::TimeUnit::MICRO), value, expected);
+            }
+        };
+
+        const i64 max = Wide ? NUdf::MAX_INTERVAL64 : MaxValidInterval;
+        check(-max, EStatus::SUCCESS);
+        check(max, EStatus::SUCCESS);
+        check(-max - 1, EStatus::BAD_REQUEST);
+        check(max + 1, EStatus::BAD_REQUEST);
+        check(Min<i64>(), EStatus::BAD_REQUEST);
+
+        if (!Wide) {
+            checkArrow(arrow::duration(arrow::TimeUnit::MICRO), 1234567, EStatus::SUCCESS, 3);
+            for (auto unit : {arrow::TimeUnit::SECOND, arrow::TimeUnit::MILLI, arrow::TimeUnit::NANO}) {
+                checkArrow(arrow::duration(unit), 1, EStatus::BAD_REQUEST, 3, "Expected duration[us] for Interval column ival");
+            }
+            helper.ReadData("SELECT ival FROM `/Root/Intervals` WHERE id = 3", "[[[1234567]]]");
+        }
+    }
 
     Y_UNIT_TEST(TestSimpleQueries, EQueryMode, ETableKind, ELoadKind) {
         const auto Scan = Arg<0>();

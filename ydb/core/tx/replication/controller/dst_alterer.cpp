@@ -1,4 +1,5 @@
 #include "dst_alterer.h"
+#include "index_replication.h"
 #include "logging.h"
 #include "private_events.h"
 #include "schema_sync.h"
@@ -47,9 +48,50 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         if (Kind == TReplication::ETargetKind::Topic) {
             DescribeTopic(false);
+        } else if (LegacyIndexPath && !IndexType) {
+            auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(LegacyIndexPath);
+            describe->Record.MutableOptions()->SetShowPrivateTable(true);
+            Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId), 0, ++DescribeCookie);
+            Become(&TThis::StateDescribeIndex);
         } else {
             AlterDst();
         }
+    }
+
+    STATEFN(StateDescribeIndex) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleIndex);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleIndex(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        if (ev->Cookie != DescribeCookie) {
+            return;
+        }
+
+        using EIndexTableType = TReplication::EIndexTableType;
+        const auto& record = ev->Get()->GetRecord();
+        if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
+            // Still detach by the persisted backing table path ID.
+            return AlterDst();
+        }
+        if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            return Error(record.GetStatus(), record.GetReason());
+        }
+        const auto& description = record.GetPathDescription();
+        if (!description.HasTableIndex()) {
+            return Error(NKikimrScheme::StatusSchemeError, "Destination index path is not a table index");
+        }
+        const auto& index = description.GetTableIndex();
+        IndexType = EIndexTableType::Ordinary;
+        if (NTableIndex::IsFulltextOrJsonIndex(index.GetType())) {
+            IndexType = EIndexTableType::FulltextOrJson;
+        } else if (IsFulltextRowIdIndex(index)) {
+            IndexType = EIndexTableType::RowId;
+        }
+        AlterDst();
     }
 
     void DescribeTopic(bool checkOwnership) {
@@ -335,7 +377,9 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     void Success() {
         YDB_LOG_INFO("Success");
 
-        Send(Parent, new TEvPrivate::TEvAlterDstResult(ReplicationId, TargetId));
+        auto result = MakeHolder<TEvPrivate::TEvAlterDstResult>(ReplicationId, TargetId);
+        result->IndexType = IndexType;
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -404,6 +448,7 @@ public:
         , DstPathId(settings.DstPathId)
         , ReplicationPathId(settings.ReplicationPathId)
         , DesiredState(settings.DesiredState)
+        , LegacyIndexPath(settings.LegacyIndexPath)
         , TopicMirror(std::move(topicMirror))
         , Switchover(switchover)
         , PartitionCount(partitionCount)
@@ -457,6 +502,8 @@ private:
     const TPathId DstPathId;
     const TPathId ReplicationPathId;
     const TReplication::EState DesiredState;
+    const TString LegacyIndexPath;
+    std::optional<TReplication::EIndexTableType> IndexType;
     const TTopicMirrorSettings TopicMirror;
     const bool Switchover;
     const ui32 PartitionCount; // 0: keep the destination's
@@ -510,6 +557,8 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         .DstPathId = target->GetDstPathId(),
         .DesiredState = desiredState,
         .ReplicationPathId = replication->GetPathId(),
+        .LegacyIndexPath = !removing && target->GetConfig()->GetIndexTableType() == TReplication::EIndexTableType::Unknown
+            ? TString(ExtractParent(target->GetDstPath())) : TString(),
     });
 }
 

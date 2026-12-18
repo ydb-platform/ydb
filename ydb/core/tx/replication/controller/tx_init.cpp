@@ -200,9 +200,19 @@ class TController::TTxInit: public TTxBase {
             case TReplication::ETargetKind::Table:
                 config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath);
                 break;
-            case TReplication::ETargetKind::IndexTable:
-                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl);
+            case TReplication::ETargetKind::IndexTable: {
+                using EIndexTableType = TReplication::EIndexTableType;
+                auto indexType = EIndexTableType::Unknown;
+                if (rowset.GetValueOrDefault<Schema::Targets::RowIdIndex>(false)) {
+                    indexType = EIndexTableType::RowId;
+                } else if (rowset.GetValueOrDefault<Schema::Targets::FulltextOrJsonIndex>(false)) {
+                    indexType = EIndexTableType::FulltextOrJson;
+                } else if (rowset.HaveValue<Schema::Targets::RowIdIndex>() && rowset.HaveValue<Schema::Targets::FulltextOrJsonIndex>()) {
+                    indexType = EIndexTableType::Ordinary;
+                }
+                config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl, indexType);
                 break;
+            }
             case TReplication::ETargetKind::Transfer:
                 config = std::make_shared<TTargetTransfer::TTransferConfig>(srcPath, dstPath, replication->GetConfig());
                 break;

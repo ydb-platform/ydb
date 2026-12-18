@@ -378,6 +378,7 @@ namespace NKikimr::NStorage {
         TString state;
         NKikimrBlobStorage::TStorageConfig config(*Self->StorageConfig);
         bool pileListChanged = false;
+        ui32 levelBeforeLocalLeases = 0;
 
         try {
             auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
@@ -460,7 +461,7 @@ namespace NKikimr::NStorage {
                     Self->StorageConfigYaml ? &currentStorage : nullptr, true);
                 if (auto error = UpdatePileRegistry(bridgeConfig, &config,
                         Self->Cfg->BridgeConfig ? &*Self->Cfg->BridgeConfig : nullptr,
-                        Self->MainConfigYaml ? &currentBridgeConfig : nullptr, &pileListChanged)) {
+                        Self->MainConfigYaml ? &currentBridgeConfig : nullptr, &pileListChanged, &levelBeforeLocalLeases)) {
                     throw TExError() << *error;
                 }
             }
@@ -495,8 +496,9 @@ namespace NKikimr::NStorage {
             }
         };
 
+        const ui32 currentFeatureLevel = GetRequiredBridgeFeatureLevel(*Self->StorageConfig);
         const ui32 requiredFeatureLevel = GetRequiredBridgeFeatureLevel(ProposedStorageConfig);
-        if (pileListChanged || requiredFeatureLevel > GetRequiredBridgeFeatureLevel(*Self->StorageConfig)) {
+        if (pileListChanged || levelBeforeLocalLeases > currentFeatureLevel) {
             // every node connected to the cluster must take pile ids from pile registry; static nodes being removed
             // from the config, as well as the nodes of piles not allowing connections (INACTIVE and DISCONNECTED ones),
             // don't take part in the cluster; the ones of lower feature level are refused when their pile is back
@@ -524,6 +526,10 @@ namespace NKikimr::NStorage {
             RequireBridgeCapability(Max<ui32>(BridgeFeatureLevelPileOps, requiredFeatureLevel),
                 std::move(requiredNodeIds), std::move(ignoredNodeIds),
                 std::move(proceed));
+        } else if (requiredFeatureLevel > currentFeatureLevel) {
+            // Only local leases raised the required level. Check all connected nodes.
+            // Returning nodes catch up through config exchange or are refused until upgraded.
+            RequireBridgeCapability(requiredFeatureLevel, {}, {}, std::move(proceed));
         } else {
             proceed();
         }

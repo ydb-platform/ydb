@@ -30,7 +30,10 @@ bool TGeneralSerializedSlice::GroupBlobsImpl(const NSplitter::TGroupFeatures& fe
             InternalSplitsCount);
         normalizedChunks.Reserve(i->GetChunks().size() * 2);
         auto chunksInit = i->BuildBlobChunks(features.GetSplitSettings().GetMaxBlobSize(), Schema, Counters, InternalSplitsCount);
-        for (auto&& c : chunksInit) {
+        if (!chunksInit) {
+            return false;
+        }
+        for (auto&& c : *chunksInit) {
             normalizedChunks.AddChunk(std::move(c));
         }
         chunksPreparation.emplace(i->GetEntityId(), normalizedChunks.Normalize());

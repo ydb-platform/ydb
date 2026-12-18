@@ -17,6 +17,8 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/builder.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/random/fast.h>
+
 #include <limits>
 
 namespace NKikimr::NKqp {
@@ -563,6 +565,98 @@ Y_UNIT_TEST_SUITE(KqpOlapWrite) {
         helper.SendDataViaActorSystem("/Root/RowSizeLimitTable", makeBatch(3, 10, 10));
         helper.SendDataViaActorSystem("/Root/RowSizeLimitTable", makeBatch(4, 600, 500), Ydb::StatusIds::BAD_REQUEST);
         checkStored(2, 300);
+    }
+
+    // A text that does not compress.
+    TString RandomText(const ui32 length) {
+        TReallyFastRng32 rng(length);
+        TString result;
+        for (ui32 i = 0; i < length; ++i) {
+            result.push_back(static_cast<char>('a' + rng.Uniform(26)));
+        }
+        return result;
+    }
+
+    // A row can take more bytes in a blob than in the write. A JSON document keeps a string that repeats under many keys once,
+    // the sub columns keep it for every key. Such a row is within the row size limit, the shard rejects it when it does not fit into a blob.
+    Y_UNIT_TEST(JsonSubColumnsRowOverBlobSize) {
+        // a blob is under 10 KiB with the settings of this controller
+        auto csController = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NKikimr::NYDBTest::NColumnShard::TController>();
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        auto queryClient = kikimr.GetQueryClient();
+
+        TTypedLocalHelper helper("Utf8", kikimr);
+        helper.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/JsonTable` (
+                id Int32 NOT NULL,
+                doc JsonDocument,
+                PRIMARY KEY (id)
+            )
+            WITH (STORE = COLUMN);
+        )");
+        helper.ExecuteSchemeQuery("ALTER OBJECT `/Root/JsonTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=doc, "
+                                  "`DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`);");
+
+        const auto upsertDocument = [&](const i32 id, const ui32 keysCount, const TString& value) {
+            TStringBuilder query;
+            query << "UPSERT INTO `/Root/JsonTable` (id, doc) VALUES (" << id << ", JsonDocument('{";
+            for (ui32 i = 0; i < keysCount; ++i) {
+                query << (i ? "," : "") << "\"key" << i << "\":\"" << value << "\"";
+            }
+            query << "}'));";
+            return queryClient.ExecuteQuery(TString(query), NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        };
+
+        {
+            const auto result = upsertDocument(1, 1, RandomText(1000));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        {
+            const auto result = upsertDocument(2, 64, RandomText(10));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        {
+            // about 2 KiB in the write, 64 KiB in the sub columns
+            const auto result = upsertDocument(3, 64, RandomText(1000));
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::BAD_REQUEST, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "cannot split data for appropriate blobs size");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(helper.GetQueryResult("SELECT COUNT(*) FROM `/Root/JsonTable`;"), "[[2u]]");
+    }
+
+    // The same for a bulk upsert, the shard collects such writes in a buffer: a value that does not fit into a blob rejects the write.
+    Y_UNIT_TEST(BulkUpsertRowOverBlobSize) {
+        // a blob is under 10 KiB with the settings of this controller
+        auto csController = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NKikimr::NYDBTest::NColumnShard::TController>();
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        TKikimrRunner kikimr(settings);
+
+        TTypedLocalHelper helper("Utf8", kikimr);
+        helper.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/TextTable` (
+                id Int32 NOT NULL,
+                text Utf8,
+                PRIMARY KEY (id)
+            )
+            WITH (STORE = COLUMN);
+        )");
+
+        const auto makeBatch = [](const i32 id, const ui32 textLength) {
+            arrow::Int32Builder ids;
+            arrow::StringBuilder texts;
+            UNIT_ASSERT(ids.Append(id).ok());
+            const TString text = RandomText(textLength);
+            UNIT_ASSERT(texts.Append(text.data(), text.size()).ok());
+            std::vector<std::shared_ptr<arrow::Array>> arrays(2);
+            UNIT_ASSERT(ids.Finish(&arrays[0]).ok());
+            UNIT_ASSERT(texts.Finish(&arrays[1]).ok());
+            const auto schema = arrow::schema({ arrow::field("id", arrow::int32(), false), arrow::field("text", arrow::utf8()) });
+            return arrow::RecordBatch::Make(schema, 1, arrays);
+        };
+        helper.SendDataViaActorSystem("/Root/TextTable", makeBatch(1, 6000));
+        helper.SendDataViaActorSystem("/Root/TextTable", makeBatch(2, 20000), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(helper.GetQueryResult("SELECT COUNT(*) FROM `/Root/TextTable`;"), "[[1u]]");
     }
 
     Y_UNIT_TEST(MultiWriteInTimeDiffSchemas) {

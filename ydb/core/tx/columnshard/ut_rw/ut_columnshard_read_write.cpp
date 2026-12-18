@@ -2518,8 +2518,9 @@ Y_UNIT_TEST_SUITE(EvWrite) {
     }
 
     // A row is a key and the lengths of its string values, so a row takes 8 bytes and the sum of the lengths.
+    // The values are the same letter repeated, or a random text that does not compress.
     std::shared_ptr<arrow::RecordBatch> MakeRowsBatch(
-        const std::vector<NArrow::NTest::TTestColumn>& columns, const std::vector<std::vector<ui64>>& rows) {
+        const std::vector<NArrow::NTest::TTestColumn>& columns, const std::vector<std::vector<ui64>>& rows, const bool compressible = true) {
         arrow::UInt64Builder keys;
         std::vector<std::unique_ptr<arrow::StringBuilder>> values;
         for (ui32 i = 1; i < columns.size(); ++i) {
@@ -2529,7 +2530,8 @@ Y_UNIT_TEST_SUITE(EvWrite) {
             UNIT_ASSERT_VALUES_EQUAL(row.size(), columns.size());
             UNIT_ASSERT(keys.Append(row[0]).ok());
             for (ui32 i = 1; i < row.size(); ++i) {
-                UNIT_ASSERT(values[i - 1]->Append(std::string(row[i], 'a')).ok());
+                const TString value = compressible ? TString(row[i], 'a') : NUnitTest::RandomString(row[i], row[0] * columns.size() + i);
+                UNIT_ASSERT(values[i - 1]->Append(value.data(), value.size()).ok());
             }
         }
         std::vector<std::shared_ptr<arrow::Array>> arrays(columns.size());
@@ -2630,6 +2632,23 @@ Y_UNIT_TEST_SUITE(EvWrite) {
             UNIT_ASSERT(NOlap::CheckRowsSize(batch, 117).IsSuccess());
             checkFail(batch, 116, "row size of 117 bytes exceeds the limit of 116 bytes");
         }
+        {
+            // a NULL that holds 100 bytes in the buffer: they are written to the blob, so they are counted
+            arrow::UInt64Builder keys;
+            UNIT_ASSERT(keys.Append(1).ok());
+            std::shared_ptr<arrow::Array> keysArray;
+            UNIT_ASSERT(keys.Finish(&keysArray).ok());
+            const std::vector<i32> offsets = { 0, 100 };
+            const ui8 validity = 0;
+            const std::shared_ptr<arrow::Array> strings = std::make_shared<arrow::StringArray>(1, arrow::Buffer::Wrap(offsets),
+                arrow::Buffer::FromString(std::string(100, 'a')), std::make_shared<arrow::Buffer>(&validity, 1), 1);
+            UNIT_ASSERT(strings->IsNull(0));
+            const auto schema = arrow::schema({ arrow::field("key", arrow::uint64()), arrow::field("string", arrow::utf8()) });
+            const std::vector<std::shared_ptr<arrow::Array>> arrays = { keysArray, strings };
+            const auto batch = arrow::RecordBatch::Make(schema, 1, arrays);
+            UNIT_ASSERT(NOlap::CheckRowsSize(batch, 108).IsSuccess());
+            checkFail(batch, 107, "row size of 108 bytes exceeds the limit of 107 bytes");
+        }
     }
 
     Y_UNIT_TEST(RowSizeLimit) {
@@ -2700,6 +2719,36 @@ Y_UNIT_TEST_SUITE(EvWrite) {
         CheckWriteCompleted(WriteBatch(
             runtime, sender, ++writeId, tableId, MakeRowsBatch(columns, { { 1, 500, 492 } }), columns, NEvWrite::EModificationType::Replace));
         UNIT_ASSERT_VALUES_EQUAL(ReadRowSizes(runtime, tableId, CommitWrites(runtime, sender, 104)), "1:500+492,2:10+10");
+    }
+
+    // What the row size limit does not stop: a value that does not fit into a blob even alone. Such a write aborted the shard in the splitter.
+    Y_UNIT_TEST(RowOverBlobSize) {
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        // a blob is under 10 KiB with the settings of this controller
+        auto csDefaultControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        runtime.GetAppData().ColumnShardConfig.SetMaxRowSizeBytes(0);
+
+        const ui64 tableId = 1;
+        const auto columns = RowSizeTestColumns();
+        Y_UNUSED(PrepareTablet(runtime, tableId, columns));
+        TActorId sender = runtime.AllocateEdgeActor();
+        ui64 writeId = 0;
+        const auto write = [&](const std::vector<std::vector<ui64>>& rows) {
+            return WriteBatch(
+                runtime, sender, ++writeId, tableId, MakeRowsBatch(columns, rows, false), columns, NEvWrite::EModificationType::Upsert);
+        };
+        const TString reason = "cannot split data for appropriate blobs size";
+
+        // a chunk of one row is not split
+        CheckWriteRejected(write({ { 1, 20000, 1 } }), reason);
+        // a chunk of two rows is to be split into more parts than it has rows
+        CheckWriteRejected(write({ { 1, 20000, 1 }, { 2, 20000, 1 } }), reason);
+        // the chunk is split by rows, the part with the row 3 is too big still
+        CheckWriteRejected(write({ { 1, 10, 1 }, { 2, 10, 1 }, { 3, 20000, 1 }, { 4, 10, 1 } }), reason);
+        // every row fits into a blob of its own
+        CheckWriteCompleted(write({ { 5, 6000, 1 }, { 6, 6000, 1 }, { 7, 6000, 1 } }));
+        UNIT_ASSERT_VALUES_EQUAL(ReadRowSizes(runtime, tableId, CommitWrites(runtime, sender, 100)), "5:6000+1,6:6000+1,7:6000+1");
     }
 
     // Writes rows with a value of valueSize bytes each, the row size limit and the blob size are the default ones. The values do not compress.

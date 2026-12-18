@@ -66,6 +66,7 @@ TConclusionStatus CheckRowsSize(const std::shared_ptr<arrow::RecordBatch>& batch
     for (i64 row = 0; row < batch->num_rows(); ++row) {
         ui64 rowSize = fixedSize;
         for (auto&& column : binaryColumns) {
+            // the bytes a NULL holds in the buffer are counted as well: they are written to the blob as they are
             rowSize += column->value_length(row);
         }
         for (auto&& column : otherColumns) {

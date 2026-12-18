@@ -14,6 +14,7 @@
 #include <ydb/core/grpc_services/rpc_export_base.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
@@ -5105,6 +5106,355 @@ state: STATE_ENABLED
         gen.Check();
     }
 
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST_TWIN(RestoreStaticChangefeedPartitionCount, utf8Key) {
+        Env();
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableChangefeedsExport(true);
+        flags.SetEnableChangefeedsImport(true);
+
+        ui64 txId = 100;
+        TStringBuilder table;
+        table << Sprintf(R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "%s" }
+            KeyColumnNames: ["key"]
+            PartitionConfig {
+                PartitioningPolicy { MinPartitionsCount: 5 }
+            }
+        )", utf8Key ? "Utf8" : "Int64");
+        for (ui32 i = 1; i < 15; ++i) {
+            table << Sprintf(R"(SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } })",
+                (utf8Key ? Sprintf(R"(Text: "%02u")", i) : Sprintf("Int64: %u", i)).c_str());
+        }
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", table);
+        Env().TestWaitNotification(Runtime(), txId);
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        const auto shards = GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 15);
+        NKikimrSchemeOp::TSplitMergeTablePartitions merge;
+        for (ui32 i = 0; i < 11; ++i) {
+            merge.AddSourceTabletId(shards[i]);
+        }
+        TestSplitTable(Runtime(), ++txId, "/MyRoot/Table", merge.DebugString());
+        Env().TestWaitNotification(Runtime(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Table").size(), 5);
+
+        const auto source = DescribePrivatePath(Runtime(), "/MyRoot/Table/feed/streamImpl", true);
+        const auto& original = source.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(original.PartitionsSize(), 15);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "Backup" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        Ydb::Topic::DescribeTopicResult exportedTopic;
+        const auto content = GetS3FileContent("/Backup/feed/topic_description.pb");
+        UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(content, &exportedTopic), content);
+        const auto& partitioning = exportedTopic.partitioning_settings();
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.min_active_partitions(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(partitioning.auto_partitioning_settings().strategy(),
+            Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED);
+
+        UNIT_ASSERT_VALUES_EQUAL(exportedTopic.partitions_size(), original.PartitionsSize());
+        for (int i = 0; i < exportedTopic.partitions_size(); ++i) {
+            const auto& saved = exportedTopic.partitions(i);
+            const auto& partition = original.GetPartitions(i);
+            UNIT_ASSERT_VALUES_EQUAL(saved.partition_id(), partition.GetPartitionId());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().from_bound(), partition.GetKeyRange().GetFromBound());
+            UNIT_ASSERT_VALUES_EQUAL(saved.key_range().to_bound(), partition.GetKeyRange().GetToBound());
+        }
+
+        TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_prefix: "Backup" destination_path: "/MyRoot/Restored" }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetImport(Runtime(), txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        UNIT_ASSERT_VALUES_EQUAL(GetTableShards(Runtime(), TTestTxConfig::SchemeShard, "/MyRoot/Restored").size(), 5);
+        const auto restored = DescribePrivatePath(Runtime(), "/MyRoot/Restored/feed/streamImpl", true);
+        const auto& topic = restored.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions().size(), 15);
+        const auto& config = topic.GetPQTabletConfig();
+        UNIT_ASSERT(!config.HasPartitionStrategy());
+        UNIT_ASSERT_VALUES_EQUAL(config.PartitionKeySchemaSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionKeySchema(0).SerializeAsString(),
+            original.GetPQTabletConfig().GetPartitionKeySchema(0).SerializeAsString());
+        for (size_t i = 0; i < topic.PartitionsSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(topic.GetPartitions(i).GetKeyRange().SerializeAsString(),
+                original.GetPartitions(i).GetKeyRange().SerializeAsString());
+        }
+
+        bool delivered = false;
+        auto observer = Runtime().template AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
+            const auto& response = *ev->Get();
+            if (response.IsSuccess() && response.Record.GetPartitionResponse().CmdWriteResultSize() == 1) {
+                delivered = true;
+            }
+        });
+        const i64 numericKey = 0;
+        const TCell key = utf8Key ? TCell("00", 2) : TCell::Make(numericKey);
+        WriteOp(Runtime(), TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Restored", 0,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT, {1}, TSerializedCellMatrix({key}, 1, 1), true);
+        Runtime().WaitFor("CDC write to the restored topic", [&] { return delivered; }, TDuration::Seconds(30));
+    }
+
+    Y_UNIT_TEST(SourceDatabaseRecordedForRowTable) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetSourceDatabase(), "/MyRoot");
+    }
+
+    // A feed created after the copy but before the backup reads the source description is in that
+    // description, yet did not exist when the data was copied, so it must not count.
+    Y_UNIT_TEST(AsyncReplicationFeedCreatedAfterCopyIsExcluded) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        ui64 txId = 100;
+        TestCreateTable(Runtime(), ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Utf8" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        // The transfer's txId is allocated only after the copy completes, and the backup is built
+        // from the source description after that.
+        bool copied = false;
+        auto copies = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
+                copied = true;
+            }
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> transfers(Runtime(), [&](auto&) {
+            return copied;
+        });
+
+        const ui64 exportId = ++txId;
+        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("transfer txId", [&] { return !transfers.empty(); });
+
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "late_feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+                UserAttributes { Key: "__async_replication" Value: "true" }
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        transfers.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot");
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT(feeds);
+        UNIT_ASSERT_C(feeds->empty(), "a feed created after the copy does not cover it");
+    }
+
+    // An exported index implementation table records its own feeds, in the parent's index list.
+    Y_UNIT_TEST(IndexAsyncReplicationFeedsRecordedInMetadata) {
+        EnvOptions().EnableIndexMaterialization(true);
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        ui64 txId = 100;
+        TestCreateIndexedTable(Runtime(), ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "index"
+              KeyColumnNames: ["value"]
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestCreateCdcStream(Runtime(), ++txId, "/MyRoot/Table/index", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+                Name: "index_feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                State: ECdcStreamStateReady
+                UserAttributes { Key: "__async_replication" Value: "true" }
+            }
+        )");
+        Env().TestWaitNotification(Runtime(), txId);
+
+        TestExport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              include_index_data: true
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port()));
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot");
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        UNIT_ASSERT(metadata.GetAsyncReplicationFeeds());
+        UNIT_ASSERT(metadata.GetAsyncReplicationFeeds()->empty());
+        const auto& indexes = metadata.GetIndexes();
+        UNIT_ASSERT(indexes);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexes->at(0).ImplTablePrefix, "index/indexImplTable");
+        const auto& feeds = indexes->at(0).AsyncReplicationFeeds;
+        UNIT_ASSERT(feeds);
+        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(feeds->at(0).Name, "index_feed");
+    }
+
+    Y_UNIT_TEST_TWIN(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
+
+        const TVector<TString> changefeeds = {
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "repl_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                    UserAttributes { Key: "__async_replication" Value: "true" }
+                }
+            )",
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "user_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                }
+            )",
+        };
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
+        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
+        UNIT_ASSERT((*feeds)[0].CreateStep);
+
+        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
+        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
+    }
+
+    Y_UNIT_TEST(NoAsyncReplicationFeedsIsRecordedAsKnownEmpty) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT_C(feeds, "known-and-empty must be distinguishable from unknown");
+        UNIT_ASSERT(feeds->empty());
+    }
+
+>>>>>>> 14caae984af (Preserve static CDC partition counts on S3 import (#62630))
     Y_UNIT_TEST(SchemaMapping) {
         RunS3({
             R"(

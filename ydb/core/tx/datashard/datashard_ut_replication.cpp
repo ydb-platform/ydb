@@ -1897,6 +1897,55 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             "value = 11, user = 4, ts = 1\nvalue = 22, user = 5, ts = 100\nvalue = 33, user = 6, ts = 1");
     }
 
+    Y_UNIT_TEST(ShouldTransferLockChangeRecordsWhenSourceRepliesAfterTimeout) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+            TChange{.Offset = 1, .WriteTxId = 123, .Key = 5, .Value = 55},
+        });
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, std::unique_ptr<IEventHandle>> heldReplies;
+        THashSet<IEventHandle*> releasedReplies;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            ev->Get()->Record.SetMaxBytes(1);
+            if (auto held = heldReplies.find(ev->Sender); held != heldReplies.end()) {
+                releasedReplies.insert(held->second.get());
+                runtime.Send(held->second.release(), 0, true);
+                heldReplies.erase(held);
+            }
+        });
+        auto replies = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            IEventHandle* reply = ev.Get();
+            if (!releasedReplies.erase(reply)) {
+                const TActorId recipient = ev->Recipient;
+                heldReplies[recipient].reset(ev.Release());
+            }
+        });
+
+        // when
+        WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        // then
+        WaitForContent(server, "/Root/table-1/by_value/indexImplTable", "value = 11, key = 1\nvalue = 55, key = 5");
+    }
+
     Y_UNIT_TEST(AsyncIndexNewSourceAfterPageFault) {
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));

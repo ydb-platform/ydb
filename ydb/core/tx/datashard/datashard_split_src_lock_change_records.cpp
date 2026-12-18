@@ -93,6 +93,12 @@ NKikimrTxDataShard::TLockChangeRecordsPage BuildLockChangeRecordsPage(TSelectedL
     return page;
 }
 
+THolder<TEvDataShard::TEvLockChangeRecords> MakeLockChangeRecordsReply(NKikimrTxDataShard::TEvLockChangeRecords::EStatus status) {
+    auto reply = MakeHolder<TEvDataShard::TEvLockChangeRecords>();
+    reply->Record.SetStatus(status);
+    return reply;
+}
+
 }
 
 class TDataShard::TTxReadLockChangeRecordsPage : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -115,6 +121,10 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto& request = Ev->Get()->Record;
+        if (!Self->IsSendingSplitSnapshotTo(request.GetDstTabletId())) {
+            Reply = MakeLockChangeRecordsReply(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE);
+            return true;
+        }
         const ui64 maxBytes = request.HasMaxBytes()
             ? Min(MaxLockChangeRecordsPageBytes, request.GetMaxBytes())
             : MaxLockChangeRecordsPageBytes;
@@ -123,8 +133,7 @@ public:
             return false;
         }
 
-        Reply = MakeHolder<TEvDataShard::TEvLockChangeRecords>();
-        Reply->Record.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::OK);
+        Reply = MakeLockChangeRecordsReply(NKikimrTxDataShard::TEvLockChangeRecords::OK);
         *Reply->Record.MutablePage() = BuildLockChangeRecordsPage(std::move(*selected));
         YDB_LOG_DEBUG_CTX(ctx, "Sending lock change records to dstTablet",
             {"tabletId", Self->TabletID()},
@@ -155,6 +164,7 @@ private:
         }
 
         TSelectedLockChangeRecords selected;
+        THashMap<TLockChangeRecordKey, ui64> foundDstTabletIds;
         bool restart = false;
         ui64 bytes = 0;
         while (!records.EndOfSet() && bytes < maxBytes) {
@@ -172,11 +182,10 @@ private:
                     restart = true;
                 } else {
                     auto record = BuildLockChangeRecord(records, details);
-                    if (!cachedDstTabletId) {
-                        cachedDstTabletId = &self.SrcSplitDstTabletIdByLockChangeRecord.emplace(
-                            recordKey, FindRecordDstTabletId(record, dstRanges, table)).first->second;
-                    }
-                    if (*cachedDstTabletId == dstTabletId) {
+                    const ui64 recordDstTabletId = cachedDstTabletId
+                        ? *cachedDstTabletId
+                        : foundDstTabletIds.emplace(recordKey, FindRecordDstTabletId(record, dstRanges, table)).first->second;
+                    if (recordDstTabletId == dstTabletId) {
                         selected.Records.push_back(std::move(record));
                     }
                 }
@@ -188,6 +197,7 @@ private:
         if (restart) {
             return std::nullopt;
         }
+        self.SrcSplitDstTabletIdByLockChangeRecord.insert(foundDstTabletIds.begin(), foundDstTabletIds.end());
         if (!records.EndOfSet()) {
             selected.Cursor = BuildNextCursor(records);
         }
@@ -237,9 +247,7 @@ bool TDataShard::IsSendingSplitSnapshotTo(ui64 dstTabletId) const {
 }
 
 void TDataShard::ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx) {
-    auto reply = MakeHolder<TEvDataShard::TEvLockChangeRecords>();
-    reply->Record.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE);
-    ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
+    ctx.Send(ev->Sender, MakeLockChangeRecordsReply(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE).Release(), 0, ev->Cookie);
 }
 
 }}

@@ -14,7 +14,8 @@ namespace NDataShard {
 
 namespace {
 
-constexpr TDuration LockChangeRecordsRetryInterval = TDuration::Seconds(1);
+constexpr TDuration LockChangeRecordsRequestTimeout = TDuration::Seconds(10);
+constexpr TDuration LockChangeRecordsNotReadyRetryInterval = TDuration::Seconds(1);
 
 }
 
@@ -93,15 +94,14 @@ bool TDataShard::IsLockChangeRecordsTransferFinished(ui64 srcTabletId) const {
 class TDataShard::TTxSaveLockChangeRecordsPage : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
     const ui64 SrcTabletId;
     const NKikimrTxDataShard::TLockChangeRecordsPage Page;
-    TAsyncContinuation<bool> Continuation;
-    bool Saved = false;
+    TAsyncContinuation<void> Continuation;
 
 public:
     TTxSaveLockChangeRecordsPage(
             TDataShard* ds,
             ui64 srcTabletId,
             NKikimrTxDataShard::TLockChangeRecordsPage&& page,
-            TAsyncContinuation<bool>&& continuation)
+            TAsyncContinuation<void>&& continuation)
         : TTransactionBase(ds)
         , SrcTabletId(srcTabletId)
         , Page(std::move(page))
@@ -118,25 +118,17 @@ public:
             {"records", Page.RecordsSize()},
             {"finished", !Page.HasCursor()});
 
-        if (!Self->IsLockChangeRecordsTransferRunning(SrcTabletId)) {
-            YDB_LOG_WARN_CTX(ctx, "Ignoring unexpected lock change records from srcTablet",
-                {"tabletId", Self->TabletID()},
-                {"srcTabletId", SrcTabletId});
-            return true;
-        }
-
         NIceDb::TNiceDb db(txc.DB);
         Self->SaveLockChangeRecords(db, Page.GetRecords());
         Self->SaveLockChangeRecordsCursor(db, SrcTabletId, Page.HasCursor()
             ? std::make_optional(Page.GetCursor())
             : std::nullopt);
-        Saved = true;
         return true;
     }
 
     void Complete(const TActorContext&) override {
         if (Continuation) {
-            Continuation.Resume(Saved);
+            Continuation.Resume();
         }
     }
 };
@@ -144,12 +136,9 @@ public:
 void TDataShard::TransferLockChangeRecords(ui64 srcTabletId) {
     for (;;) {
         auto page = co_await RequestLockChangeRecordsPage(srcTabletId);
-        const bool saved = co_await WithAsyncContinuation<bool>([&](TAsyncContinuation<bool> continuation) {
+        co_await WithAsyncContinuation<void>([&](TAsyncContinuation<void> continuation) {
             Execute(new TTxSaveLockChangeRecordsPage(this, srcTabletId, std::move(page), std::move(continuation)));
         });
-        if (!saved) {
-            co_return;
-        }
         if (IsLockChangeRecordsTransferFinished(srcTabletId)) {
             ApplySplitSnapshot(std::move(LockChangeRecordsTransfers.at(srcTabletId).Snapshot), ActorContext());
             co_return;
@@ -158,6 +147,7 @@ void TDataShard::TransferLockChangeRecords(ui64 srcTabletId) {
 }
 
 async<NKikimrTxDataShard::TLockChangeRecordsPage> TDataShard::RequestLockChangeRecordsPage(ui64 srcTabletId) {
+    const ui64 cookie = AllocateWaitCookie();
     for (;;) {
         auto request = MakeHolder<TEvDataShard::TEvGetLockChangeRecords>();
         request->Record.SetDstTabletId(TabletID());
@@ -165,18 +155,23 @@ async<NKikimrTxDataShard::TLockChangeRecordsPage> TDataShard::RequestLockChangeR
         YDB_LOG_DEBUG("Requesting lock change records from srcTablet",
             {"tabletId", TabletID()},
             {"srcTabletId", srcTabletId});
-        const ui64 cookie = AllocateWaitCookie();
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(request.Release(), srcTabletId, false), 0, cookie);
-        auto reply = co_await WithTimeout(LockChangeRecordsRetryInterval, [&]() -> async<TEvDataShard::TEvLockChangeRecords::TPtr> {
+        auto reply = co_await WithTimeout(LockChangeRecordsRequestTimeout, [&]() -> async<TEvDataShard::TEvLockChangeRecords::TPtr> {
             co_return co_await ActorWaitForEvent<TEvDataShard::TEvLockChangeRecords>(cookie);
         });
-        if (reply && (*reply)->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvLockChangeRecords::OK) {
+        if (!reply) {
+            YDB_LOG_WARN("srcTablet has not sent lock change records in time, resending the request",
+                {"tabletId", TabletID()},
+                {"srcTabletId", srcTabletId});
+            continue;
+        }
+        if ((*reply)->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvLockChangeRecords::OK) {
             co_return std::move(*(*reply)->Get()->Record.MutablePage());
         }
-        YDB_LOG_WARN("srcTablet has not sent lock change records, retrying",
+        YDB_LOG_WARN("srcTablet is not ready to send lock change records, retrying",
             {"tabletId", TabletID()},
             {"srcTabletId", srcTabletId});
-        co_await AsyncSleepFor(LockChangeRecordsRetryInterval);
+        co_await AsyncSleepFor(LockChangeRecordsNotReadyRetryInterval);
     }
 }
 

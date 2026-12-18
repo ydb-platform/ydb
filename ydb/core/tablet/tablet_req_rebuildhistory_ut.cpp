@@ -41,7 +41,7 @@ namespace {
                 return;
             }
             auto* result = new TEvBlobStorage::TEvDiscoverResult(latestId, 0, latestBody);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
             ev.Reset();
         });
 
@@ -62,7 +62,7 @@ namespace {
                 const TLogoBlobID malformedId(tabletId, 1, 1, 0, malformedBody.size(), cookie);
                 result->Responses.emplace_back(malformedId, malformedBody);
             }
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
             ev.Reset();
         });
 
@@ -92,7 +92,7 @@ namespace {
         }
 
         // Confirm the actor is gone and drain any extra rebuild result before checking the count
-        runtime.Send(new IEventHandle(rebuild, owner, new TEvents::TEvPing, IEventHandle::FlagTrackDelivery), 0, true);
+        runtime.Send(IEventHandle::Create(rebuild, owner, new TEvents::TEvPing, IEventHandle::FlagTrackDelivery), 0, true);
         auto undelivered = runtime.GrabEdgeEventRethrow<TEvents::TEvUndelivered>(owner);
         UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->SourceType, TEvents::TEvPing::EventType);
         UNIT_ASSERT_VALUES_EQUAL(rangeRequests, 1);

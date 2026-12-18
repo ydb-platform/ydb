@@ -50,7 +50,7 @@ public:
         if (!ResponseDelay) {
             Send(ev->Sender, event, 0, ev->Cookie);
         } else {
-            NActors::TActivationContext::Schedule(ResponseDelay, new NActors::IEventHandle(ev->Sender, ev->Sender, event, 0, ev->Cookie));
+            NActors::TActivationContext::Schedule(ResponseDelay, NActors::IEventHandle::Create(ev->Sender, ev->Sender, event, 0, ev->Cookie));
         }
         Send(Owner, new NActors::TEvents::TEvPing());
     }

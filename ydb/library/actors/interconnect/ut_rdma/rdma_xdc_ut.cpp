@@ -15,7 +15,7 @@ TEST_F(XdcRdmaTest, SerializeToRope) {
     TEventOutputChannel channel(1, 1, 64 << 20, ctr, p, nullptr);
 
     auto ev = MakeTestEvent(123);
-    auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+    auto evHandle = IEventHandle::CreateHolder(TActorId(), TActorId(), ev);
 
     TInstant t = TInstant::Zero();
 
@@ -55,7 +55,7 @@ TEST_F(XdcRdmaTest, SerializeToRope) {
     }
 
     auto serializationInfo = ev->CreateSerializationInfo(false);
-    auto parsedEventHandle = std::make_unique<IEventHandle>(
+    auto parsedEventHandle = IEventHandle::CreateUnique(
         TActorId(),
         ev->Type(),
         ~IEventHandle::FlagExtendedFormat,
@@ -200,7 +200,7 @@ TEST_F(XdcRdmaTest, ShuffleRdmaUsesIteratorOffsetInsideChunk) {
     info.Sections.push_back(TEventSectionInfo{0, rdmaSize, 0, 0, false, true});
     auto serialized = MakeIntrusive<TEventSerializedData>(TRope(std::move(rcBuf)), std::move(info));
 
-    auto evHandle = MakeHolder<IEventHandle>(
+    auto evHandle = IEventHandle::CreateHolder(
         TEvTestSerialization::EventType,
         0,
         TActorId(),
@@ -334,7 +334,7 @@ TEST_P(XdcRdmaPayloadChecksumTest, RdmaPayloadChecksums) {
     info.Sections.push_back(TEventSectionInfo{0, payloadSize, 0, 0, false, true /*IsRdmaCapable*/});
     auto serialized = MakeIntrusive<TEventSerializedData>(TRope(std::move(rcBuf)), std::move(info));
 
-    auto evHandle = MakeHolder<IEventHandle>(
+    auto evHandle = IEventHandle::CreateHolder(
         TEvTestSerialization::EventType,
         params.DisablePayloadChecksumsFlag ? IEventHandle::FlagDisablePayloadChecksums : 0,
         TActorId(),
@@ -397,7 +397,7 @@ TEST_F(XdcRdmaTest, ShuffleRdmaFallsBackToPushDataWhenDeviceIndexIsInvalid) {
     info.Sections.push_back(TEventSectionInfo{0, payloadSize, 0, 0, false, true});
     auto serialized = MakeIntrusive<TEventSerializedData>(TRope(std::move(rcBuf)), std::move(info));
 
-    auto evHandle = MakeHolder<IEventHandle>(
+    auto evHandle = IEventHandle::CreateHolder(
         TEvTestSerialization::EventType,
         0,
         TActorId(),
@@ -438,7 +438,7 @@ TEST_F(XdcRdmaTest, ShuffleRdmaFallsBackToPushDataWhenSerializeToRopeFails) {
     TEventOutputChannel channel(1, 1, 64 << 20, ctr, p, memPool);
 
     auto* ev = new TEvSerializeToRopeFailure();
-    auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+    auto evHandle = IEventHandle::CreateHolder(TActorId(), TActorId(), ev);
     channel.Push(*evHandle, pool, TInstant::Zero());
 
     TXdcCommandCounters counters;
@@ -484,7 +484,7 @@ TEST_F(XdcRdmaTest, ShuffleRdmaFallsBackToPushDataWhenChunkIsNotRdmaRegistered) 
     info.Sections.push_back(TEventSectionInfo{0, payloadSize, 0, 0, false, true});
     auto serialized = MakeIntrusive<TEventSerializedData>(TRope(std::move(nonRdmaBuf)), std::move(info));
 
-    auto evHandle = MakeHolder<IEventHandle>(
+    auto evHandle = IEventHandle::CreateHolder(
         TEvTestSerialization::EventType,
         0,
         TActorId(),
@@ -543,7 +543,7 @@ TEST_F(XdcRdmaTest, ShuffleRdmaFallsBackToPushDataWhenRdmaPartContainsMixedChunk
     info.Sections.push_back(TEventSectionInfo{0, payloadSize, 0, 0, false, true});
     auto serialized = MakeIntrusive<TEventSerializedData>(std::move(payload), std::move(info));
 
-    auto evHandle = MakeHolder<IEventHandle>(
+    auto evHandle = IEventHandle::CreateHolder(
         TEvTestSerialization::EventType,
         0,
         TActorId(),

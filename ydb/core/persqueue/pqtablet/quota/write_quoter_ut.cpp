@@ -47,7 +47,7 @@ TActorId RegisterQuoter(auto& runtime, auto& edgeActor, size_t writeSpeedInBytes
 void RequestQuota(auto& runtime, auto& quoterId, auto& edgeActorId) {
     TEvents::TEvWakeup* writeRequest = new TEvents::TEvWakeup();
     runtime.Send(quoterId, edgeActorId,
-        new TEvPQ::TEvRequestQuota(1, new IEventHandle(quoterId, edgeActorId, writeRequest)));
+        new TEvPQ::TEvRequestQuota(1, IEventHandle::Create(quoterId, edgeActorId, writeRequest)));
 }
 
 THolder<TEvPQ::TEvApproveWriteQuota> WaitForQuotaApproved(TTestActorRuntime& runtime, TDuration timeout = TDuration::Seconds(1)) {

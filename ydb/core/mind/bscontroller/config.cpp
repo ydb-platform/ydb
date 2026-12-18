@@ -1147,7 +1147,7 @@ namespace NKikimr::NBsController {
 
             if (UpdateSelfHealInfoMsg) {
                 UpdateSelfHealInfoMsg->ConfigTxSeqNo = Self.NextConfigTxSeqNo;
-                TActivationContext::Send(std::make_unique<IEventHandle>(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
+                TActivationContext::Send(IEventHandle::CreateUnique(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
             }
 
             for (ui32 groupId : GroupStateUpdates) {

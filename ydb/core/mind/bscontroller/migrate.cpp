@@ -280,7 +280,7 @@ public:
             YDB_LOG_ALERT("CompatibilityInfo check failed",
                 {"marker", "BSCTXM00"},
                 {"errorReason", CompatibilityError});
-            ctx.Send(new IEventHandle(TEvents::TSystem::Poison, 0, Self->SelfId(), {}, nullptr, 0));
+            ctx.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, Self->SelfId(), {}, nullptr, 0));
         } else {
             Self->Execute(new TTxQueue(Self, std::move(Queue)));
         }

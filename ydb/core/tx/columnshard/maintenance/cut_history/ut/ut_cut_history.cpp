@@ -132,7 +132,7 @@ public:
         if (group) {
             History.emplace_back(Controller->GetTheOnlyShard()->Generation() + 1, *group);
         }
-        Runtime.Send(new IEventHandle(TabletActor, Sender, new TKikimrEvents::TEvPoisonPill));
+        Runtime.Send(IEventHandle::Create(TabletActor, Sender, new TKikimrEvents::TEvPoisonPill));
         Boot();
     }
 
@@ -287,7 +287,7 @@ public:
             if (id.GetLogoBlobId().Channel() != channel) {
                 continue;
             }
-            Runtime.Send(new IEventHandle(MakeBlobStorageProxyID(id.GetDsGroup()), Sender,
+            Runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(id.GetDsGroup()), Sender,
                 new TEvBlobStorage::TEvPut(id.GetLogoBlobId(), data, TInstant::Max(), NKikimrBlobStorage::UserData)));
             const auto result = Runtime.GrabEdgeEvent<TEvBlobStorage::TEvPutResult>(Sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
@@ -315,7 +315,7 @@ public:
     }
 
     NKikimrProto::EReplyStatus ReadBlobStatus(const TLogoBlobID& blob, ui32 group = OldGroup) {
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             MakeBlobStorageProxyID(group), Sender, new TEvBlobStorage::TEvGet(blob, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead)));
         const auto result = Runtime.GrabEdgeEvent<TEvBlobStorage::TEvGetResult>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
@@ -481,7 +481,7 @@ public:
                 failMetadata = false;
             }
             auto* replacement = new TCacheEvents::TEvAskData(ask->GetConsumer(), std::move(addresses), std::move(callback));
-            auto handle = MakeHolder<IEventHandle>(ev->Recipient, ev->Sender, replacement, ev->Flags, ev->Cookie);
+            auto handle = IEventHandle::CreateHolder(ev->Recipient, ev->Sender, replacement, ev->Flags, ev->Cookie);
             handle->Rewrite(ev->GetTypeRewrite(), ev->GetRecipientRewrite());
             ev.Reset(handle.Release());
         });

@@ -69,7 +69,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
             LookupActorFactory = {};
             LookupActor = RegisterWithSameMailbox(actor);
             auto ev = new NYql::NDq::IDqAsyncLookupSource::TEvLookupRequest(Request, FullscanLimit);
-            TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(LookupActor, SelfId(), ev));
+            TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(LookupActor, SelfId(), ev));
         }
 
     private:

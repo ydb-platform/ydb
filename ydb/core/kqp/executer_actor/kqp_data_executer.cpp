@@ -1101,7 +1101,7 @@ private:
                     {"pendingTasks", Planner->GetPendingComputeTasks().size()},
                     {"pendingComputeActors", Planner->GetPendingComputeActors().size()},
                     {"traceId", TraceId()});
-                TActivationContext::Schedule(WaitCAStatsTimeout, new IEventHandle(SelfId(), SelfId(), new TEvents::TEvPoison));
+                TActivationContext::Schedule(WaitCAStatsTimeout, IEventHandle::Create(SelfId(), SelfId(), new TEvents::TEvPoison));
             }
         } else {
             PassAway();

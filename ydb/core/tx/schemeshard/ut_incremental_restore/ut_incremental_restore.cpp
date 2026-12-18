@@ -2099,7 +2099,7 @@ Y_UNIT_TEST_SUITE(TIncrementalRestoreTests) {
                     return;
                 }
                 emptyInjected.fetch_add(1);
-                runtime.Send(new IEventHandle(
+                runtime.Send(IEventHandle::Create(
                     ev->Recipient, ev->Sender,
                     new NKikimr::TEvTxAllocatorClient::TEvAllocateResult(TVector<ui64>{}),
                     /*flags=*/0, originalOpId),
@@ -2143,7 +2143,7 @@ Y_UNIT_TEST_SUITE(TIncrementalRestoreTests) {
                     return;
                 }
                 emptyInjected.fetch_add(1);
-                runtime.Send(new IEventHandle(
+                runtime.Send(IEventHandle::Create(
                     ev->Recipient, ev->Sender,
                     new NKikimr::TEvTxAllocatorClient::TEvAllocateResult(TVector<ui64>{}),
                     /*flags=*/0, originalOpId),
@@ -2216,7 +2216,7 @@ Y_UNIT_TEST_SUITE(TIncrementalRestoreTests) {
             Ydb::StatusIds::SUCCESS);
 
         // Deliver an orphan result for the forgotten restore; must be dropped silently.
-        runtime.Send(new IEventHandle(
+        runtime.Send(IEventHandle::Create(
             envelope.Recipient, envelope.Sender,
             new NKikimr::TEvTxAllocatorClient::TEvAllocateResult(ui64(0xDEADBEEFULL)),
             /*flags=*/0, envelope.Cookie),

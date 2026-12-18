@@ -931,7 +931,7 @@ void TSideEffects::DoUpdateTempDirsToMakeState(TSchemeShard* ss, const TActorCon
         }
 
         if (it == tempDirsByOwner.end()) {
-            ctx.Send(new IEventHandle(ownerActorId, ss->SelfId(),
+            ctx.Send(IEventHandle::Create(ownerActorId, ss->SelfId(),
                 new TEvSchemeShard::TEvOwnerActorAck(),
                 IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession));
 
@@ -981,7 +981,7 @@ void TSideEffects::DoUpdateTempDirsToRemoveState(TSchemeShard* ss, const TActorC
                 }
                 if (itStates->second.Owners.empty()) {
                     nodeStates.erase(itStates);
-                    ctx.Send(new IEventHandle(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
+                    ctx.Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
                         new TEvents::TEvUnsubscribe, 0));
                 }
             }
@@ -1281,7 +1281,7 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
         THolder<TEvPrivate::TEvCompleteBarrier> msg = MakeHolder<TEvPrivate::TEvCompleteBarrier>(txId, name);
-        TEvPrivate::TEvCompleteBarrier::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompleteBarrier>*) new IEventHandle(
+        TEvPrivate::TEvCompleteBarrier::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompleteBarrier>*) IEventHandle::Create(
                     context.SS->SelfId(), context.SS->SelfId(), msg.Release());
 
         for (auto& partId: blockedParts) {

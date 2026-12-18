@@ -228,7 +228,7 @@ public:
         itemId->SetGeneration(cookie);
         update->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::CompositeConveyorConfigItem);
         update->Record.MutableConfig()->MutableCompositeConveyorConfig()->CopyFrom(config);
-        Runtime.Send(new NActors::IEventHandle(Distributor, Dispatcher, update.Release(), 0, cookie));
+        Runtime.Send(NActors::IEventHandle::Create(Distributor, Dispatcher, update.Release(), 0, cookie));
         return {id, cookie};
     }
 

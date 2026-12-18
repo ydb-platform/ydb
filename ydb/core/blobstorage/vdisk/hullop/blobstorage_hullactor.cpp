@@ -915,7 +915,7 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_CHUNKS,
                 VDISKP(HullDs->HullCtx->VCtx->VDiskLogPrefix, "FORGET: PDiskId# %s ChunksToForget# %s",
                     pdisk.PDiskIdString.data(), FormatList(chunks).data()));
-            TActivationContext::Send(new IEventHandle(pdisk.PDiskId, RTCtx->SkeletonId,
+            TActivationContext::Send(IEventHandle::Create(pdisk.PDiskId, RTCtx->SkeletonId,
                 new NPDisk::TEvChunkForget(pdisk.Dsk->Owner, pdisk.Dsk->OwnerRound, std::move(chunks))));
             chunks.clear(); // released now; whoever looks at them next must see nothing left
         }

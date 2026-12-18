@@ -89,7 +89,7 @@ static void SubmitTask(TTestActorRuntime &runtime, TActorId broker, TActorId sen
                                                type,
                                                priority,
                                                cookie);
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 }
 
 static void UpdateTask(TTestActorRuntime &runtime, TActorId broker, TActorId sender,
@@ -101,7 +101,7 @@ static void UpdateTask(TTestActorRuntime &runtime, TActorId broker, TActorId sen
                                                {{cpu, memory}},
                                                type, priority, resubmit);
 
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 }
 
 static void UpdateTaskCookie(TTestActorRuntime &runtime, TActorId broker, TActorId sender,
@@ -110,7 +110,7 @@ static void UpdateTaskCookie(TTestActorRuntime &runtime, TActorId broker, TActor
     TAutoPtr<TEvResourceBroker::TEvUpdateTaskCookie> event
         = new TEvResourceBroker::TEvUpdateTaskCookie(id, cookie);
 
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 }
 
 static void RemoveTask(TTestActorRuntime &runtime, TActorId broker, TActorId sender, ui64 id)
@@ -118,7 +118,7 @@ static void RemoveTask(TTestActorRuntime &runtime, TActorId broker, TActorId sen
     TAutoPtr<TEvResourceBroker::TEvRemoveTask> event
         = new TEvResourceBroker::TEvRemoveTask(id);
 
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 }
 
 static void FinishTask(TTestActorRuntime &runtime, TActorId broker, TActorId sender, ui64 id)
@@ -126,7 +126,7 @@ static void FinishTask(TTestActorRuntime &runtime, TActorId broker, TActorId sen
     TAutoPtr<TEvResourceBroker::TEvFinishTask> event
         = new TEvResourceBroker::TEvFinishTask(id);
 
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 }
 
 static ui64
@@ -168,7 +168,7 @@ static void CheckConfigure(TTestActorRuntime &runtime, TActorId broker, TActorId
 {
     TAutoPtr<TEvResourceBroker::TEvConfigure> event = new TEvResourceBroker::TEvConfigure;
     event->Record.CopyFrom(config);
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvConfigureResult>(handle);
@@ -187,12 +187,12 @@ static void SubmitOwnedTask(TTestActorRuntime &runtime, TActorId broker, TActorI
                                                               5,
                                                               nullptr);
     event->SetOwner(tabletId, followerId);
-    runtime.Send(new IEventHandle(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
 }
 
 static THashMap<TString, TEvResourceBroker::TQueueUsage> GetQueueUsage(TTestActorRuntime &runtime, TActorId broker, TActorId sender)
 {
-    runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvQueueUsageRequest));
+    runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvQueueUsageRequest));
     auto answer = runtime.GrabEdgeEvent<TEvResourceBroker::TEvQueueUsageResponse>(sender);
     THashMap<TString, TEvResourceBroker::TQueueUsage> result;
     for (auto &queue : answer->Get()->Queues) {
@@ -218,7 +218,7 @@ static TString FormatTabletUsage(const TEvResourceBroker::TQueueUsage &usage)
 }
 
 static TIntrusivePtr<IResourceBroker> GetInstantResourceBroker(TTestActorRuntime &runtime, TActorId broker, TActorId sender) {
-    runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvResourceBrokerRequest));
+    runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvResourceBrokerRequest));
     auto answer = runtime.GrabEdgeEvent<TEvResourceBroker::TEvResourceBrokerResponse>(sender);
     return answer->Get()->ResourceBroker;
 }
@@ -452,7 +452,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         event->Task.KeepOnClientDeath = true;
         event->Task.OwnerLease = owner;
         owner.reset();
-        runtime.Send(new IEventHandle(broker, sender, event.Release()));
+        runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
         WaitForError(runtime, 1, TEvResourceBroker::TStatus::UNKNOWN_TASK);
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
     }
@@ -467,17 +467,17 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         auto submit = [&](ui64 id) {
             auto event = new TEvResourceBroker::TEvSubmitTask(id, "managed", {{400, 100}}, "scan", 5, nullptr);
             event->Task.KeepOnClientDeath = true;
-            runtime.Send(new IEventHandle(broker, sender, event));
+            runtime.Send(IEventHandle::Create(broker, sender, event));
         };
         submit(1);
         WaitForResourceAllocation(runtime, 1);
         submit(2);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvNotifyActorDied));
+        runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvNotifyActorDied));
         GetInstantResourceBroker(runtime, broker, sender);
         CheckCounters(counters, "queue", "queue_scan", 400, 100, 0, 0, 1);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(2, true)));
+        runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvFinishTask(2, true)));
         WaitForError(runtime, 2, TEvResourceBroker::TStatus::UNKNOWN_TASK);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
+        runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
         GetInstantResourceBroker(runtime, broker, sender);
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 1, 0, 0);
     }
@@ -492,15 +492,15 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         WaitForBootstrap(runtime);
         SubmitTask(runtime, broker, sender, 1, 1, 100, "scan", 5);
         WaitForResourceAllocation(runtime, 1);
-        runtime.Send(new IEventHandle(broker, other, new TEvResourceBroker::TEvFinishTask(1, true)));
+        runtime.Send(IEventHandle::Create(broker, other, new TEvResourceBroker::TEvFinishTask(1, true)));
         WaitForError(runtime, 1, TEvResourceBroker::TStatus::UNKNOWN_TASK);
         auto rb = GetInstantResourceBroker(runtime, broker, sender);
         UNIT_ASSERT(!rb->FinishTaskInstant({1, true}, other));
         CheckCounters(counters, "queue", "queue_scan", 1, 100, 0, 0, 1);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
+        runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
         GetInstantResourceBroker(runtime, broker, sender);
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 1, 0, 0);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
+        runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvFinishTask(1, true)));
         WaitForError(runtime, 1, TEvResourceBroker::TStatus::UNKNOWN_TASK);
         UNIT_ASSERT(!rb->FinishTaskInstant({1, true}, sender));
         FinishTask(runtime, broker, sender, 1);
@@ -510,7 +510,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         SubmitTask(runtime, broker, sender, 2, 400, 100, "scan", 5);
         WaitForResourceAllocation(runtime, 2);
         SubmitTask(runtime, broker, sender, 3, 1, 100, "scan", 5);
-        runtime.Send(new IEventHandle(broker, sender, new TEvResourceBroker::TEvFinishTask(3, true)));
+        runtime.Send(IEventHandle::Create(broker, sender, new TEvResourceBroker::TEvFinishTask(3, true)));
         WaitForError(runtime, 3, TEvResourceBroker::TStatus::TASK_IN_QUEUE);
         UNIT_ASSERT(!rb->FinishTaskInstant({3, true}, sender));
         CheckCounters(counters, "queue", "queue_scan", 400, 100, 1, 1, 1);
@@ -904,7 +904,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         config.MutableQueues(1)->SetWeight(50);
         TAutoPtr<TEvResourceBroker::TEvConfigure> event1 = new TEvResourceBroker::TEvConfigure;
         event1->Record.CopyFrom(config);
-        runtime.Send(new IEventHandle(brokerId, sender, event1.Release()));
+        runtime.Send(IEventHandle::Create(brokerId, sender, event1.Release()));
 
         WaitForResourceAllocation(runtime, 2);
         WaitForResourceAllocation(runtime, 3);
@@ -999,7 +999,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         // Remove task-1 and task-2.
         now += TDuration::Seconds(1);
         runtime.UpdateCurrentTime(now);
-        runtime.Send(new IEventHandle(brokerId, sender1, new TEvResourceBroker::TEvNotifyActorDied));
+        runtime.Send(IEventHandle::Create(brokerId, sender1, new TEvResourceBroker::TEvNotifyActorDied));
 
         // Get resources for task-4.
         WaitForResourceAllocation(runtime, 4);
@@ -1074,7 +1074,7 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         // Tablet 100 dies: its tasks are removed, task-4 and task-5 start.
         now += TDuration::Seconds(1);
         runtime.UpdateCurrentTime(now);
-        runtime.Send(new IEventHandle(brokerId, sender1, new TEvResourceBroker::TEvNotifyActorDied));
+        runtime.Send(IEventHandle::Create(brokerId, sender1, new TEvResourceBroker::TEvNotifyActorDied));
 
         {
             auto usage = GetQueueUsage(runtime, brokerId, sender3);

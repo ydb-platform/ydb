@@ -1581,7 +1581,7 @@ void TPDisk::OnLogCommitDone(TLogCommitDone &req) {
             ShredIsWaitingForCutLog = 0;
             if (ContinueShredsInFlight == 0) {
                 ContinueShredsInFlight++;
-                PCtx->ActorSystem->Send(new IEventHandle(
+                PCtx->ActorSystem->Send(IEventHandle::Create(
                     PCtx->PDiskActor, PCtx->PDiskActor, new TEvContinueShred(), 0, 0));
             }
         }

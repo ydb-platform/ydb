@@ -163,7 +163,7 @@ std::optional<ui64> GrabFirstFetchCount(float unlockedGroupsRatio, size_t messag
 
     auto kvReq = runtime.GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(10));
     UNIT_ASSERT(kvReq);
-    runtime.Send(new IEventHandle(consumer, tablet, MakeSnapshotKvResponse(kvReq->Record.GetCookie(), snapshotBytes).Release()));
+    runtime.Send(IEventHandle::Create(consumer, tablet, MakeSnapshotKvResponse(kvReq->Record.GetCookie(), snapshotBytes).Release()));
 
     auto readReq = runtime.GrabEdgeEvent<TEvPersQueue::TEvRequest>(TDuration::Seconds(3));
     if (!readReq) {

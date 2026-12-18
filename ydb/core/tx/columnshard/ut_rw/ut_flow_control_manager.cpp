@@ -181,7 +181,7 @@ public:
     }
 
     void SendToFlowControlManager(IEventBase* event) {
-        Runtime.Send(new IEventHandle(TFlowControlManagerServiceOperator::MakeServiceId(Runtime.GetNodeId(0)), ReplyTo, event), 0, true);
+        Runtime.Send(IEventHandle::Create(TFlowControlManagerServiceOperator::MakeServiceId(Runtime.GetNodeId(0)), ReplyTo, event), 0, true);
     }
 
     TEvTryAdmitResult::TPtr TryAdmit(TVector<ui64> tabletIds, TDuration operationTimeout = TDuration::Seconds(60), ui64 batchSize = 0) {
@@ -208,7 +208,7 @@ public:
         // FCM takes the publishing node from Sender, not from the payload. ReplyTo lives on the
         // local test node, so a fake service Sender is what lets tests heat node 42.
         const TActorId sender(nodeId, TStringBuf("seedFcmStat"));
-        Runtime.Send(new IEventHandle(TFlowControlManagerServiceOperator::MakeServiceId(Runtime.GetNodeId(0)), sender,
+        Runtime.Send(IEventHandle::Create(TFlowControlManagerServiceOperator::MakeServiceId(Runtime.GetNodeId(0)), sender,
                          new TEvNodeOverloadStatus(status, generation)), 0, true);
         return generation;
     }
@@ -372,7 +372,7 @@ void InstallFakeShardWriteResponder(
                 // Prefer a real node id so FCM tablet→node learning matches remoted service addressing.
                 // Must use (nodeId, poolId, localId, hint) — TActorId(ui32, ui64) is the raw (x1,x2) ctor.
                 const ui32 tabletNodeId = ev->Sender.NodeId() ? ev->Sender.NodeId() : rt.GetNodeId(0);
-                rt.Schedule(new IEventHandle(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
+                rt.Schedule(IEventHandle::Create(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
                     TDuration::Zero());
                 return true;
             }
@@ -389,7 +389,7 @@ void InstallFakeShardDeliveryProblem(TTestBasicRuntime& runtime, ui64 shardTable
                 if (writeObserved) {
                     *writeObserved = true;
                 }
-                rt.Schedule(new IEventHandle(ev->Sender, ev->Sender, new TEvPipeCache::TEvDeliveryProblem(shardTabletId, /*notDelivered=*/true)),
+                rt.Schedule(IEventHandle::Create(ev->Sender, ev->Sender, new TEvPipeCache::TEvDeliveryProblem(shardTabletId, /*notDelivered=*/true)),
                     TDuration::Zero());
                 return true;
             }
@@ -403,7 +403,7 @@ void SeedOverloadManagerNodes(TTestBasicRuntime& runtime, const TActorId& sender
     for (ui32 nodeId : nodeIds) {
         nodes->emplace_back(TEvInterconnect::TNodeInfo(nodeId, "::", "localhost", "localhost", 1234, TNodeLocation()));
     }
-    runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), sender, new TEvInterconnect::TEvNodesInfo(nodes)),
+    runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), sender, new TEvInterconnect::TEvNodesInfo(nodes)),
         0, true);
 }
 
@@ -1974,7 +1974,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
                 const auto* forward = event->Get<TEvTabletResolver::TEvForward>();
                 if (forward->TabletID == shardTabletId && !forward->Ev) {
                     recheckSeen = true;
-                    runtime.Send(new IEventHandle(event->Sender, TActorId(coolNodeId, 0, shardTabletId, 0),
+                    runtime.Send(IEventHandle::Create(event->Sender, TActorId(coolNodeId, 0, shardTabletId, 0),
                         new TEvTabletResolver::TEvForwardResult(
                             shardTabletId, TActorId(coolNodeId, 0, shardTabletId, 0), TActorId(), /*cacheEpoch=*/1)));
                     return TTestActorRuntime::EEventAction::DROP;
@@ -2038,7 +2038,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         });
 
         env.SeedTabletLocation(shardTabletId, localNodeId);
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), seedSender,
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), seedSender,
                          new NOverload::TEvCompactionOverloadState(shardTabletId, true)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
 
@@ -2052,7 +2052,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         }
 
         // Clear compaction flag so process-global OM state does not leak into later UTs.
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), seedSender,
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), seedSender,
                          new NOverload::TEvCompactionOverloadState(shardTabletId, false)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
     }
@@ -2144,7 +2144,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
             return TTestActorRuntime::EEventAction::PROCESS;
         });
 
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvPublishNodeOverloadStatus(NKikimrTxColumnShard::TEvNodeOverloadStatus::STATUS_OVERLOADED)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
         UNIT_ASSERT(!statusSeen);
@@ -2259,7 +2259,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         // Drive the refresh path directly: Schedule(60s) would need EnableScheduleForActor + a long
         // AdvanceCurrentTime, which makes this UT wall-clock heavy under the default dispatcher.
         runtime.Send(
-            new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(), new TEvents::TEvWakeup()), 0, true);
+            IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(), new TEvents::TEvWakeup()), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
         UNIT_ASSERT_C(listNodesCount > afterBootstrap, "expected another ListNodes on Wakeup");
     }
@@ -2287,7 +2287,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         });
 
         constexpr ui64 tabletId = 42;
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, true)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
         UNIT_ASSERT(overloadedSeen);
@@ -2295,7 +2295,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
 
         // Writes still OK → clearing compaction should publish READY.
         readySeen = false;
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, false)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
         UNIT_ASSERT(readySeen);
@@ -2328,12 +2328,12 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
 
         constexpr ui64 tabletId = 42;
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, true)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
 
         readySeen = false;
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, false)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
         UNIT_ASSERT_C(!readySeen, "READY must not clear FCM while write resources are still overloaded");
@@ -2368,12 +2368,12 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         });
 
         constexpr ui64 tabletId = 7;
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, true)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
         UNIT_ASSERT_C(overloadedCount >= 1, "expected OVERLOADED on compaction enter");
 
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, false)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
         UNIT_ASSERT_C(readyCount >= 1, "expected READY on compaction leave");
@@ -2390,7 +2390,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         UNIT_ASSERT_C(readyCount > readyBeforeRefresh, "refresh should re-push READY from current state");
 
         // While OVERLOADED the same refresh must re-assert for late FCMs.
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvCompactionOverloadState(tabletId, true)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
         const ui32 overloadedBeforeHotRefresh = overloadedCount;
@@ -2441,7 +2441,7 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
             return TTestActorRuntime::EEventAction::PROCESS;
         });
 
-        runtime.Send(new IEventHandle(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
+        runtime.Send(IEventHandle::Create(NOverload::TOverloadManagerServiceOperator::MakeServiceId(), env.GetReplyTo(),
                          new NOverload::TEvPublishNodeOverloadStatus(NKikimrTxColumnShard::TEvNodeOverloadStatus::STATUS_OVERLOADED)), 0, true);
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
 

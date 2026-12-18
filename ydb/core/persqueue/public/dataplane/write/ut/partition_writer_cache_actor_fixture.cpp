@@ -147,7 +147,7 @@ void TPartitionWriterCacheActorFixture::SendTxWriteRequest(const TActorId& recip
     auto* w = write->Request->Record.MutablePartitionRequest()->AddCmdWrite();
     Y_UNUSED(w);
 
-    Ctx->Runtime->Send(new IEventHandle(
+    Ctx->Runtime->Send(IEventHandle::Create(
         recipient,
         Ctx->Edge,
         write.release(),

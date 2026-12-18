@@ -80,7 +80,7 @@ protected:
 
     template <typename TEvResponse>
     auto Send(IEventBase* ev) {
-        Runtime->Send(new IEventHandle(Wrapper, Edge, ev));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, ev));
         return Runtime->GrabEdgeEvent<TEvResponse>(Edge);
     }
 
@@ -823,7 +823,7 @@ class TFsStorageRestartTests : public TFsStorageTestBase {
 
 protected:
     void RestartWrapper() {
-        Runtime->Send(new IEventHandle(Wrapper, Edge, new TEvents::TEvPoison()));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, new TEvents::TEvPoison()));
 
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvents::TSystem::Poison, 1);
@@ -964,7 +964,7 @@ public:
 
         UNIT_ASSERT(TFsPath(incompleteKey).Exists());
 
-        Runtime->Send(new IEventHandle(Wrapper, Edge, new TEvents::TEvPoison()));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, new TEvents::TEvPoison()));
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvents::TSystem::Poison, 1);
         Runtime->DispatchEvents(options);

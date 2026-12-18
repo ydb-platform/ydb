@@ -38,8 +38,8 @@ Y_UNIT_TEST_SUITE(ReplicationTestEnv) {
         });
 
         // Visit a timestamp past the old deadline before allowing the call to finish.
-        runtime.Schedule(new IEventHandle(edge, edge, new TEvents::TEvWakeup()), callDelay - TDuration::Seconds(1));
-        runtime.Schedule(new IEventHandle(edge, edge, new TEvents::TEvWakeup(1)), callDelay);
+        runtime.Schedule(IEventHandle::Create(edge, edge, new TEvents::TEvWakeup()), callDelay - TDuration::Seconds(1));
+        runtime.Schedule(IEventHandle::Create(edge, edge, new TEvents::TEvWakeup(1)), callDelay);
 
         const auto result = env.RunCall([future = completion.GetFuture()] {
             return future.GetValueSync();
@@ -158,7 +158,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
                 responseDelayed = true;
                 // Visit a timestamp past the old deadline before delivering the response.
-                runtime.Schedule(new IEventHandle(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()),
+                runtime.Schedule(IEventHandle::Create(env.GetSender(), env.GetSender(), new TEvents::TEvWakeup()),
                     responseDelay - TDuration::Seconds(1));
                 runtime.Schedule(ev.Release(), responseDelay);
             });
@@ -188,7 +188,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             IEventBase* response = stage == EBootstrapStage::Changefeed
                 ? static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTableResponse(std::move(status)))
                 : static_cast<IEventBase*>(new TEvYdbProxy::TEvAlterTopicResponse(std::move(status)));
-            runtime.Send(new IEventHandle(creator, env.GetYdbProxy(), response, 0, ev->Cookie));
+            runtime.Send(IEventHandle::Create(creator, env.GetYdbProxy(), response, 0, ev->Cookie));
             ev.Reset();
         });
 
@@ -547,7 +547,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                             NYdb::NIssue::TIssue issue("SchemeShard rejected changefeed creation");
                             issue.AddSubIssue(new NYdb::NIssue::TIssue("UserAttributes: unsupported attribute '" + name + "'"));
                             issues.AddIssue(std::move(issue));
-                            runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
+                            runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
                                 new TEvYdbProxy::TEvAlterTableResponse(
                                     NYdb::TStatus(NYdb::EStatus::BAD_REQUEST, std::move(issues))),
                                 0, ev->Cookie));
@@ -558,7 +558,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 }
                 ++acceptedRequests;
                 if (retryAfterTransientFailure && acceptedRequests == 1) {
-                    runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
+                    runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
                         new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {})),
                         0, ev->Cookie));
                     ev.Reset();
@@ -566,7 +566,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             });
 
         // Check that this source really rejects the new attribute.
-        runtime.SendAsync(new IEventHandle(env.GetYdbProxy(), env.GetSender(),
+        runtime.SendAsync(IEventHandle::Create(env.GetYdbProxy(), env.GetSender(),
             new TEvYdbProxy::TEvAlterTableRequest("/Root/Table",
             NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
                 NYdb::NTable::TChangefeedDescription("Unsupported", NYdb::NTable::EChangefeedMode::Updates,
@@ -935,7 +935,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         template <typename TResponse>
         void Reply(ui64 cookie, NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
-            Runtime.Send(new IEventHandle(Creator, Proxy,
+            Runtime.Send(IEventHandle::Create(Creator, Proxy,
                 new TResponse(NYdb::TStatus(status, {})), 0, cookie));
         }
 
@@ -964,7 +964,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             consumer->set_important(important);
             consumer->mutable_availability_period()->set_seconds(availability.Seconds());
             consumer->mutable_availability_period()->set_nanos(availability.NanoSecondsOfSecond());
-            Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            Runtime.Send(IEventHandle::Create(Creator, Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(result)), 0, request->Cookie));
             return request->Cookie;
         }
@@ -1003,7 +1003,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(settings.AddChangefeeds_.at(0).GetAttributes().at("__omit_backup"), "true");
             NYdb::NIssue::TIssues issues;
             issues.AddIssue(std::string(message));
-            setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy,
+            setup.Runtime.Send(IEventHandle::Create(setup.Creator, setup.Proxy,
                 new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(status, std::move(issues))), 0, request->Cookie));
             const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(
                 setup.Parent, TDuration::Seconds(1));

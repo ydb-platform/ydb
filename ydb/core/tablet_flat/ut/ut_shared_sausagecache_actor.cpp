@@ -471,7 +471,7 @@ struct TSharedPageCacheMock {
     }
 
     void Send(TActorId sender, IEventBase* ev, ui64 cookie = 0) {
-        Runtime.Send(new IEventHandle(ActorId, sender, ev, 0, cookie), 0, true);
+        Runtime.Send(IEventHandle::Create(ActorId, sender, ev, 0, cookie), 0, true);
     }
 
     TTestActorRuntime Runtime;
@@ -819,13 +819,13 @@ Y_UNIT_TEST_SUITE(TBlockIO_Actor) {
             const ui64 eventCookie = 42;
             const ui64 requestCookie = 10;
             const auto bioActor = runtime.Register(new NBlockIO::TBlockIO({}, eventCookie));
-            runtime.Send(new IEventHandle(bioActor, sender,
+            runtime.Send(IEventHandle::Create(bioActor, sender,
                 new NBlockIO::TEvFetch(
                     EPriority::Fast, collection, { collection->GetLocation(0) }, requestCookie)));
             auto read = runtime.GrabEdgeEvent<TEvBlobStorage::TEvGet>(proxy, TDuration::Seconds(5));
             UNIT_ASSERT_VALUES_EQUAL(read->Sender, bioActor);
 
-            runtime.Send(new IEventHandle(bioActor, sender, new TEvents::TEvPoison()));
+            runtime.Send(IEventHandle::Create(bioActor, sender, new TEvents::TEvPoison()));
             auto result = runtime.GrabEdgeEvent<NBlockIO::TEvData>(sender, TDuration::Seconds(5));
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
             UNIT_ASSERT_VALUES_EQUAL(result->Cookie, eventCookie);

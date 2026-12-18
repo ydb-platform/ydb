@@ -664,7 +664,7 @@ void TMirrorer::HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TPtr& ev,
     CredentialsRequestInFlight = false;
     if (ev->Get()->Error) {
         ProcessError(ctx, TStringBuilder() << "cannot initialize credentials provider: " << ev->Get()->Error.value());
-        ctx.Schedule(ConsumerInitInterval, std::make_unique<IEventHandle>(
+        ctx.Schedule(ConsumerInitInterval, IEventHandle::CreateUnique(
             SelfId(), SelfId(), new TEvPQ::TEvInitCredentials(), 0, CredentialsGeneration
         ));
         ConsumerInitInterval = Min(ConsumerInitInterval * 2, CONSUMER_INIT_INTERVAL_MAX);
@@ -923,7 +923,7 @@ void TMirrorer::StartWaitNextReaderEvent(const TActorContext& ctx) {
             selfId = SelfId(),
             futureId=futureId
         ](const NThreading::TFuture<void>&) {
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, new TEvPQ::TEvReaderEventArrived(futureId)));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, new TEvPQ::TEvReaderEventArrived(futureId)));
         }
     );
 
@@ -1092,7 +1092,7 @@ bool TMirrorer::TryRewindCommittedOffset(const TActorContext& ctx) {
                 TString error = CurrentExceptionMessage();
                 status = NYdb::TStatus{NYdb::EStatus::INTERNAL_ERROR, NYdb::NIssue::TIssues({NYdb::NIssue::TIssue(std::move(error)),})};
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, new TEvPQ::TEvRewindCommitResult(std::move(status), newEndOffset)));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, new TEvPQ::TEvRewindCommitResult(std::move(status), newEndOffset)));
         }
     );
 

@@ -926,7 +926,7 @@ struct TAckProgressTest : public TSessionTest {
         ack->Record.SetSeqNo(frontSeqNo);
         ack->Record.SetEarlyFinished(true);
         ack->Record.SetPopBytes(1);
-        Runtime->Send(new NActors::IEventHandle(sender->NodeActorId, receiver->NodeActorId, ack.Release(), 0, frontSeqNo), NodeIndex0);
+        Runtime->Send(NActors::IEventHandle::Create(sender->NodeActorId, receiver->NodeActorId, ack.Release(), 0, frontSeqNo), NodeIndex0);
 
         // lock free: the session Mutex is held for good if the ack deadlocked
         auto processed = WaitFor([&]() { return sender->InflightBytes.load() < inflightBytes; }, TDuration::Seconds(5));

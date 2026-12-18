@@ -126,7 +126,7 @@ public:
         auto event = new NFq::TEvRowDispatcher::TEvStartSession(source, { PartitionId }, "Token", readOffsets, 0,   // StartingMessageTimestamp;
             "QueryId");
         ClientGenerations[readActorId] = generation;
-        Runtime.Send(new IEventHandle(TopicSession, readActorId, event, 0, generation));
+        Runtime.Send(IEventHandle::Create(TopicSession, readActorId, event, 0, generation));
 
         const auto& predicate = source.GetPredicate();
         if (predicate && !expectedError) {
@@ -165,7 +165,7 @@ public:
     void StopSession(NActors::TActorId readActorId, const NYql::NPq::NProto::TDqPqTopicSource& source) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStopSession>();
         *event->Record.MutableSource() = source;
-        Runtime.Send(new IEventHandle(TopicSession, readActorId, event.release()));
+        Runtime.Send(IEventHandle::Create(TopicSession, readActorId, event.release()));
     }
 
     void ExpectMessageBatch(
@@ -174,7 +174,7 @@ public:
             if (expectNewDataArrived) {
                 ExpectNewDataArrived({ readActorId });
             }
-            Runtime.Send(new IEventHandle(TopicSession, readActorId, new TEvRowDispatcher::TEvGetNextBatch()));
+            Runtime.Send(IEventHandle::Create(TopicSession, readActorId, new TEvRowDispatcher::TEvGetNextBatch()));
             auto eventHolder =
                 Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvMessageBatch>(RowDispatcherActorId, TDuration::Seconds(GrabTimeoutSec));
             UNIT_ASSERT(eventHolder.Get() != nullptr);
@@ -225,7 +225,7 @@ public:
     }
 
     size_t ReadMessages(NActors::TActorId readActorId) {
-        Runtime.Send(new IEventHandle(TopicSession, readActorId, new TEvRowDispatcher::TEvGetNextBatch()));
+        Runtime.Send(IEventHandle::Create(TopicSession, readActorId, new TEvRowDispatcher::TEvGetNextBatch()));
         auto eventHolder = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvMessageBatch>(RowDispatcherActorId, TDuration::Seconds(GrabTimeoutSec));
         UNIT_ASSERT(eventHolder.Get() != nullptr);
         UNIT_ASSERT_VALUES_EQUAL(eventHolder->Get()->ReadActorId, readActorId);
@@ -285,7 +285,7 @@ public:
     }
 
     void PassAway() {
-        Runtime.Send(new IEventHandle(TopicSession, RowDispatcherActorId, new NActors::TEvents::TEvPoisonPill));
+        Runtime.Send(IEventHandle::Create(TopicSession, RowDispatcherActorId, new NActors::TEvents::TEvPoisonPill));
     }
 
 public:
@@ -346,14 +346,14 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
         source.SetFormat("raw");
         source.AddColumns("data");
         source.AddColumnTypes("[DataType; String]");
-        runtime.SendAsync(new IEventHandle(topic, reader1, new TEvRowDispatcher::TEvStartSession(source, { 0 }, "", {}, 0, "query1")));
+        runtime.SendAsync(IEventHandle::Create(topic, reader1, new TEvRowDispatcher::TEvStartSession(source, { 0 }, "", {}, 0, "query1")));
         runtime.GrabEdgeEvent<TEvMockPqEvents::TEvCreateSession>(notifier);
         const auto readSession = gateway->ExtractReadSession("topic");
         UNIT_ASSERT(readSession);
         readSession->AddStartSessionEvent();
 
         source.SetPredicate("TRUE");
-        runtime.SendAsync(new IEventHandle(topic, reader2, new TEvRowDispatcher::TEvStartSession(source, { 0 }, "", {}, 0, "query2")));
+        runtime.SendAsync(IEventHandle::Create(topic, reader2, new TEvRowDispatcher::TEvStartSession(source, { 0 }, "", {}, 0, "query2")));
         const auto request = runtime.GrabEdgeEvent<TEvRowDispatcher::TEvPurecalcCompileRequest>(compiler);
         const auto formatHandler = request->Sender;
         bool shutdownQueued = false;
@@ -364,8 +364,8 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
                 if (event->Get<TEvRowDispatcher::TEvSessionError>()->IsFatalError && !shutdownQueued) {
                     shutdownQueued = true;
                     // The dispatcher and compiler can enqueue these while FatalError is still running.
-                    runtime.SendAsync(new IEventHandle(topic, dispatcher, new NActors::TEvents::TEvPoisonPill()));
-                    runtime.SendAsync(new IEventHandle(formatHandler, compiler,
+                    runtime.SendAsync(IEventHandle::Create(topic, dispatcher, new NActors::TEvents::TEvPoisonPill()));
+                    runtime.SendAsync(IEventHandle::Create(formatHandler, compiler,
                         new TEvRowDispatcher::TEvPurecalcCompileResponse(EStatusId::INTERNAL_ERROR, {}), 0, request->Cookie));
                 }
             }
@@ -422,7 +422,7 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
         PQWrite({ large, large, "last" }, 42);
         auto readBatch = [&](ui64 offset, const TString& data) {
             ExpectNewDataArrived({ ReadActorId1 });
-            Runtime.Send(new IEventHandle(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
+            Runtime.Send(IEventHandle::Create(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
             auto event = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvMessageBatch>(RowDispatcherActorId, WAIT_TIMEOUT);
             UNIT_ASSERT(event);
             const auto& record = event->Get()->Record;
@@ -560,7 +560,7 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
             TMemoryQuota competingBuffer(manager);
             competingBuffer.Resize(limit - manager->GetCurrentQuota());
             ExpectNewDataArrived({ ReadActorId1 });
-            Runtime.Send(new IEventHandle(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
+            Runtime.Send(IEventHandle::Create(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
             TAutoPtr<IEventHandle> handle;
             auto [batch, error] =
                 Runtime.GrabEdgeEvents<TEvRowDispatcher::TEvMessageBatch, TEvRowDispatcher::TEvSessionError>(handle, WAIT_TIMEOUT);
@@ -592,7 +592,7 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
         });
         for (ui64 offset = 42; offset <= 43; ++offset) {
             ExpectNewDataArrived({ ReadActorId1 });
-            Runtime.Send(new IEventHandle(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
+            Runtime.Send(IEventHandle::Create(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
             auto event = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvMessageBatch>(RowDispatcherActorId, WAIT_TIMEOUT);
             UNIT_ASSERT(event);
             const auto& record = event->Get()->Record;
@@ -632,7 +632,7 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
             return true;
         });
 
-        Runtime.Send(new IEventHandle(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
+        Runtime.Send(IEventHandle::Create(TopicSession, ReadActorId1, new TEvRowDispatcher::TEvGetNextBatch()));
         auto event = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvMessageBatch>(RowDispatcherActorId, WAIT_TIMEOUT);
         UNIT_ASSERT(event);
         const auto& record = event->Get()->Record;

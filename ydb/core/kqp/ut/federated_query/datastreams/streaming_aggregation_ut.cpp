@@ -183,7 +183,7 @@ private:
             }
             const auto [recipient, cookie] = Replies.at(ev->Cookie);
             Replies.erase(ev->Cookie);
-            auto reply = MakeHolder<IEventHandle>(recipient, ev->Sender, ev->ReleaseBase().Release(), 0, cookie);
+            auto reply = IEventHandle::CreateHolder(recipient, ev->Sender, ev->ReleaseBase().Release(), 0, cookie);
             if (BlockCommit) {
                 PendingCommit.emplace_back(std::move(reply));
             } else {

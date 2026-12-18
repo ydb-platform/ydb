@@ -167,9 +167,9 @@ private:
         DbResolver->ResolveIds(ids).Apply([self = SelfId(), as = TActivationContext::ActorSystem()](const auto& future) {
             try {
                 auto result = future.GetValue();
-                as->Send(new IEventHandle(self, self, new TEvPrivate::TEvResolveDbResponse(result), 0));
+                as->Send(IEventHandle::Create(self, self, new TEvPrivate::TEvResolveDbResponse(result), 0));
             } catch (...) {
-                as->Send(new IEventHandle(
+                as->Send(IEventHandle::Create(
                     self, self, new TEvPrivate::TEvResolveDbResponse(NYql::TDatabaseResolverResponse{ {}, false,
                                     NYql::TIssues{ MakeErrorIssue(NFq::TIssuesIds::BAD_REQUEST, CurrentExceptionMessage()) } }), 0));
             }
@@ -217,9 +217,9 @@ private:
         Gateway->OpenSession(SessionName, {}).Apply([self = SelfId(), as = TActivationContext::ActorSystem()](const auto& future) {
             try {
                 future.TryRethrow();
-                as->Send(new IEventHandle(self, self, new TEvPrivate::TEvOpenSessionResponse(), 0));
+                as->Send(IEventHandle::Create(self, self, new TEvPrivate::TEvOpenSessionResponse(), 0));
             } catch (...) {
-                as->Send(new IEventHandle(self, self, new TEvPrivate::TEvOpenSessionResponse(CurrentExceptionMessage()), 0));
+                as->Send(IEventHandle::Create(self, self, new TEvPrivate::TEvOpenSessionResponse(CurrentExceptionMessage()), 0));
             }
         });
     }
@@ -247,9 +247,9 @@ private:
             .Apply([self = SelfId(), as = TActivationContext::ActorSystem()](const auto& future) {
                 try {
                     future.TryRethrow();
-                    as->Send(new IEventHandle(self, self, new TEvPrivate::TEvCheckListStreamsResponse(), 0));
+                    as->Send(IEventHandle::Create(self, self, new TEvPrivate::TEvCheckListStreamsResponse(), 0));
                 } catch (...) {
-                    as->Send(new IEventHandle(self, self, new TEvPrivate::TEvCheckListStreamsResponse(CurrentExceptionMessage()), 0));
+                    as->Send(IEventHandle::Create(self, self, new TEvPrivate::TEvCheckListStreamsResponse(CurrentExceptionMessage()), 0));
                 }
             });
     }

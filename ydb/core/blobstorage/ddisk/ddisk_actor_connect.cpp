@@ -394,7 +394,7 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::SendReply(const IEventHandle& queryEv, std::unique_ptr<IEventBase> replyEv) const {
-        auto h = std::make_unique<IEventHandle>(queryEv.Sender, SelfId(), replyEv.release(), 0, queryEv.Cookie);
+        auto h = IEventHandle::CreateUnique(queryEv.Sender, SelfId(), replyEv.release(), 0, queryEv.Cookie);
         if (queryEv.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, queryEv.InterconnectSession);
         }

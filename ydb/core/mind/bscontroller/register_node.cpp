@@ -731,7 +731,7 @@ void TBlobStorageController::EraseKnownDrivesOnDisconnected(TNodeInfo *nodeInfo)
 void TBlobStorageController::SendToWarden(TNodeId nodeId, std::unique_ptr<IEventBase> ev, ui64 cookie) {
     Y_ABORT_UNLESS(nodeId);
     if (TNodeInfo* node = FindNode(nodeId); node && node->ConnectedServerId) {
-        auto h = std::make_unique<IEventHandle>(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
+        auto h = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
         if (node->InterconnectSessionId) {
             h->Rewrite(TEvInterconnect::EvForward, node->InterconnectSessionId);
         }
@@ -745,7 +745,7 @@ void TBlobStorageController::SendToWarden(TNodeId nodeId, std::unique_ptr<IEvent
 }
 
 void TBlobStorageController::SendInReply(const IEventHandle& query, std::unique_ptr<IEventBase> ev) {
-    auto h = std::make_unique<IEventHandle>(query.Sender, SelfId(), ev.release(), 0, query.Cookie);
+    auto h = IEventHandle::CreateUnique(query.Sender, SelfId(), ev.release(), 0, query.Cookie);
     if (query.InterconnectSession) {
         h->Rewrite(TEvInterconnect::EvForward, query.InterconnectSession);
     }

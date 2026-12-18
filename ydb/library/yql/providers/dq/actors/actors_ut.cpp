@@ -259,7 +259,7 @@ TAllocationErrorResult ExecuteWithAllocationError(
     Yql::DqsProto::ExecuteGraphRequest graphRequest;
     Yql::DqsProto::TTaskMeta taskMeta;
     graphRequest.AddTask()->MutableMeta()->PackFrom(taskMeta);
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         executerId,
         controlId,
         new TEvGraphRequest(graphRequest, controlId, controlId)));
@@ -270,7 +270,7 @@ TAllocationErrorResult ExecuteWithAllocationError(
 
     auto allocationResponse = MakeHolder<TEvAllocateWorkersResponse>(message, status);
     allocationResponse->Record.MutableError()->SetAllocationErrorReason(reason);
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         allocationRequest->Sender,
         gwmId,
         allocationResponse.Release()));
@@ -308,7 +308,7 @@ Y_UNIT_TEST(ReceiveStatus) {
 
     auto sender = runtime.AllocateEdgeActor();
     auto receiverId = runtime.Register(ResultReceiver().Release());
-    runtime.Send(new IEventHandle(receiverId, sender, new TEvReadyState(), 0, true));
+    runtime.Send(IEventHandle::Create(receiverId, sender, new TEvReadyState(), 0, true));
 }
 
 Y_UNIT_TEST(ReceiveError) {
@@ -317,7 +317,7 @@ Y_UNIT_TEST(ReceiveError) {
 
     auto executerId = runtime.AllocateEdgeActor();
     auto receiverId = runtime.Register(ResultReceiver(executerId).Release());
-    runtime.Send(new IEventHandle(receiverId, {}, new NActors::TEvents::TEvUndelivered(0,0), 0, true));
+    runtime.Send(IEventHandle::Create(receiverId, {}, new NActors::TEvents::TEvUndelivered(0,0), 0, true));
 
     auto response = runtime.GrabEdgeEvent<TEvDqFailure>();
     UNIT_ASSERT_EQUAL(response->Record.GetStatusCode(), NYql::NDqProto::StatusIds::UNAVAILABLE);

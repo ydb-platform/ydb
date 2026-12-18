@@ -213,7 +213,7 @@ namespace NKikimr {
                     // Seal the sectors here, in the compaction actor, rather than in the PDisk thread.
                     PrepareChunkWriteSectors(*static_cast<NPDisk::TEvChunkWrite*>(msg.get()), *PDiskCtx);
                 }
-                TEventsQuoter::QuoteMessage(Throttler, std::make_unique<IEventHandle>(
+                TEventsQuoter::QuoteMessage(Throttler, IEventHandle::CreateUnique(
                             PDiskCtx->PDiskId, ctx.SelfID, msg.release()), bytes, HullCtx->VCfg->HullCompThrottlerBytesRate);
                 ++PendingResponses;
             }

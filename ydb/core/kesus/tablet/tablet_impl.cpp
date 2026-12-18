@@ -216,7 +216,7 @@ void TKesusTablet::Handle(TEvKesus::TEvRegisterProxy::TPtr& ev) {
     ProxiesByNode[ev->Sender.NodeId()].insert(proxy);
 
     // Send result using the same interconnect session the request was received from
-    auto result = std::make_unique<IEventHandle>(ev->Sender, SelfId(),
+    auto result = IEventHandle::CreateUnique(ev->Sender, SelfId(),
         new TEvKesus::TEvRegisterProxyResult(record.GetProxyGeneration()),
         IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
         ev->Cookie);

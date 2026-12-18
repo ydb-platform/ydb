@@ -755,7 +755,7 @@ namespace NKikimr::NBsController {
         }
 
         void Complete(const TActorContext& ctx) override {
-            auto h = std::make_unique<IEventHandle>(RequestEv->Sender, ctx.SelfID, Result.release(), 0, RequestEv->Cookie);
+            auto h = IEventHandle::CreateUnique(RequestEv->Sender, ctx.SelfID, Result.release(), 0, RequestEv->Cookie);
             if (RequestEv->InterconnectSession) {
                 h->Rewrite(TEvInterconnect::EvForward, RequestEv->InterconnectSession);
             }

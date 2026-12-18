@@ -168,7 +168,7 @@ inline void AddRangeToCache(const TBlobRange& blobRange, const TString& data) {
         return;
     }
     NActors::TlsActivationContext->Send(
-        new NActors::IEventHandle(MakeBlobCacheServiceId(), NActors::TActorId(), new TEvBlobCache::TEvCacheBlobRange(blobRange, data, true)));
+        NActors::IEventHandle::Create(MakeBlobCacheServiceId(), NActors::TActorId(), new TEvBlobCache::TEvCacheBlobRange(blobRange, data, true)));
 }
 
 inline void ForgetBlob(const TUnifiedBlobId& blobId) {
@@ -176,7 +176,7 @@ inline void ForgetBlob(const TUnifiedBlobId& blobId) {
         return;
     }
     NActors::TlsActivationContext->Send(
-        new NActors::IEventHandle(MakeBlobCacheServiceId(), NActors::TActorId(), new TEvBlobCache::TEvForgetBlob(blobId)));
+        NActors::IEventHandle::Create(MakeBlobCacheServiceId(), NActors::TActorId(), new TEvBlobCache::TEvForgetBlob(blobId)));
 }
 
 }   // namespace NKikimr::NBlobCache

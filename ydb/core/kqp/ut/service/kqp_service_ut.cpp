@@ -53,7 +53,7 @@ namespace {
         runtime.SetObserverFunc(grab);
 
         auto shutdownState = new TKqpShutdownState();
-        runtime.Send(new IEventHandle(NKqp::MakeKqpNodeServiceID(nodeId), {},
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpNodeServiceID(nodeId), {},
                      new TEvKqp::TEvInitiateShutdownRequest(shutdownState)), nodeIndexToShutdown);
 
         auto future = kikimr.RunInThreadPool([&queryClient, &query](){
@@ -131,7 +131,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
                 const auto* msg = ev->Get<NWorkloadManager::TEvContinueRequest>();
                 auto copy = std::make_unique<NWorkloadManager::TEvContinueRequest>(
                     msg->QueryId, msg->Status, msg->PoolId, msg->PoolConfig, msg->Issues);
-                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, copy.release(), ev->Flags, ev->Cookie));
+                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, copy.release(), ev->Flags, ev->Cookie));
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto close = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
         close->Record.MutableRequest()->SetSessionId(TString(session.GetId()));
         auto sender = kikimr.GetTestServer().GetRuntime()->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeKqpProxyID(kikimr.GetTestServer().GetRuntime()->GetNodeId(0)), sender, close.release()));
+        runtime->Send(IEventHandle::Create(MakeKqpProxyID(kikimr.GetTestServer().GetRuntime()->GetNodeId(0)), sender, close.release()));
 
         auto result = kikimr.GetTestServer().GetRuntime()->WaitFuture(future);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::CANCELLED, result.GetIssues().ToString());
@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto close = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
         close->Record.MutableRequest()->SetSessionId(TString(session.GetId()));
         auto sender = runtime->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeKqpProxyID(runtime->GetNodeId(0)), sender, close.release()));
+        runtime->Send(IEventHandle::Create(MakeKqpProxyID(runtime->GetNodeId(0)), sender, close.release()));
 
         auto result = runtime->WaitFuture(future);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::CANCELLED, result.GetIssues().ToString());
@@ -501,7 +501,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto* txControl = req.MutableTxControl();
         txControl->mutable_begin_tx()->mutable_serializable_read_write();
         txControl->set_commit_tx(true);
-        runtime->Send(new IEventHandle(MakeKqpProxyID(runtime->GetNodeId(0)), edge, ev.release()));
+        runtime->Send(IEventHandle::Create(MakeKqpProxyID(runtime->GetNodeId(0)), edge, ev.release()));
 
         // Wait until the compute actors are up AND the session has issued its cancel
         // subscription (which we are holding).
@@ -1059,7 +1059,7 @@ struct TDictCase {
                 if (nodeShuttingDownReceived && ev->Recipient.NodeId() != shuttingDownNodeId) {
                     retryStarted = true;
                     auto disconnectEv = new TEvInterconnect::TEvNodeDisconnected(shuttingDownNodeId);
-                    runtime.Send(new IEventHandle(executerActorId, TActorId(), disconnectEv), 0, true);
+                    runtime.Send(IEventHandle::Create(executerActorId, TActorId(), disconnectEv), 0, true);
                 }
             }
 
@@ -1069,7 +1069,7 @@ struct TDictCase {
         runtime.SetObserverFunc(observer);
 
         auto shutdownState = new TKqpShutdownState();
-        runtime.Send(new IEventHandle(NKqp::MakeKqpNodeServiceID(shuttingDownNodeId), {},
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpNodeServiceID(shuttingDownNodeId), {},
                      new TEvKqp::TEvInitiateShutdownRequest(shutdownState)), nodeToShutdown);
 
         auto result = kikimr.RunCall([&queryClient]() {
@@ -1122,7 +1122,7 @@ struct TDictCase {
                     TEvKqpNode::TEvStartKqpTasksRequest::EventType,
                     TEvents::TEvUndelivered::ReasonActorUnknown);
                 auto senderNodeIndex = ev->Recipient.NodeId() - runtime.GetNodeId(0);
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, undeliveredEv, 0, ev->Cookie),
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, undeliveredEv, 0, ev->Cookie),
                     senderNodeIndex, true);
                 return TTestActorRuntime::EEventAction::DROP;
             }

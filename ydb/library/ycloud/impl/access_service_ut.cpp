@@ -74,7 +74,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
 
         auto request = MakeHolder<NCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token("bad1");
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthenticateResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(!result->Status.Ok());
@@ -82,7 +82,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
 
         request = MakeHolder<NCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token("good1");
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthenticateResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());
@@ -102,7 +102,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         request->Request.set_iam_token("user1");
         request->Request.add_resource_path()->set_id("test_folder");
         request->Request.set_permission("something.read");
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthorizeResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());
@@ -127,7 +127,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         action2->add_resource_path()->set_id("test_folder_2");
         action2->set_permission("something.write");
         request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvBulkAuthorizeResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());
@@ -152,7 +152,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         auto request = MakeHolder<NCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token("token");
         request->RequestId = "trololo";
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthenticateResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());

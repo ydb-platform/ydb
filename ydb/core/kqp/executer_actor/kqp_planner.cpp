@@ -56,7 +56,7 @@ std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntru
 std::unique_ptr<IEventHandle> MakeActorStartFailureError(const TActorId& executerId, const TString& reason,
     NYql::NDqProto::StatusIds::StatusCode status) {
     auto ev = std::make_unique<TEvKqp::TEvAbortExecution>(status, reason);
-    return std::make_unique<IEventHandle>(executerId, executerId, ev.release());
+    return IEventHandle::CreateUnique(executerId, executerId, ev.release());
 }
 
 void BuildInitialTaskResources(const TKqpTasksGraph& graph, ui64 taskId, TTaskResourceEstimation& ret) {
@@ -200,7 +200,7 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
             {"ctx", *UserRequestContext},
             {"requestId", requestId});
         requestData.NodeId = target.NodeId();
-        TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
+        TlsActivationContext->Send(NActors::IEventHandle::CreateUnique(target, ExecuterId, ev.release(),
             CalcSendMessageFlagsForNode(target.NodeId()), requestId, nullptr, ExecuterSpan.GetTraceId()));
         return true;
     }
@@ -233,7 +233,7 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
                 {"requestId", requestId});
             auto anotherTarget = MakeKqpNodeServiceID(*targetNode);
             requestData.NodeId = *targetNode;
-            TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(anotherTarget, ExecuterId, ev.release(),
+            TlsActivationContext->Send(NActors::IEventHandle::CreateUnique(anotherTarget, ExecuterId, ev.release(),
                 CalcSendMessageFlagsForNode(*targetNode), requestId,  nullptr, ExecuterSpan.GetTraceId()));
             requestData.RetryNumber++;
             return true;
@@ -255,7 +255,7 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
 
     requestData.RetryNumber++;
 
-    TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
+    TlsActivationContext->Send(NActors::IEventHandle::CreateUnique(target, ExecuterId, ev.release(),
         requestData.Flag, requestId,  nullptr, ExecuterSpan.GetTraceId()));
     return true;
 }
@@ -443,7 +443,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
             "Not enough resources to execute query locally and no information about other nodes (estimation: "
             + ToString(LocalRunMemoryEst) + ";" + GetEstimationsInfo() + ")");
 
-        return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.Release());
+        return IEventHandle::CreateUnique(ExecuterId, ExecuterId, ev.Release());
     }
 
     std::vector<ui64> deepestTasks;
@@ -560,7 +560,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
 
         auto ev = MakeHolder<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::PRECONDITION_FAILED,
             TStringBuilder() << "Not enough resources to execute query. " << "TraceId: " << UserRequestContext->TraceId);
-        return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.Release());
+        return IEventHandle::CreateUnique(ExecuterId, ExecuterId, ev.Release());
     }
 
     for (ui64 taskId : UnassignedTasks) {
@@ -773,7 +773,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             request.SerializedRequest = SerializeRequest(request);
             auto ev = CheckTaskSize(TxId, UserRequestContext, request.SerializedRequest->Record.GetTasks());
             if (ev != nullptr) {
-                return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.release());
+                return IEventHandle::CreateUnique(ExecuterId, ExecuterId, ev.release());
             }
         }
     }
@@ -828,7 +828,7 @@ TString TKqpPlanner::GetEstimationsInfo() const {
 
 void TKqpPlanner::Unsubscribe() {
     for (ui64 nodeId: TrackingNodes) {
-        TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(
+        TlsActivationContext->Send(NActors::IEventHandle::CreateUnique(
             TActivationContext::InterconnectProxy(nodeId), ExecuterId, new TEvents::TEvUnsubscribe()));
     }
 }
@@ -999,7 +999,7 @@ void TKqpPlanner::PropagateChannelsUpdates(const THashMap<TActorId, THashSet<ui6
             {"ctx", *UserRequestContext},
             {"actor", computeActorId},
             {"channels", channelIds.size()});
-        TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(computeActorId, ExecuterId, channelsInfoEv.Release()));
+        TlsActivationContext->Send(NActors::IEventHandle::CreateUnique(computeActorId, ExecuterId, channelsInfoEv.Release()));
     }
 }
 

@@ -380,7 +380,7 @@ namespace NBalancing {
                 {"tryDeleteParts", TryDeleteParts.Data.size()},
                 {"secondsBeforeNextLaunch", timeoutBeforeNextLaunch.Seconds()});
 
-            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
+            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, IEventHandle::Create(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
             PassAway();
         }
 

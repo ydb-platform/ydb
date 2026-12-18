@@ -384,7 +384,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(UnexpectedWakeupWhileWaitingNavigate) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvWakeup(/*RecheckAcl*/ 4)), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, new TEvents::TEvWakeup(/*RecheckAcl*/ 4)), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::UnknownError);
@@ -395,7 +395,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(RlAllowedWakeupWhileWaitingNavigate) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvWakeup(/*RlAllowed*/ 2)), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, new TEvents::TEvWakeup(/*RlAllowed*/ 2)), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::Success);
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(RlNoResourceWakeupWhileWaitingNavigate) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvWakeup(/*RlNoResource*/ 3)), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, new TEvents::TEvWakeup(/*RlNoResource*/ 3)), 0, true);
         auto ev = env.WaitResponse();
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Status, EStatus::Throttled);
@@ -427,7 +427,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
         auto request = MakeHolder<TSchemeCacheNavigate>();
         request->ResultSet.emplace_back();
         FillOkPath(request->ResultSet.front(), RlAndMeteringAttrs());
-        env.Runtime.Send(new IEventHandle(
+        env.Runtime.Send(IEventHandle::Create(
             id,
             env.EdgeId,
             new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request))), 0, true);
@@ -446,7 +446,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
             replied = true;
         });
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvPoison), 0, true);
+        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, new TEvents::TEvPoison), 0, true);
         TDispatchOptions options;
         options.CustomFinalCondition = [&] {
             return env.Cache->RequestCount > 0;
@@ -460,7 +460,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
     Y_UNIT_TEST(NavigateNullRequestSkipsQuotaAndBill) {
         THoldingQuoterEnv env;
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(new IEventHandle(
+        env.Runtime.Send(IEventHandle::Create(
             id,
             env.EdgeId,
             new TEvTxProxySchemeCache::TEvNavigateKeySetResult(TAutoPtr<TSchemeCacheNavigate>())), 0, true);

@@ -351,7 +351,7 @@ public:
     void DoComplete(const TActorContext& ctx) override {
         if (DelayedPropose) {
             ctx.TActivationContext::Schedule(TDuration::Seconds(5),
-                new IEventHandle(Self->SelfId(), Self->SelfId(), DelayedPropose.Release(), 0, ui64(BuildId)));
+                IEventHandle::Create(Self->SelfId(), Self->SelfId(), DelayedPropose.Release(), 0, ui64(BuildId)));
         }
     }
 

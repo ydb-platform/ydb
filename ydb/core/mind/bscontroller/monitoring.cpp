@@ -97,7 +97,7 @@ public:
         }
         TStringStream str;
         RenderOperationLog(str, count, offset);
-        TActivationContext::Send(new IEventHandle(RespondTo, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(str.Str())));
+        TActivationContext::Send(IEventHandle::Create(RespondTo, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(str.Str())));
         return true;
     }
 
@@ -247,7 +247,7 @@ public:
         }
         TStringStream str;
         RenderOperationLogEntry(str);
-        TActivationContext::Send(new IEventHandle(RespondTo, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(str.Str())));
+        TActivationContext::Send(IEventHandle::Create(RespondTo, Self->SelfId(), new NMon::TEvRemoteHttpInfoRes(str.Str())));
         return true;
     }
 
@@ -553,7 +553,7 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        TActivationContext::Send(new IEventHandle(RespondTo, Self->SelfId(), Json
+        TActivationContext::Send(IEventHandle::Create(RespondTo, Self->SelfId(), Json
             ? static_cast<IEventBase*>(new NMon::TEvRemoteJsonInfoRes(GenerateJson()))
             : static_cast<IEventBase*>(new NMon::TEvRemoteHttpInfoRes(GenerateHtml()))));
     }
@@ -702,7 +702,7 @@ public:
             {"down", Down},
             {"persist", Persist},
             {"response", Response});
-        TActivationContext::Send(new IEventHandle(Source, Self->SelfId(), new NMon::TEvRemoteJsonInfoRes(Response)));
+        TActivationContext::Send(IEventHandle::Create(Source, Self->SelfId(), new NMon::TEvRemoteJsonInfoRes(Response)));
     }
 };
 
@@ -755,7 +755,7 @@ public:
             {"marker", "BSCTXMO02"},
             {"groupId", GroupId.GetRawId()},
             {"response", Response});
-        TActivationContext::Send(new IEventHandle(Source, Self->SelfId(), new NMon::TEvRemoteJsonInfoRes(Response)));
+        TActivationContext::Send(IEventHandle::Create(Source, Self->SelfId(), new NMon::TEvRemoteJsonInfoRes(Response)));
     }
 };
 
@@ -891,7 +891,7 @@ void TBlobStorageController::ProcessPostQuery(const NActorsProto::TRemoteHttpInf
             };
 
             const TActorId& processorId = Register(new TQueryExecActor(sender, accept));
-            TActivationContext::Send(new IEventHandle(SelfId(), processorId, request.release()));
+            TActivationContext::Send(IEventHandle::Create(SelfId(), processorId, request.release()));
         }
     }
 }
@@ -946,7 +946,7 @@ bool TBlobStorageController::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr e
                 Register(new TDisableSelfHealActor(ev->Sender, TStringBuilder() << "?TabletID="
                     << TabletID() << "&page=SelfHeal"));
             } else {
-                TActivationContext::Send(new IEventHandle(SelfHealId, ev->Sender, ev->Release().Release(), 0,
+                TActivationContext::Send(IEventHandle::Create(SelfHealId, ev->Sender, ev->Release().Release(), 0,
                     SelfHealEnable));
             }
             return true;

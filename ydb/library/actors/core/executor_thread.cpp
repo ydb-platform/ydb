@@ -449,7 +449,7 @@ namespace NActors {
                 const TActorId recipient = actor->SelfId();
                 TActorContext ctx(*mailbox, *this, eventStart, recipient);
                 TlsActivationContext = &ctx;
-                TAutoPtr<IEventHandle> ev = new IEventHandle(
+                TAutoPtr<IEventHandle> ev = IEventHandle::Create(
                     actor->SelfId(),
                     TActorId(),
                     new TEvents::TEvMailboxProcessingFinished(

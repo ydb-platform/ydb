@@ -138,7 +138,7 @@ struct TTestSetup {
         object.AddAccess(NACLib::EAccessType::Allow, NACLib::EAccessRights::ConnectDatabase, UserSid);
         TIntrusivePtr<TSecurityObject> securityObject = MakeIntrusive<TSecurityObject>(object.GetOwnerSID(), object.GetACL().SerializeAsString(), false);
 
-        std::unique_ptr<IEventHandle> ieh = std::make_unique<IEventHandle>(NGRpcService::CreateGRpcRequestProxyId(),
+        std::unique_ptr<IEventHandle> ieh = IEventHandle::CreateUnique(NGRpcService::CreateGRpcRequestProxyId(),
             FakeMonActor,
             ev.release(),
             IEventHandle::FlagTrackDelivery);
@@ -480,7 +480,7 @@ THttpAuthCheckResponse RunAuthAndCheck(
         "192.168.0.101",
         "http-auth-check-request-id");
 
-    std::unique_ptr<IEventHandle> ieh = std::make_unique<IEventHandle>(
+    std::unique_ptr<IEventHandle> ieh = IEventHandle::CreateUnique(
         NGRpcService::CreateGRpcRequestProxyId(),
         setup.FakeMonActor,
         ev.release(),
@@ -561,7 +561,7 @@ void CheckResourceDatabaseResolution(
             entry.Status = status;
             entry.Path = SplitPath("/Root/shared");
             navigate->ErrorCount = status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok ? 0 : 1;
-            runtime->Send(new IEventHandle(ev->Sender, ev->Recipient,
+            runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient,
                 new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate), 0, ev->Cookie));
             ev.Reset();
         });

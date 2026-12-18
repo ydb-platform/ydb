@@ -120,7 +120,7 @@ private:
             ctx.Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request));
 
             TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup()));
+                IEventHandle::Create(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup()));
 
             TBase::Become(&TThis::StateWaitResolveTable);
             WaitingResolveReply = true;

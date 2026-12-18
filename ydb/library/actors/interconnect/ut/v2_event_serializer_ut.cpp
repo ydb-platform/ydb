@@ -79,7 +79,7 @@ std::unique_ptr<IEventHandle> MakeIndexedEvent(ui16 channel, ui64 index, size_t 
     TActorId sender(1, 2, 3, static_cast<ui32>(index));
     TActorId recipient(2, 3, 4, 5);
     // the cookie carries the event index so we can restore delivery order on the receiving side
-    return std::make_unique<IEventHandle>(recipient, sender, ev.release(),
+    return IEventHandle::CreateUnique(recipient, sender, ev.release(),
         IEventHandle::MakeFlags(channel, 0), index /*cookie*/);
 }
 
@@ -126,9 +126,9 @@ void CheckSerializeThenDeserialize(bool withPayload, bool buffer, ui32 metaLengt
     if (withPayload) {
         ev->AddPayload(TRope(TString("hello, world")));
     }
-    auto h = std::make_unique<IEventHandle>(recipient, sender, ev.release(), 0, cookie);
+    auto h = IEventHandle::CreateUnique(recipient, sender, ev.release(), 0, cookie);
     if (buffer) {
-        h = std::make_unique<IEventHandle>(h->Type, h->Flags, h->Recipient, h->Sender, h->ReleaseChainBuffer(),
+        h = IEventHandle::CreateUnique(h->Type, h->Flags, h->Recipient, h->Sender, h->ReleaseChainBuffer(),
             h->Cookie, nullptr, std::move(h->TraceId));
     }
 
@@ -252,12 +252,12 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         TActorId recipient(2, 3, 4, 5);
         auto makeEmpty = [&](ui64 cookie) {
             auto ev = std::make_unique<TEvPrivate::TEvProto>();
-            return std::make_unique<IEventHandle>(recipient, sender, ev.release(), 0, cookie);
+            return IEventHandle::CreateUnique(recipient, sender, ev.release(), 0, cookie);
         };
         auto makeBody = [&](ui64 cookie) {
             auto ev = std::make_unique<TEvPrivate::TEvProto>();
             ev->Record.SetMeta("after-empty");
-            return std::make_unique<IEventHandle>(recipient, sender, ev.release(), 0, cookie);
+            return IEventHandle::CreateUnique(recipient, sender, ev.release(), 0, cookie);
         };
 
         for (bool useXdc : {false, true}) {
@@ -552,7 +552,7 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         auto* ev = new TCordEvent(fill, size, fragmented);
         TActorId sender(1, 2, 3, 4);
         TActorId recipient(2, 3, 4, 5);
-        return std::make_unique<IEventHandle>(recipient, sender, ev,
+        return IEventHandle::CreateUnique(recipient, sender, ev,
             IEventHandle::MakeFlags(channel, 0), cookie);
     }
 
@@ -717,7 +717,7 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         TActorId recipient(2, 3, 4, 5);
         ui64 cookie = 42;
         ev->AddPayload(TRope(TString(payloadLen, 'P')));
-        auto h = std::make_unique<IEventHandle>(recipient, sender, ev.release(), 0, cookie);
+        auto h = IEventHandle::CreateUnique(recipient, sender, ev.release(), 0, cookie);
         if (buffer) {
             h->Preserialize(/*allowExternalDataChannel=*/true);
         }
@@ -1049,7 +1049,7 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         for (const TString& p : payloads) {
             ev->AddPayload(TRope(p));
         }
-        auto h = std::make_unique<IEventHandle>(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4), ev.release(),
+        auto h = IEventHandle::CreateUnique(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4), ev.release(),
             extraFlags, 777);
         if (preserialize) {
             h->Preserialize(/*allowExternalDataChannel=*/true);
@@ -1138,7 +1138,7 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         ev->Record.SetMeta("digest");
         ev->AddPayload(TRope(payload));
         TEventSerializer ser(true, /*useExternalDataChannel=*/true);
-        ser.Push(std::make_unique<IEventHandle>(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4), ev.release(),
+        ser.Push(IEventHandle::CreateUnique(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4), ev.release(),
             flags, 5));
         std::vector<TRcBuf> mainBufs;
         std::vector<TRcBuf> xdcBufs;
@@ -1175,7 +1175,7 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
             auto ev = std::make_unique<TEvPrivate::TEvProto>();
             ev->Record.SetMeta(ToString(i));
             ev->AddPayload(TRope(MakePayloadData(i, payloadLen)));
-            auto h = std::make_unique<IEventHandle>(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4),
+            auto h = IEventHandle::CreateUnique(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4),
                 ev.release(), IEventHandle::MakeFlags(1, 0), i);
             if (preserialize) {
                 h->Preserialize(/*allowExternalDataChannel=*/true);
@@ -1368,7 +1368,7 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
 
     Y_UNIT_TEST(XdcDeclareNotEmittedForOversizedSectionTable) {
         auto ev = std::make_unique<TEvHugeXdcSection>();
-        auto h = std::make_unique<IEventHandle>(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4), ev.release(), 0, 1);
+        auto h = IEventHandle::CreateUnique(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, 4), ev.release(), 0, 1);
         TEventSerializer ser(true, /*useExternalDataChannel=*/true);
         ser.Push(std::move(h));
 

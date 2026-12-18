@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
             auto call = [&]<class TRequest, class TReply>(TActorId client, TString id) {
                 auto request = MakeHolder<TRequest>();
                 request->RequestId = std::move(id);
-                f.Runtime->Send(new IEventHandle(client, f.Sender, request.Release()));
+                f.Runtime->Send(IEventHandle::Create(client, f.Sender, request.Release()));
                 return f.Runtime->GrabEdgeEvent<TReply>(f.Sender);
             };
             auto setup = call.template operator()<TControl::TEvSetupDelegationRequest, TControl::TEvSetupDelegationResponse>(control, "setup-log");
@@ -164,7 +164,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         auto request = MakeHolder<TEvents::TEvSetupDelegationRequest>();
         request->Deadline = TMonotonic::Now();
         UNIT_ASSERT_LT(runtime.GetActorSystem(0)->Monotonic(), request->Deadline);
-        runtime.Send(new IEventHandle(service, sender, request.Release()));
+        runtime.Send(IEventHandle::Create(service, sender, request.Release()));
 
         auto result = runtime.GrabEdgeEvent<TEvents::TEvSetupDelegationResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
@@ -191,7 +191,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         auto checkExpired = [&]<class TRequest, class TResponse>() {
             auto request = MakeHolder<TRequest>();
             request->Deadline = expired;
-            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(serviceControlId, f.Sender, request.Release()));
             auto result = f.Runtime->GrabEdgeEvent<TResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT_VALUES_EQUAL(result->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
@@ -212,7 +212,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
             request->Request.mutable_referrer()->set_id("ref-1");
             request->Request.mutable_referrer()->set_type("ydb.secret");
             request->Request.set_on_behalf_of_subject_id("user-1");
-            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(serviceControlId, f.Sender, request.Release()));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvServiceControlService::TEvSetupDelegationResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT_C(result->Status.Ok(), result->Status.Msg);
@@ -232,7 +232,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
             request->Token = "wrong-token";
             request->Deadline = TMonotonic::Now() + TDuration::Minutes(1);
             request->Request.set_service_id("ydb");
-            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(serviceControlId, f.Sender, request.Release()));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvServiceControlService::TEvRevokeDelegationResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT(!result->Status.Ok());
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
             request->Request.set_service_id("ydb");
             request->Request.set_target_service_account_id("sa-1");
             request->Request.mutable_referrer()->set_id("ref-1");
-            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(serviceControlId, f.Sender, request.Release()));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvServiceControlService::TEvRevokeDelegationResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT_C(result->Status.Ok(), result->Status.Msg);

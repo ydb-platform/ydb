@@ -84,7 +84,7 @@ namespace NKikimr::NStorage {
         CancelConfigRefill();
         CancelBindingLiveness();
         for (const auto& item : InvokeQ) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, item.ActorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, item.ActorId, SelfId(), nullptr, 0));
         }
         TActorBootstrapped::PassAway();
     }
@@ -96,7 +96,7 @@ namespace NKikimr::NStorage {
         YDB_LOG_CRIT("distconf halted, the node takes no part in it until restart",
             {"marker", "NWDC89"});
         // the fence is put up out of the current call, as its caller may go on using the state of the root
-        TActivationContext::Send(new IEventHandle(TEvPrivate::EvHalt, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvHalt, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TDistributedConfigKeeper::HandleHalt() {
@@ -334,7 +334,7 @@ namespace NKikimr::NStorage {
 
     void TDistributedConfigKeeper::SendEvent(ui32 nodeId, ui64 cookie, TActorId sessionId, std::unique_ptr<IEventBase> ev) {
         Y_ABORT_UNLESS(nodeId != SelfId().NodeId());
-        auto handle = std::make_unique<IEventHandle>(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
+        auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
         Y_ABORT_UNLESS(sessionId);
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
         TActivationContext::Send(handle.release());
@@ -521,7 +521,7 @@ namespace NKikimr::NStorage {
             if (PendingEvents.empty()) {
                 Become(&TThis::StateFunc);
             } else {
-                TActivationContext::Send(new IEventHandle(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
             }
         };
 

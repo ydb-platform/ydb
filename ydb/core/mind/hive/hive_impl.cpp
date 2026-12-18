@@ -765,7 +765,7 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
                 {"tenantPathId", Info()->TenantPathId});
 
             auto msg = MakeHolder<TEvHive::TEvConfigureHive>(TSubDomainKey(Info()->TenantPathId.OwnerId, Info()->TenantPathId.LocalPathId));
-            TEvHive::TEvConfigureHive::TPtr event((TEventHandle<TEvHive::TEvConfigureHive>*) new IEventHandle(
+            TEvHive::TEvConfigureHive::TPtr event((TEventHandle<TEvHive::TEvConfigureHive>*) IEventHandle::Create(
                 TActorId(), TActorId(), msg.Release()
             ));
             Execute(CreateConfigureSubdomain(event));
@@ -4316,7 +4316,7 @@ void THive::Handle(TEvHive::TEvInvalidateStoragePools::TPtr& ev) {
         }
     }
 
-    auto reply = std::make_unique<IEventHandle>(TEvHive::EvInvalidateStoragePoolsReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
+    auto reply = IEventHandle::CreateUnique(TEvHive::EvInvalidateStoragePoolsReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
     if (ev->InterconnectSession) {
         reply->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
@@ -4328,7 +4328,7 @@ void THive::Handle(TEvHive::TEvReassignOnDecommitGroup::TPtr& ev) {
     YDB_LOG_DEBUG("THive::Handle TEvHive::TEvReassignOnDecommitGroup:",
         {"logPrefix", GetLogPrefix()},
         {"groupId", groupId});
-    auto reply = std::make_unique<IEventHandle>(TEvHive::EvReassignOnDecommitGroupReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
+    auto reply = IEventHandle::CreateUnique(TEvHive::EvReassignOnDecommitGroupReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
     if (ev->InterconnectSession) {
         reply->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
@@ -4342,7 +4342,7 @@ void THive::Handle(TEvPrivate::TEvProcessIncomingEvent::TPtr&) {
 
 void THive::EnqueueForcedReassign(TForcedReassign reassign) {
     // Apply earlier pool replies before submitting the checked transaction.
-    TAutoPtr<IEventHandle> ev = new IEventHandle(SelfId(), SelfId(), new TEvApplyForcedReassign(std::move(reassign)));
+    TAutoPtr<IEventHandle> ev = IEventHandle::Create(SelfId(), SelfId(), new TEvApplyForcedReassign(std::move(reassign)));
     EnqueueIncomingEvent(ev);
 }
 

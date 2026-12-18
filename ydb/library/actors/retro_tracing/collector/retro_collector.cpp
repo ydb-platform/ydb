@@ -54,13 +54,13 @@ void DemandTrace(const NWilson::TTraceId& traceId) {
         return;
     }
 
-    NActors::TActivationContext::Send(std::make_unique<NActors::IEventHandle>(
+    NActors::TActivationContext::Send(NActors::IEventHandle::CreateUnique(
             MakeRetroCollectorId(), NActors::TActorId{},
             new TEvCollectRetroTrace(traceId)));
 }
 
 void DemandAllTraces() {
-    NActors::TActivationContext::Send(std::make_unique<NActors::IEventHandle>(
+    NActors::TActivationContext::Send(NActors::IEventHandle::CreateUnique(
             MakeRetroCollectorId(), NActors::TActorId{},
             new TEvCollectAllRetroTraces));
 }

@@ -343,7 +343,7 @@ public:
         auto compileRequest = std::make_unique<TEvRowDispatcher::TEvPurecalcCompileRequest>(
             std::exchange(ProgramHolder_, nullptr), Consumer_->GetPurecalcSettings());
         NActors::TActivationContext::ActorSystem()->Send(
-            new NActors::IEventHandle(CompileServiceId_, Owner_, compileRequest.release(), 0, Cookie_));
+            NActors::IEventHandle::Create(CompileServiceId_, Owner_, compileRequest.release(), 0, Cookie_));
     }
 
     void AbortCompilation() override {
@@ -351,7 +351,7 @@ public:
             {"logPrefix", LogPrefix},
             {"cookie", Cookie_});
         NActors::TActivationContext::ActorSystem()->Send(
-            new NActors::IEventHandle(CompileServiceId_, Owner_, new TEvRowDispatcher::TEvPurecalcCompileAbort(), 0, Cookie_));
+            NActors::IEventHandle::Create(CompileServiceId_, Owner_, new TEvRowDispatcher::TEvPurecalcCompileAbort(), 0, Cookie_));
     }
 
     void OnCompileResponse(TEvRowDispatcher::TEvPurecalcCompileResponse::TPtr& ev) override {

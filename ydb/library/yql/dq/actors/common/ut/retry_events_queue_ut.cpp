@@ -242,7 +242,7 @@ struct TRemoteQueueFixture: public NUnitTest::TBaseFixture {
 
     TRetryEventsQueue::ESessionState Undelivered(const TActorId& sender, ui32 reason) {
         TEvents::TEvUndelivered::TPtr event = reinterpret_cast<TEvents::TEvUndelivered::THandle*>(
-            new IEventHandle(SenderId, sender, new TEvents::TEvUndelivered(TEvDqCompute::TEvInjectCheckpoint::EventType, reason)));
+            IEventHandle::Create(SenderId, sender, new TEvents::TEvUndelivered(TEvDqCompute::TEvInjectCheckpoint::EventType, reason)));
         return Runtime.RunCall([&] {
             return Queue.HandleUndelivered(event);
         });
@@ -641,7 +641,7 @@ Y_UNIT_TEST_SUITE(TRetryEventsQueueTest) {
     Y_UNIT_TEST(SendDisconnectAfterPoisonPill) {
         TRuntime runtime;
 
-        runtime.Runtime.Send(new IEventHandle(runtime.ClientActorId, runtime.ClientEdgeActorId, new TEvPrivate::TEvSend()));
+        runtime.Runtime.Send(IEventHandle::Create(runtime.ClientActorId, runtime.ClientEdgeActorId, new TEvPrivate::TEvSend()));
 
         TEvDqCompute::TEvInjectCheckpoint::TPtr event =
             runtime.Runtime.GrabEdgeEvent<TEvDqCompute::TEvInjectCheckpoint>(runtime.ServerEdgeActorId);

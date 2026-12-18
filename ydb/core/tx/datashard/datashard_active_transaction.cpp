@@ -967,7 +967,7 @@ void TActiveTransaction::OnCleanup(TDataShard& self, std::vector<std::unique_ptr
             result->AddError(NKikimrTxDataShard::TError::EXECUTION_CANCELLED, "Transaction was cleaned up");
         }
 
-        replies.push_back(std::make_unique<IEventHandle>(GetTarget(), self.SelfId(), result.release(), 0, GetCookie()));
+        replies.push_back(IEventHandle::CreateUnique(GetTarget(), self.SelfId(), result.release(), 0, GetCookie()));
     }
 }
 

@@ -46,7 +46,7 @@ Y_UNIT_TEST_SUITE(VDiskSectorPreparation) {
                 const TActorId actorId = info->GetActorId(i);
                 const TActorId sender = env.Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
                 std::unique_ptr<IEventHandle> ev =
-                    std::make_unique<IEventHandle>(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+                    IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
                 ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
                 env.Runtime->Send(ev.release(), actorId.NodeId());
                 env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);

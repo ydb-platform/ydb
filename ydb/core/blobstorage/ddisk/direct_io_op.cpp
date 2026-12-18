@@ -114,7 +114,7 @@ void TDDiskActor::TDirectIoOpBase::OnComplete(NActors::TActorSystem* actorSystem
     if (Y_UNLIKELY(PrepareRetry())) {
         ++RetryCount;
         auto ev = std::make_unique<TDDiskActor::TEvPrivate::TEvRetryIO>(guard.Release());
-        actorSystem->Send(new IEventHandle(DDiskId, {}, ev.release()));
+        actorSystem->Send(IEventHandle::Create(DDiskId, {}, ev.release()));
         return;
     }
 

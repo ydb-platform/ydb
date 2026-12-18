@@ -139,7 +139,7 @@ void SendKqpQueryAsUser(TTestActorRuntime& runtime,
         ev->SetUserRequestContext(std::move(userCtx));
     }
 
-    runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(0)), edge, ev.release()));
+    runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId(0)), edge, ev.release()));
     auto reply = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(edge);
     UNIT_ASSERT_C(reply, "no TEvQueryResponse for metadata-user query");
 }

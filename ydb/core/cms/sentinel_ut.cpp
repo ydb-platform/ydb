@@ -531,10 +531,10 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         TTestEnv env(8, 4, config);
         const TActorId edge = env.AllocateEdgeActor();
         auto request = [&] {
-            env.Send(new IEventHandle(env.GetSentinelActor(), edge, new NStorage::TEvNodeConfigGetSelfHealState));
+            env.Send(IEventHandle::Create(env.GetSentinelActor(), edge, new NStorage::TEvNodeConfigGetSelfHealState));
             // A second request to the same actor is a barrier: the pull request
             // has been handled before this monitoring response is received.
-            env.Send(new IEventHandle(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
+            env.Send(IEventHandle::Create(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
             env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
             return env.GrabEdgeEvent<NStorage::TEvNodeConfigInvokeOnRoot>(edge, TDuration::Zero());
         };
@@ -590,7 +590,7 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
             return prevObserver(ev);
         });
         auto checkNodeState = [&](ui32 expected) {
-            env.Send(new IEventHandle(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
+            env.Send(IEventHandle::Create(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
             auto response = env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
             const auto& states = response->Get()->Record.GetNodesState();
             UNIT_ASSERT_VALUES_EQUAL(states.size(), 8);
@@ -622,7 +622,7 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         }
         UNIT_ASSERT(pushes.empty());
 
-        env.Send(new IEventHandle(env.GetSentinelActor(), edge, new NStorage::TEvNodeConfigGetSelfHealState));
+        env.Send(IEventHandle::Create(env.GetSentinelActor(), edge, new NStorage::TEvNodeConfigGetSelfHealState));
         checkNodeState(ENodeState::BAD);
         auto response = env.GrabEdgeEventRethrow<NStorage::TEvNodeConfigInvokeOnRoot>(edge);
         const auto pulled = response->Get()->Record.SerializeAsString();

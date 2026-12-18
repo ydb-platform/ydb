@@ -91,9 +91,9 @@ private:
 
     static void OnDownloadFinished(TActorSystem* actorSystem, TActorId selfId, IHTTPGateway::TResult&& result) {
         if (!result.Issues) {
-            actorSystem->Send(new IEventHandle(selfId, TActorId(), new TEvPrivate::TEvReadResult(std::move(result.Content))));
+            actorSystem->Send(IEventHandle::Create(selfId, TActorId(), new TEvPrivate::TEvReadResult(std::move(result.Content))));
         } else {
-            actorSystem->Send(new IEventHandle(selfId, TActorId(), new TEvPrivate::TEvReadError(std::move(result.Issues))));
+            actorSystem->Send(IEventHandle::Create(selfId, TActorId(), new TEvPrivate::TEvReadError(std::move(result.Issues))));
         }
     }
 

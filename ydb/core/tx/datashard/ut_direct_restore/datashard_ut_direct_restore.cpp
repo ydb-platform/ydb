@@ -1088,7 +1088,7 @@ Y_UNIT_TEST(BlobAcknowledgementDuringChecksumRetry) {
             Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> outcome(
                 Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                     Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError", "injected failure", true)));
-            ev.Reset(new IEventHandle(ev->Recipient, ev->Sender,
+            ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
                 new NWrappers::NExternalStorage::TEvGetObjectResponse(msg->Key, msg->GetReadInterval(), outcome),
                 ev->Flags, ev->Cookie));
         });
@@ -1146,7 +1146,7 @@ Y_UNIT_TEST_TWIN(RejectDiskQuotaExceeded, beforeBegin) {
         record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState()
             ->SetDiskQuotaExceeded(beforeBegin);
         msg->Result = NSchemeCache::TDescribeResult::Create(record);
-        notification.Reset(new IEventHandle(ev->Recipient, ev->Sender,
+        notification.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
             new TUpdated(msg->Key, msg->Path, msg->PathId, msg->Result)));
     });
     auto [shards, tableId] = env.CreateUtf8Table();

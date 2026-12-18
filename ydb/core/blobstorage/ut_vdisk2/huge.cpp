@@ -385,7 +385,7 @@ Y_UNIT_TEST_SUITE(VDiskTest) {
             NPDisk::TLogPosition pos{0, 0};
             while (true) {
                 const TActorId& edge = env->GetRuntime()->AllocateEdgeActor(1);
-                env->GetRuntime()->Send(new IEventHandle(pdiskActorId, edge,
+                env->GetRuntime()->Send(IEventHandle::Create(pdiskActorId, edge,
                     new NPDisk::TEvReadLog(ownerId, *ownerRound, pos)), 1);
                 auto ev = env->GetRuntime()->WaitForEdgeActorEvent({edge});
                 env->GetRuntime()->DestroyActor(edge);

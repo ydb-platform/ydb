@@ -223,7 +223,7 @@ public:
                     {"delay", *delay},
                     {"errorMessage", errorMessage});
                 TActivationContext::Schedule(
-                    *delay, new IEventHandle(AccessService, static_cast<const TActorId&>(SelfId()), CreateRequest().release()));
+                    *delay, IEventHandle::Create(AccessService, static_cast<const TActorId&>(SelfId()), CreateRequest().release()));
                 return;
             }
             const TDuration delta = TInstant::Now() - StartTime;
@@ -371,7 +371,7 @@ public:
                 YDB_LOG_ERROR_COMP(::NKikimrServices::YQ_CONTROL_PLANE_PROXY, "Folder resolve error. Retry with delay",
                     {"delay", *delay},
                     {"errorMessage", errorMessage});
-                TActivationContext::Schedule(*delay, new IEventHandle(NKikimr::NFolderService::FolderServiceActorId(),
+                TActivationContext::Schedule(*delay, IEventHandle::Create(NKikimr::NFolderService::FolderServiceActorId(),
                                                          static_cast<const TActorId&>(SelfId()), CreateRequest().release()));
                 return;
             }

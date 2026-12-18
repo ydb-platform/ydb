@@ -238,7 +238,7 @@ private:
     }
 
     void Send(const NActors::TActorId& recipient, NActors::IEventBase* ev) const {
-        TActivationContext::Send(new NActors::IEventHandle(recipient, Settings.ExecuterId, ev));
+        TActivationContext::Send(NActors::IEventHandle::Create(recipient, Settings.ExecuterId, ev));
     }
 
     NFq::NProto::TGraphParams MakeGraphParams(const NKikimrKqp::TQueryPhysicalGraph& graph, const TKqpTasksGraph& tasksGraph) const {

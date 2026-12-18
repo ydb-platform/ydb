@@ -60,7 +60,7 @@ namespace {
         if (payloadLen) {
             ev->AddPayload(TRope(MakeData(kind, index * 2 + 1, payloadLen)));
         }
-        return std::make_unique<IEventHandle>(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, static_cast<ui32>(index)),
+        return IEventHandle::CreateUnique(TActorId(2, 3, 4, 5), TActorId(1, 2, 3, static_cast<ui32>(index)),
             ev.release(), IEventHandle::MakeFlags(channel, 0), index /*cookie*/);
     }
 

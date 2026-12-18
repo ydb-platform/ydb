@@ -604,7 +604,7 @@ void TestCompactionSurvivesFailedBlobRead(ECompactionBlobReadInjection injection
                     std::move(blobs),
                     error);
                 poisoned->Check();
-                ev.Reset(new IEventHandle(recipient, sender, poisoned));
+                ev.Reset(IEventHandle::Create(recipient, sender, poisoned));
             }
         }
         return TTestActorRuntimeBase::EEventAction::PROCESS;
@@ -1324,7 +1324,7 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
         const ui64 expectedEndOffset = prefill ? 1 : mirroredOffset;
         auto replicationData = MakeHolder<TEvPQ::TEvReplicationData>();
         replicationData->MirroredOffset = mirroredOffset;
-        tc.Runtime->Send(new IEventHandle(partitionActor, mirrorer, replicationData.Release(), 0, 17));
+        tc.Runtime->Send(IEventHandle::Create(partitionActor, mirrorer, replicationData.Release(), 0, 17));
         tc.Runtime->SimulateSleep(TDuration::Seconds(1));
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
@@ -2728,7 +2728,7 @@ Y_UNIT_TEST(TestAccountReadQuota) {
                 Cerr << "Captured kesus quota request event from " << ev->Sender.ToString() << Endl;
                 if (!AtomicGet(stop)) {
                     quoterRequests.Inc();
-                    tc.Runtime->Send(new IEventHandle(
+                    tc.Runtime->Send(IEventHandle::Create(
                         ev->Sender, TActorId{},
                         new TEvQuota::TEvClearance(TEvQuota::TEvClearance::EResult::Success), 0, ev->Cookie)
                     );
@@ -2822,7 +2822,7 @@ Y_UNIT_TEST(TestPartitionWriteQuota) {
             [&](TAutoPtr<IEventHandle>& ev) {
                 if (ev->CastAsLocal<TEvQuota::TEvRequest>()) {
                     Cerr << "Captured kesus quota request event from " << ev->Sender.ToString() << Endl;
-                    tc.Runtime->Send(new IEventHandle(
+                    tc.Runtime->Send(IEventHandle::Create(
                         ev->Sender, TActorId{},
                         new TEvQuota::TEvClearance(TEvQuota::TEvClearance::EResult::Success), 0, ev->Cookie)
                     );
@@ -3096,7 +3096,7 @@ Y_UNIT_TEST(TestWaitInOwners) {
 
         Y_ABORT_UNLESS(!result); //no answer yet, waiting of dying of old ownership session
 
-        tc.Runtime->Send(new IEventHandle(newPipe, tc.Edge, new TEvents::TEvPoisonPill()), 0, true); //will cause dying of pipe and old session
+        tc.Runtime->Send(IEventHandle::Create(newPipe, tc.Edge, new TEvents::TEvPoisonPill()), 0, true); //will cause dying of pipe and old session
 
         TDispatchOptions options;
         options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvServerDisconnected));

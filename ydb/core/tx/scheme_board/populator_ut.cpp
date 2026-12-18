@@ -248,7 +248,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<TUpdateAck> ackBlocker(runtime, [&](const TUpdateAck::TPtr& ev) {
             return ev->Recipient == populator && ev->Cookie == cookie;
         });
-        runtime.Send(new IEventHandle(populator, edge, describeResult.Release(), 0, cookie));
+        runtime.Send(IEventHandle::Create(populator, edge, describeResult.Release(), 0, cookie));
 
         runtime.WaitFor("updates from replica populators", [&]() {
             return ackBlocker.size() == replicas.size();
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             const auto& first = requiredAcks.front();
             for (size_t i = 0; i < ReplicasInRingGroup; ++i) {
                 auto ack = MakeHolder<TUpdateAck>(owner, generation, pathId, first->Get()->Record.GetVersion());
-                runtime.Send(new IEventHandle(populator, first->Sender, ack.Release(), 0, cookie));
+                runtime.Send(IEventHandle::Create(populator, first->Sender, ack.Release(), 0, cookie));
             }
             UNIT_ASSERT_VALUES_EQUAL(CountEvents<TUpdateAck>(runtime, false, edge), 0);
         }
@@ -282,7 +282,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto updated = MakeIntrusive<TStateStorageInfo>();
             updated->RingGroups = stateStorageInfo->RingGroups;
             Reverse(updated->RingGroups.begin(), updated->RingGroups.end());
-            runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(updated)));
+            runtime.Send(IEventHandle::Create(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(updated)));
             UNIT_ASSERT_VALUES_EQUAL(CountEvents<TUpdateAck>(runtime, false, edge), 0);
         }
         ackBlocker.Stop();
@@ -334,7 +334,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(nextBatchRequests, 0);
         UNIT_ASSERT_VALUES_EQUAL(descriptionsPending.front()->Get()->PathId, batchEnd);
         const auto monEdge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(child, monEdge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
+        runtime.Send(IEventHandle::Create(child, monEdge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
         auto state = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvInfoResponse>(monEdge);
         const auto& cursor = state->Get()->Record.GetReplicaPopulatorResponse().GetCurPathId();
         UNIT_ASSERT_VALUES_EQUAL(cursor.GetOwnerId(), owner);
@@ -348,7 +348,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
         desc->Record = GenerateDescribe("/Root/Path100", batchEnd, 2);
         desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
-        runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+        runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         auto ack = runtime.GrabEdgeEvent<TUpdateAck>(edge);
         UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, cookie);
         runtime.WaitFor("live publication ACK at the synchronizing child", [&] { return publicationAckSeen; }, TDuration::Seconds(10));
@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
 
     void AssertPendingPublications(TTestBasicRuntime& runtime, TActorId child, TActorId edge, const TPathId& pathId,
             const TSet<std::pair<ui64, ui64>>& expected, size_t expectedPaths = Max<size_t>()) {
-        runtime.Send(new IEventHandle(child, edge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
+        runtime.Send(IEventHandle::Create(child, edge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
         auto response = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvInfoResponse>(edge);
         const auto& state = response->Get()->Record.GetReplicaPopulatorResponse();
         TSet<std::pair<ui64, ui64>> publications;
@@ -439,7 +439,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe("/Root/TestPath", pathId, version);
             desc->Record.SetStatus(deletion ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         };
         constexpr ui64 publicationsPerBatch = 256;
         TBlockEvents<TUpdateAck> quorumAcks(runtime, [&](const auto& ev) {
@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         if (!offline) {
             holdHandshake = true;
             runtime.EnableScheduleForActor(child, true);
-            runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+            runtime.Send(IEventHandle::Create(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
             runtime.WaitFor("reconnect handshake", [&] { return reconnect.size() == 1; }, TDuration::Seconds(10));
         }
         replicaAcks.clear();
@@ -507,7 +507,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         runtime.SimulateSleep(TDuration::Seconds(1));
         AssertPendingPublications(runtime, child, monEdge, pathId, {}, 0);
         const auto subscriber = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(replica, subscriber, new NInternalEvents::TEvSubscribe(pathId, owner)));
+        runtime.Send(IEventHandle::Create(replica, subscriber, new NInternalEvents::TEvSubscribe(pathId, owner)));
         auto notify = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber);
         UNIT_ASSERT_VALUES_EQUAL(notify->Get()->GetRecord().GetIsDeletion(), !offline);
         if (offline) {
@@ -584,7 +584,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe(path, pathId, version);
             desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         };
         constexpr ui64 cookie = 12345;
         publish(1, cookie);
@@ -609,7 +609,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
                 UNIT_ASSERT_VALUES_EQUAL(NSchemeBoard::GetPathVersion(ev->Get()->GetRecord()), 3);
             }
         });
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
+        runtime.Send(IEventHandle::Create(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
         runtime.WaitFor("both pending cookies replayed to the new selection", [&] {
             return replayed == 2 * newSelection.size();
         }, TDuration::Seconds(10));
@@ -670,7 +670,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe("/Root/TestPath", pathId, version);
             desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         };
 
         constexpr ui64 firstCookie = 12345;
@@ -681,7 +681,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<NInternalEvents::TEvHandshakeResponse> reconnect(runtime, [&](const auto& ev) {
             return ev->Sender == replica && ev->Recipient == child;
         });
-        runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+        runtime.Send(IEventHandle::Create(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
         runtime.WaitFor("reconnect handshake", [&] { return reconnect.size() == 1; }, TDuration::Seconds(10));
 
         bool secondQueued = false;
@@ -742,7 +742,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe("/Root/TestPath", pathId, remove ? 2 : 1);
             desc->Record.SetStatus(remove ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         };
         if (deletion) {
             publish(10, false);
@@ -763,7 +763,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<NInternalEvents::TEvHandshakeResponse> newHandshakes(runtime, [&](const auto& ev) {
             return newReplicaActors.contains(ev->Sender);
         });
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(replacement)));
+        runtime.Send(IEventHandle::Create(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(replacement)));
         runtime.WaitFor("replacement replica handshakes", [&] { return newHandshakes.size() == 3; }, TDuration::Seconds(10));
         oldAcks.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL_C(CountEvents<TUpdateAck>(runtime, false, edge), 0,
@@ -778,7 +778,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         runtime.WaitFor("replacement replicas fully synchronized", [&] { return committed == 3; }, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL_C(CountEvents<TUpdateAck>(runtime, false, edge), deleteAfterPublication ? 2 : 1,
             "publication must finish on the new replica configuration without a client retry");
-        runtime.Send(new IEventHandle(populator, monEdge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
+        runtime.Send(IEventHandle::Create(populator, monEdge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
         auto response = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvInfoResponse>(monEdge);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetPopulatorResponse().UpdateAcksSize(), 0);
     }
@@ -880,7 +880,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe(path, pathId, version);
             desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         };
         constexpr ui64 oldCookie = 12345;
         THashMap<ui64, ui64> completed;
@@ -915,7 +915,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         });
         publish(newPath, 2, oldCookie + 1);
         runtime.WaitFor("new publication", [&] { return updates.size() == originalNewSelection.size(); }, TDuration::Seconds(10));
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
+        runtime.Send(IEventHandle::Create(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
         const auto expectedCommits = replaceReplicas ? 2 * replicaCount : replicaCount;
         runtime.WaitFor("replay to the current replica children", [&] {
             return committed == expectedCommits && updates.size() == originalNewSelection.size() + 2 * newSelection.size();
@@ -952,7 +952,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             const auto& record = ev->Get()->GetRecord();
             auto ack = new TUpdateAck(record.GetOwner(), record.GetGeneration(), ev->Get()->GetPathId(),
                 NSchemeBoard::GetPathVersion(record));
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, ack, 0, ev->Cookie),
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, ack, 0, ev->Cookie),
                 0, /* viaActorSystem */ true);
         };
         UNIT_ASSERT(freshAckIndex != updates.size());
@@ -970,7 +970,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(completed.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(completed.at(oldCookie), 1);
         UNIT_ASSERT_VALUES_EQUAL(completed.at(oldCookie + 1), 2);
-        runtime.Send(new IEventHandle(populator, monEdge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
+        runtime.Send(IEventHandle::Create(populator, monEdge, new TSchemeBoardMonEvents::TEvInfoRequest(100)));
         auto response = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvInfoResponse>(monEdge);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetPopulatorResponse().UpdateAcksSize(), 0);
     }
@@ -1039,7 +1039,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         });
         auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
         desc->Record = CreateSamplePathDescription(owner, pathId, path);
-        runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, cookie));
+        runtime.Send(IEventHandle::Create(populator, edge, desc.Release(), 0, cookie));
         const size_t expectedAcks = idSelection.size() + pathOnly;
         runtime.WaitFor("ACKs from both selections", [&] { return ackBlocker.size() == expectedAcks; }, TDuration::Seconds(10));
 
@@ -1133,7 +1133,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         if (subscribeBeforeDeletion) {
             const auto subscriber = runtime.AllocateEdgeActor();
             for (const auto& replica : replicaActors) {
-                runtime.Send(new IEventHandle(replica, subscriber, new NInternalEvents::TEvSubscribe(pathId, owner)));
+                runtime.Send(IEventHandle::Create(replica, subscriber, new NInternalEvents::TEvSubscribe(pathId, owner)));
                 auto notify = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(subscriber, TDuration::Seconds(10));
                 UNIT_ASSERT_VALUES_EQUAL(notify->Sender, replica);
                 const auto& record = notify->Get()->GetRecord();
@@ -1157,7 +1157,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         auto deletion = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
         deletion->Record = GenerateDescribe("/Root/TestPath", pathId, 2);
         deletion->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
-        runtime.Send(new IEventHandle(populator, edge, deletion.Release(), 0, cookie));
+        runtime.Send(IEventHandle::Create(populator, edge, deletion.Release(), 0, cookie));
         runtime.WaitFor("cold deletion routed to replicas", [&] {
             return updates.size() == ReplicasInRingGroup || !mainAcks.empty();
         }, TDuration::Seconds(10));
@@ -1278,7 +1278,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe(path, pathId, ++version);
             desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, writer, desc.Release(), 0, version), 0, true);
+            runtime.Send(IEventHandle::Create(populator, writer, desc.Release(), 0, version), 0, true);
             auto ack = runtime.GrabEdgeEvent<TUpdateAck>(writer, timeout);
             UNIT_ASSERT(ack);
             UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, version);
@@ -1315,7 +1315,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
                 lookup();
                 auto reply = MakeHolder<NStorage::TEvNodeConfigInvokeOnRootResult>();
                 reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-                runtime.Send(new IEventHandle(heal, warden, reply.Release(), 0, step->Cookie));
+                runtime.Send(IEventHandle::Create(heal, warden, reply.Release(), 0, step->Cookie));
             }
             auto completed = runtime.GrabEdgeEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(warden, timeout);
             UNIT_ASSERT(completed);

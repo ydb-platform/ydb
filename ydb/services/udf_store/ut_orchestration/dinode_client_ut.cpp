@@ -143,7 +143,7 @@ public:
     }
 
     void SendToService(NActors::IEventBase* event) {
-        Runtime.Send(new IEventHandle(ServiceId, Sender, event), 0, true);
+        Runtime.Send(IEventHandle::Create(ServiceId, Sender, event), 0, true);
     }
 
     //! Hands the service an assignment the way the controller would, without

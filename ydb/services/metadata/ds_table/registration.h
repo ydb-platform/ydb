@@ -38,7 +38,7 @@ public:
     }
 
     void Resend(const TActorIdentity& receiver) {
-        TActivationContext::Send(new IEventHandle(receiver, Sender, Event.Release()));
+        TActivationContext::Send(IEventHandle::Create(receiver, Sender, Event.Release()));
     }
 };
 

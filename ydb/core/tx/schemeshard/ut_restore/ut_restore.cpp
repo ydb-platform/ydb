@@ -1057,7 +1057,7 @@ value {
                 Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> outcome(
                     Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                         Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError", "injected failure", /*isRetryable=*/true)));
-                ev.Reset(new IEventHandle(ev->Recipient, ev->Sender,
+                ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
                     new NWrappers::NExternalStorage::TEvGetObjectResponse(response->Key, interval, outcome),
                     ev->Flags, ev->Cookie));
                 break;
@@ -5093,7 +5093,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> outcome(
                 Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                     Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError", "injected failure", /*isRetryable=*/true)));
-            ev.Reset(new IEventHandle(ev->Recipient, ev->Sender,
+            ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
                 new NWrappers::NExternalStorage::TEvGetObjectResponse(response->Key, interval, outcome),
                 ev->Flags, ev->Cookie));
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -5123,7 +5123,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             failed = true;
             runtime.EnableScheduleForActor(ev->Recipient);
             const ui64 tabletId = ev->Get<TEvDataShard::TEvS3UploadRowsResponse>()->Record.GetTabletID();
-            ev.Reset(new IEventHandle(ev->Recipient, ev->Sender,
+            ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
                 new TEvDataShard::TEvS3UploadRowsResponse(tabletId, NKikimrTxDataShard::TError::WRONG_SHARD_STATE),
                 ev->Flags, ev->Cookie));
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -6732,7 +6732,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
                 notification->Record = record;
                 notification->Record.SetGeneration(record.GetGeneration() + 1);
-                duplicate = MakeHolder<IEventHandle>(
+                duplicate = IEventHandle::CreateHolder(
                     ev->GetRecipientRewrite(), ev->Sender, notification.Release());
             }
         });
@@ -15017,7 +15017,7 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
         UNIT_ASSERT(backup.HasYTSettings());
         UNIT_ASSERT_VALUES_EQUAL(backup.GetTable().GetTable().GetTableIndexes(0)
             .IndexImplTableDescriptionsSize(), 1);
-        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+        runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
             new TEvSchemeShard::TEvModifySchemeTransactionResult(NKikimrScheme::StatusSchemeError,
                 record.GetTxId(), TTestTxConfig::SchemeShard, "Backup proposal received")));
         return true;

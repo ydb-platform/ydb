@@ -100,7 +100,7 @@ public:
     void SendAllocate(ui64 cookie)
     {
         const ui32 before = SendCount;
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             Proxy,
             Edge,
             new TBscProxy::TEvSend(THolder<IEventBase>(
@@ -122,7 +122,7 @@ public:
     void SendAllocateWhileInFlight(ui64 cookie)
     {
         const ui32 before = SendCount;
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             Proxy,
             Edge,
             new TBscProxy::TEvSend(THolder<IEventBase>(
@@ -145,7 +145,7 @@ public:
     void StopProxy()
     {
         Runtime.Send(
-            new IEventHandle(Proxy, Edge, new TEvents::TEvPoisonPill()));
+            IEventHandle::Create(Proxy, Edge, new TEvents::TEvPoisonPill()));
         Runtime.DispatchEvents(
             TDispatchOptions(),
             TDuration::MilliSeconds(100));
@@ -153,7 +153,7 @@ public:
 
     void InjectConnect(TActorId clientId, NKikimrProto::EReplyStatus status)
     {
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             Proxy,
             Edge,
             new TEvTabletPipe::TEvClientConnected(
@@ -168,7 +168,7 @@ public:
 
     void InjectDestroy(TActorId clientId)
     {
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             Proxy,
             Edge,
             new TEvTabletPipe::TEvClientDestroyed(
@@ -183,7 +183,7 @@ public:
             TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>();
         result->Record.SetStatus(status);
         Runtime.Send(
-            new IEventHandle(Proxy, Edge, result.release(), 0, cookie));
+            IEventHandle::Create(Proxy, Edge, result.release(), 0, cookie));
     }
 
     void InjectInFlightAllocateResult(NKikimrProto::EReplyStatus status)

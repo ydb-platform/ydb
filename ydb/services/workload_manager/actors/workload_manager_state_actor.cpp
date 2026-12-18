@@ -51,7 +51,7 @@ NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifi
 
     if (poolId && (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, poolId)))) {
         NActors::TActivationContext::Send(
-            new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, poolId)));
+            NActors::IEventHandle::Create(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, poolId)));
     }
     return snapshot;
 }

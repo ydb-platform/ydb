@@ -48,7 +48,7 @@ IActor* CreateClient(const TActorId& owner, ui64 tabletId, const TClientConfig&)
 }
 
 void SendData(const TActorContext& ctx, const TActorId& pipe, IEventBase* event, ui64 cookie) {
-    ctx.Send(new IEventHandle(pipe, ctx.SelfID, event, 0, cookie));
+    ctx.Send(IEventHandle::Create(pipe, ctx.SelfID, event, 0, cookie));
 }
 
 void CloseClient(const TActorContext& ctx, const TActorId& pipe) {
@@ -179,7 +179,7 @@ public:
             for (ui32 i = 0; i < RequestCount; ++i) {
                 auto request = MakeHolder<TEvConsole::TEvGetNodeConfigRequest>();
                 request->Record.MutableNode()->SetNodeId(10000 + i);
-                ctx.Send(new IEventHandle(NQueueTestPipe::ServiceId(SelfId().NodeId()), Recipients,
+                ctx.Send(IEventHandle::Create(NQueueTestPipe::ServiceId(SelfId().NodeId()), Recipients,
                     request.Release(), 0, QueryCookie | i));
             }
         }
@@ -230,13 +230,13 @@ Y_UNIT_TEST_SUITE(TConsoleConfigDeliveryTests) {
             node.SetAddress(TStringBuilder() << "2001:db8::" << node.GetNodeId());
             node.MutableWalleLocation()->SetDataCenter("dc1");
         }
-        runtime.Send(new IEventHandle(provider, edge,
+        runtime.Send(IEventHandle::Create(provider, edge,
             new TConfigsProvider::TEvPrivate::TEvSetConfigs({{1, item}})), 0, true);
         const TString yaml = NTests::MainYaml(87) + "#" + TString(34600, 'x') + "\n";
-        runtime.Send(new IEventHandle(provider, edge,
+        runtime.Send(IEventHandle::Create(provider, edge,
             new TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig(yaml)), 0, true);
-        runtime.Send(new IEventHandle(provider, edge, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs({},
-            new IEventHandle(edge, provider, new TEvents::TEvWakeup()))), 0, true);
+        runtime.Send(IEventHandle::Create(provider, edge, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs({},
+            IEventHandle::Create(edge, provider, new TEvents::TEvWakeup()))), 0, true);
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge, TDuration::Seconds(30));
         runtime.Register(new TProgress(state, counters, recipients), 0, 0);
         for (ui32 id = 1; id <= ClientCount; ++id) {

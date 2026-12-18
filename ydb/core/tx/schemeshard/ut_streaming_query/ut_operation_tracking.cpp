@@ -169,7 +169,7 @@ struct TFixture {
     }
 
     void CheckRequests(ui64 count) {
-        Runtime.Send(new IEventHandle(MetadataService, Edge, new TEvents::TEvPing));
+        Runtime.Send(IEventHandle::Create(MetadataService, Edge, new TEvents::TEvPing));
         auto ev = Runtime.GrabEdgeEventRethrow<TEvents::TEvPong>(Edge, TDuration::Seconds(5));
         UNIT_ASSERT(ev);
         UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, count);

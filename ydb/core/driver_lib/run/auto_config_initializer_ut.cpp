@@ -724,7 +724,7 @@ Y_UNIT_TEST(AutoConfiguredAdjacentPoolWakesAfterIdle) {
     if (ownerIsParked) {
         actorSystem.Schedule(
             TDuration::MilliSeconds(100),
-            new NActors::IEventHandle(
+            NActors::IEventHandle::Create(
                 adjacentActorId,
                 NActors::TActorId(),
                 new NActors::TEvents::TEvWakeup()));

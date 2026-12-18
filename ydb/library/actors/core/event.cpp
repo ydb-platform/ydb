@@ -27,14 +27,14 @@ namespace NActors {
         if (Buffer) {
             TIntrusivePtr<TEventSerializedData> result;
             DoSwap(result, Buffer);
-            ResetEvent();
+            Event.Reset();
             return result;
         }
         if (Event) {
             TAllocChunkSerializer serializer;
             Event->SerializeToArcadiaStream(&serializer);
             auto chainBuf = serializer.Release(Event->CreateSerializationInfo(false));
-            ResetEvent();
+            Event.Reset();
             return chainBuf;
         }
         return new TEventSerializedData;
@@ -58,7 +58,7 @@ namespace NActors {
             TAllocChunkSerializer serializer;
             Event->SerializeToArcadiaStream(&serializer);
             Buffer = serializer.Release(Event->CreateSerializationInfo(allowExternalDataChannel));
-            ResetEvent();
+            Event.Reset();
         }
     }
 

@@ -89,7 +89,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 child->add_parent_partition_ids(0);
             }
         }
-        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+        runtime.Send(IEventHandle::Create(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -309,7 +309,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .Switchover = true,
             }, std::move(mirror)));
             const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
-            runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            runtime.Send(IEventHandle::Create(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
             const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), test.Error.empty(), test.Name << ": " << result->Get()->Error);
@@ -621,7 +621,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                     return;
                 }
                 // Answer as SchemeShard does for a table it will not alter at all.
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
                     new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
                         NKikimrScheme::StatusPreconditionFailed, record.GetTxId(), 0,
                         "Alter schema forbidden: table is part of a backup collection"),
@@ -1144,8 +1144,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }));
         const auto stale = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(oldProxy);
 
-        runtime.Send(new IEventHandle(creator, env.GetSender(), new TEvPrivate::TEvUpdateYdbProxy(env.GetYdbProxy())));
-        runtime.Send(new IEventHandle(creator, oldProxy, new TEvYdbProxy::TEvDescribePathResponse(
+        runtime.Send(IEventHandle::Create(creator, env.GetSender(), new TEvPrivate::TEvUpdateYdbProxy(env.GetYdbProxy())));
+        runtime.Send(IEventHandle::Create(creator, oldProxy, new TEvYdbProxy::TEvDescribePathResponse(
             NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {}), NYdb::NScheme::TSchemeEntry()), 0, stale->Cookie));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -1850,7 +1850,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // index metadata may already be gone. Reject them before metadata lookup.
         const auto lookupEdge = runtime.AllocateEdgeActor();
         const auto generation = [&] {
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 MakeStateStorageProxyID(),
                 lookupEdge,
                 new TEvStateStorage::TEvLookup(pathId.OwnerId, 0)));
@@ -2773,7 +2773,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         mirrorConsumer->set_name(publicMirrorConsumer);
         mirrorConsumer->set_important(true);
         (*topic.mutable_attributes())["_ydb_replication_consumer"] = publicMirrorConsumer;
-        runtime.Send(new IEventHandle(creator, proxy,
+        runtime.Send(IEventHandle::Create(creator, proxy,
             new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::NTopic::TDescribeTopicResult(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic))),
             0, describe->Cookie));

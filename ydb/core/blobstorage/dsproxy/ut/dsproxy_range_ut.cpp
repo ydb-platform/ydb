@@ -28,7 +28,7 @@ void CheckRangePagination(bool reverse, ui32 crcMode) {
     auto query = std::make_unique<TEvBlobStorage::TEvRange>(tabletId,
         reverse ? ids.back() : ids.front(), reverse ? ids.front() : ids.back(),
         false, TInstant::Max(), true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
 
     ui32 fullPages = 0;
     for (;;) {
@@ -74,7 +74,7 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
         for (ui32 forceBlockedGeneration : {0u, 1u}) {
             auto query = std::make_unique<TEvBlobStorage::TEvRange>(id.TabletID(), id, id,
                 false, TInstant::Max(), true, forceBlockedGeneration);
-            runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
             for (ui32 i = 0; i < 6; ++i) {
                 auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
                 auto reply = state.CreateEventResultPtr(request, NKikimrProto::OK);
@@ -111,7 +111,7 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
         }
         for (bool leavingUnavailable : {false, true}) {
             auto query = std::make_unique<TEvBlobStorage::TEvRange>(id.TabletID(), id, id, false, TInstant::Max(), true);
-            runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
             for (ui32 i = 0; i < 9; ++i) {
                 auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
                 auto reply = state.CreateEventResultPtr(request, NKikimrProto::UNKNOWN);

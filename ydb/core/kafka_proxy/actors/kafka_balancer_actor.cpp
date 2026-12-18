@@ -502,7 +502,7 @@ void TKafkaBalancerActor::JoinStepWaitJoinsIfMaster(NKqp::TEvKqp::TEvQueryRespon
         auto wakeup = std::make_unique<TEvents::TEvWakeup>(0);
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(MASTER_WAIT_JOINS_DELAY_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), wakeup.release())
         );
     } else {
         JoinGroupNextStep(nullptr, ctx);
@@ -620,7 +620,7 @@ void TKafkaBalancerActor::JoinStepWaitProtocolChoosing(NKqp::TEvKqp::TEvQueryRes
         auto wakeup = std::make_unique<TEvents::TEvWakeup>(1);
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(MASTER_WAIT_JOINS_DELAY_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), wakeup.release())
         );
         return;
     }
@@ -841,7 +841,7 @@ void TKafkaBalancerActor::SyncStepWaitAssignments(NKqp::TEvKqp::TEvQueryResponse
         auto wakeup = std::make_unique<TEvents::TEvWakeup>(2);
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(WAIT_MASTER_ASSIGNMENTS_PER_RETRY_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), wakeup.release())
         );
         WaitingMasterRetryCount++;
         return;

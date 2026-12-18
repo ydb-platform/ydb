@@ -44,7 +44,7 @@ class TMirrorCredentialsInitializer
             } else {
                 event = MakeHolder<TEvPQ::TEvCredentialsCreated>(result.GetValue());
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, event.Release()));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, event.Release()));
         });
     }
 

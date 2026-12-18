@@ -104,7 +104,7 @@ namespace NActors {
     THolder<IEventHandle> TActorCoroImpl::WaitForEvent(TMonotonic deadline) {
         IEventHandle *timeoutEv = nullptr;
         if (deadline != TMonotonic::Max()) {
-            TActivationContext::Schedule(deadline, timeoutEv = new IEventHandle(TEvents::TSystem::CoroTimeout, 0,
+            TActivationContext::Schedule(deadline, timeoutEv = IEventHandle::Create(TEvents::TSystem::CoroTimeout, 0,
                 SelfActorId, {}, nullptr, 0));
         }
 

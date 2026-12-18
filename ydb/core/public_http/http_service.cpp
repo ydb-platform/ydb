@@ -69,7 +69,7 @@ public:
         ev->CertificateFile = Config.GetCert();
         ev->PrivateKeyFile = Config.GetKey();
 
-        ctx.Send(new NActors::IEventHandle(MakePublicHttpServerID(), TActorId(), ev.Release(), 0, true));
+        ctx.Send(NActors::IEventHandle::Create(MakePublicHttpServerID(), TActorId(), ev.Release(), 0, true));
         ctx.Send(MakePublicHttpServerID(), new NHttp::TEvHttpProxy::TEvRegisterHandler("/", MakePublicHttpID()));
     }
 

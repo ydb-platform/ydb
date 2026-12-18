@@ -3134,7 +3134,7 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         const TEvSchemeShard::TEvModifySchemeTransaction::TPtr& proposal,
         NKikimrScheme::EStatus status)
     {
-        runtime.Send(new IEventHandle(proposal->Recipient, proposal->Sender,
+        runtime.Send(IEventHandle::Create(proposal->Recipient, proposal->Sender,
             new TEvSchemeShard::TEvModifySchemeTransactionResult(status,
                 proposal->Get()->Record.GetTxId(), TTestTxConfig::SchemeShard)), 0, true);
     }

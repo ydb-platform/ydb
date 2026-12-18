@@ -493,7 +493,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             // the client received the EvConnectResult
             runtime.SetObserverFunc([clientId, sender, &runtime](TAutoPtr<IEventHandle>& event) {
                 if (event->Type == TEvTabletPipe::EvConnect) {
-                    runtime.Send(new IEventHandle(clientId, sender, new TEvents::TEvPoisonPill()), 0);
+                    runtime.Send(IEventHandle::Create(clientId, sender, new TEvents::TEvPoisonPill()), 0);
                 }
                 return TTestActorRuntime::EEventAction::PROCESS;
             });
@@ -850,13 +850,13 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
 
         TActorId proxy = runtime.GetInterconnectProxy(0, 1);
         Y_ABORT_UNLESS(proxy);
-        runtime.Send(new IEventHandle(proxy, sender1, new TEvInterconnect::TEvConnectNode), 0);
+        runtime.Send(IEventHandle::Create(proxy, sender1, new TEvInterconnect::TEvConnectNode), 0);
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
         auto sessionId = handle->Sender;
         Cout << "SessionId: " << sessionId << "\n";
 
-        runtime.Send(new IEventHandle(sessionId, sender1, new TEvents::TEvPoisonPill), 0);
+        runtime.Send(IEventHandle::Create(sessionId, sender1, new TEvents::TEvPoisonPill), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -1042,7 +1042,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         TActorId edge2 = runtime.AllocateEdgeActor(1);
 
         // Make an event that is from edge1 to edge2, but rewritten for edge1
-        auto event = new IEventHandle(edge2, edge1, new TEvents::TEvWakeup());
+        auto event = IEventHandle::Create(edge2, edge1, new TEvents::TEvWakeup());
         event->Rewrite(TEvents::TSystem::Wakeup, edge1);
 
         // We send this event from node 1, which should be delivered to edge1
@@ -1089,7 +1089,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void SendViaSession(const TActorId &sessionId, const TActorContext &ctx, const TActorId &recipient, TAutoPtr<IEventBase> msg, ui32 flags = 0, ui64 cookie = 0) {
-            TAutoPtr<IEventHandle> ev = new IEventHandle(recipient, ctx.SelfID, msg.Release(), flags, cookie);
+            TAutoPtr<IEventHandle> ev = IEventHandle::Create(recipient, ctx.SelfID, msg.Release(), flags, cookie);
 
             if (sessionId) {
                 ev->Rewrite(TEvInterconnect::EvForward, sessionId);
@@ -1385,7 +1385,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void Reply(ui64 cookie, ui64 generation, NKikimrProto::EReplyStatus status = NKikimrProto::OK) {
-            Runtime.Send(new IEventHandle(Client, Server,
+            Runtime.Send(IEventHandle::Create(Client, Server,
                 new TEvTabletPipe::TEvConnectResult(status, TabletId, Client,
                     status == NKikimrProto::OK ? Server : TActorId{}, true, generation, {}), 0, cookie),
                 ServerNode, true);
@@ -1400,13 +1400,13 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void Hint(ui64 generation, bool fromOwner = true, TActorId tabletActor = {}) {
-            Runtime.Send(new IEventHandle(Client, fromOwner ? Owner : Stranger,
+            Runtime.Send(IEventHandle::Create(Client, fromOwner ? Owner : Stranger,
                 new TEvTabletPipe::TEvClientUpdateGeneration(generation,
                     tabletActor ? tabletActor : ResolvedTabletActor)), 0, true);
         }
 
         void ReplyLookup(TActorId resolver, TActorId tabletActor) {
-            Runtime.Send(new IEventHandle(Client, resolver,
+            Runtime.Send(IEventHandle::Create(Client, resolver,
                 new TEvTabletResolver::TEvForwardResult(TabletId, tabletActor, Server, Lookups)));
         }
 
@@ -1416,7 +1416,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void QueuePayload() {
-            auto event = MakeHolder<IEventHandle>(Client, Owner, new TEvents::TEvPing());
+            auto event = IEventHandle::CreateHolder(Client, Owner, new TEvents::TEvPing());
             event->Rewrite(TEvTabletPipe::EvSend, Client);
             Runtime.Send(event.Release(), 0, true);
         }
@@ -1698,7 +1698,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sender2 = runtime.AllocateEdgeActor();
         for (int i = 0; i < 30; ++i) {
             // overload tablet resolver with unrelated queries
-            runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
+            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
                 new TEvTabletResolver::TEvForward(TTestTxConfig::TxTablet0 + 1 + i, nullptr, {})));
         }
         auto client2 = runtime.Register(NTabletPipe::CreateClient(sender2, TTestTxConfig::TxTablet0, NTabletPipe::TClientConfig{
@@ -1779,7 +1779,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sender2 = runtime.AllocateEdgeActor();
         for (int i = 0; i < 30; ++i) {
             // overload tablet resolver with unrelated queries
-            runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
+            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
                 new TEvTabletResolver::TEvForward(TTestTxConfig::TxTablet0 + 1 + i, nullptr, {})));
         }
         auto client2 = runtime.Register(NTabletPipe::CreateClient(sender2, TTestTxConfig::TxTablet0, NTabletPipe::TClientConfig{
@@ -1862,7 +1862,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sender2 = runtime.AllocateEdgeActor();
         for (int i = 0; i < 30; ++i) {
             // overload tablet resolver with unrelated queries
-            runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
+            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
                 new TEvTabletResolver::TEvForward(TTestTxConfig::TxTablet0 + 1 + i, nullptr, {})));
         }
         auto client2 = runtime.Register(NTabletPipe::CreateClient(sender2, TTestTxConfig::TxTablet0, NTabletPipe::TClientConfig{

@@ -137,7 +137,7 @@ public:
 
                     FailNextPartitionConnect = false;
                     Runtime.Schedule(
-                        new IEventHandle(
+                        IEventHandle::Create(
                             ev->Recipient,
                             ev->Sender,
                             new TEvTabletPipe::TEvClientConnected(

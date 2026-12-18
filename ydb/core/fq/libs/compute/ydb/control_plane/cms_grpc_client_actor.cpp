@@ -123,7 +123,7 @@ public:
         forwardRequest->Request.set_path(request.Path);
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
         forwardRequest->Headers.emplace(NYdb::YDB_DATABASE_HEADER, request.BasePath);
-        TEvPrivate::TEvCreateDatabaseRequest::TPtr forwardEvent = (NActors::TEventHandle<TEvPrivate::TEvCreateDatabaseRequest>*)new IEventHandle(
+        TEvPrivate::TEvCreateDatabaseRequest::TPtr forwardEvent = (NActors::TEventHandle<TEvPrivate::TEvCreateDatabaseRequest>*)IEventHandle::Create(
             SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
         TCmsGrpcClient::MakeCall<TCreateDatabaseGrpcRequest>(std::move(forwardEvent));
         Requests[Cookie++] = ev;
@@ -209,7 +209,7 @@ public:
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
         forwardRequest->Headers.emplace(NYdb::YDB_DATABASE_HEADER, ev->Get()->Database);
 
-        TEvPrivate::TEvListDatabasesRequest::TPtr forwardEvent = (NActors::TEventHandle<TEvPrivate::TEvListDatabasesRequest>*)new IEventHandle(
+        TEvPrivate::TEvListDatabasesRequest::TPtr forwardEvent = (NActors::TEventHandle<TEvPrivate::TEvListDatabasesRequest>*)IEventHandle::Create(
             SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
         TCmsGrpcClient::MakeCall<TListDatabasesGrpcRequest>(std::move(forwardEvent));
         Requests[Cookie++] = ev;
@@ -281,7 +281,7 @@ private:
 
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
         TEvPrivate::TEvModifyPermissionsRequest::TPtr forwardEvent =
-            (NActors::TEventHandle<TEvPrivate::TEvModifyPermissionsRequest>*)new IEventHandle(
+            (NActors::TEventHandle<TEvPrivate::TEvModifyPermissionsRequest>*)IEventHandle::Create(
                 SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
         TSchemeGrpcClient::MakeCall<TModifyPermissionsGrpcRequest>(std::move(forwardEvent));
         ModifyPermissionsRequests[Cookie++] = request;

@@ -1015,7 +1015,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             if (neededReplicas.contains(it->first)) {
                 ++it;
             } else {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, it->second, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, it->second, SelfId(), nullptr, 0));
                 ReplicaToReplicaPopulatorBackMap.erase(it->second);
                 ReplicaToReplicaPopulator.erase(it++);
             }
@@ -1116,7 +1116,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         for (const auto& x : ReplicaToReplicaPopulator) {
             Send(x.second, new TEvents::TEvPoisonPill());
         }
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
             nullptr, 0));
 
         TMonitorableActor::PassAway();

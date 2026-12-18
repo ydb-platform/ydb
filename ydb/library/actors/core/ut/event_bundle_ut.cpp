@@ -64,6 +64,34 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
     }
 
+    Y_UNIT_TEST(NonLocalPayloadUsesSeparateStorage) {
+        struct TEvWire final : TEventBase<TEvWire, 6> {
+            DEFINE_SIMPLE_NONLOCAL_EVENT(TEvWire, "wire")
+        };
+        auto* payload = new TEvWire;
+        auto event = IEventHandle::CreateUnique(TActorId{}, TActorId{}, payload);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get<TEvWire>(), payload);
+        auto detached = event->ReleaseBase();
+        event.reset();
+        UNIT_ASSERT(detached->IsSerializable());
+    }
+
+    Y_UNIT_TEST(OrdinaryLocalAllocationSurvivesRewrapping) {
+        std::atomic<unsigned> destroyed = 0;
+        IEventBase* payload = new TEvTracked(destroyed);
+        auto first = IEventHandle::CreateUnique(TActorId{}, TActorId{}, payload, 0, 37);
+        UNIT_ASSERT_VALUES_EQUAL(first->GetBase(), payload);
+        UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 37);
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(first.get()) + sizeof(IEventHandle),
+            reinterpret_cast<uintptr_t>(payload));
+        auto second = IEventHandle::CreateHolder(TActorId{}, TActorId{}, first->ReleaseBase().Release());
+        UNIT_ASSERT_VALUES_EQUAL(second->GetBase(), payload);
+        std::thread consumer([&] { second.Reset(); });
+        first.reset();
+        consumer.join();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+    }
+
     Y_UNIT_TEST(EnvelopePreservesExternalPayloadOwnership) {
         std::atomic<unsigned> destroyed = 0;
         auto* original = new TEvTracked(destroyed);
@@ -267,8 +295,8 @@ Y_UNIT_TEST_SUITE(EventBundle) {
             const pid_t child = fork();
             UNIT_ASSERT(child >= 0);
             if (child == 0) {
-                auto* allocation = TAllocation::Allocate(sizeof(TAllocation), alignof(TAllocation));
-                allocation->AddBeforePublish(TAllocation::Event);
+                auto* allocation = TAllocation::Allocate(1, alignof(TAllocation));
+                allocation->AddBeforePublish(TAllocation::Handle);
                 allocation->AddBeforePublish(TAllocation::Cookie);
                 allocation->Release(slot);
                 allocation->Release(slot);

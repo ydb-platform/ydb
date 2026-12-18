@@ -58,16 +58,16 @@ namespace NKikimr::NBlobDepot {
 
     void TS3Manager::TerminateAllActors() {
         for (const auto& entry : ActiveUploaders) {
-            Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, entry.first, Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, entry.first, Self->SelfId(), nullptr, 0));
         }
         for (TActorId actorId : ActiveDeleters) {
-            Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, Self->SelfId(), nullptr, 0));
         }
         if (PutProbe) {
             Self->Send(PutProbe, new TEvents::TEvPoison);
         }
         if (ScannerActorId) {
-            Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, ScannerActorId, Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, ScannerActorId, Self->SelfId(), nullptr, 0));
         }
         if (RouterGeneration) {
             Self->Send(MakeBlobStorageNodeWardenID(Self->SelfId().NodeId()),

@@ -58,7 +58,7 @@ public:
             ev->Record.MutableOperationId()->CopyFrom(record.GetOperationId());
             ev->Record.SetOrigin(Self->TabletID());
             ev->Record.SetStatus(NKikimrReplication::TEvDropReplicationResult::NOT_FOUND);
-            Result = MakeHolder<IEventHandle>(PubEv->Sender, ctx.SelfID, ev.Release());
+            Result = IEventHandle::CreateHolder(PubEv->Sender, ctx.SelfID, ev.Release());
 
             return true;
         }
@@ -184,7 +184,7 @@ public:
             ev->Record.MutableOperationId()->SetPartId(op->OperationId.second);
             ev->Record.SetOrigin(Self->TabletID());
             ev->Record.SetStatus(NKikimrReplication::TEvDropReplicationResult::SUCCESS);
-            Result = MakeHolder<IEventHandle>(op->Sender, ctx.SelfID, ev.Release());
+            Result = IEventHandle::CreateHolder(op->Sender, ctx.SelfID, ev.Release());
         }
 
         Replication->Shutdown(ctx);

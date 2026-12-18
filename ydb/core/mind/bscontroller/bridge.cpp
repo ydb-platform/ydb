@@ -426,7 +426,7 @@ bool TBlobStorageController::FinishRetriableStep(TRetriableStep& step, bool fail
         // the conditions might have changed meanwhile) after a while
         if (!step.RetryScheduled) {
             step.RetryScheduled = true;
-            TActivationContext::Schedule(step.RetryBackoff.Next(), new IEventHandle(step.RetryEventType, 0, SelfId(),
+            TActivationContext::Schedule(step.RetryBackoff.Next(), IEventHandle::Create(step.RetryEventType, 0, SelfId(),
                 {}, nullptr, 0));
         }
     } else {
@@ -1232,7 +1232,7 @@ void TBlobStorageController::OnBridgeGroupModesStepDone(bool failed, bool rechec
         CheckBridgeGroupModes();
     } else if (recheckLater && !failed && !BridgeGroupModesCheckScheduled) {
         BridgeGroupModesCheckScheduled = true;
-        TActivationContext::Schedule(BridgePartDropDelay / 3, new IEventHandle(TEvPrivate::EvCheckBridgeGroupModes, 0,
+        TActivationContext::Schedule(BridgePartDropDelay / 3, IEventHandle::Create(TEvPrivate::EvCheckBridgeGroupModes, 0,
             SelfId(), {}, nullptr, 0));
     }
 }
@@ -1891,7 +1891,7 @@ void TBlobStorageController::CheckSyncerDisconnectedNodes() {
     UpdateBridgeSyncCopyRates(); // reuse this 5 s timer of the syncer machinery
     UpdateBridgeSyncCounters();
 
-    TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvCheckSyncerDisconnectedNodes, 0,
+    TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvCheckSyncerDisconnectedNodes, 0,
         SelfId(), {}, nullptr, 0));
 }
 
@@ -1914,7 +1914,7 @@ void TBlobStorageController::ScheduleSyncers() {
         return;
     }
     SyncersScheduled = true;
-    auto *ev = new IEventHandle(TEvPrivate::EvProcessSyncers, 0, SelfId(), {}, nullptr, 0);
+    auto *ev = IEventHandle::Create(TEvPrivate::EvProcessSyncers, 0, SelfId(), {}, nullptr, 0);
     if (const auto when = LoadedAt + SyncerReportingTime; TActivationContext::Monotonic() < when) {
         TActivationContext::Schedule(when, ev);
     } else {
@@ -2237,7 +2237,7 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
 
     if (retryAt < SyncersRetryAt) {
         SyncersRetryAt = retryAt;
-        TActivationContext::Schedule(retryAt, new IEventHandle(TEvPrivate::EvRetrySyncers, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Schedule(retryAt, IEventHandle::Create(TEvPrivate::EvRetrySyncers, 0, SelfId(), {}, nullptr, 0));
     }
 
     UpdateBridgeSyncNodeRates(nodesToUpdate);

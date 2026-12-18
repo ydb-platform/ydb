@@ -71,7 +71,7 @@ void TSupportLinksResolver::ApplySourceResponse(size_t place, const TEvPrivate::
 
 void TSupportLinksResolver::HandleSourceTimeout(size_t place, NActors::TActorSystem* actorSystem) {
     auto& sourceOutput = SourceOutputs[place];
-    actorSystem->Send(new NActors::IEventHandle(
+    actorSystem->Send(NActors::IEventHandle::Create(
         *SourceActors[place],
         Owner,
         new NActors::TEvents::TEvPoisonPill()));

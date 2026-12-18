@@ -177,7 +177,7 @@ public:
         for (const auto& [actorId, cookie] : Subscribers) {
             LOG_MOCK("Sending unsubscribe actorId# " << actorId << " cookie# " << cookie);
             auto ev = std::make_unique<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId);
-            Proxy->Mock->TestActorSystem->Send(new IEventHandle(actorId, SelfId(), ev.release(), 0, cookie),
+            Proxy->Mock->TestActorSystem->Send(IEventHandle::Create(actorId, SelfId(), ev.release(), 0, cookie),
                 Proxy->Node->NodeId);
         }
 
@@ -190,7 +190,7 @@ public:
         }
 
         // transit to self-destruction state
-        Proxy->Mock->TestActorSystem->Send(new IEventHandle(TEvents::TSystem::Poison, 0, SelfId(), {}, nullptr, 0),
+        Proxy->Mock->TestActorSystem->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, SelfId(), {}, nullptr, 0),
             Proxy->Node->NodeId);
         Become(&TThis::StateUndelivered); // do not handle further events
 
@@ -327,7 +327,7 @@ public:
             const TInstant now = TActivationContext::Now();
             Y_ABORT_UNLESS(now == NextReceiveTimestamp);
 
-            auto fw = std::make_unique<IEventHandle>(
+            auto fw = IEventHandle::CreateUnique(
                 SelfId(),
                 ev->Type,
                 ev->Flags & ~(IEventHandle::FlagForwardOnNondelivery | IEventHandle::FlagSubscribeOnSession),
@@ -442,7 +442,7 @@ void TMock::TProxyActor::ForwardToSession(TAutoPtr<IEventHandle> ev) {
         const bool first = PendingEvents.empty();
         PendingEvents.emplace_back(ev.Release());
         if (first) {
-            TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(EvDropPendingEvents, 0, SelfId(), {},
+            TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(EvDropPendingEvents, 0, SelfId(), {},
                 nullptr, ++DropPendingEventsCookie));
         }
     }

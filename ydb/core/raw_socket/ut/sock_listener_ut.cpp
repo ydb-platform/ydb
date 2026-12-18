@@ -96,7 +96,7 @@ Y_UNIT_TEST_SUITE(TSocketListener) {
         runtime.EnableScheduleForActor(listenerId, true);
         runtime.SimulateSleep(TDuration::Zero());
 
-        runtime.Send(new IEventHandle(listenerId, TActorId(), new TEvents::TEvPoison()));
+        runtime.Send(IEventHandle::Create(listenerId, TActorId(), new TEvents::TEvPoison()));
         occupying.Close();
         runtime.SimulateSleep(TDuration::Seconds(1));
 

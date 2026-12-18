@@ -411,7 +411,7 @@ void DiscardSnapshot(const TActorContext& ctx, const TString& database, const TS
     snapshot->SetSnapshotTxId(version.TxId);
 
     // Acknowledgment is unnecessary: the snapshot also has a bounded lifetime.
-    ctx.Send(new IEventHandle(MakeTxProxyID(), TActorId(), request.Release()));
+    ctx.Send(IEventHandle::Create(MakeTxProxyID(), TActorId(), request.Release()));
 }
 
 } // namespace NKikimr::NReplication::NChecksum

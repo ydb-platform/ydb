@@ -113,7 +113,7 @@ private:
             {"event", "retry_watch_objects"},
             {"object", tier.GetConfigPath()},
             {"delay", *retryDelay});
-        ActorContext().Schedule(*retryDelay, std::make_unique<IEventHandle>(SelfId(), TiersFetcher, new NTiers::TEvWatchSchemeObject(std::vector<TString>({ tier.GetConfigPath() }))));
+        ActorContext().Schedule(*retryDelay, IEventHandle::CreateUnique(SelfId(), TiersFetcher, new NTiers::TEvWatchSchemeObject(std::vector<TString>({ tier.GetConfigPath() }))));
     }
 
     // Secrets of the tier cannot be resolved right now (scheme shard / scheme cache unavailable, secret not created yet).

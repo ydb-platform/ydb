@@ -61,7 +61,7 @@ void ForceCounterRecalculation(
     // but it only happens every 4 seconds. Sending this event explicitly
     // will force an immediate recalculation
     runtime.Send(
-        new IEventHandle(
+        IEventHandle::Create(
             aggregatorId,
             edgeActorId,
             new NActors::TEvents::TEvWakeup()
@@ -120,7 +120,7 @@ void SendDataShardMetrics(
 
     // Send these counters to the Tablet Counters Aggregator
     runtime.Send(
-        new IEventHandle(
+        IEventHandle::Create(
             aggregatorId,
             edgeActorId,
             new TEvTabletCounters::TEvTabletAddCounters(
@@ -153,7 +153,7 @@ void SendDataShardMetrics(
 
     runtime.AdvanceCurrentTime(TDuration::Seconds(1));
     runtime.Send(
-        new IEventHandle(
+        IEventHandle::Create(
             aggregatorId,
             edgeActorId,
             new TEvTabletCounters::TEvTabletAddCounters(

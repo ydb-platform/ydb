@@ -662,11 +662,11 @@ void TPartitionFixture::SetOffset(const TString& clientId,
 }
 
 void TPartitionFixture::SendEvent(IEventBase* event) {
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event));
 }
 
 void TPartitionFixture::SendEvent(IEventBase* event, const TActorId& from, const TActorId& to) {
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(to, from, event));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(to, from, event));
 }
 
 void TPartitionFixture::SendCreateSession(ui64 cookie,
@@ -684,7 +684,7 @@ void TPartitionFixture::SendCreateSession(ui64 cookie,
                                                      step,
                                                      TActorId{},
                                                      TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendSetOffset(ui64 cookie,
@@ -702,7 +702,7 @@ void TPartitionFixture::SendSetOffset(ui64 cookie,
                                                      0,
                                                      TActorId{});
     event->Strict = strict;
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendGetOffset(ui64 cookie,
@@ -710,7 +710,7 @@ void TPartitionFixture::SendGetOffset(ui64 cookie,
 {
     auto event = MakeHolder<TEvPQ::TEvGetClientOffset>(cookie,
                                                        clientId);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitCmdWrite(const TCmdWriteMatcher& matcher)
@@ -852,7 +852,7 @@ void TPartitionFixture::SendCmdWriteResponse(NMsgBusProxy::EResponseStatus statu
     auto event = MakeHolder<TEvKeyValue::TEvResponse>();
     event->Record.SetStatus(status);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitForReplicationDataPersisted(const TPartition& partition)
@@ -875,13 +875,13 @@ void TPartitionFixture::SendSubDomainStatus(bool subDomainOutOfSpace)
     auto event = MakeHolder<TEvPQ::TEvSubDomainStatus>();
     event->Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendReserveBytes(const ui64 cookie, const ui32 size, const TString& ownerCookie, const ui64 messageNo, bool lastRequest)
 {
     auto event = MakeHolder<TEvPQ::TEvReserveBytes>(cookie, size, ownerCookie, messageNo, lastRequest);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendWrite
@@ -910,18 +910,18 @@ void TPartitionFixture::SendWrite
 
     auto event = MakeHolder<TEvPQ::TEvWrite>(cookie, messageNo, ownerCookie, offset, std::move(msgs), isDirectWrite, std::nullopt, TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked);
     event->MirrorerActor = mirrorer;
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendChangeOwner(const ui64 cookie, const TString& owner, const TActorId& pipeClient, const bool force)
 {
     auto event = MakeHolder<TEvPQ::TEvChangeOwner>(cookie, owner, pipeClient, Ctx->Edge, force, true);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendGetWriteInfo(bool skipSrcIdInfo) {
     auto event = MakeHolder<TEvPQ::TEvGetWriteInfoRequest>(skipSrcIdInfo);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitProxyResponse(const TProxyResponseMatcher& matcher)
@@ -1011,7 +1011,7 @@ void TPartitionFixture::SendConfigResponse(const TConfigParams& config)
         read->SetValue(out);
     }
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitDiskStatusRequest()
@@ -1034,7 +1034,7 @@ void TPartitionFixture::SendDiskStatusResponse(TMaybe<ui64>* cookie)
     result->SetStatus(NKikimrProto::OK);
     result->SetStatusFlags(NKikimrBlobStorage::StatusIsValid);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitMetaReadRequest()
@@ -1096,7 +1096,7 @@ void TPartitionFixture::SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> 
         read->SetStatus(NKikimrProto::NODATA);
     }
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitBlobReadRequest()
@@ -1135,7 +1135,7 @@ void TPartitionFixture::SendBlobReadResponse()
     read->SetStatus(NKikimrProto::OK);
     read->SetValue(HeadBlobData);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitInfoRangeRequest()
@@ -1191,7 +1191,7 @@ void TPartitionFixture::SendInfoRangeResponse(ui32 partition,
         }
     }
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitDataRangeRequest()
@@ -1230,7 +1230,7 @@ void TPartitionFixture::SendDataRangeResponse(const TKey& key, ui32 valueSize)
     pair->SetValueSize(valueSize);
     pair->SetCreationUnixTime(TInstant::Now().Seconds());
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendDataRangeNodataResponse()
@@ -1241,7 +1241,7 @@ void TPartitionFixture::SendDataRangeNodataResponse()
     auto read = event->Record.AddReadRangeResult();
     read->SetStatus(NKikimrProto::NODATA);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendDataRangeEmptyOkResponse()
@@ -1253,7 +1253,7 @@ void TPartitionFixture::SendDataRangeEmptyOkResponse()
     read->SetStatus(NKikimrProto::OK);
     // No pairs — FillBlobsMetaData leaves meta offsets, FormHeadAndProceed sees empty keys.
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitDeduplicatorRangeRequest()
@@ -1274,7 +1274,7 @@ void TPartitionFixture::SendDeduplicatorRangeResponse(ui32 partitionId)
     auto read = event->Record.AddReadRangeResult();
     read->SetStatus(NKikimrProto::OK);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendProposeTransactionRequest(ui32 partition,
@@ -1297,7 +1297,7 @@ void TPartitionFixture::SendProposeTransactionRequest(ui32 partition,
     body->SetImmediate(immediate);
     event->Record.SetTxId(txId);
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitProposeTransactionResponse(const TProposeTransactionResponseMatcher& matcher)
@@ -1331,7 +1331,7 @@ void TPartitionFixture::SendCalcPredicate(ui64 step,
         event->AddOperation(consumer, begin, end, false, killReadSession);
     }
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitCalcPredicateResult(const TCalcPredicateMatcher& matcher)
@@ -1366,13 +1366,13 @@ void TPartitionFixture::SendCommitTx(ui64 step, ui64 txId, const TSendCommitTxOp
     event->TabletConfig = options.TabletConfig;
     event->BootstrapConfig = options.BootstrapConfig;
     event->PartitionsData = options.PartitionsData;
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendRollbackTx(ui64 step, ui64 txId)
 {
     auto event = MakeHolder<TEvPQ::TEvTxRollback>(step, txId);
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitCommitTxDone(const TTxDoneMatcher& matcher)
@@ -1512,7 +1512,7 @@ void TPartitionFixture::SendChangePartitionConfig(const TConfigParams& config)
                                                                                         config.Consumers,
                                                                                         1,
                                                                                         config.MeteringMode));
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitPartitionConfigChanged(const TChangePartitionConfigMatcher& matcher)
@@ -1607,7 +1607,7 @@ void TPartitionFixture::ShadowPartitionCountersTest(bool isFirstClass) {
                 SendDiskStatusResponse();
                 return TTestActorRuntimeBase::EEventAction::DROP;
             } else if (auto* msg = ev->CastAsLocal<TEvPQ::TEvRequestQuota>()) {
-                Ctx->Runtime->Send(new IEventHandle(
+                Ctx->Runtime->Send(IEventHandle::Create(
                     ev->Sender, TActorId{},
                     new TEvPQ::TEvApproveWriteQuota(msg->Cookie, TDuration::MilliSeconds(accWaitTime), TDuration::MilliSeconds(partWaitTime))
                 ));
@@ -1828,7 +1828,7 @@ THolder<TEvPQ::TEvApproveWriteQuota> TPartitionFixture::WaitForRequestQuotaAndHo
 void TPartitionFixture::SendDeletePartition()
 {
     auto event = MakeHolder<TEvPQ::TEvDeletePartition>();
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitForDeletePartitionDoneTimeout()
@@ -1839,7 +1839,7 @@ void TPartitionFixture::WaitForDeletePartitionDoneTimeout()
 
 void TPartitionFixture::SendApproveWriteQuota(THolder<TEvPQ::TEvApproveWriteQuota>&& event)
 {
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
     event = nullptr;
 }
 
@@ -2396,13 +2396,13 @@ Y_UNIT_TEST_F(WriteInitThrottledMetricTracksLastMinuteMaximum, TPartitionFixture
         const auto pipe = Ctx->Runtime->AllocateEdgeActor();
         auto event = MakeHolder<TEvPQ::TEvChangeOwner>(1, "owner", pipe, Ctx->Edge, true);
         event->WriteSessionQuotaWaitTime = TDuration::MilliSeconds(milliseconds);
-        Ctx->Runtime->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+        Ctx->Runtime->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
     };
 
     std::optional<ui64> lastMetric;
     auto checkMetric = [&](ui64 expected) {
         Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(1));
-        Ctx->Runtime->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvents::TEvWakeup()));
+        Ctx->Runtime->Send(IEventHandle::Create(ActorId, Ctx->Edge, new TEvents::TEvWakeup()));
         auto events = Ctx->Runtime->CaptureMailboxEvents(Ctx->Edge.Hint(), Ctx->Edge.NodeId());
         for (const auto& event : events) {
             if (auto* report = event->CastAsLocal<TEvPQ::TEvPartitionLabeledCounters>()) {
@@ -2443,14 +2443,14 @@ Y_UNIT_TEST_F(WriteInitSessionsUsageTracksLastSecond, TPartitionFixture)
         for (ui64 i = 0; i < count; ++i) {
             const auto pipe = Ctx->Runtime->AllocateEdgeActor();
             auto event = MakeHolder<TEvPQ::TEvChangeOwner>(1, "owner", pipe, Ctx->Edge, true);
-            Ctx->Runtime->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+            Ctx->Runtime->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
         }
     };
 
     auto checkUsage = [&](ui64 expected) {
         // Allow counter publication (at least 300 ms), keeping samples inside the second.
         Ctx->Runtime->AdvanceCurrentTime(TDuration::MilliSeconds(400));
-        Ctx->Runtime->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvents::TEvWakeup()));
+        Ctx->Runtime->Send(IEventHandle::Create(ActorId, Ctx->Edge, new TEvents::TEvWakeup()));
         auto events = Ctx->Runtime->CaptureMailboxEvents(Ctx->Edge.Hint(), Ctx->Edge.NodeId());
         std::optional<ui64> usage;
         for (const auto& event : events) {
@@ -2488,7 +2488,7 @@ Y_UNIT_TEST_F(WriteInitSessionsLimitReflectsConfig, TPartitionFixture)
 
     auto checkLimit = [&](ui64 expected) {
         Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(1));
-        Ctx->Runtime->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvents::TEvWakeup()));
+        Ctx->Runtime->Send(IEventHandle::Create(ActorId, Ctx->Edge, new TEvents::TEvWakeup()));
         auto events = Ctx->Runtime->CaptureMailboxEvents(Ctx->Edge.Hint(), Ctx->Edge.NodeId());
         std::optional<ui64> limit;
         for (const auto& event : events) {
@@ -4492,7 +4492,7 @@ Y_UNIT_TEST_F(ReplicationDataAckAfterPersist, TPartitionFixture)
 
     auto event = MakeHolder<TEvPQ::TEvReplicationData>();
     event->OffsetsByConsumers = {{"first", 4}, {"second", 3}};
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, mirrorer, event.Release(), 0, 17));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, mirrorer, event.Release(), 0, 17));
     WaitCmdWrite({.MetaStartOffset = 0, .MetaEndOffset = 10, .UserInfos = {
         {0, {.Consumer = "first", .Session = "first-session", .Offset = 4}},
         {1, {.Consumer = "second", .Offset = 3}},
@@ -4804,7 +4804,7 @@ Y_UNIT_TEST_F(ReplicationDataRetriesMirroredOffsetAfterUnrelatedPersist, TPartit
         if (includeCommittedConsumer) {
             event->OffsetsByConsumers = {{"first", 0}};
         }
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, mirrorer, event.Release(), 0, mirroredOffset));
+        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, mirrorer, event.Release(), 0, mirroredOffset));
         Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::BlobEncoder(*partition).MirroredOffset, oldMirroredOffset);
 
@@ -5153,7 +5153,7 @@ Y_UNIT_TEST_F(KillReadSessionFailsPendingHasData, TPartitionFixture)
         event->Record.SetClientId(client);
         event->Record.SetSessionId(session);
         ActorIdToProto(Ctx->Edge, event->Record.MutableSender());
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
     }
 
     UNIT_ASSERT_C(
@@ -5202,7 +5202,7 @@ Y_UNIT_TEST_F(ExpiredHasDataDeadlineIsAnsweredImmediately, TPartitionFixture)
     event->Record.SetDeadline(0);
     event->Record.SetCookie(hasDataCookie);
     ActorIdToProto(Ctx->Edge, event->Record.MutableSender());
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 
     auto response = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvHasDataInfoResponse>(TDuration::Seconds(2));
     UNIT_ASSERT_C(response, "Expired HasData deadline must not wait for the periodic partition wakeup");
@@ -5230,7 +5230,7 @@ Y_UNIT_TEST_F(HasDataRejectedByPendingSessionAfterCommitWithoutSession, TPartiti
             /*cookie=*/7, client, /*offset=*/2, /*session=*/"",
             /*partitionSessionId=*/0, /*gen=*/0, /*step=*/0, TActorId{});
         event->Strict = true;
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
     }
 
     {
@@ -5248,7 +5248,7 @@ Y_UNIT_TEST_F(HasDataRejectedByPendingSessionAfterCommitWithoutSession, TPartiti
         event->Record.SetClientId(client);
         event->Record.SetSessionId(session);
         ActorIdToProto(Ctx->Edge, event->Record.MutableSender());
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
     }
 
     {
@@ -5701,7 +5701,7 @@ void TPartitionFixture::SendGetWriteInfoError(ui32 internalPartitionId,
                                                          std::move(message));
     //event->SupportivePartition = suppPartitionId;
 
-    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, suppPartitionId, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, suppPartitionId, event.Release()));
 }
 
 void TPartitionFixture::WaitForCalcPredicateResult(ui64 txId, bool predicate)
@@ -6922,7 +6922,7 @@ Y_UNIT_TEST_F(WriteQuota_ChargesSecondBlob_WhenFirstKvCompletesFirst, TPartition
         UNIT_ASSERT(!heldQuotaRequests.empty());
         const auto held = heldQuotaRequests.front();
         heldQuotaRequests.pop_front();
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(
+        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(
             held.Partition,
             Ctx->Edge,
             new TEvPQ::TEvApproveWriteQuota(held.Cookie, TDuration::Zero(), TDuration::Zero())));
@@ -7023,7 +7023,7 @@ Y_UNIT_TEST_F(WriteQuota_LegacyZeroCharge_WhenAccountingFixDisabled, TPartitionF
         UNIT_ASSERT(!heldQuotaRequests.empty());
         const auto held = heldQuotaRequests.front();
         heldQuotaRequests.pop_front();
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(
+        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(
             held.Partition,
             Ctx->Edge,
             new TEvPQ::TEvApproveWriteQuota(held.Cookie, TDuration::Zero(), TDuration::Zero())));

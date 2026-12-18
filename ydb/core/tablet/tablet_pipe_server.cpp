@@ -86,7 +86,7 @@ namespace NTabletPipe {
                 ? MakeIntrusive<TEventSerializedData>(TRope(msg.GetPayload(0)), std::move(serializationInfo))
                 : MakeIntrusive<TEventSerializedData>(record.GetBuffer(), std::move(serializationInfo));
 
-            auto result = std::make_unique<IEventHandle>(
+            auto result = IEventHandle::CreateUnique(
                     ev->InterconnectSession,
                     record.GetType(),
                     0,
@@ -121,11 +121,11 @@ namespace NTabletPipe {
 
             THolder<IEventHandle> result;
             if (msg->HasEvent()) {
-                result = MakeHolder<IEventHandle>(ctx.SelfID, originalSender,
+                result = IEventHandle::CreateHolder(ctx.SelfID, originalSender,
                         msg->ReleaseEvent().Release(), 0, ev->Cookie, nullptr,
                         std::move(ev->TraceId));
             } else {
-                result = MakeHolder<IEventHandle>(
+                result = IEventHandle::CreateHolder(
                         msg->Type, 0, ctx.SelfID, originalSender,
                         msg->ReleaseBuffer(), ev->Cookie, nullptr,
                         std::move(ev->TraceId));
@@ -155,10 +155,10 @@ namespace NTabletPipe {
 
             IEventHandle* result;
             if (ev->HasEvent()) {
-                result = new IEventHandle(ctx.SelfID, originalSender, ev->ReleaseBase().Release(), 0, ev->Cookie, nullptr,
+                result = IEventHandle::Create(ctx.SelfID, originalSender, ev->ReleaseBase().Release(), 0, ev->Cookie, nullptr,
                         std::move(ev->TraceId));
             } else {
-                result = new IEventHandle(ev->Type, 0, ctx.SelfID, originalSender, ev->ReleaseChainBuffer(), ev->Cookie,
+                result = IEventHandle::Create(ev->Type, 0, ctx.SelfID, originalSender, ev->ReleaseChainBuffer(), ev->Cookie,
                         nullptr, std::move(ev->TraceId));
             }
 
@@ -260,7 +260,7 @@ namespace NTabletPipe {
         }
 
         void SendToClient(const TActorContext& ctx, TAutoPtr<IEventBase> msg, ui32 flags = 0, ui64 cookie = 0) {
-            TAutoPtr<IEventHandle> ev = new IEventHandle(ClientId, ctx.SelfID, msg.Release(), flags, cookie);
+            TAutoPtr<IEventHandle> ev = IEventHandle::Create(ClientId, ctx.SelfID, msg.Release(), flags, cookie);
 
             if (InterconnectSession) {
                 ev->Rewrite(TEvInterconnect::EvForward, InterconnectSession);

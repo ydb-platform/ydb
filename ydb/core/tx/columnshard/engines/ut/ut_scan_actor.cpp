@@ -53,7 +53,7 @@ Y_UNIT_TEST_SUITE(TColumnShardScanActorTests) {
             std::make_shared<NLWTrace::TOrbit>()));
         runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanInitActor>(compute);
 
-        runtime.Send(new IEventHandle(scan, TActorId(), new NActors::TEvents::TEvPoison()));
+        runtime.Send(IEventHandle::Create(scan, TActorId(), new NActors::TEvents::TEvPoison()));
 
         const auto finished = runtime.GrabEdgeEvent<NColumnShard::TEvPrivate::TEvReadFinished>(tablet);
         UNIT_ASSERT_VALUES_EQUAL(finished->Get()->RequestCookie, requestCookie);

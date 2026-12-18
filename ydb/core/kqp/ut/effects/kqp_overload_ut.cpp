@@ -69,7 +69,7 @@ Y_UNIT_TEST_SUITE(KqpOverload) {
                         overloadedResult->Record.SetOverloadSubscribed(overloadSeqNo);
 
                         // The result must keep the cookie of the answered message.
-                        runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, overloadedResult.release(), 0, ev->Cookie));
+                        runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, overloadedResult.release(), 0, ev->Cookie));
 
                         auto overloadedReady = std::make_unique<TEvDataShard::TEvOverloadReady>(msg->Record.GetOrigin(), overloadSeqNo);
 
@@ -87,7 +87,7 @@ Y_UNIT_TEST_SUITE(KqpOverload) {
                         const auto sender = resp->Sender;
                         auto result = resp->Release<NEvents::TDataEvents::TEvWriteResult>();
                         // The result must carry the cookie of the resent message.
-                        runtime.Send(new IEventHandle(resp->Recipient, sender, result.Release(), 0, ev->Cookie));
+                        runtime.Send(IEventHandle::Create(resp->Recipient, sender, result.Release(), 0, ev->Cookie));
                     }
                     responses.clear();
                     return TTestActorRuntime::EEventAction::DROP;

@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
             for (ui32 nodeId = backupNode; nodeId <= LastThirdPileNodeId; ++nodeId) {
                 const auto local = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
                 const auto warden = MakeBlobStorageNodeWardenID(nodeId);
-                env.Runtime->Send(new IEventHandle(warden, local, new TEvNodeWardenQueryStorageConfig(true)), nodeId);
+                env.Runtime->Send(IEventHandle::Create(warden, local, new TEvNodeWardenQueryStorageConfig(true)), nodeId);
                 for (;;) {
                     const auto reply = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(local, false, deadline);
                     UNIT_ASSERT_C(reply && reply->Get()->Config, "No failover configuration on node " << nodeId);
@@ -344,7 +344,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
                         break;
                     }
                 }
-                env.Runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
+                env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
             }
         };
         waitForBackupConfig(next);
@@ -966,7 +966,7 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
                 const auto& request = ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest();
                 if (request.CommandSize() == 1 && request.GetCommand(0).HasQueryBaseConfig()) {
                     breakPipe = false;
-                    env.Runtime->Send(new IEventHandle(TEvents::TSystem::PoisonPill, 0, ev->GetRecipientRewrite(), {},
+                    env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::PoisonPill, 0, ev->GetRecipientRewrite(), {},
                         nullptr, 0), nodeId);
                     return false;
                 }

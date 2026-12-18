@@ -175,7 +175,7 @@ private:
 
 private:
     void Yield() {
-        Send(new IEventHandle(EvResume, 0, SelfActorId, {}, nullptr, 0));
+        Send(IEventHandle::Create(EvResume, 0, SelfActorId, {}, nullptr, 0));
         WaitForSpecificEvent([](IEventHandle& ev) { return ev.Type == EvResume; }, &TStorageStatsCoroCalculatorImpl::ProcessUnexpectedEvent);
     }
 

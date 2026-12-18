@@ -130,7 +130,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
     void PassAway() override {
         YDB_LOG_DEBUG("TBoardLookupActor::PassAway");
         if (Subscriber) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
                 nullptr, 0));
         }
         for (const auto &rg : ReplicaGroups)

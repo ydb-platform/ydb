@@ -493,7 +493,7 @@ namespace NKikimr::NBsController {
                 if (NotifyId == Self->GroupStateActorId) {
                     Self->Send(NotifyId, new NGroupSyncer::TEvGroupState::TEvProposalResult, 0, Cookie);
                 } else {
-                    TActivationContext::Send(new IEventHandle(NotifyId, Self->SelfId(), Ev.Release(), 0, Cookie));
+                    TActivationContext::Send(IEventHandle::Create(NotifyId, Self->SelfId(), Ev.Release(), 0, Cookie));
                 }
                 Self->UpdatePDisksCounters();
             }

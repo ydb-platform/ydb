@@ -551,7 +551,7 @@ namespace NKikimr {
                             const ui64 bytes = write->PartsPtr ? write->PartsPtr->ByteSize() : 0;
                             ReplInfo->SstBytesWritten += bytes;
                             // and check if we have to postpone it
-                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, std::make_unique<IEventHandle>(
+                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
                                 ReplCtx->PDiskCtx->PDiskId, SelfId(), msg.release()), bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr()
                             );
                         } else {
@@ -833,7 +833,7 @@ namespace NKikimr {
             if (!looksLikePhantom && !std::exchange(ReplInfo->UnrecoveredNonphantomBlobs, true)) {
                 // Revoke the previous pass's phantom-only verdict as soon as contrary evidence is known,
                 // even if other work prevents this quantum from finishing.
-                TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ParentId,
+                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ParentId,
                     SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
             }
         }
@@ -873,7 +873,7 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplHugeBlobBytesRecovered() += front.Data.GetSize();
 
                     const ui64 bytes = front.Data.GetSize();
-                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, std::make_unique<IEventHandle>(
+                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
                         ReplCtx->SkeletonId, SelfId(), new TEvRecoveredHugeBlob(front.Id, std::move(front.Data))),
                         bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr());
 
@@ -996,7 +996,7 @@ namespace NKikimr {
         void ScheduleSpaceCheck() {
             ui8 owner = ReplCtx->PDiskCtx->Dsk->Owner;
             ui64 ownerRound = ReplCtx->PDiskCtx->Dsk->OwnerRound;
-            std::unique_ptr<IEventHandle> ev = std::make_unique<IEventHandle>(
+            std::unique_ptr<IEventHandle> ev = IEventHandle::CreateUnique(
                     ReplCtx->PDiskCtx->PDiskId, SelfId(), new NPDisk::TEvCheckSpace(owner, ownerRound));
 
             TActivationContext::Schedule(OOSRecoveryRetryDelay, ev.release());

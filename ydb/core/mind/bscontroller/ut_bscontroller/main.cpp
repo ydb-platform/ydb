@@ -178,7 +178,7 @@ struct TEnvironmentSetup {
 
     TVector<std::tuple<TString, i32, ui32>> GetNodes() {
         const TActorId edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes));
+        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes));
         auto response = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(edge);
         TVector<std::tuple<TString, i32, ui32>> res;
         for (const auto& nodeInfo : response->Get()->Nodes) {
@@ -1219,7 +1219,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
                     std::unique_ptr<TEvBlobStorage::TEvVStatusResult> result =
                         std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, disk, true, true, false, 1);
                     result->Record.SetDurabilityReplicated(true);
-                    env.Runtime->Send(new IEventHandle(event->Sender, event->Recipient,
+                    env.Runtime->Send(IEventHandle::Create(event->Sender, event->Recipient,
                         result.release(), 0, event->Cookie), 0, true);
                     return true;
                 }
@@ -1252,7 +1252,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             result->Record.SetGroupId(groupId);
             result->Record.SetGeneration(request.GetGeneration());
             result->Record.SetStatus(NKikimrProto::OK);
-            env.Runtime->Send(new IEventHandle(pendingRepair->Sender, pendingRepair->Recipient,
+            env.Runtime->Send(IEventHandle::Create(pendingRepair->Sender, pendingRepair->Recipient,
                 result.release(), 0, pendingRepair->Cookie), 0, true);
             pendingRepair.reset();
         };

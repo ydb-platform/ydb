@@ -6,6 +6,7 @@
 #include "scheduler_deadline.h"
 #include "events.h"
 #include "event_local.h"
+#include "event_bundle.h"
 #include "hfunc.h"
 #include <ydb/library/actors/interconnect/poller/poller_actor.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -278,6 +279,32 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
         UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.CancelledDestroyed), 1);
         UNIT_ASSERT(!delivered.Get()->IsArmed());
         UNIT_ASSERT(!delivered.Detach());
+    }
+
+    Y_UNIT_TEST(DeliversCancelsAndDrainsBundledTimer) {
+        for (bool useSchedulerActor : {false, true}) {
+            TObservation observation;
+            TFixture fixture(useSchedulerActor);
+            const auto recipient = fixture.System->Register(new TReceiver(observation, 1));
+            const auto now = fixture.System->Monotonic();
+            auto cancelled = MakeBundledWithCookie<TEvTimer>({.Recipient = recipient}, 99, observation.CancelledDestroyed);
+            UNIT_ASSERT(cancelled.OwnerCookie.Detach());
+            fixture.System->Schedule(now, cancelled.Event.release(), cancelled.SchedulerCookie.Release());
+            auto pending = MakeBundledWithCookie<TEvTimer>({.Recipient = recipient}, 100, observation.PendingDestroyed);
+            fixture.System->Schedule(now + TDuration::Hours(24), pending.Event.release(), pending.SchedulerCookie.Release());
+            auto delivered = MakeBundledWithCookie<TEvTimer>({.Recipient = recipient}, 1, observation.Destroyed);
+            fixture.System->Schedule(now, delivered.Event.release(), delivered.SchedulerCookie.Release());
+
+            fixture.WaitAndStop(observation);
+            fixture.System->Cleanup();
+            UNIT_ASSERT_VALUES_EQUAL(observation.Delivered.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(observation.Delivered.front(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.Destroyed), 1);
+            UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.CancelledDestroyed), 1);
+            UNIT_ASSERT_VALUES_EQUAL(AtomicGet(observation.PendingDestroyed), 1);
+            UNIT_ASSERT(!delivered.OwnerCookie.Detach());
+            UNIT_ASSERT(!pending.OwnerCookie.Detach());
+        }
     }
 
     Y_UNIT_TEST(CancelsAlreadyQueuedTimer) {

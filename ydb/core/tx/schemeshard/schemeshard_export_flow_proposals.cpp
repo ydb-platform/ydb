@@ -205,25 +205,6 @@ TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExport
     return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
 }
 
-<<<<<<< HEAD
-=======
-TTableInfo* FindExportBackupPublication(
-    TSchemeShard* ss,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
-    if (!exportInfo.ShouldComputeTableChecksum(itemIdx)
-        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId)
-    {
-        return nullptr;
-    }
-    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
-    if (!path.IsResolved()) {
-        return nullptr;
-    }
-    return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
-}
-
 NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx) {
     // Index impl-table items are appended after the user items, so their item
     // numbers continue the numbering of SchemaMapping items
@@ -288,35 +269,6 @@ TString FillEncryptionSettings(
     return {};
 }
 
-template <typename TSettings>
-TString RestoreExportBackupEncoding(
-    const TExportInfo& exportInfo,
-    ui32 itemIdx,
-    NKikimrSchemeOp::TBackupTask& task)
-{
-    TSettings settings;
-    if (!settings.ParseFromString(exportInfo.Settings)) {
-        return "malformed saved export settings";
-    }
-    if (const auto& compression = settings.compression();
-        compression && !FillCompression(*task.MutableCompression(), compression))
-    {
-        return "unsupported compression in saved export settings";
-    }
-    return FillEncryptionSettings(task, settings, exportInfo, itemIdx);
-}
-
-TString RestoreExportBackupEncoding(
-    const TExportInfo& exportInfo,
-    ui32 itemIdx,
-    NKikimrSchemeOp::TBackupTask& task)
-{
-    return task.HasS3Settings()
-        ? RestoreExportBackupEncoding<Ydb::Export::ExportToS3Settings>(exportInfo, itemIdx, task)
-        : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
-}
-
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description,
         const TPathId& exportItemPathId) {
     NKikimrSchemeOp::TDescribeOptions opts;

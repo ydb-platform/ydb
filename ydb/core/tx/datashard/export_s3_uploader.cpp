@@ -1130,11 +1130,6 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
     metadata.SetEnablePermissions(Task.GetEnablePermissions());
     metadata.SetSourceDatabase(Task.GetSourceDatabase());
 
-<<<<<<< HEAD
-    TVector<TChangefeedExportDescriptions> changefeeds;
-    const bool exportChangefeeds = AppData()->FeatureFlags.GetEnableChangefeedsExport();
-    if (exportChangefeeds) {
-=======
     const bool enableChangefeedsExport = AppData()->FeatureFlags.GetEnableChangefeedsExport();
 
     // Index impl tables listed in the table metadata. SchemeShard fixes their prefixes
@@ -1160,25 +1155,8 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         indexPrefixes.insert(index.ExportPrefix);
     }
 
-    // Computed by the SchemeShard against the snapshot the export copied, and recorded whether
-    // or not changefeed definitions are exported.
-    const auto toFeedMetadata = [](const NKikimrSchemeOp::TAsyncReplicationFeed& feed) {
-        return TAsyncReplicationFeedMetadata{
-            .Name = feed.GetName(),
-            .CreateStep = feed.GetCreateStep(),
-            .CreateTxId = feed.GetCreateTxId(),
-        };
-    };
-    if (Task.GetAsyncReplicationFeedsKnown()) {
-        metadata.MarkAsyncReplicationFeedsKnown();
-        for (const auto& feed : Task.GetAsyncReplicationFeeds()) {
-            metadata.AddAsyncReplicationFeed(toFeedMetadata(feed));
-        }
-    }
-
     TVector<TChangefeedExportDescriptions> changefeeds;
     if (enableChangefeedsExport) {
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
         const auto& persQueues = Task.GetChangefeedUnderlyingTopics();
         const auto& cdcStreams = Task.GetTable().GetTable().GetCdcStreams();
         Y_ASSERT(persQueues.size() == cdcStreams.size());
@@ -1223,50 +1201,7 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
         }
     }
 
-<<<<<<< HEAD
-    if (scheme) {
-        // Omitted feeds still reserve their slots before the indexes. This must
-        // match ComputeIndexItemSuffix in the SchemeShard export path.
-        int idx = exportChangefeeds ? Task.GetTable().GetTable().CdcStreamsSize() + 1 : 1;
-        for (const auto& index : scheme->indexes()) {
-            if (index.has_global_async_index()) {
-                continue;
-            }
-            const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
-            if (!indexType) {
-                continue;
-            }
-
-            const TVector<TString> indexColumns(index.index_columns().begin(), index.index_columns().end());
-
-            for (const auto& implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
-                const TString implTablePrefix = TStringBuilder() << index.name() << "/" << implTable;
-                TString exportPrefix;
-                if (encrypted) {
-                    std::stringstream prefix;
-                    prefix << std::setfill('0') << std::setw(3) << std::right << idx++;
-                    exportPrefix = prefix.str();
-                } else {
-                    exportPrefix = implTablePrefix;
-                }
-
-                metadata.AddIndex(TIndexMetadata{
-                    .ExportPrefix = exportPrefix,
-                    .ImplTablePrefix = implTablePrefix,
-                });
-=======
-    for (auto& index : indexes) {
-        if (Task.GetAsyncReplicationFeedsKnown()) {
-            auto& feeds = index.AsyncReplicationFeeds.emplace();
-            for (const auto& entry : Task.GetIndexAsyncReplicationFeeds()) {
-                if (entry.GetImplTablePrefix() == index.ImplTablePrefix) {
-                    for (const auto& feed : entry.GetFeeds()) {
-                        feeds.push_back(toFeedMetadata(feed));
-                    }
-                }
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
-            }
-        }
+    for (const auto& index : indexes) {
         metadata.AddIndex(index);
     }
 

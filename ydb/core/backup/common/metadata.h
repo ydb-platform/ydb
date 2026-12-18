@@ -44,11 +44,7 @@ struct TChangefeedMetadata {
 struct TIndexMetadata {
     TString ExportPrefix;
     TString ImplTablePrefix;
-<<<<<<< HEAD
-=======
-    TAsyncReplicationFeeds AsyncReplicationFeeds = std::nullopt;
     TMaybe<TEncryptionIV> IV = Nothing();
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 };
 
 struct TRateLimiterResourceMetadata {

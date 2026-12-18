@@ -1635,14 +1635,10 @@ message TBackupTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 19;
-<<<<<<< HEAD
-=======
-    optional bool ComputeTableChecksum = 25;
 
     // Index impl tables to list in the table metadata. Set by SchemeShard for encrypted
     // exports with index data. If not set, DataShard computes the list itself.
     optional TIndexExportPrefixes IndexExportPrefixes = 26;
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 }
 
 message TRestoreTask {

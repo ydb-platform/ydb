@@ -1610,12 +1610,6 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto& indexPath = *indexPathPtr->Get();
 
     ui64 dataSize = 0;
-<<<<<<< HEAD
-    for (const auto& indexImplTablePathId : indexPath.GetChildren()) {
-        const auto* tableInfoPtr = Tables.FindPtr(indexImplTablePathId.second);
-        if (!tableInfoPtr && NTableIndex::IsBuildImplTable(indexImplTablePathId.first)) {
-            continue; // it's possible because of dropping build index impl tables without dropping index
-=======
     for (const auto& [name, id] : indexPath.GetChildren()) {
         const bool isBuildTable = NTableIndex::IsBuildImplTable(name);
         const auto* tableInfoPtr = Tables.FindPtr(id);
@@ -1626,7 +1620,6 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
                 Y_ABORT_UNLESS(path && ((*path)->PlannedToDrop() || (*path)->Dropped()));
             }
             continue;
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
         }
         const auto& tableInfo = *tableInfoPtr->Get();
 

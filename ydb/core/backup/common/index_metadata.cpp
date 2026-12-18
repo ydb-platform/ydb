@@ -11,8 +11,8 @@
 namespace NKikimr::NBackup {
 
 bool RequiresIndexRebuild(NKikimrSchemeOp::EIndexType type) {
-    // Async data can lag behind the table. HNSW has no supported backup payload format.
-    return type == NKikimrSchemeOp::EIndexTypeGlobalAsync || type == NKikimrSchemeOp::EIndexTypeGlobalHnsw;
+    // Async data can lag behind the table.
+    return type == NKikimrSchemeOp::EIndexTypeGlobalAsync;
 }
 
 TVector<TBackupIndex> GetBackupIndexes(const Ydb::Table::CreateTableRequest& scheme) {

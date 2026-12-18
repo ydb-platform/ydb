@@ -28,13 +28,10 @@
 
 #include <ydb/core/backup/common/feature_flags.h>
 
-<<<<<<< HEAD
-=======
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <algorithm>
 
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 #include <util/generic/algorithm.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>

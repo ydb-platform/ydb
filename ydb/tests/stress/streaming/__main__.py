@@ -40,7 +40,9 @@ if __name__ == '__main__':
         help='Use row tables for both lookups when mixed-storage write transactions are disabled',
     )
     parser.add_argument(
-        '--cleanup-prefix', action='store_true', help='The prefix belongs exclusively to this attempt. Remove it on exit.'
+        '--cleanup-prefix',
+        action='store_true',
+        help='The prefix belongs exclusively to this attempt. Remove it on exit.',
     )
     args = parser.parse_args()
 

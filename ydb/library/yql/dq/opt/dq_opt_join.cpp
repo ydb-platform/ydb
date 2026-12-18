@@ -105,7 +105,7 @@ TExprBase BuildDqJoinInput(TExprContext& ctx, TPositionHandle pos, const TExprBa
                 .Callable(0, "HasNull")
                     .Apply(0, keyExtractor).With(0, "item").Seal()
                 .Seal()
-                .Callable(1, "AggrNotEqual")
+                .Callable(1, TCoAggrNotEqual::CallableName())
                     .Apply(0, keyExtractor).With(0, "item").Seal()
                     .Apply(1, keyExtractor).With(0, "state").Seal()
                 .Seal()

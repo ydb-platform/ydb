@@ -353,7 +353,8 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
-        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry, TGenericPlanner::Prepare(*OptimizeCtx, dataQueryBlocks));
+        TGenericPlanner::CheckOptimizerInput(*OptimizeCtx, TypesCtx);
+        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
 
         YQL_ENSURE(cluster == Cluster);
         YQL_ENSURE(!settings.CommitTx);
@@ -422,7 +423,7 @@ private:
     }
 
     void CreateGraphTransformer(const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
-        const NMiniKQL::IFunctionRegistry& funcRegistry, bool useGenericPlan = false)
+        const NMiniKQL::IFunctionRegistry& funcRegistry)
     {
         TCompileTraceScope traceScope(sessionCtx->QueryPtr()->CompileTrace.Get(), TCompileTraceLevels::Step,
             "Create transformer pipelines");
@@ -433,24 +434,6 @@ private:
             return CreateCompileTraceTransformer(std::move(transformer), getTrace, verbosity, name);
         };
         sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
-        const auto buildPipeline = [&](TVector<TTransformStage> stages, bool newRbo) {
-            if (!useGenericPlan) {
-                return CreateCompositeGraphTransformer(stages, false);
-            }
-            // Only generic plan hits skip physical preparation. Both paths explain the bound plan.
-            auto explain = stages.back();
-            stages.pop_back();
-            auto annotate = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                .AddTypeAnnotationTransformer()
-                .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
-                .Build(false);
-            auto prepare = TGenericPlanner::Wrap(CreateCompositeGraphTransformer(stages, false), annotate,
-                sessionCtx, Cluster, *typesCtx, *TransformCtx, newRbo);
-            return CreateCompositeGraphTransformer({
-                TTransformStage{prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
-                explain,
-            }, false);
-        };
         // Build only the optimizer pipeline selected for this compilation.
         if (!Config->GetEnableCompilerOptimizations() || !Config->GetEnableNewRBO()) {
             TCompileTraceScope pipelineTrace(queryCtx->CompileTrace.Get(), TCompileTraceLevels::Step,
@@ -539,7 +522,7 @@ private:
                 funcRegistry,
                 Config)), "Compile physical query");
 
-            Transformer = buildPipeline(
+            Transformer = CreateCompositeGraphTransformer(
                 {
                     // Its logical and physical rules run in one restarting loop, which is one phase.
                     TTransformStage{ CreateCompileTraceBegin(getTrace, TCompileTraceLevels::Phase, "Optimize query", &oldRboPhases, oldRbo), "TraceBeginOptimizeQuery", TIssuesIds::DEFAULT_ERROR },
@@ -556,7 +539,9 @@ private:
                     TTransformStage{ CreateCompileTraceEnd(getTrace, "Convert to physical plan", &oldRboPhases), "TraceEndConvertToPhysicalPlan", TIssuesIds::DEFAULT_ERROR },
                     TTransformStage{ compilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR },
                     TTransformStage{ preparedExplainTransformer, "ExplainQuery", TIssuesIds::DEFAULT_ERROR }, // TODO(sk): only on stats mode or if explain-only
-                }, /*newRbo=*/false);
+                },
+                false
+            );
 
         }
 
@@ -656,7 +641,7 @@ private:
             // stages.push_back(LogStage("NewRBOPhysicalPeephole"));
             stages.emplace_back(newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR);
             stages.emplace_back(newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR); // TODO(sk): only on stats mode or if explain-only
-            NewRBOTransformer = buildPipeline(std::move(stages), /*newRbo=*/true);
+            NewRBOTransformer = CreateCompositeGraphTransformer(stages, false);
         }
     }
 

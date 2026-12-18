@@ -297,37 +297,42 @@ namespace NKikimr::NKqp {
             return id.HasAlt_id1() ? TStringBuf(id.GetAlt_id1().GetRule_identifier1().GetToken1().GetValue()) : TStringBuf();
         }
 
-        bool IsTableBindingsPragma(const TSQLv1ParserAST& ast) {
+        // The value token of the only statement of `ast` if that statement is the bindings pragma.
+        const TToken* TableBindingsValue(const TSQLv1ParserAST& ast) {
             if (!ast.GetRule_sql_query().HasAlt_sql_query1()) {
-                return false;
+                return nullptr;
             }
             const auto& statements = ast.GetRule_sql_query().GetAlt_sql_query1().GetRule_sql_stmt_list1();
             if (!statements.HasBlock2() || statements.GetBlock2().Block2Size() != 0) {
-                return false;
+                return nullptr;
             }
             const auto& statement = statements.GetBlock2().GetRule_sql_stmt1();
             if (statement.HasBlock1() || !statement.GetRule_sql_stmt_core2().HasAlt_sql_stmt_core1()) {
-                return false;
+                return nullptr;
             }
             const auto& pragma = statement.GetRule_sql_stmt_core2().GetAlt_sql_stmt_core1().GetRule_pragma_stmt1();
             const auto& prefix = pragma.GetRule_opt_id_prefix_or_type2();
             if (!prefix.HasBlock1() || !prefix.GetBlock1().GetRule_an_id_or_type1().HasAlt_an_id_or_type1()) {
-                return false;
+                return nullptr;
             }
             const auto& provider = prefix.GetBlock1().GetRule_an_id_or_type1().GetAlt_an_id_or_type1().GetRule_id_or_type1();
             if (!provider.HasAlt_id_or_type1()) {
-                return false;
+                return nullptr;
             }
             const auto providerName = IdentifierText(provider.GetAlt_id_or_type1().GetRule_id1());
             if (!AsciiEqualsIgnoreCase(providerName, "ydb") && !AsciiEqualsIgnoreCase(providerName, "kikimr")) {
-                return false;
+                return nullptr;
             }
             if (!pragma.GetRule_an_id3().HasAlt_an_id1()) {
-                return false;
+                return nullptr;
             }
             // The translator matches pragma names in this normalized form.
             TString name(IdentifierText(pragma.GetRule_an_id3().GetAlt_an_id1().GetRule_id1()));
-            return !NYql::NormalizeName({}, name) && name == "tablebindings";
+            if (NYql::NormalizeName({}, name) || name != "tablebindings" || !pragma.HasBlock4() || !pragma.GetBlock4().HasAlt1()) {
+                return nullptr;
+            }
+            const auto& value = pragma.GetBlock4().GetAlt1().GetRule_pragma_value2();
+            return value.HasAlt_pragma_value3() ? &value.GetAlt_pragma_value3().GetToken1() : nullptr;
         }
 
     } // namespace
@@ -347,18 +352,18 @@ namespace NKikimr::NKqp {
         return NSQLTranslationV1::MakeTranslator(lexers, parsers);
     }
 
-    TMaybe<TStringBuf> TableBindingsQueryBody(TStringBuf sql) {
+    TMaybe<TTableBindingsPragma> SplitTableBindings(TStringBuf sql) {
         const TString query(sql);
         NSQLTranslation::TTranslationSettings settings;
         NYql::TIssues issues;
-        if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues) || settings.PgParser) {
+        // ANSI string literals escape quotes differently; such queries are compiled as a whole.
+        if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues) || settings.PgParser || settings.AnsiLexer) {
             return Nothing();
         }
         // The tokens cover the whole text, so their lengths give the offset where the first statement
         // ends. A pragma has no nested semicolons: the first one ends it.
         NSQLTranslationV1::TLexers lexers;
         lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
-        lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
         size_t end = 0;
         bool ended = false;
         const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
@@ -367,20 +372,33 @@ namespace NKikimr::NKqp {
                 ended = token.Name == "SEMICOLON";
             }
         };
-        if (!NSQLTranslationV1::MakeLexer(lexers, settings.AnsiLexer)->Tokenize(query, "query", onToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)
+        if (!NSQLTranslationV1::MakeLexer(lexers, /*ansi=*/false)->Tokenize(query, "query", onToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)
             || !ended) {
             return Nothing();
         }
         NSQLTranslationV1::TParsers parsers;
         parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory();
-        parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
         google::protobuf::Arena arena;
         const auto* ast = NSQLTranslationV1::SqlAST(parsers, query.substr(0, end), "query", issues,
-            NSQLTranslation::SQL_MAX_PARSER_ERRORS, settings.AnsiLexer, &arena);
-        if (!ast || !IsTableBindingsPragma(static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast))) {
+            NSQLTranslation::SQL_MAX_PARSER_ERRORS, /*ansiLexer=*/false, &arena);
+        const auto* token = ast ? TableBindingsValue(static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast)) : nullptr;
+        if (!token) {
             return Nothing();
         }
-        return sql.Tail(end);
+        // The translator decodes string literals the same way. A typed literal (a suffix) is not a binding.
+        TStringBuf literal = token->GetValue();
+        const char quote = literal.empty() ? 0 : literal.front();
+        if (quote != '\'' && quote != '"') {
+            return Nothing();
+        }
+        literal.Skip(1);
+        TTableBindingsPragma result{.Rest = sql.Tail(end)};
+        TStringOutput out(result.Value);
+        size_t consumed = 0;
+        if (NYql::UnescapeArbitraryAtom(literal, quote, &out, &consumed) != NYql::EUnescapeResult::OK || consumed != literal.size()) {
+            return Nothing();
+        }
+        return result;
     }
 
 } // namespace NKikimr::NKqp

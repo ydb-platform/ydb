@@ -1,28 +1,26 @@
 #include "kqp_generic_plan.h"
 
-#include <library/cpp/json/json_reader.h>
-#include <library/cpp/json/writer/json.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
-#include <ydb/core/protos/kqp_physical.pb.h>
-#include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
-#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/kqp/sql/translator.h>
-#include <yql/essentials/ast/serialize/yql_expr_serialize.h>
-#include <yql/essentials/core/yql_expr_optimize.h>
-#include <yql/essentials/utils/log/log.h>
-#include <util/stream/str.h>
+#include <ydb/core/protos/kqp.pb.h>
 
-#include <algorithm>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <util/string/cast.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_type_annotation.h>
+#include <yql/essentials/utils/log/log.h>
+
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/writer/json.h>
+#include <library/cpp/threading/future/wait/wait.h>
+
+#include <util/stream/str.h>
 #include <util/ysaveload.h>
+
+#include <optional>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -30,84 +28,56 @@ namespace {
 using namespace NYql;
 using namespace NYql::NNodes;
 
-// Only logical tables have numbered slots. An index is identified within its owning slot by name.
-struct TSlotTables {
-    struct TPhysicalTable {
-        const TKikimrTableMetadata* Metadata;
-        size_t Owner;
-        TString IndexName;
-        TString RealPath;
-        bool Fixed;
-        TString SlotPath; // the path of the table in the generic plan
-    };
-
-    TVector<TIntrusivePtr<TKikimrTableMetadata>> Roots;
-    THashMap<TString, TPhysicalTable> ByPath;
-    THashMap<TString, TString> SlotByRealPath;
-
-    const TPhysicalTable* Find(TStringBuf path) const {
-        const auto* key = SlotByRealPath.FindPtr(path);
-        return ByPath.FindPtr(key ? TStringBuf(*key) : path);
-    }
-
-    const TPhysicalTable* Find(const TKqpTable& table) const {
-        const auto* binding = Find(table.Path().Value());
-        if (!binding || !table.SysView().Value().empty()
-            || table.PathId().Value() != binding->Metadata->PathId.ToString()
-            || table.Version().Value() != ToString(binding->Metadata->SchemaVersion)) {
-            return nullptr;
-        }
-        return binding;
-    }
+// A bound table or one of its index tables: its slot in a plan and its identity in a request.
+struct TBoundTable {
+    TString Slot;
+    TString Path;
+    ui64 OwnerId = 0;
+    ui64 TableId = 0;
+    ui64 SchemaVersion = 0;
 };
 
-bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable, bool compareStatistics,
-        TStringOutput& out, TVector<TGenericPlanTableStats>& sizes, const TTypeAnnotationContext* types) {
+class TBoundTables {
+public:
+    // Two slots of one physical table could not be told apart in a plan.
+    bool Add(const TString& slot, const TKikimrTableMetadata& meta) {
+        TBoundTable table{slot, CanonizePath(meta.Name), meta.PathId.OwnerId(), meta.PathId.TableId(), meta.SchemaVersion};
+        return SlotByPath.emplace(table.Path, slot).second && BySlot.emplace(slot, std::move(table)).second;
+    }
+
+    const TBoundTable* FindSlot(const TString& slot) const {
+        return BySlot.FindPtr(slot);
+    }
+
+    const TBoundTable* FindPath(const TString& path) const {
+        const auto* slot = SlotByPath.FindPtr(CanonizePath(path));
+        return slot ? BySlot.FindPtr(*slot) : nullptr;
+    }
+
+    const THashMap<TString, TBoundTable>& All() const {
+        return BySlot;
+    }
+
+private:
+    THashMap<TString, TBoundTable> BySlot;
+    THashMap<TString, TString> SlotByPath;
+};
+
+bool IsSlot(const TString& path) {
+    return path.StartsWith(TTableBindings::Prefix);
+}
+
+bool DescribeTable(const TKikimrTableMetadata& meta, TStringOutput& out) {
     if (!meta.DoesExist || meta.Kind != EKikimrTableKind::Datashard || meta.TableType != ETableType::Table
         || meta.StoreType != EStoreType::Row || meta.Temporary || !meta.SysView.empty()
         || !meta.Attributes.empty() || meta.WritesToTableAreDisabled) {
         return false;
     }
-    if (compareStatistics && !meta.MultiColumnStatistics.empty()) {
-        return false;
-    }
-    const auto* columnStats = [&]() -> decltype(types->ColumnStatisticsByTableName.begin()->second.Get()) {
-        if (!compareStatistics || !types) {
-            return nullptr;
-        }
-        const auto stats = types->ColumnStatisticsByTableName.find(meta.Name);
-        return stats == types->ColumnStatisticsByTableName.end() ? nullptr : stats->second.Get();
-    }();
-    if (columnStats && !columnStats->MultiData.empty()) {
-        return false;
-    }
-    if (fixed) {
-        ::SaveMany(&out, meta.Name, meta.PathId.ToString(), meta.SchemaVersion);
-    }
-    ::SaveMany(&out, meta.KeyColumnNames, meta.ColumnOrder, meta.TableSettings.PartitionBy, meta.PartitionedByColumns,
-        immutable);
-    if (compareStatistics) {
-        sizes.push_back({meta.RecordsCount, meta.DataSize, meta.ShardsCount});
-        ::Save(&out, meta.StatsLoaded);
-    }
+    ::SaveMany(&out, meta.KeyColumnNames, meta.ColumnOrder, meta.TableSettings.PartitionBy, meta.PartitionedByColumns);
     ::Save(&out, meta.Columns.size());
     for (const auto& [name, column] : meta.Columns) {
         if (column.IsBuildInProgress || column.SetNotNullInProgress || column.DefaultExpression) {
             return false;
-        }
-        const auto* estimate = columnStats ? columnStats->Data.FindPtr(name) : nullptr;
-        ::Save(&out, estimate != nullptr);
-        if (estimate) {
-            if (estimate->CountMinSketch || estimate->EqWidthHistogramEstimator) {
-                return false;
-            }
-            ::SaveMany(&out, estimate->Type, estimate->NumUniqueVals.has_value(), estimate->HyperLogLog.has_value());
-            if (estimate->NumUniqueVals) {
-                sizes.back().ColumnEstimates.push_back(*estimate->NumUniqueVals);
-            }
-            if (estimate->HyperLogLog) {
-                sizes.back().ColumnEstimates.push_back(*estimate->HyperLogLog);
-            }
         }
         NKikimrKqp::TKqpColumnMetadataProto proto;
         column.ToMessage(&proto);
@@ -116,19 +86,23 @@ bool DescribeTable(const TKikimrTableMetadata& meta, bool fixed, bool immutable,
     return true;
 }
 
-// Describes a bound table with its indexes: the schema part of the generic plan key for its slot.
-bool DescribeBoundTable(const TKikimrTableMetadata& root, bool compareStatistics, const TTypeAnnotationContext* types,
-        TStringOutput& out, TVector<TGenericPlanTableStats>& sizes, const std::function<bool(const TKikimrTableMetadata&, const TString&)>& onTable) {
+// The schema of a bound table with its index tables. An index table gets the slot of its table
+// followed by the same tail as its physical path.
+bool DescribeBinding(const TString& logical, const TKikimrTableMetadata& root, TStringOutput& out, TBoundTables& tables,
+        TVector<TGenericPlanTableStats>& sizes) {
     if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
         return false;
     }
-    if (!DescribeTable(root, /*fixed=*/false, /*immutable=*/false, compareStatistics, out, sizes, types) || !onTable(root, {})) {
+    ::Save(&out, logical);
+    if (!DescribeTable(root, out) || !tables.Add(logical, root)) {
         return false;
     }
+    sizes.push_back({root.RecordsCount, root.DataSize});
     ::Save(&out, root.Indexes.size());
+    const auto rootPath = CanonizePath(root.Name);
     for (size_t i = 0; i < root.Indexes.size(); ++i) {
         const auto& index = root.Indexes[i];
-        auto impl = root.ImplTables[i];
+        const auto& impl = root.ImplTables[i];
         using EType = TIndexDescription::EType;
         if ((index.Type != EType::GlobalSync && index.Type != EType::GlobalAsync && index.Type != EType::GlobalSyncUnique)
             || index.State != TIndexDescription::EIndexState::Ready || !impl || impl->Next) {
@@ -140,217 +114,62 @@ bool DescribeBoundTable(const TKikimrTableMetadata& root, bool compareStatistics
         proto.ClearLocalPathId();
         proto.ClearSchemaVersion();
         ::Save(&out, TString(proto.SerializeAsString()));
-        if (!DescribeTable(*impl, /*fixed=*/false, /*immutable=*/false, compareStatistics, out, sizes, types) || !onTable(*impl, index.Name)) {
+        const auto implPath = CanonizePath(impl->Name);
+        TStringBuf tail = implPath;
+        if (!tail.SkipPrefix(rootPath) || !tail.StartsWith('/')
+            || !DescribeTable(*impl, out) || !tables.Add(TString::Join(logical, tail), *impl)) {
+            return false;
+        }
+        sizes.push_back({impl->RecordsCount, impl->DataSize});
+    }
+    return true;
+}
+
+// A hit cannot request column statistics without the query, so such a plan is not stored.
+bool HasColumnStatistics(const TTypeAnnotationContext& types) {
+    for (const auto& [_, stats] : types.ColumnStatisticsByTableName) {
+        if (!stats) {
+            continue;
+        }
+        if (!stats->MultiData.empty()) {
+            return true;
+        }
+        for (const auto& [_, column] : stats->Data) {
+            if (column.CountMinSketch || column.EqWidthHistogramEstimator || column.NumUniqueVals.has_value()
+                || column.HyperLogLog.has_value()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+using TFindMetadata = std::function<const TKikimrTableMetadata*(const TString& physicalPath)>;
+
+// The schema of the bound tables in the order of their logical names: the table part of a plan key.
+bool DescribeBindings(const TTableBindings& bindings, const TFindMetadata& find, TString& signature, TBoundTables& tables,
+        TVector<TGenericPlanTableStats>& sizes) {
+    TStringOutput out(signature);
+    for (const auto& [logical, physical] : bindings.Entries()) {
+        const auto* meta = find(physical);
+        if (!meta || !DescribeBinding(logical, *meta, out, tables, sizes)) {
             return false;
         }
     }
     return true;
 }
 
-
-// Bound tables first, in the order of their logical names, then the fixed ones by path.
-bool DescribeSlots(const TVector<TString>& paths, TKikimrSessionContext& session, const TString& cluster,
-        TSlotTables& tables, TString& boundSignature, TString& fixedSignature,
-        TVector<TGenericPlanTableStats>& sizes, TTypeAnnotationContext& types) {
-    const auto& loaded = session.Tables().GetTables();
-    // At level 3 and above large changes in estimates can change the best join strategy.
-    const bool compareStatistics = session.Config().CostBasedOptimizationLevel.Get()
-        .GetOrElse(session.Config().GetDefaultCostBasedOptimizationLevel()) >= 3;
-    TVector<TString> bound, fixed;
-    for (const auto& path : paths) {
-        (session.Tables().IsBoundPath(path) ? bound : fixed).push_back(path);
-    }
-    // Logical names sort the same way as the slot paths, which share one prefix.
-    std::sort(bound.begin(), bound.end());
-    std::sort(fixed.begin(), fixed.end());
-    TStringOutput boundOut(boundSignature);
-    TStringOutput fixedOut(fixedSignature);
-    THashSet<TString> physicalIds;
-    // TablePathPrefix can leave extra slashes in the registered names. Build a canonical
-    // index only if a direct lookup fails, and keep the original key for IsTableImmutable.
-    std::optional<THashMap<TString, decltype(loaded.begin())>> byPath;
-    const auto find = [&](const TString& path) {
-        auto it = loaded.find(std::make_pair(cluster, path));
-        if (it == loaded.end()) {
-            if (!byPath) {
-                byPath.emplace(loaded.size());
-                for (auto entry = loaded.begin(); entry != loaded.end(); ++entry) {
-                    if (entry->first.first == cluster) {
-                        byPath->emplace(CanonizePath(entry->first.second), entry);
-                    }
-                }
-            }
-            it = byPath->Value(path, loaded.end());
-        }
-        return it == loaded.end() || !it->second.Metadata || CanonizePath(it->second.Metadata->Name) != path ? loaded.end() : it;
-    };
-    for (const auto& path : bound) {
-        const auto it = find(path);
-        if (it == loaded.end()) {
-            return false;
-        }
-        const size_t slot = tables.Roots.size();
-        tables.Roots.push_back(it->second.Metadata);
-        const auto* bindings = session.Tables().GetBindings();
-        const TMaybe<TString> logical = bindings ? bindings->LogicalNameOf(path) : TMaybe<TString>();
-        if (!logical) {
-            return false;
-        }
-        ::Save(&boundOut, *logical);
-        const auto record = [&](const TKikimrTableMetadata& meta, const TString& indexName) {
-            // A self-join with distinct slots for the same table must skip generic reuse.
-            const auto real = session.Tables().ResolveTableSlotPath(meta.Name);
-            tables.SlotByRealPath.emplace(real, meta.Name);
-            return physicalIds.insert(meta.PathId.ToString()).second
-                && tables.ByPath.emplace(meta.Name, TSlotTables::TPhysicalTable{&meta, slot, indexName, real, false, meta.Name}).second;
-        };
-        if (!DescribeBoundTable(*it->second.Metadata, compareStatistics, &types, boundOut, sizes, record)) {
-            return false;
-        }
-        // The compiler registers the index tables under their own names as well.
-        for (const auto& impl : it->second.Metadata->ImplTables) {
-            const auto* desc = impl ? loaded.FindPtr(std::make_pair(cluster, impl->Name)) : nullptr;
-            if (!desc || desc->Metadata.Get() != impl.Get()) {
-                return false;
-            }
-        }
-    }
-    for (const auto& path : fixed) {
-        const auto it = find(path);
-        if (it == loaded.end()) {
-            return false;
-        }
-        const auto& root = *it->second.Metadata;
-        if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
-            return false;
-        }
-        const size_t slot = tables.Roots.size();
-        tables.Roots.push_back(it->second.Metadata);
-        ::Save(&fixedOut, path);
-        const auto record = [&](const TKikimrTableMetadata& meta, const TString& indexName, const TString& loadedPath) {
-            tables.SlotByRealPath.emplace(meta.Name, meta.Name);
-            return physicalIds.insert(meta.PathId.ToString()).second
-                && tables.ByPath.emplace(meta.Name, TSlotTables::TPhysicalTable{&meta, slot, indexName, meta.Name, true, meta.Name}).second
-                && DescribeTable(meta, true, session.Tables().IsTableImmutable(cluster, loadedPath), compareStatistics, fixedOut, sizes, &types);
-        };
-        if (!record(root, {}, it->first.second)) {
-            return false;
-        }
-        ::Save(&fixedOut, root.Indexes.size());
-        for (size_t i = 0; i < root.Indexes.size(); ++i) {
-            NKikimrKqp::TIndexDescriptionProto proto;
-            root.Indexes[i].ToMessage(&proto);
-            ::Save(&fixedOut, TString(proto.SerializeAsString()));
-            for (auto impl = root.ImplTables[i]; impl; impl = impl->Next) {
-                const auto* desc = loaded.FindPtr(std::make_pair(cluster, impl->Name));
-                if (!desc || desc->Metadata.Get() != impl.Get() || !record(*impl, root.Indexes[i].Name, impl->Name)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return tables.ByPath.size() == loaded.size();
+TGenericPlanKey MakeKey(const TGenericPlanSettings& settings, const TString& logicalText, const TString& signature) {
+    TString data;
+    TStringOutput out(data);
+    ::SaveMany(&out, logicalText, signature);
+    return TGenericPlanKey(settings.QueryContext, settings.DisablePgCompatibility, settings.ConfigGeneration, std::move(data));
 }
 
-// Lookup only needs to check typed references. Arbitrary literals can contain the
-// current table path. Only the graph we store must be free of physical bindings.
-bool ValidateTableReferences(const TExprNode::TPtr& graph, const TSlotTables& tables) {
-    bool valid = true;
-    VisitExpr(graph, [&](const TExprNode::TPtr& node) {
-        if (valid && node->IsCallable("KqpTable")) {
-            valid = tables.Find(TKqpTable(node)) != nullptr;
-            return false;
-        }
-        return valid;
-    });
-    return valid;
-}
-
-// Only bound tables get slots. Keep every other KqpTable bound to its original path, ID and version.
-TExprNode::TPtr NormalizeTables(TExprNode::TPtr graph, const TSlotTables& tables, TExprContext& ctx) {
-    TNodeOnNodeOwnedMap replace;
-    bool valid = true;
-    VisitExpr(graph, [&](const TExprNode::TPtr& node) {
-        if (node->IsCallable("KqpTable")) {
-            const auto* binding = tables.Find(TKqpTable(node));
-            if (!binding) {
-                valid = false;
-            } else if (!binding->Fixed) {
-                replace[node.Get()] = ctx.NewCallable(node->Pos(), "TableSlot", {
-                    ctx.NewAtom(node->Pos(), ToString(binding->Owner)), ctx.NewAtom(node->Pos(), binding->IndexName)});
-            }
-            return false;
-        }
-        if (node->IsAtom()) {
-            for (const auto& [_, binding] : tables.ByPath) {
-                if (!binding.Fixed && (node->Content().Contains(binding.RealPath)
-                    || node->Content() == binding.Metadata->PathId.ToString())) {
-                    valid = false;
-                }
-            }
-        }
-        return valid;
-    });
-    if (!valid) {
-        return {};
-    }
-    return ctx.ReplaceNodes(std::move(graph), replace);
-}
-
-TExprNode::TPtr BindGenericPlan(const TGenericPlan& plan, const TSlotTables& tables, TPositionHandle pos, TExprContext& ctx) {
-    auto graph = DeserializeGraph(pos, plan.Graph, ctx);
-    if (!graph) {
-        return {};
-    }
-    TNodeOnNodeOwnedMap replace;
-    VisitExpr(graph, [&](const TExprNode::TPtr& node) {
-        if (node->IsCallable("TableSlot")) {
-            const size_t slot = FromString<size_t>(node->Head().Content());
-            const auto& root = tables.Roots.at(slot);
-            const auto indexName = node->Tail().Content();
-            const auto table = indexName.empty() ? root : root->GetIndex(indexName).first;
-            replace[node.Get()] = NOpt::BuildTableMeta(*table, node->Pos(), ctx).Ptr();
-            return false;
-        }
-        return true;
-    });
-    return ctx.ReplaceNodes(std::move(graph), replace);
-}
-
-// All native physical table operands (including index tables in sinks) have this
-// message type. Walk populated messages only; external provider payloads are opaque.
-using TPhysicalTableResolver = std::function<const TSlotTables::TPhysicalTable*(TStringBuf path)>;
-
-bool BindPhysicalTables(google::protobuf::Message& message, const TPhysicalTableResolver& find, bool bind);
-
-bool BindPhysicalTables(google::protobuf::Message& message, const TSlotTables& tables, bool bind) {
-    return BindPhysicalTables(message, [&](TStringBuf path) { return tables.Find(path); }, bind);
-}
-
-bool BindPhysicalTables(google::protobuf::Message& message, const TPhysicalTableResolver& find, bool bind) {
+// Every native table operand of a physical query has this message type. External provider payloads are opaque.
+bool VisitTableIds(google::protobuf::Message& message, const std::function<bool(NKqpProto::TKqpPhyTableId&)>& visit) {
     if (message.GetDescriptor() == NKqpProto::TKqpPhyTableId::descriptor()) {
-        auto& table = static_cast<NKqpProto::TKqpPhyTableId&>(message);
-        const auto* ref = find(table.GetPath());
-        if (!ref) {
-            return false;
-        }
-        if (!ref->Fixed) {
-            if (bind) {
-                table.SetPath(ref->RealPath);
-                table.SetOwnerId(ref->Metadata->PathId.OwnerId());
-                table.SetTableId(ref->Metadata->PathId.TableId());
-                table.SetVersion(ref->Metadata->SchemaVersion);
-            } else {
-                if (table.GetOwnerId() != ref->Metadata->PathId.OwnerId()
-                    || table.GetTableId() != ref->Metadata->PathId.TableId()
-                    || table.GetVersion() != ref->Metadata->SchemaVersion) {
-                    return false;
-                }
-                table.Clear();
-                table.SetPath(ref->SlotPath);
-            }
-        }
-        return true;
+        return visit(static_cast<NKqpProto::TKqpPhyTableId&>(message));
     }
     if (message.GetDescriptor() == google::protobuf::Any::descriptor()) {
         return false;
@@ -364,102 +183,320 @@ bool BindPhysicalTables(google::protobuf::Message& message, const TPhysicalTable
         }
         if (field->is_repeated()) {
             for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
-                if (!BindPhysicalTables(*reflection->MutableRepeatedMessage(&message, field, i), find, bind)) {
+                if (!VisitTableIds(*reflection->MutableRepeatedMessage(&message, field, i), visit)) {
                     return false;
                 }
             }
-        } else if (!BindPhysicalTables(*reflection->MutableMessage(&message, field), find, bind)) {
+        } else if (!VisitTableIds(*reflection->MutableMessage(&message, field), visit)) {
             return false;
         }
     }
     return true;
 }
 
-struct TSlotState {
-    TSlotTables Tables;
-    TVector<TGenericPlanTableStats> Sizes;
-    std::optional<TGenericPlanKey> Key;
-    TGenericPlanPtr Candidate;
-};
+using TReplacePath = std::function<const TString*(const TString&)>;
 
-class TGenericPlanLookupTransformer final : public TGraphTransformerBase {
-public:
-    using TLookup = std::function<TGenericPlanFuture(const TExprNode::TPtr&)>;
+void ReplaceJsonStrings(NJson::TJsonValue& value, const TReplacePath& replace) {
+    switch (value.GetType()) {
+        case NJson::JSON_STRING:
+            if (const auto* next = replace(value.GetStringSafe())) {
+                value = *next;
+            }
+            break;
+        case NJson::JSON_ARRAY:
+            for (auto& item : value.GetArraySafe()) {
+                ReplaceJsonStrings(item, replace);
+            }
+            break;
+        case NJson::JSON_MAP:
+            for (auto& [_, item] : value.GetMapSafe()) {
+                ReplaceJsonStrings(item, replace);
+            }
+            break;
+        default:
+            break;
+    }
+}
 
-    TGenericPlanLookupTransformer(std::shared_ptr<TSlotState> state, TLookup lookup)
-        : State(std::move(state))
-        , Lookup(std::move(lookup))
-    {}
+// The explain plan repeats table paths as JSON strings.
+bool ReplacePlanPaths(NKqpProto::TKqpPhyQuery& query, const TReplacePath& replace) {
+    if (query.GetQueryPlan().empty()) {
+        return true;
+    }
+    NJson::TJsonValue plan;
+    if (!NJson::ReadJsonTree(query.GetQueryPlan(), &plan)) {
+        return false;
+    }
+    ReplaceJsonStrings(plan, replace);
+    NJsonWriter::TBuf writer;
+    writer.WriteJsonValue(&plan, /*sortKeys=*/true, PREC_NDIGITS, 17);
+    query.SetQueryPlan(writer.Str());
+    return true;
+}
 
-    TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
-        output = input;
-        if (LookedUp) {
-            return TStatus::Ok;
+// The stored form of a plan names the bound tables by their slots.
+bool UnbindTables(NKqpProto::TKqpPhyQuery& query, const TBoundTables& tables) {
+    const bool unbound = VisitTableIds(query, [&](NKqpProto::TKqpPhyTableId& id) {
+        const auto* table = tables.FindPath(id.GetPath());
+        if (!table) {
+            return true; // a fixed table keeps its identity
         }
-        LookedUp = true;
-        Pending = Lookup(input);
-        if (!Pending.Initialized()) {
-            return TStatus::Ok;
+        if (id.GetOwnerId() != table->OwnerId || id.GetTableId() != table->TableId || id.GetVersion() != table->SchemaVersion) {
+            return false;
         }
-        if (!Pending.IsReady()) {
-            return TStatus::Async;
+        id.Clear();
+        id.SetPath(table->Slot);
+        return true;
+    });
+    if (!unbound) {
+        return false;
+    }
+    for (auto& op : *query.MutableTableOps()) {
+        if (const auto* table = tables.FindPath(op.GetTable())) {
+            op.SetTable(table->Slot);
         }
-        return DoApplyAsyncChanges(input, output, ctx);
     }
-
-    NThreading::TFuture<void> DoGetAsyncFuture(const TExprNode&) override {
-        return Pending.IgnoreResult();
+    for (auto& info : *query.MutableTableInfos()) {
+        if (const auto* table = tables.FindPath(info.GetTableName())) {
+            info.SetTableName(table->Slot);
+            info.ClearTableId();
+            info.ClearSchemaVersion();
+        }
     }
+    return ReplacePlanPaths(query, [&](const TString& value) {
+        const auto* table = tables.FindPath(value);
+        return table ? &table->Slot : nullptr;
+    });
+}
 
-    TStatus DoApplyAsyncChanges(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext&) override {
-        output = input;
-        State->Candidate = Pending.GetValue();
-        Pending = {};
-        return TStatus::Ok;
+bool BindTables(NKqpProto::TKqpPhyQuery& query, const TBoundTables& tables) {
+    const bool bound = VisitTableIds(query, [&](NKqpProto::TKqpPhyTableId& id) {
+        if (!IsSlot(id.GetPath())) {
+            return true;
+        }
+        const auto* table = tables.FindSlot(id.GetPath());
+        if (!table) {
+            return false;
+        }
+        id.SetPath(table->Path);
+        id.SetOwnerId(table->OwnerId);
+        id.SetTableId(table->TableId);
+        id.SetVersion(table->SchemaVersion);
+        return true;
+    });
+    if (!bound) {
+        return false;
     }
-
-    void Rewind() override {
-        LookedUp = false;
-        Pending = {};
+    for (auto& op : *query.MutableTableOps()) {
+        if (IsSlot(op.GetTable())) {
+            const auto* table = tables.FindSlot(op.GetTable());
+            if (!table) {
+                return false;
+            }
+            op.SetTable(table->Path);
+        }
     }
-
-private:
-    std::shared_ptr<TSlotState> State;
-    TLookup Lookup;
-    TGenericPlanFuture Pending;
-    bool LookedUp = false;
-};
+    for (auto& info : *query.MutableTableInfos()) {
+        if (IsSlot(info.GetTableName())) {
+            const auto* table = tables.FindSlot(info.GetTableName());
+            if (!table) {
+                return false;
+            }
+            info.SetTableName(table->Path);
+            info.MutableTableId()->SetOwnerId(table->OwnerId);
+            info.MutableTableId()->SetTableId(table->TableId);
+            info.SetSchemaVersion(table->SchemaVersion);
+        }
+    }
+    return ReplacePlanPaths(query, [&](const TString& value) {
+        const auto* table = IsSlot(value) ? tables.FindSlot(value) : nullptr;
+        return table ? &table->Path : nullptr;
+    });
+}
 
 } // namespace
 
-void TGenericPlanner::SetProgram(const TString& sql, TExprNode::TPtr program) {
-    Sql = sql;
-    Program = std::move(program);
-}
+// Loads the bound tables, looks the plan up by their schema, checks the fixed tables of the plan and
+// binds it. Any miss or mismatch compiles the query instead; a stale plan leaves the cache first.
+class TGenericPlanner::TReuse : public TAsyncQueryResult {
+public:
+    TReuse(std::shared_ptr<TGenericPlanner> planner, TIntrusivePtr<IKikimrGateway> gateway, TString sql, TCompileTrace::TPtr trace,
+            TPrepare prepare)
+        : Planner(std::move(planner))
+        , Gateway(std::move(gateway))
+        , Sql(std::move(sql))
+        , Trace(std::move(trace))
+        , Prepare(std::move(prepare))
+    {}
 
-bool TGenericPlanner::Prepare(NOpt::TKqpOptimizeContext& opt, const TKiDataQueryBlocks& blocks) {
-    const auto& planner = opt.QueryCtx->GenericPlanner;
-    if (!planner) {
-        return false;
+    bool HasResult() const override {
+        return Prepared ? Prepared->HasResult() : Done;
     }
-    const auto& user = opt.UserRequestContext;
-    auto program = std::move(planner->Program);
-    if (!program || !opt.Tables->HasTableSlots()
-        || (user && (user->IsStreamingQuery || user->StreamingDisposition))
-        || opt.OptimizerInput.PreCboGraph || opt.OptimizerInput.PeepholeLookup || opt.GetOverrideStatistics()) {
-        return false;
+
+    TQueryResult GetResult() override {
+        return Prepared ? Prepared->GetResult() : std::move(Result);
     }
-    TVector<TString> paths;
-    THashSet<TString> seen;
-    for (const auto& block : blocks) {
-        for (const auto& operation : block.Operations()) {
-            auto path = CanonizePath(operation.Table().StringValue());
-            if (seen.insert(path).second) {
-                paths.push_back(std::move(path));
+
+    NThreading::TFuture<bool> Continue() override {
+        if (Prepared) {
+            return Prepared->Continue();
+        }
+        std::optional<NThreading::TFuture<bool>> next;
+        try {
+            next = Step();
+        } catch (const std::exception& e) {
+            YQL_CLOG(DEBUG, ProviderKqp) << "Generic plan reuse failed: " << e.what();
+        }
+        if (next) {
+            return *next;
+        }
+        if (Plan && !Done) {
+            Planner->Settings->Reject(*Plan);
+        }
+        Prepared = Prepare();
+        return Prepared->Continue();
+    }
+
+private:
+    template <class TFutures>
+    static NThreading::TFuture<bool> NotFinished(const TFutures& futures) {
+        return NThreading::WaitAll(futures).Apply([](const NThreading::TFuture<void>&) { return false; });
+    }
+
+    // The next wait, or nothing to compile the query.
+    std::optional<NThreading::TFuture<bool>> Step() {
+        const auto& settings = *Planner->Settings;
+        switch (State) {
+            case EState::Start: {
+                for (const auto& [_, physical] : Planner->Bindings->Entries()) {
+                    BoundLoads.push_back(Gateway->LoadTableMetadata(Planner->Cluster, physical,
+                        IKikimrGateway::TLoadTableMetadataSettings().WithTableStats(true)));
+                }
+                State = EState::Bound;
+                return NotFinished(BoundLoads);
+            }
+            case EState::Bound: {
+                THashMap<TString, TKikimrTableMetadataPtr> loaded;
+                for (const auto& future : BoundLoads) {
+                    const auto& result = future.GetValue();
+                    if (!result.Success() || !result.Metadata) {
+                        return std::nullopt;
+                    }
+                    loaded.emplace(CanonizePath(result.Metadata->Name), result.Metadata);
+                }
+                TString signature;
+                const auto find = [&](const TString& physical) -> const TKikimrTableMetadata* {
+                    const auto* meta = loaded.FindPtr(CanonizePath(physical));
+                    return meta ? meta->Get() : nullptr;
+                };
+                if (!DescribeBindings(*Planner->Bindings, find, signature, Tables, Sizes)) {
+                    return std::nullopt;
+                }
+                Key.emplace(MakeKey(settings, Planner->LogicalText, signature));
+                {
+                    TCompileTraceScope scope(Trace.Get(), TCompileTraceLevels::Step, "Lookup generic plan");
+                    Candidate = settings.Lookup(*Key, Sizes);
+                }
+                // An empty future elects this compilation to build the plan.
+                if (!Candidate.Initialized()) {
+                    return std::nullopt;
+                }
+                State = EState::Lookup;
+                return Candidate.Apply([](const TGenericPlanFuture&) { return false; });
+            }
+            case EState::Lookup: {
+                auto plan = Candidate.GetValue();
+                // A build of another schema or size class can finish with a plan of its own.
+                if (!plan || !(plan->Key == *Key) || !TGenericPlanTableStats::Compatible(Sizes, plan->Sizes)) {
+                    return std::nullopt;
+                }
+                Plan = std::move(plan);
+                for (const auto& table : Plan->FixedTables) {
+                    FixedLoads.push_back(Gateway->LoadTableMetadata(Planner->Cluster, table.Path,
+                        IKikimrGateway::TLoadTableMetadataSettings()));
+                }
+                State = EState::Fixed;
+                return NotFinished(FixedLoads);
+            }
+            case EState::Fixed: {
+                for (size_t i = 0; i < FixedLoads.size(); ++i) {
+                    const auto& result = FixedLoads[i].GetValue();
+                    const auto& table = Plan->FixedTables[i];
+                    if (!result.Success() || !result.Metadata || !result.Metadata->DoesExist
+                        || result.Metadata->PathId.OwnerId() != table.OwnerId || result.Metadata->PathId.TableId() != table.TableId
+                        || result.Metadata->SchemaVersion != table.SchemaVersion) {
+                        return std::nullopt;
+                    }
+                }
+                auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>();
+                if (!prepared->ParseFromString(Plan->PreparedQuery) || !BindTables(*prepared->MutablePhysicalQuery(), Tables)) {
+                    return std::nullopt;
+                }
+                auto& physical = *prepared->MutablePhysicalQuery();
+                ResolveResultColumns(physical, *Planner->Bindings);
+                prepared->SetText(Sql);
+                for (const auto& binding : physical.GetResultBindings()) {
+                    Result.ResultSetsMeta.Add()->CopyFrom(binding.GetResultSetMeta());
+                }
+                Result.QueryPlan = physical.GetQueryPlan();
+                Result.PreparingQuery = std::move(prepared);
+                Result.SqlVersion = 1;
+                Result.AllowCache = Plan->AllowCache;
+                Result.CommandTagName = Plan->CommandTagName;
+                Result.SetSuccess();
+                Planner->Result.Reused = Plan;
+                Done = true;
+                return NThreading::MakeFuture(true);
             }
         }
+        return std::nullopt;
     }
-    if (FindNode(program, [](const TExprNode::TPtr& node) {
+
+    enum class EState {
+        Start,
+        Bound,
+        Lookup,
+        Fixed,
+    };
+
+    const std::shared_ptr<TGenericPlanner> Planner;
+    const TIntrusivePtr<IKikimrGateway> Gateway;
+    const TString Sql;
+    const TCompileTrace::TPtr Trace;
+    const TPrepare Prepare;
+    EState State = EState::Start;
+    TVector<NThreading::TFuture<IKikimrGateway::TTableMetadataResult>> BoundLoads;
+    TVector<NThreading::TFuture<IKikimrGateway::TTableMetadataResult>> FixedLoads;
+    TBoundTables Tables;
+    TVector<TGenericPlanTableStats> Sizes;
+    std::optional<TGenericPlanKey> Key;
+    TGenericPlanFuture Candidate;
+    TGenericPlanPtr Plan;
+    TQueryResult Result;
+    bool Done = false;
+    TIntrusivePtr<TAsyncQueryResult> Prepared;
+};
+
+TIntrusivePtr<TGenericPlanner::TAsyncQueryResult> TGenericPlanner::ReuseOrPrepare(std::shared_ptr<TGenericPlanner> planner,
+        TIntrusivePtr<IKikimrGateway> gateway, const TString& cluster, const TString& sql, TCompileTrace::TPtr trace,
+        TPrepare prepare) {
+    const auto pragma = SplitTableBindings(sql);
+    if (!pragma) {
+        return prepare();
+    }
+    TString error;
+    auto bindings = TTableBindings::Parse(pragma->Value, error);
+    if (!bindings) {
+        return prepare(); // the translator reports the error
+    }
+    planner->Bindings = std::make_shared<const TTableBindings>(std::move(*bindings));
+    planner->LogicalText = TString(pragma->Rest);
+    planner->Cluster = cluster;
+    return MakeIntrusive<TReuse>(std::move(planner), std::move(gateway), sql, std::move(trace), std::move(prepare));
+}
+
+void TGenericPlanner::SetProgram(const TExprNode::TPtr& program) {
+    ProgramFits = program && !FindNode(program, [](const TExprNode::TPtr& node) {
         if (auto source = TMaybeNode<TCoDataSource>(node)) {
             return !source.Cast().Category().Ref().IsAtom({"kikimr", "config", "ydb"});
         }
@@ -467,17 +504,128 @@ bool TGenericPlanner::Prepare(NOpt::TKqpOptimizeContext& opt, const TKiDataQuery
             return !sink.Cast().Category().Ref().IsAtom({"kikimr", "result"});
         }
         return node->IsCallable({"EvaluateExpr", "EvaluateAtom", "EvaluateType"});
-    })) {
-        return false;
+    });
+}
+
+void TGenericPlanner::CheckOptimizerInput(NOpt::TKqpOptimizeContext& opt, const TTypeAnnotationContext& types) {
+    const auto& planner = opt.QueryCtx->GenericPlanner;
+    if (!planner) {
+        return;
     }
-    // The bindings pragma comes first; the text after it is shared by requests over other tables.
-    const auto body = TableBindingsQueryBody(planner->Sql);
-    if (!body) {
-        return false;
+    const auto& user = opt.UserRequestContext;
+    planner->InputFits = opt.Tables->HasTableSlots() && !(user && (user->IsStreamingQuery || user->StreamingDisposition))
+        && !opt.OptimizerInput.PreCboGraph && !opt.OptimizerInput.PeepholeLookup && !opt.GetOverrideStatistics();
+    // At level 3 and above large changes in estimates can change the best join strategy.
+    planner->CompareStatistics = opt.Config->CostBasedOptimizationLevel.Get()
+        .GetOrElse(opt.Config->GetDefaultCostBasedOptimizationLevel()) >= 3;
+    planner->Types = &types;
+}
+
+void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKikimrTablesData& tables, bool allowCache,
+        const TMaybe<TString>& commandTagName) {
+    if (!Bindings || !ProgramFits || !InputFits || Result.Reused) {
+        return;
     }
-    planner->LogicalText = TString(*body);
-    planner->Paths = std::move(paths);
-    return true;
+    if (CompareStatistics && Types && HasColumnStatistics(*Types)) {
+        return;
+    }
+    const auto& loaded = tables.GetTables();
+    const auto find = [&](const TString& physical) -> const TKikimrTableMetadata* {
+        const auto path = CanonizePath(physical);
+        for (const auto& [_, desc] : loaded) {
+            if (desc.Metadata && !desc.Metadata->IsIndexImplTable && CanonizePath(desc.Metadata->Name) == path) {
+                return desc.Metadata.Get();
+            }
+        }
+        return nullptr;
+    };
+    TBoundTables bound;
+    TString signature;
+    TVector<TGenericPlanTableStats> sizes;
+    if (!DescribeBindings(*Bindings, find, signature, bound, sizes)) {
+        return;
+    }
+    if (CompareStatistics) {
+        for (const auto& [_, physical] : Bindings->Entries()) {
+            const auto* meta = find(physical);
+            if (!meta->StatsLoaded || !meta->MultiColumnStatistics.empty()) {
+                return;
+            }
+        }
+    } else {
+        sizes.clear();
+    }
+
+    THashSet<std::pair<ui64, ui64>> boundIds;
+    for (const auto& [_, table] : bound.All()) {
+        boundIds.emplace(table.OwnerId, table.TableId);
+    }
+    TVector<TGenericPlanFixedTable> fixed;
+    THashSet<TString> fixedPaths;
+    for (const auto& [key, desc] : loaded) {
+        const auto& meta = desc.Metadata;
+        if (!meta) {
+            continue;
+        }
+        if (boundIds.contains(std::make_pair(meta->PathId.OwnerId(), meta->PathId.TableId()))) {
+            // A bound table read under its own path as well would follow the binding in the plan.
+            if (!tables.IsBoundPath(key.second)) {
+                return;
+            }
+            continue;
+        }
+        if (meta->IsIndexImplTable) {
+            continue; // an index change moves the schema version of its table
+        }
+        if (!meta->DoesExist || meta->Temporary || !meta->SysView.empty()
+            || (meta->Kind != EKikimrTableKind::Datashard && meta->Kind != EKikimrTableKind::Olap)) {
+            return;
+        }
+        auto path = CanonizePath(meta->Name);
+        if (fixedPaths.insert(path).second) {
+            fixed.push_back({std::move(path), meta->PathId.OwnerId(), meta->PathId.TableId(), meta->SchemaVersion});
+        }
+    }
+
+    auto stored = query;
+    stored.ClearText();
+    auto& physical = *stored.MutablePhysicalQuery();
+    if (physical.ViewInfosSize()) {
+        return;
+    }
+    // Diagnostics name the tables of this request; a hit leaves them empty.
+    physical.ClearQueryAst();
+    physical.ClearQueryDiagnostics();
+    for (auto& tx : *physical.MutableTransactions()) {
+        for (auto& stage : *tx.MutableStages()) {
+            stage.ClearProgramAst();
+        }
+    }
+    if (!UnbindTables(physical, bound)) {
+        return;
+    }
+    auto bytes = stored.SerializeAsString();
+    for (const auto& [_, table] : bound.All()) {
+        // A literal or an operand we do not rebind still names a table of this request.
+        if (bytes.Contains(table.Path)) {
+            return;
+        }
+    }
+    auto plan = std::make_shared<TGenericPlan>(TGenericPlan{MakeKey(*Settings, LogicalText, signature), std::move(sizes),
+        std::move(bytes), std::move(fixed), allowCache, commandTagName});
+    if (plan->ByteSize() <= TGenericPlan::MaxBytes) {
+        Result.Captured = std::move(plan);
+    }
+}
+
+void ResolveResultColumns(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
+    for (auto& result : *query.MutableResultBindings()) {
+        for (auto& column : *result.MutableResultSetMeta()->Mutablecolumns()) {
+            if (auto name = bindings.ResolveColumn(column.name())) {
+                column.Setname(std::move(*name));
+            }
+        }
+    }
 }
 
 TAutoPtr<NYql::IGraphTransformer> CreateKqpBindTableSlotsTransformer(TIntrusivePtr<TKikimrSessionContext> session) {
@@ -505,138 +653,6 @@ TAutoPtr<NYql::IGraphTransformer> CreateKqpBindTableSlotsTransformer(TIntrusiveP
         }
         return IGraphTransformer::TStatus::Ok;
     }).Release();
-}
-
-TAutoPtr<NYql::IGraphTransformer> TGenericPlanner::Wrap(TAutoPtr<NYql::IGraphTransformer> prepare, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,
-        TIntrusivePtr<TKikimrSessionContext> session, const TString& cluster, TTypeAnnotationContext& types,
-        TKqlTransformContext& transform, bool newRbo) {
-    const auto planner = session->Query().GenericPlanner;
-    auto state = std::make_shared<TSlotState>();
-    auto lookup = [planner, state, session, cluster, &types, newRbo](const TExprNode::TPtr& input) -> TGenericPlanFuture {
-        planner->Result = {};
-        state->Candidate.reset();
-        const auto& settings = *planner->Settings;
-        state->Tables = {};
-        state->Sizes.clear();
-        TString boundSignature, fixedSignature;
-        state->Key.reset();
-        if (!DescribeSlots(planner->Paths, *session, cluster, state->Tables, boundSignature, fixedSignature, state->Sizes, types)) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "Generic plan skipped: unsupported table metadata";
-            return {};
-        }
-        if (!ValidateTableReferences(input, state->Tables)) {
-            YQL_CLOG(DEBUG, ProviderKqp) << "Generic plan skipped: optimizer input has an unrecognized table reference";
-            return {};
-        }
-        TString key;
-        TStringOutput out(key);
-        ::SaveMany(&out, newRbo, planner->LogicalText, boundSignature, fixedSignature);
-        state->Key.emplace(settings.QueryContext, settings.DisablePgCompatibility, settings.ConfigGeneration, std::move(key));
-        if (!settings.Lookup) {
-            return {};
-        }
-        TCompileTraceScope trace(session->Query().CompileTrace.Get(), TCompileTraceLevels::Step, "Lookup generic plan");
-        auto result = settings.Lookup(*state->Key, state->Sizes);
-        trace.SetSuccess(true);
-        return result;
-    };
-    auto bind = CreateSinglePassFunctorTransformer([planner, state, session, cluster, &transform, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-        planner->Result.Reused = state->Candidate;
-        session->Tables().BindTableSlots();
-        auto& prepared = *transform.QueryCtx->PreparingQuery;
-        auto& physical = *prepared.MutablePhysicalQuery();
-        if (!physical.ParseFromString(state->Candidate->PhysicalQuery) || !BindPhysicalTables(physical, state->Tables, true)) {
-            return IGraphTransformer::TStatus::Error;
-        }
-        // The compiler describes the tables of this request itself.
-        for (const auto& block : *transform.DataQueryBlocks) {
-            for (auto& op : TableOperationsToProto(block.Operations(), ctx)) {
-                AddQueryTableAccess(std::move(op), cluster, session->Tables(), physical);
-            }
-        }
-        prepared.SetVersion(NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
-        output = BindGenericPlan(*state->Candidate, state->Tables, input->Pos(), ctx);
-        if (output && newRbo) {
-            NJson::TJsonValue plan;
-            if (!NJson::ReadJsonTree(state->Candidate->ExplainJson, &plan)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-            transform.PlanJson = std::move(plan);
-        }
-        return output ? IGraphTransformer::TStatus::Ok : IGraphTransformer::TStatus::Error;
-    });
-    auto finish = CreateSinglePassFunctorTransformer([&transform](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-        // EXPLAIN uses both the final graph and the graph before the old optimizer's peephole pass.
-        output = input->ChildPtr(0);
-        transform.ExplainTransformerInput = input->ChildPtr(1);
-        TKqpPhysicalQuery query(output);
-        auto& physical = *transform.QueryCtx->PreparingQuery->MutablePhysicalQuery();
-        for (size_t t = 0; t < query.Transactions().Size(); ++t) {
-            const auto stages = query.Transactions().Item(t).Stages();
-            for (size_t i = 0; i < stages.Size(); ++i) {
-                physical.MutableTransactions(t)->MutableStages(i)->SetProgramAst(KqpExprToPrettyString(stages.Item(i).Program(), ctx));
-            }
-        }
-        return IGraphTransformer::TStatus::Ok;
-    });
-    auto capture = CreateSinglePassFunctorTransformer([planner, state, &transform, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-        output = input;
-        if (!state->Key || !transform.ExplainTransformerInput || transform.CacheOutput.PreCboGraph || !transform.CacheOutput.NewPeephole.empty()) {
-            return IGraphTransformer::TStatus::Ok;
-        }
-        const auto& compiled = transform.QueryCtx->PreparingQuery->GetPhysicalQuery();
-        if (compiled.ByteSizeLong() > TGenericPlan::MaxBytes) {
-            return IGraphTransformer::TStatus::Ok;
-        }
-        auto graphs = ctx.NewList(input->Pos(), {input, transform.ExplainTransformerInput});
-        auto normalized = NormalizeTables(graphs, state->Tables, ctx);
-        if (!normalized) {
-            return IGraphTransformer::TStatus::Ok;
-        }
-        auto plan = std::make_shared<TGenericPlan>(TGenericPlan{*state->Key,
-            SerializeGraph(*normalized, ctx, TSerializedExprGraphComponents::Positions), state->Sizes, {}, {}});
-        NKqpProto::TKqpPhyQuery physical(compiled);
-        // The table operations and infos describe the tables of the request that reuses the plan.
-        physical.ClearTableOps();
-        physical.ClearTableInfos();
-        for (auto& tx : *physical.MutableTransactions()) {
-            for (auto& stage : *tx.MutableStages()) {
-                stage.ClearProgramAst();
-            }
-        }
-        if (!BindPhysicalTables(physical, state->Tables, false)) {
-            return IGraphTransformer::TStatus::Ok;
-        }
-        plan->PhysicalQuery = physical.SerializeAsString();
-        if (newRbo) {
-            if (!transform.PlanJson) {
-                return IGraphTransformer::TStatus::Ok;
-            }
-            NJsonWriter::TBuf writer;
-            writer.WriteJsonValue(&*transform.PlanJson, false, PREC_NDIGITS, 17);
-            plan->ExplainJson = writer.Str();
-        }
-        if (plan->ByteSize() <= TGenericPlan::MaxBytes) {
-            planner->Result.Captured = std::move(plan);
-        }
-        return IGraphTransformer::TStatus::Ok;
-    });
-    auto reuseOrPrepare = CreateChoiceGraphTransformer([state](const TExprNode::TPtr&, TExprContext&) {
-        return state->Candidate != nullptr;
-    },
-        TTransformStage(CreateCompositeGraphTransformer({
-            TTransformStage(bind.Release(), "BindGenericPlan", TIssuesIds::DEFAULT_ERROR),
-            TTransformStage(annotateBoundPlan, "AnnotateGenericExplainGraphs", TIssuesIds::DEFAULT_ERROR),
-            TTransformStage(finish.Release(), "RestoreGenericExplainGraphs", TIssuesIds::DEFAULT_ERROR)
-        }, false), "ReuseGenericPlan", TIssuesIds::DEFAULT_ERROR),
-        TTransformStage(CreateCompositeGraphTransformer({
-            TTransformStage(prepare, "PreparePhysicalQuery", TIssuesIds::DEFAULT_ERROR),
-            TTransformStage(capture.Release(), "CaptureGenericPlan", TIssuesIds::DEFAULT_ERROR)
-        }, false), "PrepareAndCapture", TIssuesIds::DEFAULT_ERROR));
-    return CreateCompositeGraphTransformer({
-        TTransformStage(new TGenericPlanLookupTransformer(state, std::move(lookup)), "LookupGenericPlan", TIssuesIds::DEFAULT_ERROR),
-        TTransformStage(reuseOrPrepare, "ReuseOrPrepareGenericPlan", TIssuesIds::DEFAULT_ERROR)
-    }, false);
 }
 
 } // namespace NKikimr::NKqp

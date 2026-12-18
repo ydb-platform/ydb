@@ -484,17 +484,14 @@ public:
         YQL_ENSURE(QueryCtx->PrepareOnly);
         YQL_ENSURE(QueryCtx->PreparingQuery);
 
-        // The shared physical plan keeps its original member names and column order.
-        // Qualify public result columns only after the plan has been captured or restored.
+        prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
+        prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
+        // The generic plan keeps the result columns of the logical tables.
+        if (const auto& planner = QueryCtx->GenericPlanner) {
+            planner->Capture(*QueryCtx->PreparingQuery, *TransformCtx->Tables, prepareResult.AllowCache, prepareResult.CommandTagName);
+        }
         if (const auto* bindings = TransformCtx->Tables->GetBindings()) {
-            auto& query = *QueryCtx->PreparingQuery->MutablePhysicalQuery();
-            for (auto& result : *query.MutableResultBindings()) {
-                for (auto& column : *result.MutableResultSetMeta()->Mutablecolumns()) {
-                    if (auto name = bindings->ResolveColumn(column.name())) {
-                        column.Setname(std::move(*name));
-                    }
-                }
-            }
+            ResolveResultColumns(*QueryCtx->PreparingQuery->MutablePhysicalQuery(), *bindings);
         }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 
@@ -511,8 +508,6 @@ public:
         }
 
         prepareResult.NeedToSplit = false;
-        prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
-        prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
     }
 
 private:
@@ -1346,9 +1341,8 @@ private:
 class TKqpHost : public IKqpHost {
 public:
     TGenericPlanResult TakeGenericPlanResult() override {
-        const auto& planner = SessionCtx->Query().GenericPlanner;
-        auto result = planner ? planner->TakeResult() : TGenericPlanResult{};
-        result.TableBindings = SessionCtx->Tables().GetBindings() != nullptr;
+        auto result = GenericPlanner ? GenericPlanner->TakeResult() : TGenericPlanResult{};
+        result.TableBindings = (GenericPlanner && GenericPlanner->DeclaresBindings()) || SessionCtx->Tables().GetBindings();
         return result;
     }
 
@@ -1491,10 +1485,19 @@ public:
     }
 
     IAsyncQueryResultPtr PrepareGenericQuery(const TKqpQueryRef& query, const TPrepareSettings& settings, NYql::TExprNode::TPtr expr = nullptr) override {
-        return CheckedProcessQuery(*ExprCtx,
-            [this, &query, settings, expr] (TExprContext& ctx) mutable {
-                return PrepareQueryInternal(query, expr, EKikimrQueryType::Query, settings, ctx);
-            });
+        // The query text and parameter types belong to the compile actor and outlive a deferred preparation.
+        auto prepare = [this, query, settings, expr] {
+            return CheckedProcessQuery(*ExprCtx,
+                [this, &query, &settings, &expr] (TExprContext& ctx) mutable {
+                    return PrepareQueryInternal(query, expr, EKikimrQueryType::Query, settings, ctx);
+                });
+        };
+        GenericPlanner.reset();
+        if (!settings.GenericPlan || expr) {
+            return prepare();
+        }
+        GenericPlanner = std::make_shared<TGenericPlanner>(settings.GenericPlan);
+        return TGenericPlanner::ReuseOrPrepare(GenericPlanner, Gateway, Cluster, query.Text, settings.CompileTrace, std::move(prepare));
     }
 
     IAsyncQueryResultPtr PrepareGenericScript(const TKqpQueryRef& query, const TPrepareSettings& settings, NYql::TExprNode::TPtr expr = nullptr) override {
@@ -1652,7 +1655,7 @@ private:
                         NativeFrontendActive = false;
                         auto result = CompileYqlQuery(TKqpQueryRef(text, parameters), true, context, version, builder);
                         if (auto& planner = SessionCtx->Query().GenericPlanner) {
-                            planner->SetProgram(text, result.QueryExpr);
+                            planner->SetProgram(result.QueryExpr);
                         }
                         TransformCtx->FrontendKeepInCache = result.KeepInCache;
                         TransformCtx->FrontendCommandTag = result.CommandTagName;
@@ -1999,8 +2002,8 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
-            if (queryType == EKikimrQueryType::Query && settings.GenericPlan) {
-                SessionCtx->Query().GenericPlanner = std::make_shared<TGenericPlanner>(settings.GenericPlan);
+            if (queryType == EKikimrQueryType::Query) {
+                SessionCtx->Query().GenericPlanner = GenericPlanner;
             }
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
@@ -2011,7 +2014,7 @@ private:
                     return nullptr;
                 }
                 if (auto& planner = SessionCtx->Query().GenericPlanner) {
-                    planner->SetProgram(query.Text, compileResult.QueryExpr);
+                    planner->SetProgram(compileResult.QueryExpr);
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
@@ -3155,6 +3158,7 @@ private:
     NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
     bool UsePessimisticLocks = false;
     TOptimizerInput OptimizerInput;
+    std::shared_ptr<TGenericPlanner> GenericPlanner;
 };
 
 } // anonymous namespace

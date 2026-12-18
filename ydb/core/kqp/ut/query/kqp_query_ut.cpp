@@ -469,10 +469,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT(reference.Fits({200, 100}));
         UNIT_ASSERT(!reference.Fits({49, 200}));
         UNIT_ASSERT(!reference.Fits({100, 401}));
-        const TGenericPlanTableStats withStatistics{100, 200, 8, {20.0, 60.0}};
-        UNIT_ASSERT(withStatistics.Fits({100, 200, 4, {10.0, 120.0}}));
-        UNIT_ASSERT(!withStatistics.Fits({100, 200, 3, {10.0, 120.0}}));
-        UNIT_ASSERT(!withStatistics.Fits({100, 200, 8, {9.0, 60.0}}));
+        // A plan built without statistics fits any sizes.
+        UNIT_ASSERT(TGenericPlanTableStats::Compatible({{1, 1}}, {}));
+        UNIT_ASSERT(TGenericPlanTableStats::Compatible({{100, 200}}, {reference}));
+        UNIT_ASSERT(!TGenericPlanTableStats::Compatible({{49, 200}}, {reference}));
         const TGenericPlanTableStats empty{0, 0};
         UNIT_ASSERT(empty.Fits({0, 0}));
         UNIT_ASSERT(!empty.Fits({1, 0}));

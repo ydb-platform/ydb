@@ -9,8 +9,13 @@ namespace NKikimr::NKqp {
 
     NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true);
 
-    // The query text after its first statement if that statement is `PRAGMA ydb.TableBindings`.
-    // Requests that differ only in their table bindings share this text.
-    TMaybe<TStringBuf> TableBindingsQueryBody(TStringBuf sql);
+    struct TTableBindingsPragma {
+        TString Value;
+        // The query text after the pragma. Requests that differ only in their table bindings share it.
+        TStringBuf Rest;
+    };
+
+    // The leading `PRAGMA ydb.TableBindings = '<value>';` statement of the query, if there is one.
+    TMaybe<TTableBindingsPragma> SplitTableBindings(TStringBuf sql);
 
 } // namespace NKikimr::NKqp

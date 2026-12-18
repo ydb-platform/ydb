@@ -45,7 +45,6 @@ PEERDIR(
     ydb/library/yql/providers/s3/expr_nodes
     ydb/library/yql/providers/s3/statistics
     ydb/library/yql/utils/plan
-    yql/essentials/ast/serialize
     yql/essentials/providers/common/mkql
 )
 

@@ -3,11 +3,11 @@
 #include <library/cpp/threading/future/fwd.h>
 
 #include <util/digest/multi.h>
+#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
 #include <algorithm>
-#include <cmath>
 #include <functional>
 #include <memory>
 
@@ -47,33 +47,27 @@ private:
 struct TGenericPlanTableStats {
     ui64 Rows;
     ui64 Bytes;
-    ui64 Shards = 0;
-    TVector<double> ColumnEstimates = {};
 
-    static bool Compatible(const TVector<TGenericPlanTableStats>& a, const TVector<TGenericPlanTableStats>& b) {
-        return std::ranges::equal(a, b, &TGenericPlanTableStats::Fits);
+    // An empty `stored` list means the statistics did not shape the plan (CBO levels 0-2).
+    static bool Compatible(const TVector<TGenericPlanTableStats>& current, const TVector<TGenericPlanTableStats>& stored) {
+        return stored.empty() || std::ranges::equal(current, stored, &TGenericPlanTableStats::Fits);
     }
 
-    // Called after schema and statistic kinds match. CBO levels 0-2 skip this check.
-    // At higher levels, row count, byte size, shard count and each corresponding column
-    // estimate must be within a factor of two, inclusive. Zero matches only zero.
-    // Column estimates must be finite and non-negative.
+    // Row count and byte size must be within a factor of two, inclusive. Zero matches only zero.
     bool Fits(const TGenericPlanTableStats& other) const {
         const auto withinFactorTwo = [](ui64 a, ui64 b) {
             return a < b ? b - a <= a : a - b <= b;
         };
-        if (!withinFactorTwo(Rows, other.Rows) || !withinFactorTwo(Bytes, other.Bytes)
-            || !withinFactorTwo(Shards, other.Shards) || ColumnEstimates.size() != other.ColumnEstimates.size()) {
-            return false;
-        }
-        for (size_t i = 0; i < ColumnEstimates.size(); ++i) {
-            const double a = ColumnEstimates[i], b = other.ColumnEstimates[i];
-            if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0 || (a < b ? b - a > a : a - b > b)) {
-                return false;
-            }
-        }
-        return true;
+        return withinFactorTwo(Rows, other.Rows) && withinFactorTwo(Bytes, other.Bytes);
     }
+};
+
+// A table the plan reads or writes under its own path. A hit checks that it is still the same table.
+struct TGenericPlanFixedTable {
+    TString Path;
+    ui64 OwnerId = 0;
+    ui64 TableId = 0;
+    ui64 SchemaVersion = 0;
 };
 
 // A reusable query plan for compatible temporary tables from a pool.
@@ -81,24 +75,23 @@ struct TGenericPlanTableStats {
 // table via PRAGMA ydb.TableBindings, e.g. /Root/_temp/_pool_17 on one execution and
 // /Root/_temp/_pool_93 on the next.
 //
-// The cached graph uses TableSlot nodes for bound tables. The physical query stores their logical
-// paths. On a cache hit, KQP binds a private copy of the plan to the current tables using their
-// physical paths, IDs and schema versions. Fixed tables keep their original identities.
+// The plan is a prepared query whose bound tables are named by their logical slots. A hit binds a
+// copy to the tables of the request: their physical paths, IDs and schema versions.
 struct TGenericPlan {
-    // Identity of the entry: the optimizer choice, the query text after the bindings pragma and the
-    // signatures of the bound and the fixed tables.
+    // The query text after the bindings pragma and the schema of the bound tables.
     TGenericPlanKey Key;
-    TString Graph;
     TVector<TGenericPlanTableStats> Sizes;
-    TString PhysicalQuery; // Serialized TKqpPhyQuery with logical table references.
-    TString ExplainJson; // NewRBO emits its explain plan together with the physical graph.
+    TString PreparedQuery; // serialized NKikimrKqp::TPreparedQuery with logical table references
+    TVector<TGenericPlanFixedTable> FixedTables;
+    bool AllowCache = false;
+    TMaybe<TString> CommandTagName;
 
     static constexpr size_t MaxBytes = 256 * 1024;
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + Graph.size() + PhysicalQuery.size() + ExplainJson.size() + Sizes.size() * sizeof(TGenericPlanTableStats);
-        for (const auto& size : Sizes) {
-            bytes += size.ColumnEstimates.size() * sizeof(double);
+        size_t bytes = Key.ByteSize() + PreparedQuery.size() + Sizes.size() * sizeof(TGenericPlanTableStats);
+        for (const auto& table : FixedTables) {
+            bytes += sizeof(table) + table.Path.size();
         }
         return bytes;
     }

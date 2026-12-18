@@ -174,7 +174,8 @@ struct TKqpCompileRequest {
     }
 
     bool CanUseGenericPlan() const {
-        if (!Attempt.MayBindTables || CollectDiagnostics || SplitExpr) {
+        // A plan found by text cannot tell a session temporary table from the table it shadows.
+        if (!Attempt.MayBindTables || CollectDiagnostics || SplitExpr || HasTempTables()) {
             return false;
         }
         const auto& settings = Query.Settings();

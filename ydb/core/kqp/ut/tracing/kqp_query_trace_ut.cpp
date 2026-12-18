@@ -995,8 +995,10 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             auto rows = result.GetResultSetParser(0);
             UNIT_ASSERT(rows.TryNextRow());
             UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), table);
+            // A reused plan is bound without the optimizer and the explain builder.
             const auto trace = kikimr.RunCall([&] {
-                return WaitForExternalTrace(runtime, traceparent, {"Compile query", "Build explain plan"});
+                return reuse ? WaitForExternalTrace(runtime, traceparent, {"Compile query"})
+                             : WaitForExternalTrace(runtime, traceparent, {"Compile query", "Build explain plan"});
             });
             const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.fdw_temp_table_plan_hit");
             UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());

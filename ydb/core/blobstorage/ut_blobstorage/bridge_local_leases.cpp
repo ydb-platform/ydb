@@ -1,6 +1,7 @@
 #include "bridge_config_yaml.h"
 
 #include <ydb/core/base/tabletid.h>
+#include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/library/testlib/helpers.h>
 
@@ -145,6 +146,89 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         UNIT_ASSERT(!GetEpoch(QueryStorageConfig(env), 1));
         UNIT_ASSERT(!local());
         UNIT_ASSERT_VALUES_EQUAL(GetGroupInfo(env, group).GetGroupGeneration(), info.GetGroupGeneration());
+    }
+
+    Y_UNIT_TEST_TWIN(EnableWithOfflineStaticNode, partitioned) {
+        TEnvironmentSetup env(MakeExpandableSettings());
+        const ui32 group = CreatePoolAndGetGroup(env);
+        const auto parts = GetPileGroups(env, group);
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 2);
+        const ui32 node = NodeOfPile(1);
+        if (partitioned) {
+            const auto edge = env.Runtime->AllocateEdgeActor(node, __FILE__, __LINE__);
+            env.Runtime->WrapInActorContext(edge, [&] {
+                for (ui32 peer = 1; peer <= env.ConfiguredNodeCount; ++peer) {
+                    if (peer != node) {
+                        TActivationContext::Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0,
+                            TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
+                    }
+                }
+            });
+        } else {
+            env.StopNode(node);
+        }
+        env.Sim(TDuration::Seconds(10));
+
+        // Enabling local leases together with another feature must still satisfy that feature's requirements.
+        auto response = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["bridge_config"]["enable_non_uniform_storage"] = true;
+            config["bridge_config"]["enable_local_lease_confirmation"] = true;
+        });
+        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TInvokeResult::ERROR, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "Some static nodes did not report their BridgeConfig");
+
+        response = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["bridge_config"]["enable_local_lease_confirmation"] = true;
+        });
+        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TInvokeResult::OK, response.DebugString());
+        UNIT_ASSERT(GetEpoch(QueryStorageConfig(env), 1));
+
+        if (partitioned) {
+            for (ui32 peer = 1; peer <= env.ConfiguredNodeCount; ++peer) {
+                if (peer != node) {
+                    env.Runtime->ReconnectNodes(node, peer);
+                }
+            }
+        } else {
+            env.StartNode(node);
+        }
+        TFilterChain chain(env);
+        TBlockReads reads(chain, TabletId);
+        WaitUntil(env, [&] {
+            reads.Clear();
+            const auto block = ReadBlock(env, group, node, NBridge::MaxLocalLease);
+            return block->Status == NKikimrProto::OK && reads.Tablet == TSet<ui32>{parts[1]} &&
+                reads.GroupFence == TSet<ui32>{parts[1]};
+        }, "local confirmation on the returning node", TDuration::Seconds(1), 60);
+    }
+
+    Y_UNIT_TEST_TWIN(EnableRequiresEveryConnectedNode, missingReport) {
+        TEnvironmentSetup env(MakeSettings(false));
+        env.Sim(TDuration::Seconds(30));
+        bool intercepted = false;
+        TFilterChain chain(env);
+        chain.Add([&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (!intercepted && ev->InterconnectSession && ev->GetTypeRewrite() == NStorage::TEvNodeConfigGather::EventType) {
+                auto& record = ev->Get<NStorage::TEvNodeConfigGather>()->Record;
+                if (record.HasCollectBridgeCapability()) {
+                    intercepted = true;
+                    if (missingReport) {
+                        return false;
+                    }
+                    record.MutableCollectBridgeCapability()->MutableFeatureLevels(0)->SetLevel(
+                        NStorage::BridgeFeatureLevelBackupPile);
+                }
+            }
+            return true;
+        });
+        const auto response = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["bridge_config"]["enable_local_lease_confirmation"] = true;
+        });
+        UNIT_ASSERT(intercepted);
+        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TInvokeResult::ERROR, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), missingReport
+            ? "Some static nodes did not report their BridgeConfig" : "version not supporting the bridge features");
+        UNIT_ASSERT(!GetEpoch(QueryStorageConfig(env), 1));
     }
 
     // changing the primary pile keeps every grant; the pile taken down stops getting its lease extended, and the cluster
@@ -358,12 +442,18 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         const auto takedown = SendDistconf(env, [&](auto& record) {
             *record.MutableSwitchBridgeClusterState()->MutableNewClusterState() = state;
         }, nodeId);
+        // RestartNode can dispatch the reply before the edge actor starts waiting.
+        auto& takedownReply = chain.AddHold([takedown](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType
+                && ev.GetRecipientRewrite() == takedown;
+        });
         WaitUntil(env, [&] { return held; }, "takedown held at the gate", TDuration::MilliSeconds(10), 1000);
         env.Sim(TDuration::MilliSeconds(100));
         inflate = false;
         UNIT_ASSERT(!found && !applied);
 
         env.RestartNode(root);
+        takedownReply.Release();
         env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(takedown); // whatever the outcome
         WaitUntil(env, [&] { return applied.has_value(); }, "recovered takedown applied", TDuration::MilliSeconds(100), 600);
         UNIT_ASSERT(found);

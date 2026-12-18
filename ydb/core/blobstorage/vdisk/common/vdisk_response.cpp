@@ -57,6 +57,7 @@ void SendVDiskResponse(const TActorContext &ctx, const TActorId &recipient, IEve
         HANDLE_EVENT(TEvVPatchFoundParts)
         HANDLE_EVENT(TEvVPatchXorDiffResult)
         HANDLE_EVENT(TEvVPatchResult)
+        HANDLE_EVENT(TEvVMovedPatchResult)
 
 #undef HANDLE_EVENT
 

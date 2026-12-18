@@ -19,8 +19,8 @@ const TString DstTopic = "/Root/dst/topic";
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
-            const TString& sourceToken = "root@builtin")
-        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]", sourceToken)
+            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0)
+        : TSchemaSyncEnv(true, flags, sourceSetup, "/Root/src", {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds)
     {
     }
 
@@ -59,6 +59,26 @@ public:
         AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(count, count));
     }
 
+    void MergeSourcePartitions() {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const auto schemeShard = Source.GetSchemeshardId(SrcTopic);
+        const auto txId = ++NextTxId;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
+        tx.SetWorkingDir("/Root/src");
+        tx.SetInternal(true);
+        auto& topic = *tx.MutableAlterPersQueueGroup();
+        topic.SetName("topic");
+        auto& merge = *topic.AddMerge();
+        merge.SetPartition(0);
+        merge.SetAdjacentPartition(1);
+        const auto result = Source.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShard, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.GetReason());
+        Source.Send<TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShard, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+    }
+
     TString ReplicationIssue() {
         const auto desc = Describe();
         if (!desc.GetState().HasError()) {
@@ -69,6 +89,32 @@ public:
             issues << issue.message() << ";";
         }
         return issues;
+    }
+
+    bool HasTopicIssue(TStringBuf reason) {
+        const auto desc = Describe();
+        UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetSrcPath() == SrcTopic) {
+                for (const auto& issue : target.GetIssues()) {
+                    if (TStringBuf(issue.message()).Contains(reason)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    TString StoredTopicIssue() {
+        const auto rid = GetReplicationId();
+        const auto rows = LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Issue) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+        const auto& issue = rows.GetList(0).GetStruct(0);
+        return issue.HasOptional() ? issue.GetOptional().GetText() : TString();
     }
 
     TVector<TString> Consumers(const TString& path) {
@@ -374,19 +420,39 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.CheckOneTopicTarget();
     }
 
-    Y_UNIT_TEST(SplitFailsReplicationAndKeepsDestination) {
-        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
+    static NTestHelpers::TFeatureFlags WithoutSplitReplay() {
+        auto flags = TSchemaSyncEnv::TopicFlags();
+        flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        return flags;
+    }
+
+    Y_UNIT_TEST(SplitReportsTopicIssueAndKeepsFollowingTables) {
+        TTopicSyncEnv env({
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));",
+            "CREATE TOPIC `/Root/src/topic`;",
+        }, WithoutSplitReplay());
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t") == R"([[[1u];["old"]]])"; }, "initial table");
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitMirrored({"a"});
         const auto dstId = env.Destination.GetPathId(DstTopic);
 
         env.SplitSourcePartition(SrcTopic, 0);
-        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
+        env.WaitFor([&] { return env.HasTopicIssue("split replay is disabled"); }, "split issue");
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/late` (key, value) VALUES (2u, "late"u);)");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "new"u);)");
 
-        Sleep(TDuration::Seconds(3));
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/late") == R"([[[2u];["late"]]])"; }, "late table");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t") == R"([[[1u];["new"]]])"; }, "table update");
         const auto desc = env.Describe();
-        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 3, desc.ShortDebugString());
+        UNIT_ASSERT(env.HasTopicIssue("split replay is disabled"));
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetSrcPath() != SrcTopic) {
+                UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 0, desc.ShortDebugString());
+            }
+        }
         UNIT_ASSERT(env.DstExists(DstTopic));
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1), (TVector<TString>{"a"}));
@@ -394,7 +460,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
 
     // A split during the mirror create waits for the create: failing it earlier would orphan the mirror.
     Y_UNIT_TEST(SplitDuringCreateWaitsForTheMirror) {
-        TTopicSyncEnv env;
+        TTopicSyncEnv env({}, WithoutSplitReplay());
         env.WaitInitialRound();
         env.HoldAllocateTxId(true);
         Y_DEFER { env.HoldAllocateTxId(false); };
@@ -402,17 +468,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.CreateTopic(env.Source, SrcTopic);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && *env.AllocateHeldCount > 0; }, "create held");
         env.SplitSourcePartition(SrcTopic, 0);
-        const auto split = TInstant::Now();
-        // A walk that read the topic before the split may finish after it: wait for the next one too.
-        // An error stops the walks, so it also ends the wait.
-        env.WaitFor([&] { return env.WalkedAfter(split) || !env.ReplicationIssue().empty(); }, "post-split walk");
-        const auto walked = TInstant::Now();
-        env.WaitFor([&] { return env.WalkedAfter(walked) || !env.ReplicationIssue().empty(); }, "walk started after the split");
+        env.WaitFor([&] { return env.HasTopicIssue("split replay is disabled"); }, "split issue during the create");
         UNIT_ASSERT_C(!env.ReplicationIssue().Contains("Source topic cannot be followed"), env.ReplicationIssue());
 
         env.HoldAllocateTxId(false);
-        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
-        UNIT_ASSERT(env.DstExists(DstTopic));
+        env.WaitFor([&] { return !env.MirrorConsumer(DstTopic).empty(); }, "mirror attached after the split");
 
         auto& runtime = env.Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -429,6 +489,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         auto flags = TSchemaSyncEnv::TopicFlags();
         flags.FeatureFlags.SetEnableTopicSchemaReplication(true);
         return flags;
+    }
+
+    Y_UNIT_TEST(MergeReportsTopicIssueWithSplitReplayEnabled) {
+        TTopicSyncEnv env({}, TopicSchemaReplicationFlags());
+        env.CreateTopic(env.Source, SrcTopic, 3);
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterPartitioningSettings()
+                .MaxActivePartitions(4)
+                .BeginAlterAutoPartitioningSettings()
+                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                .EndAlterAutoPartitioningSettings()
+            .EndAlterTopicPartitioningSettings());
+        for (ui32 partition = 0; partition < 3; ++partition) {
+            env.WriteTopic(env.Source, SrcTopic, {"before"}, partition);
+            env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, partition) == 1u; }, "mirrored partition");
+        }
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+
+        env.MergeSourcePartitions();
+        env.WriteTopic(env.Source, SrcTopic, {"p12_m1", "p12_m2"}, 3);
+        env.WaitFor([&] { return env.EndOffset(env.Source, SrcTopic, 3) == 2u; }, "merged partition");
+
+        env.WaitFor([&] { return env.HasTopicIssue("partition merges"); }, "merge issue");
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"before"}));
     }
 
     Y_UNIT_TEST(TopicSchemaReplicationOwnsPartitionIncrease) {
@@ -458,16 +543,15 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         const auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
-        UNIT_ASSERT(!env.ReplicationIssue().Contains("Source topic cannot be followed"));
         env.CheckOneTopicTarget();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetTargets(0).IssuesSize(), 0, desc.ShortDebugString());
 
         // PQ replays the split: a message written to a child reaches the destination.
         env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
         env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "child partition mirrored");
     }
 
-    // Without split replay in PQ the children are never mirrored: the split still fails the replication.
-    Y_UNIT_TEST(TopicSchemaReplicationWithoutSplitReplayFailsOnSplit) {
+    Y_UNIT_TEST(TopicSchemaReplicationWithoutSplitReplayReportsTopicIssue) {
         auto flags = TopicSchemaReplicationFlags();
         flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
         TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, flags);
@@ -475,7 +559,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitMirrored({"a"});
 
         env.SplitSourcePartition(SrcTopic, 0);
-        env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
+        env.WaitFor([&] { return env.HasTopicIssue("split replay is disabled"); }, "split issue");
+        env.RebootController();
+        UNIT_ASSERT(env.HasTopicIssue("split replay is disabled"));
+        UNIT_ASSERT_STRING_CONTAINS(env.StoredTopicIssue(), "split replay is disabled");
     }
 
     Y_UNIT_TEST(RestartDuringPartitionAlterConverges) {
@@ -499,6 +586,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 1), (TVector<TString>{"p1"}));
         env.WriteTopic(env.Source, SrcTopic, {"b"});
         env.WaitMirrored({"a", "b"});
+        env.CheckOneTopicTarget();
+    }
+
+    // A partition increase seen while the destination is busy is followed once it is ready, not after the walk throttle.
+    Y_UNIT_TEST(PendingPartitionIncreaseIsNotThrottled) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, TSchemaSyncEnv::TopicFlags(), "root@builtin", 3600);
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        // Restarts force the walks that the throttle would hold back.
+        env.HoldAllocateTxId(true);
+        env.SetPartitions(SrcTopic, 2);
+        env.RebootController();
+        env.WaitFor([&] { return env.AllocateHeldCount->load() >= 1; }, "partition alter started");
+        env.SetPartitions(SrcTopic, 3);
+        const auto held = env.AllocateHeldCount->load();
+        env.RebootController();
+        env.WaitFor([&] { return env.AllocateHeldCount->load() > held; }, "partition alter restarted");
+        env.WaitRound();
+        env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionCount(env.Destination, DstTopic), 1);
+
+        env.HoldAllocateTxId(false);
+        env.WaitFor([&] { return env.PartitionCount(env.Destination, DstTopic) == 3; }, "destination partitions",
+            TDuration::Seconds(30));
         env.CheckOneTopicTarget();
     }
 
@@ -578,8 +690,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         }
     }
 
-    // A topic split before it is first scanned is left out with topic replication on, also after a reboot.
-    Y_UNIT_TEST(SplitTopicBeforeFirstScanNotReplicated) {
+    Y_UNIT_TEST(SplitTopicBeforeFirstScan) {
         TTopicSyncEnv env;
         env.WaitInitialRound();
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
@@ -587,22 +698,31 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
         env.CreateTopic(env.Source, SrcTopic);
         env.SplitSourcePartition(SrcTopic, 0);
+        env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
             << "` SET (STATE = 'STANDBY');");
 
-        const auto isListed = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
-            return AnyOf(desc.GetSchemaSync().GetNotReplicated(), [](const auto& path) { return path.EndsWith("/topic"); });
+        env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 1) == 1u; }, "child partition mirrored");
+        const auto check = [&] {
+            env.CheckOneTopicTarget();
+            const auto description = env.DescribeTopic(env.Destination, DstTopic);
+            UNIT_ASSERT(description);
+            const auto& partitions = description->GetPartitions();
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 3);
+            for (const auto& partition : partitions) {
+                const auto parents = partition.GetParentPartitionIds();
+                if (partition.GetPartitionId() == 0) {
+                    UNIT_ASSERT(parents.empty());
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(parents.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(parents.front(), 0);
+                }
+            }
         };
-        const auto check = [&](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
-            UNIT_ASSERT_C(isListed(desc), desc.ShortDebugString());
-            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
-            UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-            UNIT_ASSERT(!env.DstExists(DstTopic));
-        };
-        env.WaitFor([&] { return isListed(env.Describe()); }, "split topic listed as not replicated");
-        check(env.WaitRound());
+        check();
         env.RebootController();
-        check(env.WaitRound());
+        env.WaitRound();
+        check();
     }
 }
 

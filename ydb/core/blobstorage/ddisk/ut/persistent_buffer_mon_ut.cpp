@@ -168,6 +168,9 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         reply->PendingEvents = reply->DiskOperationsInflight = 0;
         test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
+        const auto serviceId = ToString(test.PB);
+        UNIT_ASSERT_STRING_CONTAINS(response, "<div class=\"pb-mon-buffer\" data-pb=\"" + serviceId + "\">");
+        UNIT_ASSERT_STRING_CONTAINS(response, "<div class=\"pb-mon-tablets\" data-pb=\"" + serviceId + "\">");
         UNIT_ASSERT_STRING_CONTAINS(response, "aria-expanded=\"false\">Show tablets");
         UNIT_ASSERT_STRING_CONTAINS(response, "pb-mon-tablets-content\" hidden");
         UNIT_ASSERT(!response.Contains("id=\"pb-mon-showTablets\""));
@@ -230,11 +233,84 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_VALUES_EQUAL(json["tablets"][0]["barrier"].GetString(), "2");
     }
 
+    Y_UNIT_TEST(TabletsApiReportsAdjustedPage) {
+        TMonTest test;
+        test.Request("action=tablets&" + test.PBParam() + "&page=2");
+        test.ListBuffers();
+        auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsLimit, 20);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsOffset, 40);
+
+        // The list shrank before DDisk answered, so it returned the last available page.
+        auto reply = std::make_unique<NDDisk::TEvPersistentBufferInfo>();
+        reply->TabletsTotal = 21;
+        reply->TabletsOffset = 20;
+        reply->PerTabletStorageLimit = 4096;
+        reply->TabletInfos.emplace_back(42, 1, 3, 4, TInstant::Now(), TInstant::Now(), 2, 1024, 0, 0);
+        test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+
+        const auto response = test.Response();
+        UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(response.find("\r\n\r\n") + 4), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["pageSize"].GetUInteger(), 20);
+        UNIT_ASSERT_VALUES_EQUAL(json["page"].GetUInteger(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(json["pages"].GetUInteger(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(json["total"].GetString(), "21");
+        UNIT_ASSERT_VALUES_EQUAL(json["tablets"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(json["tablets"][0]["tabletId"].GetString(), "42");
+    }
+
+    Y_UNIT_TEST(TabletsApiIdentifiesDirectBlockGroups) {
+        const auto checkPage = [](ui32 pageSize, ui32 page, ui32 expectedRows) {
+            TMonTest test;
+            test.Request("action=tablets&" + test.PBParam() + "&pageSize=" + ToString(pageSize) + "&page=" + ToString(page));
+            test.ListBuffers();
+            auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsLimit, pageSize);
+            UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsOffset, page * pageSize);
+
+            auto reply = std::make_unique<NDDisk::TEvPersistentBufferInfo>();
+            reply->TabletsTotal = 2;
+            reply->TabletsOffset = request->Get()->TabletsOffset;
+            reply->PerTabletStorageLimit = 4096;
+            reply->EraseBarriers[{41, 0}] = 5;
+            reply->EraseBarriers[{41, 2}] = 0;
+            for (ui32 i = 0; i < expectedRows; ++i) {
+                const auto group = static_cast<ui8>(2 * (reply->TabletsOffset + i));
+                reply->TabletInfos.emplace_back(41, 1, 10, 10, TInstant::Now(), TInstant::Now(), 1, 1024, 0, group);
+            }
+            test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+
+            const auto response = test.Response();
+            UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(response.find("\r\n\r\n") + 4), &json));
+            UNIT_ASSERT_VALUES_EQUAL(json["page"].GetUInteger(), page);
+            UNIT_ASSERT_VALUES_EQUAL(json["pages"].GetUInteger(), 2 / pageSize);
+            UNIT_ASSERT_VALUES_EQUAL(json["tablets"].GetArray().size(), expectedRows);
+            for (ui32 i = 0; i < expectedRows; ++i) {
+                const auto& row = json["tablets"][i];
+                const bool second = page * pageSize + i == 1;
+                UNIT_ASSERT_VALUES_EQUAL(row["tabletId"].GetString(), "41");
+                UNIT_ASSERT_VALUES_EQUAL(row["generation"].GetString(), "1");
+                UNIT_ASSERT_VALUES_EQUAL(row["directBlockGroupIndex"].GetString(), second ? "2" : "0");
+                UNIT_ASSERT_VALUES_EQUAL(row["barrier"].GetString(), second ? "0" : "5");
+            }
+        };
+
+        checkPage(2, 0, 2);
+        checkPage(1, 0, 1);
+        checkPage(1, 1, 1);
+    }
+
     Y_UNIT_TEST(TabletsApiCustomPageSizeAndFilter) {
         TMonTest test;
         test.Request("action=tablets&" + test.PBParam() + "&page=2&pageSize=7&tabletId=" + ToString(Max<ui64>()));
         test.ListBuffers();
         auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
+        UNIT_ASSERT_VALUES_EQUAL(request->Recipient, test.PB);
+        UNIT_ASSERT(request->Get()->DescribeTablets);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsLimit, 7);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletsOffset, 14);
         UNIT_ASSERT(request->Get()->TabletIdFilter);
@@ -284,14 +360,38 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
 
     Y_UNIT_TEST(TabletsApiTimeout) {
         TMonTest test;
+        test.Runtime.EnableScheduleForActor(test.Mon);
+        TVector<TString> responses;
+        TInstant responseAt;
+        auto observer = test.Runtime.AddObserver<NActors::NMon::TEvHttpInfoRes>(
+            [&](NActors::NMon::TEvHttpInfoRes::TPtr& event) {
+                if (event->Recipient == test.Edge) {
+                    TStringStream out;
+                    event->Get()->Output(out);
+                    responses.push_back(out.Str());
+                    responseAt = test.Runtime.GetCurrentTime();
+                    event.Reset();
+                }
+            });
+
         test.Request("action=tablets&" + test.PBParam());
         test.ListBuffers();
         auto request = test.Runtime.GrabEdgeEventRethrow<NDDisk::TEvGetPersistentBufferInfo>(test.PBEdge);
-        test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.Edge, new NActors::TEvents::TEvWakeup(1)));
-        UNIT_ASSERT_STRING_CONTAINS(test.Response(), "504 Gateway Timeout");
-        // Ignore a late buffer reply without recreating an inflight request.
+        const auto deadline = test.Runtime.GetCurrentTime() + TDuration::Seconds(5);
+
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(4999));
+        UNIT_ASSERT(responses.empty());
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(responseAt, deadline);
+        UNIT_ASSERT_STRING_CONTAINS(responses.front(), "504 Gateway Timeout");
+
         test.Runtime.Send(new NActors::IEventHandle(test.Mon, test.PBEdge,
             new NDDisk::TEvPersistentBufferInfo(), 0, request->Cookie));
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
+
+        observer.Remove();
         test.Request("action=tablets");
         UNIT_ASSERT_STRING_CONTAINS(test.Response(), "400 Bad Request");
     }

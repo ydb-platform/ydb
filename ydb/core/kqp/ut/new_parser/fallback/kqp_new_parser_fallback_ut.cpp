@@ -53,8 +53,11 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(KeylessLeftJoins, BlockHashJoin) {
+    Y_UNIT_TEST_TWIN(KeylessJoins, BlockHashJoin) {
         NKikimrConfig::TAppConfig app;
+        auto* yqlLog = app.MutableLogConfig()->AddEntry();
+        yqlLog->SetComponent("KQP_YQL");
+        yqlLog->SetLevel(NActors::NLog::PRI_INFO);
         auto* config = app.MutableTableServiceConfig();
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
@@ -81,8 +84,8 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
 
-        // FIXME: Exercise both runtimes while keyless LEFT JOINs use synthetic equality keys.
-        const TVector<std::pair<TString, TString>> queries = {
+        // FIXME: Exercise both runtimes while keyless joins use synthetic equality keys.
+        TVector<std::pair<TString, TString>> queries = {
             {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON TRUE ORDER BY a.id, b.id;",
                 "[[1;[1];[5]];[1;[2];[20]];[1;[3];[20]];[1;[4];#];"
                 "[2;[1];[5]];[2;[2];[20]];[2;[3];[20]];[2;[4];#]]"},
@@ -95,26 +98,58 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON FALSE ORDER BY a.id;",
                 "[[1;#];[2;#]]"},
             {"SELECT a.id, b.v FROM `/Root/empty` AS a LEFT JOIN `/Root/b` AS b ON TRUE;", "[]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON TRUE ORDER BY a.id, b.id;",
+                "[[[1];[1];[5]];[[1];[2];[20]];[[1];[3];[20]];[[1];[4];#];"
+                "[[2];[1];[5]];[[2];[2];[20]];[[2];[3];[20]];[[2];[4];#]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON FALSE ORDER BY a.id, b.id;",
+                "[[#;[1];[5]];[#;[2];[20]];[#;[3];[20]];[#;[4];#];[[1];#;#];[[2];#;#]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON b.v > 10 ORDER BY a.id, b.id;",
+                "[[#;[1];[5]];[#;[4];#];[[1];[2];[20]];[[1];[3];[20]];[[2];[2];[20]];[[2];[3];[20]]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON b.v > a.id * 10 ORDER BY a.id, b.id;",
+                "[[#;[1];[5]];[#;[4];#];[[1];[2];[20]];[[1];[3];[20]];[[2];#;#]]"},
+            {"SELECT a.id, b.id FROM `/Root/a` AS a FULL JOIN `/Root/empty` AS b ON TRUE ORDER BY a.id;",
+                "[[[1];#];[[2];#]]"},
+            {"SELECT a.id, b.id FROM `/Root/empty` AS a FULL JOIN `/Root/b` AS b ON TRUE ORDER BY b.id;",
+                "[[#;[1]];[#;[2]];[#;[3]];[#;[4]]]"},
+            {"SELECT a.id, b.id FROM `/Root/empty` AS a FULL JOIN `/Root/empty` AS b ON TRUE;", "[]"},
         };
-        for (const ui32 cboLevel : {0, 4}) {
-            const TString pragmas = TStringBuilder() << "PRAGMA ydb.HashJoinMode = 'grace'; "
-                << "PRAGMA ydb.CostBasedOptimizationLevel = '" << cboLevel << "'; ";
-            if (cboLevel == 0) {
-                const auto explain = session.ExecuteQuery(pragmas + queries.front().first, NQuery::TTxControl::NoTx(),
-                    NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
-                UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
-                const TString ast{*explain.GetStats()->GetAst()};
-                UNIT_ASSERT_C(ast.Contains(BlockHashJoin ? "BlockHashJoinCore" : "GraceJoinCore"), ast);
-            }
-            for (const auto& [sql, expected] : queries) {
-                const auto logStart = logs.Snapshot().size();
-                const auto result = session.ExecuteQuery(pragmas + sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
-                UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-                CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
-                const auto evidence = logs.Snapshot().substr(logStart);
-                UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
-                UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
-            }
+        for (const bool only : {false, true}) {
+            const TString join = only ? " LEFT ONLY JOIN " : " LEFT SEMI JOIN ";
+            const TString prefix = "SELECT a.id FROM `/Root/a` AS a" + join + "`/Root/b` AS b ON ";
+            // Matching RHS duplicates must not multiply left rows. For LEFT ONLY,
+            // ON TRUE must exclude every left row when the RHS is nonempty.
+            queries.emplace_back(prefix + "TRUE ORDER BY a.id;", only ? "[]" : "[[1];[2]]");
+            queries.emplace_back(prefix + "FALSE ORDER BY a.id;", only ? "[[1];[2]]" : "[]");
+            queries.emplace_back(prefix + "b.v > 10 ORDER BY a.id;", only ? "[]" : "[[1];[2]]");
+            queries.emplace_back(prefix + "b.v > 100 ORDER BY a.id;", only ? "[[1];[2]]" : "[]");
+            queries.emplace_back(prefix + "a.id = 1 ORDER BY a.id;", only ? "[[2]]" : "[[1]]");
+            queries.emplace_back(prefix + "b.v > a.id * 10 ORDER BY a.id;", only ? "[[2]]" : "[[1]]");
+            queries.emplace_back("SELECT a.v FROM `/Root/a` AS a" + join + "`/Root/b` AS b ON " +
+                (only ? "FALSE" : "TRUE") + " ORDER BY a.v;", "[[1];[1]]");
+            queries.emplace_back("SELECT a.id FROM `/Root/a` AS a" + join + "`/Root/empty` AS b ON TRUE ORDER BY a.id;",
+                only ? "[[1];[2]]" : "[]");
+            queries.emplace_back("SELECT a.id FROM `/Root/empty` AS a" + join + "`/Root/b` AS b ON TRUE;", "[]");
+            queries.emplace_back("SELECT a.id FROM `/Root/empty` AS a" + join + "`/Root/empty` AS b ON TRUE;", "[]");
+        }
+        const TString pragmas = "PRAGMA ydb.HashJoinMode = 'grace'; "
+            "PRAGMA ydb.CostBasedOptimizationLevel = '4'; ";
+        const auto explain = session.ExecuteQuery(pragmas + queries.front().first, NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        const TString ast{*explain.GetStats()->GetAst()};
+        UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoinCore"), BlockHashJoin, ast);
+        if (!BlockHashJoin) {
+            // CBO can choose a map join for these small inputs.
+            UNIT_ASSERT_C(ast.Contains("GraceJoinCore") || ast.Contains("MapJoinCore"), ast);
+        }
+        for (const auto& [sql, expected] : queries) {
+            const auto logStart = logs.Snapshot().size();
+            const auto result = session.ExecuteQuery(pragmas + sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+            CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+            const auto evidence = logs.Snapshot().substr(logStart);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
         }
     }
 

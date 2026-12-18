@@ -11,6 +11,8 @@ namespace NKikimr::NReplication::NController {
 namespace {
 
 const TString CreateT = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));";
+const TString CreateIndexedT = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), "
+    "INDEX by_value GLOBAL SYNC ON (value));";
 const TString CreateLate = "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));";
 
 void SetState(TSchemaSyncEnv& env, const TString& state) {
@@ -115,6 +117,23 @@ ui64 TargetId(TSchemaSyncEnv& env, const TString& srcPath) {
     return 0;
 }
 
+TWorkerId WaitReplicatingIndexWorker(TSchemaSyncEnv& env) {
+    env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+    env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+    env.WaitFor([&] {
+        const auto rows = env.Read(env.Destination, "/Root/dst/t/by_value/indexImplTable");
+        return rows == R"([[["a"];[1u]]])" || rows == R"([[[1u];["a"]]])";
+    }, "index replicated");
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetDstPath() == "/Root/dst/t/by_value/indexImplTable") {
+            return TWorkerId(env.GetReplicationId(), target.GetId(), 0);
+        }
+    }
+    UNIT_FAIL("no index table target: " << desc.ShortDebugString());
+    return TWorkerId(0, 0, 0);
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncStates) {
@@ -137,8 +156,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     }
 
     Y_UNIT_TEST(DoneStopsRoundsAndErasesCatalog) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
-        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && HasObject(env.Describe(), 1); }, "initial round");
+        // No round timer refreshes the gauges after the initial walk.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, "CREATE TOPIC `/Root/src/topic`;"},
+            "/Root/src", {}, {}, "root@builtin", 0, 600);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "initial round");
+        env.WaitFor([&] { return env.Counters()["SchemaSyncNotReplicatedObjects"] == 1; }, "skipped topic counted");
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
@@ -148,6 +170,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 0, desc.ShortDebugString());
         UNIT_ASSERT(!desc.GetSchemaSync().HasLastRoundTime());
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncNotReplicatedObjects"], 0);
         const auto late = env.Destination.GetDescription("/Root/dst/late");
         UNIT_ASSERT_VALUES_UNEQUAL(late.GetSchemeStatus(), (int)NKikimrScheme::StatusSuccess);
 
@@ -245,6 +268,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
         WaitTargetError(env);
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncFailedTargets"], 1);
         env.RebootController();
         WaitTargetError(env);
     }
@@ -280,6 +304,22 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         WaitTargetError(env);
         env.RebootController();
         WaitTargetError(env);
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexWorkerWhenRoundConfirmsHeldTableError) {
+        // given
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateIndexedT});
+        const auto index = WaitReplicatingIndexWorker(env);
+        const auto table = env.Source.GetDescription("/Root/src/t").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+
+        // when
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t` DROP CHANGEFEED `"
+            << table.GetCdcStreams(0).GetName() << "`;");
+
+        // then
+        env.WaitFor([&] { return env.WasWorkerStopped(index); }, "index worker stopped");
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetState().GetError().ShortDebugString(), "Error in target");
     }
 
     // A hold survives a restart that comes before DONE; PAUSE keeps rounds from deciding it meanwhile.

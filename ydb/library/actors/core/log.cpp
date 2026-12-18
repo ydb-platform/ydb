@@ -1,5 +1,7 @@
 #include "log.h"
 
+#include <cerrno>
+
 static_assert(int(NActors::NLog::PRI_EMERG) == int(::TLOG_EMERG), "expect int(NActors::NLog::PRI_EMERG) == int(::TLOG_EMERG)");
 static_assert(int(NActors::NLog::PRI_ALERT) == int(::TLOG_ALERT), "expect int(NActors::NLog::PRI_ALERT) == int(::TLOG_ALERT)");
 static_assert(int(NActors::NLog::PRI_CRIT) == int(::TLOG_CRIT), "expect int(NActors::NLog::PRI_CRIT) == int(::TLOG_CRIT)");
@@ -779,17 +781,20 @@ namespace NActors {
                 OutputDebugString(x.c_str());
             }
 #endif
-            bool isOk = false;
-            do {
+            TNewLineProcessor r(rec);
+            while (true) {
                 try {
-                    TNewLineProcessor r(rec);
                     Cerr.Write(r.Buf.Data(), r.Buf.Filled());
-                    isOk = true;
-                } catch (TSystemError err) {
-                    // Interrupted system call
-                    Y_UNUSED(err);
+                    return;
+                } catch (const TSystemError& error) {
+#if defined(_unix_)
+                    if (error.Status() == EINTR) {
+                        continue;
+                    }
+#endif
+                    throw;
                 }
-            } while (!isOk);
+            }
         }
 
         void ReopenLog() override {

@@ -175,7 +175,7 @@ struct TDSProxyEnv {
                     },
                     .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                     .Stats = PerDiskStatsPtr,
-                    .EnableRequestMod3x3ForMinLatency = false,
+                    .Mirror3dcPutOptions = {},
                     .AccelerationParams = {
                         // disable slow disk logic to avoid inconsistent accelerations
                         .SlowDiskThreshold = 1'000'000'000,
@@ -204,7 +204,7 @@ struct TDSProxyEnv {
                     .Stats = PerDiskStatsPtr,
                     .HandleClass = handleClass,
                     .Tactic = tactic,
-                    .EnableRequestMod3x3ForMinLatency = false,
+                    .Mirror3dcPutOptions = {},
                 }));
     }
 

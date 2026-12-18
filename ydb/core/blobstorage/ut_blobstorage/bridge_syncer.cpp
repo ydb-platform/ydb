@@ -1318,6 +1318,45 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), numGroups);
     }
 
+    Y_UNIT_TEST(GetGroupDoesNotRetryBlockedSyncers) {
+        TStringStream log;
+        TLimitedSyncersEnv test(1);
+        auto& env = test.Env;
+        // Hold registrations of the returning pile until the new controller has tried to place its syncers.
+        std::unique_ptr<IEventHandle> registration;
+        ui32 registrationNodeId = 0;
+        bool holdRegistration = true;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (holdRegistration && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerRegisterNode) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvControllerRegisterNode>()->Record;
+                if (record.GetNodeID() > 8) {
+                    if (!record.GetSyncerState().SyncersSize()) {
+                        registration = std::move(ev);
+                        registrationNodeId = nodeId;
+                    }
+                    return false;
+                }
+            }
+            return test.Tracker.OnEvent(nodeId, ev);
+        };
+        env.Runtime->LogStream = &log;
+        env.Runtime->SetLogPriority(NKikimrServices::BS_CONTROLLER, NLog::PRI_DEBUG);
+        env.RebootTablet(env.TabletId);
+        auto triedPlacement = [&] { return log.Str().Contains("ProcessSyncers: no nodes to start syncer"); };
+        NBridgeTest::WaitUntil(env, triedPlacement, "no registered target nodes", TDuration::Seconds(1), 60);
+        UNIT_ASSERT(registration);
+
+        log.Clear();
+        NBridgeTest::GetGroupInfo(env, test.Tracker.Started.front().second);
+        UNIT_ASSERT(!triedPlacement());
+
+        const size_t numStarted = test.Tracker.Started.size();
+        holdRegistration = false;
+        env.Runtime->Send(registration.release(), registrationNodeId);
+        NBridgeTest::WaitUntil(env, [&] { return test.Tracker.Started.size() > numStarted; },
+            "syncer started on registration", TDuration::Seconds(1), 10);
+    }
+
     Y_UNIT_TEST(RaisedLimitStartsWaitingSyncers) {
         TLimitedSyncersEnv test(2);
         NBridgeTest::SetBridgeSyncMaxSyncers(test.Env, 5);
@@ -1519,6 +1558,65 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         const auto settings = NBridgeTest::ReadSettings(env);
         UNIT_ASSERT_VALUES_EQUAL(settings.BridgeSyncMaxSyncersSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(settings.GetBridgeSyncMaxSyncers(0), limit);
+    }
+}
+
+Y_UNIT_TEST_SUITE(BridgeSyncerCopyEstimate) {
+    Y_UNIT_TEST_TWIN(KeepWithoutDataDoesNotIncreaseEstimate, withBarriers) {
+        using namespace NBridgeTest;
+        TEnvironmentSetup env{{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        auto group = GetGroupInfo(env, CreatePoolAndGetGroup(env));
+        auto* state = group.MutableBridgeGroupState();
+        const ui32 sourceGroup = state->GetPile(0).GetGroupId();
+        const ui32 targetGroup = state->GetPile(1).GetGroupId();
+        state->MutablePile(1)->SetStage(withBarriers ? NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP
+            : NKikimrBridge::TGroupState::WRITE_KEEP);
+        const auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
+        UNIT_ASSERT(info);
+
+        constexpr ui64 tabletId = 100500;
+        constexpr ui32 dataSize = 1024;
+        const TLogoBlobID dataId(tabletId, 1, 1, 0, dataSize, 0);
+        const TLogoBlobID keepOnlyId(tabletId, 1, 2, 0, 8192, 0);
+        PutToPileGroup(env, sourceGroup, 1, dataId, TString(dataSize, 'x'));
+        const auto kept = QueryPileGroup<TEvBlobStorage::TEvCollectGarbageResult>(env, sourceGroup, 1,
+            new TEvBlobStorage::TEvCollectGarbage(tabletId, 1, 1, 0, false, 0, 0,
+                new TVector<TLogoBlobID>(1, keepOnlyId), nullptr, TInstant::Max(), false));
+        UNIT_ASSERT_VALUES_EQUAL(kept->Status, NKikimrProto::OK);
+
+        const auto index = QueryPileGroup<TEvBlobStorage::TEvAssimilateResult>(env, sourceGroup, 1,
+            new TEvBlobStorage::TEvAssimilate(ui64(0), std::make_tuple(ui64(0), ui8(0)), std::nullopt, true, true));
+        UNIT_ASSERT_VALUES_EQUAL(index->Status, NKikimrProto::OK);
+        const auto flag = std::ranges::find(index->Blobs, keepOnlyId, &TEvBlobStorage::TEvAssimilateResult::TBlob::Id);
+        UNIT_ASSERT(flag != index->Blobs.end());
+        UNIT_ASSERT(flag->Keep);
+        UNIT_ASSERT(!flag->HasData);
+
+        auto stats = std::make_shared<NGroupSyncer::TSyncerDataStats>();
+        TActorId syncer;
+        std::unique_ptr<IEventHandle> completion;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Sender == syncer && ev->GetTypeRewrite() == NStorage::TEvNodeWardenNotifySyncerFinished::EventType) {
+                completion = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        syncer = env.Runtime->Register(NGroupSyncer::CreateSyncerActor(info, TGroupId::FromValue(sourceGroup),
+            TGroupId::FromValue(targetGroup), stats, nullptr), 1);
+        WaitUntil(env, [&] { return bool(completion); }, "copy estimate scan");
+        env.Runtime->FilterFunction = {};
+
+        UNIT_ASSERT(!completion->Get<NStorage::TEvNodeWardenNotifySyncerFinished>()->ErrorReason);
+        UNIT_ASSERT(stats->ScanFinished.load());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesToCopy.load(), dataId.BlobSize());
     }
 }
 

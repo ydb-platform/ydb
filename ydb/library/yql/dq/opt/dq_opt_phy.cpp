@@ -859,6 +859,12 @@ TMaybeNode<TDqStage> DqPushLambdasToStage(const TDqStage& stage, const std::map<
 
     YQL_ENSURE(newArgs.size() == inputNodes.size(), "" << newArgs.size() << " != " << inputNodes.size());
 
+    // Fusing a lambda without new inputs cannot split a single-partition stage.
+    TDqStageSettings settings;
+    if (lambdaInputs.empty() && TDqStageSettings::Parse(stage).PartitionMode == TDqStageSettings::EPartitionMode::Single) {
+        settings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
+    }
+
     auto newStage = Build<TDqStage>(ctx, stage.Pos())
             .Inputs()
                 .Add(inputNodes)
@@ -867,7 +873,7 @@ TMaybeNode<TDqStage> DqPushLambdasToStage(const TDqStage& stage, const std::map<
                 .Args(newArgs)
                 .Body(ctx.ReplaceNodes(newProgram->TailPtr(), inputArgReplaces))
             .Build()
-            .Settings(TDqStageSettings().BuildNode(ctx, stage.Pos()))
+            .Settings(settings.BuildNode(ctx, stage.Pos()))
             .Outputs(stage.Outputs())
             .Done();
 

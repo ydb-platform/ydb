@@ -165,12 +165,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     {"database", req->SrcPath},
                     {"status", StatusString(result)});
             }
-            if (!Request.WalkDue && Result->Version && Result->Version == Request.KnownVersion) {
-                // Nothing visible changed in the source database since the last walk.
+            const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
+            if (!Request.WalkDue && Result->Version && (Result->Version == Request.KnownVersion || throttled)) {
+                // Nothing visible changed since the last walk, or a change waits for the throttle; it is not stored.
                 Result->Walked = false;
                 YDB_LOG_DEBUG("Schema round skipped the walk",
                     {"roundId", RoundId},
-                    {"version", *Result->Version});
+                    {"version", *Result->Version},
+                    {"knownVersion", *Request.KnownVersion});
+                Result->Version = Request.KnownVersion;
                 Send(Parent, Result.Release());
                 return PassAway();
             }
@@ -380,23 +383,32 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
-        if (auto error = CheckTopic(Request.RowConsistency, description)) {
+        auto error = CheckTopic(Request.RowConsistency, description);
+        const auto& partitions = description.GetPartitions();
+        // Only roots are provisioned by the controller. The mirror recreates children by replaying splits.
+        ui32 rootPartitions = 0;
+        for (const auto& partition : partitions) {
+            if (error) {
+                break;
+            }
+            const auto parents = partition.GetParentPartitionIds().size();
+            if (partition.GetPartitionId() >= partitions.size()) {
+                error = "Topic replication requires contiguous partition IDs";
+            } else if (parents == 0) {
+                ++rootPartitions;
+            } else if (parents > 1) {
+                error = "Topic replication does not follow partition merges";
+            } else if (!AppData()->FeatureFlags.GetEnableMirroredTopicSplitMerge()) {
+                error = "Topic split replay is disabled";
+            }
+        }
+        if (error) {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
             auto& topic = Result->Objects[req->ObjectIdx];
             if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                // PQ carries splits and partition changes of a followed topic itself, when it can replay them.
-                const auto& flags = AppData()->FeatureFlags;
-                const bool merged = AnyOf(description.GetPartitions(), [](const auto& partition) {
-                    return partition.GetParentPartitionIds().size() > 1;
-                });
-                if (merged) {
-                    // PQ replays splits only: a merged partition is never created at the destination.
-                    topic.Issue = "Topic replication does not follow partition merges";
-                } else if (!flags.GetEnableTopicSchemaReplication() || !flags.GetEnableMirroredTopicSplitMerge()) {
-                    topic.Issue = error;
-                }
+                topic.Issue = error;
                 return MaybeDone();
             }
             if (KnownKinds.contains(topic.SrcPath)) {
@@ -411,7 +423,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         auto& topic = Result->Objects[req->ObjectIdx];
-        topic.PartitionCount = description.GetPartitions().size();
+        topic.PartitionCount = rootPartitions;
         topic.Targets.clear();
         topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
             std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));

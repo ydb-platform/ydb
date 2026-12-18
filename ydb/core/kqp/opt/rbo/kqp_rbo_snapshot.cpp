@@ -358,6 +358,9 @@ private:
         if (prefix.ExpectedMaxPoints) {
             proto.SetExpectedMaxPoints(*prefix.ExpectedMaxPoints);
         }
+        if (prefix.Selectivity) {
+            proto.SetSelectivity(*prefix.Selectivity);
+        }
     }
 
     void WriteRead(TOpRead& read, NKikimrKqpRbo::TRead& proto) {
@@ -916,6 +919,9 @@ private:
         if (proto.HasExpectedMaxPoints()) {
             prefix.ExpectedMaxPoints = proto.GetExpectedMaxPoints();
         }
+        if (proto.HasSelectivity()) {
+            prefix.Selectivity = proto.GetSelectivity();
+        }
         return prefix;
     }
 
@@ -972,7 +978,7 @@ private:
                 .Equalities = ReadNamedIds(prefix.GetEqualities()),
             };
         }
-        lookup->Strategy = ReadEnum(proto.GetStrategy(), ELookupStrategy::LookupJoinRows);
+        lookup->Strategy = ReadEnum(proto.GetStrategy(), ELookupStrategy::LookupRowsWithMaterializedKeys);
         lookup->ResidualJoinKeys = ReadJoinKeys(proto.GetResidualJoinKeys());
         lookup->AllowNullKeys = proto.GetAllowNullKeys();
         lookup->KeysFromInputLookup = proto.GetKeysFromInputLookup();

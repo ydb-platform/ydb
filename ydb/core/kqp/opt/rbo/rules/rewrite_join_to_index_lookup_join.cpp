@@ -70,13 +70,13 @@ struct TKeyMatch {
 
 // With repeatedColumns, a join key on the column of another join key is compared to the fetched row, as the chooser
 // takes one of them, otherwise no keys match.
-std::optional<TKeyMatch> MatchKeyPrefix(const TOpJoin& join, const TOpRead& read, const TVector<TString>& keyColumnNames,
+std::optional<TKeyMatch> MatchKeyPrefix(const TJoinIUs& joinKeys, const TOpRead& read, const TVector<TString>& keyColumnNames,
                                         size_t pointPrefixLen, const TInfoUnitRegistry& registry, bool repeatedColumns) {
     Y_ENSURE(pointPrefixLen < keyColumnNames.size());
 
     THashMap<TString, TLookupKey> keyByColumn;
     TVector<TLookupKey> repeated;
-    for (const auto& [leftIU, rightIU, equalNulls] : join.JoinKeys.Items()) {
+    for (const auto& [leftIU, rightIU, equalNulls] : joinKeys.Items()) {
         Y_ENSURE(read.GetColumns().Contains(rightIU), "Cannot find a join key in input columns.");
         const auto column = registry.Get(rightIU).GetColumnName();
         if (!keyByColumn.emplace(column, TLookupKey{leftIU, rightIU, column}).second) {
@@ -167,51 +167,115 @@ bool KeyTypesMatch(const IOperator& leftInput, const IOperator& rightInput, cons
         && KeyTypesMatch(leftInput, rightInput, keys.ResidualKeys, allowCast, ctx);
 }
 
-} // anonymous namespace
+std::optional<TLookupJoinTarget> FindLookupTarget(const TOpRead& read, const TUnorderedIUs& keys, bool innerJoin,
+                                                   TRBOContext& ctx, const TPlanProps& props) {
+    const auto joinKeyColumns = GetLookupJoinKeyColumns(read, keys, props.InfoUnitRegistry);
+    if (!joinKeyColumns) {
+        return std::nullopt;
+    }
 
-bool TRewriteJoinToIndexLookupJoinRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
-    return input->Kind == EOperator::Join;
+    TVector<TString> readColumns;
+    for (const auto column : read.GetColumns()) {
+        readColumns.push_back(props.InfoUnitRegistry.Get(column).GetColumnName());
+    }
+
+    // The same column statistics the CBO costed the targets with, so a cost-based choice gives the target the CBO costed
+    const TLookupPointsContext pointsCtx{ctx.ExprCtx, ctx.TypeCtx};
+    return ChooseLookupJoinTarget(read, readColumns, *joinKeyColumns, innerJoin, ctx.KqpCtx, &ctx.TypeCtx, &pointsCtx);
 }
 
-TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx,
-                                                                               TPlanProps& props) {
-    if (!ctx.KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin()) {
-        return input;
+bool HasReadModifiers(const TOpRead& read) {
+    return read.RangeInfo || read.OriginalPredicate || read.Limit || read.RequireSortedRead
+        || read.SortDir != ESortDir::None || !read.ForceIndex.empty();
+}
+
+// A separate key transaction needs an independent read. A computed range could depend on that same transaction.
+bool CanMaterializeLookupKeys(TIntrusivePtr<IOperator> input, const TPlanProps& props) {
+    if (props.WithEffects) {
+        return false;
+    }
+    if (input->Kind == EOperator::Filter && input->Parents.size() == 1) {
+        input = CastOperator<TOpFilter>(input)->GetInput();
+    }
+    if (input->Kind != EOperator::Source || input->Parents.size() > 1) {
+        return false;
     }
 
-    if (!ctx.KqpCtx.IsDataQuery() && !ctx.KqpCtx.IsGenericQuery()) {
-        return input;
+    const auto& read = CastOperator<TOpRead>(*input);
+    return read.GetTableStorageType() == NYql::EStorageType::RowStorage && !read.GetRanges() && read.ForceIndex.empty();
+}
+
+std::optional<TKeyMatch> MatchReverseSemiJoinKeys(const TOpJoin& join, const TOpRead& read, const TVector<TString>& keyColumns,
+                                                  const TInfoUnitRegistry& registry, TExprContext& ctx) {
+    auto reversedKeys = join.JoinKeys;
+    reversedKeys.SwapSides();
+    auto keys = MatchKeyPrefix(reversedKeys, read, keyColumns, /*pointPrefixLen=*/0, registry, /*repeatedColumns=*/false);
+    if (!keys || keys->LookupKeys.size() != keyColumns.size() || !keys->ResidualKeys.empty()) {
+        return std::nullopt;
+    }
+    if (!KeyTypesMatch(*join.GetRightInput(), read, keys->LookupKeys, /*allowCast=*/true, ctx)) {
+        return std::nullopt;
+    }
+    return keys;
+}
+
+// Each distinct right key selects at most one left row by full primary key, preserving LeftSemi semantics.
+TIntrusivePtr<IOperator> TryReverseSemiJoinLookup(const TOpJoin& join, bool materializeKeys, TRBOContext& ctx, TPlanProps& props) {
+    const auto& left = join.GetLeftInput();
+    if (left->Kind != EOperator::Source || left->Parents.size() > 1) {
+        return nullptr;
+    }
+    const auto& read = CastOperator<TOpRead>(*left);
+    if (HasReadModifiers(read)) {
+        return nullptr;
     }
 
-    auto join = CastOperator<TOpJoin>(input);
-
-    if (join->Props.JoinAlgo.has_value() && *join->Props.JoinAlgo != EJoinAlgoType::LookupJoin) {
-        return input;
+    if (materializeKeys && !CanMaterializeLookupKeys(join.GetRightInput(), props)) {
+        return nullptr;
     }
 
-    const auto joinKind = GetValidJoinKind(join->JoinKind);
-    if (joinKind != "Inner" && joinKind != "Left" && joinKind != "LeftSemi" && joinKind != "LeftOnly") {
-        return input;
+    const auto target = FindLookupTarget(read, join.JoinKeys.Left(), /*innerJoin=*/false, ctx, props);
+    if (!target || target->Metadata->Name != TKqpTable(read.GetTable()).Path().Value()) {
+        return nullptr;
     }
 
-    if (HasEqualNullsKey(join->JoinKeys)) {
-        return input;
+    auto keys = MatchReverseSemiJoinKeys(join, read, target->Metadata->KeyColumnNames, props.InfoUnitRegistry, ctx.ExprCtx);
+    if (!keys) {
+        return nullptr;
     }
 
-    // Not supported for join with join filters.
-    if (join->JoinKeys.Items().empty() || !join->JoinFilters.empty()) {
-        return input;
+    auto keyRows = CastLookupKeys(join.GetRightInput(), read, keys->LookupKeys, join.Pos, ctx.ExprCtx, props);
+    TOpTableLookup::TLookupKeys lookupKeys;
+    TOrderedIUs<> groupBy;
+    TVector<TExpression> nonNull;
+    for (const auto& key : keys->LookupKeys) {
+        lookupKeys.Append(key.LeftIU, key.Column);
+        if (groupBy.AppendMissing(key.LeftIU)) {
+            const auto column = MakeColumnAccess(key.LeftIU, join.Pos, &ctx.ExprCtx, &props);
+            nonNull.push_back(MakeUnaryCallable("Exists", column));
+        }
     }
 
-    // We transform left side into special form: tuple(left row, key to lookup).
-    if (join->GetLeftInput()->Kind == EOperator::Replicate) {
-        return input;
+    // SQL equality rejects null keys, including failed casts. A plain lookup could match them.
+    auto filtered = MakeIntrusive<TOpFilter>(std::move(keyRows), join.Pos, MakeConjunction(nonNull));
+    auto distinct = MakeIntrusive<TOpAggregate>(std::move(filtered), TAggregationIUs{}, std::move(groupBy), EOpPhase::Undefined,
+                                                /*distinctAll=*/false, join.Pos);
+    auto lookup = MakeIntrusive<TOpTableLookup>(std::move(distinct), join.Pos, read.GetTable(), read.GetColumns(), std::move(lookupKeys));
+    if (materializeKeys) {
+        lookup->Strategy = ELookupStrategy::LookupRowsWithMaterializedKeys;
     }
 
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Rewriting a left semi join into a lookup of "
+                                 << target->Metadata->Name << " by distinct right keys";
+    return lookup;
+}
+
+TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join, const TString& joinKind,
+                                             TRBOContext& ctx, TPlanProps& props) {
     // Read, Filter -> Read, or a read already redirected to a non-covering index.
     const auto rightSide = MatchLookupJoinRightSide(join->GetRightInput());
     if (!rightSide) {
-        return input;
+        return nullptr;
     }
 
     auto* read = rightSide->Read.Get();
@@ -220,7 +284,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
 
     // Only supports row storage tables.
     if (read->GetTableStorageType() != NYql::EStorageType::RowStorage) {
-        return input;
+        return nullptr;
     }
 
     // Built from the original read, so a predicate pushed into it is re-applied to the fetched rows
@@ -228,24 +292,12 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     bool filterSupported = true;
     const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, filterSupported);
     if (!filterSupported) {
-        return input;
+        return nullptr;
     }
 
-    const auto joinKeyColumns = GetLookupJoinKeyColumns(*read, join->JoinKeys.Right(), props.InfoUnitRegistry);
-    if (!joinKeyColumns) {
-        return input;
-    }
-
-    TVector<TString> readColumns;
-    for (const auto column : read->GetColumns()) {
-        readColumns.push_back(props.InfoUnitRegistry.Get(column).GetColumnName());
-    }
-
-    // The same column statistics the CBO costed the targets with, so a cost-based choice gives the target the CBO costed
-    const TLookupPointsContext pointsCtx{ctx.ExprCtx, ctx.TypeCtx};
-    const auto target = ChooseLookupJoinTarget(*read, readColumns, *joinKeyColumns, joinKind == "Inner", ctx.KqpCtx, &ctx.TypeCtx, &pointsCtx);
+    const auto target = FindLookupTarget(*read, join->JoinKeys.Right(), joinKind == "Inner", ctx, props);
     if (!target) {
-        return input;
+        return nullptr;
     }
 
     const auto& tableMeta = target->Metadata;
@@ -278,14 +330,14 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
 
     // Below level 4 the rewrite rule keeps giving up on repeated columns, as before
     const bool repeatedColumns = IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx);
-    auto keys = MatchKeyPrefix(*join, *read, tableMeta->KeyColumnNames, pointPrefixLen, props.InfoUnitRegistry, repeatedColumns);
+    auto keys = MatchKeyPrefix(join->JoinKeys, *read, tableMeta->KeyColumnNames, pointPrefixLen, props.InfoUnitRegistry, repeatedColumns);
     if (!keys && pointPrefixLen != 0) {
         pointPrefixLen = 0;
-        keys = MatchKeyPrefix(*join, *read, tableMeta->KeyColumnNames, 0, props.InfoUnitRegistry, repeatedColumns);
+        keys = MatchKeyPrefix(join->JoinKeys, *read, tableMeta->KeyColumnNames, 0, props.InfoUnitRegistry, repeatedColumns);
     }
 
     if (!keys) {
-        return input;
+        return nullptr;
     }
 
     // Keys of other types are cast from level 4 on. Keys which can not be cast fall back to a map join, which compares
@@ -293,7 +345,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     // types can land in different partitions.
     if (!KeyTypesMatch(*join->GetLeftInput(), *read, *keys, IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx), ctx.ExprCtx)) {
         join->Props.JoinAlgo = EJoinAlgoType::MapJoin;
-        return input;
+        return nullptr;
     }
 
     const auto leftInput = CastLookupKeys(join->GetLeftInput(), *read, keys->LookupKeys, join->Pos, ctx.ExprCtx, props);
@@ -309,6 +361,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
         keyPrefix.Points = points->List;
         keyPrefix.PointsItemType = points->ItemType;
         keyPrefix.ExpectedMaxPoints = points->ExpectedMaxPoints;
+        keyPrefix.Selectivity = pointPrefix->Selectivity;
         keyPrefix.Columns = pointPrefix->Columns;
         for (const auto& key : keys->PrefixKeys) {
             keyPrefix.Equalities.Append(key.LeftIU, key.Column);
@@ -378,6 +431,56 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     auto lookup = MakeIntrusive<TOpTableLookup>(leftInput, join->Pos, read->GetTable(), read->GetColumns(),
                                                 std::move(lookupKeys), joinKind, fetchedRowFilter, prefix, std::move(residualJoinKeys));
     return MakeIntrusive<TOpIndexLookupJoin>(std::move(lookup), join->Pos, joinKind, join->JoinKeys);
+}
+
+} // anonymous namespace
+
+bool TRewriteJoinToIndexLookupJoinRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+    return input->Kind == EOperator::Join;
+}
+
+TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx,
+                                                                               TPlanProps& props) {
+    if (!ctx.KqpCtx.IsDataQuery() && !ctx.KqpCtx.IsGenericQuery()) {
+        return input;
+    }
+
+    auto join = CastOperator<TOpJoin>(input);
+
+    if (join->Props.JoinAlgo.has_value() && *join->Props.JoinAlgo != EJoinAlgoType::LookupJoin) {
+        return input;
+    }
+
+    const auto joinKind = GetValidJoinKind(join->JoinKind);
+    if (joinKind != "Inner" && joinKind != "Left" && joinKind != "LeftSemi" && joinKind != "LeftOnly") {
+        return input;
+    }
+
+    if (HasEqualNullsKey(join->JoinKeys)) {
+        return input;
+    }
+
+    // Not supported for join with join filters.
+    if (join->JoinKeys.Items().empty() || !join->JoinFilters.empty()) {
+        return input;
+    }
+
+    // We transform left side into special form: tuple(left row, key to lookup).
+    if (join->GetLeftInput()->Kind == EOperator::Replicate) {
+        return input;
+    }
+
+    // Check eligibility before the forward rewrite can select MapJoin for incompatible key types.
+    const bool canReverse = joinKind == "LeftSemi" && !join->Props.JoinAlgo;
+    const bool streamLookup = ctx.KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
+    TIntrusivePtr<IOperator> lookup;
+    if (streamLookup) {
+        lookup = TryForwardLookupJoin(join, joinKind, ctx, props);
+    }
+    if (!lookup && canReverse) {
+        lookup = TryReverseSemiJoinLookup(*join, /*materializeKeys=*/!streamLookup, ctx, props);
+    }
+    return lookup ? lookup : input;
 }
 
 } // namespace NKqp

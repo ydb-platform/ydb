@@ -56,6 +56,7 @@ SRCS(
     logoblob.cpp
     logoblob.h
     memory_controller_iface.h
+    tablet_memory_admission.h
     mon_auth.cpp
     nameservice.h
     nodestate.h

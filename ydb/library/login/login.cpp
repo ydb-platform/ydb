@@ -332,6 +332,7 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
         return response;
     }
 
+    TSidRecord& oldGroup = itGroupModify->second;
     auto itGroupCreate = Sids.emplace(request.NewName, TSidRecord{.Type = ESidType::GROUP});
     if (!itGroupCreate.second) {
         if (itGroupCreate.first->second.Type == ESidType::GROUP) {
@@ -344,6 +345,7 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
 
     TSidRecord& group = itGroupCreate.first->second;
     group.Name = request.NewName;
+    group.CreatedAt = oldGroup.CreatedAt;
 
     auto itChildToParentIndex = ChildToParentIndex.find(request.Group);
     if (itChildToParentIndex != ChildToParentIndex.end()) {
@@ -356,15 +358,16 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
                 itGroup->second.Members.insert(request.NewName);
             }
         }
-        ChildToParentIndex.erase(itChildToParentIndex);
+        ChildToParentIndex.erase(request.Group);
     }
 
-    for (const TString& member : itGroupModify->second.Members) {
+    for (const TString& member : oldGroup.Members) {
         ChildToParentIndex[member].erase(request.Group);
         ChildToParentIndex[member].insert(request.NewName);
     }
 
-    Sids.erase(itGroupModify);
+    group.Members = std::move(oldGroup.Members);
+    Sids.erase(request.Group);
 
     return response;
 }

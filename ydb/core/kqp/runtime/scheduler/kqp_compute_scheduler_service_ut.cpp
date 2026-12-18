@@ -2,14 +2,17 @@
 #include "kqp_schedulable_memory.h"
 
 #include <ydb/services/workload_manager/events.h>
+#include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <ydb/library/actors/core/subsystems/stats.h>
 
 #include <ydb/core/base/memory_controller_iface.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
@@ -23,7 +26,123 @@ namespace NKikimr::NKqp {
 
 using namespace NWorkloadManager;
 
+namespace {
+
+class TUserPoolStats final : public NActors::TActorSystemStatsSubSystem {
+public:
+    float Potential = 4;
+    double MaxThreadCount = 6;
+    mutable ui32 PotentialReads = 0;
+
+    void GetExecutorPoolState(i16 poolId, NActors::TExecutorPoolState& state) const override {
+        UNIT_ASSERT_VALUES_EQUAL(poolId, 0); // UserPoolId in the test runtime
+        ++PotentialReads;
+        state.PossibleMaxLimit = Potential;
+    }
+    void GetPoolStats(ui32, NActors::TExecutorPoolStats& stats, TVector<NActors::TExecutorThreadStats>&) const override {
+        stats.MaxThreadCount = MaxThreadCount;
+    }
+    void GetPoolStats(ui32, NActors::TExecutorPoolStats&, TVector<NActors::TExecutorThreadStats>&, TVector<NActors::TExecutorThreadStats>&) const override {}
+    void GetExecutorPoolStates(std::vector<NActors::TExecutorPoolState>&) const override {}
+    void GetHarmonizerStats(NActors::THarmonizerStats&) const override {}
+};
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
+
+    Y_UNIT_TEST_TWIN(PoolGuaranteesBlockCpuAutoscaling, AutoscalingOnStart) {
+        TTestBasicRuntime runtime;
+        TUserPoolStats* stats = nullptr;
+        runtime.SetupNodeSubSystems = [&](ui32, NActors::TActorSystemSetup* setup) {
+            auto mock = std::make_unique<TUserPoolStats>();
+            stats = mock.get();
+            setup->RegisterSubSystem<NActors::TActorSystemStatsSubSystem>(std::move(mock));
+        };
+        runtime.Initialize(TAppPrepare().Unwrap());
+        if (AutoscalingOnStart) {
+            runtime.GetAppData().FeatureFlags.SetEnableComputeSchedulerCpuAutoscaling(true);
+        }
+        auto scheduler = std::make_shared<NScheduler::TComputeScheduler>(
+            MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()),
+            NScheduler::TOptions{.MemoryEnabled = false});
+        runtime.GetAppData().KqpComputeScheduler = scheduler;
+        const auto config = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NConsole::MakeConfigsDispatcherID(runtime.GetNodeId()), config);
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), sender);
+        const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
+        runtime.GrabEdgeEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(config);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), AutoscalingOnStart ? 4 : 6);
+        stats->MaxThreadCount = 12; // Disabling must restore the value sampled at startup.
+
+        auto configure = [&](bool enabled) {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            request->Record.MutableConfig()->MutableFeatureFlags()->SetEnableComputeSchedulerCpuAutoscaling(enabled);
+            runtime.Send(service, config, request.Release());
+            runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(config);
+        };
+        auto tick = [&](float potential) {
+            stats->Potential = potential;
+            runtime.Send(service, sender, new NActors::TEvents::TEvWakeup());
+        };
+        auto settings = [](double guarantee) {
+            NResourcePool::TPoolSettings result;
+            result.TotalCpuLimitPercentPerNode = 50;
+            result.TotalCpuGuaranteePercentPerNode = guarantee;
+            return result;
+        };
+        auto add = [&](const TString& poolId, double guarantee) {
+            runtime.Send(service, sender, new NScheduler::TEvAddPool("db", poolId, settings(guarantee)));
+            const auto query = scheduler->GetReadQuery("db", poolId).first;
+            UNIT_ASSERT(query);
+            return query->GetParent();
+        };
+        auto update = [&](const TString& poolId, double guarantee) {
+            runtime.Send(service, sender, new TEvUpdatePoolInfo("db", poolId, settings(guarantee), std::nullopt));
+        };
+        const auto a = add("a", -1);
+        const auto b = add("b", 50); // A pool discovered after startup must also block autoscaling.
+        auto check = [&](ui64 cpu, ui64 guaranteeB = 0) {
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalCpuLimit(), cpu);
+            UNIT_ASSERT_VALUES_EQUAL(a->GetParent()->GetCpuGuarantee(), cpu);
+            for (const auto* pool : {a, b}) {
+                UNIT_ASSERT_VALUES_EQUAL(pool->GetCpuLimit(), Max<ui64>(1, cpu / 2));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(b->GetCpuGuarantee(), guaranteeB);
+        };
+
+        check(6, 3);
+        const auto reads = stats->PotentialReads;
+        configure(true);
+        tick(8);
+        check(6, 3);
+        update("b", -1);
+        configure(true); // Repeated notifications do not retry an earlier rejected enable.
+        tick(8);
+        check(6);
+        UNIT_ASSERT_VALUES_EQUAL(stats->PotentialReads, reads);
+
+        configure(false);
+        configure(true);
+        check(8);
+        for (auto [potential, cpu] : {std::pair{4.f, 4}, {7.5f, 8}, {4.f, 4}, {0.f, 1}, {4.f, 4}}) {
+            tick(potential);
+            check(cpu);
+        }
+        configure(false);
+        check(6);
+
+        configure(true);
+        check(4);
+        update("b", 50);
+        check(6, 3); // Use the startup capacity for both the limit and the guarantee.
+        configure(false);
+        update("b", 1); // Positive even though it rounds down to zero cores.
+        configure(true);
+        tick(8);
+        check(6);
+    }
 
     /* Scenario:
         - Cancel a remote Start while waiting for QueryResponse.

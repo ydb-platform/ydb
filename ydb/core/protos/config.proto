@@ -1756,6 +1756,11 @@ message TImmediateControlsConfig {
             MinValue: 2,
             MaxValue: 100000,
             DefaultValue: 64 }];
+        optional uint64 SplitMergeInFlightLimit = 23 [(ControlOptions) = {
+            Description: "Default in-flight limit for split/merge operations when not explicitly configured via InFlightCounterConfig",
+            MinValue: 1,
+            MaxValue: 100000,
+            DefaultValue: 500 }];
     }
 
     message TTCMallocControls {

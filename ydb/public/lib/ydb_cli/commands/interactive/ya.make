@@ -16,6 +16,7 @@ END()
 
 RECURSE(
     ai
+    common
     complete
     highlight
     session

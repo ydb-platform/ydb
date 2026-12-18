@@ -176,6 +176,7 @@ namespace NActors {
         void PushFront(TEventsList& evList);
         void CaptureScheduled(TScheduledEventsList& evList);
         void PushScheduled(TScheduledEventsList& evList);
+        void AdjustDeadlines(TInstant oldTime, TInstant newTime);
         bool IsActive(const TInstant& currentTime) const;
         void Freeze(const TInstant& deadline);
         TInstant GetInactiveUntil() const;
@@ -329,6 +330,7 @@ namespace NActors {
          * be necessary for testing wallclock time oddities.
          */
         void UpdateCurrentTime(TInstant newTime, bool rewind = false);
+        // Step one clock while keeping timer delays relative to monotonic time.
         void UpdateCurrentWallTime(TInstant newTime);
         void UpdateCurrentMonotonicTime(TMonotonic newTime);
         void AdvanceCurrentTime(TDuration duration);
@@ -875,7 +877,7 @@ namespace NActors {
         TProgramShouldContinue ShouldContinue;
         TMap<ui32, TIntrusivePtr<TNodeDataBase>> Nodes;
         ui64 CurrentTimestamp;
-        ui64 CurrentMonotonicTimestamp;
+        TMonotonic CurrentMonotonicTime = TMonotonic::Zero();
         TSet<TActorId> EdgeActors;
         THashMap<TEventMailboxId, TActorId, TEventMailboxId::THash> EdgeActorByMailbox;
         TDuration DispatchTimeout;

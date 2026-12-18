@@ -1,5 +1,4 @@
 #include "../blob_depot.h"
-#include "../blob_depot_tablet.h"
 #include "../blob_limits.h"
 #include "../agent/agent.h"
 #include "../agent/agent_impl.h"
@@ -459,23 +458,13 @@ void CheckExpiredCommit(bool pinGarbageCollection, bool rewindWallClock = false)
         env.CollectGarbage(otherAgent, expiredId.Step, false, keptId);
     }
     if (rewindWallClock) {
-        TActorId tabletActor;
-        auto disconnectObserver = env.Runtime.AddObserver<TEvTabletPipe::TEvServerDisconnected>(
-            [&](TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
-                tabletActor = ev->Recipient;
-            });
-        env.Disconnect(agent);
-        UNIT_ASSERT(tabletActor);
-
-        const TMonotonic deadline = env.Runtime.GetCurrentMonotonicTime() + TBlobDepot::ExpirationTimeout;
-        env.Runtime.UpdateCurrentWallTime(TInstant::Zero());
-        env.Runtime.UpdateCurrentMonotonicTime(deadline);
-        env.Runtime.Send(new IEventHandle(EventSpaceBegin(TEvents::ES_PRIVATE), 0, tabletActor, {}, nullptr, 0),
-            agent.NodeIndex);
-    } else {
-        env.Disconnect(agent);
-        env.Runtime.SimulateSleep(TDuration::Minutes(2));
+        env.Runtime.UpdateCurrentWallTime(env.Runtime.GetCurrentTime() + TDuration::Hours(1));
     }
+    env.Disconnect(agent);
+    if (rewindWallClock) {
+        env.Runtime.UpdateCurrentWallTime(env.Runtime.GetCurrentTime() - TDuration::Hours(1));
+    }
+    env.Runtime.SimulateSleep(TDuration::Minutes(2));
     if (!pinGarbageCollection) {
         env.Runtime.WaitFor("soft barrier covering the expired id", [&] { return softBarrierIssued; },
             TDuration::Seconds(1));

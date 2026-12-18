@@ -339,9 +339,6 @@ class TQueueClockTest {
     TActorId VDisk;
     TActorId Queue;
     TVDiskID VDiskId{0, 1, 0, 0, 0};
-    TTestActorRuntime::TEventObserverHolder Observer;
-    ui32 Responses = 0;
-    std::unique_ptr<IEventHandle> PendingRequest;
 
 public:
     TQueueClockTest()
@@ -365,77 +362,65 @@ public:
         auto state = Runtime.GrabEdgeEventRethrow<TEvProxyQueueState>(Edge);
         UNIT_ASSERT(state->Get()->IsConnected);
         Runtime.UpdateCurrentTime(TInstant::Hours(2));
-
-        Observer = Runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
-            if (ev->Recipient == Edge && (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult ||
-                    ev->GetTypeRewrite() == TEvBlobStorage::EvVAssimilateResult)) {
-                ++Responses;
-            }
-        });
-        Runtime.SetScheduledEventFilter([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev,
-                TDuration, TInstant&) {
-            return ev->GetRecipientRewrite() == Queue && ev->GetTypeRewrite() == EventSpaceBegin(TEvents::ES_PRIVATE);
-        });
+        Runtime.EnableScheduleForActor(Queue);
     }
 
-    void SendGet() {
+    TEvBlobStorage::TEvVGet::TPtr SendGet() {
         auto request = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(VDiskId, TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::AsyncRead, TEvBlobStorage::TEvVGet::EFlags::None,
             {}, {TLogoBlobID(1, 1, 1, 0, 10, 0)});
         Runtime.Send(new IEventHandle(Queue, Edge, request.release()));
-        PendingRequest.reset(Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(VDisk).Release());
+        return Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(VDisk);
     }
 
-    void SendAssimilate() {
+    TEvBlobStorage::TEvVAssimilate::TPtr SendAssimilate() {
         auto request = std::make_unique<TEvBlobStorage::TEvVAssimilate>(VDiskId,
             std::nullopt, std::nullopt, std::nullopt, false, false);
         Runtime.Send(new IEventHandle(Queue, Edge, request.release()));
-        PendingRequest.reset(Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVAssimilate>(VDisk).Release());
+        return Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVAssimilate>(VDisk);
     }
 
     void AdvanceTime(TDuration duration) {
-        Runtime.AdvanceCurrentTime(duration);
+        Runtime.SimulateSleep(duration);
     }
 
-    void FireWatchdog(bool backward, TDuration elapsed = WatchdogTimeout) {
-        if (backward) {
-            Runtime.UpdateCurrentMonotonicTime(Runtime.GetCurrentMonotonicTime() + elapsed);
-            Runtime.UpdateCurrentWallTime(Runtime.GetCurrentTime() - TDuration::Hours(1));
-        } else {
-            Runtime.UpdateCurrentWallTime(Runtime.GetCurrentTime() + TDuration::Hours(1));
-        }
-        Runtime.Send(new IEventHandle(EventSpaceBegin(TEvents::ES_PRIVATE), 0, Queue, {}, nullptr, 0));
-        Runtime.Send(new IEventHandle(Queue, Edge, new TEvRequestProxyQueueState));
-        Runtime.GrabEdgeEventRethrow<TEvProxyQueueState>(Edge);
+    void ScheduleEarlierWatchdog() {
+        // The completed request leaves a wakeup due before the next request's deadline.
+        CompleteGet(SendGet());
+        AdvanceTime(TDuration::Seconds(2));
     }
 
-    void AssertNoResponse() {
-        UNIT_ASSERT_VALUES_EQUAL(Responses, 0);
+    void StepWallClockForward() {
+        Runtime.UpdateCurrentWallTime(Runtime.GetCurrentTime() + TDuration::Hours(1));
+        AdvanceTime(WatchdogTimeout - TDuration::Seconds(1));
+        UNIT_ASSERT(Runtime.CaptureMailboxEvents(Edge.Hint(), Edge.NodeId()).empty());
     }
 
-    void CompleteGet() {
-        UNIT_ASSERT(PendingRequest);
+    void CompleteGet(const TEvBlobStorage::TEvVGet::TPtr& request) {
         auto response = std::make_unique<TEvBlobStorage::TEvVGetResult>();
         response->Record.SetStatus(NKikimrProto::OK);
         VDiskIDFromVDiskID(VDiskId, response->Record.MutableVDiskID());
         *response->Record.MutableMsgQoS()->MutableMsgId() =
-            PendingRequest->Get<TEvBlobStorage::TEvVGet>()->Record.GetMsgQoS().GetMsgId();
-        Runtime.Send(new IEventHandle(Queue, VDisk, response.release(), 0, PendingRequest->Cookie));
+            request->Get()->Record.GetMsgQoS().GetMsgId();
+        Runtime.Send(new IEventHandle(Queue, VDisk, response.release(), 0, request->Cookie));
         auto result = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGetResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
     }
 
-    void CompleteAssimilate() {
-        UNIT_ASSERT(PendingRequest);
+    void CompleteAssimilate(const TEvBlobStorage::TEvVAssimilate::TPtr& request) {
         Runtime.Send(new IEventHandle(Queue, VDisk,
-            new TEvBlobStorage::TEvVAssimilateResult(NKikimrProto::OK, {}, VDiskId), 0, PendingRequest->Cookie));
+            new TEvBlobStorage::TEvVAssimilateResult(NKikimrProto::OK, {}, VDiskId), 0, request->Cookie));
         auto result = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVAssimilateResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
     }
 
     template <typename TEvent>
-    void ExpectTimeout(TStringBuf reason) {
-        auto result = Runtime.GrabEdgeEventRethrow<TEvent>(Edge);
+    void ExpectTimeoutAfterWallClockStepBack(TStringBuf reason, TDuration remaining = WatchdogTimeout) {
+        const auto deadline = Runtime.GetCurrentMonotonicTime() + remaining;
+        Runtime.UpdateCurrentWallTime(Runtime.GetCurrentTime() - TDuration::Hours(1));
+        auto result = Runtime.GrabEdgeEventRethrow<TEvent>(Edge, remaining);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(Runtime.GetCurrentMonotonicTime(), deadline);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::ERROR);
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetErrorReason(), reason);
     }
@@ -444,34 +429,32 @@ public:
 Y_UNIT_TEST_SUITE(TBlobStorageQueueClockTest) {
     Y_UNIT_TEST(ForwardWallClockStepDoesNotResetHealthyQueue) {
         TQueueClockTest test;
-        test.SendGet();
-        test.FireWatchdog(false);
-        test.AssertNoResponse();
-        test.CompleteGet();
+        test.ScheduleEarlierWatchdog();
+        const auto request = test.SendGet();
+        test.StepWallClockForward();
+        test.CompleteGet(request);
     }
 
     Y_UNIT_TEST(BackwardWallClockStepDoesNotDelayWatchdog) {
         TQueueClockTest test;
         test.SendGet();
-        test.FireWatchdog(true);
-        test.ExpectTimeout<TEvBlobStorage::TEvVGetResult>("watchdog timer hit");
+        test.ExpectTimeoutAfterWallClockStepBack<TEvBlobStorage::TEvVGetResult>("watchdog timer hit");
     }
 
     Y_UNIT_TEST(ForwardWallClockStepDoesNotExpireAssimilation) {
         TQueueClockTest test;
-        test.SendAssimilate();
-        test.FireWatchdog(false);
-        test.AssertNoResponse();
-        test.CompleteAssimilate();
+        test.ScheduleEarlierWatchdog();
+        const auto request = test.SendAssimilate();
+        test.StepWallClockForward();
+        test.CompleteAssimilate(request);
     }
 
     Y_UNIT_TEST(BackwardWallClockStepDoesNotDelayAssimilationExpiry) {
         TQueueClockTest test;
         test.SendAssimilate();
         test.AdvanceTime(TDuration::Seconds(1));
-        test.SendGet();
-        test.CompleteGet();
-        test.FireWatchdog(true, TDuration::Seconds(9));
-        test.ExpectTimeout<TEvBlobStorage::TEvVAssimilateResult>("assimilation request timed out");
+        test.CompleteGet(test.SendGet());
+        test.ExpectTimeoutAfterWallClockStepBack<TEvBlobStorage::TEvVAssimilateResult>(
+            "assimilation request timed out", TDuration::Seconds(9));
     }
 }

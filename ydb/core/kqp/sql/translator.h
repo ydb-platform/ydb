@@ -9,7 +9,7 @@ namespace NKikimr::NKqp {
 
     NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true);
 
-    // The query text after its first line if that line holds only `PRAGMA ydb.TableBindings`.
+    // The query text after its first statement if that statement is `PRAGMA ydb.TableBindings`.
     // Requests that differ only in their table bindings share this text.
     TMaybe<TStringBuf> TableBindingsQueryBody(TStringBuf sql);
 

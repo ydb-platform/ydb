@@ -470,7 +470,7 @@ bool TGenericPlanner::Prepare(NOpt::TKqpOptimizeContext& opt, const TKiDataQuery
     })) {
         return false;
     }
-    // The first line holds only the bindings; the rest is shared by requests over other tables.
+    // The bindings pragma comes first; the text after it is shared by requests over other tables.
     const auto body = TableBindingsQueryBody(planner->Sql);
     if (!body) {
         return false;

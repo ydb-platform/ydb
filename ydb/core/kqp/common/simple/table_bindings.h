@@ -11,7 +11,7 @@ namespace NKikimr::NKqp {
 
 // Logical table names that a client binds to physical paths for one request. The SQL text names
 // the logical tables, so queries that differ only in the bound tables share one text and one plan.
-// A client sends the map in the first line of the query, and nothing else is on that line:
+// A client sends the map as the first statement of the query, other settings may follow on the same line:
 //
 //   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}}';
 //

@@ -2,9 +2,11 @@
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/core/sql_types/normalize_name.h>
+#include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
+#include <yql/essentials/sql/v1/lexer/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
@@ -346,20 +348,39 @@ namespace NKikimr::NKqp {
     }
 
     TMaybe<TStringBuf> TableBindingsQueryBody(TStringBuf sql) {
-        TStringBuf line, body;
-        if (!sql.TrySplit('\n', line, body)) {
+        const TString query(sql);
+        NSQLTranslation::TTranslationSettings settings;
+        NYql::TIssues issues;
+        if (!NSQLTranslation::ParseTranslationSettings(query, settings, issues) || settings.PgParser) {
+            return Nothing();
+        }
+        // The tokens cover the whole text, so their lengths give the offset where the first statement
+        // ends. A pragma has no nested semicolons: the first one ends it.
+        NSQLTranslationV1::TLexers lexers;
+        lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
+        lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
+        size_t end = 0;
+        bool ended = false;
+        const auto onToken = [&](NSQLTranslation::TParsedToken&& token) {
+            if (!ended) {
+                end += token.Content.size();
+                ended = token.Name == "SEMICOLON";
+            }
+        };
+        if (!NSQLTranslationV1::MakeLexer(lexers, settings.AnsiLexer)->Tokenize(query, "query", onToken, issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS)
+            || !ended) {
             return Nothing();
         }
         NSQLTranslationV1::TParsers parsers;
         parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory();
+        parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
         google::protobuf::Arena arena;
-        NYql::TIssues issues;
-        // Translation settings such as --!ansi_lexer can only precede the first statement, so none apply.
-        const auto* ast = NSQLTranslationV1::SqlAST(parsers, TString(line), "query", issues, /*maxErrors=*/1, /*ansiLexer=*/false, &arena);
+        const auto* ast = NSQLTranslationV1::SqlAST(parsers, query.substr(0, end), "query", issues,
+            NSQLTranslation::SQL_MAX_PARSER_ERRORS, settings.AnsiLexer, &arena);
         if (!ast || !IsTableBindingsPragma(static_cast<const NSQLv1Generated::TSQLv1ParserAST&>(*ast))) {
             return Nothing();
         }
-        return body;
+        return sql.Tail(end);
     }
 
 } // namespace NKikimr::NKqp

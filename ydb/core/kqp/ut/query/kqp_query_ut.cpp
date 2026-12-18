@@ -740,14 +740,10 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         checkQuery(qualified("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
         checkQuery(qualified(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
-        // The parser reads the first line, so any spelling of the pragma shares the plan.
+        // The parser finds the leading pragma, so any spelling of it shares the plan.
         auto otherSpelling = single("tmp_2");
         SubstGlobal(otherSpelling, "PRAGMA ydb.TableBindings = ", "pragma YDB.table_bindings=");
         checkQuery(otherSpelling, EHit::GenericPlan, "[[22u]]", {"tmp_2"});
-        // Another statement on the first line still binds the table, but no plan is shared.
-        auto sameLine = single("tmp_2");
-        SubstGlobal(sameLine, "';\n", "'; ");
-        checkQuery(sameLine, EHit::Miss, "[[22u]]", {"tmp_2"});
         auto otherPragma = single("tmp_2");
         SubstGlobal(otherPragma, "Peephole = \"false\"", "Peephole = \"true\"");
         checkQuery(otherPragma, EHit::Miss, "[[22u]]", {"tmp_2"});
@@ -992,7 +988,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         )");
         checkJoin("tmp_1", "tmp_2", EHit::GenericPlan, "[[55u;66u]]");
 
-        // The bindings pragma must take the first line; elsewhere it still binds the names but no plan is shared.
+        // The bindings pragma must come first; elsewhere it still binds the names but no plan is shared.
         {
             const TString late = TStringBuilder() << prelude << "\n" << BindTables({"/Root/_temp/tmp_2"}) << "SELECT t.v FROM " << BoundTable(0) << " AS t";
             const auto before = hits->Val();

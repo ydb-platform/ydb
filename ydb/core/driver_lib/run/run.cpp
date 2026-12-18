@@ -1979,9 +1979,7 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
     LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
-
-
-NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
+std::optional<NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings>
 GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
 
     NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
@@ -2000,13 +1998,37 @@ GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
     return settings;
 }
 
-NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings
+std::optional<NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings>
 GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
 
     NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings settings;
 
     settings.DatabasePath = effective.GetDatabasePath();
     settings.TableName = effective.GetTableName();
+    if (settings.TableName.empty()) {
+        static std::map<std::string,std::string> defaultTableNames {
+            {"kqp-requests", "kqp_requests"},
+            {"audit-schemeshard", "audit_schemeshard"},
+            {"audit-grpc-proxy", "audit_grpc_proxy"},
+            {"audit-grpc-conn", "audit_grpc_conn"},
+            {"audit-grpc-login", "audit_grpc_login"},
+            {"audit-monitoring", "audit_monitoring"},
+            {"audit-heartbeat", "audit_heartbeat"},
+            {"audit-bsc", "audit_bsc"},
+            {"audit-distconf", "audit_distconf"},
+            {"audit-web-login", "audit_web_login"},
+            {"audit-console", "audit_console"},
+            {"tli-datashard", "tli_datashard"},
+            {"tli-session", "tli_session"}
+        };
+        auto it = defaultTableNames.find(effective.GetSource());
+        if (it != end(defaultTableNames)) {
+            settings.TableName = it->second;
+        } else {
+            Cerr << "LogSinksConfig: Table name is not specified and unknown default table for source=" << effective.GetSource() << Endl;
+            return {};
+        }
+    }
     settings.MaxBatchSize = effective.GetMaxBatchSize();
     settings.FlushBatchSize = effective.GetFlushBatchSize();
 
@@ -2026,7 +2048,11 @@ std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrCo
 
 #define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
              && destination == Class :: GetSinkDestinationName()) {                            \
-        return std::make_shared<Class>(GetSettings(sink));                                     \
+        auto settings = GetSettings(sink);                                                     \
+        if (!settings.has_value()) {                                                           \
+            return nullptr;                                                                    \
+        }                                                                                      \
+        return std::make_shared<Class>(settings.value());                                      \
     }
 
 // Create event sinks

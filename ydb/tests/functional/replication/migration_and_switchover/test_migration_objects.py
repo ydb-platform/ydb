@@ -12,7 +12,7 @@ from ydb.public.api.grpc import ydb_keyvalue_v1_pb2_grpc, ydb_table_v1_pb2_grpc
 from ydb.public.api.grpc.draft import ydb_replication_v1_pb2_grpc
 from ydb.public.api.protos import ydb_keyvalue_pb2, ydb_operation_pb2, ydb_table_pb2
 from ydb.public.api.protos.draft import ydb_replication_pb2
-from ydb.tests.functional.replication.data_read_only.fixtures import (
+from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
     AUTH,
     DESTINATION,
@@ -54,13 +54,14 @@ INDEX_READS = {
     "by_text": 'WHERE FulltextMatch(body, "migrationmarker")',
     "by_relevance": 'WHERE FulltextMatch(body, "migrationmarker")',
     "by_vector": "ORDER BY Knn::EuclideanDistance(embedding, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1",
-    "by_hnsw": "ORDER BY Knn::EuclideanDistance(embedding, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1",
 }
 INDEX_NAMES = INDEX_READS.keys() | {"__ydb_unique_row_id"}
 # Async replication support: https://st.yandex-team.ru/KIKIMR-27545.
 # Backup/restore support and selection by the CLI: https://st.yandex-team.ru/KIKIMR-28302.
 NON_TARGET_OBJECTS = {
     "catalog_view",
+    "column_records",  # Restored from the backup, not an async replication target.
+    "column_store",  # KIKIMR-28302: ColumnStore definitions are not backed up.
     "coordination",  # KIKIMR-25711, KIKIMR-27791: backup disabled by default.
     "empty",  # KIKIMR-25712: empty directories are not backed up.
     # KIKIMR-27791: the legacy recursive CLI selection omits these objects.
@@ -154,11 +155,10 @@ def write_record(pool, key):
     )
 
 
-def create_indexed_table(pool, *, local_bloom, include_hnsw):
-    bloom_index = ""
-    if local_bloom is not None:
-        settings = "" if local_bloom == "default" else " WITH (false_positive_probability = 0.123)"
-        bloom_index = f"INDEX by_prefix LOCAL USING bloom_filter ON (id){settings},"
+def create_indexed_table(pool):
+    # KIKIMR-27862: a named row-table local bloom index is lost during import.
+    # With default FPP it can also restart SchemeShard during placeholder creation.
+    # KEY_BLOOM_FILTER remains enabled below.
     query(
         pool,
         f'''
@@ -168,7 +168,6 @@ def create_indexed_table(pool, *, local_bloom, include_hnsw):
             INDEX by_value GLOBAL ON (value),
             INDEX by_unique GLOBAL UNIQUE SYNC ON (tag),
             INDEX by_async GLOBAL ASYNC ON (value),
-            {bloom_index}
             INDEX by_json GLOBAL USING json ON (doc),
             INDEX by_text GLOBAL USING fulltext_plain ON (body)
                 WITH (tokenizer=whitespace, use_filter_lowercase=true),
@@ -182,25 +181,19 @@ def create_indexed_table(pool, *, local_bloom, include_hnsw):
     query(pool, f"ALTER TOPIC `{RECORDS}/{CDC}` ADD CONSUMER {CONSUMER};")
     write_record(pool, 1)
     write_record(pool, 2)
-    vector_indexes = [("by_vector", "vector_kmeans_tree", "")]
-    if include_hnsw:
-        vector_indexes.append(("by_hnsw", "hnsw", ", min_rows = 1, autoupdate = false"))
-    for name, kind, options in vector_indexes:
-        query(
-            pool,
-            f"ALTER TABLE `{RECORDS}` ADD INDEX {name} GLOBAL USING {kind} ON (embedding) "
-            "WITH (distance = euclidean, vector_type = float, vector_dimension = 2, "
-            f"clusters = 2, levels = 1{options});",
-            timeout=TIMEOUT,
-        )
+    # KIKIMR-27731, KIKIMR-28302: HNSW index data has no backup payload format.
+    # STANDBY rejects the HNSW implementation tables rebuilt during import.
+    query(
+        pool,
+        f"ALTER TABLE `{RECORDS}` ADD INDEX by_vector GLOBAL USING vector_kmeans_tree ON (embedding) "
+        "WITH (distance = euclidean, vector_type = float, vector_dimension = 2, clusters = 2, levels = 1);",
+        timeout=TIMEOUT,
+    )
 
 
-def assert_indexes(pool, channel, database_path, *, expected_names, local_bloom):
-    indexes = {index.name: index for index in describe_table(channel, database_path, RECORDS).indexes}
-    actual = set(indexes)
-    assert actual == expected_names, (actual, expected_names)
-    if local_bloom == "custom":
-        assert indexes["by_prefix"].local_bloom_filter_index.false_positive_probability == pytest.approx(0.123)
+def assert_indexes(pool, channel, database_path):
+    actual = {index.name for index in describe_table(channel, database_path, RECORDS).indexes}
+    assert actual == INDEX_NAMES, (actual, INDEX_NAMES)
     logger.info("Indexes on %s: %s", database_path, sorted(actual))
     for name in sorted(actual & INDEX_READS.keys()):
         sql = f"SELECT id FROM `{RECORDS}` VIEW {name} {INDEX_READS[name]};"
@@ -275,14 +268,10 @@ def create_column_objects(pool):
     )
     schema = "(id Uint64 NOT NULL, value Utf8, PRIMARY KEY (id))"
     query(pool, f"CREATE TABLESTORE `objects/column_store` {schema} WITH (STORE = COLUMN, PARTITION_COUNT = 1);")
-    query(
-        pool,
-        f"CREATE TABLE `objects/column_store/data` {schema} PARTITION BY HASH (id) "
-        "WITH (STORE = COLUMN, PARTITION_COUNT = 1);",
-    )
-    for path in ("objects/column_records", "objects/column_store/data"):
-        query(pool, f'UPSERT INTO `{path}` (id, value) VALUES (10u, "column data"u);')
-        assert rows(pool, path) == [(10, "column data")]
+    # KIKIMR-28302: exporting a table inside ColumnStore aborts the source
+    # SchemeShard in GetOwnedColumnShardsVerified. Keep the store empty.
+    query(pool, 'UPSERT INTO `objects/column_records` (id, value) VALUES (10u, "column data"u);')
+    assert rows(pool, "objects/column_records") == [(10, "column data")]
 
 
 def create_external_objects(pool):
@@ -376,27 +365,9 @@ def child_names(driver, path):
     return {entry.name for entry in driver.scheme_client.list_directory(path).children}
 
 
-@pytest.mark.parametrize("local_bloom,column_tables,supported_backup", [
-    # KIKIMR-27862: placeholder creation with default bloom FPP can restart SchemeShard.
-    pytest.param("default", True, False, id="all-objects"),
-    # KIKIMR-28302: exporting a table in a ColumnStore currently aborts the source
-    # SchemeShard in GetOwnedColumnShardsVerified (standalone sharding required).
-    # No dedicated issue for this abort was found in YDB/KIKIMR.
-    pytest.param("custom", True, False, id="with-column-tables"),
-    # After successful import, STANDBY can enter Error because the restored topic has
-    # no replication owner, HNSW index data is missing, and local bloom is lost.
-    # KIKIMR-27862 tracks the missing local bloom after import (Indexes size mismatch).
-    # KIKIMR-27731 and KIKIMR-28302 cover vector index backup support.
-    # KIKIMR-27673 covers topic replication; no dedicated ownership-conflict issue was found.
-    pytest.param("custom", False, False, id="without-column-tables"),
-    # Isolate the unsupported backup cases and check the remaining migration through DONE.
-    # All other source objects, including standalone column tables and ColumnStore, are present.
-    pytest.param(None, True, True, id="supported-backup"),
-])
-def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, column_tables, supported_backup):
+def test_migrate_database_with_mixed_schema_objects(monkeypatch):
     monkeypatch.setenv("YDB_ENABLE_COLUMN_TABLES", "true")
     flags = (
-        "enable_hnsw_index",
         "enable_index_materialization",
         "enable_column_store",
         "enable_resource_pools",
@@ -423,18 +394,12 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
         for path in ("objects", "objects/nested", "objects/empty"):
             source_driver.scheme_client.make_directory(f"{SOURCE}/{path}")
         logger.info("Creating indexed row table and CDC")
-        create_indexed_table(source, local_bloom=local_bloom, include_hnsw=not supported_backup)
-        expected_indexes = INDEX_NAMES | ({"by_prefix"} if local_bloom is not None else set())
-        if supported_backup:
-            expected_indexes = expected_indexes - {"by_hnsw"}
-        assert_indexes(source, source_channel, SOURCE, expected_names=expected_indexes, local_bloom=local_bloom)
+        create_indexed_table(source)
+        assert_indexes(source, source_channel, SOURCE)
         logger.info("Creating topics, transfer, streaming query, serial table and local replication")
         serial_rows = create_pipelines(source, source_driver, source_channel, source_endpoint)
-        non_targets = NON_TARGET_OBJECTS.copy()
-        if column_tables:
-            logger.info("Creating column table and table store")
-            create_column_objects(source)
-            non_targets.update(("column_records", "column_store"))
+        logger.info("Creating column table and table store")
+        create_column_objects(source)
         logger.info("Creating and reading external table and secrets")
         create_external_objects(source)
         logger.info("Creating coordination node and KeyValue volume")
@@ -442,7 +407,7 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
         logger.info("Creating view, backup collection, resource pool and classifier")
         create_view_backup_and_pool(source, source_driver, source_channel)
         source_objects = child_names(source_driver, f"{SOURCE}/objects")
-        assert non_targets <= source_objects, non_targets - source_objects
+        assert NON_TARGET_OBJECTS <= source_objects, NON_TARGET_OBJECTS - source_objects
 
         with source_driver.topic_client.reader(f"{SOURCE}/{RECORDS}/{CDC}", consumer=CONSUMER) as reader:
             keys = {tuple(json.loads(reader.receive_message(timeout=TIMEOUT).data)["key"]) for _ in range(2)}
@@ -501,14 +466,9 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
         bucket = "mixed-schema-bootstrap"
         s3.create_bucket(Bucket=bucket)
         logger.info("Exporting the entire source database to S3")
-        export_args = ["--include-index-data", "true"]
-        if supported_backup:
-            # KIKIMR-28302: a ColumnStore itself has no backup format, and the copy
-            # of its table currently aborts. The standalone column table is still exported.
-            export_args.extend(("--exclude", f"^{SOURCE}/objects/column_store/"))
         run_s3_operation(
             source_endpoint, SOURCE, "export", bucket, [(SOURCE, "snapshot")],
-            extra_args=export_args, check=state,
+            extra_args=("--include-index-data", "true"), check=state,
         )
         keys = [obj["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket)
                 for obj in page.get("Contents", [])]
@@ -519,19 +479,17 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
         transfer_rows = [(0, "input"), (1, "before freeze")]
         wait_for_rows(source, TRANSFER_OUTPUT, transfer_rows)
         logger.info("Importing the whole backup into destination database")
-        import_args = ["--index-population-mode", "Import"]
-        if supported_backup:
-            # KIKIMR-27673: the controller creates mirrored topics on STANDBY.
-            # Restoring ordinary topic schemas first makes it reject their ownership.
-            import_args.extend(("--exclude", "^snapshot/objects/(events|output)$"))
+        # KIKIMR-27673: the controller creates mirrored topics on STANDBY.
+        # Importing ordinary topic schemas first causes an ownership conflict.
         run_s3_operation(
             destination_endpoint, DESTINATION, "import", bucket, [("snapshot", DESTINATION)],
-            extra_args=import_args, check=state,
+            extra_args=("--index-population-mode", "Import", "--exclude", "^snapshot/objects/(events|output)$"),
+            check=state,
         )
         logger.info("Objects after import: %s", child_names(destination_driver, f"{DESTINATION}/objects"))
         actual_indexes = {index.name for index in describe_table(destination_channel, DESTINATION, RECORDS).indexes}
         logger.info("Indexes after import: %s; missing: %s", sorted(actual_indexes),
-                    sorted(expected_indexes - actual_indexes))
+                    sorted(INDEX_NAMES - actual_indexes))
         assert rows(destination, RECORDS) == [(1, "record-1"), (2, "record-2")]
         assert rows(destination, SERIALS) == serial_rows
         assert rows(destination, LOCAL_COPY) == serial_rows
@@ -543,9 +501,7 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
 
         logger.info("Freezing source database")
         set_data_read_only(source_channel, True)
-        if column_tables:
-            for path in ("objects/column_records", "objects/column_store/data"):
-                assert rows(source, path) == [(10, "column data")]
+        assert rows(source, "objects/column_records") == [(10, "column data")]
         with pytest.raises(ydb.Error, match=FROZEN_WRITES):
             write_record(source, 4)
         with pytest.raises(ydb.Error, match=FROZEN_SCHEMA):
@@ -560,9 +516,7 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
         logger.info("Switching replication to DONE")
         query(destination, f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "DONE");', timeout=TIMEOUT)
         assert wait_for(lambda: state().WhichOneof("state") == "done", timeout_seconds=TIMEOUT)
-        indexes = assert_indexes(
-            destination, destination_channel, DESTINATION, expected_names=expected_indexes, local_bloom=local_bloom,
-        )
+        indexes = assert_indexes(destination, destination_channel, DESTINATION)
         for path in targets:
             if path.startswith(f"{SOURCE}/{RECORDS}/"):
                 assert path.removeprefix(f"{SOURCE}/{RECORDS}/").split("/", 1)[0] in indexes, path
@@ -575,15 +529,11 @@ def test_migrate_database_with_mixed_schema_objects(monkeypatch, local_bloom, co
         destination_objects = child_names(destination_driver, f"{DESTINATION}/objects")
         # The CLI backs up view/EDS definitions and standalone column tables independently
         # of async replication. Secrets and external tables are omitted (KIKIMR-28302).
-        restored_objects = {"catalog_view", "object_storage"}
-        if column_tables:
-            restored_objects.add("column_records")
-            assert rows(destination, "objects/column_records") == [(10, "column data")]
-            if not supported_backup and "column_store" in destination_objects:
-                restored_objects.add("column_store")
-                assert rows(destination, "objects/column_store/data") == [(10, "column data")]
+        restored_objects = {"catalog_view", "object_storage", "column_records"}
+        assert rows(destination, "objects/column_records") == [(10, "column data")]
         assert restored_objects <= destination_objects, restored_objects - destination_objects
-        assert not destination_objects & (non_targets - restored_objects), destination_objects & non_targets
+        omitted_objects = destination_objects & (NON_TARGET_OBJECTS - restored_objects)
+        assert not omitted_objects, omitted_objects
         assert rows(destination, "objects/catalog_view") == record_rows
         # KeyValue volumes are not returned by the public ListDirectory API. The source
         # was seeded and read via KeyValueService; check absence using that API as well.

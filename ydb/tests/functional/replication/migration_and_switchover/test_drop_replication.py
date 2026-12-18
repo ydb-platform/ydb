@@ -8,7 +8,7 @@ import ydb
 
 from ydb.public.api.grpc import ydb_table_v1_pb2_grpc
 from ydb.public.api.protos import ydb_table_pb2
-from ydb.tests.functional.replication.data_read_only.fixtures import (
+from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     AUTH,
     DESTINATION,
     FROZEN_WRITES,

@@ -13,7 +13,7 @@ import ydb
 from ydb.public.api.grpc.draft import ydb_replication_v1_pb2_grpc
 from ydb.public.api.protos import ydb_status_codes_pb2
 from ydb.public.api.protos.draft import ydb_replication_pb2
-from ydb.tests.functional.replication.data_read_only.fixtures import (
+from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
     AUTH,
     DESTINATION,

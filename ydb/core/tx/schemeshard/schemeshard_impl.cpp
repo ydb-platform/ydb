@@ -110,7 +110,7 @@ void TSchemeShard::SubscribeToTempTableOwners() {
     auto ctx = ActorContext();
     auto& TempDirsByOwner = TempDirsState.TempDirsByOwner;
     for (const auto& [ownerActorId, tempTables] : TempDirsByOwner) {
-        ctx.Send(new IEventHandle(ownerActorId, SelfId(),
+        ctx.Send(IEventHandle::Create(ownerActorId, SelfId(),
                                 new TEvSchemeShard::TEvOwnerActorAck(),
                                 IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession));
     }

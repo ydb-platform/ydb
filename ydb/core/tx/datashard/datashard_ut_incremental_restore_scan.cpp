@@ -104,11 +104,11 @@ public:
     }
 
     void AsyncExecute(std::function<void()> cb) {
-        Runtime.Send(new IEventHandle(Impl, Sender, new TCbExecutorActor::TEvExec(cb), 0, 0), 0);
+        Runtime.Send(IEventHandle::Create(Impl, Sender, new TCbExecutorActor::TEvExec(cb), 0, 0), 0);
     }
 
     void Execute(std::function<void()> cb) {
-        Runtime.Send(new IEventHandle(Impl, Sender, new TCbExecutorActor::TEvExec(cb, false), 0, 0), 0);
+        Runtime.Send(IEventHandle::Create(Impl, Sender, new TCbExecutorActor::TEvExec(cb, false), 0, 0), 0);
         Runtime.GrabEdgeEventRethrow<TCbExecutorActor::TEvExecuted>(Sender);
     }
 
@@ -137,7 +137,7 @@ TShardedTableOptions SimpleTable() {
 TMaybe<TPathId> GetTablePathId(TTestActorRuntime& runtime, TActorId sender, TString path) {
     auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
     request->Record.MutableDescribePath()->SetPath(path);
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
 
     auto reply = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDescribeSchemeResult>(sender);
     if (reply->Get()->GetRecord().GetStatus() != NKikimrScheme::EStatus::StatusSuccess) {
@@ -201,7 +201,7 @@ Y_UNIT_TEST_SUITE(IncrementalRestoreScan) {
 
         auto resp = runtime.GrabEdgeEventRethrow<TEvIncrementalRestoreScan::TEvNoMoreData>(sender2);
 
-        runtime.Send(new IEventHandle(resp->Sender, sender2, new TEvIncrementalRestoreScan::TEvFinished(), 0, 0), 0);
+        runtime.Send(IEventHandle::Create(resp->Sender, sender2, new TEvIncrementalRestoreScan::TEvFinished(), 0, 0), 0);
 
         actorExec.Execute([&]() {
             UNIT_ASSERT(driver.LastScan && *driver.LastScan == NTable::EScan::Final);
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(IncrementalRestoreScan) {
         runtime.GrabEdgeEventRethrow<TEvIncrementalRestoreScan::TEvServe>(edgeActor);
 
         auto request = MakeHolder<TEvIncrementalRestoreScan::TEvNoMoreData>();
-        runtime.Send(new IEventHandle(changeSenderActor, edgeActor, request.Release()));
+        runtime.Send(IEventHandle::Create(changeSenderActor, edgeActor, request.Release()));
 
         runtime.GrabEdgeEventRethrow<TEvIncrementalRestoreScan::TEvFinished>(edgeActor);
     }
@@ -321,7 +321,7 @@ Y_UNIT_TEST_SUITE(IncrementalRestoreScan) {
                 records.emplace_back(record.GetOrder(), record.GetPathId(), record.GetBodySize());
 
                 auto request = MakeHolder<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords>(records);
-                runtime.Send(new IEventHandle(changeSenderActor, edgeActor, request.Release()));
+                runtime.Send(IEventHandle::Create(changeSenderActor, edgeActor, request.Release()));
             }
 
             runtime.GrabEdgeEventRethrow<NChangeExchange::TEvChangeExchange::TEvRequestRecords>(edgeActor);
@@ -331,7 +331,7 @@ Y_UNIT_TEST_SUITE(IncrementalRestoreScan) {
                 records.emplace_back(recordPtr);
 
                 auto request = MakeHolder<NChangeExchange::TEvChangeExchange::TEvRecords>(records);
-                runtime.Send(new IEventHandle(changeSenderActor, edgeActor, request.Release()));
+                runtime.Send(IEventHandle::Create(changeSenderActor, edgeActor, request.Release()));
             }
 
             runtime.GrabEdgeEventRethrow<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>(edgeActor);
@@ -341,7 +341,7 @@ Y_UNIT_TEST_SUITE(IncrementalRestoreScan) {
 
         {
             auto request = MakeHolder<TEvIncrementalRestoreScan::TEvNoMoreData>();
-            runtime.Send(new IEventHandle(changeSenderActor, edgeActor, request.Release()));
+            runtime.Send(IEventHandle::Create(changeSenderActor, edgeActor, request.Release()));
 
             runtime.GrabEdgeEventRethrow<TEvIncrementalRestoreScan::TEvFinished>(edgeActor);
         }

@@ -74,7 +74,7 @@ public:
             /*count*/ 1, /*user*/ "", TMaybe<ui64>(resourceId));
         request->Record.SetTraceId("deadline-test");
         request->Record.SetFreeWorkerAfterMs(freeAfterMs);
-        Runtime.Send(new IEventHandle(Manager, Allocator, request.Release()));
+        Runtime.Send(IEventHandle::Create(Manager, Allocator, request.Release()));
         auto response = Runtime.GrabEdgeEvent<TEvAllocateWorkersResponse>(
             Allocator, TDuration::Seconds(1));
         UNIT_ASSERT(response && response->Get()->Record.HasWorkers());
@@ -84,13 +84,13 @@ public:
     void Expire()
     {
         Sleep(TDuration::MilliSeconds(2));
-        Runtime.Send(new IEventHandle(Manager, Allocator, new TEvents::TEvWakeup()));
+        Runtime.Send(IEventHandle::Create(Manager, Allocator, new TEvents::TEvWakeup()));
         Synchronize();
     }
 
     void Synchronize()
     {
-        Runtime.Send(new IEventHandle(Manager, Allocator, new TEvQueryStatus()));
+        Runtime.Send(IEventHandle::Create(Manager, Allocator, new TEvQueryStatus()));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvQueryStatusResponse>(
             Allocator, TDuration::Seconds(1)));
     }
@@ -107,7 +107,7 @@ Y_UNIT_TEST_SUITE(LocalWorkerManagerTest)
             fixture.Allocate(101);
             const auto sender = matchingSender ? fixture.Allocator : fixture.Runtime.AllocateEdgeActor();
             for (int attempt = 0; attempt < 2; ++attempt) {
-                fixture.Runtime.Send(new IEventHandle(
+                fixture.Runtime.Send(IEventHandle::Create(
                     fixture.Manager, sender, new TEvFreeWorkersNotify(101)));
                 fixture.Synchronize();
                 UNIT_ASSERT_VALUES_EQUAL(fixture.Options.Counters.ActiveWorkers->Val(), 0);
@@ -127,7 +127,7 @@ Y_UNIT_TEST_SUITE(LocalWorkerManagerTest)
                 fixture.Allocate(101);
                 fixture.Allocate((1ULL << 40) + 101);
                 UNIT_ASSERT_VALUES_EQUAL(fixture.Options.Counters.ActiveWorkers->Val(), 2);
-                fixture.Runtime.Send(new IEventHandle(
+                fixture.Runtime.Send(IEventHandle::Create(
                     fixture.Manager, fixture.Allocator, new TEvents::TEvPoison()));
                 fixture.Synchronize();
             } catch (...) {

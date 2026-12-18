@@ -32,7 +32,7 @@ struct TTestEnv {
 
     void ReportHealth(const TActorId& sender, ui64 round, bool isBuffer,
             TDDiskState::EComponentStatus status, TDuration lifetime, TString reason = {}, TString storagePoolName = {}) {
-        Runtime.Send(new IEventHandle(Board, sender, new TEvWhiteboard::TEvDDiskHealthUpdate(
+        Runtime.Send(IEventHandle::Create(Board, sender, new TEvWhiteboard::TEvDDiskHealthUpdate(
             PDiskId, SlotId, round, isBuffer, status, std::move(reason), lifetime, std::move(storagePoolName))));
     }
 
@@ -48,11 +48,11 @@ struct TTestEnv {
         update->Record.SetAvailableSize(768);
         update->Record.SetTotalSize(1024);
         update->Record.SetStoragePoolName("ddisk-pool");
-        Runtime.Send(new IEventHandle(Board, sender, update));
+        Runtime.Send(IEventHandle::Create(Board, sender, update));
     }
 
     void Delete(const TActorId& sender, ui64 round, bool isBuffer) {
-        Runtime.Send(new IEventHandle(Board, sender,
+        Runtime.Send(IEventHandle::Create(Board, sender,
             new TEvWhiteboard::TEvDDiskStateDelete(PDiskId, SlotId, round, isBuffer)));
     }
 
@@ -60,7 +60,7 @@ struct TTestEnv {
         auto* request = new TEvWhiteboard::TEvPDiskStateRequest;
         request->Record.SetIncludeDDiskState(includeDDiskState);
         request->Record.SetChangedSince(changedSince);
-        Runtime.Send(new IEventHandle(Board, Client, request));
+        Runtime.Send(IEventHandle::Create(Board, Client, request));
         return Runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvPDiskStateResponse>(Client)->Get()->Record;
     }
 

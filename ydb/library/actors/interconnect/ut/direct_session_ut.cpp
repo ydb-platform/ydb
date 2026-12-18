@@ -196,7 +196,7 @@ void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
 }
 
 TAutoPtr<IEventHandle> MakeRequest(const TActorId& recipient, const TActorId& sender, ui64 seq) {
-    return new IEventHandle(recipient, sender, new TEvTest(seq));
+    return IEventHandle::Create(recipient, sender, new TEvTest(seq));
 }
 
 } // namespace

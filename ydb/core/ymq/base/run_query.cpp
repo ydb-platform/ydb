@@ -40,7 +40,7 @@ namespace NKikimr::NSQS {
         if (sendAfter == TDuration::Zero()) {
             ctx.Send(kqpActor, ev.Release());
         } else {
-            TActivationContext::Schedule(sendAfter, new IEventHandle(kqpActor, ctx.SelfID, ev.Release()));
+            TActivationContext::Schedule(sendAfter, IEventHandle::Create(kqpActor, ctx.SelfID, ev.Release()));
         }
     }
 

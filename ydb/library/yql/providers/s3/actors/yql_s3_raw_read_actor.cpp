@@ -284,10 +284,10 @@ private:
     static void OnDownloadFinished(NActors::TActorSystem* actorSystem, NActors::TActorId selfId, const TString& requestId,
         IHTTPGateway::TResult&& result, size_t pathInd, const TString path) {
         if (!result.Issues) {
-            actorSystem->Send(new NActors::IEventHandle(
+            actorSystem->Send(NActors::IEventHandle::Create(
                 selfId, NActors::TActorId(), new TEvS3Provider::TEvReadResult(std::move(result.Content), requestId, pathInd, path)));
         } else {
-            actorSystem->Send(new NActors::IEventHandle(
+            actorSystem->Send(NActors::IEventHandle::Create(
                 selfId, NActors::TActorId(), new TEvS3Provider::TEvReadError(std::move(result.Issues), requestId, pathInd, path)));
         }
     }

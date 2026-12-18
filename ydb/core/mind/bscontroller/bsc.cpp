@@ -820,7 +820,7 @@ void TBlobStorageController::ReconcileDataCenterStates() {
     Send(SelfId(), request.release());
     if (!DataCenterRetryScheduled) {
         DataCenterRetryScheduled = true;
-        TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvReconcileDataCenterStates,
+        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvReconcileDataCenterStates,
             0, SelfId(), {}, nullptr, 0));
     }
 }
@@ -880,7 +880,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerConfigResponse:
                     record.SetErrorReason(errorReason);
                 }
 
-                auto h = std::make_unique<IEventHandle>(req.Sender, SelfId(), response.release(), 0, req.Cookie);
+                auto h = IEventHandle::CreateUnique(req.Sender, SelfId(), response.release(), 0, req.Cookie);
                 if (req.InterconnectSession) {
                     h->Rewrite(TEvInterconnect::EvForward, req.InterconnectSession);
                 }
@@ -917,7 +917,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
     // prepare the response
     auto response = std::make_unique<TEvBlobStorage::TEvControllerDistconfResponse>();
     auto& rr = response->Record;
-    auto h = std::make_unique<IEventHandle>(ev->Sender, SelfId(), response.release(), 0, ev->Cookie);
+    auto h = IEventHandle::CreateUnique(ev->Sender, SelfId(), response.release(), 0, ev->Cookie);
     if (ev->InterconnectSession) {
         h->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
@@ -1339,25 +1339,25 @@ void TBlobStorageController::PassAway() {
     }
     for (TActorId *ptr : {&SelfHealId, &GroupStateActorId, &StatProcessorActorId, &SystemViewsCollectorId, &ClusterBalanceActorId}) {
         if (const TActorId actorId = std::exchange(*ptr, {})) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
     for (const auto& [id, info] : GroupMap) {
         if (const auto& actorId = info->VirtualGroupSetupMachineId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
     for (const auto& [groupId, info] : BlobDepotDeleteQueue) {
         if (const auto& actorId = info.VirtualGroupSetupMachineId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
     if (CmsPipe) {
         NTabletPipe::CloseAndForgetClient(SelfId(), CmsPipe);
     }
-    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
+    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
         nullptr, 0));
-    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(SelfId().NodeId()),
         SelfId(), nullptr, 0));
     if (ConsoleInteraction) {
         ConsoleInteraction->Stop();
@@ -1739,7 +1739,7 @@ void TBlobStorageController::Handle(NStorage::TEvNodeConfigInvokeOnRootResult::T
         }
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         ev->Record.CopyFrom(cmd.Request);
-        TActivationContext::Schedule(cmd.Timer.Next(), new IEventHandle(
+        TActivationContext::Schedule(cmd.Timer.Next(), IEventHandle::Create(
             MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), ev.release(), 0, it->first));
     } else {
         if (cmd.Alarmed) {

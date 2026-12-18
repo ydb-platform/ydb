@@ -75,7 +75,7 @@ Y_UNIT_TEST_SUITE(TProxyActorTest) {
         // drop link between 2 nodes
         {
             runtime.Send(
-                new IEventHandle(
+                IEventHandle::Create(
                     runtime.GetInterconnectProxy(0, 1),
                     TActorId(),
                     new TEvInterconnect::TEvDisconnect()),

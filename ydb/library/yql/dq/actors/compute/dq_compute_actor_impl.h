@@ -683,13 +683,13 @@ protected:
             }
 
             if (Channels) {
-                TAutoPtr<NActors::IEventHandle> handle = new NActors::IEventHandle(Channels->SelfId(), this->SelfId(),
+                TAutoPtr<NActors::IEventHandle> handle = NActors::IEventHandle::Create(Channels->SelfId(), this->SelfId(),
                     new NActors::TEvents::TEvPoison);
                 Channels->Receive(handle);
             }
 
             if (Checkpoints) {
-                TAutoPtr<NActors::IEventHandle> handle = new NActors::IEventHandle(Checkpoints->SelfId(), this->SelfId(),
+                TAutoPtr<NActors::IEventHandle> handle = NActors::IEventHandle::Create(Checkpoints->SelfId(), this->SelfId(),
                     new NActors::TEvents::TEvPoison);
                 Checkpoints->Receive(handle);
             }
@@ -1422,7 +1422,7 @@ protected:
                 Channels->SetCheckpointsSupport();
             }
         }
-        TAutoPtr<NActors::IEventHandle> handle = new NActors::IEventHandle(Checkpoints->SelfId(), ev->Sender, ev->Release().Release());
+        TAutoPtr<NActors::IEventHandle> handle = NActors::IEventHandle::Create(Checkpoints->SelfId(), ev->Sender, ev->Release().Release());
         Checkpoints->Receive(handle);
     }
 

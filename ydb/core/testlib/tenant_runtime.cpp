@@ -1000,7 +1000,7 @@ void TTenantTestRuntime::Setup(bool createTenantPools)
 
         // Get list of nodes to reveal IC ports.
 
-        Send(new IEventHandle(GetNameserviceActorId(), Sender, new TEvInterconnect::TEvListNodes));
+        Send(IEventHandle::Create(GetNameserviceActorId(), Sender, new TEvInterconnect::TEvListNodes));
         TAutoPtr<IEventHandle> handle;
         auto reply1 = GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
 
@@ -1210,7 +1210,7 @@ void CheckTenantPoolStatus(TTenantTestRuntime &runtime,
                            THashMap<TString, NKikimrTenantPool::TSlotStatus> status,
                            ui32 nodeId)
 {
-    runtime.Send(new IEventHandle(MakeTenantPoolID(runtime.GetNodeId(nodeId)),
+    runtime.Send(IEventHandle::Create(MakeTenantPoolID(runtime.GetNodeId(nodeId)),
                                   runtime.Sender,
                                   new TEvTenantPool::TEvGetStatus));
     TAutoPtr<IEventHandle> handle;

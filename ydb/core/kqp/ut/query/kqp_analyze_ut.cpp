@@ -135,7 +135,7 @@ Y_UNIT_TEST_QUAD(AnalyzeOptimizerCache, AnalyzeFirst, CompileCacheV2) {
         query.MutableTxControl()->set_commit_tx(true);
         query.MutableQueryCachePolicy()->set_keep_in_cache(true);
         query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC);
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), edge, request.release()));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), edge, request.release()));
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(edge, TDuration::Seconds(30));
         UNIT_ASSERT(response);
         const auto& record = response->Get()->Record;
@@ -170,7 +170,7 @@ Y_UNIT_TEST_QUAD(AnalyzeOptimizerCache, AnalyzeFirst, CompileCacheV2) {
             // optimizer selection without reconstructing IsAnalyze in the test.
             for (bool analyzeRequest : {false, true}) {
                 const auto before = successes->Val();
-                runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(
+                runtime.Send(IEventHandle::Create(service, edge, new TEvKqp::TEvRecompileRequest(
                     token, "", uids[analyzeRequest], Nothing(), /*isQueryActionPrepare=*/false,
                     TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
                     std::make_shared<std::atomic<bool>>(true), context)));
@@ -504,7 +504,7 @@ Y_UNIT_TEST_TWIN(RetryPreservesSampleRate, ColumnShard) {
         const auto gateway = ev->Sender;
         const auto cache = ev->GetRecipientRewrite();
         ev.Reset();
-        runtime.Send(new IEventHandle(gateway, cache,
+        runtime.Send(IEventHandle::Create(gateway, cache,
             new TEvPipeCache::TEvDeliveryProblem(table.SaTabletId, true)),
             gateway.NodeId() - runtime.GetFirstNodeId(), true);
     });
@@ -757,7 +757,7 @@ Y_UNIT_TEST(AnalyzeContinuesOnQueryAbort) {
                 return;
             }
             const TActorId target = ev->Sender;
-            auto* handle = new IEventHandle(
+            auto* handle = IEventHandle::Create(
                 target, TActorId(),
                 new TEvKqp::TEvAbortExecution(
                     NYql::NDqProto::StatusIds::TIMEOUT,

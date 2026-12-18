@@ -810,7 +810,7 @@ private:
 
             if (auto delay = ShardTimeout()) {
                 TlsActivationContext->Schedule(
-                    *delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(read.Id, read.LastSeqNo))
+                    *delay, IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(read.Id, read.LastSeqNo))
                 );
             }
         }
@@ -1282,7 +1282,7 @@ private:
 
         if (auto delay = ShardTimeout()) {
             TlsActivationContext->Schedule(
-                *delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(readId, lastSeqNo))
+                *delay, IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(readId, lastSeqNo))
             );
         }
     }
@@ -1332,7 +1332,7 @@ private:
                 {"readId", failedRead.Id},
                 {"delay", delay});
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedRead.Id, failedRead.LastSeqNo, /*instantStart = */ true))
+                delay, IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedRead.Id, failedRead.LastSeqNo, /*instantStart = */ true))
             );
         }
     }
@@ -1371,7 +1371,7 @@ private:
                 {"lockId", failedLock.Id},
                 {"delay", delay});
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryLock(failedLock.Id, /*instantStart = */ true))
+                delay, IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvRetryLock(failedLock.Id, /*instantStart = */ true))
             );
         }
     }
@@ -1412,7 +1412,7 @@ private:
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, LookupActorStateSpan.GetTraceId());
 
         SchemeCacheRequestTimeoutTimer = CreateLongTimer(TlsActivationContext->AsActorContext(), SchemeCacheRequestTimeout,
-            new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvSchemeCacheRequestTimeout()));
+            IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvSchemeCacheRequestTimeout()));
     }
 
     bool AllReadsFinished() const {

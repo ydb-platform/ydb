@@ -225,7 +225,7 @@ void DoPQReadInfoRequest(std::unique_ptr<IRequestOpCtx> ctx, const NKikimr::NGRp
     YDB_LOG_ENSURE(ev,
         {"reason", "unexpected request type for PQ read info"});
 
-    auto evHandle = std::make_unique<NActors::IEventHandle>(
+    auto evHandle = NActors::IEventHandle::CreateUnique(
         NGRpcProxy::V1::GetPQReadServiceActorID(),
         NGRpcProxy::V1::GetPQReadServiceActorID(),
         ev

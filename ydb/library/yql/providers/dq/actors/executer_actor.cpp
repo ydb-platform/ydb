@@ -244,7 +244,7 @@ private:
             StartCounter("AllocateWorkersUs");
         }
 
-        TActivationContext::Send(new IEventHandle(
+        TActivationContext::Send(IEventHandle::Create(
             GwmActorId,
             resourceAllocator,
             allocateRequest.Release(),
@@ -468,7 +468,7 @@ private:
     }
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-        return new IEventHandle(self, parentId, new TEvents::TEvWakeup(), 0);
+        return IEventHandle::Create(self, parentId, new TEvents::TEvWakeup(), 0);
     }
 
     void OnWakeup() {

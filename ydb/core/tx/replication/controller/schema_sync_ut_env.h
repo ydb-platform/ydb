@@ -357,7 +357,7 @@ public:
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
+            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
                 new TEvents::TEvWakeup(TServiceGate::ReleaseSchemaResultsTag)));
         }
     }
@@ -369,13 +369,13 @@ public:
         controller.SetTabletId(ControllerId);
         controller.SetGeneration(Generation(ControllerId));
         id.Serialize(*ev->Record.MutableWorker());
-        Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(), ev.Release()));
+        Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(), ev.Release()));
     }
 
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
+            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
                 new TEvents::TEvWakeup(TServiceGate::ReleaseTag)));
         }
     }
@@ -395,7 +395,7 @@ public:
         }
         AllocateHeld->store(hold);
         if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
+            runtime.Send(IEventHandle::Create(TxProxyGate, Destination.GetSender(),
                 new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
         }
     }
@@ -519,7 +519,7 @@ private:
     ui32 Generation(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tabletId, 0)));
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tabletId, 0)));
         const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
         return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
     }

@@ -990,7 +990,7 @@ void TConfigsManager::FailReplaceConfig(TActorId Sender, const TString& error, c
     auto *issue = resp->Record.AddIssues();
     issue->set_severity(NYql::TSeverityIds::S_ERROR);
     issue->set_message(error);
-    auto response = MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, resp.Release());
+    auto response = NActors::IEventHandle::CreateHolder(Sender, ctx.SelfID, resp.Release());
     ctx.Send(response.Release());
 }
 
@@ -1330,7 +1330,7 @@ void TConfigsManager::ScheduleSubscriptionsCleanup(const TActorContext &ctx)
     auto *event = new TConfigsManager::TEvPrivate::TEvCleanupSubscriptions;
     SubscriptionsCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(5),
-                    new IEventHandle(SelfId(), SelfId(), event),
+                    IEventHandle::Create(SelfId(), SelfId(), event),
                     AppData(ctx)->SystemPoolId,
                     SubscriptionsCleanupTimerCookieHolder.Get());
 }
@@ -1344,7 +1344,7 @@ void TConfigsManager::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(15),
-                    new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvCleanupLog),
+                    IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvCleanupLog),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }
@@ -1374,7 +1374,7 @@ void TConfigsManager::HandleUnauthorized(TEvConsole::TEvSetYamlConfigRequest::TP
 }
 
 void TConfigsManager::SendInReply(const TActorId& sender, const TActorId& icSession, std::unique_ptr<IEventBase> ev, ui64 cookie) {
-    auto h = std::make_unique<IEventHandle>(sender, SelfId(), ev.release(), 0, cookie);
+    auto h = IEventHandle::CreateUnique(sender, SelfId(), ev.release(), 0, cookie);
     if (icSession) {
         h->Rewrite(TEvInterconnect::EvForward, icSession);
     }

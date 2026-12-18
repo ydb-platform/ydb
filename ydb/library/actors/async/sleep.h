@@ -55,7 +55,7 @@ namespace NActors::NDetail {
                 Bridge->Ref();
                 TActivationContext::Schedule(
                     When,
-                    new IEventHandle(
+                    IEventHandle::Create(
                         selfId,
                         {},
                         new TEvents::TEvResumeRunnable(Bridge.Get()),

@@ -109,7 +109,7 @@ public:
                 context = Context_;
             }
             if (observer) {
-                NActors::TActivationContext::Send(new NActors::IEventHandle(observer, {},
+                NActors::TActivationContext::Send(NActors::IEventHandle::Create(observer, {},
                     new NWorkloadManager::TEvWmStateChanged(state, std::move(context.PoolId), std::move(context.ClassifiedBy)),
                     0, observerCookie));
             }

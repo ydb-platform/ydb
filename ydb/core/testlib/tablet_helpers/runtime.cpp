@@ -204,7 +204,7 @@ namespace NKikimr {
 
             // We synchronously kill user part of the tablet to stop user-level logic at current event
             // However we don't kill the system part because tests historically expect pending commits to finish
-            runtime.Send(new IEventHandle(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
+            runtime.Send(IEventHandle::Create(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
             // Wait for the tablet to boot or to become deleted
             TDispatchOptions rebootOptions;
             rebootOptions.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvRestored, 2));
@@ -278,7 +278,7 @@ namespace NKikimr {
             }
 
             // Replace the event with PoisonPill in order to kill PipeClient or PipeServer
-            runtime.Send(new IEventHandle(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
+            runtime.Send(IEventHandle::Create(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
 
             return TTestActorRuntime::EEventAction::DROP;
         }
@@ -451,7 +451,7 @@ namespace NKikimr {
 
     TActorId ResolveTablet(TTestActorRuntime &runtime, ui64 tabletId, ui32 nodeIndex, bool sysTablet) {
         auto sender = runtime.AllocateEdgeActor(nodeIndex);
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), sender,
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender,
             new TEvTabletResolver::TEvForward(tabletId, nullptr)),
             nodeIndex, true);
         auto ev = runtime.GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
@@ -464,13 +464,13 @@ namespace NKikimr {
     }
 
     void ForwardToTablet(TTestActorRuntime &runtime, ui64 tabletId, const TActorId& sender, IEventBase *ev, ui32 nodeIndex, bool sysTablet) {
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), sender,
-            new TEvTabletResolver::TEvForward(tabletId, new IEventHandle(TActorId(), sender, ev), { },
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender,
+            new TEvTabletResolver::TEvForward(tabletId, IEventHandle::Create(TActorId(), sender, ev), { },
                 sysTablet ? TEvTabletResolver::TEvForward::EActor::SysTablet : TEvTabletResolver::TEvForward::EActor::Tablet)), nodeIndex);
     }
 
     void InvalidateTabletResolverCache(TTestActorRuntime &runtime, ui64 tabletId, ui32 nodeIndex) {
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
             new TEvTabletResolver::TEvTabletProblem(tabletId, TActorId())), nodeIndex);
     }
 
@@ -813,7 +813,7 @@ namespace NKikimr {
     }
 
     void WaitScheduledEvents(TTestActorRuntime &runtime, TDuration delay, const TActorId &sender, ui32 nodeIndex) {
-        runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), delay, nodeIndex);
+        runtime.Schedule(IEventHandle::Create(sender, sender, new TEvents::TEvWakeup()), delay, nodeIndex);
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(handle);
     }

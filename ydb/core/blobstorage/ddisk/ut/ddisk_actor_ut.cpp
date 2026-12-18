@@ -115,7 +115,7 @@ class TTestContext {
 
     static void SendFromPDisk(TTestActorSystem& runtime, const TActorId& sender, const TActorId& recipient,
             IEventBase* ev, ui64 cookie = 0) {
-        runtime.Send(new IEventHandle(recipient, sender, ev, 0, cookie), NodeId);
+        runtime.Send(IEventHandle::Create(recipient, sender, ev, 0, cookie), NodeId);
     }
 
 public:
@@ -341,7 +341,7 @@ public:
 
     void DrainReadyIntegrityTraffic(const TDiskHandle& disk) {
         const auto sentinel = Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        Runtime.Send(new IEventHandle(sentinel, Edge, new TEvents::TEvWakeup()), NodeId);
+        Runtime.Send(IEventHandle::Create(sentinel, Edge, new TEvents::TEvWakeup()), NodeId);
         for (;;) {
             auto raw = Runtime.WaitForEdgeActorEvent({disk.PDiskEdge, sentinel});
             if (raw->Recipient == sentinel) {
@@ -752,7 +752,7 @@ public:
 };
 
 void SendToDDisk(TTestContext& ctx, const TActorId& serviceId, IEventBase* event, ui64 cookie = 0) {
-    ctx.Runtime.Send(new IEventHandle(serviceId, ctx.Edge, event, 0, cookie), NodeId);
+    ctx.Runtime.Send(IEventHandle::Create(serviceId, ctx.Edge, event, 0, cookie), NodeId);
 }
 
 template<typename TResponseEvent>
@@ -880,7 +880,7 @@ NDDisk::TQueryCredentials Connect(
                     raw->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
                 UNIT_ASSERT(raw->Offset + data.size() <= chunk.size());
                 memcpy(chunk.Detach() + raw->Offset, data.data(), data.size());
-                ctx.Runtime.Send(new IEventHandle(event->Sender, event->Recipient,
+                ctx.Runtime.Send(IEventHandle::Create(event->Sender, event->Recipient,
                     new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""), 0, event->Cookie), NodeId);
             } else if (event->GetTypeRewrite() == NDDisk::TEvRegisterPersistentBufferResult::EventType) {
                 const auto& result = event->CastAsLocal<NDDisk::TEvRegisterPersistentBufferResult>()->Record;
@@ -898,7 +898,7 @@ NDDisk::TQueryCredentials Connect(
 
 void AssertNoClientReplyBeforeSentinel(TTestContext& ctx, TStringBuf message) {
     const TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-    ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+    ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
     for (;;) {
         auto ev = ctx.Runtime.WaitForEdgeActorEvent(ctx.ClientWaitEdges({sentinelEdge}));
         if (ctx.ConsumeUnsolicitedPDiskEvent(ev)) {
@@ -1000,7 +1000,7 @@ public:
                 UNIT_ASSERT(!msg.ForgetChunks.empty());
                 Releases.push_back(msg.ForgetChunks);
                 if (AcknowledgeForget) {
-                    Ctx.Runtime.Send(new IEventHandle(Parent, Disk.PDiskEdge,
+                    Ctx.Runtime.Send(IEventHandle::Create(Parent, Disk.PDiskEdge,
                         new NPDisk::TEvChunkForgetResult(NKikimrProto::OK, 0)), NodeId);
                 }
                 return false;
@@ -1045,7 +1045,7 @@ public:
         UNIT_ASSERT(Reserve);
         auto reply = std::make_unique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, 0);
         reply->ChunkIds = std::move(chunks);
-        Ctx.Runtime.Send(new IEventHandle(Reserve->Sender, Disk.PDiskEdge, reply.release(), 0, Reserve->Cookie), NodeId);
+        Ctx.Runtime.Send(IEventHandle::Create(Reserve->Sender, Disk.PDiskEdge, reply.release(), 0, Reserve->Cookie), NodeId);
         Reserve.reset();
     }
 
@@ -1111,7 +1111,7 @@ public:
             }
             CompleteSuccessfully(op);
         } else {
-            ActorSystem->Send(new IEventHandle(Edge, {}, new TEvUringRequest(op)));
+            ActorSystem->Send(IEventHandle::Create(Edge, {}, new TEvUringRequest(op)));
         }
         return true;
     }
@@ -1493,7 +1493,7 @@ public:
         // Multiple mailbox barriers drain continuations without advancing the test
         // clock into a shutdown stall when no producers remain.
         for (ui32 i = 0; i < 10; ++i) {
-            Ctx.Runtime.Send(new IEventHandle(Barrier, Ctx.Edge, new TEvents::TEvWakeup), NodeId);
+            Ctx.Runtime.Send(IEventHandle::Create(Barrier, Ctx.Edge, new TEvents::TEvWakeup), NodeId);
             Ctx.Runtime.WaitForEdgeActorEvent({Barrier});
         }
     }
@@ -1566,7 +1566,7 @@ public:
             IEventBase* result = io.Write
                 ? static_cast<IEventBase*>(new NPDisk::TEvChunkWriteRawResult(ok ? NKikimrProto::OK : NKikimrProto::ERROR, "injected"))
                 : static_cast<IEventBase*>(new NPDisk::TEvChunkReadRawResult(TRope(data)));
-            Ctx.Runtime.Send(new IEventHandle(io.Event->Sender, Disk.PDiskEdge, result, 0, io.Event->Cookie), NodeId);
+            Ctx.Runtime.Send(IEventHandle::Create(io.Event->Sender, Disk.PDiskEdge, result, 0, io.Event->Cookie), NodeId);
         }
     }
 
@@ -1673,7 +1673,7 @@ public:
             ? static_cast<IEventBase*>(new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::OK, std::nullopt,
                 selector.VChunkIndex, selector.OffsetInBytes, size, TRope(data), MakeBlockChecksums(data)))
             : static_cast<IEventBase*>(new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt, TRope(data), MakeBlockChecksums(data)));
-        Ctx.Runtime.Send(new IEventHandle(ev.Sender, Source, result, 0, ev.Cookie), NodeId);
+        Ctx.Runtime.Send(IEventHandle::Create(ev.Sender, Source, result, 0, ev.Cookie), NodeId);
     }
 
     NDDisk::TBlockSelector SourceSelector(size_t index) const {
@@ -1694,7 +1694,7 @@ public:
         IEventBase* result = ev.GetTypeRewrite() == NDDisk::TEvReadPersistentBuffer::EventType
             ? static_cast<IEventBase*>(new NDDisk::TEvReadPersistentBufferResult(status, "source failed"))
             : static_cast<IEventBase*>(new NDDisk::TEvReadResult(status, "source failed"));
-        Ctx.Runtime.Send(new IEventHandle(ev.Sender, Source, result, 0, ev.Cookie), NodeId);
+        Ctx.Runtime.Send(IEventHandle::Create(ev.Sender, Source, result, 0, ev.Cookie), NodeId);
     }
 
     void Stop(bool broken, bool poison = false) {
@@ -1838,7 +1838,7 @@ void AssertActorDies(TTestContext& ctx, const TActorId& actorId) {
 #endif
 
 void AdvanceDDiskTestTime(TTestContext& ctx, TDuration duration) {
-    ctx.Runtime.Schedule(duration, new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+    ctx.Runtime.Schedule(duration, IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
     WaitFromDDisk<TEvents::TEvWakeup>(ctx);
 }
 
@@ -2280,7 +2280,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     ? static_cast<IEventBase*>(new NPDisk::TEvChunkReserveResult(NKikimrProto::CORRUPTED, 0, errorReason))
                     : static_cast<IEventBase*>(new TEvents::TEvUndelivered(NPDisk::TEvChunkReserve::EventType,
                         TEvents::TEvUndelivered::ReasonActorUnknown));
-                ctx.Runtime.Send(new IEventHandle(shutdown.Parent, disk.PDiskEdge, reply,
+                ctx.Runtime.Send(IEventHandle::Create(shutdown.Parent, disk.PDiskEdge, reply,
                     0, shutdown.Reserve->Cookie), NodeId);
                 shutdown.Reserve.reset();
             }
@@ -3037,11 +3037,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
                 const auto timerEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
                 ctx.Runtime.Schedule(stoppedAt + TDuration::Minutes(1) - TDuration::MicroSeconds(1),
-                    new IEventHandle(timerEdge, {}, new TEvents::TEvWakeup()), nullptr, NodeId);
+                    IEventHandle::Create(timerEdge, {}, new TEvents::TEvWakeup()), nullptr, NodeId);
                 ctx.Runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(timerEdge, false);
                 UNIT_ASSERT_VALUES_EQUAL(stalled->Val(), 0);
                 ctx.Runtime.Schedule(stoppedAt + TDuration::Minutes(1) + TDuration::MicroSeconds(1),
-                    new IEventHandle(timerEdge, {}, new TEvents::TEvWakeup()), nullptr, NodeId);
+                    IEventHandle::Create(timerEdge, {}, new TEvents::TEvWakeup()), nullptr, NodeId);
                 ctx.Runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(timerEdge, false);
                 UNIT_ASSERT_VALUES_EQUAL(stalled->Val(), 2);
                 ctx.Runtime.FilterEnqueue = {};
@@ -3066,8 +3066,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     finishParent();
                 } else {
                     finishPB();
-                    ctx.Runtime.Send(new IEventHandle(actorId, pbActorId, new TEvents::TEvGone()), NodeId);
-                    ctx.Runtime.Send(new IEventHandle(actorId, pbActorId, new TEvents::TEvGone()), NodeId);
+                    ctx.Runtime.Send(IEventHandle::Create(actorId, pbActorId, new TEvents::TEvGone()), NodeId);
+                    ctx.Runtime.Send(IEventHandle::Create(actorId, pbActorId, new TEvents::TEvGone()), NodeId);
                 }
                 // Process the first actor's completion and Gone before checking the
                 // other actor still fences the parent's notification to Warden.
@@ -3140,7 +3140,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStoppingRejects<NDDisk::TEvConnect>(ctx, parentId);
         UNIT_ASSERT(poison);
         for (ui32 invalid = 0; invalid != 3; ++invalid) {
-            ctx.Runtime.Send(new IEventHandle(parentId, invalid == 0 ? decoy : pbId,
+            ctx.Runtime.Send(IEventHandle::Create(parentId, invalid == 0 ? decoy : pbId,
                 new TEvents::TEvUndelivered(invalid == 2 ? TEvents::TEvWakeup::EventType : TEvents::TSystem::Poison,
                     TEvents::TEvUndelivered::ReasonActorUnknown), 0,
                 poison->Cookie + (invalid == 1)), NodeId);
@@ -3436,7 +3436,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 const auto id = timer->Get<NDDisk::TDDiskActor::TEvPrivate::TEvRetryIODelayed>()->Id;
                 const auto recipient = timer->Recipient;
                 ctx.Runtime.Send(std::move(timer), NodeId);
-                ctx.Runtime.Send(new IEventHandle(recipient, {},
+                ctx.Runtime.Send(IEventHandle::Create(recipient, {},
                     new NDDisk::TDDiskActor::TEvPrivate::TEvRetryIODelayed(id)), NodeId);
             }
             AssertStatus(SendToDDiskAndWait<NDDisk::TEvReadResult>(ctx, disk.ServiceId,
@@ -3502,7 +3502,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const auto writes = counters->GetSubgroup("operation", "Write");
         UNIT_ASSERT_VALUES_EQUAL(writes->GetCounter("RequestsInFlight", false)->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(writes->GetCounter("BytesInFlight", false)->Val(), 0);
-        ctx.Runtime.Send(new IEventHandle(recipient, {},
+        ctx.Runtime.Send(IEventHandle::Create(recipient, {},
             new NDDisk::TDDiskActor::TEvPrivate::TEvRetryIODelayed(id)), NodeId);
         AssertNoClientReplyBeforeSentinel(ctx, "Rejected retry must finish once despite duplicate timers");
         UNIT_ASSERT_VALUES_EQUAL(router->WriteAdmissions, attempts + 1);
@@ -3687,7 +3687,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const TActorId& destination,
         ui64 partCookie)
     {
-        ctx.Runtime.Send(new IEventHandle(fanOut.Coordinator, destination,
+        ctx.Runtime.Send(IEventHandle::Create(fanOut.Coordinator, destination,
             new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, partCookie), destination.NodeId());
     }
 
@@ -3789,7 +3789,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             }
             return true;
         };
-        ctx.Runtime.Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
         AdvanceDDiskTestTime(ctx, TDuration::MicroSeconds(1));
         ctx.Runtime.FilterFunction = {};
         UNIT_ASSERT(disconnect);
@@ -3912,7 +3912,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
 
         const auto proxy = ctx.Runtime.GetNode(NodeId)->ActorSystem->InterconnectProxy(remoteNode);
-        ctx.Runtime.Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, proxy, ctx.Edge, nullptr, 0), NodeId);
         const std::map<ui32, TReplyStatus::E> expected{{6, TReplyStatus::ERROR}, {7, TReplyStatus::ERROR}};
         UNIT_ASSERT(WaitPersistentBufferFanOutStatuses(ctx, fanOut) == expected);
 
@@ -3929,7 +3929,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         TTestContext ctx;
         const auto f = StartLocalPersistentBufferFanOut(ctx, TDuration::Seconds(5));
         const auto sendUndelivered = [&] {
-            ctx.Runtime.Send(new IEventHandle(f.FanOut.Coordinator, f.OtherDestination,
+            ctx.Runtime.Send(IEventHandle::Create(f.FanOut.Coordinator, f.OtherDestination,
                 new TEvents::TEvUndelivered(NDDisk::TEvWritePersistentBuffer::EventType,
                     TEvents::TEvUndelivered::Disconnected), 0, f.OtherPartCookie), NodeId);
         };
@@ -4422,7 +4422,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             const auto halfTimeout = TDuration::MilliSeconds(timeoutMilliseconds) / 2;
             auto advance = [&] {
                 ctx.Runtime.Schedule(halfTimeout,
-                    new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                    IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
                 WaitFromDDisk<TEvents::TEvWakeup>(ctx);
             };
             advance();
@@ -4466,7 +4466,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             return true;
         };
         ctx.Runtime.Schedule(TDuration::MilliSeconds(100),
-            new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+            IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
         WaitFromDDisk<TEvents::TEvWakeup>(ctx);
         UNIT_ASSERT_VALUES_EQUAL(expiryEvents, 1);
         ctx.Runtime.FilterFunction = {};
@@ -4501,7 +4501,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(WaitFromDDisk<NDDisk::TEvRegisterPersistentBufferResult>(ctx), TReplyStatus::OK);
         auto advance = [&] {
             ctx.Runtime.Schedule(TDuration::MilliSeconds(50),
-                new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
             WaitFromDDisk<TEvents::TEvWakeup>(ctx);
         };
         advance();
@@ -4548,7 +4548,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     != NDDisk::TDDiskActor::TEvPrivate::TEvExpirePersistentBufferRegistrationToken::EventType;
             };
             ctx.Runtime.Schedule(TDuration::MilliSeconds(100),
-                new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
             WaitFromDDisk<TEvents::TEvWakeup>(ctx);
             // Cleanup happens without registrations. Even if its event is delayed,
             // the deadline check must reject a token exactly at the timeout.
@@ -4599,7 +4599,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 new NDDisk::TEvGetPersistentBufferInfo(false, false));
             UNIT_ASSERT_VALUES_EQUAL(info->Get()->PendingEvents, 1);
             ctx.Runtime.Schedule(TDuration::MilliSeconds(100),
-                new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
             WaitFromDDisk<TEvents::TEvWakeup>(ctx);
         };
         ctx.BootstrapDDisk(disk);
@@ -4641,7 +4641,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("RegisteredTabletsLimit", false)->Val(),
             NDDisk::TPersistentBufferBarriersManager::MaxRegistrations(format.MaxBarriersLimit));
         const auto creds = Connect(ctx, disk.PBServiceId, 100, 1, 7, false);
-        ctx.Runtime.Schedule(TDuration::Seconds(10), new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+        ctx.Runtime.Schedule(TDuration::Seconds(10), IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
         WaitFromDDisk<TEvents::TEvWakeup>(ctx);
         const NDDisk::TBlockSelector selector{1, 0, BlockSize};
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
@@ -4732,7 +4732,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         TTestContext ctx;
         const auto disk = ctx.CreateDDisk(98, 1);
         const auto creds = Connect(ctx, disk.PBServiceId, 101, 1, 0, false);
-        ctx.Runtime.Schedule(TDuration::Seconds(10), new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+        ctx.Runtime.Schedule(TDuration::Seconds(10), IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
         WaitFromDDisk<TEvents::TEvWakeup>(ctx);
         UNIT_ASSERT_VALUES_EQUAL(NDDisk::TPersistentBufferFormat{}.RegistrationTimeoutMilliseconds, 5000);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
@@ -5579,7 +5579,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             };
             const auto tick = [&] {
                 ctx.Runtime.Schedule(TDuration::MilliSeconds(1100),
-                    new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                    IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
                 WaitFromDDisk<TEvents::TEvWakeup>(ctx);
             };
             // Flush registration; use the actual periodic timer rather than injecting samples.
@@ -5640,7 +5640,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT(registry->RequestSnapshot(ctx.Edge));
             WaitFromDDisk<TEvInMemoryMetricsSnapshot>(ctx);
             ctx.Runtime.Schedule(TDuration::MilliSeconds(1100),
-                new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
             WaitFromDDisk<TEvents::TEvWakeup>(ctx);
             UNIT_ASSERT(registry->RequestSnapshot(ctx.Edge));
             const auto snapshot = WaitFromDDisk<TEvInMemoryMetricsSnapshot>(ctx);
@@ -6393,7 +6393,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         for (auto status : expected) {
             if (status == TReplyStatus::OK) {
                 const auto request = ctx.WaitPDiskRequests<NPDisk::TEvChunkWriteRaw>(ctx.PDiskEdges);
-                ctx.Runtime.Send(new IEventHandle(request->Sender, request->GetRecipientRewrite(),
+                ctx.Runtime.Send(IEventHandle::Create(request->Sender, request->GetRecipientRewrite(),
                     new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""), 0, request->Cookie), NodeId);
             }
         }
@@ -6838,7 +6838,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto readReq = ctx.Runtime.WaitForEdgeActorEvent({fakeSourceEdge});
         UNIT_ASSERT_VALUES_EQUAL(readReq->GetTypeRewrite(), static_cast<ui32>(NDDisk::TEv::EvRead));
 
-        ctx.Runtime.Send(new IEventHandle(readReq->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(readReq->Sender, fakeSourceEdge,
             new TEvents::TEvUndelivered(NDDisk::TEv::EvRead, TEvents::TEvUndelivered::ReasonActorUnknown),
             0, readReq->Cookie), NodeId);
 
@@ -6877,7 +6877,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             }
             return true;
         };
-        ctx.Runtime.Send(new IEventHandle(readReq->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(readReq->Sender, fakeSourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(payload), badChecksums),
             0, readReq->Cookie), NodeId);
@@ -6924,7 +6924,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const std::vector<ui64> badChecksums{
             NDDisk::CalculateRawChecksum(payload.data(), payload.size()) + 1};
         ctx.Runtime.Send(
-            new IEventHandle(
+            IEventHandle::Create(
                 readReq->Sender,
                 fakeSourceEdge,
                 new NDDisk::TEvReadResult(
@@ -6989,7 +6989,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
             std::vector<ui64> checksums = validChecksums;
             checksums.resize(checksumCount, 0);
-            ctx.Runtime.Send(new IEventHandle(readReq->Sender, fakeSourceEdge,
+            ctx.Runtime.Send(IEventHandle::Create(readReq->Sender, fakeSourceEdge,
                 new NDDisk::TEvReadResult(
                     TReplyStatus::OK, std::nullopt, TRope(payload), checksums),
                 0, readReq->Cookie), NodeId);
@@ -7060,7 +7060,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetSize(), BlockSize);
         }
 
-        ctx.Runtime.Send(new IEventHandle(readReq->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(readReq->Sender, fakeSourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(payload), MakeBlockChecksums(payload)),
             0, readReq->Cookie), NodeId);
@@ -7231,7 +7231,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ui32 offset = firstOffset;
         for (const TString* payload : {&firstPayload, &secondPayload}) {
             auto sourceRead = ctx.Runtime.WaitForEdgeActorEvent({sourceEdge});
-            ctx.Runtime.Send(new IEventHandle(sourceRead->Sender, sourceEdge,
+            ctx.Runtime.Send(IEventHandle::Create(sourceRead->Sender, sourceEdge,
                 new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt, TRope(*payload),
                     MakeBlockChecksums(*payload)),
                 0, sourceRead->Cookie), NodeId);
@@ -7399,7 +7399,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     response = std::make_unique<NDDisk::TEvReadResult>(
                         TReplyStatus::OK, std::nullopt, TRope(expected), bad);
                 }
-                f.Ctx.Runtime.Send(new IEventHandle(source.Sender, f.Source, response.release(),
+                f.Ctx.Runtime.Send(IEventHandle::Create(source.Sender, f.Source, response.release(),
                     0, source.Cookie), NodeId);
                 f.Sources.clear();
                 const auto& result = f.Reply<NDDisk::TEvSyncResult>(915, TReplyStatus::ERROR);
@@ -8129,7 +8129,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             TControlledReadTraceCapture traces(f);
             const auto parent = NWilson::TTraceId::NewTraceId(15, 4095).Span(0);
             f.HoldBatchCompletions = true;
-            f.Ctx.Runtime.Send(new IEventHandle(f.Disk.ServiceId, f.Ctx.Edge,
+            f.Ctx.Runtime.Send(IEventHandle::Create(f.Disk.ServiceId, f.Ctx.Edge,
                 new NDDisk::TEvRead(f.Creds, {0, 0, BlockSize}, {true}),
                 0, 501, nullptr, NWilson::TTraceId(parent)), NodeId);
             f.Until([&] {
@@ -8213,7 +8213,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             TControlledDDisk f(router, image);
             TControlledReadTraceCapture traces(f);
             const auto parent = NWilson::TTraceId::NewTraceId(15, 4095).Span(0);
-            f.Ctx.Runtime.Send(new IEventHandle(f.Disk.ServiceId, f.Ctx.Edge,
+            f.Ctx.Runtime.Send(IEventHandle::Create(f.Disk.ServiceId, f.Ctx.Edge,
                 new NDDisk::TEvRead(f.Creds, {0, 0, BlockSize}, {true}),
                 0, 501, nullptr, NWilson::TTraceId(parent)), NodeId);
             f.Until([&] {
@@ -9114,7 +9114,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                             return true;
                         };
                         f.Ctx.Runtime.Schedule(TDuration::Zero(),
-                            new IEventHandle(f.Parent, {}, new TEvents::TEvWakeup), nullptr, NodeId);
+                            IEventHandle::Create(f.Parent, {}, new TEvents::TEvWakeup), nullptr, NodeId);
                         f.Ctx.Runtime.Sim([&] {
                             return !drained;
                         });
@@ -9441,7 +9441,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     auto failed = std::move(f.Io[metadataFailure ? 1 : 0]);
                     f.Io.erase(f.Io.begin() + (metadataFailure ? 1 : 0));
                     auto sendFailure = [&] {
-                        f.Ctx.Runtime.Send(new IEventHandle(failed.Event->Sender, f.Disk.PDiskEdge,
+                        f.Ctx.Runtime.Send(IEventHandle::Create(failed.Event->Sender, f.Disk.PDiskEdge,
                             new NPDisk::TEvChunkReadRawResult(status, "injected PDisk session failure"),
                             0, failed.Event->Cookie), NodeId);
                     };
@@ -9871,7 +9871,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 if (piece) {
                     UNIT_ASSERT_VALUES_UNEQUAL(f.Sources[piece - 1]->Cookie, f.Sources[piece]->Cookie);
                     f.AnswerSource(piece - 1, 'Z');
-                    f.Ctx.Runtime.Send(new IEventHandle(f.Sources[piece]->Sender, f.Source,
+                    f.Ctx.Runtime.Send(IEventHandle::Create(f.Sources[piece]->Sender, f.Source,
                         new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::OK),
                         0, f.Sources[piece]->Cookie), NodeId);
                     f.Pump();
@@ -10421,13 +10421,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 return f.Sources.size() == 1;
             });
             const auto& source = *f.Sources[0];
-            f.Ctx.Runtime.Send(new IEventHandle(source.Sender, f.Source,
+            f.Ctx.Runtime.Send(IEventHandle::Create(source.Sender, f.Source,
                 new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::OK),
                 0, source.Cookie), NodeId);
             f.Pump();
             UNIT_ASSERT(f.Io.empty());
             UNIT_ASSERT(f.Replies.empty());
-            f.Ctx.Runtime.Send(new IEventHandle(source.Sender, f.Source,
+            f.Ctx.Runtime.Send(IEventHandle::Create(source.Sender, f.Source,
                 new NDDisk::TEvReadResult(TReplyStatus::OK),
                 0, source.Cookie), NodeId);
             const auto& result = f.Reply<NDDisk::TEvSyncResult>(501, TReplyStatus::ERROR);
@@ -10739,7 +10739,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // callback's undelivered resume after the actor has been destroyed.
         f.Ctx.Runtime.FilterFunction = {};
         f.Ctx.Runtime.Schedule(TDuration::Zero(),
-            new IEventHandle(f.Parent, {}, new TEvents::TEvWakeup), nullptr, NodeId);
+            IEventHandle::Create(f.Parent, {}, new TEvents::TEvWakeup), nullptr, NodeId);
         f.Ctx.Runtime.Sim([&] {
             return !probe.Callback.expired();
         });
@@ -11292,7 +11292,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         auto sourceRead = ctx.Runtime.WaitForEdgeActorEvent({sourceEdge});
         const TString sourcePayload = MakeData('S', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(sourceRead->Sender, sourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(sourceRead->Sender, sourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(sourcePayload),
                 MakeBlockChecksums(sourcePayload)),
@@ -11352,7 +11352,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(firstRead->GetTypeRewrite(), static_cast<ui32>(NDDisk::TEv::EvRead));
 
         const TString payload = MakeData('G', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(firstRead->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(firstRead->Sender, fakeSourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(payload), MakeBlockChecksums(payload)),
             0, firstRead->Cookie), NodeId);
@@ -11367,17 +11367,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         // The second source failure completes the sync, but its reply must remain parked until
         // the combined data/integrity allocation increment is durable.
-        ctx.Runtime.Send(new IEventHandle(secondRead->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(secondRead->Sender, fakeSourceEdge,
             new TEvents::TEvUndelivered(
                 NDDisk::TEv::EvRead, TEvents::TEvUndelivered::ReasonActorUnknown),
             0, secondRead->Cookie), NodeId);
-        ctx.Runtime.Send(new IEventHandle(secondRead->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(secondRead->Sender, fakeSourceEdge,
             new TEvents::TEvUndelivered(
                 NDDisk::TEv::EvRead, TEvents::TEvUndelivered::ReasonActorUnknown),
             0, secondRead->Cookie), NodeId);
 
         const TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
         auto sentinel = ctx.Runtime.WaitForEdgeActorEvent({ctx.Edge, sentinelEdge});
         UNIT_ASSERT_VALUES_EQUAL_C(sentinel->Recipient, sentinelEdge,
             "TEvSyncResult must wait for the combined increment to commit");
@@ -11406,13 +11406,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         SendToDDisk(ctx, disk.ServiceId, sync.release(), 701);
         auto failedRead = ctx.Runtime.WaitForEdgeActorEvent({source});
         UNIT_ASSERT_VALUES_EQUAL(failedRead->Get<NDDisk::TEvRead>()->Record.GetSelector().GetOffsetInBytes(), 0);
-        ctx.Runtime.Send(new IEventHandle(failedRead->Sender, source,
+        ctx.Runtime.Send(IEventHandle::Create(failedRead->Sender, source,
             new NDDisk::TEvReadResult(TReplyStatus::CORRUPTED, "injected source corruption"),
             0, failedRead->Cookie), NodeId);
         auto laterRead = ctx.Runtime.WaitForEdgeActorEvent({source});
         UNIT_ASSERT_VALUES_EQUAL(laterRead->Get<NDDisk::TEvRead>()->Record.GetSelector().GetOffsetInBytes(), BlockSize);
         const auto payload = MakeData('A', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(laterRead->Sender, source,
+        ctx.Runtime.Send(IEventHandle::Create(laterRead->Sender, source,
             new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt, TRope(payload), MakeBlockChecksums(payload)),
             0, laterRead->Cookie), NodeId);
         auto allocation = ctx.CollectAllocationTraffic(disk, true, 1);
@@ -11444,7 +11444,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         auto read = ctx.Runtime.WaitForEdgeActorEvent({source});
         UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), NDDisk::TEvReadPersistentBuffer::EventType);
-        ctx.Runtime.Send(new IEventHandle(read->Sender, source,
+        ctx.Runtime.Send(IEventHandle::Create(read->Sender, source,
             new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::MISSING_RECORD), 0, read->Cookie), NodeId);
 
         auto result = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
@@ -11484,7 +11484,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             SendToDDisk(ctx, disk.ServiceId, sync.release(), 701);
             const auto answer = [&](const IEventHandle& read, char value) {
                 const auto payload = MakeData(value, BlockSize);
-                ctx.Runtime.Send(new IEventHandle(read.Sender, source,
+                ctx.Runtime.Send(IEventHandle::Create(read.Sender, source,
                     new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt, TRope(payload), MakeBlockChecksums(payload)),
                     0, read.Cookie), NodeId);
             };
@@ -11540,7 +11540,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                         7, BlockSize, BlockSize, TRope(payload), checksums))
                     : static_cast<IEventBase*>(new NDDisk::TEvReadResult(status, reason, TRope(payload), checksums));
             }
-            ctx.Runtime.Send(new IEventHandle(failedRead->Sender, source, response, 0, failedRead->Cookie), NodeId);
+            ctx.Runtime.Send(IEventHandle::Create(failedRead->Sender, source, response, 0, failedRead->Cookie), NodeId);
             auto laterRead = ctx.Runtime.WaitForEdgeActorEvent({source});
             UNIT_ASSERT_VALUES_EQUAL(laterRead->Get<NDDisk::TEvRead>()->Record.GetSelector().GetOffsetInBytes(),
                 2 * BlockSize);
@@ -11615,7 +11615,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetOffsetInBytes(), 0u);
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetSize(), BlockSize);
         }
-        ctx.Runtime.Send(new IEventHandle(readReq1->Sender, fakeSourceEdge1,
+        ctx.Runtime.Send(IEventHandle::Create(readReq1->Sender, fakeSourceEdge1,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(payload1), MakeBlockChecksums(payload1)),
             0, readReq1->Cookie), NodeId);
@@ -11635,7 +11635,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetOffsetInBytes(), BlockSize);
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetSize(), BlockSize);
         }
-        ctx.Runtime.Send(new IEventHandle(readReq2->Sender, fakeSourceEdge2,
+        ctx.Runtime.Send(IEventHandle::Create(readReq2->Sender, fakeSourceEdge2,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(payload2), MakeBlockChecksums(payload2)),
             0, readReq2->Cookie), NodeId);
@@ -11713,7 +11713,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetLsn(), 10u);
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetGeneration(), 1u);
         }
-        ctx.Runtime.Send(new IEventHandle(pbufferReadReq->Sender, fakePBufferSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(pbufferReadReq->Sender, fakePBufferSourceEdge,
             new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::OK, std::nullopt,
                 7, 0, BlockSize, TRope(pbufferPayload), MakeBlockChecksums(pbufferPayload)),
             0, pbufferReadReq->Cookie), NodeId);
@@ -11736,7 +11736,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetOffsetInBytes(), BlockSize);
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetSize(), BlockSize);
         }
-        ctx.Runtime.Send(new IEventHandle(ddiskReadReq->Sender, fakeDDiskSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(ddiskReadReq->Sender, fakeDDiskSourceEdge,
             new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt,
                 TRope(ddiskPayload), MakeBlockChecksums(ddiskPayload)),
             0, ddiskReadReq->Cookie), NodeId);
@@ -11812,7 +11812,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetLsn(), 10u);
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetGeneration(), 1u);
         }
-        ctx.Runtime.Send(new IEventHandle(pbufferReadReq->Sender, fakePBufferSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(pbufferReadReq->Sender, fakePBufferSourceEdge,
             new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::OK, std::nullopt,
                 7, 0, BlockSize, TRope(pbufferPayload), MakeBlockChecksums(pbufferPayload)),
             0, pbufferReadReq->Cookie), NodeId);
@@ -11835,7 +11835,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetOffsetInBytes(), BlockSize);
             UNIT_ASSERT_VALUES_EQUAL(readRecord.GetSelector().GetSize(), BlockSize);
         }
-        ctx.Runtime.Send(new IEventHandle(ddiskReadReq->Sender, fakeDDiskSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(ddiskReadReq->Sender, fakeDDiskSourceEdge,
             new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt,
                 TRope(ddiskPayload), MakeBlockChecksums(ddiskPayload)),
             0, ddiskReadReq->Cookie), NodeId);
@@ -11883,7 +11883,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto readReq = ctx.Runtime.WaitForEdgeActorEvent({fakeSourceEdge});
         UNIT_ASSERT_VALUES_EQUAL(readReq->GetTypeRewrite(),
             static_cast<ui32>(NDDisk::TEv::EvReadPersistentBuffer));
-        ctx.Runtime.Send(new IEventHandle(readReq->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(readReq->Sender, fakeSourceEdge,
             new NDDisk::TEvReadPersistentBufferResult(TReplyStatus::OK, std::nullopt,
                 5, 0, BlockSize, TRope(payload), MakeBlockChecksums(payload)),
             0, readReq->Cookie), NodeId);
@@ -12604,7 +12604,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType &&
                     ev->GetRecipientRewrite() == disk1.PDiskEdge) {
                 // Auto-respond with OK so the PB actor's UpdateFreeSpaceInfo loop keeps working.
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, disk1.PDiskEdge,
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, disk1.PDiskEdge,
                     new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
                     0, ev->Cookie), NodeId);
                 return false; // drop the original event (don't deliver to edge)
@@ -13034,7 +13034,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
             // The BUSY path must not have queued a deletion log after sending its client result.
             const TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-            ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+            ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
             for (;;) {
                 auto ev = ctx.Runtime.WaitForEdgeActorEvent({disk.PDiskEdge, sentinelEdge});
                 if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType) {
@@ -13337,7 +13337,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ctx.SendPDiskResponse(disk, *secondWrite,
             new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         const TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
         for (;;) {
             auto raw = ctx.Runtime.WaitForEdgeActorEvent(ctx.ClientWaitEdges({sentinelEdge}));
             if (raw->Recipient == sentinelEdge) {
@@ -13397,7 +13397,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         SendToDDisk(ctx, disk.ServiceId, sync.release(), 501);
         auto read = ctx.Runtime.WaitForEdgeActorEvent({source});
         const auto stalePayload = MakeData('S', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(read->Sender, source,
+        ctx.Runtime.Send(IEventHandle::Create(read->Sender, source,
             new NDDisk::TEvReadResult(TReplyStatus::OK, std::nullopt, TRope(stalePayload),
                 MakeBlockChecksums(stalePayload)), 0, read->Cookie), NodeId);
         const auto freshCreds = Connect(ctx, disk.ServiceId, 221, 2);
@@ -13913,7 +13913,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         // The increment is issued but not yet acknowledged. A later starting point must include
         // the key exactly once because PDisk replays starting points after all lower LSN records.
-        ctx.Runtime.Send(new IEventHandle(disk.ServiceId, disk.PDiskEdge,
+        ctx.Runtime.Send(IEventHandle::Create(disk.ServiceId, disk.PDiskEdge,
             new NPDisk::TEvCutLog(0, 0, Max<ui64>(), 0, 0, 0, 0)), NodeId);
         auto cutSnapshot = ctx.WaitPDiskRequestNoAutoServe<NPDisk::TEvLog>(disk);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -14151,7 +14151,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         SendToDDisk(ctx, disk.ServiceId, sync.release());
         auto sourceRead = ctx.Runtime.WaitForEdgeActorEvent({sourceEdge});
         const TString sourcePayload = MakeData('S', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(sourceRead->Sender, sourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(sourceRead->Sender, sourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(sourcePayload),
                 MakeBlockChecksums(sourcePayload)),
@@ -14433,12 +14433,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             NDDisk::TBlockSelector(0, BlockSize, BlockSize));
         SendToDDisk(ctx, disk.ServiceId, sync.release());
         auto firstRead = ctx.Runtime.WaitForEdgeActorEvent({sourceEdge});
-        ctx.Runtime.Send(new IEventHandle(firstRead->Sender, sourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(firstRead->Sender, sourceEdge,
             new NDDisk::TEvReadResult(TReplyStatus::ERROR, "injected source failure"),
             0, firstRead->Cookie), NodeId);
         auto secondRead = ctx.Runtime.WaitForEdgeActorEvent({sourceEdge});
         const TString sourcePayload = MakeData('S', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(secondRead->Sender, sourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(secondRead->Sender, sourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(sourcePayload),
                 MakeBlockChecksums(sourcePayload)),
@@ -14532,7 +14532,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto sourceRead = ctx.Runtime.WaitForEdgeActorEvent({fakeSourceEdge});
         UNIT_ASSERT_VALUES_EQUAL(sourceRead->GetTypeRewrite(), static_cast<ui32>(NDDisk::TEv::EvRead));
         const TString sourcePayload = MakeData('S', BlockSize);
-        ctx.Runtime.Send(new IEventHandle(sourceRead->Sender, fakeSourceEdge,
+        ctx.Runtime.Send(IEventHandle::Create(sourceRead->Sender, fakeSourceEdge,
             new NDDisk::TEvReadResult(
                 TReplyStatus::OK, std::nullopt, TRope(sourcePayload),
                 MakeBlockChecksums(sourcePayload)),
@@ -14677,7 +14677,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             if (ev->GetRecipientRewrite() == disk.PDiskEdge
                     && ev->GetTypeRewrite()
                         == NPDisk::TEvCheckSpace::EventType) {
-                ctx.Runtime.Send(new IEventHandle(
+                ctx.Runtime.Send(IEventHandle::Create(
                     ev->Sender,
                     disk.PDiskEdge,
                     new NPDisk::TEvCheckSpaceResult(
@@ -14744,7 +14744,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_C(ev->GetTypeRewrite() != NDDisk::TEvReadResult::EventType,
                 "data completion must wait for the restored checksum metadata");
             if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType) {
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, disk.PDiskEdge,
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, disk.PDiskEdge,
                     new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
                     0, ev->Cookie), NodeId);
                 return false;
@@ -14799,7 +14799,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             if (ev->GetRecipientRewrite() == disk.PDiskEdge
                     && ev->GetTypeRewrite()
                         == NPDisk::TEvCheckSpace::EventType) {
-                ctx.Runtime.Send(new IEventHandle(
+                ctx.Runtime.Send(IEventHandle::Create(
                     ev->Sender,
                     disk.PDiskEdge,
                     new NPDisk::TEvCheckSpaceResult(
@@ -14983,7 +14983,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // YardInit already registered this actor as the CutLog recipient, so PDisk may ask for a
         // new starting point before this ReadLog result completes recovery. Send both messages
         // from the PDisk edge to preserve their order at the DDisk mailbox.
-        ctx.Runtime.Send(new IEventHandle(disk.ServiceId, disk.PDiskEdge,
+        ctx.Runtime.Send(IEventHandle::Create(disk.ServiceId, disk.PDiskEdge,
             new NPDisk::TEvCutLog(0, 0, Max<ui64>(), 0, 0, 0, 0)), NodeId);
         ctx.SendPDiskResponse(disk, *readLog, readLogReply.release());
 
@@ -15168,7 +15168,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                         orig->Get()->PartCookie,
                         NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                         "injected write failure");
-                    ev.reset(new IEventHandle(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
+                    ev.reset(IEventHandle::Create(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
                 }
             }
             return true;
@@ -15279,7 +15279,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                         NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                         "injected erase failure",
                         /*isErase=*/true);
-                    ev.reset(new IEventHandle(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
+                    ev.reset(IEventHandle::Create(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
                 }
             }
             return true;
@@ -15360,7 +15360,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
             // Confirm no PDisk write was issued by checking the edge is empty.
             TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-            ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+            ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
             auto ev = ctx.Runtime.WaitForEdgeActorEvent({disk.PDiskEdge, sentinelEdge});
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Recipient, sentinelEdge,
                 "Duplicate write of an already-committed record must not issue a disk write");
@@ -15450,7 +15450,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                         NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                         "injected shared erase failure",
                         /*isErase=*/true);
-                    ev.reset(new IEventHandle(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
+                    ev.reset(IEventHandle::Create(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
                 }
             }
             return true;
@@ -16150,7 +16150,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // below to observe the log/forget event's recipient instead of the
         // sentinel edge.
         TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
         auto ev = ctx.Runtime.WaitForEdgeActorEvent({disk.PDiskEdge, sentinelEdge});
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Recipient, sentinelEdge,
             "no PDisk request (deallocation) should be issued when DeallocateFreeSpaceThresholdPercent=100");
@@ -16184,7 +16184,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // chunks, so canDeallocate's "ownedChunks > InitChunks" sub-condition is
         // always false, regardless of how low the free-space threshold is set.
         TActorId sentinelEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        ctx.Runtime.Send(new IEventHandle(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(sentinelEdge, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
         auto ev = ctx.Runtime.WaitForEdgeActorEvent({disk.PDiskEdge, sentinelEdge});
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Recipient, sentinelEdge,
             "no PDisk request (deallocation) should be issued when ownedChunks == InitChunks");
@@ -16440,7 +16440,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(write.WriteResult, TReplyStatus::OK);
         const auto tick = [&] {
             ctx.Runtime.Schedule(TDuration::MilliSeconds(1100),
-                new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
             WaitFromDDisk<TEvents::TEvWakeup>(ctx);
         };
         const auto sample = [&](bool closed) {
@@ -16481,7 +16481,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto* registry = GetInMemoryMetrics(*ctx.Runtime.GetNode(NodeId)->ActorSystem);
             const auto sampleDataBytes = [&]() {
                 ctx.Runtime.Schedule(TDuration::MilliSeconds(1100),
-                    new IEventHandle(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
+                    IEventHandle::Create(ctx.Edge, ctx.Edge, new TEvents::TEvWakeup()), nullptr, NodeId);
                 WaitFromDDisk<TEvents::TEvWakeup>(ctx);
                 UNIT_ASSERT(registry->RequestSnapshot(ctx.Edge, 92));
                 auto snapshot = WaitFromDDisk<TEvInMemoryMetricsSnapshot>(ctx);
@@ -16528,18 +16528,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     void SendConnectOverSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session,
             const NDDisk::TQueryCredentials& creds) {
         auto serialized = IEventHandle(serviceId, session, new NDDisk::TEvConnect(creds)).GetChainBuffer();
-        ctx.Runtime.Send(new IEventHandle(session, NDDisk::TEvConnect::EventType, IEventHandle::TEventFlags(0),
+        ctx.Runtime.Send(IEventHandle::Create(session, NDDisk::TEvConnect::EventType, IEventHandle::TEventFlags(0),
             serviceId, session, std::move(serialized), 0, TScopeId(), NWilson::TTraceId()), NodeId);
     }
 
     // A real session acknowledges a subscription; the actor must tolerate that in its strict state function.
     void AckSessionSubscription(TTestContext& ctx, const TActorId& serviceId, const TActorId& session) {
-        ctx.Runtime.Send(new IEventHandle(serviceId, session, new TEvInterconnect::TEvNodeConnected(NodeId)), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(serviceId, session, new TEvInterconnect::TEvNodeConnected(NodeId)), NodeId);
         AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
     }
 
     void LoseSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session) {
-        ctx.Runtime.Send(new IEventHandle(serviceId, session, new TEvInterconnect::TEvNodeDisconnected(NodeId)), NodeId);
+        ctx.Runtime.Send(IEventHandle::Create(serviceId, session, new TEvInterconnect::TEvNodeDisconnected(NodeId)), NodeId);
         AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
     }
 

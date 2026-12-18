@@ -57,7 +57,7 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
             get->IsInternal = true;
             get->SuppressCorruptedBlobRestoration = suppressRestoration;
             // Bypass the queue, which clones TEvVGet without its local flags.
-            auto ev = std::make_unique<IEventHandle>(actorId, edge, get.release());
+            auto ev = IEventHandle::CreateUnique(actorId, edge, get.release());
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
             env.Runtime->Send(ev.release(), edge.NodeId());
             const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
@@ -146,7 +146,7 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
             const TActorId& actorId = info->GetActorId(orderNum);
             UNIT_ASSERT_VALUES_EQUAL(actorId.NodeId(), writer.NodeId());
 
-            auto ev = std::make_unique<IEventHandle>(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
             env.Runtime->Send(ev.release(), writer.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(writer, false);
@@ -231,7 +231,7 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
                     }
                 }
 
-                env.Runtime->Send(new IEventHandle(queueActorId, writer, query.release()), queueActorId.NodeId());
+                env.Runtime->Send(IEventHandle::Create(queueActorId, writer, query.release()), queueActorId.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(writer, false);
                 const auto& ev = res->Get();
                 auto& record = ev->Record;
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
             }
 
-            auto ev = std::make_unique<IEventHandle>(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
             env.Runtime->Send(ev.release(), writer.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(writer, false);
@@ -341,7 +341,7 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
         for (const TLogoBlobID& id : blobs) {
             auto query = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId, TInstant::Max(),
                 NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::None, {}, {id});
-            env.Runtime->Send(new IEventHandle(queueActorId, writer, query.release()), queueActorId.NodeId());
+            env.Runtime->Send(IEventHandle::Create(queueActorId, writer, query.release()), queueActorId.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(writer, false);
             const auto& ev = res->Get();
             auto& record = ev->Record;

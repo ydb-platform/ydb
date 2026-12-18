@@ -152,7 +152,7 @@ Y_UNIT_TEST_SUITE(FeatureFlagsConfiguratorTest) {
             "EnableScaleRecommender: true\n");
 
         auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeFeatureFlagsServiceID(), sender, new TEvFeatureFlags::TEvSubscribe()));
+        runtime.Send(IEventHandle::Create(MakeFeatureFlagsServiceID(), sender, new TEvFeatureFlags::TEvSubscribe()));
 
         // We must receive the first (spurious) notification
         runtime.GrabEdgeEventRethrow<TEvFeatureFlags::TEvChanged>(sender);

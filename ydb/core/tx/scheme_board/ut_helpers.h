@@ -59,7 +59,7 @@ public:
         ui32 senderNodeIndex = 0,
         bool viaActorSystem = false
     ) {
-        TTestBasicRuntime::Send(new IEventHandle(recipient, sender, ev, flags, cookie), senderNodeIndex, viaActorSystem);
+        TTestBasicRuntime::Send(IEventHandle::Create(recipient, sender, ev, flags, cookie), senderNodeIndex, viaActorSystem);
     }
 
     void WaitForEvent(ui32 eventType) {

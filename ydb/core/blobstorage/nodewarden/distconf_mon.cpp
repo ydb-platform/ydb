@@ -56,7 +56,7 @@ namespace NKikimr::NStorage {
 
                 // send it to the actor
                 const TActorId nondeliveryId = SelfId();
-                auto handle = std::make_unique<IEventHandle>(parentId, SelfId(), ev.release(),
+                auto handle = IEventHandle::CreateUnique(parentId, SelfId(), ev.release(),
                     IEventHandle::FlagForwardOnNondelivery, 0, &nondeliveryId);
                 TActivationContext::Send(handle.release());
             }

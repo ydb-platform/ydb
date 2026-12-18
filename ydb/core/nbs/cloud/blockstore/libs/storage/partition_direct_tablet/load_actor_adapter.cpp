@@ -114,7 +114,7 @@ void TLoadActorAdapter::HandleWriteBlocksRequest(
                 std::make_unique<TEvService::TEvWriteBlocksResponse>(
                     f.GetValue().Error);
 
-            actorSystem->Send(new IEventHandle(
+            actorSystem->Send(IEventHandle::Create(
                 sender,
                 selfId,
                 response.release(),
@@ -170,7 +170,7 @@ void TLoadActorAdapter::HandleReadBlocksRequest(
                 f.GetValue().Error);
             response->Record.MutableBlocks()->AddBuffers(std::move(*buffer));
 
-            actorSystem->Send(new IEventHandle(
+            actorSystem->Send(IEventHandle::Create(
                 sender,
                 selfId,
                 response.release(),

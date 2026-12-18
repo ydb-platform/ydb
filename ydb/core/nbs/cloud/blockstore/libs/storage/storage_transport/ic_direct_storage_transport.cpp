@@ -254,7 +254,7 @@ template <typename TEvent>
     std::unique_ptr<TEvent> event,
     NWilson::TTraceId traceId)
 {
-    auto handle = MakeHolder<IEventHandle>(
+    auto handle = IEventHandle::CreateHolder(
         recipient,
         entry.ReplyActorId,
         event.release(),

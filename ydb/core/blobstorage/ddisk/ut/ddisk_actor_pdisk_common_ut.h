@@ -110,7 +110,7 @@ class TProbeBatchResumeExecutorPool : public TBasicExecutorPool {
             const TActorId sender = event->Sender;
             const ui64 cookie = event->Cookie;
             auto envelope = std::make_unique<TEvProbeBatchResume>(event.release());
-            event = std::make_unique<IEventHandle>(recipient, sender, envelope.release(), 0, cookie);
+            event = IEventHandle::CreateUnique(recipient, sender, envelope.release(), 0, cookie);
         }
     }
 
@@ -397,7 +397,7 @@ public:
     void StopDDisk(ui32 diskIdx) {
         const auto wardenEdge = Runtime->AllocateEdgeActor();
         Runtime->RegisterService(MakeBlobStorageNodeWardenID(NodeId), wardenEdge);
-        Runtime->Send(new IEventHandle(Disks[diskIdx].DDiskServiceId, Edge,
+        Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge,
             new TEvents::TEvPoison()));
         // Router callbacks can keep the actor in Stopping after poison. Gone
         // marks completed shutdown without racing it with a client probe.
@@ -423,12 +423,12 @@ public:
         const ui32 pdiskId = PDisks[pdiskIdx].PDiskId;
         TActorId pdiskServiceId = MakeBlobStoragePDiskID(NodeId, pdiskId);
 
-        Runtime->Send(new IEventHandle(pdiskServiceId, Edge,
+        Runtime->Send(IEventHandle::Create(pdiskServiceId, Edge,
             new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr)));
         auto stopRes = Grab<NPDisk::TEvYardControlResult>();
         UNIT_ASSERT_VALUES_EQUAL(stopRes->Get()->Status, NKikimrProto::OK);
 
-        Runtime->Send(new IEventHandle(pdiskServiceId, Edge,
+        Runtime->Send(IEventHandle::Create(pdiskServiceId, Edge,
             new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart,
                 reinterpret_cast<void*>(&PDiskMainKey))));
         auto startRes = Grab<NPDisk::TEvYardControlResult>();
@@ -466,16 +466,16 @@ public:
     }
 
     void ForceCutLog(ui32 diskIdx) {
-        Runtime->Send(new IEventHandle(Disks[diskIdx].DDiskServiceId, Edge,
+        Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge,
             new NPDisk::TEvCutLog(0, 0, Max<ui64>(), 0, 0, 0, 0)));
     }
 
     void Send(IEventBase* event, ui64 cookie = 0) {
-        Runtime->Send(new IEventHandle(DDiskServiceId, Edge, event, 0, cookie));
+        Runtime->Send(IEventHandle::Create(DDiskServiceId, Edge, event, 0, cookie));
     }
 
     void SendTo(ui32 diskIdx, IEventBase* event, ui64 cookie = 0) {
-        Runtime->Send(new IEventHandle(Disks[diskIdx].DDiskServiceId, Edge, event, 0, cookie));
+        Runtime->Send(IEventHandle::Create(Disks[diskIdx].DDiskServiceId, Edge, event, 0, cookie));
     }
 
     void DecreaseDispatchTimeout() {

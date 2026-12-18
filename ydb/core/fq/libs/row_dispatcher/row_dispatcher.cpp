@@ -315,7 +315,7 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
             }
             auto connectEvent = MakeHolder<NActors::TEvInterconnect::TEvConnectNode>();
             auto proxyId = NActors::TActivationContext::InterconnectProxy(nodeId);
-            NActors::TActivationContext::Send(new NActors::IEventHandle(proxyId, SelfId, connectEvent.Release(), 0, 0));
+            NActors::TActivationContext::Send(NActors::IEventHandle::Create(proxyId, SelfId, connectEvent.Release(), 0, 0));
         }
 
         bool GetNodeConnected(ui32 nodeId) {
@@ -346,7 +346,7 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
             state.RetryScheduled = true;
             auto ev = MakeHolder<TEvPrivate::TEvTryConnect>(nodeId);
             auto delay = state.RetryState->GetNextDelay();
-            NActors::TActivationContext::Schedule(delay, new NActors::IEventHandle(SelfId, SelfId, ev.Release()));
+            NActors::TActivationContext::Schedule(delay, NActors::IEventHandle::Create(SelfId, SelfId, ev.Release()));
             return false;
         }
 
@@ -1002,7 +1002,7 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvStartSession::TPtr& ev) {
 
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStartSession>();
         event->Record.CopyFrom(ev->Get()->Record);
-        Send(new IEventHandle(sessionActorId, ev->Sender, event.release(), 0, consumerInfo->Generation));
+        Send(IEventHandle::Create(sessionActorId, ev->Sender, event.release(), 0, consumerInfo->Generation));
     }
     consumerInfo->EventsQueue.Send(new NFq::TEvRowDispatcher::TEvStartSessionAck(consumerInfo->Proto), consumerInfo->Generation);
     Metrics.ClientsCount->Set(Consumers.size());
@@ -1140,7 +1140,7 @@ void TRowDispatcher::DeleteConsumer(NActors::TActorId readActorId) {
     for (auto& [partitionId, partition] : consumer->Partitions) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStopSession>();
         *event->Record.MutableSource() = consumer->SourceParams;
-        Send(new IEventHandle(partition.TopicSessionId, consumer->ReadActorId, event.release(), 0));
+        Send(IEventHandle::Create(partition.TopicSessionId, consumer->ReadActorId, event.release(), 0));
 
         TTopicSessionKey topicKey{ consumer->SourceParams.GetReadGroup(), consumer->SourceParams.GetEndpoint(),
             consumer->SourceParams.GetDatabase(), consumer->SourceParams.GetTopicPath(), partitionId };

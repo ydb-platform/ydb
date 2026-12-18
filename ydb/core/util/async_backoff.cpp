@@ -217,7 +217,7 @@ void TAsyncBackoff::ScheduleWakeup(NActors::TMonotonic deadline) {
     Timers.emplace_hint(Timers.begin(), deadline, timer);
     timer->Ref(); // consumed by DoRun on delivery or event destruction
     using TEvWakeup = NActors::TEvents::TEvResumeRunnable;
-    NActors::TActivationContext::Schedule(deadline, new NActors::IEventHandle(
+    NActors::TActivationContext::Schedule(deadline, NActors::IEventHandle::Create(
         NActors::TActivationContext::AsActorContext().SelfID, {}, new TEvWakeup(timer.Get()), TEvWakeup::EventFlags));
 }
 

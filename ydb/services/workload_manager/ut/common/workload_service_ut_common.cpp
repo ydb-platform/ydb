@@ -106,7 +106,7 @@ public:
         if (!Settings_.HangUpDuringExecution_ || ExecutionContinued) {
             Send(ev->Sender, response.release());
         } else {
-            DelayedAckQueue.emplace(new IEventHandle(ev->Sender, SelfId(), response.release()));
+            DelayedAckQueue.emplace(IEventHandle::Create(ev->Sender, SelfId(), response.release()));
         }
     }
 

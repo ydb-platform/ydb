@@ -55,7 +55,7 @@ Y_UNIT_TEST_SUITE(HiveMetastoreFetcher) {
             NThreading::TPromise<TEvHiveMetastore::TTable> promise = NThreading::NewPromise<TEvHiveMetastore::TTable>();
             request->Promise = promise;
 
-            bootstrap.Runtime->Send(new IEventHandle(fetcher, TActorId{}, request.release()));
+            bootstrap.Runtime->Send(IEventHandle::Create(fetcher, TActorId{}, request.release()));
             auto future = promise.GetFuture();
             while (!future.HasException() && !future.HasValue()) {
                 bootstrap.Runtime->DispatchEvents({}, TDuration::Seconds(1));
@@ -95,7 +95,7 @@ Y_UNIT_TEST_SUITE(HiveMetastoreFetcher) {
             request->Promise = promise;
 
             auto now = TInstant::Now();
-            bootstrap.Runtime->Send(new IEventHandle(fetcher, TActorId{}, request.release()));
+            bootstrap.Runtime->Send(IEventHandle::Create(fetcher, TActorId{}, request.release()));
             auto future = promise.GetFuture();
             while (!future.HasException() && !future.HasValue()) {
                 bootstrap.Runtime->DispatchEvents({}, TDuration::Seconds(1));
@@ -120,7 +120,7 @@ Y_UNIT_TEST_SUITE(HiveMetastoreFetcher) {
             request->Promise = promise;
 
             auto now = TInstant::Now();
-            bootstrap.Runtime->Send(new IEventHandle(fetcher, TActorId{}, request.release()));
+            bootstrap.Runtime->Send(IEventHandle::Create(fetcher, TActorId{}, request.release()));
             auto future = promise.GetFuture();
             while (!future.HasException() && !future.HasValue()) {
                 bootstrap.Runtime->DispatchEvents({}, TDuration::Seconds(1));

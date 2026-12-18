@@ -80,7 +80,7 @@ public:
 
     void Ping(NActors::TActorId rowDispatcherId) {
         auto event = new NActors::TEvents::TEvPing();
-        Runtime.Send(new NActors::IEventHandle(Coordinator, rowDispatcherId, event));
+        Runtime.Send(NActors::IEventHandle::Create(Coordinator, rowDispatcherId, event));
 
         // TODO: GrabEdgeEvent is not working with events on other nodes ?!
         //auto eventHolder = Runtime.GrabEdgeEvent<NActors::TEvents::TEvPong>(rowDispatcherId, TDuration::Seconds(5));
@@ -91,7 +91,7 @@ public:
         const std::vector<ui64>& partitionId, const TVector<ui64>& nodeIds = {}) {
         auto event =
             new NFq::TEvRowDispatcher::TEvCoordinatorRequest(BuildPqTopicSourceSettings(endpoint, readGroup, topicName, nodeIds), partitionId);
-        Runtime.Send(new NActors::IEventHandle(Coordinator, readActorId, event));
+        Runtime.Send(NActors::IEventHandle::Create(Coordinator, readActorId, event));
     }
 
     NFq::NRowDispatcherProto::TEvGetAddressResponse ExpectResult(NActors::TActorId readActorId) {
@@ -114,7 +114,7 @@ public:
             nodes.push_back(i);
         }
         Runtime.Send(
-            new NActors::IEventHandle(Coordinator, Nameservice, new TEvTenantNodeEnumerator::TEvLookupResult("TenantName", std::move(nodes))));
+            NActors::IEventHandle::Create(Coordinator, Nameservice, new TEvTenantNodeEnumerator::TEvLookupResult("TenantName", std::move(nodes))));
     }
 
     TActorSystemStub actorSystemStub;
@@ -263,7 +263,7 @@ Y_UNIT_TEST_SUITE(CoordinatorTests) {
         UNIT_ASSERT(result1.PartitionsSize() == 3);
 
         auto event = new NActors::TEvInterconnect::TEvNodeDisconnected(RowDispatcher2Id.NodeId());
-        Runtime.Send(new NActors::IEventHandle(Coordinator, RowDispatcher2Id, event));
+        Runtime.Send(NActors::IEventHandle::Create(Coordinator, RowDispatcher2Id, event));
 
         ExpectDistributionReset(ReadActor1);
 

@@ -329,7 +329,7 @@ public:
 
         TActorId clientId = ActorSystem().AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet("http://[::1]:" + ToString(MonPort()) + path);
-        ActorSystem().Send(new NActors::IEventHandle(HttpProxyId_, clientId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(httpRequest)), 0, true);
+        ActorSystem().Send(NActors::IEventHandle::Create(HttpProxyId_, clientId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(httpRequest)), 0, true);
 
         return ActorSystem().GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(clientId);
     }
@@ -421,7 +421,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
 
             actorSystem.Send(
-                new IEventHandle(NNetClassifier::MakeNetClassifierID(), sender,
+                IEventHandle::Create(NNetClassifier::MakeNetClassifierID(), sender,
                     new NNetClassifier::TEvNetClassifier::TEvSubscribe()
             ));
 
@@ -450,7 +450,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
 
             actorSystem.Send(
-                new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), sender,
+                IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), sender,
                     new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe()
             ));
 
@@ -479,7 +479,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         {
             auto& actorSystem = server.ActorSystem();
             const TActorId sender = actorSystem.AllocateEdgeActor();
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
                 new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe()));
@@ -713,7 +713,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
 
             actorSystem.Send(
-                new IEventHandle(NNetClassifier::MakeNetClassifierID(), sender,
+                IEventHandle::Create(NNetClassifier::MakeNetClassifierID(), sender,
                     new NNetClassifier::TEvNetClassifier::TEvSubscribe()
             ));
 
@@ -807,7 +807,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
 
     static bool RequestGetClustersListSuccess(TTestActorRuntime& actorSystem) {
         const TActorId sender = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new IEventHandle(
+        actorSystem.Send(IEventHandle::Create(
             NPQ::NClusterTracker::MakeClusterTrackerID(),
             sender,
             new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
@@ -906,7 +906,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         {
             auto& actorSystem = server.ActorSystem();
             const TActorId sender = actorSystem.AllocateEdgeActor();
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
                 new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
@@ -1089,7 +1089,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         auto& actorSystem = server.ActorSystem();
         const TActorId sender = actorSystem.AllocateEdgeActor();
         for (size_t i = 0; i < 32; ++i) {
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
                 new TEvents::TEvWakeup()));
@@ -1114,7 +1114,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         const TActorId sender = actorSystem.AllocateEdgeActor();
         auto resp = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
         resp->Record.SetYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
-        actorSystem.Send(new IEventHandle(
+        actorSystem.Send(IEventHandle::Create(
             NPQ::NClusterTracker::MakeClusterTrackerID(),
             sender,
             resp.Release()));
@@ -1339,7 +1339,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         TWriteWeights last;
         for (size_t i = 0; i < 100; ++i) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
                 new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
@@ -1410,7 +1410,7 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         WaitForAccountWriteWeights(server.ActorSystem(), "prod", {{"dc1", 8}, {"dc2", 4}});
         {
             const TActorId sender = server.ActorSystem().AllocateEdgeActor();
-            server.ActorSystem().Send(new IEventHandle(
+            server.ActorSystem().Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
                 new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));

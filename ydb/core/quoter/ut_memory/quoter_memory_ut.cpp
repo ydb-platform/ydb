@@ -123,7 +123,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
         Cerr << "  Input protobuf size: " << ev->Record.ByteSizeLong() << " bytes ("
              << ev->Record.ByteSizeLong() / 1024 / 1024 << " MB)" << Endl;
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
+            IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
             0, true);
     }
     DrainEvents(setup.GetRuntime());
@@ -147,7 +147,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
         Cerr << "  Input protobuf size: " << ev->Record.ByteSizeLong() << " bytes ("
              << ev->Record.ByteSizeLong() / 1024 / 1024 << " MB)" << Endl;
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
+            IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
             0, true);
     }
     DrainEvents(setup.GetRuntime());
@@ -177,7 +177,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
         Cerr << "  Expected total: ~" << (ResourceCount * vecEntries * sizeof(double) / 1024 / 1024)
              << " MB" << Endl;
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
+            IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
             0, true);
     }
     DrainEvents(setup.GetRuntime());
@@ -206,7 +206,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
         Cerr << "  ReportHistory per resource: MaxReportHistory=120 * 16 bytes = 1920 bytes" << Endl;
         Cerr << "  Expected total: ~" << (ResourceCount * 1920 / 1024 / 1024) << " MB" << Endl;
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
+            IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
             0, true);
     }
     DrainEvents(setup.GetRuntime());
@@ -225,7 +225,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
             stats.emplace_back(i + 1, 1, 1.0, TTimeSeriesMap<double>(), 0, 0, 0, 0);
         }
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), setup.GetEdgeActor(),
+            IEventHandle::Create(setup.GetKesusProxyId(), setup.GetEdgeActor(),
                 new TEvQuota::TEvProxyStats(std::move(stats))),
             0, true);
         // Advance time past ReplicationReportPeriod (1000ms)
@@ -252,7 +252,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
             resInfo->MutableStateNotification()->SetStatus(Ydb::StatusIds::SUCCESS);
         }
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
+            IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
             0, true);
         DrainEvents(setup.GetRuntime());
 
@@ -275,7 +275,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
             resInfo->MutableStateNotification()->SetStatus(Ydb::StatusIds::SUCCESS);
         }
         setup.GetRuntime().Send(
-            new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
+            IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release()),
             0, true);
         DrainEvents(setup.GetRuntime());
 

@@ -171,7 +171,7 @@ public:
         }
 
         LongTimer = CreateLongTimer(Min<TDuration>(MaxTimeout, TDuration::MilliSeconds(Settings.MaxWaitTimeMs + 250)),
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(TimeoutWakeupTag)));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(TimeoutWakeupTag)));
 
         DescribeTopics(ctx);
         Become(&TPQFetchRequestActor::StateDescribe);

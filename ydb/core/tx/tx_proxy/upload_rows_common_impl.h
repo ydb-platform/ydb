@@ -245,7 +245,7 @@ public:
         OnBeforeStart(ctx);
         AuditContextStart();
         TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
         ResolveTable(GetTable(), ctx);
     }
 

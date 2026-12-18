@@ -46,7 +46,7 @@ void SendToOverloadManager(NActors::IEventBase* event) {
         delete event;
         return;
     }
-    actorSystem->Send(new NActors::IEventHandle(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
+    actorSystem->Send(NActors::IEventHandle::Create(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
 }
 
 bool TrySendToOverloadManager(NActors::IEventBase* event) {
@@ -55,7 +55,7 @@ bool TrySendToOverloadManager(NActors::IEventBase* event) {
         delete event;
         return false;
     }
-    actorSystem->Send(new NActors::IEventHandle(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
+    actorSystem->Send(NActors::IEventHandle::Create(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
     return true;
 }
 

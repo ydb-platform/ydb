@@ -169,7 +169,7 @@ void TNodeWarden::HandleForwarded(TAutoPtr<::NActors::IEventHandle> &ev) {
     } else if (noGroup) {
         const TActorId errorProxy = StartEjectedProxy(id);
         TActivationContext::Forward(ev, errorProxy);
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
         return;
     } else if (groupId.ConfigurationType() == EGroupConfigurationType::Static && !Groups.count(id)) {
         const auto [it, inserted] = GroupPendingQueue.try_emplace(id);
@@ -219,11 +219,11 @@ void TNodeWarden::HandleGroupPendingQueueTick() {
                 }
             }
         }
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
     }
     TimeoutToQueue.erase(TimeoutToQueue.begin(), it);
 
-    TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvGroupPendingQueueTick, 0,
+    TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvGroupPendingQueueTick, 0,
         SelfId(), {}, nullptr, 0));
 }
 
@@ -315,7 +315,7 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
     if (!--common.RepliesRemaining) {
         auto ev = std::make_unique<TEvInterpilePutResult>();
         common.Result.Swap(&ev->Record);
-        auto h = std::make_unique<IEventHandle>(common.Sender, SelfId(), ev.release(), 0, common.Cookie);
+        auto h = IEventHandle::CreateUnique(common.Sender, SelfId(), ev.release(), 0, common.Cookie);
         if (common.InterconnectSessionId) {
             h->Rewrite(TEvInterconnect::EvForward, common.InterconnectSessionId);
         }

@@ -77,7 +77,7 @@ struct TFixture {
 
     void ExpectWaiting() {
         // The test runtime advances simulated time after draining runnable mailboxes.
-        Runtime.Schedule(new IEventHandle(Edge, {}, new TEvents::TEvWakeup(0)), TDuration::MilliSeconds(1));
+        Runtime.Schedule(IEventHandle::Create(Edge, {}, new TEvents::TEvWakeup(0)), TDuration::MilliSeconds(1));
         ExpectStart(0);
     }
 

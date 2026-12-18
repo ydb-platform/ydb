@@ -21,42 +21,45 @@ namespace NActors {
         NWilson::TTraceId TraceId = {};
     };
 
+    struct TBundledScheduledEvent {
+        std::unique_ptr<IEventHandle> Event;
+        TSchedulerCookieHolder OwnerCookie;
+        TSchedulerCookieHolder SchedulerCookie;
+    };
+
     namespace NEventBundle {
-        struct TAllocation {
+        // [alignment padding][allocation header][handle][payload][optional cookie]
+        // The distance from either object to the header is independent of the
+        // dynamic payload type, including over-aligned and multiply derived events.
+        struct alignas(IEventHandle) TAllocation {
             enum ESlot : unsigned {
-                Handle = 1 << 0,
-                Event = 1 << 1,
+                Event = 1 << 0,
+                Handle = 1 << 1,
                 Cookie = 1 << 2,
             };
 
-            static TAllocation* Allocate(size_t size, size_t alignment);
+            static TAllocation* Allocate(size_t payloadSize, size_t alignment);
+            static TAllocation* FromPayload(void* payload) noexcept;
             static TAllocation* FromHandle(IEventHandle* handle) noexcept;
             void* Payload() noexcept;
-            bool OwnsPayload(IEventBase* event) noexcept;
-            bool HasEmbeddedPayload() const noexcept { return Live.load(std::memory_order_relaxed) & Event; }
-            void RegisterDetachedPayload() noexcept;
+            bool ClaimHandle() noexcept;
             void AddBeforePublish(ESlot slot) noexcept;
             void Release(unsigned slots) noexcept;
-            IEventHandle* ConstructHandle(TBundledEventOptions&& options, THolder<IEventBase> event);
 
         private:
-            friend bool ReleasePayload(void*) noexcept;
-            TAllocation* Next = nullptr;
-            TAllocation(size_t alignment, size_t size) noexcept
-                : AlignmentShift(std::countr_zero(alignment))
-                , Size(size)
+            explicit TAllocation(size_t size, size_t alignment) noexcept
+                : Size(size)
+                , AlignmentShift(std::countr_zero(alignment))
             {}
 
-            // The handle bit also pins storage while the factory constructs the objects.
-            std::atomic<unsigned> Live{Handle};
-            const ui8 AlignmentShift;
             const size_t Size;
-            size_t Alignment() const noexcept { return size_t(1) << AlignmentShift; }
+            std::atomic<unsigned> Live{Event};
+            const ui8 AlignmentShift;
+            bool HandleIssued = false;
         };
 
         class TCookie final : public NSchedulerCookie::TTwoWayCookie {
             TAllocation* const Allocation;
-
             void Destroy() noexcept override;
 
         public:
@@ -69,78 +72,40 @@ namespace NActors {
             return (offset + alignment - 1) & ~(alignment - 1);
         }
 
-        inline constexpr size_t HandleOffset = AlignOffset(sizeof(TAllocation), alignof(IEventHandle));
+        static_assert(sizeof(IEventHandle) % alignof(TAllocation) == 0);
+        inline constexpr size_t PrefixSize = sizeof(TAllocation) + sizeof(IEventHandle);
 
-        constexpr size_t PayloadOffset(size_t alignment) noexcept {
-            return AlignOffset(HandleOffset + sizeof(IEventHandle), alignment);
+        inline std::unique_ptr<IEventHandle> Wrap(TBundledEventOptions&& options, IEventBase* event) {
+            return IEventHandle::CreateUnique(options.Recipient, options.Sender, event, options.Flags,
+                options.Cookie, options.ForwardOnNondelivery, std::move(options.TraceId));
         }
-    }
-
-    struct TBundledScheduledEvent {
-        std::unique_ptr<IEventHandle> Event;
-        TSchedulerCookieHolder OwnerCookie;
-        TSchedulerCookieHolder SchedulerCookie;
-    };
-
-    namespace NEventBundle {
-        struct TFactory {
-            template <class TEv, bool WithCookie, class... TArgs>
-            static auto Make(TBundledEventOptions&& options, TArgs&&... args) {
-                using TBase = typename TEv::TLocalEventBase;
-                static_assert(std::is_base_of_v<TBase, TEv>,
-                    "MakeBundled requires a TEventLocal event");
-
-                using TDelete = void (*)(void*, size_t) noexcept;
-                using TAlignedDelete = void (*)(void*, size_t, std::align_val_t) noexcept;
-                static_assert(static_cast<TDelete>(&TEv::operator delete) == static_cast<TDelete>(&TBase::operator delete)
-                    && static_cast<TAlignedDelete>(&TEv::operator delete) == static_cast<TAlignedDelete>(&TBase::operator delete)
-                    && !requires(void* p) { TEv::operator delete(p); }
-                    && !requires(void* p, std::align_val_t a) { TEv::operator delete(p, a); }
-                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t); }
-                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, size_t{}); }
-                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, std::align_val_t{}); }
-                    && !requires(TEv* p, std::destroying_delete_t t) { TEv::operator delete(p, t, size_t{}, std::align_val_t{}); },
-                    "A bundled payload must use its TEventLocal deallocator");
-
-                constexpr size_t alignment = std::max({
-                    alignof(TAllocation), alignof(IEventHandle), alignof(TEv),
-                    WithCookie ? alignof(TCookie) : size_t(1)});
-                constexpr size_t eventOffset = PayloadOffset(alignment);
-                constexpr size_t eventEnd = eventOffset + sizeof(TEv);
-                constexpr size_t cookieOffset = AlignOffset(eventEnd, alignof(TCookie));
-                constexpr size_t size = WithCookie ? cookieOffset + sizeof(TCookie) : eventEnd;
-
-                auto release = [](TAllocation* allocation) { allocation->Release(TAllocation::Handle); };
-                std::unique_ptr<TAllocation, decltype(release)> storage(TAllocation::Allocate(size, alignment));
-                auto* bytes = reinterpret_cast<std::byte*>(storage.get());
-                auto* event = ::new (bytes + eventOffset) TEv(std::forward<TArgs>(args)...);
-                storage->AddBeforePublish(TAllocation::Event);
-                if (!TBase::HasBundledInstances.load(std::memory_order_relaxed)) {
-                    TBase::HasBundledInstances.store(true, std::memory_order_relaxed);
-                }
-                auto* handle = storage->ConstructHandle(std::move(options), THolder<IEventBase>(event));
-                auto* allocation = storage.release();
-
-                if constexpr (WithCookie) {
-                    auto* cookie = ::new (bytes + cookieOffset) TCookie(allocation);
-                    allocation->AddBeforePublish(TAllocation::Cookie);
-                    return TBundledScheduledEvent{std::unique_ptr<IEventHandle>(handle), cookie, cookie};
-                } else {
-                    return std::unique_ptr<IEventHandle>(handle);
-                }
-            }
-        };
     }
 
     template <class TEv, class... TArgs>
     std::unique_ptr<IEventHandle> MakeBundled(TBundledEventOptions options, TArgs&&... args) {
-        return NEventBundle::TFactory::Make<TEv, false>(std::move(options), std::forward<TArgs>(args)...);
+        static_assert(std::is_base_of_v<typename TEv::TLocalEventBase, TEv>);
+        return NEventBundle::Wrap(std::move(options), new TEv(std::forward<TArgs>(args)...));
     }
 
     // Move Event and Release() SchedulerCookie into Schedule. Detach OwnerCookie to cancel
     // or release the owner's reference after delivery. Dropping the bundle detaches both.
     template <class TEv, class... TArgs>
     TBundledScheduledEvent MakeBundledWithCookie(TBundledEventOptions options, TArgs&&... args) {
-        return NEventBundle::TFactory::Make<TEv, true>(std::move(options), std::forward<TArgs>(args)...);
+        using namespace NEventBundle;
+        static_assert(std::is_base_of_v<typename TEv::TLocalEventBase, TEv>);
+        constexpr size_t cookieOffset = AlignOffset(sizeof(TEv), alignof(TCookie));
+        auto* allocation = TAllocation::Allocate(cookieOffset + sizeof(TCookie), std::max(alignof(TEv), alignof(TCookie)));
+        auto* payload = static_cast<std::byte*>(allocation->Payload());
+        TEv* event;
+        try {
+            event = ::new (payload) TEv(std::forward<TArgs>(args)...);
+        } catch (...) {
+            allocation->Release(TAllocation::Event);
+            throw;
+        }
+        auto handle = Wrap(std::move(options), event);
+        auto* cookie = ::new (payload + cookieOffset) TCookie(allocation);
+        allocation->AddBeforePublish(TAllocation::Cookie);
+        return {std::move(handle), cookie, cookie};
     }
 }

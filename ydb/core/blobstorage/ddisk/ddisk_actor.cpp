@@ -748,7 +748,7 @@ namespace {
 
         for (const auto& [tabletId, pending] : TabletChunkDeletionReplies) {
             Y_UNUSED(tabletId);
-            auto reply = std::make_unique<IEventHandle>(pending.ReplyTo, SelfId(),
+            auto reply = IEventHandle::CreateUnique(pending.ReplyTo, SelfId(),
                 new TEvDeleteTabletChunksResult(status, reason), 0, pending.Cookie);
             if (pending.InterconnectSession) {
                 reply->Rewrite(TEvInterconnect::EvForward, pending.InterconnectSession);

@@ -715,7 +715,7 @@ Y_UNIT_TEST_SUITE(TConsoleTxProcessorTests) {
 
 Y_UNIT_TEST_SUITE(TConsoleTests) {
     void RestartTenantPool(TTenantTestRuntime& runtime) {
-        runtime.Send(new IEventHandle(MakeTenantPoolID(runtime.GetNodeId(0)),
+        runtime.Send(IEventHandle::Create(MakeTenantPoolID(runtime.GetNodeId(0)),
                                       runtime.Sender,
                                       new TEvents::TEvPoisonPill));
 
@@ -885,13 +885,13 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
     }
 
     void RunTestRestartConsoleAndPools(TTenantTestRuntime& runtime) {
-        runtime.Send(new IEventHandle(MakeTenantPoolID(runtime.GetNodeId(1)),
+        runtime.Send(IEventHandle::Create(MakeTenantPoolID(runtime.GetNodeId(1)),
                                       runtime.Sender,
                                       new TEvents::TEvPoisonPill));
-        runtime.Send(new IEventHandle(MakeTenantPoolID(runtime.GetNodeId(2)),
+        runtime.Send(IEventHandle::Create(MakeTenantPoolID(runtime.GetNodeId(2)),
                                       runtime.Sender,
                                       new TEvents::TEvPoisonPill));
-        runtime.Send(new IEventHandle(MakeTenantPoolID(runtime.GetNodeId(3)),
+        runtime.Send(IEventHandle::Create(MakeTenantPoolID(runtime.GetNodeId(3)),
                                       runtime.Sender,
                                       new TEvents::TEvPoisonPill));
 
@@ -1041,7 +1041,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             response->Record.SetStoragePool(ev->Get()->Record.GetStoragePool());
             response->Record.SetVersion(ev->Get()->Record.GetVersion());
             response->Record.SetStatus(NKikimrProto::OK);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), 0);
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), 0);
          });
 
         CheckAlterTenantPools(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
@@ -1065,7 +1065,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                 auto* proto = response->Record.MutableResponse();
                 proto->SetSuccess(true);
                 proto->AddStatus()->SetSuccess(true);
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), 0);
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie), 0);
                 ev.Reset();
             }
         });
@@ -1598,7 +1598,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             if (!success) {
                 proto->SetErrorDescription("mock error");
             }
-            runtime.Send(new IEventHandle(worker, pipe, response.release()), 0);
+            runtime.Send(IEventHandle::Create(worker, pipe, response.release()), 0);
         };
         auto observer = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](auto&& ev) {
             const auto& request = ev->Get()->Record.GetRequest();
@@ -1658,7 +1658,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         removed.Stop();
 
         // The current tenant and state still match, but the worker does not.
-        runtime.Send(new IEventHandle(console, runtime.Sender, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, runtime.Sender, new TEvRemoved(tenant)), 0, true);
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
                           Ydb::Cms::GetDatabaseStatusResult::REMOVING, {{"hdd", 1, 1}}, {});
 
@@ -1672,7 +1672,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             }
         });
         removed.Unblock();
-        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, worker, new TEvRemoved(tenant)), 0, true);
         runtime.WaitFor("queued duplicate removal", [&] {
             return notifications == 2 && !commits.empty();
         });
@@ -1681,14 +1681,14 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
                           Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
 
-        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, worker, new TEvRemoved(tenant)), 0, true);
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND,
                           Ydb::Cms::GetDatabaseStatusResult::STATE_UNSPECIFIED, {}, {});
 
         // The same path may already belong to a different tenant object.
         CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
         RestartTenantPool(runtime);
-        runtime.Send(new IEventHandle(console, worker, new TEvRemoved(tenant)), 0, true);
+        runtime.Send(IEventHandle::Create(console, worker, new TEvRemoved(tenant)), 0, true);
         CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
                           Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
         CheckCounter(runtime, {}, TTenantsManager::COUNTER_TENANTS, 1);
@@ -1712,7 +1712,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             response->Record.SetStoragePool(ev->Get()->Record.GetStoragePool());
             response->Record.SetVersion(ev->Get()->Record.GetVersion());
             response->Record.SetStatus(NKikimrProto::OK);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
             ev.Reset();
         });
         TBlockEvents<TEvShrinking> shrinking(runtime, HasEventType<TEvShrinking>);
@@ -1732,7 +1732,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                     auto* proto = response->Record.MutableResponse();
                     proto->SetSuccess(true);
                     proto->AddStatus()->SetSuccess(true);
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
                     ev.Reset();
                 }
             });
@@ -1757,12 +1757,12 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
             // Complete, after the removal request has already been queued.
             decommitted.Stop().Unblock();
             runtime.WaitFor("pool update commit", [&] { return !commits.empty(); });
-            runtime.Send(new IEventHandle(console, runtime.Sender, request.release()), 0, true);
+            runtime.Send(IEventHandle::Create(console, runtime.Sender, request.release()), 0, true);
             runtime.WaitFor("queued tenant removal", [&] { return removalRequests == 1; });
         } else {
             // The handler sees RUNNING while removal is committing, so the
             // queued transition into REMOVING_GROUPS must check again at Execute.
-            runtime.Send(new IEventHandle(console, runtime.Sender, request.release()), 0, true);
+            runtime.Send(IEventHandle::Create(console, runtime.Sender, request.release()), 0, true);
             runtime.WaitFor("tenant removal commit", [&] { return !commits.empty(); });
             size_t shrinkNotifications = 0;
             auto shrinkObserver = runtime.AddObserver<TEvShrinking>([&](auto&& ev) {

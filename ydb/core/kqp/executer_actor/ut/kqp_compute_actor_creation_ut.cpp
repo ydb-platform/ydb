@@ -121,7 +121,7 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
             start->Record.SetTxId(TxId);
             start->Record.SetStartAllOrFail(true);
             start->Record.AddTasks()->SetId(taskId);
-            runtime.Send(new IEventHandle(nodeService, executer, start.Release()));
+            runtime.Send(IEventHandle::Create(nodeService, executer, start.Release()));
         };
         auto checkRejection = [&](TActorId sender, ui64 taskId) {
             auto reply = runtime.GrabEdgeEventRethrow<TEvKqpNode::TEvStartKqpTasksResponse>(executer, TDuration::Seconds(5));
@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
         const auto queryManager = forwarded.front()->GetRecipientRewrite();
         auto cancel = MakeHolder<TEvKqpNode::TEvCancelKqpTasksRequest>();
         cancel->Record.SetTxId(TxId);
-        runtime.Send(new IEventHandle(nodeService, executer, cancel.Release()));
+        runtime.Send(IEventHandle::Create(nodeService, executer, cancel.Release()));
 
         sendStart(2);
         checkRejection(nodeService, 2);
@@ -170,7 +170,7 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
                 earlierStart->Record.SetStartAllOrFail(true);
                 earlierStart->Record.AddTasks()->SetId(1);
                 earlierStart->Record.AddTasks()->SetId(2);
-                runtime.Send(new IEventHandle(manager, executer, earlierStart.Release()));
+                runtime.Send(IEventHandle::Create(manager, executer, earlierStart.Release()));
                 auto earlierReply = runtime.GrabEdgeEventRethrow<TEvKqpNode::TEvStartKqpTasksResponse>(executer);
                 UNIT_ASSERT_VALUES_EQUAL(earlierReply->Get()->Record.StartedTasksSize(), 2);
             }
@@ -182,7 +182,7 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
                 start->Record.AddTasks()->SetId(taskId);
             }
             constexpr ui64 requestId = 123;
-            runtime.Send(new IEventHandle(manager, executer, start.Release(), 0, requestId));
+            runtime.Send(IEventHandle::Create(manager, executer, start.Release(), 0, requestId));
             auto reply = runtime.GrabEdgeEventRethrow<TEvKqpNode::TEvStartKqpTasksResponse>(executer);
             const auto& record = reply->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), TxId);
@@ -275,7 +275,7 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
                 UNIT_ASSERT_VALUES_EQUAL(planner.GetAllComputeActors().size(), failOnAttempt - 1);
                 // The executer uses the planner's acknowledged actors to abort tasks after receiving this error.
                 for (const auto& actorId : planner.GetAllComputeActors()) {
-                    runtime.Send(new IEventHandle(actorId, executer,
+                    runtime.Send(IEventHandle::Create(actorId, executer,
                         new TEvKqp::TEvAbortExecution(abort->Record.GetStatusCode(), abort->GetIssues())));
                 }
                 return true;

@@ -64,7 +64,7 @@ void RunInActorContext(const std::function<void()>& action) {
 
     auto* request = new TEvExecuteSkipLevelTest();
     request->Action = action;
-    runtime.Send(new IEventHandle(executor, edge, request));
+    runtime.Send(IEventHandle::Create(executor, edge, request));
 
     TAutoPtr<IEventHandle> handle;
     runtime.GrabEdgeEventRethrow<TEvSkipLevelTestExecuted>(handle);

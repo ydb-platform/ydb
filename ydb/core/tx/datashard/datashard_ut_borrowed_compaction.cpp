@@ -52,7 +52,7 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
                 }
             }
         )", tx.MutableCreateTable()));
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         const auto created = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress, created->Get()->Record.GetIssues());

@@ -39,7 +39,7 @@ public:
 
     template<typename TPtr>
     void HandleFw(TPtr& ev, const TActorContext& ctx) {
-        ctx.Send(new IEventHandle(VDiskId, ctx.SelfID, ev->Release().Release(), 0, ev->Cookie));
+        ctx.Send(IEventHandle::Create(VDiskId, ctx.SelfID, ev->Release().Release(), 0, ev->Cookie));
     }
 
     template<typename TPtr>
@@ -321,7 +321,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageQueueTest) {
                                                                        TEvBlobStorage::TEvVGet::EFlags::None,
                                                                        {},
                                                                        {TLogoBlobID(1, 1, 1, 0, 10, i)});
-            runtime.Send(std::make_unique<IEventHandle>(runtime.GetQueueActorId(), runtime.GetProxyActorId(), req.release()));
+            runtime.Send(IEventHandle::CreateUnique(runtime.GetQueueActorId(), runtime.GetProxyActorId(), req.release()));
         }
         runtime.WaitCompleted();
         runtime.Stop();

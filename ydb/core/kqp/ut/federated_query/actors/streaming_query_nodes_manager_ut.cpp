@@ -20,11 +20,11 @@ using namespace NActors;
 namespace {
 
 void InjectLookupResult(TTestActorRuntime& runtime, TActorId target, TVector<ui32> nodeIds) {
-    runtime.Send(new IEventHandle(target, TActorId{}, new NKikimr::TEvTenantNodeEnumerator::TEvLookupResult("/Root/test", std::move(nodeIds))));
+    runtime.Send(IEventHandle::Create(target, TActorId{}, new NKikimr::TEvTenantNodeEnumerator::TEvLookupResult("/Root/test", std::move(nodeIds))));
 }
 
 void InjectLookupFailure(TTestActorRuntime& runtime, TActorId target) {
-    runtime.Send(new IEventHandle(target, TActorId{}, new NKikimr::TEvTenantNodeEnumerator::TEvLookupResult("/Root/test", /* success */ false)));
+    runtime.Send(IEventHandle::Create(target, TActorId{}, new NKikimr::TEvTenantNodeEnumerator::TEvLookupResult("/Root/test", /* success */ false)));
 }
 
 void InjectReadyState(TTestActorRuntime& runtime, TActorId target, const TVector<ui32>& nodeIds) {
@@ -35,7 +35,7 @@ void InjectReadyState(TTestActorRuntime& runtime, TActorId target, const TVector
             .ActorId = TActorId(nodeIds[taskId], "compute"),
         });
     }
-    runtime.Send(new IEventHandle(target, TActorId{}, event.Release()));
+    runtime.Send(IEventHandle::Create(target, TActorId{}, event.Release()));
 }
 
 google::protobuf::RepeatedPtrField<NYql::NDqProto::TDqTask> MakeTopicSourceTasks(ui64 taskCount, ui64 topicPartitionsCount) {

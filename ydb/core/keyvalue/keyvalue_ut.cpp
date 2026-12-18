@@ -1307,7 +1307,7 @@ Y_UNIT_TEST(TestWriteReadDeleteWithRestartsAndCatchCollectGarbageEvents) {
                 TestLog("Collect!!! ", event->Sender, "->", event->Recipient, " Cookie# ", event->Cookie);
                 if (firstCollect) {
                     TestLog("Drop!");
-                    runtime.Send(new IEventHandle(event->Recipient, event->Recipient, new TKikimrEvents::TEvPoisonPill));
+                    runtime.Send(IEventHandle::Create(event->Recipient, event->Recipient, new TKikimrEvents::TEvPoisonPill));
                     firstCollect = false;
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -1325,7 +1325,7 @@ Y_UNIT_TEST(TestWriteReadDeleteWithRestartsAndCatchCollectGarbageEvents) {
     bool activeZone = false;
     tc.Prepare(INITIAL_TEST_DISPATCH_NAME, setup, activeZone);
     ExecuteWrite(tc, {{"key", "value"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
-    tc.Runtime->Send(new IEventHandle(*tabletActor, *tabletActor, new TKikimrEvents::TEvPoisonPill));
+    tc.Runtime->Send(IEventHandle::Create(*tabletActor, *tabletActor, new TKikimrEvents::TEvPoisonPill));
     TestLog("After the first death");
     ExecuteWrite(tc, {{"key1", "value1"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
     ExecuteWrite(tc, {{"key2", "value2"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
@@ -1380,7 +1380,7 @@ Y_UNIT_TEST(TestBlockedEvGetRequest) {
     UNIT_ASSERT(keyValueTabletGeneration);
     auto generation = *keyValueTabletGeneration;
     auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(*keyValueTabletId, generation, TInstant::Max());
-    tc.Runtime->Send(new IEventHandle(*dsProxyActor, *tabletActor, ev.release()));
+    tc.Runtime->Send(IEventHandle::Create(*dsProxyActor, *tabletActor, ev.release()));
 
     // read with the blocked generation should fail and lead to a restart of the key value tablet
     ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>(tc, "key", "", 0, 0, 0);
@@ -1410,7 +1410,7 @@ Y_UNIT_TEST(TestWriteReadDeleteWithRestartsAndCatchCollectGarbageEventsWithSlowI
             if (tabletActor && *tabletActor == event->Recipient && event->GetTypeRewrite() == TEvKeyValue::TEvCollect::EventType) {
                 switch (collectStep++) {
                     case 1: {
-                        runtime.Send(new IEventHandle(event->Recipient, event->Recipient, new TKikimrEvents::TEvPoisonPill));
+                        runtime.Send(IEventHandle::Create(event->Recipient, event->Recipient, new TKikimrEvents::TEvPoisonPill));
                         TestLog("Event drop; Collect; Tablet was poisoned");
                         return TTestActorRuntime::EEventAction::DROP;
                     }
@@ -1434,7 +1434,7 @@ Y_UNIT_TEST(TestWriteReadDeleteWithRestartsAndCatchCollectGarbageEventsWithSlowI
     bool activeZone = false;
     tc.Prepare(INITIAL_TEST_DISPATCH_NAME, setup, activeZone);
     ExecuteWrite(tc, {{"key", "value"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
-    tc.Runtime->Send(new IEventHandle(*tabletActor, *tabletActor, new TKikimrEvents::TEvPoisonPill));
+    tc.Runtime->Send(IEventHandle::Create(*tabletActor, *tabletActor, new TKikimrEvents::TEvPoisonPill));
     ExecuteWrite(tc, {{"key1", "value1"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
     ExecuteWrite(tc, {{"key2", "value2"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
     ExecuteRead(tc, "key", "value", 0, 0, 0);
@@ -3822,7 +3822,7 @@ void CheckOverwriteWhileReading(EOverwriteReader kind, bool fresh = false, bool 
     if (failStorage) {
         auto error = pending->Get<TEvBlobStorage::TEvGet>()->MakeErrorResponse(
             NKikimrProto::ERROR, "injected read failure", source->GetGroupId());
-        tc.Runtime->Send(new IEventHandle(pending->Sender, pending->Recipient, error.release(), 0, pending->Cookie));
+        tc.Runtime->Send(IEventHandle::Create(pending->Sender, pending->Recipient, error.release(), 0, pending->Cookie));
         pending.Reset();
     } else {
         tc.Runtime->Send(pending.Release());
@@ -3934,7 +3934,7 @@ Y_UNIT_TEST(ConcurrentReadsSurviveOverwriteAndGC) { CheckReadersSurviveOverwrite
 
 void RestartTablet(TTestContext& tc, std::optional<TActorId>& tabletActor) {
     const TActorId oldActor = *tabletActor;
-    tc.Runtime->Send(new IEventHandle(oldActor, oldActor, new TKikimrEvents::TEvPoisonPill));
+    tc.Runtime->Send(IEventHandle::Create(oldActor, oldActor, new TKikimrEvents::TEvPoisonPill));
     ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_NOT_FOUND>(tc, "missing", "", 0, 0, 0);
     UNIT_ASSERT(*tabletActor != oldActor);
 }

@@ -34,7 +34,7 @@ public:
         }
 
         auto resp = MakeHolder<TEvConsole::TEvConfigNotificationResponse>(rec);
-        Response = new IEventHandle(Event->Sender, Self->SelfId(), resp.Release(),
+        Response = IEventHandle::Create(Event->Sender, Self->SelfId(), resp.Release(),
                                         0, Event->Cookie);
 
         return true;

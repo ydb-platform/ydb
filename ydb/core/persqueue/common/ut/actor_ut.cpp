@@ -264,14 +264,14 @@ Y_UNIT_TEST(LogPrefixEventStrAndMacros) {
     UNIT_ASSERT(prefix->Get()->Value.Contains("actorActivityType=OTHER"));
     UNIT_ASSERT(prefix->Get()->Value.Contains("selfId="));
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvents::TEvWakeup()), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, new TEvents::TEvWakeup()), 0, true);
     auto eventStr = runtime.GrabEdgeEvent<TEvText>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(eventStr);
     UNIT_ASSERT(eventStr->Get()->Value.Contains("Handle"));
     UNIT_ASSERT(eventStr->Get()->Value.Contains("Sender"));
     UNIT_ASSERT(eventStr->Get()->Value.Contains("Cookie"));
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvents::TEvPoison()), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, new TEvents::TEvPoison()), 0, true);
 }
 
 Y_UNIT_TEST(RebuildLogPrefix) {
@@ -370,17 +370,17 @@ Y_UNIT_TEST(PipeCacheClient) {
     UNIT_ASSERT(ready);
     UNIT_ASSERT(ready->Get()->Value);
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(900001, true), 0, 99), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(900001, true), 0, 99), 0, true);
     auto mismatch = runtime.GrabEdgeEvent<TEvHandled>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(mismatch);
     UNIT_ASSERT(!mismatch->Get()->Value);
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(999999, true), 0, 0), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(999999, true), 0, 0), 0, true);
     auto unknown = runtime.GrabEdgeEvent<TEvHandled>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(unknown);
     UNIT_ASSERT(!unknown->Get()->Value);
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(900001, true), 0, 1), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(900001, true), 0, 1), 0, true);
     auto match = runtime.GrabEdgeEvent<TEvHandled>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(match);
     UNIT_ASSERT(match->Get()->Value);

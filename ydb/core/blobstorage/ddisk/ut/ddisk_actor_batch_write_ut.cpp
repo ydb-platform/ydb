@@ -81,7 +81,7 @@ class TTestContext {
 
     static void SendFromPDisk(TTestActorSystem& runtime, const TActorId& sender, const TActorId& recipient,
             IEventBase* ev, ui64 cookie = 0) {
-        runtime.Send(new IEventHandle(recipient, sender, ev, 0, cookie), NodeId);
+        runtime.Send(IEventHandle::Create(recipient, sender, ev, 0, cookie), NodeId);
     }
 
 public:
@@ -322,7 +322,7 @@ public:
 };
 
 void SendToDDisk(TTestContext& ctx, const TActorId& serviceId, IEventBase* event, ui64 cookie = 0) {
-    ctx.Runtime.Send(new IEventHandle(serviceId, ctx.Edge, event, 0, cookie), NodeId);
+    ctx.Runtime.Send(IEventHandle::Create(serviceId, ctx.Edge, event, 0, cookie), NodeId);
 }
 
 template<typename TResponseEvent>
@@ -380,10 +380,10 @@ NDDisk::TQueryCredentials Connect(TTestContext& ctx, const TActorId& serviceId, 
                     raw->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
                 UNIT_ASSERT(raw->Offset + data.size() <= chunk.size());
                 memcpy(chunk.Detach() + raw->Offset, data.data(), data.size());
-                ctx.Runtime.Send(new IEventHandle(event->Sender, event->Recipient,
+                ctx.Runtime.Send(IEventHandle::Create(event->Sender, event->Recipient,
                     new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""), 0, event->Cookie), NodeId);
             } else if (event->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType) {
-                ctx.Runtime.Send(new IEventHandle(event->Sender, event->Recipient,
+                ctx.Runtime.Send(IEventHandle::Create(event->Sender, event->Recipient,
                     new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0), 0, event->Cookie), NodeId);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(event->GetTypeRewrite(), NDDisk::TEvRegisterPersistentBufferResult::EventType);
@@ -560,7 +560,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         // Verify the sentinel is still pending (no spurious reply for B before the write completes).
         {
             TActorId sentinel = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-            ctx.Runtime.Send(new IEventHandle(sentinel, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+            ctx.Runtime.Send(IEventHandle::Create(sentinel, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
             auto ev = ctx.Runtime.WaitForEdgeActorEvent({ctx.Edge, sentinel});
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Recipient, sentinel,
                 "B must not reply before the combined write completes");
@@ -845,7 +845,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                         orig->Get()->PartCookie,
                         NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                         "injected combined write failure");
-                    ev.reset(new IEventHandle(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
+                    ev.reset(IEventHandle::Create(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
                 }
             }
             return true;
@@ -1004,7 +1004,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType
                     && (ev->Sender == disk1ActorId
                         || (disk2PdiskEdge && ev->GetRecipientRewrite() == *disk2PdiskEdge))) {
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
                     new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
                     0, ev->Cookie), NodeId);
                 return false;
@@ -1027,7 +1027,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                     UNIT_ASSERT_C(offset + size <= buf.size(), "Read request out of chunk bounds");
                     memcpy(slice.Detach(), buf.data() + offset, size);
                 }
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, *disk2PdiskEdge,
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, *disk2PdiskEdge,
                     new NPDisk::TEvChunkReadRawResult(TRope(slice)),
                     0, ev->Cookie), NodeId);
                 return false;
@@ -1277,7 +1277,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType
                     && (ev->Sender == disk1ActorId
                         || (disk2PdiskEdge && ev->GetRecipientRewrite() == *disk2PdiskEdge))) {
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
                     new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
                     0, ev->Cookie), NodeId);
                 return false;
@@ -1300,7 +1300,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                     UNIT_ASSERT_C(offset + size <= buf.size(), "Read request out of chunk bounds");
                     memcpy(slice.Detach(), buf.data() + offset, size);
                 }
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, *disk2PdiskEdge,
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, *disk2PdiskEdge,
                     new NPDisk::TEvChunkReadRawResult(TRope(slice)),
                     0, ev->Cookie), NodeId);
                 return false;

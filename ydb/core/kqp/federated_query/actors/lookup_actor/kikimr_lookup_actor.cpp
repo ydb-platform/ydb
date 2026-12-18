@@ -859,7 +859,7 @@ private:
             session.reset();
         }
         state.reset();
-        TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(ParentId, SelfId(), ev));
+        TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(ParentId, SelfId(), ev));
     }
 
 private:

@@ -301,7 +301,7 @@ void TPqReadState::InitConsumerOffsets(const NActors::TActorId& selfId,
     auto complete = [this](TIssues issues) {
         if (!issues.Empty()) {
             ConsumerOffsetsRewindFailed = true;
-            NActors::TActivationContext::Send(new NActors::IEventHandle(ComputeActorId, NActors::TActivationContext::AsActorContext().SelfID,
+            NActors::TActivationContext::Send(NActors::IEventHandle::Create(ComputeActorId, NActors::TActivationContext::AsActorContext().SelfID,
                 new IDqComputeActorAsyncInput::TEvAsyncInputError(InputIndex, std::move(issues), NDqProto::StatusIds::EXTERNAL_ERROR)));
             StopConsumerOffsetInitialization();
             return;
@@ -325,7 +325,7 @@ void TPqReadState::HandleConsumerOffsets(NActors::TEvents::TEvInvokeResult::TPtr
 void TPqReadState::StopConsumerOffsetInitialization() {
     for (const auto& actorId : ControlPlaneInteractors) {
         NActors::TActivationContext::Send(
-            new NActors::IEventHandle(actorId, NActors::TActivationContext::AsActorContext().SelfID, new NActors::TEvents::TEvPoison()));
+            NActors::IEventHandle::Create(actorId, NActors::TActivationContext::AsActorContext().SelfID, new NActors::TEvents::TEvPoison()));
     }
     ControlPlaneInteractors.clear();
 }

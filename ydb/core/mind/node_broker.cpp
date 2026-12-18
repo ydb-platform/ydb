@@ -492,7 +492,7 @@ void TNodeBroker::ScheduleEpochUpdate(const TActorContext &ctx)
     if (now >= Committed.Epoch.End) {
         ctx.Schedule(TDuration::Zero(), new TEvPrivate::TEvUpdateEpoch);
     } else {
-        auto *ev = new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvUpdateEpoch);
+        auto *ev = IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvUpdateEpoch);
         EpochTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, Committed.Epoch.End - now, ev, AppData(ctx)->SystemPoolId,
                         EpochTimerCookieHolder.Get());
@@ -775,7 +775,7 @@ void TNodeBroker::SendToSubscriber(const TSubscriberInfo &subscriber, IEventBase
 
 void TNodeBroker::SendToSubscriber(const TSubscriberInfo &subscriber, IEventBase* event, ui64 cookie, const TActorContext &ctx) const
 {
-    THolder<IEventHandle> ev = MakeHolder<IEventHandle>(subscriber.Id, ctx.SelfID, event, 0, cookie);
+    THolder<IEventHandle> ev = IEventHandle::CreateHolder(subscriber.Id, ctx.SelfID, event, 0, cookie);
     if (subscriber.PipeServerInfo->IcSession) {
         ev->Rewrite(TEvInterconnect::EvForward, subscriber.PipeServerInfo->IcSession);
     }

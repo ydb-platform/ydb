@@ -279,7 +279,7 @@ private:
             NYql::TIssue issue(NYql::TPosition(), "PostgreSQL syntax is not supported");
             return ReplyError(Ydb::StatusIds::BAD_REQUEST, {issue});
         }
-        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, new IEventHandle(SelfId(), SelfId(),
+        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, IEventHandle::Create(SelfId(), SelfId(),
             new TEvents::TEvWakeup()));
 
         const auto prepareSettings = PrepareCompilationSettings(ctx);
@@ -331,7 +331,7 @@ private:
             {"queryText", GetQueryTextForLog(QueryId.Text())},
             {"startTime", StartTime});
 
-        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, new IEventHandle(SelfId(), SelfId(),
+        TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, IEventHandle::Create(SelfId(), SelfId(),
             new TEvents::TEvWakeup()));
 
         TYqlLogScope logScope(ctx, NKikimrServices::KQP_YQL, YqlName, UserRequestContext->TraceId);

@@ -743,7 +743,7 @@ public:
             DoRetryTableRead(failedReadId, lookupState, failedRead);
         } else {
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedReadId, failedRead.LastSeqNo))
+                delay, IEventHandle::Create(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedReadId, failedRead.LastSeqNo))
             );
         }
 

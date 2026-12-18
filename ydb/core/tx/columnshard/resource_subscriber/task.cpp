@@ -33,7 +33,7 @@ TResourcesGuard::~TResourcesGuard() {
         {"mem", Memory},
         {"cpu", Cpu});
     if (TaskId) {
-        auto ev = std::make_unique<IEventHandle>(
+        auto ev = IEventHandle::CreateUnique(
             NKikimr::NResourceBroker::MakeResourceBrokerID(), Sender, new NKikimr::NResourceBroker::TEvResourceBroker::TEvFinishTask(TaskId));
         NActors::TActorContext::AsActorContext().Send(std::move(ev));
         Context.GetCounters()->GetBytesAllocated()->Remove(Memory);
@@ -75,7 +75,7 @@ void TResourcesGuard::Update(const ui64 memNew) {
         {"cpu", Cpu},
         {"memOld", Memory});
     Memory = memNew;
-    auto ev = std::make_unique<IEventHandle>(NKikimr::NResourceBroker::MakeResourceBrokerID(), Sender,
+    auto ev = IEventHandle::CreateUnique(NKikimr::NResourceBroker::MakeResourceBrokerID(), Sender,
         new NKikimr::NResourceBroker::TEvResourceBroker::TEvUpdateTask(TaskId, { { Cpu, Memory } }, Context.GetTypeName(), Priority));
     NActors::TActorContext::AsActorContext().Send(std::move(ev));
     Context.GetCounters()->GetBytesAllocated()->Add(Memory);

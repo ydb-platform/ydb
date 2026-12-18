@@ -4128,7 +4128,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             ui32 key = 1;
             TCell keyCell = TCell::Make(key);
             req->Record.AddKeyColumns(TSerializedCellVec::Serialize(TArrayRef<const TCell>(&keyCell, 1)));
-            runtime.Send(new IEventHandle(shardActors.at(0), sender, req.release()), 0, true);
+            runtime.Send(IEventHandle::Create(shardActors.at(0), sender, req.release()), 0, true);
             // Give shard 1 a chance to process this request incorrectly
             Cerr << "... sleeping for 1 second" << Endl;
             runtime.SimulateSleep(TDuration::Seconds(1));
@@ -4293,7 +4293,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
                 // Generate an blocked event we would resend when on unblock
                 auto* newMsg = new TEvMediatorTimecast::TEvUpdate;
                 newMsg->Record = msg->Record;
-                bucketState.LastBlocked.reset(new IEventHandle(
+                bucketState.LastBlocked.reset(IEventHandle::Create(
                     ev->Recipient,
                     ev->Sender,
                     newMsg,

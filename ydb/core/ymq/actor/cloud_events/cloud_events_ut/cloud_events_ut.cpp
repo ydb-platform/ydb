@@ -69,7 +69,7 @@ private:
 
         ~TTestRunner() {
             if (Processor != nullptr) {
-                auto handle = new IEventHandle(ProcessorId, TActorId(), new TEvents::TEvPoisonPill());
+                auto handle = IEventHandle::Create(ProcessorId, TActorId(), new TEvents::TEvPoisonPill());
                 Parent->Server->GetRuntime()->Send(handle);
             }
         }

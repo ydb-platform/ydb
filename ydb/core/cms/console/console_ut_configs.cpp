@@ -573,7 +573,7 @@ void AcceptConfig(TTenantTestRuntime &runtime, TAutoPtr<IEventHandle>& handle)
     auto *response = new TEvConsole::TEvConfigNotificationResponse;
     response->Record.SetSubscriptionId(rec.GetSubscriptionId());
     response->Record.MutableConfigId()->CopyFrom(rec.GetConfigId());
-    runtime.Send(new IEventHandle(handle->Sender, runtime.Sender, response, 0, handle->Cookie));
+    runtime.Send(IEventHandle::Create(handle->Sender, runtime.Sender, response, 0, handle->Cookie));
 }
 
 NKikimrConsole::TConfig GetCurrentConfig(TTenantTestRuntime &runtime)
@@ -4123,7 +4123,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
             [&](const auto& ev) { return ev->GetRecipientRewrite() == provider; });
 
         auto send = [&](TActorId sender, IEventBase* event) {
-            runtime.Send(new IEventHandle(provider, sender, event), 0, true);
+            runtime.Send(IEventHandle::Create(provider, sender, event), 0, true);
         };
         auto subscribe = [&](TActorId subscriber, ui64 generation) {
             auto request = MakeHolder<TEvConsole::TEvConfigSubscriptionRequest>();
@@ -4139,7 +4139,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         };
         auto sync = [&]() {
             send(runtime.Sender, new TConfigsProvider::TEvPrivate::TEvUpdateConfigs({},
-                new IEventHandle(runtime.Sender, provider, new TEvents::TEvWakeup())));
+                IEventHandle::Create(runtime.Sender, provider, new TEvents::TEvWakeup())));
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(runtime.Sender);
         };
         auto updateYaml = [&](ui64 version) {
@@ -4377,7 +4377,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
 
         runtime.GrabEdgeEventRethrow<TEvConsole::TEvConfigSubscriptionNotification>(edgeId); // initial update
 
-        runtime.Send(new IEventHandle(clientId, edgeId, new TEvents::TEvPoisonPill()), 0, true);
+        runtime.Send(IEventHandle::Create(clientId, edgeId, new TEvents::TEvPoisonPill()), 0, true);
 
         TDispatchOptions options2;
         options2.FinalEvents.emplace_back(TEvConsole::EvConfigSubscriptionCanceled, 3);
@@ -4418,7 +4418,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         UNIT_ASSERT_VALUES_EQUAL(notification1->Get()->Record.GetGeneration(), 1);
         UNIT_ASSERT_VALUES_EQUAL(notification1->Get()->Record.GetConfig().ShortDebugString(), config1.ShortDebugString());
 
-        TAutoPtr<IEventHandle> handle =  new IEventHandle(
+        TAutoPtr<IEventHandle> handle =  IEventHandle::Create(
             runtime.GetInterconnectProxy(0, 1),
             runtime.Sender,
             new TEvInterconnect::TEvDisconnect());

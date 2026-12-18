@@ -196,10 +196,10 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         const auto reader = runtime.AllocateEdgeActor(1);
         const auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
         const auto publish = [&](std::unique_ptr<TEvTabletStatsBatch> batch) {
-            runtime.Send(new IEventHandle(actor, owner, new TEvTabletStatsChanged()), 1);
+            runtime.Send(IEventHandle::Create(actor, owner, new TEvTabletStatsChanged()), 1);
             runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
-            runtime.Send(new IEventHandle(actor, owner, batch.release()), 1);
-            runtime.Send(new IEventHandle(actor, owner, new TEvGetTabletStats()), 1);
+            runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
+            runtime.Send(IEventHandle::Create(actor, owner, new TEvGetTabletStats()), 1);
             runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
         };
         for (ui64 first = 1; first <= 201; first += 100) {
@@ -220,7 +220,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
             request->AfterTabletId = after;
             request->TabletId = id;
             request->Limit = limit;
-            runtime.Send(new IEventHandle(actor, reader, request.release(), 0, 71), 1);
+            runtime.Send(IEventHandle::Create(actor, reader, request.release(), 0, 71), 1);
             auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStats>(reader, false);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
             return reply;

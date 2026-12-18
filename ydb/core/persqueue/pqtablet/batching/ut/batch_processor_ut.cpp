@@ -228,7 +228,7 @@ struct TEnv {
     }
 
     void Send(const TActorId& recipient, IEventBase* ev) {
-        Runtime.Send(new IEventHandle(recipient, Edge, ev), 0, true);
+        Runtime.Send(IEventHandle::Create(recipient, Edge, ev), 0, true);
     }
 
     void DispatchQuiet() {

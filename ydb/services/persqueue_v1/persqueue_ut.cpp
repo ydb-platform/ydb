@@ -69,7 +69,7 @@ using namespace NNetClassifier;
 TAutoPtr<IEventHandle> GetClassifierUpdate(TServer& server, const TActorId sender) {
     auto& actorSystem = *server.GetRuntime();
     actorSystem.Send(
-            new IEventHandle(MakeNetClassifierID(), sender,
+            IEventHandle::Create(MakeNetClassifierID(), sender,
             new TEvNetClassifier::TEvSubscribe()
         ));
 
@@ -4589,7 +4589,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         const auto timeout = TDuration::Seconds(10);
         auto destroyed = NewPromise<ui32>();
 
-        runtime->Send(new IEventHandle(NGRpcProxy::V1::GetPQReadServiceActorID(), edge,
+        runtime->Send(IEventHandle::Create(NGRpcProxy::V1::GetPQReadServiceActorID(), edge,
             new NGRpcService::TEvStreamTopicReadRequest(
                 MakeIntrusive<TFailReleaseStreamContext>(runtime->GetActorSystem(0), edge, destroyed))));
 
@@ -4602,12 +4602,12 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         init->Success = true;
         init->Record.mutable_init_request()->set_consumer("shared/user");
         init->Record.mutable_init_request()->add_topics_read_settings()->set_path(TString(SHORT_TOPIC_NAME));
-        runtime->Send(new IEventHandle(session, edge, init.Release()));
+        runtime->Send(IEventHandle::Create(session, edge, init.Release()));
 
         auto acknowledgeWrite = [&] {
             auto result = MakeHolder<TStreamContext::TEvWriteFinished>();
             result->Success = true;
-            runtime->Send(new IEventHandle(session, edge, result.Release()));
+            runtime->Send(IEventHandle::Create(session, edge, result.Release()));
         };
 
         using TEvWriteRequest = TStreamContext::TRpcEvents::TEvWriteRequest;
@@ -6360,7 +6360,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
         const auto edgeActorID = setup.GetServer().GetRuntime()->AllocateEdgeActor();
 
-        setup.GetServer().GetRuntime()->Send(new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        setup.GetServer().GetRuntime()->Send(IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
         log << TLOG_INFO << "Wait for cluster tracker event";
         auto clustersUpdate = setup.GetServer().GetRuntime()->GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();
 
@@ -6398,7 +6398,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         TInstant now(TInstant::Now());
         auto session = setup.InitWriteSession(GenerateSessionSetupWithPreferredCluster(setup.GetRemoteCluster()));
 
-        setup.GetServer().GetRuntime()->Send(new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        setup.GetServer().GetRuntime()->Send(IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
         log << TLOG_INFO << "Wait for cluster tracker event";
         auto clustersUpdate = setup.GetServer().GetRuntime()->GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();
         AssertStreamingSessionAlive(session.first);
@@ -6422,7 +6422,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
         setup.GetFlatMsgBusPQClient().UpdateDC(setup.GetRemoteCluster(), false, true);
 
-        setup.GetServer().GetRuntime()->Send(new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        setup.GetServer().GetRuntime()->Send(IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
         log << TLOG_INFO << "Wait for cluster tracker event";
         auto clustersUpdate = setup.GetServer().GetRuntime()->GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();
         TInstant now(TInstant::Now());

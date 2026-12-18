@@ -782,7 +782,7 @@ TCmsTestEnv::TCmsTestEnv(ui32 nodeCount,
 
 TIntrusiveConstPtr<NKikimr::TStateStorageInfo> TCmsTestEnv::GetStateStorageInfo() {
     const TActorId proxy = MakeStateStorageProxyID();
-    Send(new IEventHandle(proxy, Sender, new TEvStateStorage::TEvListStateStorage()));
+    Send(IEventHandle::Create(proxy, Sender, new TEvStateStorage::TEvListStateStorage()));
 
     auto reply = GrabEdgeEventRethrow<TEvStateStorage::TEvListStateStorageResult>(Sender);
     const auto &rec = reply->Get()->Info;

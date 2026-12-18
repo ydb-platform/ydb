@@ -1000,10 +1000,10 @@ Y_UNIT_TEST(PoisonPillStopsActorWithoutDone) {
     tc.Runtime->EnableScheduleForActor(actorId);
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, new TEvents::TEvPoisonPill()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, new TEvents::TEvPoisonPill()));
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new TEvTabletPipe::TEvClientDestroyed(/*tabletId=*/1, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1))
@@ -1036,7 +1036,7 @@ Y_UNIT_TEST(ForeignPipeDestroyedIsIgnored) {
     tc.Runtime->EnableScheduleForActor(actorId);
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new TEvTabletPipe::TEvClientDestroyed(/*tabletId=*/1, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1))
@@ -1050,7 +1050,7 @@ Y_UNIT_TEST(ForeignPipeDestroyedIsIgnored) {
     auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
     );
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
         TDuration::Seconds(10)
@@ -1083,7 +1083,7 @@ Y_UNIT_TEST(ProposeStatusSendsDoneOnlyOnce) {
         auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
         );
-        tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
+        tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
     }
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
@@ -1249,7 +1249,7 @@ Y_UNIT_TEST(DirectExecCompleteFromTxProxySendsDone) {
     auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete
     );
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TDuration::Seconds(10));
     UNIT_ASSERT(done);
@@ -1289,11 +1289,11 @@ Y_UNIT_TEST(ExecInProgressPipeConnectErrorRepliesUnavailable) {
     );
     status->Record.SetSchemeShardTabletId(999);
     status->Record.SetTxId(42);
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new TEvTabletPipe::TEvClientConnected(
@@ -1337,11 +1337,11 @@ Y_UNIT_TEST(ExecInProgressNotifyCompletionSendsExecComplete) {
     );
     status->Record.SetSchemeShardTabletId(999);
     status->Record.SetTxId(42);
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new TEvTabletPipe::TEvClientConnected(
@@ -1355,7 +1355,7 @@ Y_UNIT_TEST(ExecInProgressNotifyCompletionSendsExecComplete) {
     );
     UNIT_ASSERT_C(!early, "Successful pipe connect must wait for tx completion");
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult(42)
@@ -1397,11 +1397,11 @@ Y_UNIT_TEST(OurPipeDestroyedRepliesUnavailable) {
     );
     status->Record.SetSchemeShardTabletId(999);
     status->Record.SetTxId(42);
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new TEvTabletPipe::TEvClientDestroyed(999, pipeActor, TActorId(1, 2, 3, 4))
@@ -1428,7 +1428,7 @@ Y_UNIT_TEST(ForeignPipeConnectedIsIgnored) {
     tc.Runtime->EnableScheduleForActor(actorId);
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
         new TEvTabletPipe::TEvClientConnected(
@@ -1445,7 +1445,7 @@ Y_UNIT_TEST(ForeignPipeConnectedIsIgnored) {
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
     );
     err->Record.AddIssues()->set_message("denied");
-    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, err.Release()));
+    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, err.Release()));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TDuration::Seconds(10));
     UNIT_ASSERT(done);
@@ -1605,7 +1605,7 @@ struct TSecretDescriberEnv {
         auto& entry = response->Request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.SecurityObject = MakeIntrusive<TSecurityObject>("topic-owner@builtin", TString(), false);
-        Context.Runtime->Send(new IEventHandle(NavigationSender, MakeSchemeCacheID(), response.Release()));
+        Context.Runtime->Send(IEventHandle::Create(NavigationSender, MakeSchemeCacheID(), response.Release()));
         auto request = Context.Runtime->GrabEdgeEvent<TEvResolveSecret>(SecretService, TDuration::Seconds(5));
         UNIT_ASSERT(request);
         SecretRequest = request->Get()->MakeCopy();
@@ -1646,7 +1646,7 @@ Y_UNIT_TEST(ConfigChangeDuringInflightDescribeDoesNotStuck) {
 
     NKikimrPQ::TPQTabletConfig newConfig;
     newConfig.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(MakeMirrorConfig("src-topic-2"));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         tc.Edge,
         new TEvPQ::TEvChangePartitionConfig(nullptr, newConfig)
@@ -1681,7 +1681,7 @@ Y_UNIT_TEST(ConfigChangeDuringInflightCredentialsIgnoresStaleReply) {
     auto newMirror = MakeMirrorConfig("src-topic-2");
     newMirror.MutableCredentials()->SetOauthToken("new-token");
     newTabletConfig.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(newMirror);
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         tc.Edge,
         new TEvPQ::TEvChangePartitionConfig(nullptr, newTabletConfig)
@@ -1721,7 +1721,7 @@ Y_UNIT_TEST(EqualConfigChangeIsIgnored) {
 
     NKikimrPQ::TPQTabletConfig sameConfig;
     sameConfig.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(MakeMirrorConfig());
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         tc.Edge,
         new TEvPQ::TEvChangePartitionConfig(nullptr, sameConfig)
@@ -1775,7 +1775,7 @@ Y_UNIT_TEST(FailedDescribeRetriesAndSecondWakeupIsInflight) {
     FireDescribeWakeup(tc, TDuration::Seconds(3));
     UNIT_ASSERT_VALUES_EQUAL(factory.DescribeCalls, 2u);
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvWakeup()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, new TEvents::TEvWakeup()));
     DispatchFor(tc);
     UNIT_ASSERT_VALUES_EQUAL_C(factory.DescribeCalls, 2u, "Second wakeup must be ignored while describe is inflight");
 
@@ -1813,7 +1813,7 @@ Y_UNIT_TEST(StaleDescribeIsIgnored) {
     TControllableMirrorFactory factory;
     auto describer = StartDescriber(tc, factory, MakeMirrorConfig());
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         describer,
         new TEvPQ::TEvMirrorTopicDescription(TString("stale")),
@@ -1858,7 +1858,7 @@ Y_UNIT_TEST(DuplicateInitCredentialsIsIgnoredWhileInflight) {
     auto describer = StartDescriber(tc, factory, MakeMirrorConfig());
     UNIT_ASSERT_VALUES_EQUAL(factory.CredCalls, 1u);
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvPQ::TEvInitCredentials()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, new TEvPQ::TEvInitCredentials()));
     DispatchFor(tc);
     UNIT_ASSERT_VALUES_EQUAL(factory.CredCalls, 1u);
 
@@ -1884,10 +1884,10 @@ Y_UNIT_TEST(UnknownEventsAndPoisonPill) {
     factory.ImmediateCredentials = false;
     auto describer = StartDescriber(tc, factory, MakeMirrorConfig());
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvWakeup()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, new TEvents::TEvWakeup()));
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvPoisonPill()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, new TEvents::TEvPoisonPill()));
     DispatchFor(tc);
 
     factory.CredPromises[0].SetValue(NYdb::CreateInsecureCredentialsProviderFactory());

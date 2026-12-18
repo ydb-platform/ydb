@@ -403,18 +403,18 @@ TActorId AddSubscriber(TTenantTestRuntime &runtime, TVector<ui32> kinds, bool ho
 void HoldSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
     TAutoPtr<IEventHandle> handle;
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(true)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(true)));
     runtime.GrabEdgeEventRethrow<TEvPrivate::TEvComplete>(handle);
 }
 
 void UnholdSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(false)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(false)));
 }
 
 void SetSubscriptions(TTenantTestRuntime &runtime, TActorId aid, TVector<ui32> kinds)
 {
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvSetSubscription(kinds)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, new TEvPrivate::TEvSetSubscription(kinds)));
 }
 
 } // anonymous namespace
@@ -545,7 +545,7 @@ config:
             UNIT_ASSERT(received.GetPileupReplicas());
 
             // Process the subscriber's ACK before adding another subscriber.
-            runtime.Send(new IEventHandle(dispatcher, runtime.Sender,
+            runtime.Send(IEventHandle::Create(dispatcher, runtime.Sender,
                 new TEvConfigsDispatcher::TEvGetStateRequest()));
             runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         }
@@ -1737,7 +1737,7 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
     }
 
     TConfigsDispatcherState QueryState(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStateRequest()));
+        runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStateRequest()));
         TAutoPtr<IEventHandle> handle;
         auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         return response->State;
@@ -1773,7 +1773,7 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
         if (databaseYaml) {
             notification->Record.SetDatabaseYamlConfig(*databaseYaml);
         }
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, notification.Release()));
+        runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, notification.Release()));
         QueryState(runtime, dispatcherId);
 
         // Read existing counters so the check cannot create a missing metric.
@@ -1944,7 +1944,7 @@ selector_config: []
 
         for (ui32 i = 0; i < 10; ++i) {
             // Even an unchanged notification replays the startup configuration.
-            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender,
+            runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender,
                 new TEvConsole::TEvConfigSubscriptionNotification()));
             QueryState(runtime, dispatcherId);
 
@@ -2105,7 +2105,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(new IEventHandle(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
 
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
         const TString& answer = response->Answer;
@@ -2151,7 +2151,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(new IEventHandle(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
@@ -2219,7 +2219,7 @@ config:
         auto subscriptionState = [&]() {
             THttpRequest request(HTTP_METHOD_GET);
             NMonitoring::TMonService2HttpRequest monReq(nullptr, &request, nullptr, nullptr, "", nullptr);
-            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monReq)));
+            runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monReq)));
             TAutoPtr<IEventHandle> responseHandle;
             const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(responseHandle);
             const auto& answer = response->Answer;
@@ -2941,8 +2941,8 @@ selector_config:
         // Ensure incoming config is the same as before restart (with selectors):
         //  - re-create subscribers so they re-subscribe to the ConfigsDispatcher
         //    and receive unchanged config
-        runtime.Send(new IEventHandle(flagsSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
-        runtime.Send(new IEventHandle(opaqueSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
+        runtime.Send(IEventHandle::Create(flagsSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
+        runtime.Send(IEventHandle::Create(opaqueSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
 
         flagsSubscriber = new TTestSubscriber(runtime.Sender, {(ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem}, false);

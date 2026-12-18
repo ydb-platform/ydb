@@ -175,7 +175,7 @@ struct TScriptExecutionsYdbSetup {
         ev->RetryMapping = retryMapping;
 
         const auto edgeActor = GetRuntime()->AllocateEdgeActor();
-        GetRuntime()->Send(new IEventHandle(MakeKqpProxyID(GetRuntime()->GetNodeId()), edgeActor, ev.Release()));
+        GetRuntime()->Send(IEventHandle::Create(MakeKqpProxyID(GetRuntime()->GetNodeId()), edgeActor, ev.Release()));
 
         const auto reply = GetRuntime()->GrabEdgeEvent<TEvKqp::TEvScriptResponse>(edgeActor, TestTimeout);
         UNIT_ASSERT_C(reply, "CreateScript response is empty");

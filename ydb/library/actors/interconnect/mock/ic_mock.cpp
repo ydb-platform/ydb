@@ -61,7 +61,7 @@ namespace NActors {
                 TPeerInfo *peer = GetPeer(peerNodeId);
                 auto guard = TReadGuard(peer->Mutex);
                 if (peer->ActorSystem) {
-                    peer->ActorSystem->Send(new IEventHandle(peer->ProxyId, TActorId(), new TEvInject(std::move(messages),
+                    peer->ActorSystem->Send(IEventHandle::Create(peer->ProxyId, TActorId(), new TEvInject(std::move(messages),
                         originScopeId, senderSessionId)));
                 } else {
                     for (auto&& ev : messages) {
@@ -79,7 +79,7 @@ namespace NActors {
                 TPeerInfo *peer = GetPeer(peerNodeId);
                 auto guard = TReadGuard(peer->Mutex);
                 if (peer->ActorSystem) {
-                    peer->ActorSystem->Send(new IEventHandle(EvCheckSession, 0, peer->ProxyId, {}, nullptr, 0));
+                    peer->ActorSystem->Send(IEventHandle::Create(EvCheckSession, 0, peer->ProxyId, {}, nullptr, 0));
                 }
             }
 
@@ -145,7 +145,7 @@ namespace NActors {
 
                 void EnqueueForward(TAutoPtr<IEventHandle> ev) {
                     if (Queue.empty()) {
-                        TActivationContext::Send(new IEventHandle(EvRam, 0, SelfId(), {}, {}, 0));
+                        TActivationContext::Send(IEventHandle::Create(EvRam, 0, SelfId(), {}, {}, 0));
                     }
                     Queue.emplace_back(ev.Release());
                 }
@@ -313,7 +313,7 @@ namespace NActors {
                 }
                 if (auto *session = GetSession()) {
                     for (auto&& ev : ev->Get()->Messages) {
-                        auto fw = std::make_unique<IEventHandle>(
+                        auto fw = IEventHandle::CreateUnique(
                             session->SelfId(),
                             ev->Type,
                             ev->Flags & ~(IEventHandle::FlagForwardOnNondelivery | IEventHandle::FlagSubscribeOnSession),

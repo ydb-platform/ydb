@@ -80,7 +80,7 @@ private:
                             StartedScans++;
                             if (StartedScans == 3 && !ActionDone && Counter <= 0 && !Reason) {
                                 auto edge = runtime->AllocateEdgeActor(0);
-                                runtime->Send(new IEventHandle(runtime->GetInterconnectProxy(0, 1), edge,
+                                runtime->Send(IEventHandle::Create(runtime->GetInterconnectProxy(0, 1), edge,
                                     new TEvInterconnect::TEvPoisonSession), 0, true);
                                 ActionDone = true;
                             }
@@ -95,13 +95,13 @@ private:
 
                         if (Reason) {
                             auto evUndelivered = new TEvents::TEvUndelivered(event->GetTypeRewrite(), *Reason);
-                            auto handle = new IEventHandle(event->Sender, TActorId(), evUndelivered, 0, event->Cookie);
+                            auto handle = IEventHandle::Create(event->Sender, TActorId(), evUndelivered, 0, event->Cookie);
                             runtime->Send(handle, 0, true);
                             ActionDone = true;
                         } else {
                             if (Counter <= 0 && StartedScans == 3 && !ActionDone) {
                                 auto edge = runtime->AllocateEdgeActor(0);
-                                runtime->Send(new IEventHandle(runtime->GetInterconnectProxy(0, 1), edge,
+                                runtime->Send(IEventHandle::Create(runtime->GetInterconnectProxy(0, 1), edge,
                                     new TEvInterconnect::TEvPoisonSession), 0, true);
                                 ActionDone = true;
                             }

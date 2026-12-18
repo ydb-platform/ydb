@@ -120,7 +120,7 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
 
     void LocalLeaderWayMoved() const {
         if (LocalLeader_) {
-            TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TSqsEvents::TEvForceReloadState()));
+            TActivationContext::Send(IEventHandle::Create(LocalLeader_, SelfId(), new TSqsEvents::TEvForceReloadState()));
         }
     }
 
@@ -151,7 +151,7 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         Counters_ = Counters_->GetCountersForNotLeaderNode();
         LWPROBE(DestroyLeader, UserName_, QueueName_, reason);
         LOG_SQS_INFO("Stop local leader [" << UserName_ << "/" << QueueName_ << "] actor " << LocalLeader_);
-        TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TEvPoisonPill()));
+        TActivationContext::Send(IEventHandle::Create(LocalLeader_, SelfId(), new TEvPoisonPill()));
         LocalLeader_ = TActorId();
         if (FolderId_) {
             Y_ABORT_UNLESS(FolderCounters_);

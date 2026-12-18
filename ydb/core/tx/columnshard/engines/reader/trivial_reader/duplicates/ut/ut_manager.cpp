@@ -114,7 +114,7 @@ NActors::IEventHandle* MakeFilterRequestHandle(const NActors::TActorId& recipien
     auto abortionFlag = std::make_shared<TAtomicCounter>(0);
     auto* ev = new TEvRequestFilter(
         dummyRow, dummyRow, portionId, recordsCount, TSnapshot(1, 1), subscriber, std::shared_ptr<const TAtomicCounter>(abortionFlag));
-    return new NActors::IEventHandle(recipient, sender, ev);
+    return NActors::IEventHandle::Create(recipient, sender, ev);
 }
 
 using TGlobalColumnAddr = NOlap::NGeneralCache::TGlobalColumnAddress;
@@ -495,7 +495,7 @@ Y_UNIT_TEST_SUITE(TDuplicateManagerActorTests) {
         UNIT_ASSERT(subscriberBefore->FilterReady);
 
         auto subscriberAfter = std::make_shared<TTestFilterSubscriber>();
-        runtime.Send(new NActors::IEventHandle(actorId, edgeActor, new NActors::TEvents::TEvPoison()), 0);
+        runtime.Send(NActors::IEventHandle::Create(actorId, edgeActor, new NActors::TEvents::TEvPoison()), 0);
         runtime.Send(MakeFilterRequestHandle(actorId, edgeActor, 1, 100, subscriberAfter));
 
         NActors::TDispatchOptions poisonOptions;

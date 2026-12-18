@@ -196,7 +196,7 @@ class TTestMkqlInvoker {
         compEv->ForceRefresh = false;
         compEv->CompileResolveCookies = std::move(CompileResolveCookies);
 
-        Runtime->Send(new IEventHandle(
+        Runtime->Send(IEventHandle::Create(
             GetMiniKQLCompileServiceID(),
             Sender,
             compEv
@@ -340,7 +340,7 @@ public:
             case NKikimrTxUserProxy::TMiniKQLTransaction::COMPILE_AND_EXEC: {
                 TAutoPtr<TEvTxUserProxy::TEvProposeTransaction> ev = new TEvTxUserProxy::TEvProposeTransaction();
                 ev->Record.CopyFrom(Proposal->Record);
-                Runtime->Send(new IEventHandle(
+                Runtime->Send(IEventHandle::Create(
                     MakeTxProxyID(), Sender, ev.Release()
                 ));
 
@@ -388,7 +388,7 @@ public:
                 auto* compEv = new TMiniKQLCompileServiceEvents::TEvCompile(TextProgramForCompilation);
                 compEv->ForceRefresh = forceRefresh;
 
-                Runtime->Send(new IEventHandle(
+                Runtime->Send(IEventHandle::Create(
                     GetMiniKQLCompileServiceID(),
                     Sender,
                     compEv
@@ -403,7 +403,7 @@ public:
             return AllRequestsCompleted();
         }
 
-        Runtime->Send(new IEventHandle(
+        Runtime->Send(IEventHandle::Create(
             MakeTxProxyID(), Sender, Proposal.Release()
         ));
 
@@ -1019,7 +1019,7 @@ namespace Tests {
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
 
         //get NodesInfo, nodes hostname and port are interested
-        Runtime->Send(new IEventHandle(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
+        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
         TAutoPtr<IEventHandle> handleNodesInfo;
         auto nodesInfo = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handleNodesInfo);
 
@@ -1184,7 +1184,7 @@ namespace Tests {
     void TServer::DestroyDynamicLocalService(ui32 nodeIdx) {
         Y_ABORT_UNLESS(nodeIdx >= StaticNodes());
         TActorId local = MakeLocalID(Runtime->GetNodeId(nodeIdx)); // MakeTenantPoolRootID?
-        Runtime->Send(new IEventHandle(local, TActorId(), new TEvents::TEvPoisonPill()));
+        Runtime->Send(IEventHandle::Create(local, TActorId(), new TEvents::TEvPoisonPill()));
     }
 
     void TServer::SetupLocalConfig(TLocalConfig &localConfig, const NKikimr::TAppData &appData) {
@@ -2978,7 +2978,7 @@ namespace Tests {
         auto& entry = request->ResultSet.emplace_back();
         entry.Path = SplitPath(path);
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        runtime->Send(new IEventHandle(
+        runtime->Send(IEventHandle::Create(
             MakeSchemeCacheID(),
             sender,
             new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())),
@@ -3397,7 +3397,7 @@ namespace Tests {
             }
         } catch (TEmptyEventQueueException &) {}
 
-        runtime->Send(new IEventHandle(pipeClient, TActorId(), new TEvents::TEvPoisonPill()));
+        runtime->Send(IEventHandle::Create(pipeClient, TActorId(), new TEvents::TEvPoisonPill()));
         return res;
     }
 
@@ -3442,7 +3442,7 @@ namespace Tests {
             }
         } catch (TEmptyEventQueueException &) {}
 
-        runtime->Send(new IEventHandle(pipeClient, edge, new TEvents::TEvPoisonPill()));
+        runtime->Send(IEventHandle::Create(pipeClient, edge, new TEvents::TEvPoisonPill()));
         return res;
     }
 

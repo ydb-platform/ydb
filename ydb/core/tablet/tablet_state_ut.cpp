@@ -87,7 +87,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return ev->Sender == Leader && ev->GetRecipientRewrite() == Sender &&
                     ev->Get()->Record.GetState() == NKikimrTabletBase::TEvTabletStateUpdate::StateActive;
             });
-            Runtime.Send(new IEventHandle(Leader, Sender, new TEvTablet::TEvTabletStateSubscribe(TabletId, 1)), 0, true);
+            Runtime.Send(IEventHandle::Create(Leader, Sender, new TEvTablet::TEvTabletStateSubscribe(TabletId, 1)), 0, true);
             active.Wait(TDuration::Seconds(30));
             UNIT_ASSERT_VALUES_EQUAL(Resolve({})->Get()->Tablet, Leader);
         }
@@ -99,7 +99,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         }
 
         void SendResolve(const TActorId& sender, TFlags flags = {}, ui64 cookie = 0) {
-            Runtime.Send(new IEventHandle(Resolver, sender,
+            Runtime.Send(IEventHandle::Create(Resolver, sender,
                 new TEvTabletResolver::TEvForward(TabletId, nullptr, flags), 0, cookie), 0, true);
         }
 
@@ -145,7 +145,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         void ReattachFollower(const TActorId& follower, ui32 generation) {
             // A leader probes the same live actor after losing its interconnect session.
             auto ready = ObserveReadyFollower(follower);
-            Runtime.Send(new IEventHandle(follower, Leader,
+            Runtime.Send(IEventHandle::Create(follower, Leader,
                 new TEvTablet::TEvFollowerRefresh(TabletId, generation)), 0, true);
             ready.Wait(TDuration::Seconds(10));
         }
@@ -178,7 +178,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             const auto follower = subscribe.front()->Recipient;
             const auto cookie = subscribe.front()->Cookie;
             subscribe.pop_front();
-            Runtime.Send(new IEventHandle(Resolver, follower, new TEvents::TEvUndelivered(
+            Runtime.Send(IEventHandle::Create(Resolver, follower, new TEvents::TEvUndelivered(
                 TEvTablet::TEvTabletStateSubscribe::EventType, TEvents::TEvUndelivered::Disconnected), 0, cookie), 0, true);
         }
 
@@ -215,7 +215,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
                     (ev->Get()->Record.GetState() == NKikimrTabletBase::TEvTabletStateUpdate::StateTerminating ||
                      ev->Get()->Record.GetState() == NKikimrTabletBase::TEvTabletStateUpdate::StateDead);
             });
-            Runtime.Send(new IEventHandle(tablet, Sender, new TEvents::TEvPoisonPill()), 0, true);
+            Runtime.Send(IEventHandle::Create(tablet, Sender, new TEvents::TEvPoisonPill()), 0, true);
             dead.Wait(TDuration::Seconds(5));
         }
 
@@ -237,7 +237,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         }
 
         TEvTablet::TEvReady::TPtr PromoteFollower(const TActorId& follower) {
-            Runtime.Send(new IEventHandle(follower, Sender, new TEvTablet::TEvPromoteToLeader(0,
+            Runtime.Send(IEventHandle::Create(follower, Sender, new TEvTablet::TEvPromoteToLeader(0,
                 CreateTestTabletInfo(TabletId, TTabletTypes::Dummy))), 0, true);
             auto ready = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvReady>(Sender, TDuration::Seconds(30));
             UNIT_ASSERT(ready);
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
 
         void ReplyToLookup(const TEvStateStorage::TEvLookup::TPtr& request, NKikimrProto::EReplyStatus status,
                 const TActorId& reportedLeader, TVector<TEvStateStorage::TEvInfo::TFollowerInfo> followers = {}) {
-            Runtime.Send(new IEventHandle(Resolver, request->Recipient,
+            Runtime.Send(IEventHandle::Create(Resolver, request->Recipient,
                 new TEvStateStorage::TEvInfo(status, TabletId, request->Get()->Cookie,
                     reportedLeader, {}, 1, 0, false, 0, {}, std::move(followers)), 0, request->Cookie), 0, true);
         }
@@ -328,7 +328,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         void SendWatchedState(const TEvTablet::TEvTabletStateSubscribe::TPtr& watch,
                 NKikimrTabletBase::TEvTabletStateUpdate::EState state, TActorId userActor = {}) {
             auto* update = new TUpdate(TabletId, watch->Get()->Record.GetSeqNo(), state, userActor);
-            Runtime.Send(new IEventHandle(Resolver, watch->Recipient, update, 0, watch->Cookie), 0, true);
+            Runtime.Send(IEventHandle::Create(Resolver, watch->Recipient, update, 0, watch->Cookie), 0, true);
         }
 
         void WithLegacyRoleHandshake(TFlags flags, auto&& check) {
@@ -395,7 +395,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
 
         void EvictTablet() {
             const auto other = Runtime.AllocateEdgeActor();
-            Runtime.Send(new IEventHandle(Resolver, other,
+            Runtime.Send(IEventHandle::Create(Resolver, other,
                 new TEvTabletResolver::TEvForward(TabletId + 1, nullptr)), 0, true);
             ExpectResolveError(other, TDuration::Seconds(5));
         }
@@ -584,7 +584,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         UNIT_ASSERT(watch);
         UNIT_ASSERT(!watch->Get()->Record.GetWatchFollowers());
 
-        Runtime.Send(new IEventHandle(Resolver, Sender, new TEvTabletResolver::TEvTabletProblem(TabletId, reported)), 0, true);
+        Runtime.Send(IEventHandle::Create(Resolver, Sender, new TEvTabletResolver::TEvTabletProblem(TabletId, reported)), 0, true);
         auto lookup = BlockResolverLookups();
         SendResolve(Sender);
         Runtime.WaitFor("queued leader lookup", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
@@ -646,7 +646,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         TWaitForFirstEvent<TEvTablet::TEvTabletDead> dead(Runtime, [&](const auto& ev) {
             return ev->Sender == follower && ev->GetRecipientRewrite() == Sender;
         });
-        Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        Runtime.Send(IEventHandle::Create(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
         dead.Wait(TDuration::Seconds(5));
         TWaitForFirstEvent<TEvents::TEvUndelivered> gone(Runtime, [&](const auto& ev) {
             return ev->Sender == follower && ev->GetRecipientRewrite() == Resolver && ev->Cookie == cookie &&
@@ -674,7 +674,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             return ev->Sender == Leader && ev->GetRecipientRewrite() == Sender &&
                 ev->Get()->Record.GetState() == NKikimrTabletBase::TEvTabletStateUpdate::StateDead;
         });
-        Runtime.Send(new IEventHandle(Leader, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        Runtime.Send(IEventHandle::Create(Leader, Sender, new TEvents::TEvPoisonPill()), 0, true);
         dead.Wait(TDuration::Seconds(5));
         connect.Stop().Unblock();
         invalidated.Wait(TDuration::Seconds(5));
@@ -752,7 +752,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         auto lookup = BlockResolverInfo();
         const auto waiting = RequestLookupContaining(lookup, follower);
         auto subscribe = BlockFollowerSubscriptions({follower});
-        Runtime.Send(new IEventHandle(Resolver, Sender,
+        Runtime.Send(IEventHandle::Create(Resolver, Sender,
             new TEvTabletResolver::TEvNodeProblem(follower.NodeId(), epoch)), 0, true);
         lookup.Stop().Unblock();
         ExpectResolveError(waiting, TDuration::Seconds(5));
@@ -786,7 +786,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         });
         const auto client = Runtime.ConnectToPipe(TabletId, Sender, 0, {.FollowerId = 1});
         Runtime.WaitFor("pipe connecting to follower", [&]{ return !connect.empty(); }, TDuration::Seconds(5));
-        Runtime.Send(new IEventHandle(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
+        Runtime.Send(IEventHandle::Create(follower, Sender, new TEvents::TEvPoisonPill()), 0, true);
         auto dead = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletDead>(Sender, TDuration::Seconds(5));
         UNIT_ASSERT(dead);
         UNIT_ASSERT_VALUES_EQUAL(dead->Sender, follower);
@@ -1036,7 +1036,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         CheckRegisteredFollower(follower);
 
         auto renewed = ObserveActiveUpdate(follower);
-        Runtime.Send(new IEventHandle(Resolver, Sender,
+        Runtime.Send(IEventHandle::Create(Resolver, Sender,
             new TEvTabletResolver::TEvTabletProblem(TabletId, follower)), 0, true);
         CheckRegisteredFollower(follower);
         UNIT_ASSERT_VALUES_EQUAL(Resolve(Follower(1))->Get()->Tablet, follower);
@@ -1109,7 +1109,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         auto checkFollowerState = [&](TState::ETabletState expected) {
             auto request = MakeHolder<TEvWhiteboard::TEvTabletStateRequest>();
             request->Record.AddFilterTabletId(TabletId);
-            Runtime.Send(new IEventHandle(board, Sender, request.Release()), 0, true);
+            Runtime.Send(IEventHandle::Create(board, Sender, request.Release()), 0, true);
             const auto response = Runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvTabletStateResponse>(
                 Sender, TDuration::Seconds(5));
             UNIT_ASSERT(response);
@@ -1134,12 +1134,12 @@ Y_UNIT_TEST_SUITE(TabletState) {
         });
         const auto follower = StartFollower(1);
         UNIT_ASSERT(deliveryCookie);
-        Runtime.Send(new IEventHandle(Leader, follower, new TEvents::TEvUndelivered(
+        Runtime.Send(IEventHandle::Create(Leader, follower, new TEvents::TEvUndelivered(
             TEvTablet::TEvFollowerUpdate::EventType, TEvents::TEvUndelivered::Disconnected), 0, deliveryCookie), 0, true);
         const auto subscriber = Runtime.AllocateEdgeActor();
         auto subscribe = MakeHolder<TEvTablet::TEvTabletStateSubscribe>(TabletId, 1);
         subscribe->Record.SetWatchFollowers(true);
-        Runtime.Send(new IEventHandle(Leader, subscriber, subscribe.Release()), 0, true);
+        Runtime.Send(IEventHandle::Create(Leader, subscriber, subscribe.Release()), 0, true);
         const auto snapshot = Runtime.GrabEdgeEventRethrow<TUpdate>(subscriber, TDuration::Seconds(1));
         UNIT_ASSERT(snapshot);
         UNIT_ASSERT_VALUES_EQUAL(snapshot->Get()->Record.GetState(), NKikimrTabletBase::TEvTabletStateUpdate::StateActive);
@@ -1150,7 +1150,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         const auto follower = StartFollower(1);
         const auto restored = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvRestored>(Sender);
         auto staleLookup = HideRegisteredFollowers();
-        Runtime.Send(new IEventHandle(Resolver, Sender, new TEvTabletResolver::TEvTabletProblem(TabletId, follower)), 0, true);
+        Runtime.Send(IEventHandle::Create(Resolver, Sender, new TEvTabletResolver::TEvTabletProblem(TabletId, follower)), 0, true);
         UNIT_ASSERT_UNEQUAL(Resolve(Follower(1))->Get()->Status, NKikimrProto::OK);
 
         ReattachFollower(follower, restored->Get()->Generation);
@@ -1205,7 +1205,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             return ev->Sender == promoted && ev->GetRecipientRewrite() == Resolver &&
                 ev->Get()->Record.GetState() == NKikimrTabletBase::TEvTabletStateUpdate::StateBooting;
         });
-        Runtime.Send(new IEventHandle(promoted, Sender, new TEvTablet::TEvPromoteToLeader(0,
+        Runtime.Send(IEventHandle::Create(promoted, Sender, new TEvTablet::TEvPromoteToLeader(0,
             CreateTestTabletInfo(TabletId, TTabletTypes::Dummy))), 0, true);
         booting.Wait(TDuration::Seconds(5));
         SendResolve(Sender, Follower(1));
@@ -1281,7 +1281,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
             SendResolve(second, Follower(1));
             Runtime.WaitFor("second lookup", [&] { return !lookup.empty(); }, TDuration::Seconds(5));
             ReleaseLookupAndExpectPending(lookup, second);
-            Runtime.Send(new IEventHandle(Resolver, Sender,
+            Runtime.Send(IEventHandle::Create(Resolver, Sender,
                 new TEvTabletResolver::TEvTabletProblem(TabletId, TActorId())), 0, true);
             ExpectResolveError(Sender, TDuration::Seconds(1));
             ExpectResolveError(second, TDuration::Seconds(1));
@@ -1432,7 +1432,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return new TSimpleTablet(tablet, info);
             });
 
-        runtime.Send(new IEventHandle(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
 
         // We should receive a booting state immediately after subscription
         {
@@ -1500,8 +1500,8 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return new TSimpleTablet(tablet, info);
             });
 
-        runtime.Send(new IEventHandle(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
-        runtime.Send(new IEventHandle(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ 0, /* cookie */ 234), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ 0, /* cookie */ 234), 0, true);
 
         // We should receive a booting state with SeqNo=1 immediately after subscription
         {
@@ -1550,8 +1550,8 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return new TSimpleTablet(tablet, info);
             });
 
-        runtime.Send(new IEventHandle(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ 0, /* cookie */ 234), 0, true);
-        runtime.Send(new IEventHandle(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ 0, /* cookie */ 234), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
 
         // We should receive a reply for SeqNo=2, an out-of-order SeqNo=1 should be ignored
         {
@@ -1590,8 +1590,8 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return new TSimpleTablet(tablet, info);
             });
 
-        runtime.Send(new IEventHandle(tablet1, sender1, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
-        runtime.Send(new IEventHandle(tablet1, sender2, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ 0, /* cookie */ 234), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender1, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender2, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ 0, /* cookie */ 234), 0, true);
 
         // We should receive a reply for SeqNo=1
         {
@@ -1638,7 +1638,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         }
 
         // Unsubscribe for the first actor
-        runtime.Send(new IEventHandle(tablet1, sender1, new TEvTablet::TEvTabletStateUnsubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender1, new TEvTablet::TEvTabletStateUnsubscribe(tabletId, /* seqNo */ 1), /* flags */ 0, /* cookie */ 123), 0, true);
 
         // Start a new tablet instance, which will cause the first instance to shutdown
         auto tablet2 = StartTestTablet(runtime,
@@ -1680,8 +1680,8 @@ Y_UNIT_TEST_SUITE(TabletState) {
                 return new TSimpleTablet(tablet, info);
             }, /* nodeIdx */ 1);
 
-        runtime.Send(new IEventHandle(tablet1, sender1, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ IEventHandle::FlagSubscribeOnSession, /* cookie */ 123), 0, true);
-        runtime.Send(new IEventHandle(tablet1, sender2, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ IEventHandle::FlagSubscribeOnSession, /* cookie */ 234), 1, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender1, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 1), /* flags */ IEventHandle::FlagSubscribeOnSession, /* cookie */ 123), 0, true);
+        runtime.Send(IEventHandle::Create(tablet1, sender2, new TEvTablet::TEvTabletStateSubscribe(tabletId, /* seqNo */ 2), /* flags */ IEventHandle::FlagSubscribeOnSession, /* cookie */ 234), 1, true);
 
         // Connect notification for FlagSubscribeOnSession
         {
@@ -1733,7 +1733,7 @@ Y_UNIT_TEST_SUITE(TabletState) {
         }
 
         // Disconnect nodes
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), TActorId(), new TEvInterconnect::TEvDisconnect()), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), TActorId(), new TEvInterconnect::TEvDisconnect()), 0, true);
 
         // Disconnect notification for FlagSubscribeOnSession
         {

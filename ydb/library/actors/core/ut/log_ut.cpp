@@ -138,7 +138,7 @@ namespace {
             if (logEvent->StructuredMessage.Defined()) {
                 structuredMessage = logEvent->StructuredMessage.GetRef();
             }
-            Runtime.Send(new IEventHandle{LoggerActor, {},
+            Runtime.Send(IEventHandle::Create(LoggerActor, {},
                 new TEvLog(
                     static_cast<EPriority>(logEvent->Level.ToPrio()),
                     logEvent->Component,
@@ -146,24 +146,24 @@ namespace {
                     logEvent->LineNumber,
                     logEvent->Line,
                     std::move(structuredMessage),
-                    ts)},
+                    ts)),
                 senderNodeIndex, viaActorSystem);
         }
 
         void WriteLog() {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvLog(TInstant::Zero(), TLevel{EPrio::Emerg}, 0, "foo")});
+            Runtime.Send(IEventHandle::Create(LoggerActor, {}, new TEvLog(TInstant::Zero(), TLevel{EPrio::Emerg}, 0, "foo")));
         }
 
         void WriteLog(TInstant ts, EPrio prio = EPrio::Emerg, TString msg = "foo") {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvLog(ts, TLevel{prio}, 0, msg)});
+            Runtime.Send(IEventHandle::Create(LoggerActor, {}, new TEvLog(ts, TLevel{prio}, 0, msg)));
         }
 
         void FlushLogBuffer() {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TFlushLogBuffer()});
+            Runtime.Send(IEventHandle::Create(LoggerActor, {}, new TFlushLogBuffer()));
         }
 
         void Wakeup() {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvents::TEvWakeup});
+            Runtime.Send(IEventHandle::Create(LoggerActor, {}, new TEvents::TEvWakeup));
         }
 
         void StartAccumulateMessages(TSettings::ELogFormat format, bool emulateBackendError = false) {
@@ -1024,7 +1024,7 @@ Y_UNIT_TEST_SUITE(TLoggingRuntimeSettingsTest) {
         env.StartAccumulateMessages(TSettings::PLAIN_SHORT_FORMAT);
         const auto edge = env.Runtime.AllocateEdgeActor();
         auto change = [&](EPriority priority, EComponent component, int code, const TString& explanation) {
-            env.Runtime.Send(new IEventHandle(env.LoggerActor, edge,
+            env.Runtime.Send(IEventHandle::Create(env.LoggerActor, edge,
                 new TLogComponentLevelRequest(priority, component)));
             auto response = env.Runtime.GrabEdgeEvent<TLogComponentLevelResponse>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(response);

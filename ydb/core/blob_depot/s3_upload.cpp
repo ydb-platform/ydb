@@ -320,7 +320,7 @@ namespace NKikimr::NBlobDepot {
     void TS3Manager::ScheduleCooling(TMonotonic when) {
         if (when <= TActivationContext::Monotonic()) {
             if (!std::exchange(CoolingRunScheduled, true)) {
-                Self->Send(new IEventHandle(TEvPrivate::EvRunCooling, 0,
+                Self->Send(IEventHandle::Create(TEvPrivate::EvRunCooling, 0,
                     Self->SelfId(), {}, nullptr, 0));
             }
         } else {

@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
 #if 0
         void SimulateSleep(TTestActorRuntime& runtime, TDuration duration) {
             auto sender = runtime.AllocateEdgeActor();
-            runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+            runtime.Schedule(IEventHandle::Create(sender, sender, new TEvents::TEvWakeup()), duration);
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
         }
 #endif
@@ -90,7 +90,7 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
             auto* op = tx->MutableSequence();
             bool parseResult = ::google::protobuf::TextFormat::ParseFromString(scheme, op);
             UNIT_ASSERT_C(parseResult, "protobuf parsing failed");
-            runtime.Send(new IEventHandle(MakeTxProxyID(), edge, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeTxProxyID(), edge, request.Release()));
 
             auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(edge);
             auto* msg = ev->Get();
@@ -112,7 +112,7 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
             tx->SetWorkingDir(workingDir);
             auto* op = tx->MutableDrop();
             op->SetName(name);
-            runtime.Send(new IEventHandle(MakeTxProxyID(), edge, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeTxProxyID(), edge, request.Release()));
 
             auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(edge);
             auto* msg = ev->Get();
@@ -131,7 +131,7 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
 
             auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
             request->Record.MutableDescribePath()->SetPath(path);
-            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
             auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(handle);
 
             UNIT_ASSERT(reply->GetRecord().GetPathDescription().HasSequenceDescription());
@@ -159,12 +159,12 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
 
         void SendNextValRequest(TTestActorRuntime& runtime, const TActorId& sender, const TString& path) {
             auto request = MakeHolder<TEvSequenceProxy::TEvNextVal>(path);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender, request.Release()));
         }
 
         void SendGetSequenceRequest(TTestActorRuntime& runtime, const TActorId& sender, const TPathId& pathId) {
             auto request = MakeHolder<TEvSequenceProxy::TEvGetSequence>(pathId);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender, request.Release()));
         }
 
         i64 WaitNextValResult(TTestActorRuntime& runtime, const TActorId& sender, Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS) {
@@ -214,13 +214,13 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
         void SendAdvanceRequest(TTestActorRuntime& runtime, const TActorId& sender, const TString& path,
                 i64 observedMin, i64 observedMax) {
             auto request = MakeHolder<TEvSequenceProxy::TEvAdvanceSequence>(DOMAIN1_NAME, path, observedMin, observedMax);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender, request.Release()));
         }
 
         void SendAdvanceRequest(TTestActorRuntime& runtime, const TActorId& sender, const TPathId& pathId,
                 i64 observedMin, i64 observedMax) {
             auto request = MakeHolder<TEvSequenceProxy::TEvAdvanceSequence>(DOMAIN1_NAME, pathId, observedMin, observedMax);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender, request.Release()));
         }
 
         TAdvanceResult WaitAdvanceResult(TTestActorRuntime& runtime, const TActorId& sender) {
@@ -362,21 +362,21 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
                 case TEvSequenceShard::TEvAllocateSequence::EventType: {
                     auto response = MakeHolder<TEvSequenceShard::TEvAllocateSequenceResult>();
                     response->Record.SetStatus(NKikimrTxSequenceShard::TEvAllocateSequenceResult::PIPE_OUTDATED);
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
                 case TEvSequenceShard::TEvGetSequence::EventType: {
                     auto response = MakeHolder<TEvSequenceShard::TEvGetSequenceResult>();
                     response->Record.SetStatus(NKikimrTxSequenceShard::TEvGetSequenceResult::PIPE_OUTDATED);
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
                 case TEvSequenceShard::TEvAdvanceSequence::EventType: {
                     auto response = MakeHolder<TEvSequenceShard::TEvAdvanceSequenceResult>();
                     response->Record.SetStatus(NKikimrTxSequenceShard::TEvAdvanceSequenceResult::PIPE_OUTDATED);
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release()));
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release()));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 

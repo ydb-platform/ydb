@@ -491,7 +491,7 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
             const auto& record = static_cast<const TEvWrite&>(*write->Get()->Ev).Record;
             auto rejection = NEvents::TDataEvents::TEvWriteResult::BuildError(write->Get()->TabletId, record.GetTxId(),
                 NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, issue);
-            runtime.Send(new IEventHandle(write->Sender, write->GetRecipientRewrite(), rejection.release(), 0, write->Cookie));
+            runtime.Send(IEventHandle::Create(write->Sender, write->GetRecipientRewrite(), rejection.release(), 0, write->Cookie));
         };
         auto future = kikimr.RunInThreadPool([&] {
             return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (7u)",
@@ -585,7 +585,7 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
         });
         runtime.WaitFor("shard read reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT(executer);
-        runtime.Send(new IEventHandle(executer, runtime.AllocateEdgeActor(),
+        runtime.Send(IEventHandle::Create(executer, runtime.AllocateEdgeActor(),
             new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::CANCELLED, "Cancel read")));
         replies.Stop().Unblock();
         auto result = runtime.WaitFuture(read);
@@ -2138,7 +2138,7 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
             const auto& [actorId, requestId] = HijackedLocks[sentReplies];
             auto result = MakeHolder<NEvents::TDataEvents::TEvLockRowsResult>(
                 1, requestId, NKikimrDataEvents::TEvLockRowsResult::STATUS_OVERLOADED);
-            runtime.Send(new NActors::IEventHandle(actorId, NActors::TActorId(), result.Release()));
+            runtime.Send(NActors::IEventHandle::Create(actorId, NActors::TActorId(), result.Release()));
             ++sentReplies;
         }
 
@@ -2247,7 +2247,7 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
                 "buffer lock request was not captured by the observer");
 
             const auto& [actorId, tabletId] = HijackedLocks[sentReplies];
-            runtime.Send(new NActors::IEventHandle(actorId, NActors::TActorId(),
+            runtime.Send(NActors::IEventHandle::Create(actorId, NActors::TActorId(),
                 MakeHolder<TEvPipeCache::TEvDeliveryProblem>(tabletId, true).Release()));
             ++sentReplies;
         }
@@ -2358,7 +2358,7 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
             if (HijackedLocks.size() > sentDps) {
                 idleRounds = 0;
                 const auto& [actorId, tabletId] = HijackedLocks[sentDps];
-                runtime.Send(new NActors::IEventHandle(actorId, NActors::TActorId(),
+                runtime.Send(NActors::IEventHandle::Create(actorId, NActors::TActorId(),
                     MakeHolder<TEvPipeCache::TEvDeliveryProblem>(tabletId, true).Release()));
                 ++sentDps;
             } else {

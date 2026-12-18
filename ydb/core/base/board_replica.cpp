@@ -137,7 +137,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         }
 
         auto reply = std::make_unique<TEvStateStorage::TEvReplicaBoardPublishAck>();
-        auto resp = std::make_unique<IEventHandle>(
+        auto resp = IEventHandle::CreateUnique(
             owner, SelfId(), reply.release(),
             IEventHandle::FlagTrackDelivery, ev->Cookie);
 
@@ -305,7 +305,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
             }
         }
 
-        auto resp = std::make_unique<IEventHandle>(
+        auto resp = IEventHandle::CreateUnique(
             ev->Sender, SelfId(), reply.release(), flags, ev->Cookie);
         if (ev->InterconnectSession) {
             resp->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);

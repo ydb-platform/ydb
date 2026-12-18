@@ -184,7 +184,7 @@ namespace NKikimr::NDDisk {
         // TEvReadThenWritePersistentBuffers would re-replicate a record that the destination would
         // then reject as a checksum-less write.
         msg->Record.MutableChecksums()->CopyFrom(record.GetChecksums());
-        auto h = std::make_unique<IEventHandle>(SelfId(), inflight.Sender, msg.release(), 0, inflight.Cookie);
+        auto h = IEventHandle::CreateUnique(SelfId(), inflight.Sender, msg.release(), 0, inflight.Cookie);
         // Keep the request represented in actor-owned state across the read-to-write
         // transition, so poison cannot overtake a queued fan-out self-message.
         Handle(TEvWritePersistentBuffers::TPtr(static_cast<TEventHandle<TEvWritePersistentBuffers>*>(h.release())));
@@ -226,7 +226,7 @@ namespace NKikimr::NDDisk {
         msg->Record.SetGeneration(requestGeneration);
         NDDisk::TReadInstruction(true).Serialize(msg->Record.MutableInstruction());
 
-        auto h = std::make_unique<IEventHandle>(ParentId, SelfId(), msg.release(), 0, cookie);
+        auto h = IEventHandle::CreateUnique(ParentId, SelfId(), msg.release(), 0, cookie);
         TActivationContext::Send(h.release());
     }
 
@@ -288,7 +288,7 @@ namespace NKikimr::NDDisk {
             // Session subscription doesn't cover a local destination or a missing actor on a
             // connected node, so delivery is tracked too. FlagGenerateUnsureUndelivered stays
             // unset: TEvUndelivered then always means that the destination didn't get the write.
-            auto h = std::make_unique<IEventHandle>(pbServiceId, SelfId(), msg.release(),
+            auto h = IEventHandle::CreateUnique(pbServiceId, SelfId(), msg.release(),
                 IEventHandle::FlagSubscribeOnSession | IEventHandle::FlagTrackDelivery, partCookie);
             const bool sent = TActivationContext::Send(std::move(h));
             const ui32 node = pbServiceId.NodeId();

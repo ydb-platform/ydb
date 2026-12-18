@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             payload.MutableStorageConfig()->CopyFrom(peerConfig);
             THashMap<TString, TString> params;
             UNIT_ASSERT(payload.SerializeToString(&params["distconf"]));
-            env.Runtime->Send(new IEventHandle(connectionChecker, edge,
+            env.Runtime->Send(IEventHandle::Create(connectionChecker, edge,
                 new TEvInterconnect::TEvCheckIncomingConnection(9, std::move(params))), 1);
             return WaitReply<TEvInterconnect::TEvCheckIncomingConnectionResult>(env, edge, "bridge handshake after a pile crash");
         };
@@ -209,7 +209,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             blobs.emplace_back(id, std::move(data));
         };
         auto checkData = [&](ui32 readGroupId, ui32 nodeId, bool rejoined = true) {
-            runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), sender,
+            runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender,
                 new TEvNodeWardenQueryGroupInfo(readGroupId)), 1);
             auto info = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(sender, false,
                 runtime->GetClock() + TDuration::Seconds(30));
@@ -261,7 +261,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         // The root's acknowledgement can precede propagation to the local bridge proxy.
-        runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), sender,
+        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender,
             new TEvNodeWardenQueryStorageConfig(true)), 1);
         const auto disconnectDeadline = runtime->GetClock() + TDuration::Seconds(30);
         for (;;) {
@@ -273,7 +273,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
                 break;
             }
         }
-        runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(1), sender, nullptr, 0), 1);
         put("while two piles are disconnected");
         put(TString(128_KB, 'b'));
@@ -775,7 +775,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         auto sendProgress = [&](const auto& progress) {
             auto update = std::make_unique<TEvBlobStorage::TEvControllerUpdateSyncerState>();
             update->Record.AddSyncers()->CopyFrom(progress);
-            runtime->Send(new IEventHandle(progressRecipient, progressSender, update.release()),
+            runtime->Send(IEventHandle::Create(progressRecipient, progressSender, update.release()),
                 env.Settings.ControllerNodeId);
         };
         env.Sim(TDuration::Seconds(11));

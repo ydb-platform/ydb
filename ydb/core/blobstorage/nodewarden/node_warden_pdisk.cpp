@@ -1171,7 +1171,7 @@ namespace NKikimr::NStorage {
                 PendingRecord.emplace(std::move(record));
                 return WritePendingRecord(std::move(msg->Metadata));
             }
-            Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(),
+            Forward = IEventHandle::CreateUnique(OriginalEv->Sender, SelfId(),
                 new TEvNodeWardenReadMetadataResult(msg->PDiskGuid, msg->Outcome, std::move(record)),
                 0, OriginalEv->Cookie);
             PassAway();
@@ -1274,7 +1274,7 @@ namespace NKikimr::NStorage {
             auto result = std::make_unique<TEvNodeWardenWriteMetadataResult>(request, guid, outcome, rejected, std::move(PendingRecord));
             result->CheckpointRetry = retry;
             result->HigherRound = higherRound;
-            Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(), result.release(), 0, OriginalEv->Cookie);
+            Forward = IEventHandle::CreateUnique(OriginalEv->Sender, SelfId(), result.release(), 0, OriginalEv->Cookie);
             PassAway();
         }
 
@@ -1462,12 +1462,12 @@ namespace NKikimr::NStorage {
         } else if (msg.Forward) {
             switch (msg.Forward->GetTypeRewrite()) {
                 case TEvNodeWardenReadMetadata::EventType:
-                    msg.Forward = std::make_unique<IEventHandle>(msg.Forward->Sender, SelfId(),
+                    msg.Forward = IEventHandle::CreateUnique(msg.Forward->Sender, SelfId(),
                         new TEvNodeWardenReadMetadataResult(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR, {}),
                         0, msg.Forward->Cookie);
                     break;
                 case TEvNodeWardenWriteMetadata::EventType:
-                    msg.Forward = std::make_unique<IEventHandle>(msg.Forward->Sender, SelfId(),
+                    msg.Forward = IEventHandle::CreateUnique(msg.Forward->Sender, SelfId(),
                         new TEvNodeWardenWriteMetadataResult(*msg.Forward->Get<TEvNodeWardenWriteMetadata>(), std::nullopt,
                             NPDisk::EPDiskMetadataOutcome::ERROR),
                         0, msg.Forward->Cookie);

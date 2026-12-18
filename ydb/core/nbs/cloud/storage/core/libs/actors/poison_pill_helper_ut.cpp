@@ -40,7 +40,7 @@ public:
     void Send(const TActorId& recipient, IEventBasePtr event, ui64 cookie)
     {
         Runtime.Send(
-            new IEventHandle(recipient, Sender, event.release(), 0, cookie));
+            IEventHandle::Create(recipient, Sender, event.release(), 0, cookie));
     }
 
     void DispatchEvents(TDuration timeout)

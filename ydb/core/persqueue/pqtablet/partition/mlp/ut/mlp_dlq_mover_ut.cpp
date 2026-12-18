@@ -647,7 +647,7 @@ Y_UNIT_TEST(DirectMove_PoisonBeforeCompletion) {
         .Messages = {{.Offset = 0, .SeqNo = 1}},
     }));
     runtime.EnableScheduleForActor(moverId);
-    runtime.Send(new IEventHandle(moverId, parent, new TEvents::TEvPoison()));
+    runtime.Send(IEventHandle::Create(moverId, parent, new TEvents::TEvPoison()));
     runtime.DispatchEvents();
 
     auto response = runtime.GrabEdgeEvent<TEvPQ::TEvMLPDLQMoverResponse>(parent, TDuration::Seconds(10));

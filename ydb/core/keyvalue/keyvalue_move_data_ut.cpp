@@ -120,7 +120,7 @@ struct TTestContext {
     }
 
     void PoisonTablet() {
-        Runtime->Send(new IEventHandle(TabletActorId, TabletActorId, new TKikimrEvents::TEvPoisonPill));
+        Runtime->Send(IEventHandle::Create(TabletActorId, TabletActorId, new TKikimrEvents::TEvPoisonPill));
     }
 
     void StartReassignedTablet(bool repeatCurrentGroup = false) {

@@ -648,7 +648,7 @@ Y_UNIT_TEST_SUITE(TDescriberTests) {
 
         auto& runtime = setup->GetRuntime();
         auto run = RegisterDescribe(runtime, {"/Root/topic1"});
-        runtime.Send(new IEventHandle(run.DescriberId, run.EdgeId, new TEvents::TEvPoison()));
+        runtime.Send(IEventHandle::Create(run.DescriberId, run.EdgeId, new TEvents::TEvPoison()));
         runtime.DispatchEvents();
         // Actor must handle poison without crashing the runtime.
     }

@@ -83,7 +83,7 @@ Y_UNIT_TEST(SkipsEntriesWithoutAccountWhenSchedulingFallback) {
 
     TVector<NPersQueue::TDiscoveryConverterPtr> topics{noAccount, resolved, missing};
     const auto edge = runtime.AllocateEdgeActor();
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         metaCacheId,
         edge,
         new TEvPqNewMetaCache::TEvDescribeTopicsRequest(topics, false)), 0, true);

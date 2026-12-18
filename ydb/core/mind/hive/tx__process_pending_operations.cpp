@@ -22,7 +22,7 @@ public:
             evCreateTablet->Record = pendingCreateTablet.CreateTablet;
             YDB_LOG_DEBUG("THive::TTxProcessPendingOperations::Execute retrying pending create tablet",
                 {"logPrefix", GetLogPrefix()});
-            TlsActivationContext->Send(new IEventHandle(Self->SelfId(), pendingCreateTablet.Sender, evCreateTablet.Release(), 0, pendingCreateTablet.Cookie));
+            TlsActivationContext->Send(IEventHandle::Create(Self->SelfId(), pendingCreateTablet.Sender, evCreateTablet.Release(), 0, pendingCreateTablet.Cookie));
         }
         for (auto& handle : Self->PendingOperations) {
             TlsActivationContext->Send(handle.Release());

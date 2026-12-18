@@ -563,7 +563,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         auto post = [&](TCgiParameters params) {
             TDbMonHttpRequest request(std::move(params));
             NMonitoring::TMonService2HttpRequest mon(nullptr, &request, nullptr, nullptr, "/db", nullptr);
-            env.Env.Send(new IEventHandle(proxy, env.Edge, new NMon::TEvHttpInfo(mon)));
+            env.Env.Send(IEventHandle::Create(proxy, env.Edge, new NMon::TEvHttpInfo(mon)));
             TStringStream body;
             env.GrabEdgeEvent<NMon::TEvHttpInfoRes>()->Get()->Output(body);
             return body.Str();
@@ -825,7 +825,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             "/db",
             nullptr);
 
-        env.Env.Send(new IEventHandle(proxy, env.Edge, new NMon::TEvHttpInfo(monRequest)));
+        env.Env.Send(IEventHandle::Create(proxy, env.Edge, new NMon::TEvHttpInfo(monRequest)));
 
         auto dispatchUntil = [&](std::function<bool()> condition, TDuration timeout) {
             TDispatchOptions options;

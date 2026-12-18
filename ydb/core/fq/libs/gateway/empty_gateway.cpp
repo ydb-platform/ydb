@@ -85,7 +85,7 @@ public:
         }
 
         event->Result = result;
-        NActors::TActivationContext::Send(new NActors::IEventHandle(RunActorId, {}, event.Release()));
+        NActors::TActivationContext::Send(NActors::IEventHandle::Create(RunActorId, {}, event.Release()));
 
         return result;
     }

@@ -45,13 +45,13 @@ void CheckRead(ERead operation, const TMirror3dcGroupState& realms, const TCount
     if (range) {
         auto query = std::make_unique<TEvBlobStorage::TEvRange>(id.TabletID(), id, id,
             false, TInstant::Max(), true);
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
     } else {
         auto query = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::FastRead, operation != ERead::Get, operation == ERead::Index || verify);
         query->VerifyKeepFlags = verify;
         query->PhantomCheck = phantomCheck;
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
     }
     for (;;) {
         TAutoPtr<IEventHandle> handle;
@@ -236,7 +236,7 @@ Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
         auto request = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::FastRead, true /*mustRestoreFirst*/, true /*isIndexOnly*/,
             TEvBlobStorage::TEvGet::TForceBlockTabletData(tabletId, blockedGeneration));
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, request.release()));
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, request.release()));
 
         auto vget = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
         const auto& record = vget->Get()->Record;

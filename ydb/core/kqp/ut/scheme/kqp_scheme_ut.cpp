@@ -15432,7 +15432,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         runtime.Send(MakeTabletResolverID(), edgeActor, new TEvTabletResolver::TEvForward(
             Tests::SchemeRoot,
-            new IEventHandle(TActorId(), edgeActor, new TEvents::TEvPoisonPill()),
+            IEventHandle::Create(TActorId(), edgeActor, new TEvents::TEvPoisonPill()),
             {},
             TEvTabletResolver::TEvForward::EActor::Tablet
         ));

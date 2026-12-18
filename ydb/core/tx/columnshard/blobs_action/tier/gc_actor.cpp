@@ -88,7 +88,7 @@ void TGarbageCollectionActor::CheckFinished() {
 void TGarbageCollectionActor::StartDeletingObject(const TString& key) const {
     auto awsRequest = Aws::S3::Model::DeleteObjectRequest().WithKey(key);
     auto request = std::make_unique<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(awsRequest);
-    auto hRequest = std::make_unique<IEventHandle>(NActors::TActorId(), TActorContext::AsActorContext().SelfID, request.release());
+    auto hRequest = IEventHandle::CreateUnique(NActors::TActorId(), TActorContext::AsActorContext().SelfID, request.release());
     TAutoPtr<TEventHandle<NWrappers::NExternalStorage::TEvDeleteObjectRequest>> evPtr(
         (TEventHandle<NWrappers::NExternalStorage::TEvDeleteObjectRequest>*)hRequest.release());
     GCTask->GetExternalStorageOperator()->Execute(evPtr);

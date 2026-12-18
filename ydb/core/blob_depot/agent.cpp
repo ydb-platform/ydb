@@ -186,7 +186,7 @@ namespace NKikimr::NBlobDepot {
                 blockActorsPending.push_back(actorId);
             }
 
-            auto r = std::make_unique<IEventHandle>(ev->Sender, ev->Recipient, reply.release(), 0, id);
+            auto r = IEventHandle::CreateUnique(ev->Sender, ev->Recipient, reply.release(), 0, id);
             if (ev->InterconnectSession) {
                 r->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
             }
@@ -197,7 +197,7 @@ namespace NKikimr::NBlobDepot {
                 for (const TActorId& actorId : m) {
                     auto clone = std::make_unique<TEvBlobDepot::TEvPushNotifyResult>();
                     clone->Record.CopyFrom(ev->Get()->Record);
-                    TActivationContext::Send(new IEventHandle(actorId, sender, clone.release()));
+                    TActivationContext::Send(IEventHandle::Create(actorId, sender, clone.release()));
                 }
                 Data->OnPushNotifyResult(ev);
             });
@@ -327,7 +327,7 @@ namespace NKikimr::NBlobDepot {
     void TBlobDepot::ScheduleCheckExpiredAgents() {
         if (!std::exchange(CheckExpiredAgentsScheduled, true)) {
             // A single timer for all agents: they share ExpirationTimeout, so the worst an agent waits is twice it
-            TActivationContext::Schedule(ExpirationTimeout, new IEventHandle(TEvPrivate::EvCheckExpiredAgents, 0,
+            TActivationContext::Schedule(ExpirationTimeout, IEventHandle::Create(TEvPrivate::EvCheckExpiredAgents, 0,
                 SelfId(), {}, nullptr, 0));
         }
     }
@@ -434,7 +434,7 @@ namespace NKikimr::NBlobDepot {
                 ev->Record.SetApproximateFreeSpaceShare(approximateFreeSpaceShare);
                 // Must be sent *from the pipe server*, like every other TEvPushNotify: the agent drops any push
                 // notification whose sender is not its current pipe server (see TBlobDepotAgent::Handle).
-                TActivationContext::Send(new IEventHandle(agent.Connection->AgentId, agent.Connection->PipeServerId,
+                TActivationContext::Send(IEventHandle::Create(agent.Connection->AgentId, agent.Connection->PipeServerId,
                     ev.release(), 0, id));
                 agent.LastPushedSpaceColor = spaceColor;
                 agent.LastPushedApproximateFreeSpaceShare = approximateFreeSpaceShare;

@@ -73,7 +73,7 @@ struct TCredentialsEnv {
         auto& entry = response->Request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.SecurityObject = MakeIntrusive<TSecurityObject>("topic-owner@builtin", TString(), false);
-        Runtime.Send(new IEventHandle(NavigationSender, MakeSchemeCacheID(), response.Release()), 0, true);
+        Runtime.Send(IEventHandle::Create(NavigationSender, MakeSchemeCacheID(), response.Release()), 0, true);
         Runtime.SimulateSleep(TDuration::MilliSeconds(20));
         UNIT_ASSERT(SecretRequest);
     }

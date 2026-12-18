@@ -204,7 +204,7 @@ private:
                         if (IsRetryableError(result) && state->Backoff.HasMore()) {
                             auto delay = state->Backoff.Next();
                             actorSystem->Schedule(
-                                delay, new NActors::IEventHandle(selfId, TActorId(), new TEvDescribeResourceId(std::move(state))));
+                                delay, NActors::IEventHandle::Create(selfId, TActorId(), new TEvDescribeResourceId(std::move(state))));
                         } else {
                             state->Promise.SetValue(
                                 TEvDescribeResourceIdResponse::TDescription(static_cast<Ydb::StatusIds_StatusCode>(result.GetStatus()),
@@ -228,7 +228,7 @@ private:
                                     if (IsRetryableError(result) && state->Backoff.HasMore()) {
                                         auto delay = state->Backoff.Next();
                                         actorSystem->Schedule(
-                                            delay, new NActors::IEventHandle(selfId, TActorId(), new TEvDescribeResourceId(std::move(state))));
+                                            delay, NActors::IEventHandle::Create(selfId, TActorId(), new TEvDescribeResourceId(std::move(state))));
                                     } else {
                                         state->Promise.SetValue(TEvDescribeResourceIdResponse::TDescription(
                                             static_cast<Ydb::StatusIds_StatusCode>(result.GetStatus()),

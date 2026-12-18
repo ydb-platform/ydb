@@ -91,12 +91,10 @@ void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
     if (!State || State->Phase != EPhase::WaitingForGC) {
         return;
     }
-    if (!State->PendingBlobDeletes.empty()) {
-        const auto remaining = Self->GetStoragesManager()->GetDefaultOperator()->GetBlobsToDelete();
-        EraseNodesIf(State->PendingBlobDeletes, [&](const auto& blob) {
-            return !remaining.Find(blob);
-        });
-    }
+    const auto storage = Self->GetStoragesManager()->GetDefaultOperator();
+    EraseNodesIf(State->PendingBlobDeletes, [&](const auto& blob) {
+        return !storage->HasPendingDelete(blob);
+    });
     if (State->PendingBlobDeletes.empty()) {
         TransitToWaitingForLocalDbVacuum(ctx);
     }
@@ -196,7 +194,6 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
         }
     }
     Self->Counters.GetCSCounters().OnMoveDataPortionsWithoutMatchingGroups(batch.NoMatchedGroups);
-    ctx.Send(State->ScanActor, new TEvMoveData::TEvContinue());
     if (batch.Finished) {
         State->ScanActor = {};
     }

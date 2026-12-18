@@ -584,11 +584,7 @@ private:
     TActorId StatsReportPipe;
     std::unique_ptr<TEvDataShard::TEvPeriodicTableStats> LastStats;
 
-    // Owned by the actor runtime; cleared before shutdown. The shared mailbox permits synchronous admission.
     std::unique_ptr<TMoveDataCoordinator> MoveDataCoordinator;
-
-    // Outstanding metadata subscribers for this tablet; gates SetupMetadata.
-    std::shared_ptr<TAtomicCounter> MetadataSubscribersInFlight = std::make_shared<TAtomicCounter>();
 
     // The held forced compaction request (ALTER TABLE ... COMPACT), at most one: the shard hosts a single standalone
     // table and a repeated request supersedes the held one. In memory only, the schemeshard re-sends the request after

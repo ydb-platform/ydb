@@ -20,8 +20,6 @@ struct TEvMoveData {
         bool Finished = false;
     };
 
-    struct TEvContinue: NActors::TEventLocal<TEvContinue, EventSpaceBegin(TEvents::ES_PRIVATE)> {};
-
     struct TEvCheckLocalDbVacuumCompletion
         : NActors::TEventLocal<TEvCheckLocalDbVacuumCompletion, TEvColumnShard::EvMoveDataCheckLocalDbVacuumCompletion> {};
 };

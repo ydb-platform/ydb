@@ -48,6 +48,10 @@ protected:
 public:
     TOperator(const TString& storageId, const std::shared_ptr<NDataSharing::TStorageSharedBlobsManager>& storageSharedBlobsManager);
 
+    virtual bool HasPendingDelete(const TUnifiedBlobId& /*blobId*/) const override {
+        return false;
+    }
+
     virtual TTabletsByBlob GetBlobsToDelete() const override {
         return Default<TTabletsByBlob>();
     }

@@ -7,8 +7,6 @@
 #include <ydb/core/tx/columnshard/counters/engine_logs.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 
-#include <iterator>
-
 namespace NKikimr::NOlap {
 
 class TGranuleOrdered {
@@ -58,7 +56,7 @@ public:
             if (!r.size()) {
                 continue;
             }
-            result.insert(result.end(), std::make_move_iterator(r.begin()), std::make_move_iterator(r.end()));
+            result.insert(result.end(), r.begin(), r.end());
         }
         return result;
     }

@@ -11,7 +11,7 @@ using TCachePolicy = NOlap::NGeneralCache::TPortionsMetadataCachePolicy;
 using TAddress = TCachePolicy::TAddress;
 using TCache = NGeneralCache::TServiceOperator<TCachePolicy>;
 
-struct TEvAccessorsReady: NActors::TEventLocal<TEvAccessorsReady, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
+struct TEvAccessorsReady: NActors::TEventLocal<TEvAccessorsReady, EventSpaceBegin(TEvents::ES_PRIVATE)> {
     THashMap<TAddress, TCachePolicy::TObject> Accessors;
 
     THashSet<TAddress> Removed;
@@ -86,9 +86,7 @@ class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
         Batch.clear();
         result->Finished = Portions.empty() && Retry.empty();
         Send(Owner, result.release());
-    }
 
-    void Handle(TEvMoveData::TEvContinue::TPtr&) {
         if (!Portions.empty()) {
             RequestBatch();
         } else if (!Retry.empty()) {
@@ -120,7 +118,6 @@ public:
 
     STRICT_STFUNC(StateWork,
         hFunc(TEvAccessorsReady, Handle);
-        hFunc(TEvMoveData::TEvContinue, Handle);
         cFunc(TEvents::TEvWakeup::EventType, RequestBatch);
         cFunc(TEvents::TEvPoisonPill::EventType, PassAway);)
 };

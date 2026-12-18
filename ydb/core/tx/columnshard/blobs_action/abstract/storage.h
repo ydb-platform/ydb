@@ -94,6 +94,7 @@ public:
     NSplitter::TSplitSettings GetBlobSplitSettings() const;
 
     virtual TTabletsByBlob GetBlobsToDelete() const = 0;
+    virtual bool HasPendingDelete(const TUnifiedBlobId& blobId) const = 0;
 
     virtual TSmallBlobsStat CalcSmallBlobsToDelete() const {
         return {};

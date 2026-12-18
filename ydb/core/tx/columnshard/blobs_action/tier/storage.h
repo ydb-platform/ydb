@@ -54,6 +54,10 @@ public:
         const std::shared_ptr<NDataSharing::TStorageSharedBlobsManager>& storageSharedBlobsManager, const ui64 generation,
         const std::shared_ptr<NKikimr::NColumnShard::TErrorCollector>& errorCollector);
 
+    virtual bool HasPendingDelete(const TUnifiedBlobId& blobId) const override {
+        return GCInfo->GetBlobsToDelete().Find(blobId) || GCInfo->GetBlobsToDeleteInFuture().Find(blobId);
+    }
+
     virtual TTabletsByBlob GetBlobsToDelete() const override {
         auto result = GCInfo->GetBlobsToDelete();
         result.Add(GCInfo->GetBlobsToDeleteInFuture());

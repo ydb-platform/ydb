@@ -64,6 +64,7 @@
 #include <ydb/services/metadata/service.h>
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
+#include <util/generic/object_counter.h>
 #include <util/generic/size_literals.h>
 
 #include <mutex>
@@ -782,13 +783,11 @@ public:
     }
 };
 
-class TCSMetadataSubscriber: public TDataAccessorsSubscriberBase {
+class TCSMetadataSubscriber: public TDataAccessorsSubscriberBase, public TObjectCounter<TCSMetadataSubscriber> {
 private:
     NActors::TActorId TabletActorId;
     const std::shared_ptr<NOlap::IMetadataAccessorResultProcessor> Processor;
     const ui64 Generation;
-    // Per-tablet: TObjectCounter is process-wide, so one tablet's request closed every other's gate.
-    const std::shared_ptr<TAtomicCounter> SubscribersInFlight;
 
     virtual void DoOnRequestsFinished(
         NOlap::TDataAccessorsResult&& result, std::shared_ptr<NOlap::NResourceBroker::NSubscribe::TResourcesGuard>&& guard) override {
@@ -798,18 +797,12 @@ private:
     }
 
 public:
-    TCSMetadataSubscriber(const NActors::TActorId& tabletActorId, const std::shared_ptr<NOlap::IMetadataAccessorResultProcessor>& processor,
-        const ui64 gen, const std::shared_ptr<TAtomicCounter>& subscribersInFlight)
+    TCSMetadataSubscriber(
+        const NActors::TActorId& tabletActorId, const std::shared_ptr<NOlap::IMetadataAccessorResultProcessor>& processor, const ui64 gen)
         : TabletActorId(tabletActorId)
         , Processor(processor)
         , Generation(gen)
-        , SubscribersInFlight(subscribersInFlight)
     {
-        SubscribersInFlight->Inc();
-    }
-
-    ~TCSMetadataSubscriber() {
-        SubscribersInFlight->Dec();
     }
 };
 
@@ -845,10 +838,11 @@ public:
 };
 
 void TColumnShard::SetupMetadata() {
-    if (MetadataSubscribersInFlight->Val()) {
+    if (TObjectCounter<TCSMetadataSubscriber>::ObjectCount()) {
         return;
     }
-    for (const auto& request : TablesManager.MutablePrimaryIndex().CollectMetadataRequests()) {
+    std::vector<NOlap::TCSMetadataRequest> requests = TablesManager.MutablePrimaryIndex().CollectMetadataRequests();
+    for (const auto& request : requests) {
         SubmitMetadataRequest(request);
     }
 }
@@ -857,8 +851,8 @@ void TColumnShard::SubmitMetadataRequest(const NOlap::TCSMetadataRequest& reques
     const ui64 memory = request.GetRequest()->PredictAccessorsMemory(TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetLastSchema());
     auto task = std::make_shared<TAccessorsMemorySubscriber>(memory, request.GetRequest()->GetTaskId(), TTLTaskSubscription,
         std::shared_ptr<NOlap::TDataAccessorsRequest>(request.GetRequest()),
-        std::make_shared<TCSMetadataSubscriber>(SelfId(), request.GetProcessor(), Generation(), MetadataSubscribersInFlight),
-        DataAccessorsManager.GetObjectPtrVerified(), nullptr);
+        std::make_shared<TCSMetadataSubscriber>(SelfId(), request.GetProcessor(), Generation()), DataAccessorsManager.GetObjectPtrVerified(),
+        nullptr);
     NOlap::NResourceBroker::NSubscribe::ITask::StartResourceSubscription(ResourceSubscribeActor, task);
 }
 

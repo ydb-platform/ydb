@@ -369,7 +369,7 @@ namespace NKikimr::NStorage {
                 if (const auto it = pdisks.find(pdiskId); it != pdisks.end()) {
                     it->second.UsedSlots += incr;
                 } else {
-                    Y_ABORT("missing PDiskId from group");
+                    throw TExConfigError() << "PDiskId# " << pdiskId << " is missing or excluded by the static group filter";
                 }
             }
 

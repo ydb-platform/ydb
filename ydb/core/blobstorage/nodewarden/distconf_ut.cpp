@@ -151,6 +151,52 @@ Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(config.GetBlobStorageConfig().GetServiceSet().PDisksSize(), 1);
     }
 
+    Y_UNIT_TEST(PDiskFilterUnknownPropertyExcludesExplicitStaticTarget) {
+        NKikimrBlobStorage::TStorageConfig config;
+        auto* node = config.AddAllNodes();
+        node->SetNodeId(1);
+        node->MutableLocation()->SetDataCenter("dc-1");
+        node->MutableLocation()->SetRack("rack-1");
+        node->MutableLocation()->SetUnit("unit-1");
+
+        NKikimrBlobStorage::TBaseConfig baseConfig;
+        auto addDisk = [&](ui32 id, NKikimrBlobStorage::EPDiskType type) {
+            auto* disk = baseConfig.AddPDisk();
+            disk->SetNodeId(1);
+            disk->SetPDiskId(id);
+            disk->SetGuid(id);
+            disk->SetPath("/dev/disk" + ToString(id));
+            disk->SetType(type);
+            disk->SetDriveStatus(NKikimrBlobStorage::ACTIVE);
+            disk->SetDecommitStatus(NKikimrBlobStorage::DECOMMIT_NONE);
+        };
+        addDisk(1, NKikimrBlobStorage::SSD);
+        addDisk(2, NKikimrBlobStorage::NVME);
+
+        NStorage::TDistributedConfigKeeper keeper(nullptr, config, true);
+        const TBlobStorageGroupType erasure(TBlobStorageGroupType::ErasureNone);
+        NProtoBuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter> filters;
+        filters.Add()->AddProperty()->SetType(NKikimrBlobStorage::SSD);
+        keeper.AllocateStaticGroup(&config, 0, 1, erasure, {}, filters, std::nullopt, {}, {}, 0,
+            &baseConfig, false, false, false);
+
+        auto* targetFilter = filters.Add();
+        targetFilter->AddProperty()->SetType(NKikimrBlobStorage::NVME);
+        auto* property = targetFilter->AddProperty();
+        property->GetReflection()->MutableUnknownFields(property)->AddVarint(100, 7);
+        const NBsController::TPDiskId target(1, 2);
+        auto reassign = [&] {
+            keeper.AllocateStaticGroup(&config, 0, 2, erasure, {}, filters, std::nullopt,
+                {{TVDiskIdShort(0, 0, 0), target}}, {}, 0, &baseConfig, false, false, false);
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(reassign(), NStorage::TDistributedConfigKeeper::TExConfigError, target.ToString());
+
+        targetFilter->MutableProperty()->RemoveLast();
+        reassign();
+        const auto& group = config.GetBlobStorageConfig().GetServiceSet().GetGroups(0);
+        UNIT_ASSERT_VALUES_EQUAL(group.GetRings(0).GetFailDomains(0).GetVDiskLocations(0).GetPDiskID(), target.PDiskId);
+    }
+
     Y_UNIT_TEST_TWIN(StaticBlockGroupQuorum, block82) {
         const TBlobStorageGroupType erasure(block82
             ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block);

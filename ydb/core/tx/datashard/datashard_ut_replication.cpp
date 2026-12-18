@@ -1804,9 +1804,9 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         });
         UNIT_ASSERT_VALUES_EQUAL(blockedEnqueueRecords.size(), 1u);
         TControlBoard::SetValue(1, runtime.GetAppData().Icb->DataShardControls.ChangesQueueItemsLimit);
+        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
 
         // when
-        using TEvResult = NKikimrTxDataShard::TEvApplyReplicationChangesResult;
         ApplyChanges(server, shard, tableId, "source", {
             TChange{.Offset = 1, .WriteTxId = 0, .Key = 1, .Value = 22},
         }, TEvResult::STATUS_REJECTED, TEvResult::REASON_OVERLOADED);

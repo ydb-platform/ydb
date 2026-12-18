@@ -761,7 +761,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         Self->SubscribeNewLocks();
     }
 
-    Self->ScheduleRemoveAbandonedLockChanges();
+    Self->ScheduleRemoveAbandonedLockChanges(txc.DB);
     Self->ScheduleRemoveAbandonedSchemaSnapshots();
 
     return true;

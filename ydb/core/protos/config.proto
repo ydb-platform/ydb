@@ -1649,6 +1649,17 @@ message TImmediateControlsConfig {
           MinValue: 0,
           MaxValue: 31536000, // 365 * 86400
           DefaultValue: 60 }];
+
+        optional uint64 ChangesQueueItemsLimit = 26 [(ControlOptions) = {
+            Description: "Override for the change queue items limit",
+            MinValue: 0,
+            MaxValue: 10000000,
+            DefaultValue: 0 }];
+        optional uint64 ChangesQueueBytesLimit = 27 [(ControlOptions) = {
+            Description: "Override for the change queue bytes limit",
+            MinValue: 0,
+            MaxValue: 17179869184,
+            DefaultValue: 0 }];
     }
 
     message TTxLimitControls {

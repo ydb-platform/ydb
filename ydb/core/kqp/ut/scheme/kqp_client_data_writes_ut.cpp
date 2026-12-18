@@ -1,4 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/service_table.h>
@@ -535,6 +537,86 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
 
         const auto result = runtime.WaitFuture(pending);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(ImportDataRetryDeliveryProblem, StaleDeliveryProblem) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        TActorId pipeClient;
+        auto observePipe = runtime.AddObserver<TEvTabletPipe::TEvMessage>([&](const auto& ev) {
+            if (ev->Get()->Type == TEvDataShard::TEvUploadRowsRequest::EventType && ev->Sender == ev->Get()->Sender) {
+                pipeClient = ev->GetRecipientRewrite();
+            }
+        });
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> upload(runtime);
+        auto pending = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData upload before ALTER", [&] { return !upload.empty(); });
+        const auto rpc = upload.front()->Sender;
+        UNIT_ASSERT(pipeClient);
+        upload.Stop();
+
+        auto query = kikimr.GetQueryClient();
+        const auto alter = runtime.WaitFuture(query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD COLUMN Extra Int32",
+            NYdb::NQuery::TTxControl::NoTx()));
+        UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
+
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsResponse> responses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == rpc;
+        });
+        NActors::TBlockEvents<TEvPipeCache::TEvDeliveryProblem> problems(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == rpc;
+        });
+        const auto disconnect = [&] {
+            UNIT_ASSERT(pipeClient);
+            runtime.Send(new IEventHandle(pipeClient, runtime.AllocateEdgeActor(), new TEvents::TEvPoison), 0, true);
+            runtime.WaitFor("delivery problem from pipe cache", [&] { return !problems.empty(); });
+        };
+
+        upload.Unblock();
+        runtime.WaitFor("ImportData schema mismatch", [&] { return !responses.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
+        if constexpr (StaleDeliveryProblem) {
+            // Disconnect the first pipe after it has delivered the request, while the
+            // mismatch response and resulting delivery problem are both blocked.
+            disconnect();
+        }
+
+        pipeClient = {};
+        responses.Unblock(1);
+        runtime.WaitFor("ImportData retry committed", [&] { return !responses.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::OK);
+        UNIT_ASSERT(pipeClient);
+        if constexpr (!StaleDeliveryProblem) {
+            disconnect();
+        }
+
+        // Deliver the pipe error while the RPC is waiting for the retry's successful response.
+        bool delivered = false;
+        auto observeProblem = runtime.AddObserver<TEvPipeCache::TEvDeliveryProblem>([&](const auto& ev) {
+            delivered |= ev->GetRecipientRewrite() == rpc;
+        });
+        problems.Stop().Unblock();
+        runtime.WaitFor("deliver the blocked pipe error", [&] { return delivered; });
+        responses.Stop().Unblock();
+
+        const auto result = runtime.WaitFuture(pending);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), StaleDeliveryProblem ? NYdb::EStatus::SUCCESS : NYdb::EStatus::UNAVAILABLE,
+            result.GetIssues().ToString());
+        const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key FROM `/Root/Test` ORDER BY Key",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[1u];[2u]]", FormatResultSetYson(read.GetResultSet(0)));
     }
 
     Y_UNIT_TEST_TWIN(ImportDataWaitsForSchemaPublication, WithTimeout) {

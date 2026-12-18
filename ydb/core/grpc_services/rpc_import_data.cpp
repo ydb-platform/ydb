@@ -390,7 +390,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             return;
         }
 
-        Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), *shardId, true), IEventHandle::FlagTrackDelivery);
+        Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.Release(), *shardId, true, ++UploadCookie), IEventHandle::FlagTrackDelivery);
         Become(&TThis::StateProcessData);
     }
 
@@ -561,6 +561,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        // A delivery problem from the previous upload may arrive after a schema refresh.
+        if (ev->Cookie != UploadCookie) {
+            return;
+        }
         Reply(StatusIds::UNAVAILABLE, TIssuesIds::SHARD_NOT_AVAILABLE,
             TStringBuilder() << "Failed to connect to shard: " << ev->Get()->TabletId);
     }
@@ -615,6 +619,7 @@ private:
     TInstant Deadline;
     TActorId TimeoutTimer;
     TSchedulerCookieHolder TimeoutCookie;
+    ui64 UploadCookie = 0;
     ESchemaRefreshReason SchemaRefreshReason = ESchemaRefreshReason::None;
     TString SchemaRefreshError;
 

@@ -286,23 +286,25 @@ namespace NKikimr::NPrivate {
                 Become(&TThis::ErrorState);
                 return;
             }
-            if (record.ResultSize() != 1) {
-                ErrorReason = TStringBuilder() << "Expected only one result, but given " << record.ResultSize()
+            if (record.ResultSize() > 1) {
+                ErrorReason = TStringBuilder() << "Expected at most one result, but given " << record.ResultSize()
                         << " received status# " << NKikimrProto::EReplyStatus_Name(record.GetStatus());
-                AddMark("Error: Expected only one result");
+                AddMark("Error: Expected at most one result");
                 SendVPatchFoundParts(NKikimrProto::ERROR);
                 NotifySkeletonAboutDying();
                 Become(&TThis::ErrorState);
                 return;
             }
 
-            // it has to have only one result
-            auto &item = record.GetResult(0);
-            FoundOriginalParts.reserve(item.PartsSize());
-            Y_VERIFY_S(item.HasStatus(), VDiskLogPrefix);
-            if (item.GetStatus() == NKikimrProto::OK) {
-                for (ui32 partId : item.GetParts()) {
-                    FoundOriginalParts.push_back(partId);
+            // A missing index entry is a successful lookup with no local parts.
+            if (record.ResultSize() == 1) {
+                const NKikimrBlobStorage::TQueryResult &item = record.GetResult(0);
+                Y_VERIFY_S(item.HasStatus(), VDiskLogPrefix);
+                if (item.GetStatus() == NKikimrProto::OK) {
+                    FoundOriginalParts.reserve(item.PartsSize());
+                    for (ui32 partId : item.GetParts()) {
+                        FoundOriginalParts.push_back(partId);
+                    }
                 }
             }
 

@@ -843,7 +843,7 @@ private:
             if (consumer.CollectionReport) {
                 for (auto& entry : consumer.CollectionReport->Entries) {
                     if (entry.Desired) {
-                        entry.PlannedLimit = planned.at({consumer.Kind, entry.Registrant});
+                        entry.PlannedLimit = planned.at(TMemoryGrantLedger::TKey{consumer.Kind, entry.Registrant});
                     }
                 }
             }
@@ -864,7 +864,7 @@ private:
         for (const auto& entry : consumer.CollectionReport->Entries) {
             const ui64 share = entry.Retiring ? 0 : plan.Shares[index++].Bytes;
             if (entry.Desired) {
-                planned.at({consumer.Kind, entry.Registrant}) = share;
+                planned.at(TMemoryGrantLedger::TKey{consumer.Kind, entry.Registrant}) = share;
             }
             requests.push_back({.Key = {consumer.Kind, entry.Registrant}, .Used = entry.Report.Used,
                 .TargetLimit = entry.Desired.value_or(share), .Multiplier = multiplier,

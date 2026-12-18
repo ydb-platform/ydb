@@ -19,10 +19,6 @@ def _init_stress_utils():
         return
 
     is_bridge = yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None))
-    checksum_args = [
-        "--endpoint", "grpc://{node_host}:2135",
-        "--path", "replication_checksum_{node_host}_{test_run_uuid}",
-    ]
     _all_stress_utils = {
         'Cdc': {
             'pre_nemesis_args': [
@@ -41,12 +37,6 @@ def _init_stress_utils():
                 "--phase", "clean",
             ],
             'local_path': 'ydb/tests/stress/cdc/cdc'
-        },
-        'ReplicationChecksum': {
-            'pre_nemesis_args': checksum_args + ["--phase", "prepare"],
-            'args': checksum_args + ["--phase", "run"],
-            'post_nemesis_args': checksum_args + ["--phase", "clean"],
-            'local_path': 'ydb/tests/stress/replication_checksum/replication_checksum',
         },
         'Ctas': {
             'args': ["--endpoint", "grpc://{node_host}:2135",

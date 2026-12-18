@@ -4000,18 +4000,16 @@ FROM `{table_name}`"""
                 GRANT 'ydb.database.connect' ON `{database}` TO `{username}`;
             """)
 
-        def revoke_permissions(username: str, skip1: bool = False, skip2: bool = False) -> None:
+        def revoke_permissions(username: str, what: str, skip1: bool = False, skip2: bool = False) -> None:
             if not skip1:
                 # Note: revoking only SELECT ROW results in Retrievable error;
                 # Eventually, it fails query, but it takes too much time to complete test
                 kikimr.ydb_client.query(f"""
-                    REVOKE SELECT ROW ON {join_table} FROM `{username}`;
-                    REVOKE DESCRIBE SCHEMA ON {join_table} FROM `{username}`;
+                    REVOKE {what} ON {join_table} FROM `{username}`;
                 """)
             if not skip2:
                 kikimr.ydb_client.query(f"""
-                    REVOKE SELECT ROW ON {join_table2} FROM `{username}`;
-                    REVOKE DESCRIBE SCHEMA ON {join_table2} FROM `{username}`;
+                    REVOKE {what} ON {join_table2} FROM `{username}`;
                 """)
 
         def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> Callable[[], bool]:
@@ -4084,7 +4082,8 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
 
         # Revoke permission and (somewhat) ensure ACL change propagated
-        revoke_permissions(usernames[0], skip1, skip2)
+        revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)
+        revoke_permissions(usernames[0], 'DESCRIBE SCHEMA', skip1, skip2)
         assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
@@ -4131,7 +4130,8 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
 
         # Revoke permission and (somewhat) ensure ACL change propagated
-        revoke_permissions(usernames[1], skip1, skip2)
+        revoke_permissions(usernames[1], 'SELECT ROW', skip1, skip2)
+        revoke_permissions(usernames[1], 'DESCRIBE SCHEMA', skip1, skip2)
         assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 

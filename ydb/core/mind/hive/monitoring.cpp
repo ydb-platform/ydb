@@ -698,27 +698,66 @@ public:
                 out << "<td>-</td>";
             }
             out << "<td>" << domainInfo.TabletsTotal << "</td>";
-            if (domainInfo.Stopped) {
-                out << "<td><form method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
-                out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
-                out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
-                out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
-                out << "<input type='hidden' name='stop' value='0'/>";
-                out << "<button type='submit'>Resume</button>";
-                out << "</form></td>";
-            } else {
-                out << "<td><form method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
-                out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
-                out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
-                out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
-                out << "<input type='hidden' name='stop' value='1'/>";
-                out << "<button type='submit'>Stop</button>";
-                out << "</form></td>";
-            }
+            out << "<td><form class='hive-domain-action' method='POST' action='?TabletID=" << Self->HiveId << "&page=StopDomain'>";
+            out << "<input type='hidden' name='TabletID' value='" << Self->HiveId << "'/>";
+            out << "<input type='hidden' name='ss' value='" << domainKey.first << "'/>";
+            out << "<input type='hidden' name='path' value='" << domainKey.second << "'/>";
+            out << "<input type='hidden' name='stop' value='" << (domainInfo.Stopped ? "0" : "1") << "'/>";
+            out << "<button type='submit'>" << (domainInfo.Stopped ? "Resume" : "Stop") << "</button>";
+            out << "<span class='hive-domain-result' role='status' aria-live='polite'></span>";
+            out << "</form></td>";
             out << "</tr>";
         }
         out << "</tbody>";
         out << "</table>";
+        out << R"___(<script>
+$(function() {
+    $('.hive-domain-action').on('submit', function(event) {
+        event.preventDefault();
+        var form = $(this);
+        if (form.data('blocked')) {
+            return;
+        }
+        form.data('blocked', true);
+        var button = form.find('button');
+        var stop = form.find('input[name=stop]');
+        var stopping = stop.val() === '1';
+        var action = stopping ? 'Stop' : 'Resume';
+        var result = form.find('.hive-domain-result');
+        button.prop('disabled', true);
+        result.text(action + ' requested; waiting for confirmation...');
+
+        function unknown() {
+            result.text(action + ' outcome unknown. Refresh the tenants view to check the state before retrying.');
+        }
+        $.ajax({
+            url: form.attr('action'),
+            method: 'POST',
+            data: form.serialize(),
+            dataType: 'json',
+            timeout: 60000
+        }).done(function(data) {
+            if (!data || data.status !== 'OK') {
+                unknown();
+                return;
+            }
+            // OK confirms the domain flag, while tablet stop/resume work is queued.
+            stop.val(stopping ? '0' : '1');
+            button.text(stopping ? 'Resume' : 'Stop').prop('disabled', false);
+            form.data('blocked', false);
+            result.text(action + ' confirmed for the tenant. Tablet changes may still be in progress.');
+        }).fail(function(xhr) {
+            if (xhr.responseJSON && typeof xhr.responseJSON.error === 'string') {
+                result.text(action + ' failed: ' + xhr.responseJSON.error);
+                button.prop('disabled', false);
+                form.data('blocked', false);
+            } else {
+                unknown();
+            }
+        });
+    });
+});
+</script>)___";
     }
 };
 

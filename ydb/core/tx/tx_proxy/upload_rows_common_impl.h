@@ -196,6 +196,7 @@ protected:
     THashMap<ui32, size_t> Id2Position; // columnId -> its position in YdbSchema
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvert;
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
+    THashSet<TString> ColumnsWithInternalConversion;
 
     bool WriteToTableShadow = false;
     std::optional<TColumnBuildTarget> ColumnBuild;
@@ -431,7 +432,6 @@ private:
         THashSet<TString> defaultColumnsLeft;
         THashSet<TString> virtualGeneratedColumns;
         SrcColumns.reserve(entry.Columns.size());
-        THashSet<TString> HasInternalConversion;
 
         const bool disablePgCompatibility = DerivedActivityType == NKikimrServices::TActivity::GRPC_REQ
             && AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
@@ -487,7 +487,7 @@ private:
                         return TConclusionStatus::Fail("cannot parse accessor for column: " + name);
                     }
                     if (accessor->HasInternalConversion()) {
-                        HasInternalConversion.emplace(name);
+                        ColumnsWithInternalConversion.emplace(name);
                     }
                 }
                 if (colInfo.HasDefaultValue() && colInfo.GetDefaultValue().HasScalar()) {
@@ -689,7 +689,7 @@ private:
             }
 
             for (const auto& [colName, colType] : YdbSchema) {
-                if (HasInternalConversion.contains(colName)) {
+                if (ColumnsWithInternalConversion.contains(colName)) {
                     continue;
                 }
                 if (NArrow::TArrowToYdbConverter::NeedDataConversion(colType)) {
@@ -1082,22 +1082,26 @@ private:
         }
 
         if (!Batch->num_rows()) {
-            // Empty batches skip the key type check in ISnapshotSchema::PrepareForModification.
-            for (const auto& key : KeyColumnPositions) {
-                const auto column = Batch->GetColumnByName(key.ColName);
+            // Empty batches skip ISnapshotSchema::PrepareForModification. YdbSchema lists the keys first.
+            for (size_t i = 0; i < YdbSchema.size(); ++i) {
+                const auto& [name, columnType] = YdbSchema[i];
+                if (i >= KeyColumnPositions.size() && ColumnsWithInternalConversion.contains(name)) {
+                    continue;
+                }
+                const auto column = Batch->GetColumnByName(name);
                 if (!column) {
-                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Missing key column: " + key.ColName, ctx);
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Missing column: " + name, ctx);
                 }
                 // ColumnShard stores Interval as int64 after in-place conversion.
-                const auto type = key.Type.GetTypeId() == NScheme::NTypeIds::Interval
-                    ? NScheme::TTypeInfo(NScheme::NTypeIds::Int64) : key.Type;
+                const auto type = columnType.GetTypeId() == NScheme::NTypeIds::Interval
+                    ? NScheme::TTypeInfo(NScheme::NTypeIds::Int64) : columnType;
                 const auto expected = NArrow::GetArrowType(type);
                 if (!expected.ok()) {
                     return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, expected.status().ToString(), ctx);
                 }
                 if (!(*expected)->Equals(column->type())) {
                     return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "not equal type for column: "
-                        << key.ColName << ": " << (*expected)->ToString() << " vs " << column->type()->ToString(), ctx);
+                        << name << ": " << (*expected)->ToString() << " vs " << column->type()->ToString(), ctx);
                 }
             }
             return ReplyIfDone(ctx);

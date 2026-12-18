@@ -204,16 +204,52 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
         auto invalid = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
             NArrow::SerializeBatchNoCompression(missingKey), NArrow::SerializeSchema(*missingKey->schema())).GetValueSync();
         UNIT_ASSERT_EQUAL_C(invalid.GetStatus(), EStatus::SCHEME_ERROR, invalid.GetIssues().ToString());
+    }
 
-        auto msKey = batch->schema()->field(0)->WithType(arrow::timestamp(arrow::TimeUnit::MILLI));
-        auto msSchema = NArrow::SerializeSchema(*batch->schema()->SetField(0, msKey).ValueOrDie());
-        for (const auto& data : {TTestOlap::SampleBatch(false, 1), batch}) {
-            auto mismatch = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
-                NArrow::SerializeBatchNoCompression(data), msSchema).GetValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(mismatch.GetStatus(), EStatus::BAD_REQUEST,
-                "rows: " << data->num_rows() << ", issues: " << mismatch.GetIssues().ToString());
-            if (!data->num_rows()) {
-                UNIT_ASSERT_STRING_CONTAINS(mismatch.GetIssues().ToString(), "timestamp[us] vs timestamp[ms]");
+    Y_UNIT_TEST(UpsertArrowTimestampTypes) {
+        auto config = GetAppConfig();
+        config.MutableColumnShardConfig()->SetBulkUpsertRequireAllColumns(false);
+        TKikimrWithGrpcAndRootSchema server(config);
+        TTestOlap::CreateTable(*server.ServerSettings);
+        auto connection = NYdb::TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
+        NYdb::NTable::TTableClient client(connection);
+
+        const auto full = TTestOlap::SampleBatch(false, 1);
+        const auto partial = NArrow::TColumnOperator().VerifyIfAbsent().Extract(full, std::vector<TString>{"saved_at", "uid", "timestamp"});
+        const std::vector<std::pair<std::shared_ptr<arrow::DataType>, bool>> types = {
+            {arrow::timestamp(arrow::TimeUnit::MICRO), true},
+            {arrow::timestamp(arrow::TimeUnit::MILLI), false},
+            {arrow::timestamp(arrow::TimeUnit::SECOND), false},
+            {arrow::timestamp(arrow::TimeUnit::NANO), false},
+            {arrow::timestamp(arrow::TimeUnit::MICRO, "UTC"), false},
+            {arrow::int64(), true},
+            {arrow::uint64(), true},
+        };
+        for (const auto& [data, valueName] : {std::pair{full, "ingested_at"}, std::pair{partial, "saved_at"}}) {
+            const auto schema = data->schema();
+            const int key = schema->GetFieldIndex("timestamp");
+            const int value = schema->GetFieldIndex(valueName);
+            UNIT_ASSERT(key >= 0 && value >= 0);
+            // All tested types share the same 64-bit Arrow payload.
+            const auto empty = NArrow::SerializeBatchNoCompression(data->Slice(0, 0));
+            const auto populated = NArrow::SerializeBatchNoCompression(data);
+            for (const auto& [keyType, validKey] : types) {
+                auto withKey = schema->SetField(key, schema->field(key)->WithType(keyType)).ValueOrDie();
+                for (const auto& [valueType, validValue] : types) {
+                    auto withValue = withKey->SetField(value, schema->field(value)->WithType(valueType)).ValueOrDie();
+                    const auto serialized = NArrow::SerializeSchema(*withValue);
+                    const auto expected = validKey && validValue ? EStatus::SUCCESS : EStatus::BAD_REQUEST;
+                    for (bool isEmpty : {false, true}) {
+                        auto result = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
+                            isEmpty ? empty : populated, serialized).GetValueSync();
+                        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected,
+                            "empty=" << isEmpty << ", schema=" << withValue->ToString() << ", issues=" << result.GetIssues().ToString());
+                        if (isEmpty && expected == EStatus::BAD_REQUEST) {
+                            const auto& invalidType = validKey ? valueType : keyType;
+                            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "timestamp[us] vs " + invalidType->ToString());
+                        }
+                    }
+                }
             }
         }
     }

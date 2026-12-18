@@ -3459,14 +3459,19 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     }
 
+    TVector<ui64> FirstKeys(ui64 count) {
+        TVector<ui64> keys(count);
+        std::iota(keys.begin(), keys.end(), 0);
+        return keys;
+    }
+
     struct TAnyJoinTestSource {
         THolder<NPackedTuple::TTupleLayout> Layout = NPackedTuple::TTupleLayout::Create({
             {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
         TMKQLDeque<TPackResult> Pages;
 
         void AddKeys(ui32 count, bool collide = false) {
-            TVector<ui64> keys(count);
-            std::iota(keys.begin(), keys.end(), 0);
+            const TVector<ui64> keys = FirstKeys(count);
             const ui8* columns[] = {reinterpret_cast<const ui8*>(keys.data())};
             const ui8* valid[] = {nullptr};
             auto& page = Pages.emplace_back();
@@ -3486,6 +3491,27 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             }
             return Finish{};
         }
+
+        TVector<ui64> FetchDistinctKeys(const std::shared_ptr<TControlledWriteSpiller>& spiller, bool lowMemory) {
+            constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
+            NJoinPackedTuples::TAnyRows<settings> distinct(spiller, Layout.Get());
+            TVector<ui64> keys;
+            for (;;) {
+                auto page = distinct.FetchRow(*this, [&] { return lowMemory; });
+                if (std::holds_alternative<Finish>(page)) {
+                    break;
+                }
+                if (std::holds_alternative<Yield>(page)) {
+                    spiller->CompletePendingPuts();
+                    continue;
+                }
+                for (auto row : GetPayload(page)) {
+                    keys.push_back(ReadUnaligned<ui64>(row.PackedData + Layout->KeyColumnsOffset));
+                }
+            }
+            Sort(keys);
+            return keys;
+        }
     };
 
     Y_UNIT_TEST(TestAnyRowsSpillCollidingKeys) {
@@ -3495,29 +3521,9 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         source.AddKeys(32, /*collide=*/true);
         source.AddKeys(64, /*collide=*/true);
         auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
-        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
-        NJoinPackedTuples::TAnyRows<settings> distinct(spiller, source.Layout.Get());
-        TVector<ui64> result;
-        for (;;) {
-            auto page = distinct.FetchRow(source, [] { return true; });
-            if (std::holds_alternative<Finish>(page)) {
-                break;
-            }
-            if (std::holds_alternative<Yield>(page)) {
-                spiller->CompletePendingPuts();
-                continue;
-            }
-            for (auto row : GetPayload(page)) {
-                result.push_back(ReadUnaligned<ui64>(row.PackedData + source.Layout->KeyColumnsOffset));
-            }
-        }
+        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/true), FirstKeys(64));
         UNIT_ASSERT_GT(spiller->TotalPuts(), 0u);
         UNIT_ASSERT_LE(spiller->MaxPendingPuts(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(result.size(), 64u);
-        Sort(result);
-        for (ui64 i = 0; i < result.size(); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(result[i], i);
-        }
     }
 
     Y_UNIT_TEST(TestAnyRowsDedupInMemory) {
@@ -3526,25 +3532,8 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         source.AddKeys(5000);
         source.AddKeys(5000);
         auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
-        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
-        NJoinPackedTuples::TAnyRows<settings> distinct(spiller, source.Layout.Get());
-        TVector<ui64> result;
-        for (;;) {
-            auto page = distinct.FetchRow(source, [] { return false; });
-            if (std::holds_alternative<Finish>(page)) {
-                break;
-            }
-            UNIT_ASSERT(!std::holds_alternative<Yield>(page));
-            for (auto row : GetPayload(page)) {
-                result.push_back(ReadUnaligned<ui64>(row.PackedData + source.Layout->KeyColumnsOffset));
-            }
-        }
+        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/false), FirstKeys(5000));
         UNIT_ASSERT_VALUES_EQUAL(spiller->TotalPuts(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(result.size(), 5000u);
-        Sort(result);
-        for (ui64 i = 0; i < result.size(); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(result[i], i);
-        }
     }
 
     Y_UNIT_TEST_TWIN(TestAnyJoinResumeProbe, BlockJoin) {

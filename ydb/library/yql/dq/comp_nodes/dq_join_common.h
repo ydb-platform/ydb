@@ -468,31 +468,38 @@ template <TSpillerSettings Settings> class TAnyRows {
                 return Finish{};
             }
             TBucket& bucket = Buckets_[BucketIndex_];
-            if (Reads_.empty() && bucket.SpilledPages) {
-                for (ISpiller::TKey key : *bucket.SpilledPages) {
-                    Reads_.push_back(Spiller_->Extract(key));
-                }
+            bucket.DetatchBuildingPage();
+            if (!bucket.IsSpilled()) {
+                std::ranges::move(bucket.ReleaseInMemoryPages(), std::back_inserter(Ready_));
+                ++BucketIndex_;
+                continue;
             }
-            if (!std::ranges::all_of(Reads_, [](const TFuturePage& read) { return read.IsReady(); })) {
-                return Yield{};
+            if (!Unique_) {
+                Unique_.emplace();
+                Keys_[BucketIndex_].emplace(TNeverEqual{}, InitialKeysCapacity);
+                NextRead_ = 0;
+            }
+            while (std::ssize(Reads_) < Settings.SpillingPagesAtTime && NextRead_ < std::ssize(*bucket.SpilledPages)) {
+                Reads_.push_back(Spiller_->Extract((*bucket.SpilledPages)[NextRead_++]));
+            }
+            if (!Reads_.empty()) {
+                if (!Reads_.front().IsReady()) {
+                    return Yield{};
+                }
+                std::optional<NYql::TChunkedBuffer> buffer = Reads_.front().ExtractValueSync();
+                Reads_.pop_front();
+                MKQL_ENSURE(buffer, "spilled ANY join page is lost");
+                AddUniqueRows(Parse(std::move(*buffer), Layout_));
+                continue;
             }
             // Spilled pages are older than the ones left in memory.
-            TMKQLVector<TPackResult> pages;
-            for (TFuturePage& read : Reads_) {
-                std::optional<NYql::TChunkedBuffer> buffer = read.ExtractValueSync();
-                MKQL_ENSURE(buffer, "spilled ANY join page is lost");
-                pages.push_back(Parse(std::move(*buffer), Layout_));
+            for (const TPackResult& page : bucket.ReleaseInMemoryPages()) {
+                AddUniqueRows(page);
             }
-            Reads_.clear();
-            bucket.DetatchBuildingPage();
-            for (TPackResult& page : bucket.ReleaseInMemoryPages()) {
-                pages.push_back(std::move(page));
-            }
-            if (!bucket.IsSpilled()) {
-                std::ranges::move(pages, std::back_inserter(Ready_));
-            } else if (!pages.empty()) {
-                Ready_.push_back(NJoinTable::FlattenAny(Layout_, std::move(pages)));
-            }
+            Unique_->DetatchBuildingPage();
+            std::ranges::move(Unique_->ReleaseInMemoryPages(), std::back_inserter(Ready_));
+            Unique_.reset();
+            Keys_[BucketIndex_].reset();
             ++BucketIndex_;
         }
         TPackResult page = std::move(Ready_.front());
@@ -507,17 +514,11 @@ template <TSpillerSettings Settings> class TAnyRows {
         const int index = Settings.BucketIndex(row);
         TBucket& bucket = Input_->GetBuckets()[index];
         std::optional<TKeys>& keys = Keys_[index];
-        if (!bucket.IsSpilled() && Layout_->KeysEqual(row.PackedData, row.OverflowBegin, row.PackedData, row.OverflowBegin)) {
+        if (!bucket.IsSpilled() && CanMatch(row)) {
             if (!keys) {
                 keys.emplace(TNeverEqual{}, InitialKeysCapacity);
             }
-            const TRowRef ref{static_cast<ui32>(bucket.InMemoryPages().size()), static_cast<ui32>(bucket.BuildingPage.NTuples)};
-            bool isNew = false;
-            keys->InsertWithEqual(ref, NPackedTuple::Hash(row.PackedData), isNew, [&](TRowRef stored, TRowRef) {
-                const TSingleTuple first = Resolve(bucket, stored);
-                return Layout_->KeysEqual(first.PackedData, first.OverflowBegin, row.PackedData, row.OverflowBegin);
-            });
-            if (!isNew) {
+            if (!InsertKey(*keys, bucket, row)) {
                 return;
             }
             if (!TryGrow(*keys, lowMemory)) {
@@ -526,6 +527,31 @@ template <TSpillerSettings Settings> class TAnyRows {
             }
         }
         Input_->AddRow(row);
+    }
+
+    void AddUniqueRows(const TPackResult& page) {
+        TKeys& keys = *Keys_[BucketIndex_];
+        for (TSingleTuple row : page) {
+            if (!CanMatch(row) || InsertKey(keys, *Unique_, row)) {
+                Unique_->BuildingPage.AppendTuple(row, Layout_);
+                Unique_->DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>();
+                keys.CheckGrow();
+            }
+        }
+    }
+
+    bool CanMatch(TSingleTuple row) const {
+        return Layout_->KeysEqual(row.PackedData, row.OverflowBegin, row.PackedData, row.OverflowBegin);
+    }
+
+    bool InsertKey(TKeys& keys, const TBucket& bucket, TSingleTuple row) const {
+        const TRowRef ref{static_cast<ui32>(bucket.InMemoryPages().size()), static_cast<ui32>(bucket.BuildingPage.NTuples)};
+        bool isNew = false;
+        keys.InsertWithEqual(ref, NPackedTuple::Hash(row.PackedData), isNew, [&](TRowRef stored, TRowRef) {
+            const TSingleTuple first = Resolve(bucket, stored);
+            return Layout_->KeysEqual(first.PackedData, first.OverflowBegin, row.PackedData, row.OverflowBegin);
+        });
+        return isNew;
     }
 
     TSingleTuple Resolve(const TBucket& bucket, TRowRef ref) const {
@@ -557,7 +583,9 @@ template <TSpillerSettings Settings> class TAnyRows {
     std::array<std::optional<TKeys>, Settings.Buckets> Keys_;
     TBuckets Buckets_;
     int BucketIndex_ = 0;
-    TMKQLVector<TFuturePage> Reads_;
+    std::optional<TBucket> Unique_;
+    int NextRead_ = 0;
+    TMKQLDeque<TFuturePage> Reads_;
     TMKQLDeque<TPackResult> Ready_;
 };
 

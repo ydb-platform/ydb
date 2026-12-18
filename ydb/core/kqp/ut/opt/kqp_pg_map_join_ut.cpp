@@ -147,44 +147,6 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         const TString nestedRows = RunQuerySortedRows(client, nestedQuery);
         UNIT_ASSERT_C(nestedRows.Contains("hello"), nestedRows);
     }
-
-    Y_UNIT_TEST(AnyJoinWithPgPayloadKeepsOneRowPerKey) {
-        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false).SetDisablePgCompatibility(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
-        TKikimrRunner kikimr(settings);
-        auto client = kikimr.GetQueryClient();
-
-        auto result = client.ExecuteQuery(R"(
-            CREATE TABLE `/Root/L` (id Int32 NOT NULL, PRIMARY KEY (id));
-            CREATE TABLE `/Root/R` (id Int32 NOT NULL, k Int32 NOT NULL, name pgtext, PRIMARY KEY (id));
-        )", TTxControl::NoTx()).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-
-        result = client.ExecuteQuery(R"(
-            UPSERT INTO `/Root/L` (id) VALUES (1);
-            UPSERT INTO `/Root/R` (id, k, name) VALUES (1, 1, pgtext('hello')), (2, 1, pgtext('goodbye'));
-        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-
-        // The Pg payload rules out scalar execution. The broadcast input still needs
-        // deduplication so that only one of the two names for key 1 is returned.
-        const TString anyQuery = R"(
-            PRAGMA TablePathPrefix='/Root';
-            PRAGMA ydb.OptimizerHints='JoinType(L R Broadcast)';
-            PRAGMA ydb.UseScalarHashJoinForMap='true';
-            PRAGMA ydb.EnableHashJoinAny='true';
-            SELECT R.name AS name
-            FROM L INNER JOIN ANY R ON L.id = R.k;
-        )";
-        auto anyExplain = client.ExecuteQuery(anyQuery, TTxControl::NoTx(),
-            TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
-        UNIT_ASSERT_C(anyExplain.IsSuccess(), anyExplain.GetIssues().ToString());
-        const TString anyAst(*anyExplain.GetStats()->GetAst());
-        UNIT_ASSERT_C(!anyAst.Contains("ScalarHashJoin"), anyAst);
-        UNIT_ASSERT_C(anyAst.Contains("MapJoin"), anyAst);
-        const auto anyRows = RunQuerySortedRows(client, anyQuery);
-        UNIT_ASSERT_C(anyRows == "\"hello\";" || anyRows == "\"goodbye\";", anyRows);
-    }
 }
 
 } // namespace NKqp

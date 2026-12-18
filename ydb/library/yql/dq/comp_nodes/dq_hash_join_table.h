@@ -11,9 +11,6 @@ using TSizedTuple = std::span<const NYql::NUdf::TUnboxedValue>;
 
 bool NeedToTrackUnusedRightTuples(EJoinKind kind);
 
-// Keeps the first row of each key. Rows with keys that never match, such as NULL keys, are all kept.
-TPackResult FlattenAny(const NPackedTuple::TTupleLayout* layout, TMKQLVector<TPackResult> pages);
-
 bool NeedToTrackUnusedLeftTuples(EJoinKind kind);
 
 class TStdJoinTable {
@@ -202,16 +199,6 @@ class TNeumannJoinTable : public NNonCopyable::TMoveOnly {
         const size_t index = Table_.IndexOfPackedRow(tuple.PackedData);
         MKQL_ENSURE(index < Used_.size(), "used-tracking index out of bounds");
         Used_[index] = 1;
-    }
-
-    bool IsUsed(TSingleTuple tuple) const {
-        MKQL_ENSURE(TrackUsed_, "IsUsed called but not tracking used tuples");
-        return Used_[Table_.IndexOfPackedRow(tuple.PackedData)];
-    }
-
-    // Rows in the order of MarkUsed indices, which is not the build order for small rows.
-    TSingleTuple Row(size_t index) const {
-        return {Table_.PackedRow(index), BuildData_.Overflow.data()};
     }
 
     // Scans tuples whose used flag equals `used`, starting at `resumeIndex`. Stops as soon as isFull

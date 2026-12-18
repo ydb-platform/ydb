@@ -904,11 +904,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         auto query = response->Get()->Query;
         UNIT_ASSERT(query);
         UNIT_ASSERT(response->Get()->InitialMemory);
-        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 128_MB);
+        UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 128_MB);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 128_MB);
 
         response->Get()->InitialMemory.reset();
-        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0u);
     }
 

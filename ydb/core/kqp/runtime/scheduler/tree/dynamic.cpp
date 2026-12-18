@@ -73,8 +73,8 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuUsage = CpuUsage;
     newQuery->CpuThrottle = CpuThrottle;
 
-    newQuery->MemoryUsage = MemoryUsage;
-    newQuery->MemoryDemand = MemoryDemand;
+    newQuery->AllMemoryUsage = AllMemoryUsage;
+    newQuery->AllMemoryDemand = AllMemoryDemand;
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
     }
@@ -269,8 +269,8 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
         }
     }
 
-    newPool->MemoryUsage = MemoryUsage;
-    newPool->LocalMemoryDemand = MemoryDemand;
+    newPool->AllMemoryUsage = AllMemoryUsage;
+    newPool->LocalMemoryDemand = AllMemoryDemand;
 
     if (Counters) {
         const auto& attrs = newPool->GetConfiguredAttributes();
@@ -283,7 +283,7 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
         Counters->Read->Set(ReadBurstUsage);
         Counters->Throttle->Set(CpuBurstThrottle);
         Counters->MemoryLimit->Set(attrs.GetMemoryLimit());
-        Counters->MemoryUsage->Set(MemoryUsage);
+        Counters->MemoryUsage->Set(AllMemoryUsage);
     }
 
     if (IsLeaf()) {
@@ -333,7 +333,7 @@ TDatabase::TDatabase(const TDatabaseId& id)
 NSnapshot::TDatabase* TDatabase::TakeSnapshot() {
     const auto staticPool = GetStaticPool();
     auto* newDatabase = new NSnapshot::TDatabase(shared_from_this(), staticPool);
-    newDatabase->MemoryUsage = MemoryUsage;
+    newDatabase->AllMemoryUsage = AllMemoryUsage;
     ForEachChild<TPool>([&](TPool* pool, size_t) {
         newDatabase->AddPool(NSnapshot::TPoolPtr(pool->TakeSnapshot()));
     });
@@ -371,7 +371,7 @@ NSnapshot::TRoot* TRoot::TakeSnapshot() {
     // The scheduler holds its tree lock until all children have captured the same static version.
     const auto tree = GetStaticTree();
     auto* newRoot = new NSnapshot::TRoot(shared_from_this(), tree, TimeProvider ? TimeProvider->Now() : TMonotonic::Now());
-    newRoot->MemoryUsage = MemoryUsage;
+    newRoot->AllMemoryUsage = AllMemoryUsage;
     const ui64 totalCpuLimit = tree->TotalCpuLimit;
     const ui64 totalMemoryLimit = tree->TotalMemoryLimit;
 

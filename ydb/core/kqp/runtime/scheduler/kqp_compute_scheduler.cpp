@@ -101,7 +101,7 @@ ui64 TComputeScheduler::GetTotalMemoryLimit() const {
 }
 
 ui64 TComputeScheduler::GetTotalMemoryUsage() const {
-    return Root->MemoryUsage;
+    return Root->AllMemoryUsage;
 }
 
 ui64 TComputeScheduler::GetTotalMemoryDemand() const {
@@ -109,7 +109,7 @@ ui64 TComputeScheduler::GetTotalMemoryDemand() const {
     // Every active leaf demands at least the memory it currently holds.
     TReadGuard lock(Mutex);
     const auto sum = [](auto&& self, const TTreeElement* node) -> std::pair<ui64, ui64> {
-        const ui64 usage = node->MemoryUsage;
+        const ui64 usage = node->AllMemoryUsage;
         ui64 childrenDemand = 0;
         ui64 childrenUsage = 0;
         node->ForEachChild<TTreeElement>([&](const TTreeElement* child, size_t) {
@@ -118,7 +118,7 @@ ui64 TComputeScheduler::GetTotalMemoryDemand() const {
             childrenUsage += Min(childUsage, NHdrf::Infinity() - childrenUsage);
         });
         const ui64 localUsage = node->IsLeaf() && usage > childrenUsage ? usage - childrenUsage : 0;
-        const ui64 localDemand = Max<ui64>(node->MemoryDemand, localUsage);
+        const ui64 localDemand = Max<ui64>(node->AllMemoryDemand, localUsage);
         const ui64 totalDemand = localDemand + Min(childrenDemand, NHdrf::Infinity() - localDemand);
         return {totalDemand, usage};
     };

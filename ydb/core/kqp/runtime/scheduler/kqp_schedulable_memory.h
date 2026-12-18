@@ -51,7 +51,7 @@ private:
     // consuming or checking the database's named-pool memory share.
     const NHdrf::NDynamic::TTreeElement* SkippedDatabase = nullptr;
     const double ElasticMemoryPercent;
-    std::atomic<ui64> Demand = 0;
+    std::atomic<ui64> AllMemoryDemand = 0;
 };
 
 // Whether the memory of the queries is taken from the scheduler, see TComputeScheduler::IsMemoryEnabled - otherwise

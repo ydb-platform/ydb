@@ -235,12 +235,12 @@ Y_UNIT_TEST_SUITE(KqpComputeScheduler) {
         UNIT_ASSERT(root->GetDatabase("db") == runtimeDatabase);
         UNIT_ASSERT(runtimeDatabase->GetPool("pool") == runtimePool);
         UNIT_ASSERT(runtimePool->GetQuery(1) == query);
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryUsage.load(), 100);
         const auto* poolSnapshot = dynamic_cast<const NHdrf::NSnapshot::TPool*>(
             second->GetDatabase("db")->GetPool("pool").get());
         UNIT_ASSERT(poolSnapshot);
         UNIT_ASSERT(!poolSnapshot->StaticPool);
-        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->MemoryUsage, 100);
+        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->AllMemoryUsage, 100);
         UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->GetConfiguredAttributes().GetMemoryLimit(), NHdrf::Infinity());
         memory.DecreaseUsage(100);
     }
@@ -3326,9 +3326,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerHierarchy) {
 
         auto pool = scheduler.GetOrCreateMemoryPool(databaseId, poolId);
         auto* database = pool->GetParent();
-        UNIT_ASSERT_VALUES_EQUAL(pool->MemoryUsage.load(), kPoolLimit);
-        UNIT_ASSERT_VALUES_EQUAL(database->MemoryUsage.load(), kPoolLimit);
-        UNIT_ASSERT_VALUES_EQUAL(database->GetParent()->MemoryUsage.load(), kPoolLimit);
+        UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), kPoolLimit);
+        UNIT_ASSERT_VALUES_EQUAL(database->AllMemoryUsage.load(), kPoolLimit);
+        UNIT_ASSERT_VALUES_EQUAL(database->GetParent()->AllMemoryUsage.load(), kPoolLimit);
         UNIT_ASSERT_VALUES_EQUAL(scheduler.GetTotalMemoryUsage(), kPoolLimit);
 
         memory2.IncreaseUsage(50);
@@ -3337,12 +3337,12 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerHierarchy) {
 
         scheduler.UpdateFairShare();
 
-        UNIT_ASSERT_VALUES_EQUAL(pool->MemoryUsage.load(), kPoolLimit + 50);
+        UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), kPoolLimit + 50);
         UNIT_ASSERT_VALUES_EQUAL(memory1.GetAvailability(), -50);
 
         memory1.DecreaseUsage(queryShare);
         memory2.DecreaseUsage(queryShare + 50);
-        UNIT_ASSERT_VALUES_EQUAL(pool->MemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler.GetTotalMemoryUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(memory1.GetAvailability(), static_cast<i64>(queryShare));
     }
@@ -3380,8 +3380,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(!memory2.TryIncreaseUsage(1));
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "")->MemoryUsage.load(), 700);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "")->MemoryUsage.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db1", "")->AllMemoryUsage.load(), 700);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "")->AllMemoryUsage.load(), 300);
         UNIT_ASSERT_VALUES_EQUAL(memory1.GetAvailability(), 0);
 
         memory1.DecreaseUsage(700);
@@ -3738,8 +3738,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         t2.join();
         UNIT_ASSERT_VALUES_UNEQUAL(granted1, granted2);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 200);
-        UNIT_ASSERT_VALUES_EQUAL(first->MemoryUsage.load(), granted1 ? 200 : 0);
-        UNIT_ASSERT_VALUES_EQUAL(second->MemoryUsage.load(), granted2 ? 200 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(first->AllMemoryUsage.load(), granted1 ? 200 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(second->AllMemoryUsage.load(), granted2 ? 200 : 0);
         (granted1 ? memory1 : memory2).DecreaseUsage(200);
     }
 
@@ -3795,10 +3795,10 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 350);
 
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryDemand, 100);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->AllMemoryDemand, 100);
         auto poolSnapshot = scheduler->GetSnapshotPool(query1);
-        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->MemoryDemand, 300);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotDatabase(query1)->MemoryDemand, 300);
+        UNIT_ASSERT_VALUES_EQUAL(poolSnapshot->AllMemoryDemand, 300);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotDatabase(query1)->AllMemoryDemand, 300);
 
         UNIT_ASSERT(scheduler->RemoveQuery(1));
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 250);
@@ -3814,7 +3814,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             - A query with a small declared demand grows via allocations while alone, then a sibling arrives
               with a large declared demand: the grown query keeps a fair share based on Max(usage, demand)
               instead of collapsing to its small declared demand.
-            - The same holds across sibling pools, and snapshots capture live MemoryUsage at every tree level.
+            - The same holds across sibling pools, and snapshots capture live AllMemoryUsage at every tree level.
             - Once usage shrinks, effective demand drops back down to Max(usage, declared demand).
         */
         auto scheduler = MakeScheduler(600);
@@ -3838,27 +3838,27 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         const auto dbSnap = scheduler->GetSnapshotDatabase("db1");
         const auto rootSnap = scheduler->GetLastSnapshot();
 
-        UNIT_ASSERT_VALUES_EQUAL(snap1->MemoryUsage, 400);
-        UNIT_ASSERT_VALUES_EQUAL(snap1->MemoryDemand, 400);
-        UNIT_ASSERT_VALUES_EQUAL(snap2->MemoryUsage, 0);
-        UNIT_ASSERT_VALUES_EQUAL(snap2->MemoryDemand, 600);
-        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryUsage, 400);
-        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->MemoryDemand, 600); // clamped by pool1 limit
-        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryUsage, 400);
-        UNIT_ASSERT_VALUES_EQUAL(rootSnap->MemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(snap1->AllMemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(snap1->AllMemoryDemand, 400);
+        UNIT_ASSERT_VALUES_EQUAL(snap2->AllMemoryUsage, 0);
+        UNIT_ASSERT_VALUES_EQUAL(snap2->AllMemoryDemand, 600);
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->AllMemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(pool1Snap->AllMemoryDemand, 600); // clamped by pool1 limit
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->AllMemoryUsage, 400);
+        UNIT_ASSERT_VALUES_EQUAL(rootSnap->AllMemoryUsage, 400);
         UNIT_ASSERT_VALUES_EQUAL(snap1->MemoryFairShare, 300);
         UNIT_ASSERT_VALUES_EQUAL(snap2->MemoryFairShare, 300);
 
         // Read-only query stays at zero demand and share.
         const auto readSnap = scheduler->GetReadQuery("db1", "pool1")->GetSnapshot();
-        UNIT_ASSERT_VALUES_EQUAL(readSnap->MemoryDemand, 0);
+        UNIT_ASSERT_VALUES_EQUAL(readSnap->AllMemoryDemand, 0);
         UNIT_ASSERT_VALUES_EQUAL(readSnap->MemoryFairShare, 0);
 
         // Shrinking query1 reduces its effective demand accordingly.
         memory1.DecreaseUsage(350);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryUsage, 50);
-        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryDemand, 50);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->AllMemoryUsage, 50);
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->AllMemoryDemand, 50);
         UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->MemoryFairShare, 50);
         UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->MemoryFairShare, 550);
 
@@ -3874,8 +3874,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         memory3.IncreaseDemand(600);
         scheduler->UpdateFairShare();
 
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->MemoryDemand, 400);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool2")->MemoryDemand, 600);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->AllMemoryDemand, 400);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool2")->AllMemoryDemand, 600);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->MemoryFairShare, 300);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool2")->MemoryFairShare, 300);
 
@@ -3891,7 +3891,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
               default pool holds 200 with declared demand 50.
             - Live total demand is per-leaf Max(usage, demand) summed: 500 + 500 + 200 = 1200,
               not Max(totalUsage=710, totalDeclared=560) = 710.
-            - Default pool usage does not leak into database snapshot MemoryDemand, while pool-local
+            - Default pool usage does not leak into database snapshot AllMemoryDemand, while pool-local
               usage (e.g., a removed query still releasing memory) stays accounted on its pool.
         */
         auto scheduler = MakeScheduler(2'000);
@@ -3919,16 +3919,16 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         const auto poolSnap = scheduler->GetSnapshotPool("db1", "pool1");
         const auto dbSnap = scheduler->GetSnapshotDatabase("db1");
         const auto rootSnap = scheduler->GetLastSnapshot();
-        UNIT_ASSERT_VALUES_EQUAL(poolSnap->MemoryDemand, 1'000);
-        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryDemand, 1'000); // default pool excluded from db named-pool demand
-        UNIT_ASSERT_VALUES_EQUAL(dbSnap->MemoryUsage, 510);    // default pool excluded from db named-pool usage
-        UNIT_ASSERT_VALUES_EQUAL(rootSnap->MemoryUsage, 710);  // default pool included in node total usage
+        UNIT_ASSERT_VALUES_EQUAL(poolSnap->AllMemoryDemand, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->AllMemoryDemand, 1'000); // default pool excluded from db named-pool demand
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->AllMemoryUsage, 510);    // default pool excluded from db named-pool usage
+        UNIT_ASSERT_VALUES_EQUAL(rootSnap->AllMemoryUsage, 710);  // default pool included in node total usage
 
         // Removing query1 while its memory is still held keeps those 500 bytes in pool-local demand.
         UNIT_ASSERT(scheduler->RemoveQuery(1));
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'200);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->MemoryDemand, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pool1")->AllMemoryDemand, 1'000);
 
         memory1.DecreaseUsage(500);
         memory2.DecreaseUsage(10);
@@ -4103,8 +4103,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         TSchedulableMemory memoryDb2B(queryDb2B);
         UNIT_ASSERT(memoryDb2.TryIncreaseUsage(200));
         UNIT_ASSERT(!memoryDb2B.TryIncreaseUsage(101)); // blocked by db2's 300 limit with clean rollback
-        UNIT_ASSERT_VALUES_EQUAL(queryDb2B->MemoryUsage.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "p_db2_b")->MemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(queryDb2B->AllMemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetOrCreateMemoryPool("db2", "p_db2_b")->AllMemoryUsage.load(), 0);
         UNIT_ASSERT(memoryDb2B.TryIncreaseUsage(100));
 
         // Default pool in db2 bypasses db2's named-pool limit and is bounded only by the node total limit (1000).
@@ -4140,7 +4140,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         /*
             Scenario:
             - Cross-pool saturation: p0 demands 1000 (usage 200); q2 registers in p1 with initialMemoryDemand=300
-              and receives an RAII TSchedulableMemory guard holding 300 on q2->MemoryDemand until task allocation.
+              and receives an RAII TSchedulableMemory guard holding 300 on q2->AllMemoryDemand until task allocation.
               Even if UpdateFairShare() runs before q2 allocates, q2 receives its fair share (not 0).
             - Handoff (m2.IncreaseDemand + initialMemory.reset()) transfers demand without double-counting or a zero dip,
               and subsequent IncreaseDemand() calls (e.g. channel steps) never clobber another wave's startup guard.
@@ -4167,11 +4167,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         // Cross-pool: register q2 with initial demand 300, tick UpdateFairShare() BEFORE allocating.
         auto [q2, init2] = scheduler->AddOrUpdateQuery("db1", "p1", 2, /* initialMemoryDemand = */ 300);
         UNIT_ASSERT(init2);
-        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryDemand.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryDemand.load(), 300);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'300);
 
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryDemand, 300);
+        UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->AllMemoryDemand, 300);
         UNIT_ASSERT_VALUES_EQUAL(q2->GetSnapshot()->MemoryFairShare, 300);
         TSchedulableMemory m2(q2);
         UNIT_ASSERT(m2.TryIncreaseUsage(50));
@@ -4179,7 +4179,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         // RAII handoff transfers startup estimate to live TSchedulableMemory demand without double-counting.
         m2.IncreaseDemand(250);
         init2.reset();
-        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryDemand.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryDemand.load(), 250);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'250);
 
         m2.DecreaseUsage(50);
@@ -4220,7 +4220,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto [q3Wave, init3] = scheduler->AddOrUpdateQuery("db1", "p0", 3, /* initialMemoryDemand = */ 200);
         UNIT_ASSERT_EQUAL(q3Wave, q3);
         UNIT_ASSERT(!q3->GetSnapshot()->IsDetached());
-        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryDemand.load(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(q3->AllMemoryDemand.load(), 200);
         UNIT_ASSERT_VALUES_EQUAL(q3->MemoryFairShare.load(), 300);
 
         // Even if another tick fires before AllocateTasks(), q3 keeps its fair share (200) inside p0.
@@ -4234,7 +4234,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         // destroys init3 and leaves zero leaked demand on the live query.
         init3.reset();
         UNIT_ASSERT(scheduler->RemoveQuery(3));
-        UNIT_ASSERT_VALUES_EQUAL(q3->MemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(q3->AllMemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
 
         // Removing a query and dropping its startup guard leaves zero demand.
@@ -4244,30 +4244,30 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             UNIT_ASSERT(scheduler->RemoveQuery(4));
             UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
             init4.reset();
-            UNIT_ASSERT_VALUES_EQUAL(q4->MemoryDemand.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(q4->AllMemoryDemand.load(), 0);
         }
 
         // Overlapping waves (300 + 200), channel IncreaseDemand() on wave 1, failed wave 2, and sequential wave 3.
         auto [q5, init5a] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 300);
         auto [q5b, init5b] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 200);
         UNIT_ASSERT_EQUAL(q5b, q5);
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'100);
 
         TSchedulableMemory m5(q5);
         m5.IncreaseDemand(250);
         init5a.reset();
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 450);
+        UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 450);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'050);
 
         // Channel quota step on wave 1 does not clobber wave 2's pending 200.
         m5.IncreaseDemand(50);
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'100);
 
         // Wave 2 fails AllocateTasks and drops only its own 200 guard.
         init5b.reset();
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 300);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 900);
 
         // Sequential wave 3 arrives while wave 1 already holds usage and live demand.
@@ -4275,10 +4275,10 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(m5.TryIncreaseUsage(50));
         auto [q5c, init5c] = scheduler->AddOrUpdateQuery("db1", "p1", 5, /* initialMemoryDemand = */ 150);
         UNIT_ASSERT_EQUAL(q5c, q5);
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 450);
+        UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 450);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'050);
         init5c.reset();
-        UNIT_ASSERT_VALUES_EQUAL(q5->MemoryDemand.load(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(q5->AllMemoryDemand.load(), 300);
 
         m5.DecreaseUsage(50);
         m5.DecreaseDemand(300);
@@ -4378,30 +4378,30 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         // (preserving 30 mandatory cushion inside the remaining 150), even though q2/childPool2 nominal share is 250.
         UNIT_ASSERT(m1.TryIncreaseUsage(250));
         m1.IncreaseUsage(100);
-        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 350); // named-pool usage only (defaultPool skips TDatabase)
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->AllMemoryUsage.load(), 350);
+        UNIT_ASSERT_VALUES_EQUAL(db->AllMemoryUsage.load(), 350); // named-pool usage only (defaultPool skips TDatabase)
         UNIT_ASSERT_VALUES_EQUAL(m2.GetAvailability(), 120);
 
         // Optional allocation past q2's compressed elastic limit (120) fails before touching ancestors.
         UNIT_ASSERT(!m2.TryIncreaseUsage(121, /* optional */ true));
-        UNIT_ASSERT_VALUES_EQUAL(q2->MemoryUsage.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(childPool2->MemoryUsage.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 350);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 350);
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 650);
+        UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(childPool2->AllMemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->AllMemoryUsage.load(), 350);
+        UNIT_ASSERT_VALUES_EQUAL(db->AllMemoryUsage.load(), 350);
+        UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryUsage.load(), 650);
 
         // Optional up to 120 + mandatory 30 up to intermediate parentPool's limit (500) succeeds, then stops at 500.
         UNIT_ASSERT(m2.TryIncreaseUsage(120, /* optional */ true));
         UNIT_ASSERT(m2.TryIncreaseUsage(30, /* optional */ false));
         UNIT_ASSERT(!m2.TryIncreaseUsage(1, /* optional */ false));
-        UNIT_ASSERT_VALUES_EQUAL(parentPool->MemoryUsage.load(), 500);
-        UNIT_ASSERT_VALUES_EQUAL(db->MemoryUsage.load(), 500);
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 800);
+        UNIT_ASSERT_VALUES_EQUAL(parentPool->AllMemoryUsage.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(db->AllMemoryUsage.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryUsage.load(), 800);
 
         // Default pool in the same db1 can still take the remaining 200 up to Root's 1000 (not blocked by db1).
         UNIT_ASSERT(mDefault.TryIncreaseUsage(200));
         UNIT_ASSERT(!mDefault.TryIncreaseUsage(1));
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryUsage.load(), 1'000);
 
         // Lowering TotalMemoryLimit via SetStaticTree takes effect immediately without UpdateFairShare().
         auto tighterTree = std::make_shared<NHdrf::NStatic::TRoot>(12, 900);
@@ -4414,7 +4414,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m1.DecreaseUsage(350);
         m1.DecreaseDemand(250);
         m2.DecreaseDemand(250);
-        UNIT_ASSERT_VALUES_EQUAL(root->MemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryUsage.load(), 0);
     }
 
     Y_UNIT_TEST(TargetedPressureAndCompressedSubtreeOvershootCushion) {
@@ -4528,8 +4528,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         std::thread reader([&] {
             while (!done.load(std::memory_order_relaxed)) {
                 const ui64 total = scheduler->GetTotalMemoryDemand();
-                const ui64 qDemand = query->MemoryDemand.load();
-                const ui64 dDemand = defaultPool->MemoryDemand.load();
+                const ui64 qDemand = query->AllMemoryDemand.load();
+                const ui64 dDemand = defaultPool->AllMemoryDemand.load();
                 if (total > kMaxPossibleDemand || qDemand > kMaxPossibleDemand || dDemand > kMaxPossibleDemand) {
                     anomaly = true;
                 }
@@ -4559,17 +4559,17 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         reader.join();
 
         UNIT_ASSERT(!anomaly);
-        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
 
         // Unreleased demand on a destroyed consumer is subtracted cleanly from the leaf.
         {
             TSchedulableMemory transient(defaultPool);
             transient.IncreaseDemand(777);
-            UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 777);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 777);
         }
-        UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryDemand.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 

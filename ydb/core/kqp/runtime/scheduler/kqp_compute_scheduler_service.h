@@ -152,7 +152,7 @@ struct TEvRemoveQuery : public TEventLocal<TEvRemoveQuery, TEvents::EvRemoveQuer
 
 struct TEvQueryResponse : public TEventLocal<TEvQueryResponse, TEvents::EvQueryResponse> {
     NHdrf::NDynamic::TQueryPtr Query;
-    // Holds InitialMemoryDemand on Query->MemoryDemand until the caller hands off to task allocation or cancels.
+    // Holds InitialMemoryDemand on Query->AllMemoryDemand until the caller hands off to task allocation or cancels.
     TSchedulableMemoryPtr InitialMemory;
 };
 

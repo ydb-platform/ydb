@@ -47,8 +47,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> CpuBurstThrottle = 0;
         std::atomic<ui64> ReadBurstUsage = 0;
 
-        std::atomic<ui64> MemoryUsage = 0;
-        std::atomic<ui64> MemoryDemand = 0;
+        std::atomic<ui64> AllMemoryUsage = 0;
+        std::atomic<ui64> AllMemoryDemand = 0;
         std::atomic<ui64> MemoryFairShare = Infinity();
 
         // TODO: implement Read resource - for now it's only per datashard.

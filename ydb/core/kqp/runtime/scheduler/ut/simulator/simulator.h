@@ -276,12 +276,12 @@ public:
                     ? std::static_pointer_cast<NHdrf::NSnapshot::TPool>(database->GetPool(poolId))
                     : nullptr;
                 if (pool) {
-                    reply << " " << poolId << ":" << pool->CpuFairShare << ":" << pool->MemoryFairShare << ":" << pool->MemoryUsage;
+                    reply << " " << poolId << ":" << pool->CpuFairShare << ":" << pool->MemoryFairShare << ":" << pool->AllMemoryUsage;
                 }
             }
         } else if (cmd == "state_full") {
             const auto database = LastSnapshot ? LastSnapshot->GetDatabase(kDatabaseId) : nullptr;
-            const ui64 defaultUsage = DefaultPool ? ui64(DefaultPool->MemoryUsage) : 0;
+            const ui64 defaultUsage = DefaultPool ? ui64(DefaultPool->AllMemoryUsage) : 0;
             reply << "ok root:" << formatLimit(Scheduler.GetTotalMemoryLimit())
                   << ":" << Scheduler.GetTotalMemoryUsage()
                   << ":" << Scheduler.GetTotalMemoryDemand()
@@ -293,14 +293,14 @@ public:
                 if (pool) {
                     const auto origin = pool->Origin.lock();
                     const ui64 liveShare = origin ? ui64(origin->MemoryFairShare) : NHdrf::Infinity();
-                    const ui64 liveUsage = origin ? ui64(origin->MemoryUsage) : pool->MemoryUsage;
+                    const ui64 liveUsage = origin ? ui64(origin->AllMemoryUsage) : pool->AllMemoryUsage;
                     reply << " " << poolId
                           << ":" << pool->CpuFairShare
                           << ":" << formatLimit(pool->MemoryFairShare)
                           << ":" << formatLimit(pool->MemoryStartShare)
                           << ":" << formatLimit(liveShare)
                           << ":" << liveUsage
-                          << ":" << pool->MemoryDemand;
+                          << ":" << pool->AllMemoryDemand;
                 }
             }
         } else if (cmd == "qstate") {
@@ -318,7 +318,7 @@ public:
                 const ui64 parentShare = entry.Pool->MemoryFairShare;
                 const ui64 queryShare = queryIt != Queries.end() ? ui64(queryIt->second->MemoryFairShare) : parentShare;
                 const ui64 liveDemand = queryIt != Queries.end()
-                    ? ui64(queryIt->second->MemoryDemand)
+                    ? ui64(queryIt->second->AllMemoryDemand)
                     : entry.Demand;
                 reply << " " << qid
                       << ":" << poolId

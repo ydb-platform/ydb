@@ -433,6 +433,16 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<GroupId, HiveId, BlobDepotId>;
     };
 
+    struct BoxStoragePoolPDiskFilterV2 : Table<136> {
+        using BoxId = BoxStoragePoolPDiskFilter::BoxId;
+        using StoragePoolId = BoxStoragePoolPDiskFilter::StoragePoolId;
+        // Keep the exact protobuf bytes: parsing and serializing can change a key, including unknown fields.
+        struct Filter : Column<3, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<BoxId, StoragePoolId, Filter>;
+        using TColumns = TableColumns<BoxId, StoragePoolId, Filter>;
+    };
+
     using TTables = SchemaTables<
         Node,
         PDisk,
@@ -456,7 +466,8 @@ struct Schema : NIceDb::Schema {
         MigrationEntry,
         ScrubState,
         DriveSerial,
-        BlobDepotDeleteQueue
+        BlobDepotDeleteQueue,
+        BoxStoragePoolPDiskFilterV2
     >;
 
     using TSettings = SchemaSettings<

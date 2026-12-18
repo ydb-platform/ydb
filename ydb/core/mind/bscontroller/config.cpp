@@ -3,7 +3,12 @@
 #include "diff.h"
 #include "table_merger.h"
 
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
+
+#include <algorithm>
+#include <map>
+#include <vector>
 
 namespace NKikimr::NBsController {
 
@@ -474,6 +479,11 @@ namespace NKikimr::NBsController {
             }
             if (state.StoragePools.Changed()) {
                 MakeTableMerger<Schema::BoxStoragePool>(&StoragePools, &state.StoragePools.Get(), this)(txc);
+                for (const auto& [previous, current] : Diff(&StoragePools, &state.StoragePools.Get())) {
+                    TStoragePoolInfo::UpdatePDiskFilters(txc.DB,
+                        previous ? &previous->second.PDiskFilters : nullptr,
+                        current ? &current->second.PDiskFilters : nullptr);
+                }
             }
             if (state.Nodes.Changed()) {
                 MakeTableMerger<Schema::Node>(&Nodes, &state.Nodes.Get(), this)(txc);
@@ -1012,7 +1022,201 @@ namespace NKikimr::NBsController {
             }
         }
 
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilters
+        TBlobStorageController::TStoragePoolInfo::GetMatchingFilters() const {
+            TPDiskFilters result;
+            for (const auto& filter : PDiskFilters) {
+                if (!filter.IsUnsupported) {
+                    result.insert(TPDiskFilter{.Type = filter.Type, .SharedWithOs = filter.SharedWithOs,
+                        .ReadCentric = filter.ReadCentric, .Kind = filter.Kind});
+                }
+            }
+            return result;
+        }
+
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilters
+        TBlobStorageController::TStoragePoolInfo::ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
+                const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
+                const TPDiskFilters* previous) {
+            // The conjunction is a set: a client such as Console may resend its entries in another order. Entries
+            // are compared by their exact bytes, since the wire order inside an opaque property can decide which
+            // oneof member a newer reader sees.
+            auto conjunctionKey = [](const NKikimrBlobStorage::TPDiskFilter& proto) {
+                NKikimrBlobStorage::TPDiskFilter sorted = proto;
+                auto& entries = *sorted.MutableProperty();
+                std::sort(entries.pointer_begin(), entries.pointer_end(), [](const auto* x, const auto* y) {
+                    return x->SerializeAsString() < y->SerializeAsString();
+                });
+                return sorted.SerializeAsString();
+            };
+            std::map<TString, std::vector<const TPDiskFilter*>> stored;
+            if (previous) {
+                for (const auto& filter : *previous) {
+                    NKikimrBlobStorage::TPDiskFilter proto;
+                    Serialize(&proto, filter);
+                    stored[conjunctionKey(proto)].push_back(&filter);
+                }
+            }
+            struct TRequestedFilter {
+                const NKikimrBlobStorage::TPDiskFilter* Proto = nullptr;
+                size_t Count = 0;
+            };
+            std::map<TString, TRequestedFilter> requested;
+            for (const auto& proto : filters) {
+                auto& request = requested[conjunctionKey(proto)];
+                request.Proto = &proto;
+                ++request.Count;
+            }
+            TPDiskFilters result;
+            for (const auto& [bytes, request] : requested) {
+                if (const auto it = stored.find(bytes); it != stored.end()) {
+                    const auto& encodings = it->second;
+                    if (std::any_of(encodings.begin(), encodings.end(),
+                            [](const auto* filter) { return filter->IsUnsupported; })) {
+                        // A wire round trip can reorder unknown oneof alternatives, so distinct opaque keys with the
+                        // same wire response may still differ in meaning. Reuse the original keys and never guess
+                        // which one was removed.
+                        if (request.Count < encodings.size()) {
+                            throw TExError() << "Ambiguous PDisk filter edit; preserve or remove all identical branches";
+                        }
+                        for (const auto* filter : encodings) {
+                            result.insert(*filter);
+                        }
+                    } else {
+                        // Identical supported encodings mean the same thing, so a single row is kept. The set order
+                        // puts the legacy row first, and that one stays readable by pre-V2 builds.
+                        result.insert(*encodings.front());
+                    }
+                } else {
+                    auto filter = TPDiskFilter::Parse(boxId, storagePoolId, *request.Proto);
+                    if (filter.IsUnsupported) {
+                        throw TExError() << "Cannot add an unsupported PDisk filter";
+                    }
+                    result.insert(std::move(filter));
+                }
+            }
+            return result;
+        }
+
+        bool TBlobStorageController::TStoragePoolInfo::LoadPDiskFilters(NIceDb::TNiceDb& db,
+                const TBoxStoragePoolId& id) {
+            PDiskFilters.clear();
+            auto load = [&]<typename T>() {
+                auto rows = db.Table<T>().Range(std::get<0>(id), std::get<1>(id)).Select();
+                if (!rows.IsReady()) {
+                    return false;
+                }
+                while (rows.IsValid()) {
+                    if constexpr (std::is_same_v<T, Schema::BoxStoragePoolPDiskFilter>) {
+                        PDiskFilters.insert(TPDiskFilter::CreateFromRowset(rows));
+                    } else {
+                        const auto key = rows.template GetValue<typename T::Filter>();
+                        const auto [boxId, poolId] = id;
+                        std::optional<TPDiskFilter> filter;
+                        NKikimrBlobStorage::TPDiskFilter proto;
+                        if (proto.ParseFromString(key)) {
+                            try {
+                                filter = TPDiskFilter::Parse(boxId, poolId, proto, &key);
+                            } catch (const TExError&) {
+                                // A future writer may use validation rules this binary does not understand.
+                            }
+                        }
+                        // Whatever this binary cannot decode or validate stays an inactive row: it matches no disk,
+                        // survives pool edits that resend it and is erased by its key once a definition omits it.
+                        PDiskFilters.insert(filter ? std::move(*filter) : TPDiskFilter{.BoxId = boxId,
+                            .StoragePoolId = poolId, .SerializedFilter = key, .IsUnsupported = true});
+                    }
+                    if (!rows.Next()) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            return load.template operator()<Schema::BoxStoragePoolPDiskFilter>()
+                && load.template operator()<Schema::BoxStoragePoolPDiskFilterV2>();
+        }
+
+        void TBlobStorageController::TStoragePoolInfo::UpdatePDiskFilters(NTable::TDatabase& db,
+                const TPDiskFilters* previous, const TPDiskFilters* current) {
+            for (const auto& [prev, cur] : Diff(previous, current)) {
+                if (prev && cur) {
+                    continue;
+                }
+                const auto op = cur ? NTable::ERowOp::Upsert : NTable::ERowOp::Erase;
+                const auto& filter = cur ? *cur : *prev;
+                auto update = [&]<typename T>(const auto& key) {
+                    auto keyTuple = NTableAdapter::PrepareKeyTuple<T>(&key);
+                    TStackVec<TRawTypeValue, std::tuple_size_v<decltype(keyTuple)>> rawKey;
+                    NTableAdapter::MapKey<T>(&keyTuple, rawKey);
+                    db.Update(T::TableId, op, rawKey, {});
+                };
+                if (filter.SerializedFilter) {
+                    update.template operator()<Schema::BoxStoragePoolPDiskFilterV2>(
+                        std::make_tuple(filter.BoxId, filter.StoragePoolId, *filter.SerializedFilter));
+                } else {
+                    update.template operator()<Schema::BoxStoragePoolPDiskFilter>(filter.GetLegacyKey());
+                }
+            }
+        }
+
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilter
+        TBlobStorageController::TStoragePoolInfo::TPDiskFilter::Parse(ui64 boxId, ui64 storagePoolId,
+                const NKikimrBlobStorage::TPDiskFilter& proto, const TString* serialized) {
+            TPDiskFilter filter;
+            filter.BoxId = boxId;
+            filter.StoragePoolId = storagePoolId;
+            for (const auto &property : proto.GetProperty()) {
+                if (HasUnknownPDiskFilterFields(property)) {
+                    // Preserve the whole constraint if any part of it is not understood.
+                    filter.IsUnsupported = true;
+                    continue;
+                }
+                switch (property.GetPropertyCase()) {
+#define PROPERTY(NAME) \
+                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::k ## NAME: { \
+                        if (filter.NAME) { \
+                            throw TExError() << #NAME << " already set"; \
+                        } else { \
+                            filter.NAME = property.Get ## NAME(); \
+                            continue; \
+                        } \
+                    }
+
+                    PROPERTY(Type)
+                    PROPERTY(SharedWithOs)
+                    PROPERTY(ReadCentric)
+                    PROPERTY(Kind)
+#undef PROPERTY
+
+                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
+                        throw TExError() << "TPDiskFilter.TRequiredProperty.Property not set";
+                }
+
+                throw TExError() << "TPDiskFilter.TRequiredProperty.Property has invalid case";
+            }
+
+            if (!filter.Type && !filter.IsUnsupported) {
+                throw TExError() << "TPDiskFilter did not specify Type property";
+            }
+            if (serialized) {
+                // Loaded V2 rows must retain their original keys, even for a plain filter.
+                filter.SerializedFilter = *serialized;
+            } else if (filter.IsUnsupported || !proto.GetReflection()->GetUnknownFields(proto).empty()) {
+                // Keep opaque branches distinct from known alternatives with the same parsed properties.
+                filter.SerializedFilter = proto.SerializeAsString();
+            }
+            return filter;
+        }
+
         void TBlobStorageController::Serialize(NKikimrBlobStorage::TPDiskFilter *pb, const TStoragePoolInfo::TPDiskFilter &filter) {
+            if (filter.SerializedFilter) {
+                if (!pb->ParseFromString(*filter.SerializedFilter)) {
+                    // Bytes this binary cannot decode were kept as an inactive row. They round-trip as an empty filter,
+                    // which ParsePDiskFilters maps back to the same row, and are erased by its key when omitted.
+                    pb->Clear();
+                }
+                return;
+            }
 #define SERIALIZE_VARIABLE(NAME) (filter.NAME && (pb->AddProperty()->Set##NAME(*filter.NAME), true))
             SERIALIZE_VARIABLE(Type);
             SERIALIZE_VARIABLE(SharedWithOs);

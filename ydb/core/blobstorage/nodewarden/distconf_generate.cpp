@@ -1,5 +1,6 @@
 #include "distconf.h"
 
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
@@ -153,6 +154,10 @@ namespace NKikimr::NStorage {
             for (const auto& pdiskFilter : pdiskFilters) {
                 bool m = true;
                 for (const auto& p : pdiskFilter.GetProperty()) {
+                    if (HasUnknownPDiskFilterFields(p)) {
+                        m = false;
+                        break;
+                    }
                     bool pMatch = false;
                     switch (p.GetPropertyCase()) {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
@@ -364,7 +369,7 @@ namespace NKikimr::NStorage {
                 if (const auto it = pdisks.find(pdiskId); it != pdisks.end()) {
                     it->second.UsedSlots += incr;
                 } else {
-                    Y_ABORT("missing PDiskId from group");
+                    throw TExConfigError() << "PDiskId# " << pdiskId << " is missing or excluded by the static group filter";
                 }
             }
 

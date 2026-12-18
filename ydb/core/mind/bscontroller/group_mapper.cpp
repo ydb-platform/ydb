@@ -953,8 +953,13 @@ namespace NKikimr::NBsController {
 
         void AdjustSpaceAvailable(TPDiskId pdiskId, i64 increment) {
             const auto it = PDisks.find(pdiskId);
-            Y_ABORT_UNLESS(it != PDisks.end());
-            it->second.SpaceAvailable += increment;
+            if (it == PDisks.end()) {
+                throw TExFitGroupError() << "missing PDiskId# " << pdiskId << " during space accounting";
+            }
+            // Disks outside the pool have no allocatable space to adjust.
+            if (it->second.Usable) {
+                it->second.SpaceAvailable += increment;
+            }
         }
 
         TGroupMapperError BuildGroupMappingError(const TDiskManager& diskManager) const {
@@ -1173,6 +1178,14 @@ namespace NKikimr::NBsController {
             if (!Geom.ResizeGroup(groupDefinition)) {
                 error.ErrorMessage = "incorrect existing group";
                 return false;
+            }
+
+            // Source disks no longer appear in the proposed layout.
+            for (const auto& [_, pdiskId] : replacedDisks) {
+                if (!PDisks.contains(pdiskId)) {
+                    error.ErrorMessage = TStringBuilder() << "missing replaced PDiskId# " << pdiskId;
+                    return false;
+                }
             }
 
             // fill in the allocation context

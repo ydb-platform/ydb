@@ -22,6 +22,8 @@ SRCS(
     html.cpp
     html.h
     pdisk_config_validation.h
+    pdisk_filter.cpp
+    pdisk_filter.h
     ptr.h
     vdisk_lsn.h
     vdisk_sync_common.h

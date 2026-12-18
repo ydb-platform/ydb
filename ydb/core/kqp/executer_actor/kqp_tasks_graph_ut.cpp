@@ -199,6 +199,9 @@ struct TBuildConfig {
     // production the RM board delivers the snapshot in arbitrary order, so reversing it here is a legitimate
     // scenario - and the only way to make that difference observable.
     bool ReverseSnapshotNodeOrder = false;
+
+    // Simulate an executer distinct from the node that owns a pruned shard.
+    TPlacementParams Placement = {};
 };
 
 namespace {
@@ -300,6 +303,9 @@ public:
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
+        if (Config.Placement.ExecuterNodeId) {
+            Graph->GetMeta().ExecuterId = NActors::TActorId(Config.Placement.ExecuterNodeId, 0, 1, 0);
+        }
         Graph->GetMeta().UserRequestContext = MakeIntrusive<TUserRequestContext>(
             "test-build-tasks", "/Root", "test-session");
 
@@ -395,7 +401,7 @@ public:
             std::reverse(snapshot.begin(), snapshot.end());
         }
 
-        Graph->BuildAllTasks({}, snapshot, nullptr);
+        Graph->BuildAllTasks({}, snapshot, nullptr, Config.Placement);
 
         // Mirror the executer's placement phase. On revisions where BuildAllTasks() does not assign nodes itself,
         // TKqpPlanner stamps Meta.ExpectedNodeId here; on revisions where BuildAllTasks() already placed every task
@@ -675,7 +681,7 @@ private:
 // Usage:
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<8>) { ... }
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<>)  { ... }
-template<ui32 N = 0>
+template<ui32 N = 0, bool BroadPrograms = false>
 class TKqpTasksGraphBuildFixture : public NUnitTest::TBaseFixture {
 public:
     void SetUp(NUnitTest::TTestContext& /* unused */) override {
@@ -684,6 +690,9 @@ public:
             .SetUseRealThreads(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        if constexpr (BroadPrograms) {
+            settings.AppConfig.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(true);
+        }
 
         if constexpr (N > 0) {
             using TExecutor = NKikimrConfig::TActorSystemConfig::TExecutor;
@@ -917,6 +926,61 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 // ============================================================================
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
+
+    // SPI-243286: the only pruned shard is assigned to node 1. Node 2 owns no
+    // shards and runs the executer. Check the source itself, not just the result stage.
+    template<bool BroadPrograms>
+    void CheckPointLookupPlacement(TKqpTasksGraphBuildFixture<4, BroadPrograms>& fixture) {
+        fixture.Execute(R"(
+            CREATE TABLE `/Root/Lookup` (Key Uint64 NOT NULL, Value String, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 4);
+        )");
+        TBuildConfig config;
+        config.ExtraNodeCount = 1;
+        config.CollectReadRangesSources = true;
+        config.Placement.ExecuterNodeId = 2;
+        config.Placement.LocalMemory = config.MemoryBytesPerNode;
+        config.Placement.LocalExecutionUnits = 8;
+
+        auto check = [&](TStringBuf projection) {
+            const TString sql = TStringBuilder() << "SELECT " << projection << " FROM `/Root/Lookup` WHERE Key = 42ul;";
+            const auto dist = fixture.BuildTasks(sql, config);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.ReadRangesSources.size(), 1, sql);
+            const auto& [stage, sources] = *dist.ReadRangesSources.begin();
+            UNIT_ASSERT_VALUES_EQUAL_C(sources.size(), 1, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.Total(), 1, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.TasksPerStageNode.at(stage).at(2), 1, sql);
+        };
+        check("Key");
+        check("Key AS exist");
+        check("1 AS exist");
+    }
+
+    Y_UNIT_TEST_F(PointLookupPlacement, TKqpTasksGraphBuildFixture<4>) {
+        CheckPointLookupPlacement(*this);
+    }
+
+    using TBroadProgramsFixture = TKqpTasksGraphBuildFixture<4, true>;
+    Y_UNIT_TEST_F(PointLookupPlacementBroadPrograms, TBroadProgramsFixture) {
+        CheckPointLookupPlacement(*this);
+    }
+
+    Y_UNIT_TEST_F(ProjectionPreservesDistributedRead, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Lookup` (Key Uint64 NOT NULL, Value String, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 4);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        config.ExtraNodeCount = 1;
+        config.Placement.ExecuterNodeId = 5;
+        config.CollectReadRangesSources = true;
+        const auto dist = BuildTasks("SELECT 1 AS exist FROM `/Root/Lookup`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& [stage, sources] = *dist.ReadRangesSources.begin();
+        UNIT_ASSERT_VALUES_EQUAL(sources.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStageNode.at(stage).size(), 4);
+    }
 
     Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(

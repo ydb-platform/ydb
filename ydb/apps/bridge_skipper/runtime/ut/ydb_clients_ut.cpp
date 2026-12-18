@@ -79,6 +79,8 @@ struct TWireCapture {
     std::chrono::system_clock::time_point Deadline;
     bool DatabaseHeader = false;
     TString AuthTicket;
+    TString FetchConfigAuthTicket;
+    TString ListEndpointsAuthTicket;
     size_t Updates = 0;
 };
 
@@ -98,6 +100,7 @@ public:
     std::atomic<bool> HangDiscovery{false};
     bool DedicatedStorage = false;
     bool IncludeHotStandby = false;
+    ui64 StateGeneration = 42;
     std::optional<ui16> IpEndpointPort;
 
     grpc::Status FetchConfig(grpc::ServerContext* context, const Ydb::Config::FetchConfigRequest* request,
@@ -105,7 +108,7 @@ public:
     {
         std::lock_guard lock(Mutex);
         Capture.Config = *request;
-        CaptureContext(*context);
+        CaptureContext(*context, Capture.FetchConfigAuthTicket);
         Ydb::Config::FetchConfigResult result;
         auto* entry = result.add_config();
         entry->mutable_identity()->mutable_main();
@@ -130,7 +133,7 @@ public:
         {
             std::lock_guard lock(Mutex);
             Capture.Discovery = *request;
-            CaptureContext(*context);
+            CaptureContext(*context, Capture.ListEndpointsAuthTicket);
         }
         while (HangDiscovery && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -207,7 +210,7 @@ public:
             status = std::exchange(NextStatus, Ydb::StatusIds::SUCCESS);
         }
         Ydb::Bridge::GetClusterStateResult result;
-        result.set_generation(42);
+        result.set_generation(StateGeneration);
         auto* a = result.add_pile_states();
         a->set_pile_name("a");
         a->set_state(Ydb::Bridge::PileState::PRIMARY);
@@ -221,7 +224,7 @@ public:
         }
         if (request->include_pile_connectivity()) {
             auto* report = result.mutable_pile_connectivity();
-            report->set_generation(42);
+            report->set_generation(StateGeneration);
             report->set_reporter_node_id(99);
             report->add_piles()->set_pile_name("a");
         }
@@ -300,11 +303,17 @@ private:
     }
 
     void CaptureContext(const grpc::ServerContext& context) {
+        CaptureContext(context, Capture.AuthTicket);
+    }
+
+    void CaptureContext(const grpc::ServerContext& context, TString& authTicket) {
         Capture.Deadline = context.deadline();
         const auto& metadata = context.client_metadata();
         Capture.DatabaseHeader = metadata.find("x-ydb-database") != metadata.end();
         if (const auto it = metadata.find("x-ydb-auth-ticket"); it != metadata.end()) {
-            Capture.AuthTicket = TString(it->second.data(), it->second.size());
+            authTicket = TString(it->second.data(), it->second.size());
+        } else {
+            authTicket.clear();
         }
     }
 
@@ -418,16 +427,21 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT(!capture.Config.all().has_add_blob_storage_and_domains_config());
         UNIT_ASSERT_VALUES_EQUAL(capture.Config.operation_params().operation_timeout().seconds(), 1);
         UNIT_ASSERT_VALUES_EQUAL(capture.Discovery.database(), "/CustomRoot");
-        UNIT_ASSERT_VALUES_EQUAL(capture.AuthTicket, "discovery-token");
+        UNIT_ASSERT_VALUES_EQUAL_C(capture.FetchConfigAuthTicket, "discovery-token", "FetchConfig auth ticket");
+        UNIT_ASSERT_VALUES_EQUAL_C(capture.ListEndpointsAuthTicket, "discovery-token", "ListEndpoints auth ticket");
         // A newly registered pinned client can be used and is rejected after removal.
         TWireService second;
+        constexpr ui64 learnedGeneration = 43;
+        second.StateGeneration = learnedGeneration;
         TString learned;
         auto other = StartWireServer(second, learned);
         clients->AddEndpoint(ParseEndpoint(learned), "b");
         const auto state = Await<TStateResult>([&](auto completed) {
             clients->GetState({learned, "b", 8}, EYdbMethod::PlainState, std::move(completed));
         });
-        UNIT_ASSERT(state.Rpc.Success);
+        UNIT_ASSERT_C(state.Rpc.Success, state.Error);
+        UNIT_ASSERT_C(state.View, state.Error);
+        UNIT_ASSERT_VALUES_EQUAL(state.View->Generation, learnedGeneration);
         clients->RemoveEndpoint(learned);
         const auto removed = Await<TStateResult>([&](auto completed) {
             clients->GetState({learned, "b", 9}, EYdbMethod::PlainState, std::move(completed));

@@ -76,8 +76,10 @@ TActorId TPartitionWriterCacheActorFixture::CreatePartitionWriterCacheActor(cons
                                                               options);
     TActorId actorId = Ctx->Runtime->Register(actor.release());
 
-    auto event = Ctx->Runtime->GrabEdgeEvent<NPQ::TEvPartitionWriter::TEvInitResult>();
-    UNIT_ASSERT(event != nullptr);
+    if (params.WaitForInitResult) {
+        auto event = Ctx->Runtime->GrabEdgeEvent<NPQ::TEvPartitionWriter::TEvInitResult>();
+        UNIT_ASSERT(event != nullptr);
+    }
 
     return actorId;
 }

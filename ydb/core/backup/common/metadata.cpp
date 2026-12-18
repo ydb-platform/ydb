@@ -5,14 +5,11 @@
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/json_reader.h>
 
-<<<<<<< HEAD
-=======
 #include <util/generic/yexception.h>
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 namespace NKikimr::NBackup {
 
 void TMetadata::AddFullBackup(TFullBackupMetadata::TPtr fb) {

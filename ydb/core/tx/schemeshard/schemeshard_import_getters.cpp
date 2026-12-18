@@ -1186,31 +1186,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             for (const auto& [path, prefix] : prefixes) {
                 mappedIndexes.insert(TStringBuf(path).Before('/'));
             }
-<<<<<<< HEAD
-
-            DownloadMaterializedIndexes();
-        } else {
-            if (!Key) { // not encrypted
-                if (item.Table) {
-                    IndexImplTablePrefixes.reserve(item.Table->indexes_size());
-
-                    for (const auto& index : item.Table->indexes()) {
-                        if (index.has_global_async_index()) {
-                            continue;
-                        }
-                        const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
-                        if (!indexType) {
-                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": unsupported index"
-                                << ": name# " << index.name()
-                                << ": type# " << static_cast<int>(index.type_case()));
-                        }
-
-                        const TVector<TString> indexColumns(index.index_columns().begin(), index.index_columns().end());
-
-                        for (const auto& implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
-                            const TString implTablePrefix = TStringBuilder() << index.name() << "/" << implTable;
-                            IndexImplTablePrefixes.push_back({implTablePrefix, implTablePrefix});
-=======
             for (auto& index : NBackup::MakeIndexesMetadata(backupIndexes, 0, false)) {
                 const auto it = prefixes.find(index.ImplTablePrefix);
                 if (it != prefixes.end()) {
@@ -1221,7 +1196,6 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                     if (mappedIndexes.contains(name) || indexIVs.contains(index.ImplTablePrefix)) {
                         if (strict) {
                             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Missing index export prefix in schema mapping: " << index.ImplTablePrefix);
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
                         }
                         IndexesToRebuild.emplace(name);
                     }

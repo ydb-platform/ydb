@@ -21,12 +21,9 @@
 #include <ydb/core/backup/common/fields_wrappers.h>
 
 #include <util/generic/algorithm.h>
-<<<<<<< HEAD
-=======
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
 #include <util/string/builder.h>
@@ -615,26 +612,7 @@ private:
         }
     }
 
-<<<<<<< HEAD
-    bool FillExportMetadata(TExportInfo& exportInfo, TString& issues) {
-=======
-    bool RequiresSavedBackupTxId(TExportInfo& exportInfo, ui32 itemIdx) {
-        if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
-            return true;
-        }
-        return DispatchByExportKind([&]<typename TSettings>() {
-            if constexpr (requires(const TSettings& settings) { settings.has_encryption_settings(); }) {
-                TSettings settings;
-                return !settings.ParseFromString(exportInfo.Settings)
-                    || !settings.compression().empty()
-                    || settings.has_encryption_settings();
-            }
-            return false;
-        }, exportInfo);
-    }
-
     bool FillExportMetadata(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
         return DispatchByExportKind([&]<typename TSettings>() {
             return FillExportMetadata<TSettings>(exportInfo, metadataBudget, issues);
         }, exportInfo);
@@ -924,17 +902,12 @@ private:
         }
     }
 
-<<<<<<< HEAD
-    void UploadCompletion(TExportInfo& exportInfo, ui32 itemIdx, const TActorContext& ctx) {
-=======
     void UploadCompletion(
         TExportInfo& exportInfo,
         ui32 itemIdx,
         NIceDb::TNiceDb& db,
-        const TActorContext& ctx,
-        TStringBuf tableDigest = {})
+        const TActorContext& ctx)
     {
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
         const bool operationMarker = itemIdx == Max<ui32>();
         auto& uploader = operationMarker
             ? exportInfo.ExportMetadataUploader
@@ -944,16 +917,7 @@ private:
             return;
         }
 
-<<<<<<< HEAD
-        Ydb::Export::ExportToS3Settings settings;
-        Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
-        const TString prefix = operationMarker
-            ? GetExportCompletionPrefix(settings)
-            : ExportItemDestinationPrefix(Self, exportInfo, itemIdx);
-
-        uploader = ctx.Register(CreateExportCompletionUploader(Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix));
-=======
-        const auto actor = CreateCompletionUploader(exportInfo, itemIdx, tableDigest);
+        const auto actor = CreateCompletionUploader(exportInfo, itemIdx);
         if (!actor) {
             auto& item = exportInfo.Items.at(itemIdx);
             Self->TxIdToExport.erase(item.WaitTxId);
@@ -966,7 +930,6 @@ private:
         }
 
         uploader = ctx.Register(actor.GetResult());
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
         Self->RunningExportSchemeUploaders.emplace(uploader);
         // Bootstrap waits for this event: no S3 request is issued before commit.
         Send(uploader, new TEvents::TEvWakeup());
@@ -992,68 +955,18 @@ private:
         }
     }
 
-<<<<<<< HEAD
-=======
-    struct TCompletionChecksum {
-        TString Json;
-        TMaybe<NBackup::TEncryptionIV> IV;
-    };
-
-    TCompletionChecksum BuildCompletionChecksum(
-        const TExportInfo& exportInfo,
-        ui32 itemIdx,
-        TStringBuf tableDigest)
-    {
-        if (tableDigest.empty()) {
-            return {};
-        }
-
-        const auto digest = NYql::NDigest::TState::Deserialize(tableDigest);
-        TCompletionChecksum checksum;
-        checksum.Json = NBackup::SerializeTableChecksumFile(ToTableChecksum(digest));
-        if (checksum.Json && itemIdx < ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
-            const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
-            if (mapping.HasIV()) {
-                checksum.IV = NBackup::TEncryptionIV::FromBinaryString(mapping.GetIV());
-            }
-        }
-        return checksum;
-    }
-
-    TConclusion<NActors::IActor*> CreateCompletionUploader(
-        const TExportInfo& exportInfo,
-        ui32 itemIdx,
-        TStringBuf tableDigest)
-    {
-        const auto [checksumJson, iv] = BuildCompletionChecksum(exportInfo, itemIdx, tableDigest);
-        if (exportInfo.Kind == TExportInfo::EKind::FS) {
-            Ydb::Export::ExportToFsSettings settings;
-            Y_ABORT_UNLESS(
-                settings.ParseFromString(exportInfo.Settings)
-                && itemIdx < ui32(settings.items_size()));
-            const TString prefix = CanonizePath(
-                TStringBuilder()
-                    << settings.base_path() << '/'
-                    << NBackup::NFieldsWrappers::GetItemDestination(settings.items(itemIdx)));
-            return CreateExportCompletionUploader(
-                Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix, checksumJson,
-                exportInfo.EnableChecksums, iv);
-        }
-
+    TConclusion<NActors::IActor*> CreateCompletionUploader(const TExportInfo& exportInfo, ui32 itemIdx) {
         Ydb::Export::ExportToS3Settings settings;
         Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
         const auto prefix = itemIdx == Max<ui32>()
-            ? TConclusion<TString>(NBackup::GetExportCompletionPrefix(settings))
+            ? TConclusion<TString>(GetExportCompletionPrefix(settings))
             : ExportItemDestinationPrefix(Self, exportInfo, itemIdx);
         if (!prefix) {
             return prefix.GetError();
         }
-        return CreateExportCompletionUploader(
-            Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix.GetResult(), checksumJson,
-            exportInfo.EnableChecksums, iv);
+        return CreateExportCompletionUploader(Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix.GetResult());
     }
 
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
     void OnCompletionUploadResult(TTransactionContext& txc, const TActorContext& ctx) {
         const auto& result = *CompletionUploadResult->Get();
         auto exportInfo = Self->Exports.Value(result.ExportId, nullptr);
@@ -1985,11 +1898,7 @@ private:
             if (needsCompletionMarker) {
                 // Keep the durable backup tx id until the marker is acknowledged.
                 // Recovery can recheck BackupHistory and safely repeat the PUT.
-<<<<<<< HEAD
-                UploadCompletion(*exportInfo, itemIdx, ctx);
-=======
-                UploadCompletion(*exportInfo, itemIdx, db, ctx, tableDigest);
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
+                UploadCompletion(*exportInfo, itemIdx, db, ctx);
                 return;
             }
 

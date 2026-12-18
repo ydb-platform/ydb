@@ -107,19 +107,16 @@ Y_UNIT_TEST_SUITE(IndexMetadataTest) {
             return index;
         };
 
-        // Only materialized indexes consume export prefixes. HNSW may be present in a schema-only backup.
+        // Only materialized indexes consume export prefixes.
         addIndex("async", "value").mutable_global_async_index();
-        addIndex("hnsw", "embedding").mutable_global_hnsw_index();
         addIndex("global", "value").mutable_global_index();
         addIndex("bloom", "key").mutable_local_bloom_filter_index();
         addIndex("vector", "embedding").mutable_global_vector_kmeans_tree_index();
 
         const auto indexes = GetBackupIndexes(scheme);
-        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(indexes[0].Name, "async");
         UNIT_ASSERT(indexes[0].ImplTables.empty());
-        UNIT_ASSERT_VALUES_EQUAL(indexes[1].Name, "hnsw");
-        UNIT_ASSERT(indexes[1].ImplTables.empty());
         const auto encrypted = NBackup::MakeIndexesMetadata(indexes, 3, true);
         UNIT_ASSERT_VALUES_EQUAL(encrypted.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(encrypted[0].ImplTablePrefix, "global/indexImplTable");

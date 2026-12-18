@@ -2057,23 +2057,13 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
             fillSingleTableSettings(index->mutable_global_unique_index());
             break;
-<<<<<<< HEAD
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree: {
-=======
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
-        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
-            auto* vectorIndex = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw
-                ? index->mutable_global_hnsw_index()
-                : index->mutable_global_vector_kmeans_tree_index();
-            *vectorIndex->mutable_vector_settings() = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw
-                ? tableIndex.GetHnswIndexDescription().GetSettings()
-                : tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+            *index->mutable_global_vector_kmeans_tree_index()->mutable_vector_settings() = tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
 
             // The entries are positional. A missing table can shift every following entry.
             if (!HasCompleteIndexImplTableDescriptions(tableIndex)) {
                 break;
             }
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
             FillGlobalIndexSettings(
                 *index->mutable_global_vector_kmeans_tree_index()->mutable_level_table_settings(),
                 tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::LevelTablePosition)
@@ -2088,12 +2078,6 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
                     tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition)
                 );
             }
-<<<<<<< HEAD
-
-            *index->mutable_global_vector_kmeans_tree_index()->mutable_vector_settings() = tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
-
-=======
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
             break;
         }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:

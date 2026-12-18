@@ -10,29 +10,6 @@
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
-<<<<<<< HEAD
-=======
-namespace NKikimrKqp {
-    class TKqpAlterTableRequest;
-}
-
-namespace NKikimrSchemeOp {
-    class TAlterColumnTable;
-    class TCdcStreamDescription;
-    class TColumnDescription;
-    class TColumnTableDescription;
-    class TIndexDescription;
-    class TIndexedTableCreationConfig;
-    class TModifyScheme;
-    class TMultiColumnStatisticsDescription;
-    class TPathDescription;
-    class TPartitionConfig;
-    class TSequenceDescription;
-    class TTableDescription;
-    class TTTLSettings;
-}
-
->>>>>>> 8f0590b67f0 (Support encryption for materialized indexes  (#58317))
 namespace NYql{
     struct TKikimrTableMetadata;
 }

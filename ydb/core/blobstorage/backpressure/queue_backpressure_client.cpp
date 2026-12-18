@@ -180,14 +180,14 @@ private:
     // WATCHDOG TIMER SECTOR
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    TInstant WatchdogBarrier = TInstant::Max();
+    TMonotonic WatchdogBarrier = TMonotonic::Max();
     bool WatchdogTimerScheduled = false;
 
     void ArmWatchdogTimer(const TActorContext& ctx) {
-        const TInstant now = ctx.Now();
+        const TMonotonic now = ctx.Monotonic();
         ResetWatchdogTimer(now, true);
         if (!std::exchange(WatchdogTimerScheduled, true)) {
-            TInstant wakeup = WatchdogBarrier;
+            TMonotonic wakeup = WatchdogBarrier;
             if (!AssimilateRequests.empty()) {
                 wakeup = Min(wakeup, AssimilateRequests.begin()->second.Deadline);
             }
@@ -195,20 +195,20 @@ private:
         }
     }
 
-    void ResetWatchdogTimer(TInstant now, bool inverse = false) {
-        if ((WatchdogBarrier == TInstant::Max()) == inverse) {
+    void ResetWatchdogTimer(TMonotonic now, bool inverse = false) {
+        if ((WatchdogBarrier == TMonotonic::Max()) == inverse) {
             WatchdogBarrier = now + QueueWatchdogTimeout;
         }
     }
 
     void DisarmWatchdogTimer() {
-        WatchdogBarrier = TInstant::Max();
+        WatchdogBarrier = TMonotonic::Max();
     }
 
     void HandleWatchdog(const TActorContext& ctx) {
         Y_ABORT_UNLESS(WatchdogTimerScheduled);
         WatchdogTimerScheduled = false;
-        const TInstant now = ctx.Now();
+        const TMonotonic now = ctx.Monotonic();
         if (now >= WatchdogBarrier) {
             // The disk is not responsive, because we had no advance in progress since it was scheduled/reset.
             YDB_LOG_CRIT_CTX(ctx, "Watchdog timer hit",
@@ -222,7 +222,7 @@ private:
             ResetConnection(ctx, NKikimrProto::ERROR, "watchdog timer hit", TDuration::Seconds(1));
         } else {
             ExpireAssimilateRequests(now, ctx);
-            if (WatchdogBarrier != TInstant::Max()) {
+            if (WatchdogBarrier != TMonotonic::Max()) {
                 // re-schedule event as the barrier has moved during past period
                 ArmWatchdogTimer(ctx);
             }
@@ -426,7 +426,7 @@ private:
                     break;
 
                 case NKikimrProto::TRYLATER_SIZE: // watermark overflow
-                    ResetWatchdogTimer(ctx.Now());
+                    ResetWatchdogTimer(ctx.Monotonic());
                     [[fallthrough]];
                 case NKikimrProto::TRYLATER: { // unexpected MsgId/SequenceId on the remote end
                     const auto& window = F(qos, Window);
@@ -550,7 +550,7 @@ private:
         }
 
         // reset watchdog back to default interval -- we've got successful response
-        ResetWatchdogTimer(ctx.Now());
+        ResetWatchdogTimer(ctx.Monotonic());
 
         TActorId sender;
         ui64 cookie = 0;
@@ -602,7 +602,7 @@ private:
         } else if (record.HasWindow()) {
             const auto& window = record.GetWindow();
             HandleWindow(ctx, window);
-            ResetWatchdogTimer(ctx.Now());
+            ResetWatchdogTimer(ctx.Monotonic());
             Pump(ctx);
         }
     }
@@ -882,7 +882,7 @@ private:
         }
         StatusRequestCookie = 0;
 
-        ResetWatchdogTimer(ctx.Now());
+        ResetWatchdogTimer(ctx.Monotonic());
         Pump(ctx);
     }
 
@@ -906,7 +906,7 @@ private:
         TVDiskID Target;
         TActorId Sender;
         ui64 Cookie;
-        TInstant Deadline;
+        TMonotonic Deadline;
     };
 
     // ordered by id, which is also the order of deadlines
@@ -915,7 +915,7 @@ private:
 
     void Handle(TEvBlobStorage::TEvVAssimilate::TPtr& ev, const TActorContext& ctx) {
         TAssimilateRequest request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie,
-            ctx.Now() + QueueWatchdogTimeout};
+            ctx.Monotonic() + QueueWatchdogTimeout};
         if (IsReady()) {
             const ui64 id = NextAssimilateRequestCookie++;
             SendToVDisk(ctx, std::unique_ptr<IEventBase>(ev->Release().Release()), id, std::move(ev->TraceId));
@@ -940,7 +940,7 @@ private:
             request.Cookie);
     }
 
-    void ExpireAssimilateRequests(TInstant now, const TActorContext& ctx) {
+    void ExpireAssimilateRequests(TMonotonic now, const TActorContext& ctx) {
         // the VDisk answers each assimilation batch within its work quantum, so a request this old is stuck even when
         // other traffic of this queue keeps the watchdog barrier moving
         while (!AssimilateRequests.empty() && AssimilateRequests.begin()->second.Deadline <= now) {
@@ -959,7 +959,7 @@ private:
             ctx.Send(request.Sender, ev->Release().Release(), 0, request.Cookie, std::move(ev->TraceId));
             AssimilateRequests.erase(it);
         }
-        ResetWatchdogTimer(ctx.Now());
+        ResetWatchdogTimer(ctx.Monotonic());
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

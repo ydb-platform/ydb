@@ -97,6 +97,132 @@ Y_UNIT_TEST(Mirror3dcBatchGetKeepsPerBlobErrors) {
     }
 }
 
+TAutoPtr<TEvBlobStorage::TEvGetResult> GetReplicationParts(TGroupMock& group, const TLogoBlobID& id,
+        ui32 targetIdx, std::initializer_list<ui32> parts, bool delayFirstRead = false) {
+    const auto info = group.GetInfo();
+    const ui32 target = info->GetOrderNumber(group.GetVDiskInSubgroup(id, targetIdx).GetVDiskId());
+    TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[parts.size()]);
+    ui32 index = 0;
+    for (ui32 part : parts) {
+        queries[index++].Set(TLogoBlobID(id, part));
+    }
+    TEvBlobStorage::TEvGet request(queries, parts.size(), TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+    request.ReplicationTarget = target;
+    request.ForceGroupGeneration = info->GroupGeneration;
+    TGetImpl getImpl(info, group.MakeGroupQueues(), &request, nullptr, TAccelerationParams{});
+    TLogContext logCtx(NKikimrServices::BS_PROXY_GET, false);
+    logCtx.LogAcc.IsLogEnabled = false;
+    TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> gets;
+    auto result = getImpl.GenerateInitialRequests(logCtx, gets);
+    ui32 slowMask = 0;
+    TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> puts;
+    while (!result) {
+        if (gets.empty() && slowMask) {
+            getImpl.AccelerateGet(logCtx, slowMask, gets, puts);
+            UNIT_ASSERT(puts.empty());
+        }
+        UNIT_ASSERT(!gets.empty());
+        auto get = std::move(gets.front());
+        gets.pop_front();
+        const ui32 source = info->GetOrderNumber(VDiskIDFromVDiskID(get->Record.GetVDiskID()));
+        UNIT_ASSERT_UNEQUAL(source, target);
+        UNIT_ASSERT_VALUES_EQUAL(get->Record.GetHandleClass(), NKikimrBlobStorage::AsyncRead);
+        if (delayFirstRead && !slowMask) {
+            slowMask = 1u << source;
+            continue;
+        }
+        UNIT_ASSERT(!(slowMask & (1u << source)));
+        TEvBlobStorage::TEvVGetResult reply;
+        group.OnVGet(*get, reply);
+        getImpl.OnVGetResult(logCtx, reply, gets, puts, result);
+        UNIT_ASSERT(puts.empty());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->ResponseSz, parts.size());
+    index = 0;
+    for (ui32 part : parts) {
+        UNIT_ASSERT_VALUES_EQUAL(result->Responses[index].Id, TLogoBlobID(id, part));
+        ++index;
+    }
+    return result;
+}
+
+Y_UNIT_TEST(ReplicationRestoresRawParts) {
+    TActorSystemStub actorSystemStub;
+    for (const auto& [species, name] : TErasureType::ErasureNames) {
+        if (species == TErasureType::ErasureNone) {
+            continue;
+        }
+        const TBlobStorageGroupType type(species);
+        const bool threeDC = species == TErasureType::ErasureMirror3dc;
+        for (bool crc : {false, true}) {
+            TGroupMock group(0, species, threeDC ? 4 : type.BlobSubgroupSize(), threeDC ? 3 : 1, 1);
+            TBlobTestSet blobs;
+            blobs.GenerateSet(crc ? 2 : 0, 1, 701);
+            const auto& [id, data] = blobs.Get(0);
+            TDataPartSet expected;
+            group.PrepareDataParts(id, data, expected);
+            // Supply exactly enough other parts, including the first parity part for block codes.
+            for (ui32 i = 1; i <= type.DataParts(); ++i) {
+                group.PutPartAtSlot(id, i, i + 1, data);
+            }
+            const auto result = type.ErasureFamily() == TErasureType::ErasureMirror
+                ? GetReplicationParts(group, id, 0, {1})
+                : GetReplicationParts(group, id, type.TotalPartCount(), {type.TotalPartCount(), 1, 1});
+            for (ui32 i = 0; i < result->ResponseSz; ++i) {
+                const auto& response = result->Responses[i];
+                UNIT_ASSERT_VALUES_EQUAL_C(response.Status, NKikimrProto::OK, "erasure# " << name << " id# " << response.Id);
+                UNIT_ASSERT_VALUES_EQUAL(response.Buffer.ConvertToString(),
+                    expected.Parts[response.Id.PartId() - 1].OwnedString.ConvertToString());
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(ReplicationAcceleratesAroundSlowPeer) {
+    TActorSystemStub actorSystemStub;
+    TGroupMock group(0, TErasureType::Erasure4Plus2Block, 8, 1, 1);
+    TBlobTestSet blobs;
+    blobs.GenerateSet(0, 1);
+    const auto& [id, data] = blobs.Get(0);
+    group.Put(id, data);
+    const auto result = GetReplicationParts(group, id, 0, {1}, /*delayFirstRead=*/ true);
+    TDataPartSet expected;
+    group.PrepareDataParts(id, data, expected);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), expected.Parts[0].OwnedString.ConvertToString());
+}
+
+Y_UNIT_TEST(ReplicationWithoutPeers) {
+    TActorSystemStub actorSystemStub;
+    TGroupMock group(0, TErasureType::ErasureNone, 1, 1, 1);
+    const TLogoBlobID id(1, 1, 1, 0, 100, 0);
+    const auto result = GetReplicationParts(group, id, 0, {1});
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::ERROR);
+    UNIT_ASSERT(!result->Responses[0].Buffer);
+}
+
+Y_UNIT_TEST(ReplicationKeepsExactPartWhenRestorationIsImpossible) {
+    TActorSystemStub actorSystemStub;
+    TGroupMock group(0, TErasureType::Erasure4Plus2Block, 8, 1, 1);
+    TBlobTestSet blobs;
+    blobs.GenerateSet(2, 1);
+    const auto& [id, data] = blobs.Get(0);
+    group.PutPartAtSlot(id, 7, 1, data);
+    group.PutPartAtSlot(id, 1, 2, data);
+    group.CorruptPart(id, 1, 2);
+    for (ui32 i : {0, 2, 3}) {
+        group.GetVDiskInSubgroup(id, i).SetError(NKikimrProto::ERROR);
+    }
+    const auto result = GetReplicationParts(group, id, 6, {1, 2});
+    TDataPartSet expected;
+    group.PrepareDataParts(id, data, expected);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), expected.Parts[0].OwnedString.ConvertToString());
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[1].Status, NKikimrProto::ERROR);
+    UNIT_ASSERT(!result->Responses[1].Buffer);
+}
+
 void TestIntervalsAndCrcAllOk(TErasureType::EErasureSpecies erasureSpecies, bool isVerboseNoDataEnabled, bool checkCrc) {
     TActorSystemStub actorSystemStub;
 

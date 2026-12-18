@@ -131,10 +131,6 @@ void TNodeWarden::SendRegisterNode() {
     if (!Cfg->ConfigDirPath.empty() && YamlConfig) {
         ev->Record.SetMainConfigVersion(YamlConfig->GetMainConfigVersion());
         ev->Record.SetMainConfigHash(NYaml::GetConfigHash(YamlConfig->GetMainConfig()));
-        if (YamlConfig->HasStorageConfigVersion()) {
-            ev->Record.SetStorageConfigVersion(YamlConfig->GetStorageConfigVersion());
-            ev->Record.SetStorageConfigHash(NYaml::GetConfigHash(YamlConfig->GetStorageConfig()));
-        }
     }
 
     // report working syncers to the controller

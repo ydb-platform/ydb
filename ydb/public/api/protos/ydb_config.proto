@@ -16,11 +16,7 @@ import "google/protobuf/empty.proto";
 //     whole cluster, database, specific node(s), etc.
 message MainConfigIdentity {}
 
-// Storage config allows administrator separate management of
-//      storage/infrastructure part from main/application part
-//      it is useful on large clusters, where enumeration of all
-//      physical machines takes too much space and make it inconvenient
-//      to store and manage this configuration data together with other
+// Legacy identity for detecting unsupported split configurations in replies.
 message StorageConfigIdentity {}
 
 // Database config allows to manage specific parts of configuration
@@ -64,16 +60,9 @@ message ReplaceConfigRequest {
         // By default awaits config with matching metadata (kind MainConfig, right cluster and version + 1)
         string replace = 2;
 
-        // Replaces storage and/or main configs on cluster in dedicated storage config mode
-        // By default awaits either MainConfig or StorageConfig or both with matching metadata
+        // Dedicated storage actions are retained for wire compatibility and return BAD_REQUEST.
         ConfigBundle replace_with_dedicated_storage_section = 3;
-
-        // Replaces storage and main configs on cluster in single config mode **AND** enables dedicated storage config mode
-        // By default awaits MainConfig and StorageConfig with matching metadata
         ConfigBundle replace_enable_dedicated_storage_section = 4;
-
-        // Replaces main config on cluster in single config mode **AND** disables dedicated storage config mode
-        // By default awaits MainConfig with matching metadata
         string replace_disable_dedicated_storage_section = 5;
     }
 
@@ -120,31 +109,19 @@ message FetchConfigRequest {
     // In this mode server will return all configs to user
     // There are additional settings allowing to transform configs in server answer
     message FetchModeAll {
-        // Use this option to somehow transform main config
-        // Currently used to automatically derive detached StorageSection from MainConfig
-        //     or vice versa, and to add some internally-managed sections into config for
-        //     explicit user control
         oneof config_transform {
             // Optionally may be set to explicitly tell "do not transform anything"
             google.protobuf.Empty none = 1;
 
-            // Fetch will return MainConfig and StorageConfig derived from MainConfig
-            //    by detaching storage config
-            // (MainConfig) -> (MainConfig*, StorageConfig)
-            // MainConfig with asterisk means MainConfig with excluded storage-related sections
+            // Dedicated storage transforms return BAD_REQUEST.
             google.protobuf.Empty detach_storage_config_section = 2;
-
-            // Fetch will return MainConfig derived from MainConfig and StorageConfig
-            //    by attaching storage config to main config
-            // (MainConfig*, StorageConfig) -> (MainConfig)
-            // MainConfig with asterisk means MainConfig with excluded storage-related sections
             google.protobuf.Empty attach_storage_config_section = 3;
 
             // Fetch will return MainConfig with added blob_storage_config and domains_config sections in order to
             //    downgrade to configuration v1.
             google.protobuf.Empty add_blob_storage_and_domains_config = 4;
 
-            // Fetch will return MainConfig/StorageConfig with added blob_storage_config and explicit_* sections
+            // Fetch will return MainConfig with added blob_storage_config and explicit_* sections
             google.protobuf.Empty add_explicit_sections = 5;
         }
     }

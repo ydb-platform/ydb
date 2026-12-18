@@ -4,6 +4,7 @@ option java_package = "ru.yandex.yql.proto";
 message TYtTvmToolConfig {
     required uint32 Port = 1;
     required string SelfAlias = 2;
+    optional string Host = 3;
 }
 
 message TYtTvmAuthConfig {

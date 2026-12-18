@@ -756,7 +756,9 @@ namespace NKikimr::NStorage {
                 PrevDrivesToRead = std::move(drivesToRead);
             } else {
                 // apply locally committed storage configuration if any, or else apply startup YAML config
-                ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig));
+                if (!ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig))) {
+                    return PassAway();
+                }
                 for (const auto& [path, record] : MetadataByPath) {
                     ObservePendingCommit(record);
                 }

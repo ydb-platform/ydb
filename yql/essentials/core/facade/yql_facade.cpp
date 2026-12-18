@@ -1094,6 +1094,9 @@ bool TProgram::Compile(const TString& username, bool skipLibraries) {
     }
     TypeCtx_->IsReadOnly = true;
     if (!skipLibraries && Modules_.get()) {
+        if (auto* modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
+            modules->SetQueryLangVer(TypeCtx_->LangVer);
+        }
         auto libs = UserDataStorage_->GetLibraries();
         for (auto lib : libs) {
             if (!Modules_->AddFromFile(lib, *ExprCtx_, SyntaxVersion_, 0)) {

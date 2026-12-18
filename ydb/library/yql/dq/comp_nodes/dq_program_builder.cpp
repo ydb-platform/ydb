@@ -156,12 +156,16 @@ TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forc
 
 TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
     TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
-    if (!settings.EqualNullsKeys.empty() || settings.Mark) {
+    const bool hasAny = settings.Any != EAnyJoinSettings::None;
+    if (!settings.EqualNullsKeys.empty() || settings.Mark || hasAny) {
         settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
     }
-    if (settings.Mark) {
-        settingsNodes.push_back(NewDataLiteral<bool>(true));
+    if (settings.Mark || hasAny) {
+        settingsNodes.push_back(NewDataLiteral<bool>(settings.Mark));
         settingsNodes.push_back(AsTuple(settings.MarkKeys));
+    }
+    if (hasAny) {
+        settingsNodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
     }
     return NewTuple(settingsNodes);
 }

@@ -85,7 +85,7 @@ void TReaderBufferMetrics::TSeriesOwners::Release(std::string_view name, const N
 
 TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
     : TNode(owner)
-    , SeriesOwners(TSeriesOwners::Of(owner.Registry.get()))
+    , SeriesOwners(TSeriesOwners::Of(&Registry()))
     , SeriesGeneration(++SeriesOwners->LastGeneration)
 {
     Enlist();
@@ -94,10 +94,10 @@ TReaderBufferMetrics::TReaderBufferMetrics(TReaderMetrics& owner)
 TReaderBufferMetrics::~TReaderBufferMetrics() {
     // A series this reader never sent was never claimed by it.
     if (CountGauge_.Sent) {
-        SeriesOwners->Release(NObs::MetricName::kTopicReaderLocalBufferMessages, Owner.Labels, SeriesGeneration);
+        SeriesOwners->Release(NObs::MetricName::kTopicReaderLocalBufferMessages, BaseLabels(), SeriesGeneration);
     }
     if (CreditGauge_.Sent) {
-        SeriesOwners->Release(NObs::MetricName::kTopicReaderCreditBalanceBytes, Owner.Labels, SeriesGeneration);
+        SeriesOwners->Release(NObs::MetricName::kTopicReaderCreditBalanceBytes, BaseLabels(), SeriesGeneration);
     }
 }
 
@@ -294,7 +294,7 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
         }
         --budget;
         try {
-            gauge.Instrument = Owner.Registry->Gauge(std::string(name), Owner.Labels, std::string(description), std::string(unit));
+            gauge.Instrument = Registry().Gauge(std::string(name), BaseLabels(), std::string(description), std::string(unit));
         } catch (...) {
             MarkDirty(); // retried next cycle
             return false;
@@ -312,7 +312,7 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
     // it leaves it to this zero. Once that successor is destroyed this reader may write again; its session was closed,
     // which cleared its buffer and credit, so it writes a zero.
     std::lock_guard writing(SeriesOwners->WriteLock);
-    if (!SeriesOwners->Claim(name, Owner.Labels, SeriesGeneration)) {
+    if (!SeriesOwners->Claim(name, BaseLabels(), SeriesGeneration)) {
         return true;
     }
     --budget;
@@ -330,27 +330,13 @@ bool TReaderBufferMetrics::PublishGauge(TGauge& gauge, std::int64_t value, std::
 }
 
 bool TReaderBufferMetrics::ExportAgeGauge(size_t& budget, bool final) {
-    if (final || AgeGauge_ || !Owner.GaugeRegistry || Owner.GaugesRefused) {
-        return true;
-    }
-    if (!budget) {
-        return false;
-    }
-    --budget;
-    try {
-        AgeGauge_ = Owner.GaugeRegistry->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
-            [oldest = Oldest_]() -> std::optional<double> {
-                const auto receivedAt = oldest->load();
-                return receivedAt == TClock::time_point::max() ? 0.0
-                    : std::chrono::duration<double>(TClock::now() - receivedAt).count();
-            }, Owner.Labels, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
-            std::string(NObs::MetricUnit::kSeconds));
-    } catch (...) {
-        MarkDirty(); // retried next cycle
-        return false;
-    }
-    Owner.GaugesRefused = !AgeGauge_;
-    return true;
+    return final || ExportGauge(AgeGauge_, true, BaseLabels(), NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax,
+        NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax, NObs::MetricUnit::kSeconds, budget,
+        [oldest = Oldest_]() -> std::optional<double> {
+            const auto receivedAt = oldest->load();
+            return receivedAt == TClock::time_point::max() ? 0.0
+                : std::chrono::duration<double>(TClock::now() - receivedAt).count();
+        });
 }
 
 void TReaderBufferMetrics::Release() noexcept {

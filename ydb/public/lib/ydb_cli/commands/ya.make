@@ -16,7 +16,9 @@ SRCS(
     ydb_bridge.cpp
     ydb_bridge_list.cpp
     ydb_cluster.cpp
+    ydb_database.cpp
     ydb_database_attribute.cpp
+    ydb_database_config.cpp
     ydb_config.cpp
     ydb_debug.cpp
     ydb_diagnostics.cpp

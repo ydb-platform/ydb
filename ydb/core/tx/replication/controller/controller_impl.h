@@ -225,6 +225,7 @@ private:
     void ProcessStopQueue(const TActorContext& ctx);
     bool CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const;
     bool IsValidWorker(const TWorkerId& id) const;
+    static bool CanReadStream(const TSessionInfo& session, const TReplication::ITarget& target);
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;
     // A ROW index build ends its fill on a heartbeat that older writers cannot read.

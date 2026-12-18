@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/string/split.h>
 
@@ -298,6 +299,7 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamName(name);
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
+            target->SetStreamFormat(rowset.GetValueOrDefault<Schema::SrcStreams::Format>(Ydb::Table::ChangefeedFormat::FORMAT_JSON));
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
                 target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());
             }

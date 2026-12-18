@@ -2,6 +2,7 @@
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
 
+#include <ydb/core/base/changefeed.h>
 #include <ydb/library/table_digest/aggregate.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
@@ -114,8 +115,8 @@ public:
             if (feed->State != NKikimrSchemeOp::ECdcStreamStateReady) {
                 return reject(TStringBuilder() << "Changefeed " << feedId << " is not ready", TError::SCHEME_ERROR);
             }
-            if (feed->Format != NKikimrSchemeOp::ECdcStreamFormatJson) {
-                return reject(TStringBuilder() << "Changefeed " << feedId << " must use JSON format for checksum publication", TError::SCHEME_ERROR);
+            if (!IsYdbJsonChangefeedFormat(feed->Format)) {
+                return reject(TStringBuilder() << "Changefeed " << feedId << " must use JSON or INTEROPERABLE_JSON for checksum publication", TError::SCHEME_ERROR);
             }
         }
         return true;

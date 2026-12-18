@@ -2,6 +2,8 @@
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
 
+#include <ydb/core/base/changefeed.h>
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -104,8 +106,8 @@ private:
             if (feed->State != NKikimrSchemeOp::ECdcStreamStateReady) {
                 return TStringBuilder() << "Changefeed " << feedId << " is no longer ready";
             }
-            if (feed->Format != NKikimrSchemeOp::ECdcStreamFormatJson) {
-                return TStringBuilder() << "Changefeed " << feedId << " no longer uses JSON format";
+            if (!IsYdbJsonChangefeedFormat(feed->Format)) {
+                return TStringBuilder() << "Changefeed " << feedId << " must use JSON or INTEROPERABLE_JSON for checksum publication";
             }
         }
         return {};

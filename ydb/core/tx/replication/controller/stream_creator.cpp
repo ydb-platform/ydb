@@ -11,6 +11,7 @@
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/json/json_writer.h>
 
@@ -32,7 +33,8 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             bool schemaChanges,
             bool initialScan,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning,
+            NYdb::NTable::EChangefeedFormat format)
     {
         using namespace NYdb::NTable;
 
@@ -40,7 +42,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
+        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, format)
             .WithRetentionPeriod(retentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
@@ -304,7 +306,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void Reply(NYdb::TStatus&& status) {
-        if (status.IsSuccess() && Kind == TReplication::ETargetKind::Table) {
+        if (status.IsSuccess() && IsOwnedChangefeed()) {
             return DescribeStreamTable();
         }
 
@@ -347,7 +349,18 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         for (const auto& stream : result.GetTableDescription().GetChangefeedDescriptions()) {
             if (stream.GetName() == Changefeed.GetName()) {
-                return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()), stream.GetSchemaChanges());
+                Ydb::Table::ChangefeedDescription desc;
+                stream.SerializeTo(desc);
+                if (desc.format() != Ydb::Table::ChangefeedFormat::FORMAT_JSON
+                    && desc.format() != Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON)
+                {
+                    NYdb::NIssue::TIssues issues;
+                    issues.AddIssue(TStringBuilder() << "Unsupported replication changefeed format: "
+                        << Ydb::Table::ChangefeedFormat::Format_Name(desc.format()));
+                    return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+                }
+                return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}),
+                    Kind == TReplication::ETargetKind::Table && stream.GetSchemaChanges(), desc.format());
             }
         }
         NYdb::NIssue::TIssues issues;
@@ -400,9 +413,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
     }
 
-    void Finish(NYdb::TStatus&& status, bool schemaChanges = false) {
+    void Finish(NYdb::TStatus&& status, bool schemaChanges = false,
+            Ydb::Table::ChangefeedFormat::Format format = Ydb::Table::ChangefeedFormat::FORMAT_JSON) {
         auto result = MakeHolder<TEvPrivate::TEvCreateStreamResult>(ReplicationId, TargetId, std::move(status));
         result->SchemaChanges = schemaChanges;
+        result->StreamFormat = format;
         Send(Parent, result.Release());
         PassAway();
     }
@@ -437,7 +452,9 @@ public:
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
         }, settings.SchemaChanges, settings.InitialScan, settings.EnableOmitBackupAttribute,
-            settings.SupportsKeyRangeAutopartitioning))
+            settings.SupportsKeyRangeAutopartitioning, settings.InteroperableJson
+                ? NYdb::NTable::EChangefeedFormat::InteroperableJson
+                : NYdb::NTable::EChangefeedFormat::Json))
         , StreamRetentionPeriod(settings.StreamRetentionPeriod)
         , ConsumerAvailabilityPeriod(settings.ConsumerAvailabilityPeriod)
         , ConsumerImportant(settings.ConsumerImportant)
@@ -551,6 +568,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         .ConsumerImportant = consumerImportant,
         .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
         .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
+        .InteroperableJson = AppData()->FeatureFlags.GetEnableAsyncReplicationInteroperableJson(),
     });
 }
 

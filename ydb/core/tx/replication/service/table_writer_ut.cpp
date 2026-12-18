@@ -7,6 +7,7 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -41,6 +42,30 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
             TRecord(2, R"({"key":[2], "reset":{"value":"20"}})"),
             TRecord(3, R"({"key":[3], "erase":{}})"),
         }));
+    }
+
+    Y_UNIT_TEST(InvalidInteroperableDateStopsWriter) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Date"},
+            },
+        }));
+
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetStreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Simple, &settings));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+
+        const auto gone = env.Send<TEvWorker::TEvGone>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"2149-06-07"}})"),
+        }));
+        UNIT_ASSERT(gone->Get()->Status == TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "Malformed CDC record: invalid value for column value");
     }
 
     Y_UNIT_TEST(DuplicateSchemaReleaseAfterRefresh) {

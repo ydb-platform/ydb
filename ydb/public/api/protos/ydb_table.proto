@@ -578,6 +578,8 @@ message ChangefeedFormat {
         FORMAT_DYNAMODB_STREAMS_JSON = 2;
         // Debezium-like change record JSON format for common (row oriented) tables
         FORMAT_DEBEZIUM_JSON = 3;
+        // JSON change records with interoperable representations of typed column values
+        FORMAT_INTEROPERABLE_JSON = 4;
     }
 }
 

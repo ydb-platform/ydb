@@ -6,6 +6,7 @@
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <algorithm>
 
@@ -545,6 +546,12 @@ void TController::CloseSession(ui32 nodeId, const TActorContext& ctx) {
     }
 }
 
+bool TController::CanReadStream(const TSessionInfo& session, const TReplication::ITarget& target) {
+    // Older services ignore the stream format in the worker command and always decode JSON.
+    return target.GetStreamFormat() != Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+        || session.SupportsInteroperableJson;
+}
+
 void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -558,11 +565,13 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
     session.SupportsRowIndexHeartbeats = ev->Get()->Record.GetSupportsRowIndexHeartbeats();
+    session.SupportsInteroperableJson = ev->Get()->Record.GetSupportsInteroperableJson();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
+            || !CanReadStream(session, *FindTarget(id))
             || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets)
             || (NeedsRowIndexHeartbeats(id) && !session.SupportsRowIndexHeartbeats))
         {
@@ -985,18 +994,24 @@ void TController::ProcessBootQueue(const TActorContext&) {
         }
 
         const auto nodeId = NodesManager.GetRandomNode(tenant);
-        if (!Sessions.contains(nodeId) || !Sessions[nodeId].IsReady()) {
+        const auto* session = Sessions.FindPtr(nodeId);
+        if (!session || !session->IsReady()) {
             BootSkipReasons[id] = "skipped: waiting for ready session";
             ++iter;
             continue;
         }
 
-        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+        if (!CanReadStream(*session, *target)) {
+            BootSkipReasons[id] = "skipped: waiting for INTEROPERABLE_JSON support";
+            ++iter;
+            continue;
+        }
+        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !session->SupportsSourceOffsets) {
             BootSkipReasons[id] = "skipped: waiting for source-offset support";
             ++iter;
             continue;
         }
-        if (NeedsRowIndexHeartbeats(id) && !Sessions[nodeId].SupportsRowIndexHeartbeats) {
+        if (NeedsRowIndexHeartbeats(id) && !session->SupportsRowIndexHeartbeats) {
             BootSkipReasons[id] = "skipped: waiting for ROW index heartbeat support";
             ++iter;
             continue;

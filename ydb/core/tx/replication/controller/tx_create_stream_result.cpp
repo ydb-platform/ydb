@@ -102,6 +102,7 @@ public:
         if (Ev->Get()->IsSuccess()) {
             target->SetStreamState(TReplication::EStreamState::Ready);
             target->SetStreamSchemaChanges(Ev->Get()->SchemaChanges);
+            target->SetStreamFormat(Ev->Get()->StreamFormat);
 
             YDB_LOG_NOTICE_CTX(ctx, "Stream ready",
                 {"rid", rid},
@@ -136,6 +137,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
+            NIceDb::TUpdate<Schema::SrcStreams::Format>(target->GetStreamFormat()),
             NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false))
         );
         db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());

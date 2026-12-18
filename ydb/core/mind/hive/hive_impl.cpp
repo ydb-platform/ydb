@@ -704,7 +704,7 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
     }
     sideEffects.Complete(DEPRECATED_CTX);
     if (!reassigns.empty()) {
-        StartReassignActor(std::move(reassigns));
+        StartReassignActor(std::move(reassigns), TActorId(), 1000, "", nullptr);
     }
     if (AreWeRootHive()) {
         YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: root Hive is ready",

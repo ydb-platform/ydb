@@ -8,150 +8,150 @@
 
 namespace NKikimr::NConsole {
 
-    namespace {
+namespace {
 
-        class TDatabaseReadOnlyRequest: public TActorBootstrapped<TDatabaseReadOnlyRequest> {
-            const TActorId Owner;
-            const NKikimrConsole::TDatabaseReadOnlyOperation Operation;
-            ui64 SchemeShardId = 0;
-            ui64 PathId = 0;
-            TActorId Pipe;
-            bool Resolving = false;
+class TDatabaseReadOnlyRequest: public TActorBootstrapped<TDatabaseReadOnlyRequest> {
+    const TActorId Owner;
+    const NKikimrConsole::TDatabaseReadOnlyOperation Operation;
+    ui64 SchemeShardId = 0;
+    ui64 PathId = 0;
+    TActorId Pipe;
+    bool Resolving = false;
 
-            void Fail(ui32 status, const TString& issue) {
-                auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult>();
-                result->Record.SetEpoch(Operation.GetEpoch());
-                result->Record.SetReady(true);
-                result->Record.SetStatus(status);
-                result->Record.SetIssue(issue);
-                Send(Owner, result.Release());
-                PassAway();
+    void Fail(ui32 status, const TString& issue) {
+        auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult>();
+        result->Record.SetEpoch(Operation.GetEpoch());
+        result->Record.SetReady(true);
+        result->Record.SetStatus(status);
+        result->Record.SetIssue(issue);
+        Send(Owner, result.Release());
+        PassAway();
+    }
+
+    void Progress() {
+        if (!SchemeShardId) {
+            if (!Resolving) {
+                Resolving = true;
+                auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+                request->DatabaseName = Operation.GetPath();
+                auto& entry = request->ResultSet.emplace_back();
+                entry.Path = SplitPath(Operation.GetPath());
+                entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+                entry.SyncVersion = true;
+                Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
+                    IEventHandle::FlagTrackDelivery);
             }
+            return;
+        }
+        if (!Pipe) {
+            NTabletPipe::TClientConfig config;
+            config.RetryPolicy = {.RetryLimitCount = 3};
+            Pipe = Register(NTabletPipe::CreateClient(SelfId(), SchemeShardId, config));
+        }
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>();
+        request->Record.SetPathId(PathId);
+        request->Record.SetEpoch(Operation.GetEpoch());
+        // Map the mode to the existing SchemeShard freeze protocol.
+        request->Record.SetFreeze(Operation.GetDataReadOnly());
+        NTabletPipe::SendData(SelfId(), Pipe, request.Release());
+    }
 
-            void Progress() {
-                if (!SchemeShardId) {
-                    if (!Resolving) {
-                        Resolving = true;
-                        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
-                        request->DatabaseName = Operation.GetPath();
-                        auto& entry = request->ResultSet.emplace_back();
-                        entry.Path = SplitPath(Operation.GetPath());
-                        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-                        entry.SyncVersion = true;
-                        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
-                            IEventHandle::FlagTrackDelivery);
-                    }
-                    return;
-                }
-                if (!Pipe) {
-                    NTabletPipe::TClientConfig config;
-                    config.RetryPolicy = {.RetryLimitCount = 3};
-                    Pipe = Register(NTabletPipe::CreateClient(SelfId(), SchemeShardId, config));
-                }
-                auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreeze>();
-                request->Record.SetPathId(PathId);
-                request->Record.SetEpoch(Operation.GetEpoch());
-                // Map the mode to the existing SchemeShard freeze protocol.
-                request->Record.SetFreeze(Operation.GetDataReadOnly());
-                NTabletPipe::SendData(SelfId(), Pipe, request.Release());
-            }
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        Resolving = false;
+        const auto& navigation = *ev->Get()->Request;
+        if (navigation.ResultSet.size() == 1 && navigation.ResultSet.front().Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown)
+        {
+            return Fail(Ydb::StatusIds::NOT_FOUND, "Database disappeared while applying data_read_only");
+        }
+        if (navigation.ErrorCount || navigation.ResultSet.size() != 1 || !navigation.ResultSet.front().DomainInfo)
+        {
+            return; // Resolution can be temporarily unavailable during restart.
+        }
+        const auto& domain = *navigation.ResultSet.front().DomainInfo;
+        if (domain.DomainKey != TPathId(Operation.GetDomainOwnerId(), Operation.GetDomainLocalPathId())) {
+            return Fail(Ydb::StatusIds::ABORTED, "Database incarnation changed while applying data_read_only");
+        }
+        SchemeShardId = domain.Params.HasSchemeShard()
+                            ? domain.Params.GetSchemeShard()
+                            : domain.DomainKey.OwnerId;
+        PathId = SchemeShardId == domain.DomainKey.OwnerId
+                     ? ui64(domain.DomainKey.LocalPathId)
+                     : NSchemeShard::RootPathId;
+        Progress();
+    }
 
-            void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-                Resolving = false;
-                const auto& navigation = *ev->Get()->Request;
-                if (navigation.ResultSet.size() == 1 && navigation.ResultSet.front().Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown)
-                {
-                    return Fail(Ydb::StatusIds::NOT_FOUND, "Database disappeared while applying data_read_only");
-                }
-                if (navigation.ErrorCount || navigation.ResultSet.size() != 1 || !navigation.ResultSet.front().DomainInfo)
-                {
-                    return; // Resolution can be temporarily unavailable during restart.
-                }
-                const auto& domain = *navigation.ResultSet.front().DomainInfo;
-                if (domain.DomainKey != TPathId(Operation.GetDomainOwnerId(), Operation.GetDomainLocalPathId())) {
-                    return Fail(Ydb::StatusIds::ABORTED, "Database incarnation changed while applying data_read_only");
-                }
-                SchemeShardId = domain.Params.HasSchemeShard()
-                                    ? domain.Params.GetSchemeShard()
-                                    : domain.DomainKey.OwnerId;
-                PathId = SchemeShardId == domain.DomainKey.OwnerId
-                             ? ui64(domain.DomainKey.LocalPathId)
-                             : NSchemeShard::RootPathId;
-                Progress();
-            }
+    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
+            Resolving = false;
+        }
+    }
 
-            void Handle(TEvents::TEvUndelivered::TPtr& ev) {
-                if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
-                    Resolving = false;
-                }
-            }
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (result.GetEpoch() != Operation.GetEpoch()) {
+            return;
+        }
+        auto resultEvent = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult>();
+        resultEvent->Record.CopyFrom(result);
+        Send(Owner, resultEvent.Release());
+        if (result.GetReady()) {
+            PassAway();
+        }
+    }
 
-            void Handle(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev) {
-                const auto& result = ev->Get()->Record;
-                if (result.GetEpoch() != Operation.GetEpoch()) {
-                    return;
-                }
-                auto resultEvent = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult>();
-                resultEvent->Record.CopyFrom(result);
-                Send(Owner, resultEvent.Release());
-                if (result.GetReady()) {
-                    PassAway();
-                }
-            }
+    void Reconnect() {
+        NTabletPipe::CloseAndForgetClient(SelfId(), Pipe);
+    }
 
-            void Reconnect() {
-                NTabletPipe::CloseAndForgetClient(SelfId(), Pipe);
-            }
+    void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
+        if (ev->Get()->Status != NKikimrProto::OK && ev->Get()->ClientId == Pipe) {
+            Reconnect();
+        }
+    }
 
-            void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
-                if (ev->Get()->Status != NKikimrProto::OK && ev->Get()->ClientId == Pipe) {
-                    Reconnect();
-                }
-            }
+    void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+        if (ev->Get()->ClientId == Pipe) {
+            Reconnect();
+        }
+    }
 
-            void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
-                if (ev->Get()->ClientId == Pipe) {
-                    Reconnect();
-                }
-            }
+    void Wakeup() {
+        // An outstanding navigation stays in flight until a reply or delivery failure.
+        Progress();
+        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+    }
 
-            void Wakeup() {
-                // An outstanding navigation stays in flight until a reply or delivery failure.
-                Progress();
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
-            }
+    void PassAway() override {
+        Reconnect();
+        TActorBootstrapped::PassAway();
+    }
 
-            void PassAway() override {
-                Reconnect();
-                TActorBootstrapped::PassAway();
-            }
+public:
+    TDatabaseReadOnlyRequest(TActorId owner, NKikimrConsole::TDatabaseReadOnlyOperation operation)
+        : Owner(owner)
+        , Operation(std::move(operation))
+    {
+    }
 
-        public:
-            TDatabaseReadOnlyRequest(TActorId owner, NKikimrConsole::TDatabaseReadOnlyOperation operation)
-                : Owner(owner)
-                , Operation(std::move(operation))
-            {
-            }
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        Wakeup();
+    }
 
-            void Bootstrap() {
-                Become(&TThis::StateWork);
-                Wakeup();
-            }
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvents::TEvUndelivered, Handle);
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
+            hFunc(TEvTabletPipe::TEvClientConnected, Handle);
+            hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
+            cFunc(TEvents::TEvWakeup::EventType, Wakeup);
+            cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
+        }
+    }
+};
 
-            STATEFN(StateWork) {
-                switch (ev->GetTypeRewrite()) {
-                    hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
-                    hFunc(TEvents::TEvUndelivered, Handle);
-                    hFunc(NSchemeShard::TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
-                    hFunc(TEvTabletPipe::TEvClientConnected, Handle);
-                    hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
-                    cFunc(TEvents::TEvWakeup::EventType, Wakeup);
-                    cFunc(TEvents::TEvPoisonPill::EventType, PassAway);
-                }
-            }
-        };
-
-    } // anonymous namespace
+} // anonymous namespace
 
     TDatabaseReadOnlyOperations::TDatabaseReadOnlyOperations(TTenantsManager& owner)
         : Owner(owner)

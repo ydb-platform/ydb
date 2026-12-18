@@ -15,7 +15,7 @@ from yqlrun import YQLRun
 from test_utils import get_config, get_parameters_json
 from test_file_common import run_file, run_file_no_cache, get_gateways_config, get_sql_query
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
 ASTDIFF_PATH = yql_binary_path('yql/essentials/tools/astdiff/astdiff')
 MINIRUN_PATH = yql_binary_path('yql/essentials/tools/minirun/minirun')
 DATA_PATH = yatest.common.source_path('yql/essentials/tests/s-expressions/suites')

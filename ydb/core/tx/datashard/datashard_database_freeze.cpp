@@ -169,8 +169,15 @@ public:
         }
         bool changed = false;
         if (newEpoch) {
+            // A repeated freeze can reuse the final CDC barrier while writes
+            // stay fenced. Keep periodic heartbeats paused across the new epoch.
+            const bool keepCdcBarrier = stage != TFreezeState::OPEN && wasFrozen
+                && Self->DatabaseFreeze.GetFinalHeartbeatsEmitted();
             Self->DatabaseFreeze.Clear();
-            Self->DatabaseFreeze.SetStage(TFreezeState::OPEN);
+            Self->DatabaseFreeze.SetStage(keepCdcBarrier ? TFreezeState::DRAIN_CDC : TFreezeState::OPEN);
+            if (keepCdcBarrier) {
+                Self->DatabaseFreeze.SetFinalHeartbeatsEmitted(true);
+            }
             Self->DatabaseFreeze.SetEpoch(request.GetEpoch());
             Self->DatabaseFreezeAcceptedTxIds.clear();
             for (const auto& [txId, op] : Self->TransQueue.GetTxsInFly()) {

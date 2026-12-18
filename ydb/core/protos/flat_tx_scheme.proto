@@ -483,6 +483,8 @@ message TDatabaseFreezeState {
     optional string Issue = 5;
     repeated uint64 Shards = 6;
     optional bool ParticipantsFixed = 7;
+    repeated uint64 TopicTablets = 8;
+    optional bool TopicParticipantsFixed = 9;
 }
 
 message TEvDatabaseFreeze {

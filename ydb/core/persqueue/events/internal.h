@@ -256,6 +256,7 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvImmediateTxDone,
         EvEnd,
     };
 
@@ -354,6 +355,7 @@ struct TEvPQ {
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
         TActorId MirrorerActor;
+        TIntrusivePtr<TThrRefBase> InFlightTopicWrites;
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {
@@ -516,6 +518,7 @@ struct TEvPQ {
             TActorId Sender;
             ui64 Cookie = 0;
             ui32 PartitionId = 0;
+            TIntrusivePtr<TThrRefBase> InFlightOffsetResets;
         };
         std::optional<TResetOffsetReply> ResetOffsetReply;
     };
@@ -1923,6 +1926,9 @@ struct TEvPQ {
         ui32 GetPartitionId() const {
             return Record.GetPartitionId();
         }
+
+        // Local reference attached when the PQ tablet admits the reset.
+        TIntrusivePtr<TThrRefBase> InFlightOffsetResets;
     };
 
     struct TEvResetOffsetResponse : TEventPB<TEvResetOffsetResponse, NKikimrPQ::TEvResetOffsetResponse, EvResetOffsetResponse> {
@@ -2036,6 +2042,8 @@ struct TEvPQ {
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
     };
+
+    struct TEvImmediateTxDone : TEventLocal<TEvImmediateTxDone, EvImmediateTxDone> {};
 };
 
 struct TEvWriteSessionsQuoter {

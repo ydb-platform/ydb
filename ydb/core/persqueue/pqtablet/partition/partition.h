@@ -216,7 +216,7 @@ private:
     TActorId ReplyTo(const ui64 destination, const TActorId& replyTo) const;
     void ReplyError(const TActorContext& ctx, const ui64 dst, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, const TActorId& replyTo = {});
     void ReplyError(const TActorContext& ctx, const ui64 dst, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, NWilson::TSpan& span);
-    void ReplyPropose(const TActorContext& ctx, const NKikimrPQ::TEvProposeTransaction& event, NKikimrPQ::TEvProposeTransactionResult::EStatus statusCode,
+    void ReplyPropose(const TActorContext& ctx, const TEvPersQueue::TEvProposeTransaction& event, NKikimrPQ::TEvProposeTransactionResult::EStatus statusCode,
                       NKikimrPQ::TError::EKind kind, const TString& reason);
     void ReplyErrorForStoredWrites(const TActorContext& ctx);
 
@@ -472,7 +472,7 @@ private:
     void ScheduleReplyError(const TEvPQ::TEvSetClientInfo& act,
                             NPersQueue::NErrorCode::EErrorCode errorCode,
                             const TString& error);
-    void ScheduleReplyPropose(const NKikimrPQ::TEvProposeTransaction& event,
+    void ScheduleReplyPropose(const TEvPersQueue::TEvProposeTransaction& event,
                               NKikimrPQ::TEvProposeTransactionResult::EStatus statusCode,
                               NKikimrPQ::TError::EKind kind,
                               const TString& reason);
@@ -1415,9 +1415,9 @@ private:
     bool TryScheduleResetOffsetReply(const TEvPQ::TEvSetClientInfo& act, Ydb::StatusIds::StatusCode status, const TString& error);
     void ProcessResetOffsetPendingEvents();
     void BeginResetOffset(TEvPQ::TEvResetOffsetRequest::TPtr& ev);
-    void FinishResetOffset(const TActorId& sender, ui64 cookie, ui32 partitionId, const TString& consumer, ui64 offset);
+    void FinishResetOffset(TEvPQ::TEvSetClientInfo::TResetOffsetReply reply, const TString& consumer, ui64 offset);
     void ReplyResetOffset(const TActorId& sender, ui32 partitionId, Ydb::StatusIds::StatusCode status, TString message, ui64 cookie);
-    void RequestResetOffsetBlobs(TEvPQ::TEvResetOffsetRequest::TPtr& ev, TInstant timestamp);
+    void RequestResetOffsetBlobs(TEvPQ::TEvSetClientInfo::TResetOffsetReply reply, const TString& consumer, TInstant timestamp);
     void HandleResetOffsetBlobResponse(TEvPQ::TEvBlobResponse::TPtr& ev);
     TMaybe<ui64> ScanHeadForResetOffset(const THead& head, TInstant timestamp) const;
     TMaybe<ui64> ScanRequestedBlobsForResetOffset(const TVector<TRequestedBlob>& blobs, ui32 begin, ui32 end, TInstant timestamp) const;
@@ -1432,9 +1432,7 @@ private:
             TMaybe<ui32> RequestedIndex;
         };
 
-        TActorId Sender;
-        ui64 Cookie = 0;
-        ui32 PartitionId = 0;
+        TEvPQ::TEvSetClientInfo::TResetOffsetReply Reply;
         TString Consumer;
         TInstant Timestamp;
         TVector<TKeyRef> CompactionKeys;
@@ -1457,6 +1455,9 @@ private:
     void TryAppendStaleTxMetaWrites();
     void FlushStaleTxMetaDone(const TActorContext& ctx);
     void AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry);
+
+    // Keep admitted resets in flight until the persistence batch completes.
+    TIntrusivePtr<TThrRefBase> PersistingOffsetResets;
 };
 
 inline ui64 TPartition::GetStartOffset() const {

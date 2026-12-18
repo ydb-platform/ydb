@@ -29,6 +29,7 @@
 #include <ydb/core/protos/counters_keyvalue.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
 #include <ydb/core/jaeger_tracing/sampling_throttling_configurator.h>
@@ -262,6 +263,7 @@ public:
     bool WasSplit;
     TMaybe<ui64> Cookie;
     NMetrics::TResourceMetrics* ResourceMetrics;
+    bool CommitsConsumerOffset = false;
 };
 
 
@@ -390,7 +392,11 @@ struct TPersQueue::TReplyToActor {
 };
 
 bool TPersQueue::IsTopicMutateDisabled(const TActorContext& ctx) const {
-    return AppData(ctx)->FeatureFlags.GetEnableSourceTopicMutateRestricted();
+    // Keep the fence in force if a thaw supersedes a freeze whose write
+    // has started. The topic reopens once the thaw itself is durable.
+    return AppData(ctx)->FeatureFlags.GetEnableSourceTopicMutateRestricted()
+        || DatabaseReadOnly.GetReadOnly() || RequestedDatabaseReadOnly.GetReadOnly()
+        || (DatabaseReadOnlyInFlight && DatabaseReadOnlyInFlight->GetReadOnly());
 }
 
 bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const {
@@ -415,6 +421,7 @@ void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
     const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     const bool metricsAreDisabled = newConfig.HasMetricsLevel() && newConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     Config = newConfig;
+    RebuildReplicationConsumers();
 
     if (!metricsWereDisabled && metricsAreDisabled) {
         BytesWrittenFromDC.clear();
@@ -455,12 +462,22 @@ void TPersQueue::HandleConfigReadResponse(NKikimrClient::TResponse&& resp, const
 {
     bool ok =
         (resp.GetStatus() == NMsgBusProxy::MSTATUS_OK) &&
-        (resp.ReadResultSize() == 3) &&
+        (resp.ReadResultSize() == 4) &&
         (resp.HasSetExecutorFastLogPolicyResult()) &&
         (resp.GetSetExecutorFastLogPolicyResult().GetStatus() == NKikimrProto::OK);
     if (!ok) {
         PQ_LOG_ERROR_AND_DIE("Config read error: " << resp.ShortDebugString());
         return;
+    }
+
+    const auto& readOnly = resp.GetReadResult(3);
+    if (readOnly.GetStatus() != NKikimrProto::NODATA) {
+        if (readOnly.GetStatus() != NKikimrProto::OK || !DatabaseReadOnly.ParseFromString(readOnly.GetValue())) {
+            LOG_E("Database read-only state read failed", {"status", readOnly.GetStatus()});
+            ctx.Send(SelfId(), new TEvents::TEvPoisonPill());
+            return;
+        }
+        RequestedDatabaseReadOnly = DatabaseReadOnly;
     }
 
     ConfigReadResponse = std::move(resp);
@@ -765,6 +782,7 @@ void TPersQueue::ReadConfig(const NKikimrClient::TKeyValueResponse::TReadResult&
         PQ_ENSURE(res);
 
         Migrate(Config);
+        RebuildReplicationConsumers();
 
         TopicName = Config.GetTopicName();
         TopicPath = Config.GetTopicPath();
@@ -1056,6 +1074,9 @@ void TPersQueue::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
     case WRITE_TX_COOKIE:
         LOG_D("Handle TEvKeyValue::TEvResponse (WRITE_TX_COOKIE)");
         EndWriteTxs(resp, ctx);
+        break;
+    case WRITE_DATABASE_READ_ONLY_COOKIE:
+        EndWriteDatabaseReadOnly(resp, ctx);
         break;
     default:
         LOG_E("Unexpected KV",
@@ -2007,6 +2028,9 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked
         );
     event->MirrorerActor = mirrorer;
+    if (!req.HasWriteId()) {
+        event->InFlightTopicWrites = InFlightTopicWrites;
+    }
     ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
 }
 
@@ -2645,8 +2669,8 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     TMaybe<ui64> c;
     if (request.HasPartitionRequest() && request.GetPartitionRequest().HasCookie())
         c = request.GetPartitionRequest().GetCookie();
-    TAutoPtr<TResponseBuilder> ans;
     ui64 responseCookie = ++NextResponseCookie;
+    auto& ans = ResponseProxy[responseCookie];
 
     auto& req = request.GetPartitionRequest();
     TActorId pipeClient = ActorIdFromProto(req.GetPipeClient());
@@ -2665,7 +2689,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         ans = CreateResponseProxy(ev->Sender, TopicName, p, m, s, c, ResourceMetrics, ctx);
     }
 
-    ResponseProxy[responseCookie] = ans;
     Counters->Simple()[COUNTER_PQ_TABLET_INFLIGHT].Set(ResponseProxy.size());
 
     if (!ConfigInited) {
@@ -2747,30 +2770,28 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         }
     }
 
-    if (IsTopicMutateDisabled(ctx)
-        && req.CmdWriteSize() > 0)
-    {
+    if (req.CmdWriteSize() > 0 && IsTopicMutateDisabled(ctx)) {
         ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
                    "Topic mutations are temporarily disabled");
         return;
     }
 
-    if (req.HasCmdSetClientOffset()
-        && IsConsumerOffsetCommitDisabled(req.GetCmdSetClientOffset().GetClientId(), ctx)) {
-        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
-                   "Commits for consumer are disabled");
-        return;
-    }
-
-    if (const auto error = GetWriteModeError(Config);
-        (IsTopicMutateDisabled(ctx) || error)
-        && req.HasCmdSetClientOffset())
-    {
-        const auto* consumer = GetConsumer(Config, req.GetCmdSetClientOffset().GetClientId());
-        if (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
-            ReplyError(ctx, responseCookie, error ? error->Code : NPersQueue::NErrorCode::ERROR,
-                       error ? error->Reason : "Topic mutations are temporarily disabled", /*closeSession=*/error.has_value());
+    if (req.HasCmdSetClientOffset()) {
+        const auto& consumerName = req.GetCmdSetClientOffset().GetClientId();
+        if (IsConsumerOffsetCommitDisabled(consumerName, ctx)) {
+            ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
+                       "Commits for consumer are disabled");
             return;
+        }
+
+        if (!ReplicationConsumers.contains(consumerName)) {
+            const auto error = GetWriteModeError(Config);
+            if (IsTopicMutateDisabled(ctx) || error) {
+                ReplyError(ctx, responseCookie, error ? error->Code : NPersQueue::NErrorCode::ERROR,
+                           error ? error->Reason : "Topic mutations are temporarily disabled", /*closeSession=*/error.has_value());
+                return;
+            }
+            ans->CommitsConsumerOffset = true;
         }
     }
 
@@ -3085,6 +3106,7 @@ void TPersQueue::Handle(TEvInterconnect::TEvNodeInfo::TPtr& ev, const TActorCont
     request->Record.AddCmdRead()->SetKey(KeyConfig());
     request->Record.AddCmdRead()->SetKey(KeyState());
     request->Record.AddCmdRead()->SetKey(KeyTxInfo());
+    request->Record.AddCmdRead()->SetKey(KeyDatabaseReadOnly());
 
     request->Record.MutableCmdSetExecutorFastLogPolicy()
                 ->SetIsAllowed(AppData(ctx)->PQConfig.GetTactic() == NKikimrClient::TKeyValueRequest::MIN_LATENCY);
@@ -3644,6 +3666,8 @@ void TPersQueue::HandleDataTransaction(TAutoPtr<TEvPersQueue::TEvProposeTransact
             ActorIdToProto(partition.Actor, event.MutableSupportivePartitionActor());
         }
 
+        ++ImmediateTransactionsInFlight;
+        ev->NotifyTabletOnCompletion = true;
         ctx.Send(partition.Actor, ev.Release());
     } else {
         if ((EvProposeTransactionQueue.size() + Txs.size()) >= MAX_TXS) {
@@ -5987,16 +6011,25 @@ void TPersQueue::Handle(TEvPQ::TEvMLPUpdateExternalLockedMessageGroupsId::TPtr& 
 }
 
 void TPersQueue::Handle(TEvPQ::TEvResetOffsetRequest::TPtr& ev) {
-    const ui32 partitionId = ev->Get()->GetPartitionId();
+    auto& request = *ev->Get();
+    const ui32 partitionId = request.GetPartitionId();
+    const ui64 cookie = request.Record.HasCookie() ? request.Record.GetCookie() : ev->Cookie;
     auto it = Partitions.find(TPartitionId{partitionId});
     if (it == Partitions.end()) {
-        const ui64 cookie = ev->Get()->Record.HasCookie() ? ev->Get()->Record.GetCookie() : ev->Cookie;
         Send(ev->Sender, new TEvPQ::TEvResetOffsetResponse(
             partitionId,
             Ydb::StatusIds::SCHEME_ERROR,
             TStringBuilder() << "Partition " << partitionId << " not found",
             cookie), 0, cookie);
         return;
+    }
+    if (!ReplicationConsumers.contains(request.Record.GetConsumer())) {
+        if (IsTopicMutateDisabled(ActorContext())) {
+            Send(ev->Sender, new TEvPQ::TEvResetOffsetResponse(
+                partitionId, Ydb::StatusIds::UNAVAILABLE, "Topic mutations are temporarily disabled", cookie), 0, cookie);
+            return;
+        }
+        request.InFlightOffsetResets = InFlightOffsetResets;
     }
     Forward(ev, it->second.Actor);
 }
@@ -6120,10 +6153,100 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
         hFuncTraced(TEvPQ::TEvMLPUpdateExternalLockedMessageGroupsId, Handle);
         hFuncTraced(TEvPQ::TEvResetOffsetRequest, Handle);
         hFuncTraced(NKikimr::TEvPersQueue::TEvCheckMessageDeduplicationRequest, Handle);
+        HFuncTraced(TEvPersQueue::TEvSetDatabaseReadOnly, Handle);
+        hFuncTraced(TEvPQ::TEvImmediateTxDone, Handle);
         default:
             return false;
     }
     return true;
+}
+
+bool TPersQueue::HasPendingTopicMutations() const {
+    using TTransaction = NKikimrPQ::TTransaction;
+    return InFlightTopicWrites->RefCount() > 1 || InFlightOffsetResets->RefCount() > 1 || ImmediateTransactionsInFlight
+        || AnyOf(ResponseProxy, [](const auto& entry) { return entry.second->CommitsConsumerOffset; })
+        || AnyOf(Txs, [](const auto& entry) {
+            const auto& tx = entry.second;
+            return tx.Kind == TTransaction::KIND_DATA && tx.State < TTransaction::EXECUTED;
+        })
+        || AnyOf(EvProposeTransactionQueue, [](const auto& pending) {
+            return pending->GetRecord().GetTxBodyCase() == NKikimrPQ::TEvProposeTransaction::kData;
+        });
+}
+
+void TPersQueue::Handle(TEvPersQueue::TEvSetDatabaseReadOnly::TPtr& ev, const TActorContext& ctx) {
+    const auto& request = ev->Get()->Record.GetState();
+    auto response = MakeHolder<TEvPersQueue::TEvSetDatabaseReadOnlyResult>();
+    auto& result = response->Record;
+    result.SetTabletId(TabletID());
+    result.SetEpoch(request.GetEpoch());
+    result.SetStatus(Ydb::StatusIds::SUCCESS);
+    if (!request.GetEpoch() || !request.HasReadOnly()) {
+        result.SetStatus(Ydb::StatusIds::BAD_REQUEST);
+        result.SetIssue("Missing topic read-only state or epoch");
+    } else if (InitCompleted) {
+        const auto epoch = RequestedDatabaseReadOnly.GetEpoch();
+        if (request.GetEpoch() < epoch) {
+            result.SetStatus(Ydb::StatusIds::ABORTED);
+            result.SetIssue("Stale topic read-only epoch");
+        } else if (request.GetEpoch() == epoch && request.GetReadOnly() != RequestedDatabaseReadOnly.GetReadOnly()) {
+            result.SetStatus(Ydb::StatusIds::BAD_REQUEST);
+            result.SetIssue("Conflicting topic read-only request");
+        } else {
+            if (request.GetEpoch() > epoch) {
+                RequestedDatabaseReadOnly = request;
+                WriteDatabaseReadOnly(ctx);
+            }
+            if (DatabaseReadOnly.GetEpoch() == request.GetEpoch()) {
+                const bool ready = !request.GetReadOnly() || !HasPendingTopicMutations();
+                result.SetReady(ready);
+                if (!ready) {
+                    result.SetIssue("Waiting for accepted topic mutations to finish");
+                }
+            }
+        }
+    }
+    ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+}
+
+void TPersQueue::WriteDatabaseReadOnly(const TActorContext& ctx) {
+    if (DatabaseReadOnlyInFlight || DatabaseReadOnly.GetEpoch() == RequestedDatabaseReadOnly.GetEpoch()) {
+        return;
+    }
+    DatabaseReadOnlyInFlight = RequestedDatabaseReadOnly;
+    auto request = MakeHolder<TEvKeyValue::TEvRequest>();
+    request->Record.SetCookie(WRITE_DATABASE_READ_ONLY_COOKIE);
+    auto* write = request->Record.AddCmdWrite();
+    write->SetKey(KeyDatabaseReadOnly());
+    write->SetValue(DatabaseReadOnlyInFlight->SerializeAsString());
+    write->SetStorageChannel(NKikimrClient::TKeyValueRequest::INLINE);
+    ctx.Send(SelfId(), request.Release());
+}
+
+void TPersQueue::EndWriteDatabaseReadOnly(const NKikimrClient::TResponse& resp, const TActorContext& ctx) {
+    if (resp.GetStatus() != NMsgBusProxy::MSTATUS_OK || resp.WriteResultSize() != 1
+        || resp.GetWriteResult(0).GetStatus() != NKikimrProto::OK)
+    {
+        LOG_E("Database read-only state write failed", {"response", resp.ShortDebugString()});
+        ctx.Send(SelfId(), new TEvents::TEvPoisonPill());
+        return;
+    }
+    DatabaseReadOnly = std::move(*DatabaseReadOnlyInFlight);
+    DatabaseReadOnlyInFlight.reset();
+    WriteDatabaseReadOnly(ctx);
+}
+
+void TPersQueue::Handle(TEvPQ::TEvImmediateTxDone::TPtr&) {
+    --ImmediateTransactionsInFlight;
+}
+
+void TPersQueue::RebuildReplicationConsumers() {
+    ReplicationConsumers.clear();
+    for (const auto& consumer : Config.GetConsumers()) {
+        if (consumer.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+            ReplicationConsumers.insert(consumer.GetName());
+        }
+    }
 }
 
 } // namespace NKikimr::NPQ

@@ -6,7 +6,11 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/change_exchange/change_exchange.h>
+#include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/pqtablet/partition/partition.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -29,6 +33,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace NKikimr::NGRpcService {
 
@@ -53,6 +58,7 @@ namespace NKikimr::NGRpcService {
             pq.SetEnabled(true);
             pq.SetEnableProtoSourceIdInfo(true);
             pq.SetTopicsAreFirstClassCitizen(true);
+            pq.SetUseSrcIdMetaMappingInFirstClass(false);
             pq.SetMaxReadCookies(10);
             pq.AddClientServiceType()->SetName("data-streams");
             pq.SetCheckACL(false);
@@ -376,6 +382,50 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(env.SetDataReadOnly(readOnly, Ydb::Operations::OperationParams::ASYNC, key).id(), operation.id());
             UNIT_ASSERT_VALUES_EQUAL(env.Get(operation.id()).status(), Ydb::StatusIds::SUCCESS);
             UNIT_ASSERT_VALUES_EQUAL(env.DatabaseStatus().generation(), generation + 1);
+        }
+
+        void CreateTopic(TEnv& env, NYdb::NTopic::TTopicClient& client, const TString& path) {
+            const auto result = env.Kikimr.RunCall([&] {
+                return client.CreateTopic(path, NYdb::NTopic::TCreateTopicSettings()
+                    .BeginAddConsumer("reader")
+                    .EndAddConsumer()).GetValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        bool WriteTopic(NYdb::NTopic::TTopicClient& client, const TString& path, ui64 seqNo,
+                        NYdb::TTransactionBase* tx = nullptr, std::string_view data = "message")
+        {
+            auto writer = client.CreateSimpleBlockingWriteSession(NYdb::NTopic::TWriteSessionSettings()
+                .Path(path).PartitionId(0).DirectWriteToPartition(false).ProducerId("producer").MessageGroupId("producer")
+                .Codec(NYdb::NTopic::ECodec::RAW).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
+            auto message = NYdb::NTopic::TWriteMessage(data).SeqNo(seqNo);
+            return writer->Write(std::move(message), tx, TDuration::Seconds(10))
+                && writer->Close(TDuration::Seconds(15));
+        }
+
+        void CheckTopicWriteRejected(NYdb::NTopic::TTopicClient& client, const TString& path) {
+            using namespace NYdb::NTopic;
+            auto writer = client.CreateWriteSession(TWriteSessionSettings()
+                .Path(path).PartitionId(0).DirectWriteToPartition(false).ProducerId("producer").MessageGroupId("producer")
+                .Codec(ECodec::RAW).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
+            bool sent = false;
+            for (;;) {
+                UNIT_ASSERT(writer->WaitEvent().Wait(TDuration::Seconds(10)));
+                auto event = writer->GetEvent(false);
+                UNIT_ASSERT(event);
+                if (auto* ready = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event)) {
+                    if (!sent) {
+                        writer->Write(std::move(ready->ContinuationToken), "must not be written", 3);
+                        sent = true;
+                    }
+                } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(closed->GetStatus(), NYdb::EStatus::UNAVAILABLE, closed->DebugString());
+                    UNIT_ASSERT_STRING_CONTAINS(closed->GetIssues().ToString(), "Topic mutations are temporarily disabled");
+                    UNIT_ASSERT(sent);
+                    return;
+                }
+            }
         }
 
     } // anonymous namespace
@@ -2086,6 +2136,225 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT(!env.Get(operation.id()).ready());
             requests.Stop().Unblock();
             UNIT_ASSERT_VALUES_EQUAL(env.Wait(operation.id()).status(), Ydb::StatusIds::SUCCESS);
+        }
+
+        Y_UNIT_TEST(TopicReadOnlySurvivesRebootAndIsScopedToDatabase) {
+            TEnv env;
+            // SDK sessions and gRPC use wall-clock time.
+            env.Runtime.SetFastSimulatedTime(false);
+            const TString topic = Database + "/Topic";
+            const TString otherTopic = "/Root/OtherTopic";
+            NYdb::NTopic::TTopicClient client(env.Kikimr.GetDriver(),
+                NYdb::NTopic::TTopicClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            NYdb::NTopic::TTopicClient otherClient(env.Kikimr.GetDriver(),
+                NYdb::NTopic::TTopicClientSettings().Database("/Root").DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            CreateTopic(env, client, topic);
+            CreateTopic(env, otherClient, otherTopic);
+            UNIT_ASSERT(env.Kikimr.RunCall([&] { return WriteTopic(client, topic, 1); }));
+
+            auto queryClient = env.Kikimr.GetQueryClient(
+                NYdb::NQuery::TClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            const auto session = env.Kikimr.RunCall([&] { return queryClient.GetSession().GetValueSync(); });
+            UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+            const auto transaction = env.Kikimr.RunCall([&] {
+                return session.GetSession().BeginTransaction(NYdb::NQuery::TTxSettings()).GetValueSync();
+            });
+            UNIT_ASSERT_C(transaction.IsSuccess(), transaction.GetIssues().ToString());
+            auto tx = transaction.GetTransaction();
+            UNIT_ASSERT(env.Kikimr.RunCall([&] { return WriteTopic(client, topic, 2, &tx); }));
+
+            ui64 tabletId = 0;
+            auto observer = env.Runtime.AddObserver<TEvPersQueue::TEvSetDatabaseReadOnlyResult>([&](auto& ev) {
+                if (ev->Get()->Record.GetReady()) {
+                    tabletId = ev->Get()->Record.GetTabletId();
+                }
+            });
+            const auto frozen = env.Wait(env.SetDataReadOnly(true).id());
+            UNIT_ASSERT_VALUES_EQUAL_C(frozen.status(), Ydb::StatusIds::SUCCESS, frozen.DebugString());
+            UNIT_ASSERT(tabletId != 0);
+
+            const auto aborted = env.Kikimr.RunCall([&] { return tx.Commit().GetValueSync(); });
+            UNIT_ASSERT_VALUES_EQUAL_C(aborted.GetStatus(), NYdb::EStatus::ABORTED, aborted.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(aborted.GetIssues().ToString(), "Topic mutations are temporarily disabled");
+
+            auto commitOffset = [&] {
+                return env.Kikimr.RunCall([&] {
+                    return client.CommitOffset(topic, 0, "reader", 1, NYdb::NTopic::TCommitOffsetSettings()
+                        .ClientTimeout(TDuration::Seconds(10))).GetValueSync();
+                });
+            };
+            for (const bool reboot : {false, true}) {
+                if (reboot) {
+                    RebootTablet(env.Runtime, tabletId, env.Sender);
+                }
+                const auto rejected = commitOffset();
+                UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), NYdb::EStatus::UNAVAILABLE, rejected.GetIssues().ToString());
+                UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), "Topic mutations are temporarily disabled");
+                env.Kikimr.RunCall([&] {
+                    CheckTopicWriteRejected(client, topic);
+                    return true;
+                });
+            }
+            UNIT_ASSERT(env.Kikimr.RunCall([&] { return WriteTopic(otherClient, otherTopic, 1); }));
+
+            auto reader = client.CreateReadSession(NYdb::NTopic::TReadSessionSettings()
+                .ConsumerName("reader").AppendTopics(NYdb::NTopic::TTopicReadSettings(topic)));
+            UNIT_ASSERT(env.Kikimr.RunCall([&] {
+                for (;;) {
+                    UNIT_ASSERT(reader->WaitEvent().Wait(TDuration::Seconds(10)));
+                    auto event = reader->GetEvent(false);
+                    UNIT_ASSERT(event);
+                    if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                        UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), 0);
+                        UNIT_ASSERT_VALUES_EQUAL(start->GetEndOffset(), 1);
+                        start->Confirm();
+                    } else if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                        UNIT_ASSERT_VALUES_EQUAL(data->GetMessages().front().GetData(), "message");
+                        break;
+                    } else if (auto* closed = std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                        UNIT_FAIL(closed->DebugString());
+                    }
+                }
+                return reader->Close(TDuration::Seconds(5));
+            }));
+
+            const auto thawed = env.Wait(env.SetDataReadOnly(false).id());
+            UNIT_ASSERT_VALUES_EQUAL_C(thawed.status(), Ydb::StatusIds::SUCCESS, thawed.DebugString());
+            const auto committed = commitOffset();
+            UNIT_ASSERT_C(committed.IsSuccess(), committed.GetIssues().ToString());
+            UNIT_ASSERT(env.Kikimr.RunCall([&] { return WriteTopic(client, topic, 3); }));
+        }
+
+        Y_UNIT_TEST(ReadOnlyWaitsForAcceptedTopicWritesAndTabletAcknowledgements) {
+            TEnv env;
+            env.Runtime.SetFastSimulatedTime(false);
+            const TString topic = Database + "/Topic";
+            NYdb::NTopic::TTopicClient client(env.Kikimr.GetDriver(),
+                NYdb::NTopic::TTopicClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            CreateTopic(env, client, topic);
+
+            TBlockEvents<TEvPQ::TEvWrite> writes(env.Runtime);
+            const std::string data(600 * 1024, 'x');
+            auto accepted = env.Kikimr.RunInThreadPool([&] { return WriteTopic(client, topic, 1, nullptr, data); });
+            env.Runtime.WaitFor("topic write forwarded to partition", [&] { return !writes.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT(writes.front()->Get()->Msgs.size() > 1);
+
+            ui64 acknowledgedEpoch = 0;
+            TBlockEvents<TEvPersQueue::TEvSetDatabaseReadOnlyResult> acknowledgements(env.Runtime, [&](const auto& ev) {
+                const auto& result = ev->Get()->Record;
+                return result.GetReady() && result.GetEpoch() > acknowledgedEpoch;
+            });
+            const auto freeze = env.SetDataReadOnly(true);
+            env.WaitProgress(freeze.id(), "Waiting for accepted topic mutations to finish");
+            UNIT_ASSERT(acknowledgements.empty());
+
+            writes.Stop().Unblock();
+            UNIT_ASSERT(env.Runtime.WaitFuture(accepted));
+            env.Runtime.WaitFor("topic freeze acknowledgement", [&] { return !acknowledgements.empty(); });
+            UNIT_ASSERT(!env.Get(freeze.id()).ready());
+            const auto& freezeAck = acknowledgements.front()->Get()->Record;
+            acknowledgedEpoch = freezeAck.GetEpoch();
+            const auto tabletId = freezeAck.GetTabletId();
+            acknowledgements.Unblock(1);
+            const auto frozen = env.Wait(freeze.id());
+            UNIT_ASSERT_VALUES_EQUAL_C(frozen.status(), Ydb::StatusIds::SUCCESS, frozen.DebugString());
+            acknowledgements.clear();
+
+            const auto thaw = env.SetDataReadOnly(false);
+            env.WaitProgress(thaw.id(), "OPEN_TOPICS");
+            env.Runtime.WaitFor("topic thaw acknowledgement", [&] { return !acknowledgements.empty(); });
+            UNIT_ASSERT(!env.Get(thaw.id()).ready());
+            acknowledgements.Stop().Unblock();
+            const auto thawed = env.Wait(thaw.id());
+            UNIT_ASSERT_VALUES_EQUAL_C(thawed.status(), Ydb::StatusIds::SUCCESS, thawed.DebugString());
+
+            auto stale = MakeHolder<TEvPersQueue::TEvSetDatabaseReadOnly>();
+            stale->Record.MutableState()->SetEpoch(acknowledgedEpoch);
+            stale->Record.MutableState()->SetReadOnly(true);
+            env.Runtime.SendToPipe(tabletId, env.Sender, stale.Release(), 0, GetPipeConfigWithRetries());
+            const auto rejected = env.Runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvSetDatabaseReadOnlyResult>(env.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::ABORTED));
+            UNIT_ASSERT(env.Kikimr.RunCall([&] { return WriteTopic(client, topic, 2); }));
+        }
+
+        Y_UNIT_TEST(CanFreezeAgainWithResolvedTimestamps) {
+            TEnv env;
+            env.CreateTable(true, true);
+            const auto first = env.SetDataReadOnly(true);
+            const auto firstDone = env.Wait(first.id());
+            UNIT_ASSERT_VALUES_EQUAL_C(firstDone.status(), Ydb::StatusIds::SUCCESS, firstDone.DebugString());
+
+            env.Runtime.SimulateSleep(TDuration::Seconds(2));
+            auto topicTransitions = env.Runtime.AddObserver<TEvPersQueue::TEvSetDatabaseReadOnly>([](auto& ev) {
+                UNIT_ASSERT(ev->Get()->Record.GetState().GetReadOnly());
+            });
+            const auto second = env.SetDataReadOnly(true);
+            UNIT_ASSERT(!second.id().empty());
+            UNIT_ASSERT_UNEQUAL(second.id(), first.id());
+            const auto secondDone = env.Wait(second.id());
+            UNIT_ASSERT_VALUES_EQUAL_C(secondDone.status(), Ydb::StatusIds::SUCCESS, secondDone.DebugString());
+            UNIT_ASSERT(!env.Write("UPSERT INTO `Table` (key, value) VALUES (1, 10);").IsSuccess());
+        }
+
+        Y_UNIT_TEST(ReadOnlyRejectsNewOffsetResetsAndWaitsForAcceptedReset) {
+            using namespace NYdb::NTopic;
+            TEnv env;
+            env.Runtime.SetFastSimulatedTime(false);
+            const TString topic = Database + "/Topic";
+            TTopicClient client(env.Kikimr.GetDriver(),
+                TTopicClientSettings().Database(Database).DiscoveryMode(NYdb::EDiscoveryMode::Off));
+            CreateTopic(env, client, topic);
+
+            // Put both messages in the same blob so a timestamp reset reads its contents.
+            UNIT_ASSERT(env.Kikimr.RunCall([&] {
+                auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
+                    .Path(topic).PartitionId(0).DirectWriteToPartition(false).ProducerId("producer").MessageGroupId("producer")
+                    .Codec(ECodec::RAW).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Minutes(1)));
+                UNIT_ASSERT(writer->Write("one", 1));
+                UNIT_ASSERT(writer->Write("two", 2));
+                return writer->Close(TDuration::Seconds(15));
+            }));
+
+            TBlockEvents<TEvPQ::TEvBlobResponse> blobs(env.Runtime, [](const auto& ev) {
+                return ev->Get()->GetCookie() == NPQ::TPartition::ERequestCookie::ReadBlobForResetOffset;
+            });
+            const auto timestamp = env.Runtime.GetCurrentTime() + TDuration::Days(1);
+            auto accepted = env.Kikimr.RunInThreadPool([&] {
+                return client.ResetOffset(topic, "reader", TResetOffsetSettings().FromWrittenAt(timestamp)
+                    .ClientTimeout(TDuration::Seconds(30))).GetValueSync();
+            });
+            env.Runtime.WaitFor("timestamp reset awaiting blob read", [&] { return !blobs.empty(); }, TDuration::Seconds(30));
+
+            const auto freeze = env.SetDataReadOnly(true);
+            env.WaitProgress(freeze.id(), "Waiting for accepted topic mutations to finish");
+
+            const auto partition = blobs.front()->GetRecipientRewrite();
+            TBlockEvents<TEvKeyValue::TEvResponse> persists(env.Runtime, [&](const auto& ev) {
+                return ev->GetRecipientRewrite() == partition && ev->Get()->Record.WriteResultSize() > 0;
+            });
+            blobs.Stop().Unblock();
+            env.Runtime.WaitFor("reset awaiting offset persistence", [&] { return !persists.empty(); }, TDuration::Seconds(30));
+
+            bool pending = false;
+            auto observer = env.Runtime.AddObserver<TEvPersQueue::TEvSetDatabaseReadOnlyResult>([&](auto& ev) {
+                UNIT_ASSERT(!ev->Get()->Record.GetReady());
+                pending = true;
+            });
+            env.Runtime.WaitFor("freeze result while reset is persisting", [&] { return pending; }, TDuration::Seconds(10));
+            observer.Remove();
+
+            persists.Stop().Unblock();
+            const auto reset = env.Runtime.WaitFuture(accepted);
+            UNIT_ASSERT_C(reset.IsSuccess(), reset.GetIssues().ToString());
+            const auto frozen = env.Wait(freeze.id());
+            UNIT_ASSERT_VALUES_EQUAL_C(frozen.status(), Ydb::StatusIds::SUCCESS, frozen.DebugString());
+
+            const auto rejected = env.Kikimr.RunCall([&] {
+                return client.ResetOffset(topic, "reader", TResetOffsetSettings().Earliest()
+                    .ClientTimeout(TDuration::Seconds(30))).GetValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), NYdb::EStatus::UNAVAILABLE, rejected.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), "Topic mutations are temporarily disabled");
         }
 
     } // Y_UNIT_TEST_SUITE(CmsDatabaseReadOnly)

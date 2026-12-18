@@ -251,7 +251,8 @@ message AlterDatabaseRequest {
     // Storage units to deallocate
     repeated StorageUnits storage_units_to_remove = 14;
 
-    // Blocks DDL and row-table writes; reads remain available.
+    // Blocks DDL, row-table writes, topic writes, and ordinary topic offset commits.
+    // Reads and replication consumer offset commits remain available.
     // Enabling waits for accepted updates and CDC delivery to source topics, not replica application.
     // Before enabling, ensure prior administrative changes are applied; prevent new ones until completion.
     // false removes restrictions; omission preserves mode. Cannot be combined with other database changes.

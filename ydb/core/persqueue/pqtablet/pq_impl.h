@@ -38,6 +38,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
         WRITE_STATE_COOKIE  = 4,
         WRITE_TX_COOKIE = 5,
         READ_TXS_COOKIE = 6,
+        WRITE_DATABASE_READ_ONLY_COOKIE = 7,
     };
 
     void CreatedHook(const TActorContext& ctx) override;
@@ -689,6 +690,25 @@ private:
     void MovePendingDeferredReadSetAcks();
     void AddPendingDeferredReadSetAck(TDeferredReadSetAck&& ack);
     void SendDeferredReadSetAcks(const TActorContext& ctx);
+
+    static constexpr const char* KeyDatabaseReadOnly() { return "_database_read_only"; }
+    bool HasPendingTopicMutations() const;
+    void Handle(TEvPersQueue::TEvSetDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvImmediateTxDone::TPtr& ev);
+    void WriteDatabaseReadOnly(const TActorContext& ctx);
+    void EndWriteDatabaseReadOnly(const NKikimrClient::TResponse& resp, const TActorContext& ctx);
+
+    NKikimrPQ::TDatabaseReadOnlyState DatabaseReadOnly;
+    NKikimrPQ::TDatabaseReadOnlyState RequestedDatabaseReadOnly;
+    std::optional<NKikimrPQ::TDatabaseReadOnlyState> DatabaseReadOnlyInFlight;
+    size_t ImmediateTransactionsInFlight = 0;
+    // The tablet and each outstanding write or message part hold a reference.
+    TIntrusivePtr<TThrRefBase> InFlightTopicWrites = MakeIntrusive<TThrRefBase>();
+
+    void RebuildReplicationConsumers();
+
+    THashSet<TString> ReplicationConsumers;
+    TIntrusivePtr<TThrRefBase> InFlightOffsetResets = MakeIntrusive<TThrRefBase>();
 };
 
 }// NPQ

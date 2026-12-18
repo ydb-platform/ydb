@@ -90,6 +90,9 @@ bool TPartition::TryScheduleResetOffsetReply(const TEvPQ::TEvSetClientInfo& act,
         return false;
     }
     const auto& pending = *act.ResetOffsetReply;
+    if (pending.InFlightOffsetResets) {
+        PersistingOffsetResets = pending.InFlightOffsetResets;
+    }
     Replies.emplace_back(pending.Sender, MakeHolder<TEvPQ::TEvResetOffsetResponse>(
         pending.PartitionId, status, TString(error), pending.Cookie).Release());
     return true;
@@ -106,9 +109,7 @@ void TPartition::ReplyResetOffset(
 }
 
 void TPartition::FinishResetOffset(
-    const TActorId& sender,
-    ui64 cookie,
-    ui32 partitionId,
+    TEvPQ::TEvSetClientInfo::TResetOffsetReply reply,
     const TString& consumer,
     ui64 offset)
 {
@@ -123,11 +124,7 @@ void TPartition::FinishResetOffset(
         TActorId{},
         TEvPQ::TEvSetClientInfo::ESCI_OFFSET);
     event->AllowInactiveRewind = true;
-    event->ResetOffsetReply = TEvPQ::TEvSetClientInfo::TResetOffsetReply{
-        .Sender = sender,
-        .Cookie = cookie,
-        .PartitionId = partitionId,
-    };
+    event->ResetOffsetReply = std::move(reply);
     AddUserAct(event.Release());
     ProcessTxsAndUserActs(ActorContext());
 }
@@ -219,8 +216,11 @@ TMaybe<ui64> TPartition::ResolveResetOffsetFromWrittenAt(
     return Nothing();
 }
 
-void TPartition::RequestResetOffsetBlobs(TEvPQ::TEvResetOffsetRequest::TPtr& ev, TInstant timestamp) {
-    const auto& rec = ev->Get()->Record;
+void TPartition::RequestResetOffsetBlobs(
+    TEvPQ::TEvSetClientInfo::TResetOffsetReply reply,
+    const TString& consumer,
+    TInstant timestamp)
+{
     TVector<const TDataKey*> compactionKeys;
     TVector<const TDataKey*> fastWriteKeys;
     AppendCandidateKeys(CompactionBlobEncoder.DataKeysBody, timestamp, compactionKeys);
@@ -264,26 +264,16 @@ void TPartition::RequestResetOffsetBlobs(TEvPQ::TEvResetOffsetRequest::TPtr& ev,
     collect(compactionKeys, compactionRefs);
     collect(fastWriteKeys, fastWriteRefs);
 
-    const ui64 replyCookie = rec.HasCookie() ? rec.GetCookie() : ev->Cookie;
-    const ui32 partitionId = Partition.OriginalPartitionId;
-
     if (blobs.empty()) {
         TMaybe<ui64> found = ResolveResetOffsetFromWrittenAt(
             compactionRefs, fastWriteRefs, nullptr, timestamp);
-        FinishResetOffset(
-            ev->Sender,
-            replyCookie,
-            partitionId,
-            rec.GetConsumer(),
-            found.GetOrElse(GetAcceptedEndOffset()));
+        FinishResetOffset(std::move(reply), consumer, found.GetOrElse(GetAcceptedEndOffset()));
         return;
     }
 
     ResetOffsetBlobRead = TResetOffsetBlobRead{
-        .Sender = ev->Sender,
-        .Cookie = replyCookie,
-        .PartitionId = partitionId,
-        .Consumer = rec.GetConsumer(),
+        .Reply = std::move(reply),
+        .Consumer = consumer,
         .Timestamp = timestamp,
         .CompactionKeys = std::move(compactionRefs),
         .FastWriteKeys = std::move(fastWriteRefs),
@@ -309,11 +299,11 @@ void TPartition::HandleResetOffsetBlobResponse(TEvPQ::TEvBlobResponse::TPtr& ev)
     const auto* response = ev->Get();
     if (HasError(*response)) {
         ReplyResetOffset(
-            pending.Sender,
-            pending.PartitionId,
+            pending.Reply.Sender,
+            pending.Reply.PartitionId,
             Ydb::StatusIds::GENERIC_ERROR,
             TStringBuilder() << "blob read failed: " << response->Error.ErrorStr,
-            pending.Cookie);
+            pending.Reply.Cookie);
         ProcessResetOffsetPendingEvents();
         return;
     }
@@ -324,12 +314,7 @@ void TPartition::HandleResetOffsetBlobResponse(TEvPQ::TEvBlobResponse::TPtr& ev)
         &response->GetBlobs(),
         pending.Timestamp);
 
-    FinishResetOffset(
-        pending.Sender,
-        pending.Cookie,
-        pending.PartitionId,
-        pending.Consumer,
-        found.GetOrElse(GetAcceptedEndOffset()));
+    FinishResetOffset(std::move(pending.Reply), pending.Consumer, found.GetOrElse(GetAcceptedEndOffset()));
     ProcessResetOffsetPendingEvents();
 }
 
@@ -353,12 +338,18 @@ void TPartition::BeginResetOffset(TEvPQ::TEvResetOffsetRequest::TPtr& ev) {
         return;
     }
 
+    TEvPQ::TEvSetClientInfo::TResetOffsetReply reply{
+        .Sender = ev->Sender,
+        .Cookie = replyCookie,
+        .PartitionId = partitionId,
+        .InFlightOffsetResets = std::move(ev->Get()->InFlightOffsetResets),
+    };
     if (rec.HasFromWrittenAt()) {
-        RequestResetOffsetBlobs(ev, ResetOffsetTimestamp(rec));
+        RequestResetOffsetBlobs(std::move(reply), rec.GetConsumer(), ResetOffsetTimestamp(rec));
         return;
     }
 
-    FinishResetOffset(ev->Sender, replyCookie, partitionId, rec.GetConsumer(), ResolveResetOffset(rec));
+    FinishResetOffset(std::move(reply), rec.GetConsumer(), ResolveResetOffset(rec));
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvResetOffsetRequest::TPtr& ev) {

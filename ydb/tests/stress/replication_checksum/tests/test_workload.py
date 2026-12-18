@@ -72,6 +72,11 @@ class TestReplicationChecksumWorkload(StressFixture):
         phase("run")
         phase("run")  # The recovery pass reuses the prepared tables.
         phase("clean")
+        # A partial prepare can leave only the source. Cleanup can also be retried.
+        with ydb.QuerySessionPool(self.driver) as pool:
+            pool.execute_with_retries(f"CREATE TABLE `{self.database}/{path}_source` (id Uint64, PRIMARY KEY (id))")
+        phase("clean")
+        phase("clean")
         entries = self.driver.scheme_client.list_directory(self.database).children
         assert not any(entry.name.startswith(path) for entry in entries)
 
@@ -95,6 +100,14 @@ def test_resume_drains_checkpoint_still_in_cdc(workload, monkeypatch):
     workload.resume()
     workload.target.wait_attempt.assert_called_once_with(pending)
     workload.verify.assert_called_once()
+
+
+def test_cleanup_after_mismatch(workload):
+    workload.resume = Mock(side_effect=AssertionError("mismatched comparison"))
+    with pytest.raises(AssertionError, match="mismatched comparison"):
+        workload.run(1, phase="clean")
+    workload.dst.query.assert_called_once_with(f"DROP ASYNC REPLICATION `{workload.target.replication}` CASCADE", True)
+    workload.src.drop_table.assert_called_once_with(workload.target.source)
 
 
 @pytest.mark.parametrize("pending", [False, True])

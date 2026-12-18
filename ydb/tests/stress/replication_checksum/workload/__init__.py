@@ -232,6 +232,18 @@ class Workload(WorkloadBase):
             raise AssertionError(f"Missing or mismatched comparison from previous run: {status}")
         self.verify()
 
+    def clean(self, cleanup):
+        target = self.target
+        source = self.src.describe(target.source)
+        if source is not None:
+            cleanup.callback(self.src.drop_table, target.source)
+        if self.dst.describe(target.replication) is not None:
+            cleanup.callback(self.drop_replication)
+            if source is not None and self.dst.describe(target.destination) is not None:
+                self.resume()
+        elif self.dst.describe(target.destination) is not None:
+            self.dst.drop_table(target.destination)
+
     def run(self, duration, phase=None):
         with ExitStack() as cleanup:
             if phase in (None, "prepare"):
@@ -239,12 +251,11 @@ class Workload(WorkloadBase):
                 if phase == "prepare":
                     cleanup.pop_all()  # The stability runner starts a separate process for each phase.
                     return
+            elif phase == "clean":
+                self.clean(cleanup)
+                return
             else:
                 self.resume()
-                if phase == "clean":
-                    self.drop_replication()
-                    self.src.drop_table(self.target.source)
-                    return
 
             try:
                 run_thread_workloads([self], self.stop, duration)

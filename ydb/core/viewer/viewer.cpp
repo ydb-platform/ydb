@@ -163,7 +163,6 @@ public:
         NActors::TMon* mon = AppData(ctx)->Mon;
         if (mon) {
             TVector<TString> databaseAllowedSIDs;
-            TVector<TString> viewerAllowedSIDs;
             TVector<TString> monitoringAllowedSIDs;
             TVector<TString> administrationAllowedSIDs;
             {
@@ -176,14 +175,14 @@ public:
                 const auto& protoAllowedSIDs = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetViewerAllowedSIDs();
                 for (const auto& sid : protoAllowedSIDs) {
                     databaseAllowedSIDs.emplace_back(sid);
-                    viewerAllowedSIDs.emplace_back(sid);
+                    ViewerAllowedSIDs.emplace_back(sid);
                 }
             }
             {
                 const auto& protoAllowedSIDs = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetMonitoringAllowedSIDs();
                 for (const auto& sid : protoAllowedSIDs) {
                     databaseAllowedSIDs.emplace_back(sid);
-                    viewerAllowedSIDs.emplace_back(sid);
+                    ViewerAllowedSIDs.emplace_back(sid);
                     monitoringAllowedSIDs.emplace_back(sid);
                 }
             }
@@ -191,7 +190,7 @@ public:
                 const auto& protoAllowedSIDs = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetAdministrationAllowedSIDs();
                 for (const auto& sid : protoAllowedSIDs) {
                     databaseAllowedSIDs.emplace_back(sid);
-                    viewerAllowedSIDs.emplace_back(sid);
+                    ViewerAllowedSIDs.emplace_back(sid);
                     monitoringAllowedSIDs.emplace_back(sid);
                     administrationAllowedSIDs.emplace_back(sid);
                 }
@@ -222,7 +221,7 @@ public:
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
                 .AuthMode = requireCountersAuth ? TMon::EAuthMode::Enforce : TMon::EAuthMode::Disabled,
-                .AllowedSIDs = requireCountersAuth ? viewerAllowedSIDs : TVector<TString>(),
+                .AllowedSIDs = requireCountersAuth ? ViewerAllowedSIDs : TVector<TString>(),
             });
             // Healthcheck: extract user token for handler-side checks.
             // Do not enforce monitoring AllowedSIDs here.
@@ -237,14 +236,14 @@ public:
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
                 .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = viewerAllowedSIDs,
+                .AllowedSIDs = ViewerAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "pdisk",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
                 .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = viewerAllowedSIDs,
+                .AllowedSIDs = ViewerAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "operation",
@@ -392,7 +391,6 @@ public:
                     {"/viewer/commit_offset", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/hotkeys", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/put_record", {EViewerEndpointAccessType::Database, true}},
-                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/whoami", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/query", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/acl", {EViewerEndpointAccessType::Database, true}},
@@ -401,6 +399,8 @@ public:
                     {"/viewer/computation_graph", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/storage_stats", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/database_stats", {EViewerEndpointAccessType::Database, true}},
+                    // Tenant info checks the required access level and database parameter per HTTP method.
+                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     // The effective access level of healthcheck endpoint is checked in the handler:
                     // it requires the Monitoring level, except for the prometheus format,
                     // which is checked separately (see RequireHealthcheckAuthentication).
@@ -441,7 +441,7 @@ public:
                     case EViewerEndpointAccessType::Monitoring:
                         return {TMon::EAuthMode::Enforce, monitoringAllowedSIDs};
                     case EViewerEndpointAccessType::Viewer:
-                        return {TMon::EAuthMode::Enforce, viewerAllowedSIDs};
+                        return {TMon::EAuthMode::Enforce, ViewerAllowedSIDs};
                     case EViewerEndpointAccessType::Database:
                         return {TMon::EAuthMode::Enforce, databaseAllowedSIDs};
                     case EViewerEndpointAccessType::Any: {
@@ -509,6 +509,11 @@ public:
         return IsAdministrator(AppData(), userTokenObject)
             || IsTokenAllowed(userTokenObject, AppData()->DomainsConfig.GetSecurityConfig().GetMonitoringAllowedSIDs())
             || IsTokenAllowed(userTokenObject, AppData()->DomainsConfig.GetSecurityConfig().GetViewerAllowedSIDs());
+    }
+
+    bool CheckViewerAllowedSIDs(const TRequestState& request) override {
+        // Match TMon's combined list even when one of the individual SID lists is empty.
+        return IsTokenAllowed(request.GetUserTokenObject(), ViewerAllowedSIDs);
     }
 
     static bool IsStaticGroup(ui32 groupId) {
@@ -697,6 +702,7 @@ private:
     std::mutex JsonHandlersMutex;
     std::unordered_map<TString, TString> Redirect307;
     THashMap<TString, TEndpointAccessSettings> EndpointAccess;
+    TVector<TString> ViewerAllowedSIDs;
     const TKikimrRunConfig KikimrRunConfig;
     std::unordered_multimap<NKikimrViewer::EObjectType, TVirtualHandler> VirtualHandlersByParentType;
     std::unordered_map<NKikimrViewer::EObjectType, TContentHandler> ContentHandlers;
@@ -775,15 +781,12 @@ private:
         if (!IsDatabaseAccessEndpoint(path)) {
             return EDatabaseScopedRequestValidationResult::Ok;
         }
-        if (!IsStrictDatabaseOnlyToken(AppData(), serializedToken)) {
-            return EDatabaseScopedRequestValidationResult::Ok;
-        }
         const auto itAccess = EndpointAccess.find(path);
-        if (itAccess != EndpointAccess.end() && itAccess->second.RequireDatabaseParam) {
-            if (ExtractHttpDatabaseParam(params, method, body, contentType).empty()) {
-                error = TStringBuilder() << "`database` is required for " << path;
-                return EDatabaseScopedRequestValidationResult::DatabaseRequired;
-            }
+        if (itAccess != EndpointAccess.end() && itAccess->second.RequireDatabaseParam
+            && IsStrictDatabaseOnlyToken(AppData(), serializedToken)
+            && ExtractHttpDatabaseParam(params, method, body, contentType).empty()) {
+            error = TStringBuilder() << "`database` is required for " << path;
+            return EDatabaseScopedRequestValidationResult::DatabaseRequired;
         }
         return EDatabaseScopedRequestValidationResult::Ok;
     }
@@ -975,6 +978,9 @@ private:
             info["description"] = "YDB API for external introspection";
         }
         yaml["paths"] = GetSwaggerPathsYaml();
+        auto bearer = yaml["components"]["securitySchemes"]["bearerAuth"];
+        bearer["type"] = "http";
+        bearer["scheme"] = "bearer";
 
         return yaml;
     }

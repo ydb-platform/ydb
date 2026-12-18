@@ -36,6 +36,7 @@
 #include "viewer_storage_usage.h"
 #include "viewer_tabletcounters.h"
 #include "viewer_tenantinfo.h"
+#include "viewer_tenantinfo_access.h"
 #include "viewer_tenants.h"
 #include "viewer_topicinfo.h"
 #include "viewer_whoami.h"
@@ -276,7 +277,9 @@ void InitViewerHiveStatsJsonHandler(TJsonHandlers& handlers) {
 }
 
 void InitViewerTenantInfoJsonHandler(TJsonHandlers &handlers) {
-    handlers.AddHandler("/viewer/tenantinfo", new THttpHandler<TJsonTenantInfo>(TJsonTenantInfo::GetSwagger()), 9);
+    auto swagger = TJsonTenantInfo::GetSwagger();
+    swagger["post"] = GetTenantInfoAccessSwagger();
+    handlers.AddHandler("/viewer/tenantinfo", new THttpHandler<TJsonTenantInfo>(swagger), 9);
 }
 
 void InitViewerWhoAmIJsonHandler(TJsonHandlers& handlers) {

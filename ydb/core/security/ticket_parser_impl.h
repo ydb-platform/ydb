@@ -508,20 +508,37 @@ private:
         }
     }
 
-    template <typename TTokenRecord>
-    void AccessServiceBulkAuthorize(const TString& key, TTokenRecord& record) const {
-        auto request = CreateAccessServiceRequest<TEvAccessServiceBulkAuthorizeRequest>(key, record);
+    void SetAccessServiceToken(NCloud::TEvAccessService::TEvBulkAuthorizeRequest& request) const {
         if (Config.HasAccessServiceTokenName() && Config.GetTokenManager().GetEnable()) {
             auto it = ServiceTokens.find(Config.GetAccessServiceTokenName());
             if (it != ServiceTokens.end()) {
-                request->Token = it->second;
+                request.Token = it->second;
                 YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Create BulkAuthorize request",
-                    {"token", MaskTicket(request->Token)},
-                    {"peerName", record.TraceContext.PeerName},
-                    {"requestId", record.TraceContext.RequestId}
+                    {"token", MaskTicket(request.Token)},
+                    {"peerName", request.PeerName},
+                    {"requestId", request.RequestId}
                 );
             }
         }
+    }
+
+    // TEvAuthorizeTicket indexes permissions by name. Forward resource-specific
+    // batches directly so the caller receives every denial with its resource path.
+    void Handle(NCloud::TEvAccessService::TEvBulkAuthorizeRequest::TPtr& ev) {
+        if (!AccessServiceValidator) {
+            auto response = MakeHolder<NCloud::TEvAccessService::TEvBulkAuthorizeResponse>();
+            response->Status = NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, "Access Service is disabled");
+            Send(ev->Sender, response.Release(), 0, ev->Cookie);
+            return;
+        }
+        SetAccessServiceToken(*ev->Get());
+        this->Forward(ev, AccessServiceValidator);
+    }
+
+    template <typename TTokenRecord>
+    void AccessServiceBulkAuthorize(const TString& key, TTokenRecord& record) const {
+        auto request = CreateAccessServiceRequest<TEvAccessServiceBulkAuthorizeRequest>(key, record);
+        SetAccessServiceToken(*request);
         TStringBuilder requestForPermissions;
         for (const auto& [permissionName, permissionRecord] : record.Permissions) {
             auto action = request->Request.mutable_actions()->add_items();
@@ -2530,6 +2547,7 @@ public:
             hFunc(TEvLdapAuthProvider::TEvEnrichGroupsResponse, Handle);
             hFunc(TEvExternalIdpProvider::TEvAuthenticateResponse, Handle);
             hFunc(NCloud::TEvAccessService::TEvAuthenticateResponse, Handle);
+            hFunc(NCloud::TEvAccessService::TEvBulkAuthorizeRequest, Handle);
             hFunc(NCloud::TEvAccessService::TEvBulkAuthorizeResponse, Handle);
             hFunc(NCloud::TEvUserAccountService::TEvGetUserAccountResponse, Handle);
             hFunc(NCloud::TEvServiceAccountService::TEvGetServiceAccountResponse, Handle);

@@ -4,6 +4,8 @@
 
 #include <ydb/library/aclib/user_context.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NDataShard {
 
 TString CheckUploadKeySizeLimit(TConstArrayRef<TCell> keys) {
@@ -149,6 +151,25 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     }
 
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
+
+    if (!fillIfUnset && writeTableId == localTableId) {
+        const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
+        const bool fillsOrdinaryDefaults = upsertIfExists && !valueIds.empty()
+            && AllOf(valueIds, [&](ui32 id) {
+                const auto* column = tableInfo.Columns.FindPtr(id);
+                return column && column->IsBuildInProgress && !column->IsStoredGenerated;
+            });
+        if (!fillsOrdinaryDefaults && AnyOf(tableInfo.Columns, [&](const auto& entry) {
+            const auto& [id, column] = entry;
+            return column.IsStoredGenerated && (column.IsBuildInProgress || !IsIn(valueIds, id));
+        })) {
+            // A raw upload does not evaluate generated expressions. Old imports may
+            // omit the schema version, so enforce this against the live table.
+            SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
+                "Upload requires a ready table and values for all STORED generated columns");
+            return true;
+        }
+    }
 
     if constexpr (std::is_same_v<TEvRequest, TEvDataShard::TEvUploadRowsRequest>) {
         if (record.HasFencedRows()) {

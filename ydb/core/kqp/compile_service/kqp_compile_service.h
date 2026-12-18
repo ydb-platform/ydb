@@ -101,11 +101,13 @@ struct TQueryCacheReadOptions {
     EWarmupAttributionMode Warmup;
     bool HasExpensiveFilter;
     TFunctionRef<bool(const TQueryCacheRecord&)> Accept;
+    const TIntrusivePtr<TKqpDbCounters>& DbCounters;
+    bool CountMiss;
 };
 
 struct TQueryCacheRead {
     TQueryCacheRecord Record;
-    // V1 reports size on lookup. V2 publishes its gauges under the cache lock on mutation.
+    // Only V1 delegates size and hit reporting to the caller.
     std::optional<size_t> Entries;
     ui64 Bytes = 0;
     bool CountWarmup = false;
@@ -121,6 +123,8 @@ struct TQueryCacheLookupContext {
     const TActorId& Sender;
     const TActorContext& ActorContext;
     EWarmupAttributionMode Warmup;
+    // A session miss is retried by the compile service. Only its final lookup counts the miss.
+    bool CountMiss = false;
 };
 
 enum class ECacheMissPolicy {

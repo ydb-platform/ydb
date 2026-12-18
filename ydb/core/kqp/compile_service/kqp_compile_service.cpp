@@ -947,6 +947,7 @@ private:
             .Sender = ev->Sender,
             .ActorContext = ctx,
             .Warmup = request.IsWarmupCompilation ? EWarmupAttributionMode::Warmup : EWarmupAttributionMode::Client,
+            .CountMiss = !request.Split,
         });
 
         TString revalidateUid;
@@ -979,7 +980,9 @@ private:
             return;
         }
         if (request.Uid && !source) {
-            Counters->ReportQueryCacheHit(dbCounters, false);
+            if (!CompileCacheV2) {
+                Counters->ReportQueryCacheHit(dbCounters, false);
+            }
             YDB_LOG_DEBUG_CTX(ctx, "Query not found",
                 {"sender", ev->Sender},
                 {"queryUid", *request.Uid});
@@ -1021,7 +1024,7 @@ private:
 
         // Report the miss before queueing, even if the request is later rejected,
         // times out or is cancelled. SPLIT is not a cache lookup.
-        if (compileSettings.Action == ECompileActorAction::COMPILE) {
+        if (!CompileCacheV2 && compileSettings.Action == ECompileActorAction::COMPILE) {
             Counters->ReportQueryCacheHit(compileRequest.DbCounters, false);
         }
 
@@ -1337,7 +1340,7 @@ private:
         YDB_LOG_DEBUG_CTX(ctx, "Received check queries TTL timeout");
 
         auto evicted = QueryCache->EraseExpiredQueries();
-        if (evicted != 0) {
+        if (!CompileCacheV2 && evicted != 0) {
             Counters->CompileQueryCacheEvicted->Add(evicted);
         }
 
@@ -1391,7 +1394,7 @@ private:
                 {"queryUid", result->Uid}, {"graphBytes", graph->ByteSize()},
                 {"usedBytes", Counters->PreCboGraphBytes->Val()}, {"budgetBytes", Counters->PreCboGraphBudgetBytes->Val()});
         }
-        if (published.Evicted) {
+        if (!CompileCacheV2 && published.Evicted) {
             Counters->CompileQueryCacheEvicted->Add(published.Evicted);
         }
         if (published.Inserted) {
@@ -1399,7 +1402,7 @@ private:
                 {"queryId", result->Query->SerializeToString()});
             // A graph has one publication token. Its typed form is compiled on first use.
             if (rule.ExplicitPrepare && published.Record.GetPlan() && !result->Query->QueryParameterTypes()) {
-                if (const auto evicted = InsertPreparingQuery(ctx, result)) {
+                if (const auto evicted = InsertPreparingQuery(ctx, result); !CompileCacheV2 && evicted) {
                     Counters->CompileQueryCacheEvicted->Add(evicted);
                 }
             }
@@ -1963,18 +1966,21 @@ TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>
         return true;
     };
     auto read = cache.Lookup({uid.Get(), query.Get(), request.DisablePgCompatibility},
-        {request.Promote, request.Warmup, hasTempTables, accept});
+        {request.Promote, request.Warmup, hasTempTables, accept, request.DbCounters, request.CountMiss});
     if (rejectedOwnerSid) {
         YDB_LOG_NOTICE_CTX(request.ActorContext, "Non-matching user sid for query",
             {"sender", request.Sender}, {"queryUid", *uid},
             {"expectedSid", *rejectedOwnerSid}, {"actualSid", request.UserSid});
     }
+    const auto plan = read.Record.GetPlan();
     if (read.Entries) {
         *request.Counters->CompileQueryCacheSize = *read.Entries;
         *request.Counters->CompileQueryCacheBytes = read.Bytes;
+        if (plan) {
+            request.Counters->ReportQueryCacheHit(request.DbCounters, true);
+        }
     }
-    if (auto plan = read.Record.GetPlan()) {
-        request.Counters->ReportQueryCacheHit(request.DbCounters, true);
+    if (plan) {
         if (read.CountWarmup) {
             request.Counters->WarmupHitsInWindow->Inc();
             request.Counters->WarmupSavedCompileMs->Add(plan->CompilationDuration.MilliSeconds());

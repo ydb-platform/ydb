@@ -586,11 +586,17 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(!cache->LookupByUid("b", false)); // lazy expiry
         check(0, 0);
         UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 2);
         check(0, 0);
+        cache->Publish(a, {.OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(MakeResult("c", "SELECT 3"), {.OnMiss = ECacheMissPolicy::Insert});
         cache->Publish(b, {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 3);
+        UNIT_ASSERT(cache->EraseByUid("c"));
         check(1, 10);
         cache->Clear();
         check(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 3);
     }
 
     // Snapshots have their own byte budget: one that does not fit is stored as its plan.

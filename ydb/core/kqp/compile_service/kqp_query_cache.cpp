@@ -104,6 +104,9 @@ public:
             auto stored = InsertLocked(result->Uid, std::move(fresh), now, dropped);
             entry = &stored.Value;
             evicted = stored.Evicted;
+            if (Counters && evicted) {
+                Counters->CompileQueryCacheEvicted->Add(evicted);
+            }
             if (Enabled) {
                 if (pgModeChanged) {
                     QueryIndex.try_emplace(*result->Query, result->Uid);
@@ -208,6 +211,7 @@ public:
         const auto now = NowFor(options.Promote);
         const bool countAccess = options.Warmup != EWarmupAttributionMode::Warmup;
         TQueryCacheRead read{};
+        bool accepted = true;
         {
             TDropped dropped;
             TGuard<TAdaptiveLock> guard(Lock);
@@ -217,22 +221,16 @@ public:
                 read.Record = entry->Record;
             }
             if (entry && !options.HasExpensiveFilter) {
-                if (!options.Accept(read.Record)) {
-                    read.Record = {};
-                    return read;
-                }
-                if (countAccess && read.Record.GetPlan()) {
+                accepted = options.Accept(read.Record);
+                if (accepted && countAccess && read.Record.GetPlan()) {
                     ++entry->AccessCount;
                 }
             }
         }
         if (read.Record && options.HasExpensiveFilter) {
             // Validate session-local names outside the shared lock. Count only the same publication.
-            if (!options.Accept(read.Record)) {
-                read.Record = {};
-                return read;
-            }
-            if (auto plan = read.Record.GetPlan(); plan && countAccess) {
+            accepted = options.Accept(read.Record);
+            if (auto plan = read.Record.GetPlan(); accepted && plan && countAccess) {
                 TDropped dropped;
                 TGuard<TAdaptiveLock> guard(Lock);
                 auto* entry = FindEntryLocked(plan->Uid, false, now, dropped);
@@ -241,8 +239,15 @@ public:
                 }
             }
         }
-        auto plan = read.Record.GetPlan();
-        if (plan || !read.Record) {
+        if (!accepted) {
+            read.Record = {};
+        }
+        const auto plan = read.Record.GetPlan();
+        // A graph still requires compilation, so only an accepted physical plan is a hit.
+        if (Counters && (plan || options.CountMiss)) {
+            Counters->ReportQueryCacheHit(options.DbCounters, bool(plan));
+        }
+        if (accepted && (plan || !read.Record)) {
             read.CountWarmup = ObserveWarmupLookup(options.Warmup, plan);
         }
         return read;
@@ -291,7 +296,11 @@ public:
     }
 
     size_t EraseExpiredQueries() override {
-        return TBase::EraseExpired();
+        const auto expired = TBase::EraseExpired();
+        if (Counters && expired) {
+            Counters->CompileQueryCacheEvicted->Add(expired);
+        }
+        return expired;
     }
 
     void Clear() override {

@@ -1,4 +1,5 @@
 #pragma once
+#include "compaction_cpu.h"
 #include "contexts.h"
 #include "fetching_executor.h"
 
@@ -63,6 +64,7 @@ private:
     TCurrentContext CurrentContext;
     std::shared_ptr<TEnvironment> Environment;
     const NConveyorComposite::ESpecialTaskCategory ConveyorCategory;
+    std::shared_ptr<TCompactionCpu> CompactionCpu;
     bool IsFinishedFlag = false;
 
 public:
@@ -105,7 +107,8 @@ public:
         const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory);
 
     static void StartFullPortionsFetching(TRequestInput&& input, std::shared_ptr<IFetchCallback>&& callback,
-        const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory);
+        const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory,
+        std::shared_ptr<TCompactionCpu> compactionCpu = {});
 
     static void StartColumnsFetching(TRequestInput&& input, const std::shared_ptr<NReader::NCommon::TColumnsSetIds>& entityIds,
         std::shared_ptr<IFetchCallback>&& callback, const std::shared_ptr<TEnvironment>& environment,
@@ -139,6 +142,10 @@ public:
         return CurrentContext;
     }
 
+    const std::shared_ptr<TCompactionCpu>& GetCompactionCpu() const {
+        return CompactionCpu;
+    }
+
     void SetStage(const EFetchingStage stage) {
         Callback->OnStageStarting(stage);
         Guard.SetState(stage);
@@ -154,6 +161,7 @@ public:
         IsFinishedFlag = true;
         SetStage(EFetchingStage::Error);
         Callback->OnError(errMessage);
+        CompactionCpu.reset();
     }
 
     void OnFinished() {
@@ -166,6 +174,7 @@ public:
         IsFinishedFlag = true;
         SetStage(EFetchingStage::Finished);
         Callback->OnFinished(std::move(CurrentContext));
+        CompactionCpu.reset();
     }
 
     bool IsAborted() const {

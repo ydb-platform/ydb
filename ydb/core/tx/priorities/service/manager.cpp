@@ -12,10 +12,14 @@ void TManager::AllocateNext() {
         auto& waitRequest = WaitingQueue.begin()->second;
         auto it = Clients.find(waitRequest.GetClientId());
         YDB_LOG_VERIFY(it != Clients.end());
+        it->second.SetLastPriority(std::nullopt);
+        if (!waitRequest.GetRequest()->TryAcquireResources()) {
+            WaitingQueue.erase(WaitingQueue.begin());
+            continue;
+        }
         UsedCount += waitRequest.GetSize();
         Counters->Using->Add(waitRequest.GetSize());
         it->second.MutableCount() += waitRequest.GetSize();
-        it->second.SetLastPriority(std::nullopt);
         waitRequest.GetRequest()->OnAllocated(std::make_shared<TAllocationGuard>(ServiceActorId, waitRequest.GetClientId(), waitRequest.GetSize()));
         WaitingQueue.erase(WaitingQueue.begin());
     }

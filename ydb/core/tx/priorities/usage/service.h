@@ -39,7 +39,7 @@ public:
         YDB_LOG_VERIFY(request);
         if (TSelf::IsEnabled()) {
             NActors::TActorContext::AsActorContext().Send(MakeServiceId(), new TEvExecution::TEvAsk(clientId, count, request, priority));
-        } else {
+        } else if (request->TryAcquireResources()) {
             request->OnAllocated(std::make_shared<TAllocationGuard>(NActors::TActorId(), clientId, count));
         }
     }
@@ -47,7 +47,7 @@ public:
         YDB_LOG_VERIFY(request);
         if (TSelf::IsEnabled()) {
             NActors::TActorContext::AsActorContext().Send(MakeServiceId(), new TEvExecution::TEvAskMax(clientId, count, request, priority));
-        } else {
+        } else if (request->TryAcquireResources()) {
             request->OnAllocated(std::make_shared<TAllocationGuard>(NActors::TActorId(), clientId, count));
         }
     }

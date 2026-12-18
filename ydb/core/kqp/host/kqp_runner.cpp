@@ -318,6 +318,11 @@ private:
             }
         }
 
+        const auto& physical = queryCtx->PreparingQuery->GetPhysicalQuery();
+        if (physical.TransactionsSize() && physical.GetTransactions(0).GetSchemeOperation().HasPublishChecksum()) {
+            return MakeKikimrResultHolder(PrepareChecksumPublication(*SessionCtx, cluster, dataQueryBlocks, ctx));
+        }
+
         const bool sysColumnsEnabled = TransformCtx->Config->SystemColumnsEnabled();
         auto kqlQueryBlocks = BuildKqlQuery(dataQueryBlocks, *TransformCtx->Tables, ctx, sysColumnsEnabled, OptimizeCtx, TypesCtx);
         if (!kqlQueryBlocks) {
@@ -366,6 +371,7 @@ private:
             .AddCommonOptimization()
             .Add(CreateKqpConstantFoldingTransformer(OptimizeCtx, *typesCtx, Config), "ConstantFolding")
             .Add(CreateKqpColumnStatisticsRequester(Config, *typesCtx, SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem), "ColumnStatisticsRequester")
+            .Add(CreateKqpJoinKeyCastsTransformer(OptimizeCtx, *typesCtx), "CastJoinKeys")
             .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
             .Add(CreateKqpLogOptTransformer(OptimizeCtx, *typesCtx, Config), "LogicalOptimize")
             .Add(CreateLogicalDataProposalsInspector(*typesCtx), "ProvidersLogicalOptimize")

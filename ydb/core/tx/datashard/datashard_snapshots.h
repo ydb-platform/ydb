@@ -33,6 +33,8 @@ public:
         FlagTimeout = (1ULL << 1),
         // Snapshot created using a scheme tx (only another scheme tx may delete it)
         FlagScheme = (1ULL << 2),
+        // The terminal records for this checksum checkpoint were enqueued.
+        FlagChecksumResultPublished = (1ULL << 3),
         // Flag for removed (but not yet deleted) snapshots
         FlagRemoved = (1ULL << 63),
     };
@@ -191,7 +193,7 @@ public:
 
     void PersistAddSnapshot(NIceDb::TNiceDb& db, const TSnapshotKey& key, const TString& name, ui64 flags, TDuration timeout);
     void PersistRemoveSnapshot(NIceDb::TNiceDb& db, const TSnapshotKey& key);
-    void PersistUpdateSnapshotFlags(NIceDb::TNiceDb& db, const TSnapshotKey& key);
+    void PersistAddSnapshotFlags(NIceDb::TNiceDb& db, const TSnapshotKey& key, ui64 flags);
     void PersistRemoveAllSnapshots(NIceDb::TNiceDb& db);
 
     void Fix_KIKIMR_14259(NTable::TDatabase& db);

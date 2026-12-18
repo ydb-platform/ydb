@@ -285,21 +285,8 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             return false;
         }
 
-        const auto& partitions = description.GetPartitions();
-        if (partitions.empty()) {
+        if (description.GetPartitions().empty()) {
             error = "Source topic has no partitions";
-            return false;
-        }
-        if (IsSwitchover(Config)) {
-            // The creator compares the source graph with the existing destination.
-            return true;
-        }
-        const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
-            return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
-                || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
-        });
-        if (invalidPartition != partitions.end()) {
-            error = "Topic replication requires unsplit contiguous partitions";
             return false;
         }
         return true;

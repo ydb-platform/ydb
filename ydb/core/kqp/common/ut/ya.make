@@ -5,11 +5,13 @@ FORK_SUBTESTS()
 SIZE(SMALL)
 
 SRCS(
+    kqp_query_request_ut.cpp
     kqp_tli_ut.cpp
     dynamic_function_registry_ut.cpp
 )
 
 PEERDIR(
+    ydb/core/grpc_services/local_rpc
     ydb/core/kqp/common
     ydb/core/kqp/ut/common
     yql/essentials/minikql

@@ -167,10 +167,10 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_server_auto_and_off_prevent_future_dispatch(self):
         e = await self.make()
-        browser_task = asyncio.create_task(self.run_browser("auto_off"))
+        # Report browser failures before polling for the resulting mode revision.
+        await self.run_browser("auto_off")
         await e.controller.until(lambda state: state["mode"] == "observe" and int(state["mode_revision"]) >= 3,
                                  "browser Auto then Off acknowledgement")
-        await browser_task
         await e.blame("b")
         await e.controller.until(lambda state: state["decision"]["kind"] == "READY", "Off still evaluates policy")
         await e.quiet(1)

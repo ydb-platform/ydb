@@ -320,7 +320,9 @@ Y_UNIT_TEST_SUITE(KqpIntervalColumnShard) {
             }
         };
         check(NScheme::NTypeIds::Date, arrow::uint16(), NUdf::MAX_DATE - 1);
+        check(NScheme::NTypeIds::Datetime, arrow::int32(), NUdf::MAX_DATETIME - 1);
         check(NScheme::NTypeIds::Datetime, arrow::uint32(), NUdf::MAX_DATETIME - 1);
+        check(NScheme::NTypeIds::Timestamp, arrow::int64(), NUdf::MAX_TIMESTAMP - 1);
         check(NScheme::NTypeIds::Timestamp, arrow::uint64(), NUdf::MAX_TIMESTAMP - 1);
         check(NScheme::NTypeIds::Timestamp, arrow::timestamp(arrow::TimeUnit::MICRO), NUdf::MAX_TIMESTAMP - 1);
         check(NScheme::NTypeIds::Interval, arrow::duration(arrow::TimeUnit::MICRO), MaxValidInterval);

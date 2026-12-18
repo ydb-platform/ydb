@@ -640,7 +640,16 @@ private:
                 return validate(static_cast<const arrow::DurationArray&>(*column));
             }
         }
+        // InplaceConvertColumns reuses the signed integer buffers after validation.
+        if constexpr (std::is_same_v<TYdb, NUdf::TDatetime>) {
+            if (column->type_id() == arrow::Type::INT32) {
+                return validate(static_cast<const arrow::Int32Array&>(*column));
+            }
+        }
         if constexpr (std::is_same_v<TYdb, NUdf::TTimestamp>) {
+            if (column->type_id() == arrow::Type::INT64) {
+                return validate(static_cast<const arrow::Int64Array&>(*column));
+            }
             if (column->type_id() == arrow::Type::TIMESTAMP) {
                 return validate(static_cast<const arrow::TimestampArray&>(*column));
             }

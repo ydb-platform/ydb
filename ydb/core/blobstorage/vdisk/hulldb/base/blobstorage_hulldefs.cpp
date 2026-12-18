@@ -127,9 +127,9 @@ namespace NKikimr {
         , HullCompStorageRatioMaxCalcDuration(hullCompStorageRatioMaxCalcDuration)
         , HullCompLevel0MaxSstsAtOnce(hullCompLevel0MaxSstsAtOnce)
         , HullCompSortedPartsNum(hullCompSortedPartsNum)
-        , CompactionStrategyGroup(VCtx->VDiskCounters, "subsystem", "compstrategy")
-        , LsmHullGroup(VCtx->VDiskCounters, "subsystem", "lsmhull")
-        , LsmHullSpaceGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
+        , CompactionStrategyGroup(VCtx->VDiskCounters.Regular, "subsystem", "compstrategy")
+        , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
+        , LsmHullSpaceGroup(VCtx->VDiskCounters.Regular, "subsystem", "outofspace")
     {}
 
 } // NKikimr

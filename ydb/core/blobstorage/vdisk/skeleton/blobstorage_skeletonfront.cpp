@@ -208,7 +208,7 @@ namespace NKikimr {
                     const TString &name,
                     ui64 maxInFlightCount,
                     ui64 maxInFlightCost,
-                    TIntrusivePtr<::NMonitoring::TDynamicCounters> skeletonFrontGroup)
+                    NMonGroup::TCounterGroups skeletonFrontGroup)
                 : VDiskLogPrefix(logPrefix)
                 , InFlightCount(0)
                 , InFlightCost(0)
@@ -229,14 +229,16 @@ namespace NKikimr {
                 , SkeletonFrontCostProcessed(MakeCounter(skeletonFrontGroup, "CostProcessed", true, true))
             {
                 SkeletonFrontMaxInFlightCount.Init(MakeCounter(skeletonFrontGroup, "MaxInFlightCount", false, false));
-                IdleLight.Initialize(skeletonFrontGroup, TLightCounterConfig::Create().WithGreenMs("SkeletonFront/" + Name + "/" + "BusyTimeMsPerSec"));
+                IdleLight.Initialize(skeletonFrontGroup.Regular, TLightCounterConfig::Create().WithGreenMs("SkeletonFront/" + Name + "/" + "BusyTimeMsPerSec"));
             }
 
-            ::NMonitoring::TDynamicCounters::TCounterPtr MakeCounter(TIntrusivePtr<::NMonitoring::TDynamicCounters> skeletonFrontGroup, const TString& sensorType, bool derivative, bool reportOnlyIfExtendedSensors) {
-                if (reportOnlyIfExtendedSensors && !NMonGroup::IsExtendedVDiskCounters()) {
-                    return skeletonFrontGroup->GetCounter("SkeletonFront/" + Name + "/" + sensorType, derivative, NMonitoring::TCountableBase::EVisibility::Private);
+            ::NMonitoring::TDynamicCounters::TCounterPtr MakeCounter(const NMonGroup::TCounterGroups& groups,
+                    const TString& sensorType, bool derivative, bool extended) {
+                const TString sensor = "SkeletonFront/" + Name + "/" + sensorType;
+                if (extended) {
+                    return groups.Extended->GetCounter(sensor, derivative, NMonGroup::GetVDiskCounterVisibility());
                 }
-                return skeletonFrontGroup->GetCounter("SkeletonFront/" + Name + "/" + sensorType, derivative);
+                return groups.Regular->GetCounter(sensor, derivative);
             }
 
             ui64 GetSize() const {
@@ -699,11 +701,9 @@ namespace NKikimr {
         TVDiskID SelfVDiskId;
         TActorId SkeletonId;
         std::vector<std::pair<TString, TString>> CountersChain;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCountersBase;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskAsyncCounters;
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> SkeletonFrontGroup;
+        NMonGroup::TCounterGroups VDiskCountersBase;
+        NMonGroup::TCounterGroups VDiskCounters;
+        NMonGroup::TCounterGroups SkeletonFrontGroup;
         ::NMonitoring::TDynamicCounters::TCounterPtr AccessDeniedMessages;
         std::unique_ptr<TIntQueueClass> IntQueueAsyncGets;
         std::unique_ptr<TIntQueueClass> IntQueueFastGets;
@@ -782,10 +782,11 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             const auto& baseInfo = Config->BaseInfo;
-            VCtx = MakeIntrusive<TVDiskContext>(ctx.SelfID, GInfo->PickTopology(), VDiskCounters, SelfVDiskId,
+            VCtx = MakeIntrusive<TVDiskContext>(ctx.SelfID, GInfo->PickTopology(), VDiskCounters.Regular, SelfVDiskId,
                         TActivationContext::ActorSystem(), baseInfo.DeviceType, baseInfo.PDiskId, baseInfo.DonorMode,
                         baseInfo.ReplPDiskReadQuoter, baseInfo.ReplPDiskWriteQuoter, baseInfo.ReplNodeRequestQuoter,
-                        baseInfo.ReplNodeResponseQuoter, VDiskAsyncCounters);
+                        baseInfo.ReplNodeResponseQuoter, VDiskCounters.Extended);
+
 
             // create IntQueues
             IntQueueAsyncGets = std::make_unique<TIntQueueClass>(
@@ -1852,7 +1853,6 @@ namespace NKikimr {
                 {"marker", "BSVSF03"});
 
             // switch skeleton state to PDiskError
-            SkeletonFrontGroup->ResetCounters();
             VDiskMonGroup.VDiskState(NKikimrWhiteboard::EVDiskState::PDiskError);
             // send poison pill to Skeleton to shutdown it
             ctx.Send(SkeletonId, new TEvents::TEvPoisonPill());
@@ -1869,6 +1869,9 @@ namespace NKikimr {
                     &IntQueueHugePutsForeground, &IntQueueHugePutsBackground}) {
                 (*q)->DropWithError(ctx, *this);
             }
+            // Draining the queues decrements gauges on both roots, so reset only afterwards.
+            SkeletonFrontGroup.Regular->ResetCounters();
+            SkeletonFrontGroup.Extended->ResetCounters();
             // drop external queues
             DisconnectClients(ctx);
         }
@@ -2359,60 +2362,59 @@ namespace NKikimr {
             , SelfVDiskId(GInfo->GetVDiskId(Config->BaseInfo.VDiskIdShort))
             , SkeletonId()
             , CountersChain(CreateCountersChain(Config, GInfo))
-            , VDiskCountersBase(GetServiceCounters(counters, "vdisks"))
-            , VDiskCounters(CreateVDiskCounters(VDiskCountersBase, CountersChain))
-            , VDiskAsyncCountersBase(GetServiceCounters(counters, "vdisks_async"))
-            , VDiskAsyncCounters(CreateVDiskCounters(VDiskAsyncCountersBase, CountersChain))
-            , SkeletonFrontGroup(VDiskCounters->GetSubgroup("subsystem", "skeletonfront"))
-            , AccessDeniedMessages(SkeletonFrontGroup->GetCounter("AccessDeniedMessages", true))
+            , VDiskCountersBase{GetServiceCounters(counters, "vdisks"), GetServiceCounters(counters, "vdisks_extended")}
+            , VDiskCounters{CreateVDiskCounters(VDiskCountersBase.Regular, CountersChain),
+                    CreateVDiskCounters(VDiskCountersBase.Extended, CountersChain)}
+            , SkeletonFrontGroup(VDiskCounters.GetSubgroup("subsystem", "skeletonfront"))
+            , AccessDeniedMessages(SkeletonFrontGroup.Regular->GetCounter("AccessDeniedMessages", true))
 
             , ExtQueueAsyncGets(NKikimrBlobStorage::EVDiskQueueId::GetAsyncRead,
                                 "AsyncGet",
                                 Config->SkeletonFrontExtGetAsync_TotalCost,
                                 Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                SkeletonFrontGroup,
+                                SkeletonFrontGroup.Regular,
                                 cfg)
             , ExtQueueFastGets(NKikimrBlobStorage::EVDiskQueueId::GetFastRead,
                                "FastGet",
                                Config->SkeletonFrontExtGetFast_TotalCost,
                                Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                               SkeletonFrontGroup,
+                               SkeletonFrontGroup.Regular,
                                cfg)
             , ExtQueueDiscoverGets(NKikimrBlobStorage::EVDiskQueueId::GetDiscover,
                                "DiscoverGet",
                                Config->SkeletonFrontExtGetDiscover_TotalCost,
                                Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                               SkeletonFrontGroup,
+                               SkeletonFrontGroup.Regular,
                                cfg)
             , ExtQueueLowGets(NKikimrBlobStorage::EVDiskQueueId::GetLowRead,
                                "LowGet",
                                Config->SkeletonFrontExtGetLow_TotalCost,
                                Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                               SkeletonFrontGroup,
+                               SkeletonFrontGroup.Regular,
                                cfg)
             , ExtQueueTabletLogPuts(NKikimrBlobStorage::EVDiskQueueId::PutTabletLog,
                                     "PutTabletLog",
                                     Config->SkeletonFrontExtPutTabletLog_TotalCost,
                                     Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                    SkeletonFrontGroup,
+                                    SkeletonFrontGroup.Regular,
                                     cfg)
             , ExtQueueAsyncBlobPuts(NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob,
                                     "PutAsyncBlob",
                                     Config->SkeletonFrontExtPutAsyncBlob_TotalCost,
                                     Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                    SkeletonFrontGroup,
+                                    SkeletonFrontGroup.Regular,
                                     cfg)
             , ExtQueueUserDataPuts(NKikimrBlobStorage::EVDiskQueueId::PutUserData,
                                    "PutUserData",
                                    Config->SkeletonFrontExtPutUserData_TotalCost,
                                    Config->SkeletonFrontQueueBackpressureCheckMsgId,
-                                   SkeletonFrontGroup,
+                                   SkeletonFrontGroup.Regular,
                                    cfg)
             , ReplMonGroup(VDiskCounters, "subsystem", "repl")
             , SyncerMonGroup(VDiskCounters, "subsystem", "syncer")
             , VDiskMonGroup(VDiskCounters, "subsystem", "state")
-            , TimerGroup(VDiskCounters, "subsystem", "timer")
-            , CounterGroup(VDiskCounters, "subsystem", "counter")
+            , TimerGroup(VDiskCounters.Regular, "subsystem", "timer")
+            , CounterGroup(VDiskCounters.Regular, "subsystem", "counter")
         {
             ReplMonGroup.ReplUnreplicatedVDisks() = 1;
             VDiskMonGroup.VDiskState(NKikimrWhiteboard::EVDiskState::Initial);
@@ -2422,8 +2424,8 @@ namespace NKikimr {
             const TActorContext& ctx = TActivationContext::AsActorContext();
             DisconnectClients(ctx);
             ActiveActors.KillAndClear(ctx);
-            VDiskCountersBase->RemoveSubgroupChain(CountersChain);
-            VDiskAsyncCountersBase->RemoveSubgroupChain(CountersChain);
+            VDiskCountersBase.Regular->RemoveSubgroupChain(CountersChain);
+            VDiskCountersBase.Extended->RemoveSubgroupChain(CountersChain);
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Gone, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             TActorBootstrapped::PassAway();

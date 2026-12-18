@@ -1,4 +1,3 @@
-ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedGroupCreatedWhileOriginalPileOut
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovalWaitsForBsc
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovedPileDrivesActiveAgain
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConversionCycles
@@ -64,7 +63,6 @@ ydb/core/kqp/ut/tli KqpTli.BasicWithWilsonTracing
 ydb/core/kqp/ut/tli KqpTli.ConcurrentUpsertSelect
 ydb/core/kqp/ut/tli KqpTli.ConcurrentUpsertSelect2Node
 ydb/core/kqp/ut/tli KqpTli.IgnoredTableRegexes
-ydb/core/kqp/ut/tli KqpTli.LogDisabled
 ydb/core/kqp/ut/tli KqpTli.ManyUpserts2Node
 ydb/core/kqp/ut/tli KqpTli.ManyUpsertsDeferredLock
 ydb/core/kqp/ut/tli KqpTli.SeparateCommit
@@ -96,7 +94,6 @@ ydb/core/persqueue/public/describer/ut TDescriberTests.TopicWithFederationRootMu
 ydb/core/persqueue/public/schema/ut SchemaOps.AlterAutoPartitioningAndCodecs
 ydb/core/persqueue/public/schema/ut SchemaOps.AlterRetentionStorageMb
 ydb/core/persqueue/public/schema/ut SchemaOps.AlterSharedConsumerDlqAndReadQuotas
-ydb/core/persqueue/public/schema/ut SchemaOps.AlterWriteBurstAndRetentionAndClearQuotas
 ydb/core/statistics/aggregator/ut AnalyzeSampling.CollectAndPersistStatistics+ColumnShard+SmallHistogramBudget
 ydb/core/statistics/aggregator/ut AnalyzeSampling.CollectAndPersistStatistics+ColumnShard-SmallHistogramBudget
 ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
@@ -201,6 +198,7 @@ ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1DecimalNative.test_tpc
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS0_1DecimalNative.test_tpcds[64]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[14]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[64]
+ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[80]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[83]
 ydb/tests/functional/tpc/large test_tpcds.py.TestTpcdsS1.test_tpcds[88]
 ydb/tests/stress/oltp_workload/tests py3test.sole chunk

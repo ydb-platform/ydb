@@ -14,9 +14,6 @@ void TOlapIndexSchema::SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& 
 TConclusionStatus TOlapIndexSchema::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& indexSchema) {
     Id = indexSchema.GetId();
     Name = indexSchema.GetName();
-    if (Id == Max<ui32>()) {
-        return TConclusionStatus::Fail("Index id is out of range");
-    }
     std::shared_ptr<NOlap::NIndexes::IIndexMeta> meta(
         NOlap::NIndexes::IIndexMeta::TFactory::Construct(indexSchema.GetClassName()));
     if (!meta) {
@@ -56,7 +53,10 @@ bool TOlapIndexSchema::ApplyUpdate(const TOlapSchema& currentSchema, const TOlap
 
 bool TOlapIndexesDescription::ApplyUpdate(const TOlapSchema& currentSchema, const TOlapIndexesUpdate& schemaUpdate, IErrorCollector& errors, ui32& nextEntityId) {
     for (const auto& index : Indexes) {
-        nextEntityId = Max(nextEntityId, index.first + 1);
+        // Legacy maximum ids remain readable but must not wrap the allocation counter.
+        if (index.first != Max<ui32>()) {
+            nextEntityId = Max(nextEntityId, index.first + 1);
+        }
     }
 
     for (auto&& rename : schemaUpdate.GetMoveIndexes()) {
@@ -179,6 +179,11 @@ bool TOlapIndexesDescription::Parse(const NKikimrSchemeOp::TColumnTableSchema& t
 
 bool TOlapIndexesDescription::ValidateForSchema(const TOlapSchema& schema, IErrorCollector& errors) const {
     for (const auto& [id, index] : Indexes) {
+        if (id == Max<ui32>()) {
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Invalid index '" << index.GetName() << "': Index id is out of range");
+            return false;
+        }
         if (auto status = index.GetIndexMeta()->ValidateForSchema(schema); status.IsFail()) {
             errors.AddError(NKikimrScheme::StatusInvalidParameter,
                 TStringBuilder() << "Invalid index '" << index.GetName() << "': " << status.GetErrorMessage());

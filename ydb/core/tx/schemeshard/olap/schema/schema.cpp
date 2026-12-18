@@ -9,7 +9,10 @@ namespace {
 
 void AdvanceNextColumnIdPastIndexes(ui32& nextColumnId, const NKikimrSchemeOp::TColumnTableSchema& tableSchema) {
     for (const auto& indexProto : tableSchema.GetIndexes()) {
-        nextColumnId = Max(nextColumnId, indexProto.GetId() + 1);
+        // Preserve the allocation range for schemas containing a legacy maximum index id.
+        if (indexProto.GetId() != Max<ui32>()) {
+            nextColumnId = Max(nextColumnId, indexProto.GetId() + 1);
+        }
     }
 }
 

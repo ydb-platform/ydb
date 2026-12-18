@@ -130,6 +130,72 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
         UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetIndexes().GetIndexes().size(), 5);
     }
 
+    Y_UNIT_TEST(MaxIndexIdIsRejectedForNewSchemas) {
+        for (const TString className : {"MIN_MAX", "BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER", "COUNT_MIN_SKETCH"}) {
+            auto schema = MakeSchema("Utf8", NScheme::NTypeIds::Utf8);
+            auto index = MakeIndex(className);
+            index.SetId(Max<ui32>());
+            NKikimrSchemeOp::TColumnTableSchema proto;
+            *proto.AddIndexes() = index;
+            TSimpleErrorCollector errors;
+            UNIT_ASSERT(!schema.ParseIndexesFromFullSchema(proto, errors));
+            UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusInvalidParameter);
+            UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorDescription(), index.GetName());
+            UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorDescription(), "Index id is out of range");
+
+            index.SetId(Max<ui32>() - 1);
+            CheckSchema(MakeSchema("Utf8", NScheme::NTypeIds::Utf8), index);
+        }
+    }
+
+    Y_UNIT_TEST(PersistedMaxIndexIdsCanBeAlteredAndDropped) {
+        for (const TString className : {"MIN_MAX", "BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER", "COUNT_MIN_SKETCH"}) {
+            NKikimrSchemeOp::TColumnTableSchema persisted;
+            MakeSchema("Utf8", NScheme::NTypeIds::Utf8).Serialize(persisted);
+            auto index = MakeIndex(className);
+            index.SetId(Max<ui32>());
+            *persisted.AddIndexes() = index;
+
+            TOlapSchema restored;
+            restored.ParseFromLocalDB(persisted);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetByName(index.GetName())->GetId(), Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetNextColumnId(), 3u);
+
+            NKikimrSchemeOp::TAlterColumnTableSchema alterProto;
+            auto* rename = alterProto.AddMoveIndex();
+            rename->SetSourceName(index.GetName());
+            rename->SetDestinationName("legacy_index");
+            auto request = MakeRequest("MIN_MAX");
+            request.SetName("new_index");
+            request.MutableMinMaxIndex()->SetColumnName("key");
+            *alterProto.AddUpsertIndexes() = request;
+            TOlapSchemaUpdate alter;
+            TSimpleErrorCollector alterErrors;
+            UNIT_ASSERT_C(alter.Parse(alterProto, alterErrors), alterErrors->GetErrorDescription());
+            UNIT_ASSERT_C(restored.Update(alter, alterErrors), alterErrors->GetErrorDescription());
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetByName("legacy_index")->GetId(), Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetByName("new_index")->GetId(), 3u);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetNextColumnId(), 4u);
+
+            restored.Serialize(persisted);
+            TOlapSchema roundTrip;
+            roundTrip.ParseFromLocalDB(persisted);
+            UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetIndexes().GetByName("legacy_index")->GetId(), Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetNextColumnId(), 4u);
+
+            NKikimrSchemeOp::TAlterColumnTableSchema dropProto;
+            dropProto.AddDropIndexes("legacy_index");
+            TOlapSchemaUpdate drop;
+            TSimpleErrorCollector dropErrors;
+            UNIT_ASSERT_C(drop.Parse(dropProto, dropErrors), dropErrors->GetErrorDescription());
+            UNIT_ASSERT_C(roundTrip.Update(drop, dropErrors), dropErrors->GetErrorDescription());
+            UNIT_ASSERT(!roundTrip.GetIndexes().GetByName("legacy_index"));
+            UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetIndexes().GetIndexes().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetIndexes().GetByName("new_index")->GetId(), 3u);
+            UNIT_ASSERT_VALUES_EQUAL(roundTrip.GetNextColumnId(), 4u);
+        }
+    }
+
     Y_UNIT_TEST(ProbabilityErrorsReachSchemaCollector) {
         for (const TString className : {"BLOOM_FILTER", "BLOOM_NGRAMM_FILTER", "CATEGORY_BLOOM_FILTER"}) {
             for (double probability : {0.0, -0.1, 1.0, 1.5, std::numeric_limits<double>::quiet_NaN(),
@@ -193,8 +259,6 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
             auto valid = MakeIndex(className);
             valid.SetId(0);
             CheckIndexError(valid, "zero");
-            valid.SetId(Max<ui32>());
-            CheckIndexError(valid, "range");
         }
         for (const TString className : {"UNKNOWN", "__UNDEFINED", ""}) {
             CheckIndexError(MakeIndex(className), "Unknown index class");

@@ -17,7 +17,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
-    ut_tx_completion_log.cpp
+    ut_tx_event_log.cpp
 )
 
 END()

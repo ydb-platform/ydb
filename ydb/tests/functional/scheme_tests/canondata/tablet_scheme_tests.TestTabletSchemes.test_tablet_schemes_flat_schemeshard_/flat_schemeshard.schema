@@ -10961,7 +10961,7 @@
     },
     {
         "TableId": 143,
-        "TableName": "TxCompletionLog",
+        "TableName": "TxEventLog",
         "TableKey": [
             1
         ],
@@ -10978,13 +10978,18 @@
             },
             {
                 "ColumnId": 3,
-                "ColumnName": "LastSeqNo",
+                "ColumnName": "StartSeqNo",
                 "ColumnType": "Uint64"
             },
             {
                 "ColumnId": 4,
-                "ColumnName": "TruncatedUpToSeqNo",
+                "ColumnName": "EndSeqNo",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "Overflowed",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -10994,7 +10999,8 @@
                     1,
                     2,
                     3,
-                    4
+                    4,
+                    5
                 ],
                 "RoomID": 0,
                 "Codec": 0,

@@ -117,9 +117,8 @@ namespace TEvSchemeShard {
         EvDatabaseFreeze,
         EvDatabaseFreezeResult,
 
-        EvSubscribeTxCompletions,
-        EvTxCompletionsBatch,
-        EvAckTxCompletions,
+        EvReadTxEvents,
+        EvTxEventsBatch,
 
         EvEnd
     };
@@ -132,26 +131,23 @@ namespace TEvSchemeShard {
     struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
         NKikimrScheme::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
 
-    struct TEvSubscribeTxCompletions : public TEventPB<TEvSubscribeTxCompletions,
-        NKikimrScheme::TEvSubscribeTxCompletions, EvSubscribeTxCompletions> {
-        TEvSubscribeTxCompletions() = default;
+    struct TEvReadTxEvents : public TEventPB<TEvReadTxEvents,
+        NKikimrScheme::TEvReadTxEvents, EvReadTxEvents> {
+        TEvReadTxEvents() = default;
 
-        explicit TEvSubscribeTxCompletions(ui64 fromSeqNo) {
+        explicit TEvReadTxEvents(ui64 fromSeqNo, ui64 confirmedSeqNo = 0, ui64 maxBatchSize = 0) {
             Record.SetFromSeqNo(fromSeqNo);
+            if (confirmedSeqNo > 0) {
+                Record.SetConfirmedSeqNo(confirmedSeqNo);
+            }
+            if (maxBatchSize > 0) {
+                Record.SetMaxBatchSize(maxBatchSize);
+            }
         }
     };
 
-    struct TEvTxCompletionsBatch : public TEventPB<TEvTxCompletionsBatch,
-        NKikimrScheme::TEvTxCompletionsBatch, EvTxCompletionsBatch> {};
-
-    struct TEvAckTxCompletions : public TEventPB<TEvAckTxCompletions,
-        NKikimrScheme::TEvAckTxCompletions, EvAckTxCompletions> {
-        TEvAckTxCompletions() = default;
-
-        explicit TEvAckTxCompletions(ui64 upToSeqNo) {
-            Record.SetUpToSeqNo(upToSeqNo);
-        }
-    };
+    struct TEvTxEventsBatch : public TEventPB<TEvTxEventsBatch,
+        NKikimrScheme::TEvTxEventsBatch, EvTxEventsBatch> {};
 
     struct TEvProcessingResponse: public TEventPB<TEvProcessingResponse,
         NKikimrScheme::TEvProcessingResponse, EvProcessingResponse> {

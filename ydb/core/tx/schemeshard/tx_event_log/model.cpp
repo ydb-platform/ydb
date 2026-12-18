@@ -1,0 +1,85 @@
+#include "model.h"
+
+#include <util/generic/ylimits.h>
+
+#include <algorithm>
+
+namespace NKikimr::NSchemeShard {
+
+TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed)
+    : StartSeqNo(std::max<ui64>(1, startSeqNo))
+    , EndSeqNo(std::max(StartSeqNo, endSeqNo))
+    , Overflowed(overflowed)
+{
+    if (Overflowed) {
+        StartSeqNo = EndSeqNo;
+    }
+}
+
+TTxEventLog TTxEventLog::OpenFromSeqNo(ui64 startSeqNo) {
+    TTxEventLog log(startSeqNo, startSeqNo, false);
+    log.PendingChanges.HeaderDirty = true;
+    return log;
+}
+
+std::optional<NKikimrScheme::TTxEvent> TTxEventLog::RegisterTxEvent(
+    NKikimrScheme::TTxEvent event,
+    const TTxEventLogSettings& settings)
+{
+    if (Overflowed) {
+        return std::nullopt;
+    }
+
+    const ui64 effectiveLimit = std::max<ui64>(1, settings.MaxEntries);
+    if (EndSeqNo - StartSeqNo >= effectiveLimit) {
+        StartSeqNo = EndSeqNo;
+        Overflowed = true;
+        PendingChanges.HeaderDirty = true;
+        return std::nullopt;
+    }
+
+    event.SetSeqNo(EndSeqNo);
+    ++EndSeqNo;
+
+    PendingChanges.InsertedEvents.push_back(event);
+    PendingChanges.HeaderDirty = true;
+    return event;
+}
+
+void TTxEventLog::ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& settings) {
+    if (Overflowed || seqNo < StartSeqNo) {
+        return;
+    }
+
+    const ui64 candidateStart = seqNo == Max<ui64>() ? EndSeqNo : seqNo + 1;
+    const ui64 newStart = std::min(candidateStart, EndSeqNo);
+    if (newStart <= StartSeqNo) {
+        return;
+    }
+
+    const ui64 oldStart = StartSeqNo;
+    const ui64 totalToDelete = newStart - oldStart;
+    StartSeqNo = newStart;
+
+    const ui64 inlineLimit = std::max<ui64>(1, settings.MaxBatchSize);
+    const ui64 inlineCount = std::min(totalToDelete, inlineLimit);
+    if (PendingChanges.DeleteFromSeqNo == 0) {
+        PendingChanges.DeleteFromSeqNo = oldStart;
+    }
+    PendingChanges.DeleteToSeqNo = std::max(PendingChanges.DeleteToSeqNo, oldStart + inlineCount - 1);
+    PendingChanges.HeaderDirty = true;
+}
+
+ui64 TTxEventLog::GetStartSeqNo() const {
+    return StartSeqNo;
+}
+
+ui64 TTxEventLog::GetEndSeqNo() const {
+    return EndSeqNo;
+}
+
+bool TTxEventLog::IsOverflowed() const {
+    return Overflowed;
+}
+
+}

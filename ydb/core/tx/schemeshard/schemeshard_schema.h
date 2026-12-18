@@ -2804,14 +2804,15 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
     };
 
-    struct TxCompletionLog : Table<143> {
+    struct TxEventLog : Table<143> {
         struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Record : Column<2, NScheme::NTypeIds::String> {};
-        struct LastSeqNo : Column<3, NScheme::NTypeIds::Uint64> {};
-        struct TruncatedUpToSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct StartSeqNo : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct EndSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct Overflowed : Column<5, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<SeqNo>;
-        using TColumns = TableColumns<SeqNo, Record, LastSeqNo, TruncatedUpToSeqNo>;
+        using TColumns = TableColumns<SeqNo, Record, StartSeqNo, EndSeqNo, Overflowed>;
     };
 
     using TTables = SchemaTables<
@@ -2955,7 +2956,7 @@ struct Schema : NIceDb::Schema {
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
         TestShardSet,
-        TxCompletionLog
+        TxEventLog
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

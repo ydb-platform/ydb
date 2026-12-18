@@ -1645,9 +1645,15 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
         {
-            if (!Self->TxCompletions.Load(db)) {
+            auto loadResult = Self->TxEventLogRepository.LoadEventLogHeader(db);
+            if (!loadResult.Ready) {
                 return false;
             }
+            Self->TxEventLogService.emplace(
+                *Self,
+                std::move(loadResult.Log),
+                Self->TxEventLogRepository,
+                Self->TxEventLogControls);
         }
         {
             TSchemeLimits rootLimits = TSchemeShard::DefaultLimits;

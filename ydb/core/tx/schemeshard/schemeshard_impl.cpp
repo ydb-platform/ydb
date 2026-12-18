@@ -813,7 +813,7 @@ void TSchemeShard::Clear() {
 
     ShardsWithBorrowed.clear();
     ShardsWithLoaned.clear();
-    TxCompletions.Clear();
+    TxEventLogService.reset();
 
     for(ui32 idx = 0; idx < TabletCounters->Simple().Size(); ++idx) {
         TabletCounters->Simple()[idx].Set(0);
@@ -5886,7 +5886,6 @@ TSchemeShard::TSchemeShard(const TActorId &tablet, TTabletStorageInfo *info)
             .AttemptThreshold = AppData()->AuthConfig.GetAccountLockout().GetAttemptThreshold(),
             .AttemptResetDuration = AppData()->AuthConfig.GetAccountLockout().GetAttemptResetDuration()
         })
-    , TxCompletions(*this)
 {
     TabletCountersPtr.Reset(new TProtobufTabletCounters<
                             ESimpleCounters_descriptor,
@@ -6101,6 +6100,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
 
     IncrementalRestoreSettings.Register(appData->Icb);
 
+    TxEventLogControls.Register(appData->Icb);
+
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr);
     Execute(CreateTxInitSchema(), ctx);
 
@@ -6282,8 +6283,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
-        HFuncTraced(TEvSchemeShard::TEvSubscribeTxCompletions, Handle);
-        HFuncTraced(TEvSchemeShard::TEvAckTxCompletions, Handle);
+        HFuncTraced(TEvSchemeShard::TEvReadTxEvents, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -7299,15 +7299,15 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const 
         {"tablet", ev->Get()->TabletId},
         {"schemeshard", TabletID()},
     );
-    TxCompletions.DisconnectSubscriber(ev->Get()->ServerId);
+    if (TxEventLogService) {
+        TxEventLogService->DisconnectPipe(ev->Get()->ServerId);
+    }
 }
 
-void TSchemeShard::Handle(TEvSchemeShard::TEvSubscribeTxCompletions::TPtr& ev, const TActorContext& ctx) {
-    TxCompletions.Subscribe(ev, ctx);
-}
-
-void TSchemeShard::Handle(TEvSchemeShard::TEvAckTxCompletions::TPtr& ev, const TActorContext& ctx) {
-    TxCompletions.ConfirmBatch(ev, ctx);
+void TSchemeShard::Handle(TEvSchemeShard::TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->ReadEventBatch(ev, ctx);
+    }
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {

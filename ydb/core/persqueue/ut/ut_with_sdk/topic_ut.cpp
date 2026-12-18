@@ -927,13 +927,13 @@ Y_UNIT_TEST_SUITE(WithSDK) {
     }
 
     Y_UNIT_TEST(KafkaCompressedBatchCommitUsesLogicalMessageCount) {
-        auto runTest = [&](bool commitDataEvent) {
+        auto runTest = [&](bool commitDataEvent, ui64 initialCommittedOffset) {
             auto serverSettings = TTopicSdkTestSetup::MakeServerSettings();
             serverSettings.FeatureFlags.SetEnableTopicMessagesBatching(true);
             serverSettings.FeatureFlags.SetEnableTopicWriteOffsetDeltaInKeys(true);
 
             const TString testCaseName = TStringBuilder()
-                << TEST_CASE_NAME << (commitDataEvent ? "_DataEvent" : "_Message");
+                << TEST_CASE_NAME << (commitDataEvent ? "_DataEvent" : "_Message") << "_Offset" << initialCommittedOffset;
             TTopicSdkTestSetup setup{testCaseName, serverSettings, false};
             setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 1);
 
@@ -957,6 +957,10 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                 0);
 
             TTopicClient client(setup.MakeDriver());
+            if (initialCommittedOffset) {
+                const auto status = client.CommitOffset(TEST_TOPIC, partitionId, TEST_CONSUMER, initialCommittedOffset).GetValueSync();
+                UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            }
             TReadSessionSettings settings;
             settings.ConsumerName(TEST_CONSUMER);
             settings.AppendTopics(TTopicReadSettings().Path(TEST_TOPIC));
@@ -974,7 +978,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                 UNIT_ASSERT(event.has_value());
 
                 if (auto* start = std::get_if<TStartPartitionEvent>(&*event)) {
-                    UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), 0u);
+                    UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), initialCommittedOffset);
                     start->Confirm();
                     continue;
                 }
@@ -1010,8 +1014,10 @@ Y_UNIT_TEST_SUITE(WithSDK) {
             UNIT_ASSERT(session->Close(TDuration::Seconds(5)));
         };
 
-        runTest(false);
-        runTest(true);
+        runTest(false, 0);
+        runTest(true, 0);
+        runTest(false, 1);
+        runTest(true, 1);
     }
 
     Y_UNIT_TEST(KafkaCompressedBatchReadRewritesBaseOffsets) {

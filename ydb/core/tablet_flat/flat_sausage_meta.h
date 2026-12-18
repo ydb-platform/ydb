@@ -6,6 +6,8 @@
 
 #include <ydb/library/actors/util/shared_data.h>
 
+#include <utility>
+
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -50,7 +52,12 @@ namespace NPageCollection {
 
         TBorder Bounds(const NTable::NPage::TPageLocation& location) const;
         TPageLocation GetLocation(ui32 pageId) const;
-        TPageLocation GetPageIndexLocation(ui32 pageId) const;
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const;
+        TPageLocation CompleteLocation(
+            ui32 pageId,
+            NTable::NPage::TPageOffset offset,
+            NTable::NPage::EPage type) const;
 
     public:
         const TSharedData Raw;  /* Page collection serialized meta blob */
@@ -61,7 +68,7 @@ namespace NPageCollection {
         const TEntry *Index = nullptr;
         const TExtra *Extra = nullptr;
         const char *InboundData = nullptr;
-        TVector<ui64> Steps;    /* Pages boundaries vector  */
+        TVector<ui64> Steps; /* Cumulative blob end offsets */
         ui32 SkippedPages_ = 0;
     };
 

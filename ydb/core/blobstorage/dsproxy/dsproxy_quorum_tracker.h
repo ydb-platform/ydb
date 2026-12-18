@@ -3,15 +3,12 @@
 #include "defs.h"
 
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 
 namespace NKikimr {
 
     class TGroupQuorumTracker {
-    public:
-        enum class EQuorum { Startup, Read };
+        using EQuorum = TBlobStorageGroupInfo::EQuorum;
 
-    private:
         const TBlobStorageGroupInfo *Info;
         const EQuorum Quorum;
 
@@ -31,7 +28,7 @@ namespace NKikimr {
         ui32 NumStatusRemain;
 
     public:
-        TGroupQuorumTracker(const TBlobStorageGroupInfo *info, EQuorum quorum = EQuorum::Startup)
+        TGroupQuorumTracker(const TBlobStorageGroupInfo *info, EQuorum quorum = EQuorum::ReadWrite)
             : Info(info)
             , Quorum(quorum)
             , SuccessfulDisks(&Info->GetTopology())
@@ -40,7 +37,7 @@ namespace NKikimr {
             , NumStatusRemain(2 * Info->GetTotalVDisksNum())
         {}
 
-        // Metadata writes require a startup quorum formed entirely from their recipients.
+        // Metadata writes require a quorum of their recipients.
         void ExcludeDisk(const TVDiskID& disk) {
             ErroneousDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), disk);
         }
@@ -80,20 +77,9 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            if (Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                using Q = TMirror3dcWriteQuorumChecker;
-                const auto check = [this](const TBlobStorageGroupInfo::TGroupVDisks& disks) {
-                    return Quorum == EQuorum::Read ? Q::CheckReadFailModelForGroup(*Info, disks)
-                                                  : Q::CheckFailModelForGroup(*Info, disks);
-                };
-                return !check(ErroneousDisks) ? NKikimrProto::ERROR :
-                       check(~SuccessfulDisks) ? NKikimrProto::OK :
-                                                 NKikimrProto::UNKNOWN;
-            }
-            const auto& checker = Info->GetQuorumChecker();
-            return !checker.CheckFailModelForGroup(ErroneousDisks) ? NKikimrProto::ERROR  :
-                   checker.CheckQuorumForGroup(SuccessfulDisks)    ? NKikimrProto::OK     :
-                                                                     NKikimrProto::UNKNOWN;
+            return !Info->CheckFailureModelForGroup(ErroneousDisks, Quorum) ? NKikimrProto::ERROR
+                : Info->CheckQuorumForGroup(SuccessfulDisks, Quorum) ? NKikimrProto::OK
+                : NKikimrProto::UNKNOWN;
         }
 
         NKikimrProto::EReplyStatus ProcessReplyWithCooldown(const TVDiskID& from, NKikimrProto::EReplyStatus status,

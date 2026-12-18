@@ -46,6 +46,14 @@ TBlobStorageController::TGroupPolicyStepResult TBlobStorageController::GetGroupP
     return {};
 }
 
+bool TBlobStorageController::AllowsMirror3dcStateManagement(const TGroupInfo& group,
+        const TStoragePoolInfo& pool) const {
+    // An older controller can switch the pool before a decommissioning group gets an inline pile.
+    // Keep realm recovery available until that group actually becomes bridged.
+    return !pool.BridgeMode || (StorageConfig && StorageConfig->GetClusterStateDetails().GetBscConversionPending()
+        && !pool.BackupPileName && !group.BridgeGroupInfo && !group.BridgeProxyGroupId && !group.BridgePileId);
+}
+
 void TBlobStorageController::UpdateGroupStateActor(TGroupId groupId) {
     if (!GroupStateActorId) {
         return;
@@ -56,7 +64,7 @@ void TBlobStorageController::UpdateGroupStateActor(TGroupId groupId) {
             && group->ErasureSpecies == TErasureType::ErasureMirror3dc
             && group->Topology->GetTotalFailRealmsNum() == 3
             && group->VDisksInGroup.size() == group->Topology->GetTotalVDisksNum()
-            && !StoragePools.at(group->StoragePoolId).BridgeMode) {
+            && AllowsMirror3dcStateManagement(*group, StoragePools.at(group->StoragePoolId))) {
         TMirror3dcGroupConfiguration current = group->GetMirror3dcConfiguration();
         TGroupPolicyStepResult step = GetGroupPolicyStep(*group, current);
         if (step) {

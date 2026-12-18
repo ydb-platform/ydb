@@ -246,9 +246,6 @@ void ValidateMatchesSimpleType(
 void ValidateSkiffWireTypeForDecimal(int precision, NSkiff::EWireType wireType);
 void ValidateWireTypeIsOneOf(NSkiff::EWireType wireType, const std::initializer_list<NSkiff::EWireType>& expected);
 
-template <typename TWire, typename TValue>
-Y_FORCE_INLINE bool IsInRange(TValue value);
-
 template <typename TContainer>
 std::string FormatExpectedTypes(const TContainer& expected);
 

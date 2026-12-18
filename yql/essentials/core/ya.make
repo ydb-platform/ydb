@@ -98,6 +98,7 @@ SRCS(
 
 PEERDIR(
     yql/essentials/core/project_settings
+    yql/essentials/core/user_data
     library/cpp/enumbitset
     library/cpp/random_provider
     library/cpp/threading/future

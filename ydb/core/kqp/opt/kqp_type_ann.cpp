@@ -2282,6 +2282,17 @@ TStatus AnnotateKqpStreamEnumerate(const TExprNode::TPtr& node, TExprContext& ct
     return TStatus::Ok;
 }
 
+TStatus AnnotateFulltextOptionsError(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureArgsCount(*node, 3, ctx)
+        || !EnsureStringOrUtf8Type(*node->Child(TKqpFulltextOptionsError::idx_DefaultOperator), ctx)
+        || !EnsureStringOrUtf8Type(*node->Child(TKqpFulltextOptionsError::idx_MinimumShouldMatch), ctx)
+        || !EnsureSpecificDataType(*node->Child(TKqpFulltextOptionsError::idx_HasTerms), EDataSlot::Bool, ctx)) {
+        return TStatus::Error;
+    }
+    node->SetTypeAnn(ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Utf8)));
+    return TStatus::Ok;
+}
+
 TStatus AnnotateFulltextAnalyze(const TExprNode::TPtr& node, TExprContext& ctx) {
     if (node->ChildrenSize() != 3 && node->ChildrenSize() != 5) {
         ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), "FulltextAnalyze requires 3 or 5 arguments"));
@@ -2349,7 +2360,7 @@ TStatus AnnotateFulltextAnalyze(const TExprNode::TPtr& node, TExprContext& ctx) 
         }
         const auto mode = patternMode->Content();
         if (mode != "LIKE" && mode != "ILIKE" && mode != "EXACT" && mode != "STARTS_WITH"
-            && mode != "ENDS_WITH" && mode != "CONTAINS")
+            && mode != "ENDS_WITH" && mode != "CONTAINS" && mode != "REGEX" && mode != "REGEX_EXACT")
         {
             ctx.AddError(TIssue(ctx.GetPosition(patternMode->Pos()), "Unknown string pattern mode"));
             return TStatus::Error;
@@ -4211,6 +4222,7 @@ public:
         AddHandler({TKqpEnsure::CallableName()}, Hndl(&AnnotateKqpEnsure));
         AddHandler({TKqpLockAndCheck::CallableName()}, HndlInt(&AnnotateKqpLockAndCheck));
         AddHandler({TFulltextAnalyze::CallableName()}, Hndl(&AnnotateFulltextAnalyze));
+        AddHandler({TKqpFulltextOptionsError::CallableName()}, Hndl(&AnnotateFulltextOptionsError));
         AddHandler({TKqpStreamEnumerate::CallableName()}, Hndl(&AnnotateKqpStreamEnumerate));
         AddHandler({TKqpStreamingAggregation::CallableName()}, Hndl(&TKiTypeAnnotationTransformer::HandleStreamingAggregation));
         AddHandler({TKqpReadTableFullTextIndexSourceSettings::CallableName()}, HndlInt(&AnnotateReadTableFullTextIndexSourceSettings));

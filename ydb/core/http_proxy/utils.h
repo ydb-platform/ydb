@@ -26,9 +26,17 @@ TString LogHttpRequestResponseCommonInfoString(const THttpRequestContext& httpCo
 TString MakeSqsRequestEndpoint(TStringBuf host, TStringBuf headers, bool tlsSecure);
 TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext);
 
-// HTTP request path used as the SQS/Kinesis database endpoint.
+// v1 QueueUrl path from the request target, or empty when the target is not one.
+// A literal path is kept. The Java SDK form, where "//" was sent as "/%2F", is
+// restored. The raw request target is not rewritten.
+TString QueueUrlPathFromRequestTarget(TStringBuf url);
+
+// HTTP request path used as the database endpoint.
 // Query string is ignored; a trailing slash is treated as equivalent to no slash.
 // "/" and empty path mean "no database".
+// interpretQueueTarget is for SQS operations that are posted to a QueueUrl.
+// Data Streams keeps ordinary path canonicalization.
+TString ParseDatabasePathFromRequestUrl(TStringBuf url, bool interpretQueueTarget);
 TString ParseDatabasePathFromRequestUrl(TStringBuf url);
 
 } // namespace NKikimr::NHttpProxy

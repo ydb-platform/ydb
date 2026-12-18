@@ -1113,6 +1113,58 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         UNIT_ASSERT_VALUES_EQUAL(cut->Get()->FreeUpToLsn, 6);
     }
 
+    Y_UNIT_TEST(ReadOnlyPDiskRejectsLogWrites) {
+        TMockOwner mock(false);
+        const auto makeLog = [&](ui64 lsn, void* cookie) {
+            return MakeHolder<NPDisk::TEvLog>(mock.Owner, mock.OwnerRound, 0, TRcBuf(TString("x")),
+                TLsnSeg(lsn, lsn), cookie);
+        };
+        mock.Send(makeLog(1, nullptr).Release());
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
+
+        const auto restart = [&](bool readOnly) {
+            const auto config = MakeIntrusive<TPDiskConfig>(TMockOwner::Guid, 1u, ui64{0});
+            config->ReadOnly = readOnly;
+            mock.Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(1, NPDisk::TMainKey{}, true, config));
+        };
+        const auto expectRejectedLog = [&](ui64 lsn, void* cookie) {
+            auto reply = mock.Wait<NPDisk::TEvLogResult>();
+            const auto* result = reply->Get();
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::CORRUPTED);
+            UNIT_ASSERT_VALUES_EQUAL(result->ErrorReason, "PDisk is in read-only mode");
+            UNIT_ASSERT_VALUES_EQUAL(result->Results.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Results.front().Lsn, lsn);
+            UNIT_ASSERT(result->Results.front().Cookie == cookie);
+        };
+
+        restart(true);
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Get()->Status, NKikimrProto::OK);
+
+        char cookies[3] = {};
+        mock.Send(makeLog(2, &cookies[0]).Release());
+        auto batch = std::make_unique<NPDisk::TEvMultiLog>();
+        batch->AddLog(makeLog(3, &cookies[1]));
+        batch->AddLog(makeLog(4, &cookies[2]));
+        mock.Send(batch.release());
+        for (ui64 index = 0; index < 3; ++index) {
+            expectRejectedLog(index + 2, &cookies[index]);
+        }
+
+        mock.Send(new NPDisk::TEvReadLog(mock.Owner, mock.OwnerRound));
+        auto reply = mock.Wait<NPDisk::TEvReadLogResult>();
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Results.front().Lsn, 1);
+
+        // The restart can run before EvResume processes this queued write.
+        mock.Send(makeLog(5, nullptr).Release());
+        restart(false);
+        expectRejectedLog(5, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Get()->Status, NKikimrProto::OK);
+        mock.Send(makeLog(5, nullptr).Release());
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
+    }
+
     Y_UNIT_TEST(ChangeExpectedSlotCount) {
         TMockOwner mock(false);
         mock.Send(new NPDisk::TEvChangeExpectedSlotCount(8, 2));

@@ -364,7 +364,6 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
         Partition()->EndWriteTimestamp = TInstant::MilliSeconds(meta.GetEndWriteTimestamp());
         Partition()->PendingWriteTimestamp = Partition()->EndWriteTimestamp;
         Partition()->MessageIdDeduplicator.NextMessageIdDeduplicatorWAL = meta.GetNextMessageIdDeduplicatorWAL();
-        Partition()->LastEmittedHeartbeat = TRowVersion::FromProto(meta.GetLastEmittedHeartbeat());
         if (Partition()->IsSupportive()) {
             const auto& counterData = meta.GetCounterData();
             Partition()->BytesWrittenGrpc.SetSavedValue(counterData.GetBytesWrittenGrpc());
@@ -470,6 +469,8 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
 }
 
 void TInitInfoRangeStep::PostProcessing(const TActorContext& ctx) {
+    auto& sourceIdStorage = Partition()->SourceIdStorage;
+    sourceIdStorage.AdvanceSeqNoToReleasedSchemaChanges(sourceIdStorage.GetCommittedSchemaChangeVersion());
     Done(ctx);
 }
 

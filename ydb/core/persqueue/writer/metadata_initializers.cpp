@@ -1,4 +1,10 @@
 #include "metadata_initializers.h"
+#include "partition_chooser.h"
+
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/library/aclib/aclib.h>
+
+#include <util/string/builder.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
 
@@ -90,3 +96,55 @@ void TSrcIdMetaInitializer::DoPrepare(NInitializer::IInitializerInput::TPtr cont
 }
 
 } // namespace NKikimr::NGRpcProxy::V1
+
+namespace NKikimr::NPQ {
+
+void SetLocalSourceIdMetaPermissions(const TString& database, const NActors::TActorContext& ctx) {
+    Ydb::Scheme::ModifyPermissionsRequest request;
+    request.set_path(database + "/" + LocalSourceIdMetaTablePath);
+    request.set_clear_permissions(true);
+    request.set_interrupt_inheritance(true);
+    request.add_actions()->set_change_owner(NACLib::TSystemUsers::Metadata().GetUserSID());
+    auto* grant = request.add_actions()->mutable_grant();
+    const auto& allUsers = AppData(ctx)->AllAuthenticatedUsers;
+    grant->set_subject(allUsers ? allUsers : "USERS");
+    grant->add_permission_names("ydb.tables.read");
+    grant->add_permission_names("ydb.deprecated.describe_schema");
+
+    using TRpc = NGRpcService::TGrpcRequestOperationCall<
+        Ydb::Scheme::ModifyPermissionsRequest, Ydb::Scheme::ModifyPermissionsResponse>;
+    auto* actorSystem = ctx.ActorSystem();
+    const auto recipient = ctx.SelfID;
+    auto future = NRpcService::DoLocalRpc<TRpc>(std::move(request), database,
+        NACLib::TSystemUsers::Metadata().SerializeAsString(), actorSystem, true);
+    future.Subscribe([actorSystem, recipient](const NThreading::TFuture<Ydb::Scheme::ModifyPermissionsResponse>& result) {
+        if (result.HasException()) {
+            actorSystem->Send(recipient, new TEvPartitionChooser::TEvLocalTablePermissionsSet(
+                Ydb::StatusIds::INTERNAL_ERROR, "ModifyPermissions failed with an exception"));
+            return;
+        }
+        const auto& operation = result.GetValue().operation();
+        actorSystem->Send(recipient, new TEvPartitionChooser::TEvLocalTablePermissionsSet(
+            operation.status(), operation.status() == Ydb::StatusIds::SUCCESS ? TString{} : operation.DebugString()));
+    });
+}
+
+TString GetCreateLocalSourceIdMetaQuery() {
+    return TStringBuilder() << "--!syntax_v1\nCREATE TABLE IF NOT EXISTS `" << LocalSourceIdMetaTablePath << R"(` (
+        Hash Uint32,
+        Topic Utf8,
+        SourceId Utf8,
+        Partition Uint32,
+        CreateTime Uint64,
+        AccessTime Uint64,
+        SeqNo Uint64,
+        PRIMARY KEY (Hash, SourceId, Topic)
+    ) WITH (
+        TTL = Interval("P16D") ON AccessTime AS MILLISECONDS,
+        AUTO_PARTITIONING_BY_SIZE = ENABLED,
+        AUTO_PARTITIONING_BY_LOAD = ENABLED,
+        AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = 1000
+    );)";
+}
+
+} // namespace NKikimr::NPQ

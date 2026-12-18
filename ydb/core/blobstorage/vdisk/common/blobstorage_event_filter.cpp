@@ -37,6 +37,7 @@ namespace NKikimr {
             TEvBlobStorage::EvVCheckReadinessResult,
             TEvBlobStorage::EvVCompactResult,
             TEvBlobStorage::EvControllerNodeServiceSetUpdate,
+            TEvBlobStorage::EvControllerSetBackupCredentialsResult,
         };
 
         static const ui32 eventsIntraSystem[] = {

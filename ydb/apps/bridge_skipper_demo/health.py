@@ -1,11 +1,15 @@
-from cli_wrapper import *
+from cli_wrapper import execute_cli_command, execute_cli_command_parallel
 
 import collections
 import copy
+import csv
+import io
 import json
 import logging
 import random
+import re
 import requests
+import subprocess
 import threading
 import time
 
@@ -20,6 +24,7 @@ HEALTH_CHECK_INTERVAL_SECONDS = 0.2
 
 # Refresh piles list via CLI every amount of time
 PILES_REFRESH_INTERVAL_SECONDS = 0.5
+PILE_LIST_PROBE_RETRY_SECONDS = 5.0
 
 # A minimum number of endpoints in any pile, must be odd
 MINIMAL_EXPECTED_ENDPOINTS_PER_PILE = 3
@@ -219,17 +224,71 @@ def get_latest_generation_pile(pile_world_views: Dict[str, PileWorldView]) -> Tu
     return (latest_generation, pile_with_latest_generation,)
 
 
-def _async_fetch_pile_list(path_to_cli: str, endpoints: List[str], executor: ThreadPoolExecutor, ydb_auth_opts: Optional[List[str]] = None) -> Future:
+_PILE_LIST_COLUMNS = ("Pile", "PileState", "Generation")
+
+
+def _supports_pile_list_columns(path_to_cli: str) -> Optional[bool]:
+    try:
+        result = subprocess.run(
+            [path_to_cli, "admin", "cluster", "bridge", "list", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.warning("Could not read the YDB CLI pile list help (%s). Will retry.", error)
+        return None
+    help_text = re.sub(rb"\x1b\[[0-9;:]*m", b"", result.stdout)
+    return any(line.lstrip().startswith(b"--columns ") for line in help_text.splitlines())
+
+
+def _parse_pile_list_csv(data: bytes) -> Optional[PileAdminStates]:
+    reader = csv.reader(io.StringIO(data.decode(), newline=""), strict=True)
+    if next(reader, None) != list(_PILE_LIST_COLUMNS):
+        raise ValueError("Unexpected pile list CSV header")
+
+    generation = None
+    piles = {}
+    for name, state, generation_text in reader:
+        row_generation = int(generation_text)
+        if not state or row_generation < 0 or name in piles:
+            raise ValueError("Invalid pile state row")
+        if generation is not None and row_generation != generation:
+            raise ValueError("Pile list contains different generations")
+        generation = row_generation
+        # Keep the state spelling used by the legacy JSON response.
+        piles[name] = PileAdminItem(name, "INACTIVE" if state == "NOT_PROVISIONED" else state)
+
+    if generation is None:
+        return None  # The CLI prints only a header when there is no Bridge state.
+    return PileAdminStates(generation, piles)
+
+
+def _async_fetch_pile_list(
+        path_to_cli: str,
+        endpoints: List[str],
+        executor: ThreadPoolExecutor,
+        ydb_auth_opts: Optional[List[str]] = None,
+        *,
+        use_columns: bool,
+) -> Future:
     def worker() -> Optional[PileAdminStates]:
-        cmd = ["admin", "cluster", "bridge", "list", "--format=json"]
+        cmd = ["admin", "cluster", "bridge", "list"]
+        if use_columns:
+            cmd += ["piles", "--format", "csv", "--columns", ",".join(_PILE_LIST_COLUMNS)]
+        else:
+            cmd.append("--format=json")
         result = execute_cli_command_parallel(path_to_cli, cmd, endpoints, ydb_auth_opts=ydb_auth_opts)
         if result is None:
             return None
         try:
+            if use_columns:
+                return _parse_pile_list_csv(result.stdout)
             parsed = json.loads(result.stdout.decode())
             generation = parsed["generation"]
-        except Exception:
-            logger.debug("Failed to parse piles list JSON", exc_info=True)
+        except (csv.Error, KeyError, TypeError, ValueError):
+            logger.debug("Failed to parse pile list output", exc_info=True)
             return None
 
         piles_map = {}
@@ -334,6 +393,8 @@ class AsyncHealthcheckRunner:
         self.path_to_cli = path_to_cli
         self.pile_to_endpoints = initial_piles
         self.ydb_auth_opts = list(ydb_auth_opts or [])
+        self._pile_list_uses_columns: Optional[bool] = None
+        self._next_pile_list_probe_ts = 0.0
 
         self._lock = threading.Lock()
 
@@ -406,6 +467,7 @@ class AsyncHealthcheckRunner:
                 self._last_piles_refresh_ts = monotonicNow
 
     def _update_pile_lists(self):
+        now = time.monotonic()
         future_to_pile: Dict[Future, str] = {}
         for pile_name, pileView in self._pile_world_views.items():
             if pileView.health and pileView.health.quorum_endpoints and len(pileView.health.quorum_endpoints) > 0:
@@ -418,7 +480,13 @@ class AsyncHealthcheckRunner:
             # to return correct result
             endpoints = endpoints[:MINIMAL_EXPECTED_ENDPOINTS_PER_PILE]
 
-            future = _async_fetch_pile_list(self.path_to_cli, endpoints, self._executor, self.ydb_auth_opts)
+            if self._pile_list_uses_columns is None and now >= self._next_pile_list_probe_ts:
+                self._pile_list_uses_columns = _supports_pile_list_columns(self.path_to_cli)
+                self._next_pile_list_probe_ts = time.monotonic() + PILE_LIST_PROBE_RETRY_SECONDS
+            future = _async_fetch_pile_list(
+                self.path_to_cli, endpoints, self._executor, self.ydb_auth_opts,
+                use_columns=self._pile_list_uses_columns is not False,
+            )
             future_to_pile[future] = pile_name
 
         for future in as_completed(list(future_to_pile.keys())):
@@ -429,6 +497,9 @@ class AsyncHealthcheckRunner:
                 admin_states = None
             if admin_states is None:
                 continue
+            if self._pile_list_uses_columns is None:
+                # Until the help probe succeeds, requests use --columns.
+                self._pile_list_uses_columns = True
             pileView = self._pile_world_views.get(pile_name)
             if pileView is None:
                 continue

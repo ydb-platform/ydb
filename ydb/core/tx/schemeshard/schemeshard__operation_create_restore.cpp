@@ -6,6 +6,33 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+namespace {
+
+TMaybe<std::pair<TImportInfo::TPtr, ui32>> FindChecksumImportItem(
+    TSchemeShard* ss,
+    TTxId restoreTxId,
+    const TPathId& pathId)
+{
+    const auto route = ss->TxIdToImport.find(restoreTxId);
+    if (route == ss->TxIdToImport.end()) {
+        return Nothing();
+    }
+
+    const auto [importId, itemIdx] = route->second;
+    auto info = ss->Imports.Value(importId, nullptr);
+    if (!info || !info->ShouldValidateTableChecksum()) {
+        return Nothing();
+    }
+
+    const auto& item = info->Items.at(itemIdx);
+    if (item.DstPathId != pathId || !item.Metadata.GetTableChecksum()) {
+        return Nothing();
+    }
+    return std::pair(std::move(info), itemIdx);
+}
+
+} // namespace
+
 struct TRestore {
     static constexpr const char* Name() {
         return "TRestore";
@@ -78,6 +105,27 @@ struct TRestore {
         return TRUCalculator::BulkUpsert(bytes, rows);
     }
 
+    static TMaybe<TStringBuf> GetExpectedDigestAlgorithm(
+        const TOperationId& opId,
+        const TTxState& txState,
+        TSchemeShard* ss)
+    {
+        if (!ss->Tables.contains(txState.TargetPathId)) {
+            return Nothing();
+        }
+        const auto importItem = FindChecksumImportItem(ss, opId.GetTxId(), txState.TargetPathId);
+        if (!importItem) {
+            return Nothing();
+        }
+        const auto& [info, itemIdx] = *importItem;
+        const auto& item = info->Items.at(itemIdx);
+        const auto& checksum = item.Metadata.GetTableChecksum();
+        if (item.ParentIdx == Max<ui32>() && !checksum->Error) {
+            return TStringBuf(checksum->Algorithm);
+        }
+        return Nothing();
+    }
+
     static void Finish(const TOperationId& opId, TTxState& txState, TOperationContext& context) {
         const auto& pathId = txState.TargetPathId;
         const TPath sourcePath = TPath::Init(pathId, context.SS);
@@ -138,6 +186,15 @@ struct TRestore {
         table->RestoreSettings = restore;
 
         NIceDb::TNiceDb db(context.GetDB());
+
+        // Save WaitTxId with the restore task in case SchemeShard reboots before OnModifyResult.
+        const auto restoreTxId = context.SS->PathsById.at(pathId)->LastTxId;
+        if (const auto importItem = FindChecksumImportItem(context.SS, restoreTxId, pathId)) {
+            const auto& [info, itemIdx] = *importItem;
+            info->Items.at(itemIdx).WaitTxId = restoreTxId;
+            context.SS->PersistImportItemState(db, *info, itemIdx);
+        }
+
         db.Table<Schema::RestoreTasks>()
             .Key(pathId.OwnerId, pathId.LocalPathId)
             .Update(NIceDb::TUpdate<Schema::RestoreTasks::Task>(restore.SerializeAsString()));

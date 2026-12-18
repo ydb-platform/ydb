@@ -27,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 
 namespace NKikimr {
 namespace NMiniKQL {
@@ -1775,9 +1776,193 @@ void RunDqAggregateZeroWidthTest(TDqSetup<UseLLVM, Spilling>& setup, const bool 
 }
 
 
+enum class EStringKeyUse { None, Direct, Repeated, InitKey, InitItem, UpdateKey, UpdateItem, Finish };
+
+using TStringKeyReference = std::map<std::optional<std::string>, std::pair<ui64, ui64>>;
+
+class TStringKeyBlockStream final: public NUdf::TBoxedValue {
+public:
+    TStringKeyBlockStream(TComputationContext& ctx, std::vector<TType*> types, TStringKeyReference& reference,
+        std::function<void(size_t)> callback)
+        : Ctx(ctx), Types(std::move(types)), Reference(reference), Callback(std::move(callback))
+    {}
+
+    NUdf::EFetchStatus WideFetch(NUdf::TUnboxedValue* output, ui32 width) final {
+        UNIT_ASSERT_VALUES_EQUAL(width, 4);
+        if (YieldPending) {
+            YieldPending = false;
+            return NUdf::EFetchStatus::Yield;
+        }
+        if (Row == 217) return NUdf::EFetchStatus::Finish;
+        const size_t count = std::min<size_t>(Row ? 21 : 7, 217 - Row);
+        TTypeInfoHelper helper;
+        std::vector<std::unique_ptr<IArrayBuilder>> builders;
+        for (auto* type : Types) {
+            builders.push_back(MakeArrayBuilder(helper, type, Ctx.ArrowMemoryPool, count + 1, &Ctx.Builder->GetPgBuilder()));
+        }
+        builders[0]->Add(NUdf::TUnboxedValuePod{});
+        builders[1]->Add(NUdf::TUnboxedValuePod(ui64{0}));
+        builders[2]->Add(NUdf::TUnboxedValuePod{});
+        const NUdf::TUnboxedValue other = MakeString("another long string key");
+        const size_t lengths[] = {0, 0, 1, 12, 14, 15, 16, 24, 64};
+        for (size_t i = 0; i < count; ++i, ++Row) {
+            const auto group = Row % std::size(lengths);
+            std::optional<std::string> key;
+            NUdf::TUnboxedValue value;
+            if (group) {
+                key = std::string(lengths[group], 'a' + group);
+                if (key->size() > 1) (*key)[key->size() / 2] = '\0';
+                value = MakeString(NUdf::TStringRef(*key));
+            }
+            const ui64 number = Row % 13 + 1;
+            builders[0]->Add(value);
+            builders[1]->Add(NUdf::TUnboxedValuePod(number));
+            builders[2]->Add(other);
+            auto& expected = Reference[key];
+            expected.first += number;
+            ++expected.second;
+        }
+        for (size_t i = 0; i < Types.size(); ++i) {
+            auto datum = builders[i]->Build(true);
+            output[i] = Ctx.HolderFactory.CreateArrowBlock(datum.array()->Slice(1, count), Ctx.RuntimeSettings.DatumValidation.Get());
+        }
+        output[3] = Ctx.HolderFactory.CreateArrowBlock(arrow::Datum(ui64(count)), Ctx.RuntimeSettings.DatumValidation.Get());
+        Callback(Row);
+        YieldPending = true;
+        return NUdf::EFetchStatus::Ok;
+    }
+
+private:
+    TComputationContext& Ctx;
+    std::vector<TType*> Types;
+    TStringKeyReference& Reference;
+    std::function<void(size_t)> Callback;
+    size_t Row = 0;
+    bool YieldPending = false;
+};
+
+template <bool LLVM>
+void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = false, bool earlyStop = false) {
+    const bool fastFinalize = use == EStringKeyUse::Direct;
+    TDqSetup<LLVM, true> setup(GetHashCombineNodeFactory());
+    setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+    auto& pb = setup.GetDqProgramBuilder();
+    auto* stringType = pb.NewOptionalType(pb.NewDataType(NUdf::TDataType<char*>::Id));
+    auto* numberType = pb.NewDataType(NUdf::TDataType<ui64>::Id);
+    auto* doubleType = pb.NewDataType(NUdf::TDataType<double>::Id);
+    auto* source = TCallableBuilder(pb.GetTypeEnvironment(), "ExternalNode", pb.NewStreamType(pb.NewMultiType({
+        pb.NewBlockType(stringType, TBlockType::EShape::Many), pb.NewBlockType(numberType, TBlockType::EShape::Many),
+        pb.NewBlockType(stringType, TBlockType::EShape::Many),
+        pb.NewBlockType(numberType, TBlockType::EShape::Scalar)}))).Build();
+    TRuntimeNode input(source, false);
+    if (useFlow) input = pb.ToFlow(input, {});
+    auto root = pb.DqHashAggregate(input, spilling,
+        [&](TRuntimeNode::TList items) -> TRuntimeNode::TList {
+            if (use == EStringKeyUse::Repeated) {
+                return {items[0], items[2], items[0]};
+            }
+            return {items[0], items[2]};
+        },
+        [&](TRuntimeNode::TList keys, TRuntimeNode::TList items) -> TRuntimeNode::TList {
+            auto string = use == EStringKeyUse::InitKey ? keys[0] :
+                use == EStringKeyUse::InitItem ? items[0] : pb.NewEmptyOptional(stringType);
+            return {items[1], pb.template NewDataLiteral<ui64>(1), pb.NewTuple({string})};
+        },
+        [&](TRuntimeNode::TList keys, TRuntimeNode::TList items, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+            auto string = use == EStringKeyUse::UpdateKey ? pb.NewTuple({keys[0]}) :
+                use == EStringKeyUse::UpdateItem ? pb.NewTuple({items[0]}) : state[2];
+            return {pb.AggrAdd(state[0], items[1]), pb.Increment(state[1]), string};
+        },
+        [&](TRuntimeNode::TList keys, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+            if (fastFinalize) {
+                return {keys[0], state[0], keys[1], state[1]};
+            }
+            return {keys[0], pb.Div(pb.Convert(state[0], doubleType), pb.Convert(state[1], doubleType)),
+                keys[1], state[1],
+                use == EStringKeyUse::Finish
+                    ? pb.Coalesce(keys[0], pb.template NewDataLiteral<NUdf::EDataSlot::String>("null"))
+                    : pb.template NewDataLiteral<NUdf::EDataSlot::String>("constant"),
+                use == EStringKeyUse::Repeated ? keys[2] : keys[0]};
+        });
+    if (useFlow) root = pb.FromFlow(root);
+    root = pb.WideFromBlocks(root);
+    auto graph = setup.BuildGraph(root, {source});
+    auto storage = std::make_shared<TPreallocatedSpillerFactory>(32_MB);
+    if (spilling) graph->GetContext().SpillerFactory = std::make_shared<TSlowSpillerFactory>(storage);
+    size_t callbacks = 0, bucketsRead = 0;
+    SetTestStateCallback(graph, [&](const TDqHashCombineTestState& state) {
+        ++callbacks;
+        UNIT_ASSERT_VALUES_EQUAL(state.NativeStringKeyCount, fastFinalize || use == EStringKeyUse::None ? 2 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(state.FastFinalizeEnabled, fastFinalize);
+        bucketsRead = state.SpillingBucketsRead;
+    });
+    TStringKeyReference reference;
+    graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(new TStringKeyBlockStream(
+        graph->GetContext(), {stringType, numberType, stringType}, reference, [&](size_t row) {
+            if (spilling && row == 49) setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        })));
+    auto stream = graph->GetValue();
+    std::vector<NUdf::TUnboxedValue> output(fastFinalize ? 4 : 6);
+    std::vector<std::vector<NUdf::TUnboxedValue>> rows;
+    for (;;) {
+        const auto status = stream.WideFetch(output.data(), output.size());
+        if (status == NUdf::EFetchStatus::Finish) break;
+        if (status == NUdf::EFetchStatus::Yield) {
+            Sleep(TDuration::MilliSeconds(1));
+            continue;
+        }
+        rows.push_back(output);
+        if (earlyStop) break;
+    }
+    UNIT_ASSERT(callbacks);
+    if (spilling) {
+        UNIT_ASSERT(bucketsRead);
+        UNIT_ASSERT_VALUES_EQUAL(storage->GetCreatedSpillers().size(), 1);
+    }
+    stream = {};
+    graph.Destroy();
+    setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+    UNIT_ASSERT_VALUES_EQUAL(rows.size(), earlyStop ? 1 : reference.size());
+    std::set<std::optional<std::string>> seen;
+    for (const auto& row : rows) {
+        const auto key = row[0] ? std::optional{std::string(row[0].AsStringRef())} : std::nullopt;
+        UNIT_ASSERT(seen.insert(key).second);
+        const auto expected = reference.at(key);
+        UNIT_ASSERT_VALUES_EQUAL(std::string(row[2].AsStringRef()), "another long string key");
+        UNIT_ASSERT_VALUES_EQUAL(row[3].Get<ui64>(), expected.second);
+        if (fastFinalize) {
+            UNIT_ASSERT_VALUES_EQUAL(row[1].Get<ui64>(), expected.first);
+            continue;
+        }
+        UNIT_ASSERT_DOUBLES_EQUAL(row[1].Get<double>(), double(expected.first) / expected.second, 1e-12);
+        UNIT_ASSERT_VALUES_EQUAL(std::string(row[4].AsStringRef()),
+            use == EStringKeyUse::Finish ? key.value_or("null") : "constant");
+        UNIT_ASSERT_VALUES_EQUAL(bool(row[5]), key.has_value());
+        if (key) UNIT_ASSERT_VALUES_EQUAL(std::string(row[5].AsStringRef()), *key);
+    }
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
+    Y_UNIT_TEST_QUAD(TestNativeStringKeysWithFastFinalize, UseLLVM, UseFlow) {
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct, true);
+    }
+
+    Y_UNIT_TEST_QUAD(TestNativeStringKeysWithGenericFinalize, UseLLVM, UseFlow) {
+        for (auto use : {EStringKeyUse::None, EStringKeyUse::Repeated, EStringKeyUse::InitKey, EStringKeyUse::InitItem,
+            EStringKeyUse::UpdateKey, EStringKeyUse::UpdateItem, EStringKeyUse::Finish}) {
+            RunNativeStringKeyTest<UseLLVM>(UseFlow, use);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TestNativeStringKeysWithSpilling, UseLLVM, UseFlow) {
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, true);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, true, true);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Repeated, true);
+    }
+
     Y_UNIT_TEST_QUAD(TestSampledRowLimit, UseLLVM, UseFlow) {
         for (const bool structure : {false, true}) {
             TDqSetup<UseLLVM> setup(GetDqNodeFactory());

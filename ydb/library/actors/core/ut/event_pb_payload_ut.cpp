@@ -1,4 +1,5 @@
 #include "event_pb.h"
+#include "event_payload_budget.h"
 #include "events.h"
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -80,6 +81,31 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
             for (size_t size2 = 0; size2 < 10000; size2 += step2) {
                 TestSerializeDeserialize<TEvent, TEvent>(size1, size2);
             }
+        }
+    }
+
+    Y_UNIT_TEST(PayloadLengthBudgetBoundaries) {
+        using NActors::NPrivate::PayloadBytesFit;
+        UNIT_ASSERT(PayloadBytesFit(5, 2, 3));
+        UNIT_ASSERT(!PayloadBytesFit(5, 2, 4));
+        UNIT_ASSERT(PayloadBytesFit(0, 0, 0));
+        // Reading another length field can leave less space than already committed.
+        UNIT_ASSERT(!PayloadBytesFit(4, 5, 0));
+        UNIT_ASSERT(!PayloadBytesFit(Max<size_t>(), Max<size_t>() - 1, 2));
+    }
+
+    Y_UNIT_TEST(PayloadRopesExactlyFillBody) {
+        TEvMessageWithPayload event;
+        event.AddPayload(TRope());
+        event.AddPayload(MakeStringRope("ab"));
+        event.AddPayload(MakeStringRope("cde"));
+        THolder<TAllocChunkSerializer> serializer = MakeHolder<TAllocChunkSerializer>();
+        UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+        TIntrusivePtr<TEventSerializedData> data = serializer->Release(event.CreateSerializationInfo(false));
+        THolder<TEvMessageWithPayload> parsed(TEvMessageWithPayload::Load(data.Get()));
+        UNIT_ASSERT_VALUES_EQUAL(parsed->GetPayloadCount(), 3u);
+        for (ui32 i = 0; i < 3; ++i) {
+            UNIT_ASSERT_EQUAL(parsed->GetPayload(i), event.GetPayload(i));
         }
     }
 
@@ -335,6 +361,36 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
         UNIT_ASSERT_VALUES_EQUAL(record.PayloadIdSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(record.GetPayloadId(0), msg.GetPayloadId(0));
         UNIT_ASSERT_VALUES_EQUAL(record.GetPayloadId(1), msg.GetPayloadId(1));
+    }
+
+    Y_UNIT_TEST(PreSerializedRopeMatchesStream) {
+        TMessageWithPayload prefix;
+        prefix.SetMeta("pre-serialized metadata");
+        prefix.AddSomeData("first");
+        TString preSerializedData;
+        UNIT_ASSERT(prefix.SerializeToString(&preSerializedData));
+
+        for (bool withPayload : {false, true}) {
+            TEvMessageWithPayloadPreSerialized event;
+            auto* record = event.MutableRecord();
+            record->AddSomeData("second");
+            if (withPayload) {
+                record->AddPayloadId(event.AddPayload(TRope(TString("payload"))));
+            }
+            for (const auto& serialized : {preSerializedData, TString()}) {
+                event.PreSerializedData = serialized;
+
+                auto serializer = MakeHolder<TAllocChunkSerializer>();
+                UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+                auto stream = serializer->Release(event.CreateSerializationInfo(false));
+
+                auto rope = event.SerializeToRope(GetDefaultRcBufAllocator());
+                UNIT_ASSERT(rope.has_value());
+                UNIT_ASSERT_VALUES_EQUAL(rope->GetSize(), event.CalculateSerializedSize());
+                UNIT_ASSERT_VALUES_EQUAL(rope->ConvertToString(), stream->GetString());
+                UNIT_ASSERT_VALUES_EQUAL(event.PreSerializedData, serialized);
+            }
+        }
     }
 
     Y_UNIT_TEST(MalformedEventType) {

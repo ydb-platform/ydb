@@ -114,6 +114,7 @@ namespace NKikimr::NStorage {
         struct TLifetimeToken {};
         const std::shared_ptr<TLifetimeToken> LifetimeToken = std::make_shared<TLifetimeToken>();
         ui32 RefCount = 0;
+        std::array<TActorId, 2> ConfigVoteActors;
         bool Temporary = false;
         TMonotonic TemporaryIdleDeadline;
         ui64 StopCookie = 0;
@@ -788,7 +789,7 @@ namespace NKikimr::NStorage {
 
         // Returns whether local syncers changed and their gauges need to be refreshed after the batch.
         [[nodiscard]] bool ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
-            bool fromController, bool fromResolver);
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts = nullptr);
 
         // issue GetGroup request to BSC/GroupResolver actor
         void RequestGroupConfig(ui32 groupId, TGroupRecord& group);
@@ -1063,7 +1064,7 @@ namespace NKikimr::NStorage {
 
         void Handle(TEventHandle<TEvNodeWardenReadMetadata>::TPtr ev);
         void Handle(TEventHandle<TEvNodeWardenWriteMetadata>::TPtr ev);
-        std::optional<TPDiskKey> GetPDiskForMetadata(const TString& path);
+        std::optional<TPDiskKey> GetPDiskForMetadata(const TString& path, bool vote = false);
         void Handle(TEvPrivate::TEvDereferencePDisk::TPtr ev);
         void Handle(TEvPrivate::TEvCleanupTemporaryPDisk::TPtr ev);
 

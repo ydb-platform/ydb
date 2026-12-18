@@ -60,7 +60,7 @@ struct TFixture {
         Runtime.DispatchEvents(options);
     }
 
-    std::shared_ptr<IQueryClassifier> TryCreateQueryClassifier(const TString& databaseId, const TString& poolId = {}) {
+    IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, const TString& poolId = {}) {
         return Runtime.RunCall([databaseId, poolId] {
             return AppData()->WorkloadManagerGateway->TryCreateQueryClassifier(databaseId, TClassifyContext{ .PoolId = poolId });
         });
@@ -70,7 +70,7 @@ struct TFixture {
         auto classifier = TryCreateQueryClassifier(databaseId, poolId);
         UNIT_ASSERT(classifier);
         const auto result = classifier->PreCompileClassify(NKqp::TUserRequestContext{});
-        const auto* resolved = std::get_if<IQueryClassifier::TResolvedPoolId>(&result);
+        const auto* resolved = std::get_if<TResolvedPoolId>(&result);
         UNIT_ASSERT(resolved);
         return resolved->PoolId;
     }

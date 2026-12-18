@@ -1,6 +1,7 @@
 #include "blobstorage_pdisk_impl.h"
 #include "blobstorage_pdisk_completion_impl.h"
 #include <util/random/fast.h>
+#include <util/system/type_name.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_PDISK
 
@@ -46,6 +47,9 @@ namespace NKikimr::NPDisk {
                 TMetadataHeader *header = reinterpret_cast<TMetadataHeader*>(GetBuffer());
                 header->Encrypt(cypher);
                 const bool validHeader = header->CheckHash((ui64*)(void*)&PDisk->Format.ChunkKey);
+                if (validHeader && header->RecordIndex + 1 == header->TotalRecords) {
+                    Req->LastPartSequence = Max(Req->LastPartSequence, ui64(header->SequenceNumber));
+                }
                 if (Req->Header && (!validHeader || std::memcmp(&*Req->Header, header, sizeof(*header)) != 0)) {
                     if (validHeader && header->SequenceNumber > Req->Header->SequenceNumber) {
                         Req->Header = *header;
@@ -338,6 +342,18 @@ namespace NKikimr::NPDisk {
             {"metadataChunks", FormatList(metadataChunks)});
     }
 
+    void TPDisk::RescanFormattedMetadata() {
+        Meta.StoredMetadata.emplace<NMeta::TScanInProgress>();
+        Meta.UnconfirmedSequence.reset();
+        Meta.ScanHasUnknownSequence = false;
+        auto& formatted = GetFormattedMeta();
+        for (auto& [key, state] : formatted.Slots) {
+            state = NMeta::ESlotState::READ_PENDING;
+            formatted.ReadPending.push_back(key);
+        }
+        ReadFormattedMetadataIfNeeded();
+    }
+
     void TPDisk::ReadFormattedMetadataIfNeeded() {
         Y_VERIFY_S(std::holds_alternative<NMeta::TScanInProgress>(Meta.StoredMetadata), PCtx->PDiskLogPrefix);
         auto& formatted = GetFormattedMeta();
@@ -415,6 +431,7 @@ namespace NKikimr::NPDisk {
                     {"errorReason", request.ErrorReason},
                     {"payloadSize", request.Payload.size()});
 
+                formatted.MinimumReliableSequence = Max(formatted.MinimumReliableSequence, request.LastPartSequence);
                 if (request.ErrorReason) { // we couldn't read the slot -- mark it as a free one
                     Meta.ScanHasUnknownSequence |= request.UnknownSequenceNumber;
                     if (request.Header) {
@@ -442,7 +459,7 @@ namespace NKikimr::NPDisk {
         std::sort(formatted.Parts.begin(), formatted.Parts.end());
         Meta.StoredMetadata.emplace<NMeta::TNoMetadata>(); // for the case when we find nothing
         const ui64 lastReadableSequence = formatted.Parts.empty() ? 0 : formatted.Parts.back().Header.SequenceNumber;
-        Meta.NextSequenceNumber = Max(lastReadableSequence, Meta.UnconfirmedSequence.value_or(0)) + 1;
+        Meta.NextSequenceNumber = Max(Meta.NextSequenceNumber, Max(lastReadableSequence, Meta.UnconfirmedSequence.value_or(0)) + 1);
 
         auto markSlots = [&](auto begin, auto end, NMeta::ESlotState newState) {
             for (auto it = begin; it != end; ++it) {
@@ -451,6 +468,7 @@ namespace NKikimr::NPDisk {
             }
         };
 
+        ui64 recoveredSequence = 0;
         for (auto it = formatted.Parts.rbegin(); it != formatted.Parts.rend(); ) {
             NMeta::TPart& part = *it;
             const ui64 sequenceNumber = part.Header.SequenceNumber;
@@ -474,6 +492,7 @@ namespace NKikimr::NPDisk {
                 }
             }
             if (success) { // yes, the sequence is valid, we can apply it
+                recoveredSequence = sequenceNumber;
                 markSlots(it, endIt, NMeta::ESlotState::OCCUPIED);
                 markSlots(endIt, formatted.Parts.rend(), NMeta::ESlotState::FREE);
                 Meta.StoredMetadata.emplace<TRcBuf>(buffer);
@@ -483,13 +502,19 @@ namespace NKikimr::NPDisk {
                 break;
             } else { // no, we have to drop this sequence and proceed with the lower one
                 markSlots(it, endIt, NMeta::ESlotState::FREE);
+                it = endIt;
             }
         }
         formatted.Parts.clear();
+        if (recoveredSequence < formatted.MinimumReliableSequence) {
+            Meta.UnconfirmedSequence = Max(Meta.UnconfirmedSequence.value_or(0), formatted.MinimumReliableSequence);
+        } else {
+            formatted.MinimumReliableSequence = recoveredSequence;
+        }
 
         // start processing any pending metadata requests
         Y_VERIFY_S(!Meta.WriteInFlight, PCtx->PDiskLogPrefix);
-        ProcessMetadataRequestQueue();
+        ProcessMetadataRequestQueue(/*justScanned=*/true);
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -513,18 +538,27 @@ namespace NKikimr::NPDisk {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    void TPDisk::ProcessMetadataRequestQueue() {
+    void TPDisk::ProcessMetadataRequestQueue(bool justScanned) {
         Y_VERIFY_S(!std::holds_alternative<NMeta::TScanInProgress>(Meta.StoredMetadata), PCtx->PDiskLogPrefix);
         while (!Meta.Requests.empty() && !Meta.WriteInFlight) {
+            const bool rescan = !justScanned && Meta.IsUncertain() && std::holds_alternative<NMeta::TFormatted>(Meta.State);
             const size_t sizeBefore = Meta.Requests.size();
             switch (auto& front = Meta.Requests.front(); front->GetType()) {
                 case ERequestType::RequestReadMetadata:
+                    if (rescan) {
+                        return RescanFormattedMetadata();
+                    }
                     HandleNextReadMetadata();
                     break;
 
-                case ERequestType::RequestWriteMetadata:
+                case ERequestType::RequestWriteMetadata: {
+                    const auto& write = static_cast<const TWriteMetadata&>(*front);
+                    if (rescan && (write.ExpectedMetadata || write.Guard)) {
+                        return RescanFormattedMetadata();
+                    }
                     HandleNextWriteMetadata();
                     break;
+                }
 
                 default:
                     Y_ABORT();
@@ -533,9 +567,10 @@ namespace NKikimr::NPDisk {
         }
     }
 
-    void TPDisk::ProcessReadMetadata(std::unique_ptr<TRequestBase> req) {
-        YDB_LOG_P_LOG(PRI_DEBUG, "ProcessReadMetadata: new request",
+    void TPDisk::EnqueueMetadataRequest(std::unique_ptr<TRequestBase> req) {
+        YDB_LOG_P_LOG(PRI_DEBUG, "EnqueueMetadataRequest",
             {"marker", "BPD01"},
+            {"requestType", TypeName(*req)},
             {"sender", req->Sender},
             {"scanInProgress", std::holds_alternative<NMeta::TScanInProgress>(Meta.StoredMetadata)},
             {"requestsCount", Meta.Requests.size()});
@@ -543,7 +578,7 @@ namespace NKikimr::NPDisk {
         if (std::holds_alternative<NMeta::TScanInProgress>(Meta.StoredMetadata) || Meta.Requests.size() > 1) {
             return;
         }
-        HandleNextReadMetadata();
+        ProcessMetadataRequestQueue();
     }
 
     void TPDisk::HandleNextReadMetadata() {
@@ -571,19 +606,6 @@ namespace NKikimr::NPDisk {
         Meta.Requests.pop_front();
     }
 
-    void TPDisk::ProcessWriteMetadata(std::unique_ptr<TRequestBase> req) {
-        YDB_LOG_P_LOG(PRI_DEBUG, "ProcessWriteMetadata: new request",
-            {"marker", "BPD01"},
-            {"sender", req->Sender},
-            {"scanInProgress", std::holds_alternative<NMeta::TScanInProgress>(Meta.StoredMetadata)},
-            {"requestsCount", Meta.Requests.size()});
-        Meta.Requests.push_back(std::move(req));
-        if (std::holds_alternative<NMeta::TScanInProgress>(Meta.StoredMetadata) || Meta.Requests.size() > 1) {
-            return; // gonna handle incoming requests in order
-        }
-        HandleNextWriteMetadata();
-    }
-
     void TPDisk::HandleNextWriteMetadata() {
         Y_VERIFY_S(!Meta.Requests.empty(), PCtx->PDiskLogPrefix);
         const auto& front = Meta.Requests.front();
@@ -595,11 +617,11 @@ namespace NKikimr::NPDisk {
             {"marker", "BPD01"},
             {"metadataSize", write.Metadata.size()});
 
-        if (write.ExpectedMetadata) {
+        if (write.ExpectedMetadata || write.Guard) {
             const auto *actual = std::get_if<TRcBuf>(&Meta.StoredMetadata);
             const bool known = !Meta.IsUncertain() &&
                 (actual || std::holds_alternative<NMeta::TNoMetadata>(Meta.StoredMetadata));
-            if (!known || !MetadataMatches(*write.ExpectedMetadata, actual)) {
+            if (!known || !CanWriteMetadata(actual, write.ExpectedMetadata, write.Guard)) {
                 const auto guid = std::holds_alternative<NMeta::TFormatted>(Meta.State)
                     ? std::make_optional(Format.Guid) : std::nullopt;
                 PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, guid,
@@ -609,6 +631,21 @@ namespace NKikimr::NPDisk {
             }
         }
 
+        const auto rejectUnlessAlreadyStored = [&](std::optional<ui64> guid) {
+            auto reply = std::make_unique<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, guid);
+            if (write.ExpectedMetadata || write.Guard) {
+                const auto* current = std::get_if<TRcBuf>(&Meta.StoredMetadata);
+                if (current && MetadataMatches(write.Metadata, current)) {
+                    reply->Outcome = EPDiskMetadataOutcome::OK;
+                } else {
+                    reply->CurrentOnCapacityError.emplace(current ? *current : TRcBuf{});
+                }
+            }
+            const bool failed = reply->Outcome == EPDiskMetadataOutcome::ERROR;
+            PCtx->ActorSystem->Send(write.Sender, reply.release());
+            Meta.Requests.pop_front();
+            return failed;
+        };
         const bool submitted = std::visit(TOverloaded{
             [](std::monostate&) -> bool { Y_ABORT("incorrect case"); },
             [&](NMeta::TFormatted& formatted) {
@@ -630,12 +667,12 @@ namespace NKikimr::NPDisk {
 
                 // check we have them enough
                 if (freeSlotKeys.size() < numSlotsRequired) {
-                    YDB_LOG_P_LOG(PRI_ERROR, "ProcessWriteMetadata (formatted): not enough free slots",
-                        {"marker", "BPD01"},
-                        {"required", numSlotsRequired},
-                        {"available", freeSlotKeys.size()});
-                    PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, Format.Guid));
-                    Meta.Requests.pop_front();
+                    if (rejectUnlessAlreadyStored(Format.Guid)) {
+                        YDB_LOG_P_LOG(PRI_ERROR, "ProcessWriteMetadata (formatted): not enough free slots",
+                            {"marker", "BPD01"},
+                            {"required", numSlotsRequired},
+                            {"available", freeSlotKeys.size()});
+                    }
                     return false;
                 }
 
@@ -694,14 +731,14 @@ namespace NKikimr::NPDisk {
                     : cur->Offset;
 
                 if (endOffset < bytesToWrite + FormatSectorSize * ReplicationFactor) { // way too large metadata
-                    YDB_LOG_P_LOG(PRI_ERROR, "ProcessWriteMetadata (unformatted): not enough free space",
-                        {"marker", "BPD01"},
-                        {"endOffset", endOffset},
-                        {"rawDeviceSize", rawDeviceSize},
-                        {"deviceSizeInBytes", deviceSizeInBytes},
-                        {"bytesToWrite", bytesToWrite});
-                    PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
-                    Meta.Requests.pop_front();
+                    if (rejectUnlessAlreadyStored(std::nullopt)) {
+                        YDB_LOG_P_LOG(PRI_ERROR, "ProcessWriteMetadata (unformatted): not enough free space",
+                            {"marker", "BPD01"},
+                            {"endOffset", endOffset},
+                            {"rawDeviceSize", rawDeviceSize},
+                            {"deviceSizeInBytes", deviceSizeInBytes},
+                            {"bytesToWrite", bytesToWrite});
+                    }
                     return false;
                 }
 
@@ -736,6 +773,9 @@ namespace NKikimr::NPDisk {
         std::visit(TOverloaded{
             [](std::monostate&) { Y_ABORT("incorrect case"); },
             [&](NMeta::TFormatted& formatted) {
+                if (request.Success) {
+                    formatted.MinimumReliableSequence = Meta.NextSequenceNumber - 1;
+                }
                 for (auto& [_, state] : formatted.Slots) {
                     if (request.Success) {
                         if (state == NMeta::ESlotState::BEING_WRITTEN) {

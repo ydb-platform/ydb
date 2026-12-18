@@ -100,6 +100,11 @@ namespace NKikimr {
 
         void TPeerGuidInfo::Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb) {
             Info = pb.GetSyncGuidInfo();
+            if (Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                FinalGuidForReply = Info.GetGuid();
+            } else {
+                FinalGuidForReply = 0;
+            }
         }
 
         TString TPeerGuidInfo::ToString() const {

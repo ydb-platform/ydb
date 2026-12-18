@@ -1,5 +1,5 @@
 #include "blobstorage_osiris.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/protos/blobstorage.pb.h>
@@ -84,6 +84,7 @@ namespace NKikimr {
         const TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         TLogoBlobsSnapshot Snapshot;
         const std::shared_ptr<TFilter> Filter;
+        const bool AllowNormalOsiris22 = AppData()->FeatureFlags.GetEnableMirror3DCNormalOsirisLayout111Or22();
 
         // As an iterator we position at some element, below are data extracted from this element
         TIndexForwardIterator CurIt; // current iterator we have
@@ -103,14 +104,7 @@ namespace NKikimr {
 
             const TSubgroupPartLayout layout = TSubgroupPartLayout::CreateFromIngress(CurIngress, topology.GType);
             const ui32 idxInSubgroup = topology.GetIdxInSubgroup(self, CurKey.Hash());
-            ui32 partsMask;
-            if (GroupInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
-                const std::optional<TMirror3dcWriteQuorumChecker> checker = TMirror3dcWriteQuorumChecker::TryCreate(*GroupInfo, CurKey.Hash());
-                Y_VERIFY_S(checker, HullCtx->VCtx->VDiskLogPrefix << "Unsupported mirror-3-dc realm states");
-                partsMask = checker->GetPartsToResurrect(layout, idxInSubgroup);
-            } else {
-                partsMask = topology.GetQuorumChecker().GetPartsToResurrect(layout, idxInSubgroup);
-            }
+            const ui32 partsMask = GroupInfo->GetPartsToResurrect(CurKey.Hash(), layout, idxInSubgroup, AllowNormalOsiris22);
             if (!partsMask) {
                 return false;
             }

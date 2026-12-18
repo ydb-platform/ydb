@@ -5,6 +5,7 @@
 #include <ydb/core/formats/arrow/permutations.h>
 #include <ydb/core/formats/arrow/reader/merger.h>
 #include <ydb/core/formats/arrow/reader/result_builder.h>
+#include <ydb/core/formats/arrow/serializer/native.h>
 
 #include <yql/essentials/types/binary_json/write.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
@@ -606,6 +607,25 @@ bool CheckSorted(const std::shared_ptr<arrow::RecordBatch>& batch, bool desc = f
 }   // namespace
 
 Y_UNIT_TEST_SUITE(ArrowTest) {
+    Y_UNIT_TEST(SerializerRequestCompression) {
+        NArrow::NSerialization::TNativeSerializer serializer;
+        const auto configure = [&](const char* codec) {
+            NYql::TFeaturesExtractor features(THashMap<TString, TString>{{"COMPRESSION.TYPE", codec}}, {});
+            return serializer.DeserializeFromRequest(features);
+        };
+
+        for (const char* codec : {"gzip", "brotli", "lz4_raw", "unknown"}) {
+            const auto status = configure(codec);
+            UNIT_ASSERT_C(status.IsFail(), codec);
+            UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), TStringBuilder() << "Unsupported COMPRESSION.TYPE '" << codec << "'");
+        }
+        for (const char* codec : {"uncompressed", "lz4", "zstd"}) {
+            const auto status = configure(codec);
+            UNIT_ASSERT_C(status.IsSuccess(), codec);
+            UNIT_ASSERT_VALUES_EQUAL(NArrow::CompressionToString(serializer.GetCodecType()), codec);
+        }
+    }
+
     Y_UNIT_TEST(BatchBuilder) {
         std::vector<TDataRow> rows = TestRows();
 

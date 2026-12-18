@@ -171,7 +171,7 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op,
-    const NKikimrSchemeOp::TModifyScheme& tx)
+    const TCdcStreamAccess& access)
 {
     checks
         .NotEmpty()
@@ -181,7 +181,7 @@ void CheckSrcDirOnPropose(
         .NotDeleted()
         .IsTable()
         .NotUnderDeleting()
-        .CanCreateCdcStream(tx);
+        .CanCreateCdcStream(access);
 
     if (checks) {
         if (!path.IsInsideTableIndexPath(false)) {

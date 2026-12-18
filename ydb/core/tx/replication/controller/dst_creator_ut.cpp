@@ -1560,11 +1560,16 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
     }
 
-    Y_UNIT_TEST(CdcTopicSetupCopiesStorageLimitAndMetricsLevel) {
+    Y_UNIT_TEST(CdcTopicSetupCopiesPartitionLimitsAndMetricsLevel) {
         NKikimrSchemeOp::TCreateCdcStream definition;
         NKikimrPQ::TPQTabletConfig source;
         constexpr ui64 storageLimitBytes = 8 * 1024 * 1024;
-        source.MutablePartitionConfig()->SetStorageLimitBytes(storageLimitBytes);
+        auto& limits = *source.MutablePartitionConfig();
+        limits.SetStorageLimitBytes(storageLimitBytes);
+        limits.SetWriteSpeedInBytesPerSecond(2 * 1024 * 1024);
+        limits.SetBurstSize(4 * 1024 * 1024);
+        limits.SetWriteSpeedInMessagesPerSecond(1000);
+        limits.SetBurstSizeInMessages(2000);
         source.SetMetricsLevel(0);
 
         NKikimrPQ::TPQTabletConfig saved;
@@ -1580,7 +1585,12 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         NKikimrSchemeOp::TModifyScheme setup;
         creation.FillTopicSetup(setup, record);
         const auto& config = setup.GetAlterPersQueueGroup().GetPQTabletConfig();
-        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetStorageLimitBytes(), storageLimitBytes);
+        const auto& applied = config.GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetStorageLimitBytes(), storageLimitBytes);
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetWriteSpeedInBytesPerSecond(), limits.GetWriteSpeedInBytesPerSecond());
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetBurstSize(), limits.GetBurstSize());
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetWriteSpeedInMessagesPerSecond(), limits.GetWriteSpeedInMessagesPerSecond());
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetBurstSizeInMessages(), limits.GetBurstSizeInMessages());
         UNIT_ASSERT(config.HasMetricsLevel());
         UNIT_ASSERT_VALUES_EQUAL(config.GetMetricsLevel(), 0);
 

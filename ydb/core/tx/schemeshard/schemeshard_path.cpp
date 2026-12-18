@@ -1,5 +1,6 @@
 #include "schemeshard_path.h"
 
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_system_names.h"
 #include "schemeshard_impl.h"
 
@@ -9,6 +10,7 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -423,34 +425,50 @@ const TPath::TChecker& TPath::TChecker::NotReadOnlyColumnTable(EStatus status) c
         << " (" << BasicPathInfo(Path.Base()) << ")");
 }
 
-const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const NKikimrSchemeOp::TModifyScheme& tx) const {
+const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const TCdcStreamAccess& access) const {
     if (Failed) {
         return *this;
     }
-    if (!tx.HasExpectedReplicationOwnerPathId()) {
-        if (tx.GetInternal() && Path.IsImportingReplica()) {
+
+    if (!access.ExpectedOwner) {
+        if (access.Internal && Path.IsImportingReplica()) {
             return *this;
         }
         return NotAsyncReplicaTable();
     }
 
-    const auto& stream = tx.GetCreateCdcStream().GetStreamDescription();
-    if (!tx.GetInternal() || stream.GetState() != NKikimrSchemeOp::ECdcStreamStateDisabled) {
+    if (!access.Internal || !access.Disabled) {
         return Fail(EStatus::StatusPreconditionFailed, "Replication requires an internal disabled changefeed");
     }
 
-    const auto expected = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
-    const auto& config = Path.SS->Tables.at(Path.Base()->PathId)->ReplicationConfig();
+    if (!Path.IsCommonSensePath()) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replication requires a standalone table");
+    }
+
+    const auto table = Path.SS->Tables.find(Path.Base()->PathId);
+    if (table == Path.SS->Tables.end()) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replica table metadata is missing");
+    }
+
+    const auto& expected = *access.ExpectedOwner;
+    const auto& config = table->second->ReplicationConfig();
     const bool owned = config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == expected;
-    if (!expected.OwnerId || !expected.LocalPathId || !owned) {
+    const bool validOwner = expected && expected.OwnerId && expected.LocalPathId;
+    if (!validOwner || !owned) {
         return Fail(EStatus::StatusPreconditionFailed, "Changefeed replication owner mismatch");
     }
 
     using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
-    const bool importing = config.GetImportState() == TConfig::WAITING_IMPORT || config.GetImportState() == TConfig::IMPORTING;
+    const bool importing = EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING);
     if (config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || importing) {
         return Fail(EStatus::StatusPreconditionFailed, "Changefeed requires a read-only replica outside import");
     }
+
+    const auto level = config.GetConsistencyLevel();
+    if (!EqualToOneOf(level, TConfig::CONSISTENCY_LEVEL_ROW, TConfig::CONSISTENCY_LEVEL_GLOBAL)) {
+        return Fail(EStatus::StatusPreconditionFailed, "Unknown replica consistency level");
+    }
+
     return *this;
 }
 

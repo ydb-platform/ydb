@@ -606,6 +606,42 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), reserved);
     }
 
+    Y_UNIT_TEST_F(SharedProjectionBoundsMixedPlanExpansion, TJsonParserFixture) {
+        auto manager = std::make_shared<TCountingQuotaManager>(32_MB, 32_MB);
+        Config.MemoryQuotaManager = manager;
+        for (bool object : { false, true }) {
+            TString type = object ? "[StructType; [" : "[TupleType; [";
+            for (size_t i = 0; i < 8; ++i) {
+                if (i) {
+                    type += ';';
+                }
+                if (object) {
+                    type += TStringBuilder() << "[f" << i << ';';
+                }
+                type += "[OptionalType; [DataType; Json]]";
+                if (object) {
+                    type += ']';
+                }
+            }
+            type += "]]";
+            TVector<TSchemaColumn> columns;
+            for (size_t depth = 0; depth <= 6; ++depth) {
+                columns.push_back({ "v", type });
+                type = object ? TString(TStringBuilder() << "[DictType; [DataType; String]; " << type << ']')
+                              : TString(TStringBuilder() << "[ListType; " << type << ']');
+            }
+            TString value = object ? "{}" : "[]";
+            const TString empty = TStringBuilder() << R"({"v":)" << value << '}';
+            for (size_t depth = 0; depth < 6; ++depth) {
+                value = object ? TString(TStringBuilder() << R"({"f0":)" << value << '}') : TString(TStringBuilder() << '[' << value << ']');
+            }
+            const TString nested = TStringBuilder() << R"({"v":)" << value << '}';
+            CompareProjectionModes(columns, { empty, nested }, false);
+            UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+            UNIT_ASSERT_LE(manager->PeakQuota, 16_MB);
+        }
+    }
+
     Y_UNIT_TEST_F(SharedProjectionQuotaFailureRecovery, TJsonParserFixture) {
         auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(128_MB, 128_MB);
         Config.MemoryQuotaManager = manager;

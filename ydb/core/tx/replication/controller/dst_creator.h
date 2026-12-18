@@ -9,6 +9,10 @@
 
 #include <optional>
 
+namespace NKikimrReplication {
+    class TConsistencySettings;
+}
+
 namespace NKikimrScheme {
     enum EStatus : int;
 }
@@ -31,6 +35,8 @@ enum class EConsistencyLevel {
 };
 
 NKikimrScheme::EStatus ConvertDstCreateStatus(NYdb::EStatus status);
+
+EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TConsistencySettings& settings);
 
 void FillReplicationConfig(
     NKikimrSchemeOp::TTableReplicationConfig& out,

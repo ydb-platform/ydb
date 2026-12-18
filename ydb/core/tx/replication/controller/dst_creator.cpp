@@ -532,7 +532,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void OnTxIdAllocated() {
         if (SwitchoverTx.HasAlterTable()) {
-            ExecuteSchemeTx(SwitchoverTx);
+            ExecuteSchemeTx(SwitchoverTx, Owner);
         } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
@@ -541,7 +541,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void CreateDst() {
-        ExecuteSchemeTx(TxBody);
+        ExecuteSchemeTx(TxBody, Owner);
     }
 
     void PrepareSwitchover(const NKikimrScheme::TEvDescribeSchemeResult& desc) {
@@ -1616,7 +1616,7 @@ bool CheckReplicationConfig(
     return true;
 }
 
-static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TConsistencySettings& settings) {
+EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TConsistencySettings& settings) {
     switch (settings.GetLevelCase()) {
     case NKikimrReplication::TConsistencySettings::kRow:
         return EConsistencyLevel::Row;

@@ -45,6 +45,20 @@ bool TTargetCdcTopic::IsPrepared() const {
     }
 }
 
+bool TTargetCdcTopic::FinishAfterDetach() {
+    if (Cdc->GetPhase() == TCdc::FINISHED) {
+        return false;
+    }
+    Y_ABORT_UNLESS(Cdc->GetPhase() == TCdc::PREPARED);
+    Cdc->SetPhase(TCdc::FINISHED);
+    SetDstState(EDstState::Done);
+    return true;
+}
+
+bool TTargetCdcTopic::ActivateOnDetach() const {
+    return Cdc->GetActivateOnDetach();
+}
+
 void TTargetCdcTopic::SaveCreateIntent(const TCdc& prepared) {
     *Cdc->MutableTablePathId() = prepared.GetTablePathId();
     Cdc->SetActivateOnDetach(prepared.GetActivateOnDetach());
@@ -72,6 +86,118 @@ void TTargetCdcTopic::CompleteCreate(const TPathId& topicPathId, const TPathId& 
     {
         Cdc->SetPhase(TCdc::PREPARED);
     }
+}
+
+bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
+    if (Cdc->GetPhase() != TCdc::RUNNING) {
+        return false;
+    }
+
+    // Invalidate a pending mirror start before STOPPING, even if DONE is deferred.
+    // Keep the actor completing an admitted CREATE.
+    TBase::Shutdown(ctx);
+
+    if (Cdc->HasSourceStream() && !Cdc->HasInitialCreateTxId()) {
+        // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
+        SetDstState(TReplication::EDstState::Done);
+        Cdc->SetPhase(TCdc::FINISHED);
+        if (GetStreamState() != TReplication::EStreamState::Error) {
+            SetIssue({});
+        }
+    } else {
+        // An admitted initial CREATE can finish locally even when the source is offline.
+        Cdc->SetPhase(TCdc::STOPPING);
+    }
+    return true;
+}
+
+bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource, const TActorContext& ctx) {
+    if (!Cdc->HasSourceStream() || GetDstPathId()) {
+        return false;
+    }
+
+    // SWITCHOVER only attaches an existing feed. Until CompleteCreate saves its topic id,
+    // no mirror can have started, so DROP must not retry the attachment.
+    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade
+        && !IsSwitchover(GetReplication()->GetConfig());
+    const bool removeSource = !abandonSource && !GetStreamName().empty();
+    const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
+    const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;
+    if (!finishSource && !creatingDestination) {
+        Shutdown(ctx);
+    }
+
+    if (!finishSource) {
+        SetStreamState(removeSource ? EStreamState::Removing : EStreamState::Removed);
+    }
+    SetDstState(finishDestination ? EDstState::Creating : EDstState::Done);
+    return true;
+}
+
+bool TTargetCdcTopic::KeepCreateDuringAlter(const TActorContext& ctx) {
+    if (!Cdc->HasSourceStream() || GetDstPathId() || GetDstState() == EDstState::Done) {
+        return false;
+    }
+
+    const auto desired = GetReplication()->GetDesiredState();
+    const bool resuming = desired == TReplication::EState::Ready;
+    const bool finishing = desired == TReplication::EState::Done && Cdc->HasInitialCreateTxId();
+    const bool retrySource = resuming && GetStreamState() == EStreamState::Error;
+    const bool retryDestination = GetDstState() == EDstState::Error && (resuming || finishing);
+    if (retrySource || retryDestination) {
+        Shutdown(ctx);
+        SetDstState(EDstState::Creating);
+        if (retrySource) {
+            SetStreamState(EStreamState::Creating);
+        }
+    }
+    return true;
+}
+
+bool TTargetCdcTopic::PrepareDirectDrop() {
+    if (Cdc->GetPhase() == TCdc::FINISHED) {
+        return false;
+    }
+
+    if (Cdc->GetPhase() == TCdc::PREPARED) {
+        Cdc->SetPhase(TCdc::FINISHED);
+        SetDstState(EDstState::Done);
+    } else {
+        Cdc->SetPhase(TCdc::STOPPING);
+        SetDstState(EDstState::Alter);
+    }
+    return true;
+}
+
+bool TTargetCdcTopic::FinishAbsentStream(const TActorContext& ctx) {
+    const auto* replication = GetReplication();
+    const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done
+        && Cdc->GetPhase() == TCdc::STOPPING;
+    if (replication->GetState() != TReplication::EState::Removing && !stoppingForDone) {
+        return false;
+    }
+
+    Cdc->ClearInitialCreateTxId();
+    Cdc->SetPhase(TCdc::FINISHED);
+    SetDstState(EDstState::Done);
+    Shutdown(ctx);
+    return true;
+}
+
+bool TTargetCdcTopic::OnDstAltered(const TActorContext& ctx) {
+    if (Cdc->GetPhase() != TCdc::STOPPING) {
+        return false;
+    }
+
+    if (GetReplication()->GetState() == TReplication::EState::Removing) {
+        Cdc->SetPhase(TCdc::FINISHED);
+        SetDstState(EDstState::Done);
+    } else {
+        Cdc->SetPhase(TCdc::PREPARED);
+    }
+
+    Shutdown(ctx);
+    return true;
 }
 
 IActor* TTargetCdcTopic::MakeStreamRemover(const TActorContext& ctx) const {
@@ -113,9 +239,14 @@ void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     }
     if (GetDstState() == EDstState::Creating && GetStreamState() == EStreamState::Ready) {
         const auto* table = replication->FindTarget(Cdc->GetParentTargetId());
-        if (!table || !table->GetDstPathId()
-            || !EqualToOneOf(table->GetDstState(), EDstState::Ready, EDstState::Paused, EDstState::PreparingCdc))
-        {
+        if (!table || !table->GetDstPathId()) {
+            return;
+        }
+
+        // On resume the attached parent waits in Alter until its CDC children are ready.
+        const bool resuming = table->GetDstState() == EDstState::Alter
+            && replication->GetDesiredState() == TReplication::EState::Ready;
+        if (!resuming && !EqualToOneOf(table->GetDstState(), EDstState::Ready, EDstState::Paused, EDstState::PreparingCdc)) {
             return;
         }
     }

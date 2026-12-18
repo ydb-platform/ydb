@@ -1,4 +1,7 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
+
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -119,26 +122,44 @@ public:
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
 
-            target->Shutdown(ctx);
-
-            target->SetStreamState(record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
-                ? TReplication::EStreamState::Removed
-                : TReplication::EStreamState::Removing);
+            auto* child = TTargetCdcTopic::Cast(target);
+            const bool abandonSource = record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON;
+            const bool initializingCdc = child && child->PrepareDropDuringCreation(record.GetCascade(), abandonSource, ctx);
+            if (!initializingCdc) {
+                target->Shutdown(ctx);
+                target->SetStreamState(abandonSource ? TReplication::EStreamState::Removed : TReplication::EStreamState::Removing);
+            }
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
-            if (!record.GetCascade() && !topic) {
+            if (initializingCdc) {
+                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
                 continue;
             }
 
-            // Preserve a topic that existed before switchover attached it.
-            const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
-            target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
+            if (!record.GetCascade() && child) {
+                if (!child->PrepareDirectDrop()) {
+                    continue;
+                }
+                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
+            } else if ((!record.GetCascade() && !Replication->GetCdcChildren(tid).empty())
+                || (record.GetCascade() && child))
+            {
+                // Direct DROP keeps the parent read-only. CASCADE drops its CDC children with the parent.
+                target->SetDstState(TReplication::EDstState::Done);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic
+                    && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()))) {
+                target->SetDstState(TReplication::EDstState::Alter);
+            } else if (record.GetCascade()) {
+                target->SetDstState(TReplication::EDstState::Removing);
+            } else {
+                continue;
+            }
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-            );
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Drop replication",

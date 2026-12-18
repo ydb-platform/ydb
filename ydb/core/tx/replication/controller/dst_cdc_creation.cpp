@@ -65,6 +65,12 @@ bool CanMirrorChangefeed(const Ydb::Table::ChangefeedDescription& source) {
     return !source.schema_changes() && !source.virtual_timestamps() && !source.has_resolved_timestamps_interval();
 }
 
+void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& pathId, ui64 version) {
+    auto& condition = *tx.AddApplyIf();
+    condition.SetPathId(pathId.LocalPathId);
+    condition.SetPathVersion(version);
+}
+
 } // anonymous namespace
 
 bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
@@ -104,7 +110,8 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
     }
 
     const bool registered = AnyOf(topic.GetConsumers(), [&](const auto& value) {
-        return value.GetConsumerName() == marker->second && value.GetImportant();
+        return value.GetConsumerName() == marker->second
+            && (value.GetImportant() || value.GetAvailabilityPeriod() > TDuration::Zero());
     });
     if (!registered) {
         error = "CDC source consumer must be registered before destination creation";
@@ -149,7 +156,7 @@ bool TCdcCreation::SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TStri
 }
 
 bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
-        const TPathId& replicationPathId, ui64 schemeShardId, TString& owner, TString& error)
+        const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -160,16 +167,17 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
     const bool ownedReplica = replicationPathId && config.HasOwnerPathId()
         && TPathId::FromProto(config.GetOwnerPathId()) == replicationPathId;
     if (!expectedTable || id.OwnerId != schemeShardId || !ownedReplica) {
-        error = "CDC destination must be the final owned ROW replica";
+        error = "CDC destination must be the owned replica table";
         return false;
     }
 
-    if (config.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT) {
-        error = "CDC destination table is waiting for import";
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    if (EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING)) {
+        error = "CDC destination table import is not complete";
         return false;
     }
 
-    if (!CheckReplicationConfig(config, EReplicationMode::ReadOnly, EConsistencyLevel::Row, error)) {
+    if (!CheckReplicationConfig(config, EReplicationMode::ReadOnly, consistency, error)) {
         return false;
     }
 
@@ -202,6 +210,10 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
     Ydb::Table::ChangefeedDescription expected, actual;
     FillChangefeedDescription(expected, Definition.GetStreamDescription());
     FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
+    NeedsDisable = Switchover && ActivateOnDetach && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
+    if (NeedsDisable) {
+        expected.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+    }
     if (!google::protobuf::util::MessageDifferencer::Equivalent(expected, actual)) {
         error = "CDC destination stream configuration changed";
         return false;
@@ -211,7 +223,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (InitialCreateTxId
+    if (!Switchover && InitialCreateTxId
         && (self.GetCreateTxId() != InitialCreateTxId || self.GetVersion().GetCdcStreamVersion() != 1))
     {
         error = "CDC stream was not created by the saved creation request";
@@ -266,11 +278,16 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
+    if (!Switchover && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;
     }
     NeedsTopicSetup = config.GetReplicationSourceConsumer().empty();
+    if (Switchover) {
+        // A previous promotion may have left the managed topic marker in place.
+        // The table owner fences the new mirror and MirrorFrom carries its consumer.
+        return true;
+    }
     if (NeedsTopicSetup) {
         if (self.GetVersion().GetPQVersion() != 1 || config.ConsumersSize()) {
             error = "CDC destination changed before initial topic setup";
@@ -308,14 +325,24 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     config = record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     config.ClearPartitionKeySchema();
     config.SetReplicationSourceConsumer(Settings.Consumer);
-    CopyTopicSetup(Topic, config);
+    if (!Switchover) {
+        CopyTopicSetup(Topic, config);
+    }
 
-    auto& topic = *tx.AddApplyIf();
-    topic.SetPathId(Settings.TopicPathId.LocalPathId);
-    topic.SetPathVersion(record.GetPathDescription().GetSelf().GetPathVersion());
-    auto& table = *tx.AddApplyIf();
-    table.SetPathId(Settings.TablePathId.LocalPathId);
-    table.SetPathVersion(TableVersion);
+    AddPathVersionCondition(tx, Settings.TopicPathId, record.GetPathDescription().GetSelf().GetPathVersion());
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
+}
+
+void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const {
+    tx.Clear();
+    tx.SetWorkingDir(TString(ExtractParent(TablePath)));
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+    auto& alter = *tx.MutableAlterCdcStream();
+    alter.SetTableName(Definition.GetTableName());
+    alter.SetStreamName(Definition.GetStreamDescription().GetName());
+    alter.MutableDisable();
+
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
@@ -326,9 +353,8 @@ void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
     stream = Definition;
     // Inherit the table's split boundaries, including for non-numeric keys.
     stream.ClearTopicPartitions();
-    auto& condition = *tx.AddApplyIf();
-    condition.SetPathId(Settings.TablePathId.LocalPathId);
-    condition.SetPathVersion(TableVersion);
+
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 }

@@ -563,4 +563,7 @@ message TFeatureFlags {
     optional bool EnableKqpPeepholeCache = 433 [default = false];
     // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
     optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 435 [default = false];
 }

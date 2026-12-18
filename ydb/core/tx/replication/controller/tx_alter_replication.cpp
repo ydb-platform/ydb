@@ -1,4 +1,7 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
+
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <util/generic/algorithm.h>
 
@@ -72,6 +75,37 @@ bool RetryPausedBootstrap(
             NIceDb::TUpdate<TControllerSchema::Targets::Issue>(target->GetIssue()));
     }
 
+    return true;
+}
+
+bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& target,
+        NIceDb::TNiceDb& db, const TActorContext& ctx)
+{
+    const auto desiredState = replication.GetDesiredState();
+    const auto dstState = target.GetDstState();
+    auto* child = TTargetCdcTopic::Cast(&target);
+    if (desiredState == TReplication::EState::Done && dstState == TReplication::EDstState::Done) {
+        return child || !replication.GetCdcChildren(target.GetId()).empty();
+    }
+
+    if (dstState == TReplication::EDstState::PreparingCdc && desiredState != TReplication::EState::Done) {
+        target.Shutdown(ctx);
+        return true;
+    }
+
+    const auto streamState = target.GetStreamState();
+    if (!child || !child->KeepCreateDuringAlter(ctx)) {
+        return false;
+    }
+
+    if (streamState != target.GetStreamState()) {
+        db.Table<TControllerSchema::SrcStreams>().Key(replication.GetId(), target.GetId()).Update(
+            NIceDb::TUpdate<TControllerSchema::SrcStreams::State>(target.GetStreamState()));
+    }
+    if (dstState != target.GetDstState()) {
+        db.Table<TControllerSchema::Targets>().Key(replication.GetId(), target.GetId()).Update(
+            NIceDb::TUpdate<TControllerSchema::Targets::DstState>(target.GetDstState()));
+    }
     return true;
 }
 
@@ -343,6 +377,20 @@ public:
             Replication->SetLocation(record.GetLocation());
         }
 
+        if (alter && desiredState == TReplication::EState::Done
+            && record.GetSwitchState().GetDone().GetFailoverMode()
+                == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE)
+        {
+            for (auto* target : Replication->GetTargets()) {
+                if (auto* cdc = TTargetCdcTopic::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
+                    db.Table<Schema::Targets>().Key(Replication->GetId(), target->GetId()).Update(
+                        NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()),
+                        NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                        NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+                }
+            }
+        }
+
         if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {
             ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
         }
@@ -413,7 +461,7 @@ public:
                 continue;
             }
 
-            if (KeepsRemovingOnAlter(*target, desiredState)) {
+            if (KeepsRemovingOnAlter(*target, desiredState) || KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {
                 continue;
             }
 
@@ -548,6 +596,9 @@ public:
             if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())
                 || Self->IsSchemaSyncRemoval(*Replication, *target))
             {
+                continue;
+            }
+            if (KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {
                 continue;
             }
             target->Shutdown(ctx);

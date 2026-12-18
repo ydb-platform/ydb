@@ -2156,6 +2156,7 @@ public:
     }
 
     void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
+    void Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&);
 
     void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
@@ -3405,6 +3406,7 @@ private:
     }
 
     bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    static bool CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key);
     void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
     THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) {
@@ -3936,6 +3938,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -4016,6 +4019,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
@@ -4142,6 +4146,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:

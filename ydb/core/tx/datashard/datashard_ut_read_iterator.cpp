@@ -8974,6 +8974,78 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_GT(runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); }), 0u);
     }
 
+    Y_UNIT_TEST(HnswReclaimableGraphsExcludeReadersAndInFlightRebuilds) {
+        THnswIndexFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto cache = runtime.GetLocalServiceId(MakeHnswCacheId());
+        const auto shard = ResolveTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId);
+        TIntrusivePtr<NMemory::TRegistrantConsumer> consumer;
+        TAutoPtr<IEventHandle> buildResult;
+        bool holdBuildResult = false;
+        bool forceZeroLimit = false;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cache) {
+                if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType) {
+                    consumer = dynamic_cast<NMemory::TRegistrantConsumer*>(ev->Get<NMemory::TEvConsumerRegistered>()->Consumer.Get());
+                } else if (forceZeroLimit && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                    ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = 0;
+                }
+            } else if (holdBuildResult && ev->GetRecipientRewrite() == shard
+                    && ev->GetTypeRewrite() == TDataShard::HnswIndexBuildResultEvent) {
+                UNIT_ASSERT(!buildResult);
+                buildResult = ev.Release();
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        UNIT_ASSERT(consumer);
+        const auto graphBytes = fixture.Graph(0)->EstimatedMemoryBytes();
+        const auto originalVersion = fixture.Graph(0)->GetBaseVersion();
+        UNIT_ASSERT_GT(graphBytes, 0u);
+        auto waitForReclaimable = [&](ui64 expected) {
+            runtime.WaitFor("HNSW reclaimable bytes", [&] {
+                return consumer->GetReport().Reclaimable == expected;
+            }, TDuration::Seconds(30));
+        };
+
+        waitForReclaimable(graphBytes);
+        auto reader = fixture.Graph(0);
+        UNIT_ASSERT_VALUES_EQUAL(reader->GraphUseCount(), 2u);
+        waitForReclaimable(0);
+        reader.reset();
+        waitForReclaimable(graphBytes);
+
+        holdBuildResult = true;
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
+        )");
+        runtime.WaitFor("HNSW replacement graph", [&] { return bool(buildResult); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(0)->GetBaseVersion(), originalVersion);
+        waitForReclaimable(0);
+
+        holdBuildResult = false;
+        runtime.Send(buildResult.Release(), 0, true);
+        runtime.WaitFor("HNSW replacement installed", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > originalVersion;
+        }, TDuration::Seconds(30));
+        const auto rebuiltGraphBytes = fixture.Graph(0)->EstimatedMemoryBytes();
+        waitForReclaimable(rebuiltGraphBytes);
+        UNIT_ASSERT_GT(consumer->GetReport().Used, 0u);
+
+        forceZeroLimit = true;
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.WaitFor("HNSW graph memory released after retirement", [&] {
+            return !fixture.Graph(0) && consumer->GetReport().Used == 0;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(consumer->GetReport().Reclaimable, 0u);
+    }
+
     Y_UNIT_TEST(HnswAdmissionEvictsIdleGraphAndRecoversAtSameGrant) {
         THnswLifecycleFixture fixture;
         fixture.Warm();

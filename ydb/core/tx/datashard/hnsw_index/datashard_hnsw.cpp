@@ -684,18 +684,38 @@ namespace NKikimr::NDataShard {
         entry.NextScanAttemptAt = AppData()->TimeProvider->Now() + TDuration::Seconds(1);
     }
 
-    void TDataShard::Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&) {
-        const auto& request = *ev->Get();
-        auto* entry = FindHnswIndexEntry(request.LocalTid, request.IndexId);
-        if (!entry || entry->GraphKey != request.Key || entry->Building || !entry->Index
+    bool TDataShard::CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key) {
+        if (!entry || entry->GraphKey != key || entry->Building || !entry->Index
                 || entry->Index.use_count() != 1 || entry->Index->GraphUseCount() != 2) {
-            return;
+            return false;
         }
         // Older generations can also have readers holding the shared journal.
         for (const auto& generation : entry->Retained) {
             if (generation.use_count() != 1 || generation->GraphUseCount() != 1) {
-                return;
+                return false;
             }
+        }
+        return true;
+    }
+
+    void TDataShard::Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&) {
+        auto& request = *ev->Get();
+        auto response = MakeHolder<TEvHnswCache::TEvReclaimableChecked>();
+        response->Sample = request.Sample;
+        response->Graphs.reserve(request.Graphs.size());
+        for (auto& graph : request.Graphs) {
+            const auto* entry = FindHnswIndexEntry(graph.LocalTid, graph.IndexId);
+            const bool reclaimable = CanEvictHnswGraph(entry, graph.Key);
+            response->Graphs.push_back({std::move(graph.Key), reclaimable});
+        }
+        Send(ev->Sender, response.Release());
+    }
+
+    void TDataShard::Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&) {
+        const auto& request = *ev->Get();
+        auto* entry = FindHnswIndexEntry(request.LocalTid, request.IndexId);
+        if (!CanEvictHnswGraph(entry, request.Key)) {
+            return;
         }
         if (const ui64 bytes = HnswCacheMemoryTracker->RetireForAdmission(entry->MemoryOwner)) {
             EvictHnswIndex(request.LocalTid, request.IndexId, *entry, bytes);

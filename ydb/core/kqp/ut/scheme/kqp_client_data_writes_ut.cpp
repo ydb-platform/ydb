@@ -44,6 +44,43 @@ void CreateTable(NYdb::NTable::TSession& session, bool column = false) {
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
+void CheckImportDataSchemeError(const NYdb::TStatus& status, TStringBuf error) {
+    UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), NYdb::EStatus::SCHEME_ERROR, status.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(), error);
+}
+
+void CheckDataShardRejectsBuildingColumn(NActors::TTestActorRuntime& runtime, NYdb::NImport::TImportClient& import,
+        const TString& tablePath, const NYdb::NImport::TImportYdbDumpDataSettings& importSettings)
+{
+    // Reveal the column to the RPC, but hide its build flag and remove the schema version from the upload.
+    auto syncLookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+        for (auto& entry : ev->Get()->Request->ResultSet) {
+            if (entry.Path == SplitPath(tablePath)) {
+                entry.SyncVersion = true;
+            }
+        }
+    });
+    auto hideBuild = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([](const auto& ev) {
+        for (auto& entry : ev->Get()->Request->ResultSet) {
+            for (auto& [_, column] : entry.Columns) {
+                column.IsBuildInProgress = false;
+            }
+        }
+    });
+    bool sentUpload = false;
+    auto unversionedUpload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+        auto& record = ev->Get()->Record;
+        UNIT_ASSERT(record.GetRequireNoActiveColumnBuild());
+        record.ClearSchemaVersion();
+        sentUpload = true;
+    });
+    auto withBuildingColumn = importSettings;
+    withBuildingColumn.AppendColumns("DefaultValue");
+    const auto overwrite = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\",999\n"), withBuildingColumn));
+    UNIT_ASSERT(sentUpload);
+    CheckImportDataSchemeError(overwrite, "column DefaultValue is being built");
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(ClientDataWrites) {
@@ -465,21 +502,26 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         } else {
             upload.Unblock();
         }
+        const auto importFinished = [&] {
+            return pending.HasValue() || pending.HasException();
+        };
         runtime.WaitFor("ImportData schema synchronization or response", [&] {
-            return !sync.empty() || pending.HasValue() || pending.HasException();
+            return !sync.empty() || importFinished();
         });
+        const auto releaseSchema = [&] {
+            // Restore the delivery order between the schema notification and the sync response.
+            updates.Stop().Unblock();
+            sync.Stop().Unblock();
+        };
         if constexpr (WithTimeout) {
             UNIT_ASSERT(!sync.empty());
             NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> retries(runtime);
             runtime.AdvanceCurrentTime(operationTimeout);
-            runtime.WaitFor("ImportData operation timeout", [&] {
-                return pending.HasValue() || pending.HasException();
-            }, TDuration::Seconds(5));
+            runtime.WaitFor("ImportData operation timeout", importFinished, TDuration::Seconds(5));
             const auto result = pending.ExtractValue();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::TIMEOUT, result.GetIssues().ToString());
 
-            updates.Stop().Unblock();
-            sync.Stop().Unblock();
+            releaseSchema();
             runtime.SimulateSleep(TDuration::MilliSeconds(100));
             UNIT_ASSERT(retries.empty());
 
@@ -489,9 +531,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             CompareYson("[[1u]]", FormatResultSetYson(read.GetResultSet(0)));
             return;
         }
-        // Restore the delivery order between the schema notification and the sync response.
-        updates.Stop().Unblock();
-        sync.Stop().Unblock();
+        releaseSchema();
 
         const auto result = runtime.WaitFuture(pending);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -527,37 +567,8 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             runtime.WaitFor("backfill scan completion", [&] { return !backfillDone.empty(); });
 
             const auto missingColumn = runtime.WaitFuture(import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings));
-            UNIT_ASSERT_VALUES_EQUAL_C(missingColumn.GetStatus(), NYdb::EStatus::SCHEME_ERROR, missingColumn.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(missingColumn.GetIssues().ToString(), "column DefaultValue is being built");
-
-            // Exercise the DataShard check with a building column omitted from the RPC's checks.
-            auto syncLookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
-                for (auto& entry : ev->Get()->Request->ResultSet) {
-                    if (entry.Path == SplitPath(tablePath)) {
-                        entry.SyncVersion = true;
-                    }
-                }
-            });
-            auto hideBuild = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([](const auto& ev) {
-                for (auto& entry : ev->Get()->Request->ResultSet) {
-                    for (auto& [_, column] : entry.Columns) {
-                        column.IsBuildInProgress = false;
-                    }
-                }
-            });
-            bool sentUpload = false;
-            auto unversionedUpload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
-                auto& record = ev->Get()->Record;
-                UNIT_ASSERT(record.GetRequireNoActiveColumnBuild());
-                record.ClearSchemaVersion();
-                sentUpload = true;
-            });
-            auto withBuildingColumn = importSettings;
-            withBuildingColumn.AppendColumns("DefaultValue");
-            const auto overwrite = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\",999\n"), withBuildingColumn));
-            UNIT_ASSERT(sentUpload);
-            UNIT_ASSERT_VALUES_EQUAL_C(overwrite.GetStatus(), NYdb::EStatus::SCHEME_ERROR, overwrite.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(overwrite.GetIssues().ToString(), "column DefaultValue is being built");
+            CheckImportDataSchemeError(missingColumn, "column DefaultValue is being built");
+            CheckDataShardRejectsBuildingColumn(runtime, import, tablePath, importSettings);
         } else {
             runtime.WaitFor("ALTER TABLE completion", [&] { return alter.HasValue() || alter.HasException(); });
         }
@@ -568,12 +579,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         const auto altered = runtime.WaitFuture(alter);
         UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
 
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, result.GetIssues().ToString());
-        if constexpr (DuringDefaultBackfill) {
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "column DefaultValue is being built");
-        } else {
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Schema version mismatch");
-        }
+        CheckImportDataSchemeError(result, DuringDefaultBackfill ? "column DefaultValue is being built" : "Schema version mismatch");
         const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key, DefaultValue FROM `/Root/Test` ORDER BY Key",
             NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());

@@ -274,6 +274,10 @@ public:
                 }
                 tablet->ActorsToNotify.clear();
                 db.Table<Schema::Tablet>().Key(TabletId).UpdateToNull<Schema::Tablet::ActorsToNotify>();
+                // Initial assignment skips BlockStorage, so no block result will wake the recovery actor.
+                if (!needToBlockStorage) {
+                    tablet->NotifyOnRestart("external restart", SideEffects);
+                }
             }
         } else {
             BLOG_W("THive::TTxUpdateTabletGroups::Execute{" << (ui64)this << "}: tablet "

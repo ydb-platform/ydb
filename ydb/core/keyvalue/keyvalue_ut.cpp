@@ -1223,6 +1223,20 @@ Y_UNIT_TEST(TestBasicWriteRead) {
     });
 }
 
+Y_UNIT_TEST(TestBasicWriteReadWithOffset) {
+    TTestContext tc;
+    RunTestWithReboots(tc.TabletIds, [&]() {
+        return tc.InitialEventsFilter.Prepare();
+    }, [&](const TString &dispatchName, std::function<void(TTestActorRuntime&)> setup, bool &activeZone) {
+        TFinalizer finalizer(tc);
+        tc.Prepare(dispatchName, setup, activeZone);
+        ExecuteWrite(tc, {{"key", "value"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        ExecuteRead(tc, "key", "lue", 2, 0, 0);
+        ExecuteRead(tc, "key", "al", 1, 2, 0);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_NOT_FOUND>(tc, "missing", "", 3, 0, 0);
+    });
+}
+
 Y_UNIT_TEST(TestBasicWriteReadOverrun) {
     TTestContext tc;
     RunTestWithReboots(tc.TabletIds, [&]() {

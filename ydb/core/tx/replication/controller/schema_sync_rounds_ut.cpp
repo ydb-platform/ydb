@@ -1017,6 +1017,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         resume.MutableState()->MutableStandBy();
         UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
         AssertReplicaKept(env, ids, "Source identity not adopted: the replicated table /Root/src/d/t2 is not in the source");
+        UNIT_ASSERT_GT(env.Counters()["SchemaSyncRoundFailures"], 0);
         UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
         UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
     }

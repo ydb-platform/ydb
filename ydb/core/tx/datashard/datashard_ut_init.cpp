@@ -1,5 +1,6 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
+#include "datashard_user_table.h"
 
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/scheme/scheme_types_defs.h>
@@ -125,6 +126,7 @@ struct TTieringTestTable {
             }
             auto& family = *config.AddColumnFamilies();
             family.SetId(TierId);
+            family.SetIsNamedTier(true);
             family.SetRoom(RoomId);
             family.SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
             family.MutableStorageConfig()->SetDataThreshold(64);
@@ -190,6 +192,64 @@ const TReportedTableInfo* FindLastReport(const TVector<TReportedTableInfo> &repo
 }
 
 Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
+
+    Y_UNIT_TEST(DefaultFamilyIndexPlacementInStoredSchema) {
+        NKikimrSchemeOp::TTableDescription schema;
+        schema.SetName("table");
+        schema.SetPath("/Root/table");
+        auto* config = schema.MutablePartitionConfig();
+        auto* ordinary = config->AddColumnFamilies();
+        ordinary->SetId(42);
+        ordinary->SetKeyIndexInDescriptor(true);
+        ordinary->SetGroupIndexesInDescriptor(true);
+        // A legacy compaction generation can refer to an ordinary family.
+        config->MutableCompactionPolicy()->AddGeneration()->SetTierId(42);
+        const NDataShard::TUserTable implicitDefault(1, schema, 0);
+        UNIT_ASSERT(!implicitDefault.Families.contains(0));
+
+        config->AddColumnFamilies()->SetId(0);
+        const NDataShard::TUserTable restored(1, schema, 0);
+        NKikimrSchemeOp::TTableDescription stored;
+        restored.GetSchema(stored);
+        for (const auto& family : stored.GetPartitionConfig().GetColumnFamilies()) {
+            UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
+            UNIT_ASSERT(!family.GetGroupIndexesInDescriptor());
+        }
+
+        for (const auto& description : config->GetColumnFamilies()) {
+            const auto& family = restored.Families.at(description.GetId());
+            UNIT_ASSERT(!family.KeyIndexInDescriptor);
+            UNIT_ASSERT(!family.GroupIndexesInDescriptor);
+        }
+
+        config->MutableCompactionPolicy()->AddGeneration()->SetTierId(7);
+        auto* named = config->AddColumnFamilies();
+        named->SetId(7);
+        named->SetIsNamedTier(true);
+        const NDataShard::TUserTable tiered(1, schema, 0);
+        UNIT_ASSERT(tiered.Families.at(7).KeyIndexInDescriptor);
+        UNIT_ASSERT(tiered.Families.at(7).GroupIndexesInDescriptor);
+        tiered.GetSchema(stored);
+        const auto& storedTier = stored.GetPartitionConfig().GetColumnFamilies(2);
+        UNIT_ASSERT(storedTier.GetIsNamedTier());
+        UNIT_ASSERT(storedTier.GetKeyIndexInDescriptor());
+        UNIT_ASSERT(storedTier.GetGroupIndexesInDescriptor());
+
+        NKikimrSchemeOp::TTableDescription delta;
+        delta.SetName("table");
+        auto* update = delta.MutablePartitionConfig()->AddColumnFamilies();
+        update->SetId(7);
+        update->SetKeyIndexInDescriptor(false);
+        auto* ordinaryUpdate = delta.MutablePartitionConfig()->AddColumnFamilies();
+        ordinaryUpdate->SetId(42);
+        ordinaryUpdate->SetKeyIndexInDescriptor(true);
+        ordinaryUpdate->SetGroupIndexesInDescriptor(true);
+        const NDataShard::TUserTable altered(tiered, delta);
+        UNIT_ASSERT(!altered.Families.at(7).KeyIndexInDescriptor);
+        UNIT_ASSERT(altered.Families.at(7).GroupIndexesInDescriptor);
+        UNIT_ASSERT(!altered.Families.at(42).KeyIndexInDescriptor);
+        UNIT_ASSERT(!altered.Families.at(42).GroupIndexesInDescriptor);
+    }
 
     Y_UNIT_TEST(AppliesTieringSchemaToMainAndShadow) {
         TPortManager pm;

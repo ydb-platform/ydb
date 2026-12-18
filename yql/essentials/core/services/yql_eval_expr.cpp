@@ -152,10 +152,21 @@ public:
     TDeque<TExprNode::TPtr> ExternalWorldsList;
     TNodeMap<bool> Visited;
     bool ForceConfigure = false;
+    TNodeSet ConfigurationEvaluations;
 
     void Scan(const TExprNode& node) {
         VisitExpr(node, [this](const TExprNode& n) {
             if (n.IsCallable(ConfigureName)) {
+                for (size_t i = 3; i < n.ChildrenSize(); ++i) {
+                    if (n.Child(i)->IsCallable("EvaluateAtom")) {
+                        VisitExpr(*n.Child(i), [this](const TExprNode& argument) {
+                            if (argument.IsCallable(EvaluationFuncs)) {
+                                ConfigurationEvaluations.insert(&argument);
+                            }
+                            return true;
+                        });
+                    }
+                }
                 if (n.ChildrenSize() > 3 && n.Child(1)->Child(0)->Content() == ConfigProviderName) {
                     bool pending = false;
                     for (size_t i = 3; i < n.ChildrenSize(); ++i) {
@@ -642,11 +653,15 @@ IGraphTransformer::TStatus TEvaluateExpressionTransformer::DoTransform(TExprNode
     }
 
     IGraphTransformer::TStatus hasPendingEvaluations = IGraphTransformer::TStatus::Ok;
+    bool configurationUpdated = false;
     TOptimizeExprSettings settings(nullptr);
     settings.VisitChanges = true;
     settings.TrackFrames = true;
     settings.ReuseLambda = true;
     auto status = OptimizeExpr(output, output, [&](const TExprNode::TPtr& node, TExprContext& ctx) -> TExprNode::TPtr {
+        if (configurationUpdated) {
+            return node;
+        }
         if (node->IsCallable("EvaluateIf!")) {
             if (!EnsureMinArgsCount(*node, 3, ctx)) {
                 return nullptr;
@@ -1287,6 +1302,12 @@ IGraphTransformer::TStatus TEvaluateExpressionTransformer::DoTransform(TExprNode
         };
 
         auto result = calculate();
+        if (result && marked.ConfigurationEvaluations.contains(node.Get())) {
+            // Apply the updated pragma before evaluating expressions that may use it.
+            configurationUpdated = true;
+            ctx.Step.Repeat(TExprStep::Configure);
+            hasPendingEvaluations = hasPendingEvaluations.Combine(IGraphTransformer::TStatus(IGraphTransformer::TStatus::Repeat, /*hasRestart=*/true));
+        }
         if (result && Types_.EnableEvaluateExprCache && !hasCachedResult) {
             EvalCache_->try_emplace(key, std::move(ysonNode));
         }

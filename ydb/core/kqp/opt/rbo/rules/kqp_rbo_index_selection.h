@@ -27,7 +27,7 @@ struct TReadCandidate {
     TIntrusivePtr<NYql::TKikimrTableMetadata> IndexMeta;
     TString IndexName;
     TVector<TString> KeyColumns;
-    TKeyMatch Match;
+    TKeyRangeMatch Match;
     bool Covering = true;
     TIndexScore Score;
 
@@ -35,10 +35,11 @@ struct TReadCandidate {
     double TableBytes = 0;
     double SelRange = 1.0;
     double SelTotal = 1.0;
+    double SelIndex = 1.0;
     double Cost = 0;
 };
 
-TIndexScore ScoreKeyOrder(const TKeyMatch& result, size_t keyLen, const TVector<TString>& sortColumns,
+TIndexScore ScoreKeyOrder(const TKeyRangeMatch& result, size_t keyLen, const TVector<TString>& sortColumns,
                           const TVector<TString>& keyColumns, bool covering);
 
 void SetTableSize(TReadCandidate& candidate, const NYql::TKikimrTableMetadata& mainMeta);
@@ -48,6 +49,11 @@ double EstimateAccessPathCost(const TReadCandidate& candidate, double mainRows);
 // Fills the selectivities and costs of the candidates.
 bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, const std::shared_ptr<TTreeNode>& predicate,
                             double mainRows, TRBOContext& rboCtx, TPlanProps& props);
+
+// The share of the main table's rows each predicate selects, estimated as the candidate costs are.
+// Nothing for a null predicate or without statistics.
+TVector<TMaybe<double>> EstimatePredicateSelectivities(const TVector<std::shared_ptr<TTreeNode>>& predicates, TOpRead& read,
+                                                       double mainRows, TRBOContext& rboCtx, TPlanProps& props);
 
 // The candidates from best to worst, by cost or by score. The main table wins ties.
 TVector<size_t> OrderCandidates(const TVector<TReadCandidate>& candidates, bool costBased);

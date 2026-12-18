@@ -1023,6 +1023,9 @@ class TWorker: public TActorBootstrapped<TWorker> {
             return;
         }
 
+        if (PendingSchemaChange) {
+            UpdateLag();
+        }
         Send(Parent, new TEvWorker::TEvStatus(Lag));
         Lag = TDuration::Zero();
 

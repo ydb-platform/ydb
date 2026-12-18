@@ -2,6 +2,8 @@
 #include <ydb/core/tx/schemeshard/olap/operations/alter/abstract/converter.h>
 #include <ydb/core/tx/schemeshard/olap/common/common.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NSchemeShard::NOlap::NAlter {
 
 TConclusionStatus TStandaloneSchemaUpdate::DoRestoreImpl(
@@ -37,6 +39,9 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
         alterTTL = alterCS.GetAlterTtlSettings();
     }
     if (alterCS.UpsertMultiColumnStatisticsSize() || alterCS.DropMultiColumnStatisticsSize()) {
+        if (!AppData()->FeatureFlags.GetEnableColumnStatistics()) {
+            return TConclusionStatus::Fail("Multi-column statistics support is disabled");
+        }
         TOlapMultiColumnStatisticsUpdate statisticsUpdate;
         TSimpleErrorCollector statisticsCollector;
         if (!statisticsUpdate.Parse(alterCS, statisticsCollector)) {
@@ -86,6 +91,12 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
     auto description = originalTable.GetTableInfoVerified().Description;
     targetSchema.Serialize(*description.MutableSchema());
     targetMultiColumnStatistics.Serialize(description);
+    if (alterSchema && !alterSchema->GetColumns().GetDropColumns().empty()) {
+        const auto& droppedColumns = alterSchema->GetColumns().GetDropColumns();
+        EraseIf(*description.MutableMultiColumnStatistics(), [&](const auto& stat) {
+            return AnyOf(stat.GetColumnNames(), [&](const auto& name) { return droppedColumns.contains(name); });
+        });
+    }
     auto ttl = originalTable.GetTableTTLOptional() ? *originalTable.GetTableTTLOptional() : TOlapTTL();
     if (alterTTL) {
         auto patch = ttl.Update(*alterTTL);

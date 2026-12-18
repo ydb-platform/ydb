@@ -163,6 +163,14 @@ bool TTransQueue::Load(NIceDb::TNiceDb& db) {
                                success, error, dataSize, rows);
             auto saved = SchemaOps.insert(std::make_pair(op.TxId, op));
             TSchemaOperation * savedOp = &saved.first->second;
+            if (rowset.HaveValue<Schema::SchemaOperations::DataDigest>()) {
+                if (!savedOp->DataDigest.ParseFromString(
+                        rowset.GetValue<Schema::SchemaOperations::DataDigest>())
+                    || !savedOp->DataDigest.HasConfirmed())
+                {
+                    savedOp->DataDigest.Clear();
+                }
+            }
             if (schemaTxs.contains(txId)) { // is not done yet
                 Self->Pipeline.SetSchemaOp(savedOp);
             } else {
@@ -313,6 +321,7 @@ void TTransQueue::RemoveSchemaOperation(NIceDb::TNiceDb& db, ui64 txId) {
     using Schema = TDataShard::Schema;
     SchemaOps.erase(txId);
     db.Table<Schema::SchemaOperations>().Key(txId).Delete();
+    Self->S3Uploads.ClearDataDigest(db, txId);
 }
 
 void TTransQueue::RemoveScanProgress(NIceDb::TNiceDb& db, ui64 txId) {

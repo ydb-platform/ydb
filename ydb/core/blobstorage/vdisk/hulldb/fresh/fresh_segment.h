@@ -56,12 +56,18 @@ namespace NKikimr {
         class TBackwardIterator;
 
         void Destroy() {
+            IndexSnapshot.reset();
             IndexAndData.Drop();
-            ReleaseIndexRegistration();
+        }
+
+        bool Empty() const {
+            return !IndexAndData && !IndexSnapshot;
         }
 
         void ReleaseIndexRegistration() {
-            IndexSnapshot.reset();
+            if (!IndexAndData) {
+                IndexSnapshot.reset();
+            }
         }
 
     private:
@@ -98,6 +104,7 @@ namespace NKikimr {
         ui64 ElementsInserted() const { return Inserts; }
         ui64 GetMemDataSize() const { return MemDataSize; }
         ui64 GetHugeDataSize() const { return HugeDataSize; }
+        const char* GetIndexBackendName() const { return Index->GetBackendName(); }
         const TFreshOutputEstimate& GetOutputEstimate() const { return OutputEstimate; }
 
         // put newly received item into fresh segment
@@ -170,8 +177,21 @@ namespace NKikimr {
     public:
         using TFreshIndexAndDataSnapshot = ::NKikimr::TFreshIndexAndDataSnapshot<TKey, TMemRec>;
         using TFreshAppendixTreeSnap = ::NKikimr::TFreshAppendixTreeSnap<TKey, TMemRec>;
-        class TForwardIterator;
-        class TBackwardIterator;
+        template <bool Forward>
+        using TIndexIterator = std::conditional_t<Forward, typename TFreshIndexAndDataSnapshot::TForwardIterator,
+            typename TFreshIndexAndDataSnapshot::TBackwardIterator>;
+        using TAppendixIterator = typename TFreshAppendix<TKey, TMemRec>::TIterator;
+        using TForwardIterator = THeapIterator<TKey, true, TIndexIterator<true>, TAppendixIterator>;
+        using TBackwardIterator = THeapIterator<TKey, false, TIndexIterator<false>, TAppendixIterator>;
+
+        template <class THeap>
+        void AddToHeap(const THullCtxPtr& hullCtx, THeap& heap) const {
+            if (!IndexAndDataSnap.Empty()) {
+                heap.Add(TIndexIterator<THeap::IsForward>(hullCtx, &IndexAndDataSnap));
+            }
+            AppendixTreeSnap.AddToHeap(hullCtx, heap);
+        }
+
         class TIteratorWOMerge;
         friend class TFreshSegment<TKey, TMemRec>;
 

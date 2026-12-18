@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 G_BENCHMARK()
 
 SIZE(MEDIUM)
@@ -18,5 +16,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     packer.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

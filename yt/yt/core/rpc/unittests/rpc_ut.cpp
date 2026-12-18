@@ -15,6 +15,7 @@ using namespace NYT::NYson;
 using namespace NConcurrency;
 using namespace NCrypto;
 
+using NYT::FromProto;
 using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -80,6 +81,23 @@ TYPED_TEST(TRpcTest, Send)
     EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
     const auto& rsp = rspOrError.Value();
     EXPECT_EQ(142, rsp->b());
+}
+
+TYPED_TEST(TNotGrpcTest, ServerRemoteWaitTime)
+{
+    TTestProxy proxy(this->CreateChannel());
+    auto req = proxy.SomeCall();
+    req->set_a(42);
+
+    auto sendDelay = TDuration::MilliSeconds(100);
+    req->SetSendDelay(sendDelay);
+
+    auto rspOrError = WaitForFast(req->Invoke());
+    EXPECT_TRUE(rspOrError.IsOK()) << ToString(rspOrError);
+    const auto& rsp = rspOrError.Value();
+
+    auto remoteWaitTime = FromProto<TDuration>(rsp->Header().server_remote_wait_time());
+    EXPECT_GE(remoteWaitTime, sendDelay);
 }
 
 TYPED_TEST(TRpcTest, RetryingSend)

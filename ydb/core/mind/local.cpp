@@ -208,7 +208,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         TCounterPtr NodeUserPoolUsageUs; // TotalResourceUsage.CPU in μs per second reported to Hive.
         TCounterPtr NodeUserPoolLimitUs; // User pool limit in μs per second.
         TCounterPtr NodeUsageUserPoolPercent; // Usage of user pool over ResourceMaximum.CPU, consistent with Hive's NodeUsageAvgCpuPercent.
-        TCounterPtr NodeMemUsageBytes; // TotalResourceUsage.Memory reported to Hive: overall memory usage taken from the allocator.
+        TCounterPtr NodeMemUsageBytes; // TotalResourceUsage.Memory reported to Hive: overall memory usage taken from the allocator, without the shared cache if Hive excludes it.
         TCounterPtr NodeMemLimitBytes; // Memory limit.
         TCounterPtr NodeUsageMemPercent; // MemUsage over ResourceMaximum.Memory, consistent with Hive's NodeUsageAvgMemPercent.
         TCounterPtr NodeResourceMaximumCpuUs; // ResourceMaximum reported to Hive.
@@ -1051,6 +1051,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             NKikimrWhiteboard::TSystemStateInfo::kCoresTotalFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryUsedInAllocFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryLimitFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kSharedCacheStatsFieldNumber,
         });
         auto req = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateRequest>();
         req->Record.MutableFieldsRequired()->Assign(REQUIRED_FIELDS.begin(), REQUIRED_FIELDS.end());
@@ -1209,6 +1210,10 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             // Note: we use allocated memory because MemoryUsed(AnonRSS) has lag
             if (info.HasMemoryUsedInAlloc()) {
                 MemUsage = info.GetMemoryUsedInAlloc();
+                if (HiveSettings.GetExcludeSharedCacheFromNodeMemoryUsage()) {
+                    const ui64 sharedCache = info.GetSharedCacheStats().GetUsedBytes();
+                    MemUsage -= std::min(MemUsage, sharedCache);
+                }
             }
 
             double usage = 0;

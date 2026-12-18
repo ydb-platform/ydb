@@ -668,6 +668,50 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                           expectedResult, NQuery::EExecMode::Execute);
     }
 
+    Y_UNIT_TEST(GroupedDistinctFallsBackForUnsupportedHashKeys) {
+        TestFallbackToYql(/*fallbackToYqlEnabled=*/true, {
+            "INSERT INTO `/Root/t1` (a, b) VALUES (1, 2), (2, 3)",
+            "SELECT DISTINCT NULL AS v FROM `/Root/t1` AS t GROUP BY t.b",
+            "SELECT DISTINCT AsStruct(t.b AS v) AS s FROM `/Root/t1` AS t GROUP BY t.b",
+        }, {{1, 0}, {0, 1}, {0, 1}}, {true, true, true}, NQuery::EExecMode::Execute);
+    }
+
+    Y_UNIT_TEST_TWIN(GroupedDistinctFallsBackForDiscardedStruct, ColumnStore) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(true);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        TString schema = R"(
+            CREATE TABLE `/Root/t` (
+                k Int64 NOT NULL, b Int64 NOT NULL, c Int64,
+                PRIMARY KEY (k, b)
+            )
+        )";
+        if (ColumnStore) {
+            schema += " WITH (STORE = COLUMN)";
+        }
+        auto created = session.ExecuteQuery(schema, NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (k, b, c) VALUES (9, 1, 0), (9, 2, -1)",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        // Both groups project ({v: 9}, 1), even though the outer query only reads x.
+        auto result = session.ExecuteQuery(R"(
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT AsStruct(t.k AS v) AS s, t.b + SUM(t.c) AS x
+                FROM `/Root/t` AS t GROUP BY t.k, t.b
+            ) AS q WHERE q.x = 1;
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_C(HasFallbackIssue(result.GetIssues()), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
+    }
+
     Y_UNIT_TEST_TWIN(SysViewNodes, NewRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
@@ -731,6 +775,30 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const std::vector<bool> expectedResult{true, true, false};
         TestFallbackToYql(/*fallbackToYqlEnabled=*/false, GetQueriesToTestFallbackToYql(), GetCompileCountersToTestFallbackToYql(),
                           expectedResult, NQuery::EExecMode::Execute);
+    }
+
+    Y_UNIT_TEST(LeftSemiJoinWithNewRBODisabled) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        // The legacy pipeline must report the missing column without attempting
+        // NewRBO or reporting YqlSelect's unsupported LEFT SEMI JOIN diagnostic.
+        auto result = session.ExecuteQuery(R"(
+            SELECT l.missing_column
+            FROM `/Root/t1` AS l
+            LEFT SEMI JOIN `/Root/t1` AS r ON l.b = r.c;
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        const TString issues = result.GetIssues().ToString();
+        UNIT_ASSERT_C(!result.IsSuccess(), issues);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Member not found");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "missing_column");
+        UNIT_ASSERT_C(!issues.Contains("RBO"), issues);
+        UNIT_ASSERT_C(!issues.Contains("YqlSelect"), issues);
+        UNIT_ASSERT_VALUES_EQUAL(GetNewRBOCompileCounters(kikimr), before);
     }
 
     Y_UNIT_TEST(NewRBORolloutRatioOneAlwaysUsesNewRBO) {

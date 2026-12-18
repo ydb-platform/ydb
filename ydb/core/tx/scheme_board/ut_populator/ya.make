@@ -4,6 +4,8 @@ SIZE(MEDIUM)
 
 PEERDIR(
     library/cpp/testing/unittest
+    ydb/core/blobstorage/nodewarden
+    ydb/core/config/validation
     ydb/core/testlib/default
     ydb/core/tx/schemeshard
     ydb/core/tx/schemeshard/ut_helpers

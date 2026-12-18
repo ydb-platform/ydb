@@ -34,6 +34,7 @@ namespace NKikimr::NDataShard {
                     Reservation->Bytes = ScanMetadataBytes;
                 } else {
                     Failed = true;
+                    MemoryExhausted = true;
                 }
             }
 
@@ -83,6 +84,7 @@ namespace NKikimr::NDataShard {
                     const ui64 additional = required - Reservation->Bytes;
                     if (!Reservation->Tracker->TryAcquire(additional, Reservation->Owner)) {
                         Failed = true;
+                        MemoryExhausted = true;
                         return EScan::Final;
                     }
                     Reservation->Bytes += additional;
@@ -97,14 +99,31 @@ namespace NKikimr::NDataShard {
 
             TAutoPtr<IDestructable> Finish(EStatus status) override {
                 THnswSnapshotScanResult result;
+                result.MemoryExhausted = MemoryExhausted;
                 result.Success = !Failed && status == EStatus::Done
                     && (!Cancelled || !Cancelled->load(std::memory_order_relaxed));
                 result.BelowMinRows = result.Success && !Rebuilding && (Rows.empty() || Rows.size() < GetHnswMinRows(Settings));
                 result.Success &= !result.BelowMinRows;
                 if (result.Success) {
+                    const auto connectivity = Settings.has_m() ? Settings.m() : DefaultHnswM;
+                    const auto dimension = Settings.vector_dimension();
+                    // Set aside the graph budget separately from the scan inputs,
+                    // which are still live when the worker enables byte L2.
+                    result.ReservedBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes);
+                    if (Settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN) {
+                        const ui64 withBytes = THnswIndex::EstimateMemoryBytes(Rows.size(), dimension, connectivity, KeyBytes, true);
+                        const ui64 extra = withBytes - result.ReservedBytes;
+                        if (extra) {
+                            auto byteReservation = std::make_shared<TReservation>(Reservation->Tracker, Reservation->Owner);
+                            if (byteReservation->Tracker->TryAcquireOptional(extra, byteReservation->Owner)) {
+                                byteReservation->Bytes = extra;
+                                result.ByteL2Reservation = std::move(byteReservation);
+                                result.ReservedBytes = withBytes;
+                            }
+                        }
+                    }
                     result.Rows = std::move(Rows);
                     result.MemoryReservation = Reservation;
-                    result.ReservedBytes = Reservation->Bytes;
                     result.AllowEmpty = Rebuilding;
                     result.ReduceReservation = [reservation = Reservation](ui64 bytes) { reservation->ReduceTo(bytes); };
                 }
@@ -145,6 +164,7 @@ namespace NKikimr::NDataShard {
             std::vector<std::pair<TString, TString>> Rows;
             size_t KeyBytes = 0;
             bool Failed = false;
+            bool MemoryExhausted = false;
             bool Rebuilding;
             std::shared_ptr<std::atomic<bool>> Cancelled;
         };

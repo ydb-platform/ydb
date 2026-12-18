@@ -331,7 +331,7 @@ extern "C" void setup_pg_thread_cleanup() {
     MyStartTimestamp = GetCurrentTimestamp();
     MyStartTime = timestamptz_to_time_t(MyStartTimestamp);
 
-    InitializeLatchSupport();
+    InitializeLatchSupport(false);
     MyLatch = &LocalLatchData;
     InitLatch(MyLatch);
     InitializeLatchWaitSet();

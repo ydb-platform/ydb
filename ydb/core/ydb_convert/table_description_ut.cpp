@@ -44,6 +44,65 @@ Ydb::Table::ColumnMeta NullDefaultColumn(const TString& typeText, bool notNull, 
 }
 
 Y_UNIT_TEST_SUITE(ConvertTableDescription) {
+    Y_UNIT_TEST_TWIN(DescribeTableProjectsCoolingPolicy, WithDelete) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto* column = schema.AddColumns();
+        column->SetId(1);
+        column->SetName("created");
+        column->SetType("Timestamp");
+        auto* ttl = schema.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_AUTO);
+        auto* move = ttl->AddTiers();
+        move->SetApplyAfterSeconds(3600);
+        move->MutableMoveToTier()->SetTierName("archive");
+        if constexpr (WithDelete) {
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(86400);
+            deletion->MutableDelete();
+        }
+        const auto original = schema.SerializeAsString();
+
+        Ydb::Table::DescribeTableResult described;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(described, splitKeyType, schema);
+        UNIT_ASSERT_VALUES_EQUAL(described.columns_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(described.has_ttl_settings(), WithDelete);
+        if constexpr (WithDelete) {
+            UNIT_ASSERT(described.ttl_settings().has_date_type_column());
+            UNIT_ASSERT_VALUES_EQUAL(described.ttl_settings().date_type_column().column_name(), "created");
+            UNIT_ASSERT_VALUES_EQUAL(described.ttl_settings().date_type_column().expire_after_seconds(), 86400);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(schema.SerializeAsString(), original);
+
+        // The same projection must not silently drop cooling settings from a dump.
+        Ydb::Table::CreateTableRequest exported;
+        UNIT_ASSERT_EXCEPTION(FillColumnDescription(exported, splitKeyType, schema), yexception);
+    }
+
+    Y_UNIT_TEST_TWIN(DescribeTablePreservesDeleteTtl, Legacy) {
+        NKikimrSchemeOp::TTableDescription schema;
+        auto* ttl = schema.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        ttl->SetColumnUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+        if constexpr (Legacy) {
+            ttl->SetExpireAfterSeconds(7200);
+        } else {
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(7200);
+            deletion->MutableDelete();
+        }
+        Ydb::Table::DescribeTableResult result;
+        NKikimrMiniKQL::TType splitKeyType;
+        FillColumnDescription(result, splitKeyType, schema);
+        UNIT_ASSERT(result.has_ttl_settings());
+        const auto& settings = result.ttl_settings().value_since_unix_epoch();
+        UNIT_ASSERT_VALUES_EQUAL(settings.column_name(), "created");
+        UNIT_ASSERT_VALUES_EQUAL(settings.expire_after_seconds(), 7200);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(settings.column_unit()),
+            static_cast<int>(Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_SECONDS));
+    }
+
     Y_UNIT_TEST(GeneratedExpressionWireCompatibility) {
         // Serialized by the old schema: ExprText=1, dependencies=2, Stored=3.
         const TString wire("\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01", 12);
@@ -440,6 +499,54 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT(!altered.HasNotNull());
             UNIT_ASSERT(!altered.HasType());
         }
+    }
+
+    Y_UNIT_TEST_TWIN(PublicColumnExpressionsRejected, Generated) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::CreateTableRequest create;
+        auto& column = *create.add_columns();
+        column.set_name("value");
+        column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::INT32);
+        if constexpr (Generated) {
+            auto& generated = *column.mutable_generated_from_expression();
+            generated.set_expression("1");
+            generated.set_mode(Ydb::Table::GeneratedExpression::MODE_STORED);
+        } else {
+            column.mutable_default_from_expression()->set_expression("1");
+        }
+
+        const auto checkCreateOrAdd = [&](auto& result) {
+            auto status = Ydb::StatusIds::SUCCESS;
+            TString error;
+            UNIT_ASSERT(!FillColumnDescription(result, create.columns(), status, error));
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported");
+        };
+        NKikimrSchemeOp::TTableDescription rowTable;
+        checkCreateOrAdd(rowTable);
+        NKikimrSchemeOp::TColumnTableDescription columnTable;
+        checkCreateOrAdd(columnTable);
+        NKikimrSchemeOp::TAlterColumnTable addColumn;
+        checkCreateOrAdd(addColumn);
+
+        Ydb::Table::AlterTableRequest alter;
+        alter.set_path("/Root/Table");
+        *alter.add_alter_columns() = column;
+        alter.mutable_alter_columns(0)->clear_type();
+
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!BuildAlterTableModifyScheme(&alter, &result, TTableProfiles{}, TPathId{}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported");
+
+        result.Clear();
+        status = Ydb::StatusIds::SUCCESS;
+        error.clear();
+        UNIT_ASSERT(!BuildAlterColumnTableModifyScheme(&alter, &result, {}, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Column expressions are not supported");
     }
 
     Y_UNIT_TEST(PublicNonNullLiteralDefaultsPreserved) {
@@ -1150,6 +1257,61 @@ column_families {
     }
 
     using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&);
+
+    Y_UNIT_TEST(IndexDescriptionPreservesLogicalSchemaWithMissingImplTables) {
+        using namespace NKikimrSchemeOp;
+        const std::pair<EIndexType, int> cases[] = {
+            {EIndexTypeGlobal, 1},
+            {EIndexTypeGlobalAsync, 1},
+            {EIndexTypeGlobalUnique, 1},
+            {EIndexTypeGlobalVectorKmeansTree, 2},
+            {EIndexTypeGlobalVectorKmeansTree, 3},
+            {EIndexTypeGlobalHnsw, 2},
+            {EIndexTypeGlobalHnsw, 3},
+            {EIndexTypeGlobalFulltextPlain, 1},
+            {EIndexTypeGlobalFulltextCompact, 1},
+            {EIndexTypeGlobalFulltextRelevance, 4},
+            {EIndexTypeGlobalFulltextCompactRelevance, 3},
+            {EIndexTypeGlobalJson, 1},
+            {EIndexTypeGlobalJsonCompact, 1},
+        };
+        for (const auto& [type, implTables] : cases) {
+            TTableDescription table;
+            auto& index = *table.AddTableIndexes();
+            index.SetName("index_under_rebuild");
+            index.SetType(type);
+            if ((type == EIndexTypeGlobalVectorKmeansTree || type == EIndexTypeGlobalHnsw) && implTables == 3) {
+                index.AddKeyColumnNames("prefix");
+            }
+            index.AddKeyColumnNames("value");
+
+            for (int count = 0; ; ++count) {
+                Ydb::Table::CreateTableRequest create;
+                Ydb::Table::DescribeTableResult describe;
+                FillIndexDescription(create, table);
+                FillIndexDescription(describe, table);
+
+                const auto checkIndex = [&](const auto& result) {
+                    UNIT_ASSERT_VALUES_EQUAL(result.indexes_size(), 1);
+                    const auto& converted = result.indexes(0);
+                    UNIT_ASSERT_VALUES_EQUAL(converted.name(), "index_under_rebuild");
+                    UNIT_ASSERT_VALUES_EQUAL(converted.index_columns_size(), index.KeyColumnNamesSize());
+                    UNIT_ASSERT_VALUES_EQUAL(converted.index_columns(converted.index_columns_size() - 1), "value");
+                    UNIT_ASSERT(converted.type_case() != converted.TYPE_NOT_SET);
+                    // Every supplied impl table has this setting. Partial layouts must expose none of them.
+                    UNIT_ASSERT_VALUES_EQUAL_C(converted.DebugString().Contains("min_partitions_count: 7"),
+                        count == implTables, converted.DebugString());
+                };
+                checkIndex(create);
+                checkIndex(describe);
+                if (count == implTables) {
+                    break;
+                }
+                index.AddIndexImplTableDescriptions()->MutablePartitionConfig()
+                    ->MutablePartitioningPolicy()->SetMinPartitionsCount(7);
+            }
+        }
+    }
 
     void CheckVectorIndexDescriptionRoundTrip(bool hnsw) {
         for (const bool prefixed : {false, true}) {

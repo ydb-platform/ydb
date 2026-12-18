@@ -394,6 +394,11 @@ public:
         if (NeedToRedirect()) {
             return;
         }
+
+        if ((Long || Action == "fetch-long-query") && AppData()->FeatureFlags.GetDisableScriptExecutionApi()) {
+            return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Script execution API is disabled"), "Unsupported");
+        }
+
         if (Query.empty() && Action != "cancel-query" && Action != "fetch-long-query") {
             return TBase::ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Query is empty"), "EmptyQuery");
         }

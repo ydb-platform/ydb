@@ -29,8 +29,10 @@
 #include <ydb/core/protos/query_stats.pb.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <util/generic/scope.h>
+#include <util/system/cpu_id.h>
 #include <thread>
 
 #include <algorithm>
@@ -4119,6 +4121,18 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
 
         const auto& table = helper.Tables.at("table-1");
         const ui64 tabletId = table.TabletId;
+        constexpr ui64 QueuedReadId = 1;
+        constexpr ui64 IncomingReadId = 2;
+
+        const auto checkDropRejection = [&](ui64 readId) {
+            auto result = helper.WaitReadResult(TDuration::Seconds(5));
+            UNIT_ASSERT_C(result, "Read " << readId << " should be rejected while the drop is pending");
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetReadId(), readId);
+            const auto& status = result->Record.GetStatus();
+            UNIT_ASSERT_VALUES_EQUAL(status.GetCode(), Ydb::StatusIds::INTERNAL_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(status.IssuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(status.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::KIKIMR_SCHEMA_CHANGED));
+        };
 
         // Block immediate writes at BlockFailPoint
         TBlockOperationsFailPoint::TGuard blockGuard;
@@ -4140,7 +4154,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         // Send a read without a snapshot — it is enqueued as a low-priority local tx and will
         // not execute until TEvActivateLowExecution is delivered to the tablet executor.
         auto request = GetBaseReadRequest(
-            table.TableId, table.UserTable.GetDescription(), 1, NKikimrDataEvents::FORMAT_CELLVEC);
+            table.TableId, table.UserTable.GetDescription(), QueuedReadId, NKikimrDataEvents::FORMAT_CELLVEC);
         AddRangeQuery<ui64>(*request, {Min<ui64>(),}, true, {Max<ui64>(),}, true);
         // Key point: this causes the read op to get upgraded to a repeatable read, and subsequently
         // get blocked on the DropTable in the ExecuteRead unit.
@@ -4156,16 +4170,21 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         AsyncDropTable(helper.Server, helper.Sender, "/Root", "table-1");
 
         runtime.SimulateSleep(TDuration::Seconds(1));
+
+        // A read arriving during the drop must be rejected before it reaches the blocked executor queue.
+        auto incoming = GetBaseReadRequest(
+            table.TableId, table.UserTable.GetDescription(), IncomingReadId, NKikimrDataEvents::FORMAT_CELLVEC);
+        AddRangeQuery<ui64>(*incoming, {Min<ui64>(),}, true, {Max<ui64>(),}, true);
+        helper.SendReadAsync("table-1", incoming.release());
+        checkDropRejection(IncomingReadId);
+
         // Unblock execution of the read. It will now get added to the pipeline and
         // would start executing if there were no additional checks on the presence of DropTable.
         blockedActivations.Stop().Unblock();
+        checkDropRejection(QueuedReadId);
 
-        runtime.SimulateSleep(TDuration::Seconds(1));
         // Unblock the DropTable execution.
         blockGuard.Unblock();
-
-        auto readResult = helper.WaitReadResult(TDuration::Seconds(5));
-        UNIT_ASSERT_C(readResult, "The read should not deadlock with the drop table op");
     }
 }
 
@@ -6784,7 +6803,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         });
         ExecSQL(helper.Server, helper.Sender, R"(
             UPSERT INTO `/Root/table-vector-prefix` (parent, key, emb) VALUES
-                (9223372036854775809ul, 1ul, "\x00\x00\xC8\x42\x00\x00\x00\x00\x01"),
+                (9223372036854775809ul, 2ul, "\x00\x00\xC8\x42\x00\x00\x00\x00\x01"),
                 (9223372036854775810ul, 2ul, "\x00\x00\x00\x40\x00\x00\x00\x00\x01"),
                 (9223372036854775810ul, 3ul, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01"),
                 (9223372036854775811ul, 4ul, "\x00\x00\x48\x43\x00\x00\x00\x00\x01");
@@ -6794,18 +6813,23 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         constexpr ui64 previous = (ui64(1) << 63) + 1;
         constexpr ui64 selected = previous + 1;
         ui64 readId = 0;
-        auto read = [&](bool restricted) {
+        auto read = [&](std::initializer_list<ui64> parents, std::optional<ui64> afterKey = std::nullopt) {
             // Avoid creating a new volatile snapshot on every probe: that
             // advances the follower edge and prevents a repeatable HEAD cache.
             auto request = helper.GetBaseReadRequest("table-vector-prefix", ++readId,
                                                      NKikimrDataEvents::FORMAT_CELLVEC, TRowVersion::Max());
             request->Record.ClearSnapshot();
-            if (restricted) {
-                // Exactly the legacy prefix range produced by VectorSearch:
-                // (previous,+inf) .. (selected,+inf], excluding ALL previous keys.
-                AddRangeQuery<ui64>(*request, {previous}, false, {selected}, true);
-            } else {
+            if (parents.size() == 0) {
                 AddRangeQuery<ui64>(*request, {}, true, {}, true);
+            } else {
+                for (const ui64 parent : parents) {
+                    if (afterKey) {
+                        AddRangeQuery<ui64>(*request, {parent, *afterKey}, false, {parent}, true);
+                    } else {
+                        // The exclusive lower border excludes the entire preceding prefix.
+                        AddRangeQuery<ui64>(*request, {parent - 1}, false, {parent}, true);
+                    }
+                }
             }
             auto* topK = request->Record.MutableVectorTopK();
             topK->SetColumn(2);
@@ -6821,13 +6845,13 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             settings->set_min_rows(1);
             return helper.SendRead("table-vector-prefix", request.release());
         };
-        const auto cold = read(true);
+        const auto cold = read({selected});
         UNIT_ASSERT_VALUES_EQUAL(cold->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(cold->GetRowsCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cold->GetCells(0)[0].template AsValue<ui64>(), selected);
         bool accelerated = false;
         for (ui32 attempt = 0; attempt < 20; ++attempt) {
-            auto result = read(false);
+            auto result = read({});
             UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
             if (result->Record.GetStats().GetRows() == 1) {
                 accelerated = true;
@@ -6836,7 +6860,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             runtime.SimulateSleep(TDuration::MilliSeconds(200));
         }
         UNIT_ASSERT_C(accelerated, "full-range graph did not become ready");
-        auto result = read(true);
+        auto result = read({selected});
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(result->Record.GetFinished());
         CheckResult(helper.Tables.at("table-vector-prefix").UserTable, *result, {
@@ -6846,7 +6870,23 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
                     {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64),
                      NScheme::TTypeInfo(NScheme::NTypeIds::Uint64),
                      NScheme::TTypeInfo(NScheme::NTypeIds::String)});
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 1);
+
+        const auto suffixRange = read({selected}, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(suffixRange->Record.GetFinished());
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->GetRowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->GetCells(0)[0].template AsValue<ui64>(), selected);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->GetCells(0)[1].template AsValue<ui64>(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(suffixRange->Record.GetStats().GetRows(), 1);
+
+        const auto multiRange = read({selected, selected + 1});
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(multiRange->Record.GetFinished());
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->GetRowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->GetCells(0)[0].template AsValue<ui64>(), selected + 1);
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->GetCells(0)[1].template AsValue<ui64>(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(multiRange->Record.GetStats().GetRows(), 2);
     }
 
     void TestHnswDistinctCandidateBudget(ui32 duplicateRows, bool withChanges) {
@@ -7863,6 +7903,58 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto result = fixture.Helper.SendRead("hnsw-lifecycle", mismatch.release());
         fixture.Check(*result, 1);
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
+    }
+
+    Y_UNIT_TEST(HnswRebuildReclaimsOptionalByteL2AtFixedGrant) {
+        if (!NX86::HaveAVX2()) {
+            return;
+        }
+        THnswIndexFixture fixture;
+        fixture.Metrics[0] = Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN;
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        auto original = fixture.Graph(0);
+        const auto floatBytes = original->EstimatedMemoryBytes(false);
+        const ui64 byteL2Bytes = original->EstimatedMemoryBytes() - floatBytes;
+        UNIT_ASSERT_VALUES_EQUAL(byteL2Bytes, 4u);
+
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        const auto service = MakeHnswCacheId();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+
+        const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
+        const auto key = TSerializedCellVec::Serialize(keyCells);
+        constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
+        const auto journalBytes = THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        // The scan holds both copies of each key and the original embedding.
+        const auto scanBytes = THnswIndex::EstimateMemoryBytes(2, 2, 16, 4 * key.size()) + 2 * vectorBytes;
+        const ui64 limit = tracker->GetUsed() + journalBytes + scanBytes - 1;
+        const auto cacheActor = runtime.GetLocalServiceId(service);
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cacheActor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = limit;
+            }
+        });
+        tracker->SetLimit(limit);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x40\x40\x00\x00\x00\x00\x01");
+        )");
+        runtime.WaitFor("optional byte layout released", [&] {
+            return original->EstimatedMemoryBytes() == floatBytes;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(original->CanRead(TRowVersion::Max()));
+        runtime.WaitFor("graph rebuilt under the same grant", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > original->GetBaseVersion();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetLimit(), limit);
+        UNIT_ASSERT_LE(tracker->GetUsed(), limit);
+        fixture.Check(*fixture.ReadAt(0), 2);
     }
 
     Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {

@@ -20,12 +20,15 @@ namespace NKikimrSchemeOp {
     class TCdcStreamDescription;
     class TColumnDescription;
     class TColumnTableDescription;
+    class TIndexDescription;
     class TIndexedTableCreationConfig;
     class TModifyScheme;
     class TMultiColumnStatisticsDescription;
     class TPathDescription;
+    class TPartitionConfig;
     class TSequenceDescription;
     class TTableDescription;
+    class TTTLSettings;
 }
 
 namespace NYql{
@@ -58,6 +61,11 @@ enum class EAlterOperationKind {
 };
 
 struct TPathId;
+
+// The current dump schema cannot represent named tiers or their placement policy.
+bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
+    const NKikimrSchemeOp::TTTLSettings& ttl);
+bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table);
 
 
 THashSet<EAlterOperationKind> GetAlterOperationKinds(const Ydb::Table::AlterTableRequest* req);
@@ -158,6 +166,9 @@ void FillTableBoundary(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, const NKikimrMiniKQL::TType& splitKeyType);
 
 // out
+// DescribeTableIndex may omit impl tables while an index is being rebuilt.
+bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error = nullptr);
+
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
     const NKikimrSchemeOp::TTableDescription& in);
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,

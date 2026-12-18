@@ -618,6 +618,10 @@ void RegisterDqYtMkqlCompilers(NCommon::TMkqlCallableCompilerBase& compiler, con
                 : TString();
             call.Add(ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>(optLLVM));
 
+            const auto dqWriterOptions = GetSetting(write.Settings().Ref(), "dqWriterOptions");
+            YQL_ENSURE(dqWriterOptions && dqWriterOptions->ChildrenSize() == 2, "YtDqWideWrite: dqWriterOptions parameter is expected");
+            call.Add(ctx.ProgramBuilder.NewDataLiteral<NUdf::EDataSlot::String>(dqWriterOptions->Child(1)->Content()));
+
             return TRuntimeNode(call.Build(), false);
         });
 }

@@ -81,9 +81,6 @@ public:
     //! default: EDiscoveryMode::Sync
     TDriverConfig& SetDiscoveryMode(EDiscoveryMode discoveryMode);
 
-    //! By default, long poll when ListEndpoints returns a snapshot hash, with a one-minute deadline.
-    TDriverConfig& SetDiscoveryLongPolling(bool enabled, TDuration timeout = TDuration::Minutes(1));
-
     //! Max number of requests in queue waiting for discovery if "Async" mode chosen
     //! default: 100
     TDriverConfig& SetMaxQueuedRequests(size_t sz);
@@ -153,6 +150,10 @@ public:
     //! Use TDuration::Max() to disable.
     //! default: 6 minutes
     TDriverConfig& SetSocketIdleTimeout(TDuration timeout);
+
+    //! Cancel discovery-routed RPCs and streams this long after the SDK applies an address removal. Zero requests immediate cancellation.
+    //! TDuration::Max() disables cancellation (default). RetryOperation treats CLIENT_CANCELLED as terminal.
+    TDriverConfig& SetGrpcChannelCloseTimeout(TDuration timeout);
 
     //! Set maximum incoming message size.
     //! Note: this option overrides MaxMessageSize for incoming messages.

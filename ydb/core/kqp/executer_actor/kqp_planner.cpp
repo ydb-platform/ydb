@@ -205,7 +205,15 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         return true;
     }
 
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber()) {
+    // Keep sorted reads on the executor. An older worker can ignore their ordering requirement.
+    const auto canRelocate = [&] {
+        return !AnyOf(requestData.TaskIds, [&](ui64 taskId) {
+            return AnyOf(TasksGraph.GetTask(taskId).Inputs, [](const auto& input) {
+                return input.Meta.FullTextSourceSettings && input.Meta.FullTextSourceSettings->GetSorted();
+            });
+        });
+    };
+    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() && canRelocate()) {
         YDB_LOG_ERROR("Retry failed by retries limit",
             {"txId", TxId},
             {"ctx", *UserRequestContext},
@@ -599,7 +607,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
                 UserRequestContext->DatabaseId,
                 UserRequestContext->PoolId,
                 CaFactory_->ElasticMemoryPercent),
-            CaFactory_->TaskMemory.load());
+            CaFactory_->TaskMemory.load(), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (!QueryQuotaManager) {
@@ -610,7 +618,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 
         QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(
             ResourceManager_, TxId, TInstant::Now(), UserRequestContext->PoolId, memoryPoolPercent, Database,
-            CaFactory_->GetVerboseMemoryLimitException()));
+            CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (ArrayBufferMinFillPercentage) {
@@ -644,7 +652,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             .LockMode = TasksGraph.GetMeta().LockMode,
             .Task = taskDesc,
             .TxInfo = QueryQuotaManager->GetTx(),
-            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, initialMemoryLimit),
+            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
             .ChannelQuotaManager = nullptr,
             .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
             .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),

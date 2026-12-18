@@ -1218,6 +1218,81 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         return qBuilder;
     };
 
+    Y_UNIT_TEST_QUATRO(PredicatePushdownNonFiniteLiterals, FloatColumn, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        const TString type = FloatColumn ? "Float" : "Double";
+        auto tableClient = kikimr.GetTableClient();
+        auto schemeSession = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto createResult = schemeSession.ExecuteSchemeQuery(TStringBuilder() << R"(
+            CREATE TABLE `/Root/nan_filter` (
+                id Uint64 NOT NULL,
+                f )" << type << R"(,
+                PRIMARY KEY(id)
+            ) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto session = queryClient.GetSession().GetValueSync().GetSession();
+        const auto insertResult = session.ExecuteQuery(TStringBuilder()
+            << "UPSERT INTO `/Root/nan_filter` (id, f) VALUES "
+            << "(1ul, " << type << "('-0.0')), "
+            << "(2ul, " << type << "('2.0')), "
+            << "(3ul, NULL), "
+            << "(4ul, " << type << "('NaN')), "
+            << "(5ul, " << type << "('Inf')), "
+            << "(6ul, " << type << "('-Inf'));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertResult.IsSuccess(), insertResult.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            session = queryClient.GetSession().GetValueSync().GetSession();
+        }
+
+        struct TTestCase {
+            TString Literal;
+            TString EqualRows;
+            TString NotEqualRows;
+        };
+        const TVector<TTestCase> cases = {
+            {type + "('NaN')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('nan')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('-NaN')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {"CAST('NaN' AS " + type + ")", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('Inf')", "[[5u]]", "[[1u];[2u];[4u];[6u]]"},
+            {type + "('+inf')", "[[5u]]", "[[1u];[2u];[4u];[6u]]"},
+            {type + "('-Inf')", "[[6u]]", "[[1u];[2u];[4u];[5u]]"},
+            {type + "('-0.0')", "[[1u]]", "[[2u];[4u];[5u];[6u]]"},
+            {type + "('2.0')", "[[2u]]", "[[1u];[4u];[5u];[6u]]"},
+        };
+        for (const auto& testCase : cases) {
+            for (const bool equal : {true, false}) {
+                for (const bool pushdown : {false, true}) {
+                    const TString query = TStringBuilder()
+                        << "PRAGMA kikimr.OptEnableOlapPushdown = '" << (pushdown ? "true" : "false") << "'; "
+                        << "SELECT id FROM `/Root/nan_filter` WHERE f " << (equal ? "=" : "<>")
+                        << " " << testCase.Literal << " ORDER BY id;";
+                    const auto explainResult = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                        NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+                    UNIT_ASSERT_C(explainResult.IsSuccess(), query << ": " << explainResult.GetIssues().ToString());
+                    const auto ast = *explainResult.GetStats()->GetAst();
+                    UNIT_ASSERT_VALUES_EQUAL_C(ast.find("KqpOlapFilter") != std::string::npos, pushdown, ast);
+                    NJson::TJsonValue plan;
+                    UNIT_ASSERT_C(NJson::ReadJsonTree(TString(*explainResult.GetStats()->GetPlan()), &plan), query);
+
+                    const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                    CompareYson(FormatResultSetYson(result.GetResultSet(0)), equal ? testCase.EqualRows : testCase.NotEqualRows);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(PredicatePushdown) {
         constexpr bool logQueries = false;
         auto settings = TKikimrSettings()

@@ -195,6 +195,20 @@ namespace NKikimr::NDataShard {
             UNIT_ASSERT(tracker.CanRebuildEvicted(50));
         }
 
+        Y_UNIT_TEST(OptionalReservationLeavesRoomForWaitingBuild) {
+            THnswCacheMemoryTracker tracker;
+            tracker.SetLimit(100);
+            UNIT_ASSERT(tracker.TryAcquire(50, 1));
+            UNIT_ASSERT(tracker.TryAcquire(30, 2));
+            UNIT_ASSERT(!tracker.TryAcquire(60, 3));
+            tracker.Release(50, 1);
+
+            UNIT_ASSERT(!tracker.TryAcquireOptional(11, 2));
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetDemand(2), 30u);
+            UNIT_ASSERT(tracker.TryAcquireOptional(10, 2));
+            UNIT_ASSERT(tracker.TryAcquire(60, 3));
+        }
+
         Y_UNIT_TEST(CacheMemoryTrackersHaveIndependentLimits) {
             THnswCacheMemoryTracker first;
             THnswCacheMemoryTracker second;

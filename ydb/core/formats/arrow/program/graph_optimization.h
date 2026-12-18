@@ -158,7 +158,6 @@ private:
     std::map<ui64, std::shared_ptr<TGraphNode>> Nodes;
     THashMap<TResourceAddress, TGraphNode*> Producers;
     THashSet<ui32> IndexesConstructed;
-    THashSet<ui32> HeaderCheckConstructed;
     ui32 NodeId = 0;
     TGraphNode* GetProducerVerified(const TResourceAddress& resourceId) const {
         auto it = Producers.find(resourceId);
@@ -175,12 +174,10 @@ private:
     TConclusionStatus MergeFetching();
 
     TConclusion<bool> OptimizeForFetchSubColumns(TGraphNode* condNode);
-    TConclusion<bool> OptimizeConditionsForHeadersCheck(TGraphNode* condNode);
 
     TConclusion<bool> OptimizeConditionsForStream(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForIndexes(TGraphNode* condNode);
     TConclusion<bool> OptimizeConditionsForPatternHints(TGraphNode* condNode);
-    TConclusion<bool> OptimizeIndexesToApply(TGraphNode* condNode);
     TConclusion<bool> OptimizeFilterWithCoalesce(TGraphNode* cNode);
     TConclusion<bool> OptimizeFilterWithAnd(TGraphNode* filterNode, TGraphNode* filterArg, const std::shared_ptr<TCalculationProcessor>& calc);
     TConclusion<bool> OptimizeMergeFetching(TGraphNode* baseNode);

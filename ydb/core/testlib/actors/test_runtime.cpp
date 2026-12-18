@@ -222,6 +222,7 @@ namespace NActors {
             nodeAppData->IoContextFactory = app0->IoContextFactory;
             nodeAppData->SchemeOperationFactory = app0->SchemeOperationFactory;
             nodeAppData->SystemViewScanFactory = app0->SystemViewScanFactory;
+            nodeAppData->SqlBackupProvider = app0->SqlBackupProvider;
             nodeAppData->WorkloadManagerConfig = app0->WorkloadManagerConfig;
             nodeAppData->QueryServiceConfig = app0->QueryServiceConfig;
             nodeAppData->TransferWriterFactory = std::make_shared<NKikimr::Tests::MockTransferWriterFactory>();

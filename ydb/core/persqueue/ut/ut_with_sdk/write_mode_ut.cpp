@@ -21,6 +21,7 @@ using namespace NYdb::NTopic;
 
 const TString TOPIC = "/Root/write-mode";
 const TString TOPIC_NAME = "write-mode";
+const TString RESTRICTED_TOPIC = "/Root/write-mode-restricted";
 const TString CONSUMER = "reader";
 // NGRpcProxy::MAGIC_COOKIE_VALUE, skips ChooseProxy for pqv0.
 constexpr ui64 PQV0_PROXY_COOKIE = 123456789;
@@ -29,6 +30,12 @@ const TString AVAILABLE = "available";
 const TString UNAVAILABLE = "unavailable";
 const TString PROHIBITED = "prohibited";
 using TAttributes = std::map<TString, TString>;
+
+Tests::TServerSettings MakeWriteModeServerSettings(bool skipRestrictedReadTopics) {
+    auto settings = NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings();
+    settings.FeatureFlags.SetEnableSkipReadTopicsWithRestrictedWriteMode(skipRestrictedReadTopics);
+    return settings;
+}
 
 class TWriteModeEnv {
 public:
@@ -43,8 +50,8 @@ public:
     NYdbGrpc::TGRpcServer PqV0Server;
     std::unique_ptr<NPersQueue::PersQueueService::Stub> PqV0Stub;
 
-    TWriteModeEnv()
-        : Setup("WriteMode", NYdb::NTopic::NTests::TTopicSdkTestSetup::MakeServerSettings(), false)
+    explicit TWriteModeEnv(bool skipRestrictedReadTopics = false)
+        : Setup("WriteMode", MakeWriteModeServerSettings(skipRestrictedReadTopics), false)
         , Driver(Setup.MakeDriverConfig())
         , Client(Driver)
         , PqClient(Driver)
@@ -306,34 +313,122 @@ public:
     }
 
     void AssertOffsets(ui64 committed, ui64 end) {
-        auto reader = Client.CreateReadSession(TReadSessionSettings().ConsumerName(CONSUMER)
-            .AppendTopics(TTopicReadSettings(TOPIC)).RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
+        // Read sessions are forbidden in restricted modes; describe still exposes offsets.
         const auto deadline = TInstant::Now() + TDuration::Seconds(30);
-        while (TInstant::Now() < deadline) {
-            UNIT_ASSERT(reader->WaitEvent().Wait(deadline - TInstant::Now()));
-            auto event = reader->GetEvent(false);
-            UNIT_ASSERT(event);
-            if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
-                UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), committed);
-                UNIT_ASSERT_VALUES_EQUAL(start->GetEndOffset(), end);
-                start->Confirm();
-                UNIT_ASSERT(reader->Close(TDuration::Seconds(10)));
+        ui64 actualCommitted = 0;
+        ui64 actualEnd = 0;
+        do {
+            const auto result = Client.DescribeConsumer(TOPIC, CONSUMER,
+                TDescribeConsumerSettings().IncludeStats(true)).GetValueSync();
+            AssertSuccess(result);
+            const auto& partitions = result.GetConsumerDescription().GetPartitions();
+            UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+            const auto& partition = partitions.front();
+            UNIT_ASSERT_VALUES_EQUAL(partition.GetPartitionId(), 0);
+            UNIT_ASSERT(partition.GetPartitionStats());
+            UNIT_ASSERT(partition.GetPartitionConsumerStats());
+            actualCommitted = partition.GetPartitionConsumerStats()->GetCommittedOffset();
+            actualEnd = partition.GetPartitionStats()->GetEndOffset();
+            if (actualCommitted == committed && actualEnd == end) {
                 return;
-            } else if (auto* closed = std::get_if<TSessionClosedEvent>(&*event)) {
-                UNIT_FAIL(closed->DebugString());
             }
-        }
-        UNIT_FAIL("Read session did not start");
+            // Describe statistics may lag behind acknowledged writes and commits.
+            Sleep(TDuration::MilliSeconds(100));
+        } while (TInstant::Now() < deadline);
+        UNIT_ASSERT_VALUES_EQUAL(actualCommitted, committed);
+        UNIT_ASSERT_VALUES_EQUAL(actualEnd, end);
     }
 
     static void AssertSuccess(const NYdb::TStatus& status) {
         UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    }
+
+    void CreateRestrictedReadTopic() {
+        AssertSuccess(Client.CreateTopic(RESTRICTED_TOPIC, TCreateTopicSettings().PartitioningSettings(1, 1)
+            .BeginAddConsumer(CONSUMER).EndAddConsumer().AddAttribute(WRITE_MODE, PROHIBITED)).GetValueSync());
+    }
+
+    auto OpenPqV0Read(grpc::ClientContext& context, const TVector<TString>& topics, bool withCredentials) {
+        InitContext(context);
+        auto stream = PqV0Stub->ReadSession(&context);
+        NPersQueue::ReadRequest request;
+        if (withCredentials) {
+            request.mutable_credentials()->set_oauth_token("root@builtin");
+        }
+        auto* init = request.mutable_init();
+        init->set_client_id(CONSUMER);
+        init->set_proxy_cookie(PQV0_PROXY_COOKIE);
+        init->set_clientside_locks_allowed(true);
+        init->set_protocol_version(NPersQueue::ReadRequest::ReadParamsInInit);
+        for (const auto& topic : topics) {
+            init->add_topics(topic);
+        }
+        UNIT_ASSERT(stream->Write(request));
+        return stream;
     }
 };
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTopicWriteMode) {
+    Y_UNIT_TEST_TWIN(PqV0SkipsTopicWithRestrictedWriteMode, withCredentials) {
+        TWriteModeEnv env(true);
+        env.Create(false);
+        env.CreateRestrictedReadTopic();
+        auto writer = env.Client.CreateSimpleBlockingWriteSession(env.WriteSettings());
+        UNIT_ASSERT(writer->Write("message", 1, std::nullopt, TDuration::Seconds(10)));
+        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+
+        {
+            grpc::ClientContext context;
+            auto stream = env.OpenPqV0Read(context, {TOPIC, RESTRICTED_TOPIC}, withCredentials);
+            NPersQueue::ReadResponse response;
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_C(response.has_init(), response.ShortDebugString());
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_C(response.has_lock(), response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.lock().topic(), TOPIC_NAME);
+
+            NPersQueue::ReadRequest request;
+            auto* start = request.mutable_start_read();
+            start->set_topic(response.lock().topic());
+            start->set_partition(response.lock().partition());
+            start->set_generation(response.lock().generation());
+            UNIT_ASSERT(stream->Write(request));
+            request.mutable_read();
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_C(response.has_batched_data(), response.ShortDebugString());
+            const auto& data = response.batched_data();
+            UNIT_ASSERT_VALUES_EQUAL(data.partition_data_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(data.partition_data(0).topic(), TOPIC_NAME);
+            UNIT_ASSERT_VALUES_EQUAL(data.partition_data(0).batch_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(data.partition_data(0).batch(0).message_data_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(data.partition_data(0).batch(0).message_data(0).data(), "message");
+            context.TryCancel();
+        }
+
+        grpc::ClientContext context;
+        auto stream = env.OpenPqV0Read(context, {RESTRICTED_TOPIC}, withCredentials);
+        NPersQueue::ReadResponse response;
+        UNIT_ASSERT(stream->Read(&response));
+        UNIT_ASSERT_C(response.has_error(), response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), static_cast<int>(NPersQueue::NErrorCode::BAD_REQUEST));
+    }
+
+    Y_UNIT_TEST(PqV0RejectsSessionWithRestrictedTopicByDefault) {
+        TWriteModeEnv env;
+        env.Create(false);
+        env.CreateRestrictedReadTopic();
+
+        grpc::ClientContext context;
+        auto stream = env.OpenPqV0Read(context, {TOPIC, RESTRICTED_TOPIC}, /*withCredentials=*/true);
+        NPersQueue::ReadResponse response;
+        UNIT_ASSERT(stream->Read(&response));
+        UNIT_ASSERT_C(response.has_error(), response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response.error().code()), static_cast<int>(NPersQueue::NErrorCode::BAD_REQUEST));
+    }
+
     Y_UNIT_TEST(ReadRestrictionsCloseSession) {
         for (const auto size : {16u, 600u * 1024}) {
             TWriteModeEnv env;

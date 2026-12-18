@@ -120,7 +120,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
             ) WITH (STORE = COLUMN);
             CREATE TABLE `/Root/CR` (
                 id Int32 NOT NULL,
-                k Int64,
+                k Int32,
                 PRIMARY KEY (id)
             ) WITH (STORE = COLUMN);
         )", TTxControl::NoTx()).GetValueSync();

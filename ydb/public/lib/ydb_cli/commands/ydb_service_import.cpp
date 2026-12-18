@@ -237,7 +237,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             if (!item.Source.empty() && item.Source.back() != '/') {
                 item.Source += "/";
             }
-            if (item.Destination.StartsWith('/') && item.Destination.back() == '.') {
+            if (item.Destination.StartsWith('/') && item.Destination.EndsWith("/.")) {
                 item.Destination.pop_back();
             }
             if (item.Destination.empty() || item.Destination.back() != '/') {

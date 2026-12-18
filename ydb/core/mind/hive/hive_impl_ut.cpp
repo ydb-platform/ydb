@@ -432,6 +432,31 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
         }
     };
 
+    Y_UNIT_TEST(NodeRestartPenaltyCooldown) {
+        TTabletStateTest test(1);
+        auto& node = test.Hive.Node(1);
+        auto& tablet = test.CreateStoppedTablet(1);
+        TDataCenterPriority dcPriority;
+        const auto start = TInstant::Hours(2);
+        auto restart = [&](ui32 seconds) {
+            node.Statistics.AddRestartTimestamp((start + TDuration::Seconds(seconds)).MilliSeconds());
+        };
+        auto priority = [&](ui32 seconds) {
+            return node.GetPriorityForTablet(tablet, dcPriority, start + TDuration::Seconds(seconds));
+        };
+        const i32 normal = priority(0);
+        restart(0);
+        restart(1);
+        UNIT_ASSERT_VALUES_EQUAL(priority(1), normal);
+        restart(2);
+        UNIT_ASSERT_VALUES_EQUAL(priority(601), normal - 1);
+        UNIT_ASSERT_VALUES_EQUAL(priority(602), normal);
+        restart(603);
+        UNIT_ASSERT_VALUES_EQUAL(priority(603), normal - 1);
+        restart(4204);
+        UNIT_ASSERT_VALUES_EQUAL(priority(4204), normal);
+    }
+
     struct TProtoMetricsCheckpointTest {
         class THiveWithRecreation : public TTestHive {
         public:
@@ -474,6 +499,89 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
             return sample;
         }
     };
+
+    Y_UNIT_TEST(WindowChangesMatchPersistedProtobuf) {
+        TMetricsMaximum window;
+        window.SetWindowSize(TDuration::MilliSeconds(24), 3);
+        auto check = [&](ui64 ms, std::optional<ui64> sample) {
+            const auto before = window.SerializeAsString();
+            const auto now = TInstant::MilliSeconds(ms);
+            const bool changed = sample ? window.SetValue(*sample, now) : window.AdvanceTime(now);
+            UNIT_ASSERT_VALUES_EQUAL(before != window.SerializeAsString(), changed);
+        };
+        check(100, 10); // First report is excluded from AllTimeMaximum.
+        check(101, 0);  // Presence of a zero AllTimeMaximum is persisted.
+        check(102, 10);
+        check(103, std::nullopt);
+        check(108, 4);  // New bucket, same window maximum.
+        check(109, 6);  // Only the last bucket value changes.
+        check(116, std::nullopt);
+        check(124, 2);  // Rotate without dropping every bucket.
+        check(160, 0);  // Expire the entire window.
+        check(161, std::nullopt);
+    }
+
+    Y_UNIT_TEST(AggregateCheckpointRejectsStaleCommits) {
+        TProtoMetricsCheckpointTest test;
+        auto& tablet = test.Tablet();
+        auto sample = test.Sample();
+        tablet.UpdateResourceUsage(sample);
+        const auto first = tablet.GetAggregatesRevision();
+        UNIT_ASSERT(first);
+        sample.SetCPU(110);
+        tablet.UpdateResourceUsage(sample);
+        const auto latest = tablet.GetAggregatesRevision();
+        UNIT_ASSERT(latest > first);
+        tablet.ConfirmAggregatesPersistence(first);
+        UNIT_ASSERT_VALUES_EQUAL(latest, tablet.GetAggregatesRevision());
+        tablet.ConfirmAggregatesPersistence(latest);
+        UNIT_ASSERT_VALUES_EQUAL(0, tablet.GetAggregatesRevision());
+        test.Hive.Remove(1);
+        auto& recreated = test.Tablet();
+        const auto initial = recreated.GetAggregatesRevision();
+        UNIT_ASSERT(initial > latest);
+        recreated.ConfirmAggregatesPersistence(latest);
+        UNIT_ASSERT_VALUES_EQUAL(initial, recreated.GetAggregatesRevision());
+    }
+
+    Y_UNIT_TEST(NodeMaximumHandlesPartialReportsAndDuplicateNames) {
+        TProtoMetricsCheckpointTest test;
+        test.Hive.UpdateConfig([](NKikimrConfig::THiveConfig& config) {
+            // The actor stub has no scheduler for background balancing.
+            config.SetResourceChangeReactionPeriod(TDuration::Max().Seconds());
+        });
+        test.Hive.MakeNodes(1);
+        auto& node = test.Hive.Node(1);
+        NKikimrTabletBase::TMetrics limits;
+        limits.SetCPU(42);
+        auto add = [&](const char* name, ui64 value) {
+            auto* r = limits.AddNamedResources();
+            r->SetName(name);
+            r->SetValue(value);
+        };
+        add("a", 3);
+        add("b", 7);
+        node.UpdateResourceMaximum(limits);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(7, node.NamedResourceMaximum.at("b"));
+        limits.MutableNamedResources(1)->SetValue(8);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(8, node.NamedResourceMaximum.at("b"));
+        limits.Clear();
+        add("a", 3);
+        add("a", 3); // Same count and a matching value still remove b.
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(1, node.NamedResourceMaximum.size());
+        UNIT_ASSERT_VALUES_EQUAL(42, std::get<NMetrics::EResource::CPU>(node.ResourceMaximumValues));
+        add("a", 0);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT_VALUES_EQUAL(0, node.NamedResourceMaximum.at("a"));
+        limits.Clear();
+        limits.SetCPU(0);
+        node.UpdateResourceMaximum(limits);
+        UNIT_ASSERT(node.NamedResourceMaximum.empty());
+        UNIT_ASSERT_VALUES_EQUAL(0, std::get<NMetrics::EResource::CPU>(node.ResourceMaximumValues));
+    }
 
     Y_UNIT_TEST(ProtoMetricsRevisionPreservesPendingUpdates) {
         TProtoMetricsCheckpointTest test;

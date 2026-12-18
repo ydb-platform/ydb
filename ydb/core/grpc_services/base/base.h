@@ -324,6 +324,7 @@ namespace NRuntimeEvents {
 enum class EType {
     COMMON,
     BOOTSTRAP_CLUSTER,
+    TRIGGER_REDISCOVERY,
 };
 
 } // NRuntimeEvents
@@ -1063,6 +1064,10 @@ public:
 
     TString GetPeerName() const override {
         return Ctx_->GetPeerName();
+    }
+
+    TString GetAuthority() const override {
+        return Ctx_->GetAuthority();
     }
 
     bool Validate(TString&) override {

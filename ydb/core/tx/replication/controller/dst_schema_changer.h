@@ -10,11 +10,12 @@ namespace NKikimr::NReplication::NController {
 
 struct TSchemaChangeDstAlterSettings {
     ui64 TxId = 0;
-    bool RequireTargetFlush = false;
+    bool StopBeforeTableChange = false;
     bool GlobalConsistency = false;
     TString IndexName;
     ui64 SnapshotTxId = 0;
     bool CancelIndex = false;
+    THashSet<TString> CancelledIndexes;
 };
 
 // Reconciles an OLTP replica table with a complete source schema snapshot.

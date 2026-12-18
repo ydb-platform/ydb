@@ -25,7 +25,7 @@ public:
 
             // permute any combinations of faulty disks and check for blob recovery
             for (const auto& disks : FaultsFittingFailModel) {
-                if (Info->GetQuorumChecker().CheckFailModelForGroup(disks)) {
+                if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(disks)) {
                     Delete(id, disks, false);
                     CheckBlob(id, true, NKikimrProto::OK, data);
                 }
@@ -33,7 +33,7 @@ public:
 
             // do the same, but for index restore on get query
             for (const auto& disks : FaultsFittingFailModel) {
-                if (Info->GetQuorumChecker().CheckFailModelForGroup(disks)) {
+                if (TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(disks)) {
                     Delete(id, disks, false);
                     CheckBlob(id, true, NKikimrProto::OK, TString());
                 }

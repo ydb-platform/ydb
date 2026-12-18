@@ -218,7 +218,7 @@ void CheckMirror3dcRealms(const TMirror3dcGroupState& realms,
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDSProxyGetBlockQuorumTest) {
-    Y_UNIT_TEST(Mirror3dcGetBlockRequiresStartupQuorum) {
+    Y_UNIT_TEST(Mirror3dcGetBlockUsesCurrentRealmRoles) {
         CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1_PENDING, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}}, false, NKikimrProto::OK);
         CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV2, {TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED, TDataCenterState::RECOVERING}}, true, NKikimrProto::ERROR);
         CheckMirror3dcRealms({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV1, {TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED, TDataCenterState::INCLUDED}}, true, NKikimrProto::ERROR);

@@ -19,15 +19,20 @@ namespace NKikimr {
         bool ExtraBlockChecksSupport;
         bool Checksumming;
         std::shared_ptr<const TCostModel> CostModel;
+        TMonotonic CostSettingsRequestedAt;
+        bool UsesPerPoolHugeBlobSize;
 
         TEvProxyQueueState(const TVDiskID &vDiskId, NKikimrBlobStorage::EVDiskQueueId queueId, bool isConnected,
-                bool extraBlockChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel)
+                bool extraBlockChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel,
+                TMonotonic costSettingsRequestedAt = {}, bool usesPerPoolHugeBlobSize = false)
             : VDiskId(vDiskId)
             , QueueId(queueId)
             , IsConnected(isConnected)
             , ExtraBlockChecksSupport(extraBlockChecksSupport)
             , Checksumming(checksumming)
             , CostModel(std::move(costModel))
+            , CostSettingsRequestedAt(costSettingsRequestedAt)
+            , UsesPerPoolHugeBlobSize(usesPerPoolHugeBlobSize)
         {}
 
         TString ToString() const {

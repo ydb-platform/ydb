@@ -2178,21 +2178,26 @@ TMkqlCommonCallableCompiler::TShared::TShared() {
                     return ctx.ProgramBuilder.NewTuple({ctx.ProgramBuilder.Nth(pair, 0), ctx.ProgramBuilder.Iterator(payload, {list})}); });
         };
 
-        switch (const auto kind = partition.Ref().GetTypeAnn()->GetKind()) {
+        const auto handlePartitions = [&](TRuntimeNode partitions) {
+            const auto groups = ctx.ProgramBuilder.Iterator(partitions, {});
+            return MkqlBuildLambda(partition.ListHandlerLambda().Ref(), ctx, {groups});
+        };
+
+        switch (partition.Ref().GetTypeAnn()->GetKind()) {
             case ETypeAnnotationKind::Flow:
             case ETypeAnnotationKind::Stream: {
-                const auto sorted = ctx.ProgramBuilder.FlatMap(
-                    ctx.ProgramBuilder.Condense1(input,
-                                                 [&](TRuntimeNode item) { return ctx.ProgramBuilder.AsList(item); },
-                                                 [&](TRuntimeNode, TRuntimeNode) { return ctx.ProgramBuilder.NewDataLiteral(false); },
-                                                 [&](TRuntimeNode item, TRuntimeNode state) { return ctx.ProgramBuilder.Append(state, item); }),
-                    makePartitions);
-
-                return ETypeAnnotationKind::Stream == kind ? MkqlBuildLambda(partition.ListHandlerLambda().Ref(), ctx, {sorted}) : ctx.ProgramBuilder.ToFlow(MkqlBuildLambda(partition.ListHandlerLambda().Ref(), ctx, {ctx.ProgramBuilder.FromFlow(sorted)}), {});
+                const auto batch = ctx.ProgramBuilder.Condense1(input,
+                                                                [&](TRuntimeNode item) { return ctx.ProgramBuilder.AsList(item); },
+                                                                [&](TRuntimeNode, TRuntimeNode) { return ctx.ProgramBuilder.NewDataLiteral(false); },
+                                                                [&](TRuntimeNode item, TRuntimeNode state) { return ctx.ProgramBuilder.Append(state, item); });
+                return ctx.ProgramBuilder.FlatMap(batch, [&](TRuntimeNode rows) {
+                    return handlePartitions(makePartitions(rows));
+                });
             }
             case ETypeAnnotationKind::List: {
-                const auto sorted = ctx.ProgramBuilder.Iterator(makePartitions(input), {});
-                return ctx.ProgramBuilder.Collect(MkqlBuildLambda(partition.ListHandlerLambda().Ref(), ctx, {sorted}));
+                const auto partitions = makePartitions(input);
+                const auto batch = ctx.ProgramBuilder.ListIf(ctx.ProgramBuilder.HasItems(partitions), partitions);
+                return ctx.ProgramBuilder.Collect(ctx.ProgramBuilder.FlatMap(batch, handlePartitions));
             }
             default:
                 break;

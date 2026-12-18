@@ -5001,10 +5001,6 @@ bool IsYqlSelectCompatiblePragma(TStringBuf prefix, TStringBuf pragma) {
     return descr->IsYqlSelectCompatible;
 }
 
-void EnumeratePragmas(std::function<void(std::string_view)> callback) {
-    EnumeratePragmas([&](std::string_view name, TPragmaMeta) { callback(name); });
-}
-
 void EnumeratePragmas(std::function<void(std::string_view, TPragmaMeta)> callback) {
     THashSet<TStringBuf> deprecatedPragmas = {
         "EquiJoin",

@@ -1236,7 +1236,6 @@ void AbortRelatedOperations(TOperationId operationId, const THashSet<TTxId>& rel
         otherOperation->ForceClearBarriers();
         for (ui32 partId = 0; partId < otherOperation->Parts.size(); ++partId) {
             if (auto part = otherOperation->Parts.at(partId)) {
-                otherOperation->AbortedUnsafeParts.insert(TSubTxId(partId));
                 part->AbortUnsafe(operationId.GetTxId(), context);
             }
         }

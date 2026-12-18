@@ -81,69 +81,54 @@ const NKikimrScheme::TCompletedTx* FindCompletionByTxTypeAndPath(
 }
 
 Y_UNIT_TEST_SUITE(TTxCompletionOutboxTest) {
-    Y_UNIT_TEST(ShouldAssignMonotonicSeqNosAndAdvanceTruncatedOnConfirm) {
+    Y_UNIT_TEST(ShouldAssignMonotonicSeqNosAndChunkConfirm) {
         // given
         TTxCompletionOutbox outbox(10);
-        const auto first = outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/dir1"));
-        const auto second = outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxCreateTable, "/Root/dir1/t1"));
+        const auto first = outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/d1"));
+        const auto second = outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxMkDir, "/Root/d2"));
+        const auto third = outbox.RegisterTxCompletion(MakeSampleCompletedTx(103, ETxType::TxMkDir, "/Root/d3"));
 
         // when
-        outbox.ConfirmBatch(first.GetSeqNo());
-        const auto staleBatch = outbox.GetNextBatch(1);
-        const auto remainingBatch = outbox.GetNextBatch(2);
+        const bool firstChunkHasMore = outbox.ConfirmBatch(third.GetSeqNo(), 2);
+        const auto afterFirstChunk = outbox.BuildBatchHeader(2);
+        const bool secondChunkHasMore = outbox.ConfirmBatch(third.GetSeqNo(), 2);
+        const auto staleHeader = outbox.BuildBatchHeader(3);
+        const auto freshHeader = outbox.BuildBatchHeader(4);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(first.GetSeqNo(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(second.GetSeqNo(), 2u);
-        UNIT_ASSERT(staleBatch.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(staleBatch.GetTruncatedUpToSeqNo(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(staleBatch.ItemsSize(), 0u);
-        UNIT_ASSERT(!remainingBatch.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(remainingBatch.ItemsSize(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(remainingBatch.GetItems(0).GetSeqNo(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(third.GetSeqNo(), 3u);
+        UNIT_ASSERT(firstChunkHasMore);
+        UNIT_ASSERT(afterFirstChunk.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(afterFirstChunk.GetTruncatedUpToSeqNo(), 2u);
+        UNIT_ASSERT(!secondChunkHasMore);
+        UNIT_ASSERT(staleHeader.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(staleHeader.GetTruncatedUpToSeqNo(), 3u);
+        UNIT_ASSERT(!freshHeader.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(freshHeader.GetLastSeqNo(), 3u);
     }
 
-    Y_UNIT_TEST(ShouldEvictOldestRecordsAndReportTruncatedWhenLimitExceeded) {
+    Y_UNIT_TEST(ShouldEvictOldestRecordsAndPreserveWatermarkInLiveBatch) {
         // given
         TTxCompletionOutbox outbox(2);
         outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/d1"));
         outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxMkDir, "/Root/d2"));
 
         // when
-        outbox.RegisterTxCompletion(MakeSampleCompletedTx(103, ETxType::TxMkDir, "/Root/d3"));
-        const auto truncatedBatch = outbox.GetNextBatch(1);
-        const auto validBatch = outbox.GetNextBatch(2);
-
-        // then
-        UNIT_ASSERT(truncatedBatch.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(truncatedBatch.GetTruncatedUpToSeqNo(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(truncatedBatch.ItemsSize(), 0u);
-        UNIT_ASSERT(!validBatch.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(validBatch.ItemsSize(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(validBatch.GetItems(0).GetSeqNo(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(validBatch.GetItems(1).GetSeqNo(), 3u);
-    }
-
-    Y_UNIT_TEST(ShouldPaginateNextBatchAndPreserveWatermarkInLiveBatch) {
-        // given
-        TTxCompletionOutbox outbox(10);
-        const auto first = outbox.RegisterTxCompletion(MakeSampleCompletedTx(101, ETxType::TxMkDir, "/Root/p1"));
-        const auto second = outbox.RegisterTxCompletion(MakeSampleCompletedTx(102, ETxType::TxMkDir, "/Root/p2"));
-        const auto third = outbox.RegisterTxCompletion(MakeSampleCompletedTx(103, ETxType::TxMkDir, "/Root/p3"));
-        outbox.ConfirmBatch(first.GetSeqNo());
-
-        // when
-        const auto page = outbox.GetNextBatch(second.GetSeqNo(), 1);
+        const auto third = outbox.RegisterTxCompletion(MakeSampleCompletedTx(103, ETxType::TxMkDir, "/Root/d3"));
+        const auto truncatedHeader = outbox.BuildBatchHeader(1);
+        const auto validHeader = outbox.BuildBatchHeader(2);
         const auto liveBatch = outbox.BuildLiveBatch({third});
 
         // then
-        UNIT_ASSERT(!page.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(page.GetLastSeqNo(), third.GetSeqNo());
-        UNIT_ASSERT_VALUES_EQUAL(page.ItemsSize(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(page.GetItems(0).GetSeqNo(), second.GetSeqNo());
+        UNIT_ASSERT(truncatedHeader.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(truncatedHeader.GetTruncatedUpToSeqNo(), 1u);
+        UNIT_ASSERT(!validHeader.GetTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(validHeader.GetLastSeqNo(), 3u);
         UNIT_ASSERT(!liveBatch.GetTruncated());
-        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetTruncatedUpToSeqNo(), first.GetSeqNo());
-        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetLastSeqNo(), third.GetSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetTruncatedUpToSeqNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetLastSeqNo(), 3u);
         UNIT_ASSERT_VALUES_EQUAL(liveBatch.ItemsSize(), 1u);
     }
 }
@@ -168,7 +153,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionTest) {
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 0u);
     }
 
-    Y_UNIT_TEST(ShouldPublishResourcePoolAlterWithPlanStepAndLivePush) {
+    Y_UNIT_TEST(ShouldPublishResourcePoolAlterAsLivePush) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -211,7 +196,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxCompletionTest) {
         UNIT_ASSERT(alterItem != nullptr);
         UNIT_ASSERT_VALUES_EQUAL(liveBatch.GetLastSeqNo(), alterItem->GetSeqNo());
         UNIT_ASSERT_VALUES_EQUAL(alterItem->GetTxId(), txId);
-        UNIT_ASSERT_GT(alterItem->GetPlanStep(), 0u);
         UNIT_ASSERT_GT(alterItem->GetTarget().GetVersion(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(
             alterItem->GetTarget().GetParentPathType(),

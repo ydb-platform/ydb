@@ -1,7 +1,5 @@
 #include "outbox.h"
 
-#include <util/system/yassert.h>
-
 #include <algorithm>
 
 namespace NKikimr::NSchemeShard {
@@ -11,54 +9,27 @@ TTxCompletionOutbox::TTxCompletionOutbox(ui64 maxEntries)
 {
 }
 
-const NKikimrScheme::TCompletedTx& TTxCompletionOutbox::RegisterTxCompletion(
+NKikimrScheme::TCompletedTx TTxCompletionOutbox::RegisterTxCompletion(
     NKikimrScheme::TCompletedTx record)
 {
     ++LastSeqNo;
     record.SetSeqNo(LastSeqNo);
 
-    const auto [inserted, wasInserted] = SeqNoToRecord.emplace(LastSeqNo, std::move(record));
-    Y_ABORT_UNLESS(wasInserted);
-    PendingChanges.UpsertedSeqNos.push_back(LastSeqNo);
+    PendingChanges.Upserts.push_back(record);
     PendingChanges.MetadataDirty = true;
 
-    while (SeqNoToRecord.size() > MaxEntries) {
-        auto oldest = SeqNoToRecord.begin();
-        const ui64 evictedSeqNo = oldest->first;
-        TruncatedUpToSeqNo = std::max(TruncatedUpToSeqNo, evictedSeqNo);
-        PendingChanges.DeletedSeqNos.push_back(evictedSeqNo);
-        SeqNoToRecord.erase(oldest);
+    if (LastSeqNo - TruncatedUpToSeqNo > MaxEntries) {
+        AdvanceTruncatedUpTo(LastSeqNo - MaxEntries);
     }
 
-    return inserted->second;
+    return record;
 }
 
-NKikimrScheme::TEvTxCompletionsBatch TTxCompletionOutbox::GetNextBatch(
-    ui64 fromSeqNo,
-    ui64 maxBatchSize) const
-{
+NKikimrScheme::TEvTxCompletionsBatch TTxCompletionOutbox::BuildBatchHeader(ui64 fromSeqNo) const {
     NKikimrScheme::TEvTxCompletionsBatch batch;
     batch.SetTruncatedUpToSeqNo(TruncatedUpToSeqNo);
     batch.SetLastSeqNo(LastSeqNo);
-
-    const ui64 effectiveFromSeqNo = std::max<ui64>(1, fromSeqNo);
-    if (effectiveFromSeqNo <= TruncatedUpToSeqNo) {
-        batch.SetTruncated(true);
-        return batch;
-    }
-
-    batch.SetTruncated(false);
-    const ui64 itemLimit = std::max<ui64>(1, maxBatchSize);
-    for (auto entry = SeqNoToRecord.lower_bound(effectiveFromSeqNo);
-        entry != SeqNoToRecord.end();
-        ++entry)
-    {
-        *batch.AddItems() = entry->second;
-        if (batch.ItemsSize() >= itemLimit) {
-            break;
-        }
-    }
-
+    batch.SetTruncated(std::max<ui64>(1, fromSeqNo) <= TruncatedUpToSeqNo);
     return batch;
 }
 
@@ -75,25 +46,36 @@ NKikimrScheme::TEvTxCompletionsBatch TTxCompletionOutbox::BuildLiveBatch(
     return batch;
 }
 
-void TTxCompletionOutbox::ConfirmBatch(ui64 upToSeqNo) {
+bool TTxCompletionOutbox::ConfirmBatch(ui64 upToSeqNo, ui64 maxDeleteCount) {
     const ui64 effectiveUpTo = std::min(upToSeqNo, LastSeqNo);
-    auto entry = SeqNoToRecord.begin();
-    while (entry != SeqNoToRecord.end() && entry->first <= effectiveUpTo) {
-        PendingChanges.DeletedSeqNos.push_back(entry->first);
-        entry = SeqNoToRecord.erase(entry);
+    if (effectiveUpTo <= TruncatedUpToSeqNo) {
+        return false;
     }
 
-    if (effectiveUpTo > TruncatedUpToSeqNo) {
-        TruncatedUpToSeqNo = effectiveUpTo;
-        PendingChanges.MetadataDirty = true;
-    }
+    const ui64 deleteLimit = std::max<ui64>(1, maxDeleteCount);
+    const ui64 remaining = effectiveUpTo - TruncatedUpToSeqNo;
+    const ui64 stepUpTo = TruncatedUpToSeqNo + std::min(remaining, deleteLimit);
+    AdvanceTruncatedUpTo(stepUpTo);
+    return stepUpTo < effectiveUpTo;
 }
 
 void TTxCompletionOutbox::Clear() {
     LastSeqNo = 0;
     TruncatedUpToSeqNo = 0;
-    SeqNoToRecord.clear();
     PendingChanges = {};
+}
+
+void TTxCompletionOutbox::AdvanceTruncatedUpTo(ui64 newTruncated) {
+    if (newTruncated <= TruncatedUpToSeqNo) {
+        return;
+    }
+
+    if (PendingChanges.DeleteFromSeqNo == 0) {
+        PendingChanges.DeleteFromSeqNo = TruncatedUpToSeqNo + 1;
+    }
+    PendingChanges.DeleteToSeqNo = newTruncated;
+    TruncatedUpToSeqNo = newTruncated;
+    PendingChanges.MetadataDirty = true;
 }
 
 }

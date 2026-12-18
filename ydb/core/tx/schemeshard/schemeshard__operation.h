@@ -69,7 +69,6 @@ struct TOperation: TSimpleRefCount<TOperation> {
     TSet<TSubTxId> ReadyToProposeParts;
     THashSet<TSubTxId> ReadyToNotifyParts;
     THashSet<TSubTxId> DoneParts;
-    THashSet<TSubTxId> AbortedUnsafeParts;
     THashMap<TPathId, NKikimrSchemeOp::EPathState> ReleasePathAtDone;
 
     THashMap<TShardIdx, THashSet<TSubTxId>> WaitingShardCreatedByShard;

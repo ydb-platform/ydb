@@ -4,6 +4,7 @@
 
 #include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_tx_infly.h>
@@ -15,6 +16,10 @@
 namespace NKikimr::NSchemeShard {
 
 namespace {
+
+NActors::TActorId ExtractPipeServerId(const NActors::TActorId& recipient, const NActors::TActorId& selfId) {
+    return recipient != selfId ? recipient : NActors::TActorId();
+}
 
 void FillCompletedPath(
     const TPathId& pathId,
@@ -36,17 +41,6 @@ void FillCompletedPath(
     {
         out.SetParentPathType(schemeShard.PathsById.at(path.Base()->ParentPathId)->PathType);
     }
-}
-
-bool IsCaughtUpBatch(const NKikimrScheme::TEvTxCompletionsBatch& batch, ui64 fromSeqNo) {
-    if (batch.GetTruncated()) {
-        return false;
-    }
-    const ui64 lastSeqNo = batch.GetLastSeqNo();
-    if (lastSeqNo == 0 || fromSeqNo > lastSeqNo) {
-        return true;
-    }
-    return batch.ItemsSize() > 0 && batch.GetItems(batch.ItemsSize() - 1).GetSeqNo() == lastSeqNo;
 }
 
 NKikimrScheme::TCompletedTx BuildCompletedTx(
@@ -71,9 +65,20 @@ NKikimrScheme::TCompletedTx BuildCompletedTx(
     return record;
 }
 
+bool IsCaughtUpBatch(const NKikimrScheme::TEvTxCompletionsBatch& batch, ui64 fromSeqNo) {
+    if (batch.GetTruncated()) {
+        return false;
+    }
+    const ui64 lastSeqNo = batch.GetLastSeqNo();
+    if (lastSeqNo == 0 || fromSeqNo > lastSeqNo) {
+        return true;
+    }
+    return batch.ItemsSize() > 0 && batch.GetItems(batch.ItemsSize() - 1).GetSeqNo() == lastSeqNo;
 }
 
-struct TTxCompletionService::TTxSubscribe : public TSchemeShard::TRwTxBase {
+}
+
+struct TTxCompletionService::TTxSubscribe : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
     TTxCompletionService& Service;
     TEvSchemeShard::TEvSubscribeTxCompletions::TPtr Event;
     NKikimrScheme::TEvTxCompletionsBatch InitialBatch;
@@ -82,7 +87,7 @@ struct TTxCompletionService::TTxSubscribe : public TSchemeShard::TRwTxBase {
         TSchemeShard* self,
         TTxCompletionService& service,
         TEvSchemeShard::TEvSubscribeTxCompletions::TPtr ev)
-        : TRwTxBase(self)
+        : TBase(self)
         , Service(service)
         , Event(std::move(ev))
     {
@@ -92,12 +97,18 @@ struct TTxCompletionService::TTxSubscribe : public TSchemeShard::TRwTxBase {
         return TXTYPE_SUBSCRIBE_TX_COMPLETIONS;
     }
 
-    void DoExecute(TTransactionContext&, const TActorContext&) override {
-        InitialBatch = Service.Outbox.GetNextBatch(Event->Get()->Record.GetFromSeqNo());
+    bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        return TTxCompletionRepository::ReadNextBatch(
+            db,
+            Service.Outbox,
+            Event->Get()->Record.GetFromSeqNo(),
+            TTxCompletionOutbox::DefaultMaxBatchSize,
+            InitialBatch);
     }
 
-    void DoComplete(const TActorContext& ctx) override {
-        const TActorId pipeServerId = Event->Recipient != Self->SelfId() ? Event->Recipient : TActorId();
+    void Complete(const TActorContext& ctx) override {
+        const TActorId pipeServerId = ExtractPipeServerId(Event->Recipient, Self->SelfId());
         if (pipeServerId) {
             auto pending = Service.PendingSubscribePipes.find(pipeServerId);
             if (pending == Service.PendingSubscribePipes.end()) {
@@ -111,11 +122,7 @@ struct TTxCompletionService::TTxSubscribe : public TSchemeShard::TRwTxBase {
         const ui64 fromSeqNo = Event->Get()->Record.GetFromSeqNo();
         const bool isCaughtUp = IsCaughtUpBatch(InitialBatch, fromSeqNo);
         if (isCaughtUp) {
-            TSubscriber subscriber;
-            subscriber.ActorId = Event->Sender;
-            subscriber.PipeServerId = pipeServerId;
-            subscriber.Cookie = Event->Cookie;
-            Service.Subscriber = std::move(subscriber);
+            Service.Subscriber = TSubscriber{Event->Sender, pipeServerId, Event->Cookie};
         } else if (Service.Subscriber && Service.Subscriber->ActorId == Event->Sender) {
             Service.Subscriber.reset();
         }
@@ -123,7 +130,6 @@ struct TTxCompletionService::TTxSubscribe : public TSchemeShard::TRwTxBase {
         YDB_LOG_INFO_CTX(ctx, "Handled tx completion subscription",
             {"tabletId", Self->TabletID()},
             {"subscriber", Event->Sender},
-            {"pipeServer", pipeServerId},
             {"fromSeqNo", fromSeqNo},
             {"batchSize", InitialBatch.ItemsSize()},
             {"truncated", InitialBatch.GetTruncated()},
@@ -138,15 +144,13 @@ struct TTxCompletionService::TTxSubscribe : public TSchemeShard::TRwTxBase {
 
 struct TTxCompletionService::TTxConfirmBatch : public TSchemeShard::TRwTxBase {
     TTxCompletionService& Service;
-    TEvSchemeShard::TEvAckTxCompletions::TPtr Event;
+    ui64 UpToSeqNo = 0;
+    bool HasMore = false;
 
-    TTxConfirmBatch(
-        TSchemeShard* self,
-        TTxCompletionService& service,
-        TEvSchemeShard::TEvAckTxCompletions::TPtr ev)
+    TTxConfirmBatch(TSchemeShard* self, TTxCompletionService& service, ui64 upToSeqNo)
         : TRwTxBase(self)
         , Service(service)
-        , Event(std::move(ev))
+        , UpToSeqNo(upToSeqNo)
     {
     }
 
@@ -154,19 +158,16 @@ struct TTxCompletionService::TTxConfirmBatch : public TSchemeShard::TRwTxBase {
         return TXTYPE_ACK_TX_COMPLETIONS;
     }
 
-    void DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
-        const ui64 upToSeqNo = Event->Get()->Record.GetUpToSeqNo();
-        YDB_LOG_DEBUG_CTX(ctx, "Confirming tx completions batch",
-            {"tabletId", Self->TabletID()},
-            {"upToSeqNo", upToSeqNo},
-        );
-
-        Service.Outbox.ConfirmBatch(upToSeqNo);
+    void DoExecute(TTransactionContext& txc, const TActorContext&) override {
+        HasMore = Service.Outbox.ConfirmBatch(UpToSeqNo);
         NIceDb::TNiceDb db(txc.DB);
         TTxCompletionRepository::Sync(db, Service.Outbox);
     }
 
-    void DoComplete(const TActorContext&) override {
+    void DoComplete(const TActorContext& ctx) override {
+        if (HasMore) {
+            Self->Execute(new TTxConfirmBatch(Self, Service, UpToSeqNo), ctx);
+        }
     }
 };
 
@@ -192,7 +193,7 @@ NKikimrScheme::TCompletedTx TTxCompletionService::RegisterTxCompletion(
     TInstant now)
 {
     auto record = BuildCompletedTx(txId, txState, now, Self);
-    const auto& inserted = Outbox.RegisterTxCompletion(std::move(record));
+    auto inserted = Outbox.RegisterTxCompletion(std::move(record));
     TTxCompletionRepository::Sync(db, Outbox);
     return inserted;
 }
@@ -214,7 +215,7 @@ void TTxCompletionService::Subscribe(
     TEvSchemeShard::TEvSubscribeTxCompletions::TPtr& ev,
     const NActors::TActorContext& ctx)
 {
-    const TActorId pipeServerId = ev->Recipient != Self.SelfId() ? ev->Recipient : TActorId();
+    const TActorId pipeServerId = ExtractPipeServerId(ev->Recipient, Self.SelfId());
     if (pipeServerId) {
         ++PendingSubscribePipes[pipeServerId];
     }
@@ -225,7 +226,7 @@ void TTxCompletionService::ConfirmBatch(
     TEvSchemeShard::TEvAckTxCompletions::TPtr& ev,
     const NActors::TActorContext& ctx)
 {
-    Self.Execute(new TTxConfirmBatch(&Self, *this, std::move(ev)), ctx);
+    Self.Execute(new TTxConfirmBatch(&Self, *this, ev->Get()->Record.GetUpToSeqNo()), ctx);
 }
 
 void TTxCompletionService::DisconnectSubscriber(const NActors::TActorId& pipeServerId) {

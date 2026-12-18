@@ -2,7 +2,6 @@
 
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 
-#include <util/generic/map.h>
 #include <util/generic/vector.h>
 
 namespace NKikimr::NSchemeShard {
@@ -16,28 +15,28 @@ public:
 
     explicit TTxCompletionOutbox(ui64 maxEntries = DefaultMaxEntries);
 
-    const NKikimrScheme::TCompletedTx& RegisterTxCompletion(NKikimrScheme::TCompletedTx record);
-    NKikimrScheme::TEvTxCompletionsBatch GetNextBatch(
-        ui64 fromSeqNo,
-        ui64 maxBatchSize = DefaultMaxBatchSize) const;
+    NKikimrScheme::TCompletedTx RegisterTxCompletion(NKikimrScheme::TCompletedTx record);
+    NKikimrScheme::TEvTxCompletionsBatch BuildBatchHeader(ui64 fromSeqNo) const;
     NKikimrScheme::TEvTxCompletionsBatch BuildLiveBatch(
         const TVector<NKikimrScheme::TCompletedTx>& records) const;
-    void ConfirmBatch(ui64 upToSeqNo);
+    bool ConfirmBatch(ui64 upToSeqNo, ui64 maxDeleteCount = DefaultMaxBatchSize);
     void Clear();
 
 private:
     friend class TTxCompletionRepository;
 
     struct TPendingChanges {
-        TVector<ui64> UpsertedSeqNos;
-        TVector<ui64> DeletedSeqNos;
+        TVector<NKikimrScheme::TCompletedTx> Upserts;
+        ui64 DeleteFromSeqNo = 0;
+        ui64 DeleteToSeqNo = 0;
         bool MetadataDirty = false;
     };
+
+    void AdvanceTruncatedUpTo(ui64 newTruncated);
 
     ui64 MaxEntries = DefaultMaxEntries;
     ui64 LastSeqNo = 0;
     ui64 TruncatedUpToSeqNo = 0;
-    TMap<ui64, NKikimrScheme::TCompletedTx> SeqNoToRecord;
     TPendingChanges PendingChanges;
 };
 

@@ -1154,9 +1154,7 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
                 {"operationId", TOperationId(txId, partId)},
             );
             const TOperationId operationId(txId, partId);
-            if (AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxCompletionLog()
-                && !operation->AbortedUnsafeParts.contains(TSubTxId(partId)))
-            {
+            if (AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxCompletionLog()) {
                 if (const auto* txState = ss->FindTx(operationId); txState && !txState->Cancel) {
                     PendingTxCompletions.push_back(
                         ss->TxCompletions.RegisterTxCompletion(db, txId, *txState, ctx.Now()));

@@ -867,14 +867,6 @@ struct TSchemeShard::TTxOperationPlanStep: public NTabletFlatExecutor::TTransact
                             context.SS->SelfId(), context.SS->SelfId(), msg.Release());
 
                 operation->Parts.at(partIdx)->HandleReply(personalEv, context);
-
-                if (AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxCompletionLog()) {
-                    if (auto* txState = Self->FindTx(opId); txState && txState->PlanStep == InvalidStepId) {
-                        txState->PlanStep = step;
-                        NIceDb::TNiceDb db(txc.DB);
-                        Self->PersistTxPlanStep(db, opId, step);
-                    }
-                }
             }
 
             OnComplete.CoordinatorAck(coordinator, step, txId);

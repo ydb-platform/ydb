@@ -13,25 +13,57 @@ namespace NKikimr::NSchemeShard {
 bool TTxCompletionRepository::Load(NIceDb::TNiceDb& db, TTxCompletionOutbox& outbox) {
     outbox.Clear();
 
-    auto rowset = db.Table<Schema::TxCompletionLog>().Range().Select();
+    auto row = db.Table<Schema::TxCompletionLog>().Key(MetadataRowKey).Select();
+    if (!row.IsReady()) {
+        return false;
+    }
+    if (row.IsValid()) {
+        outbox.LastSeqNo = row.GetValueOrDefault<Schema::TxCompletionLog::LastSeqNo>(0);
+        outbox.TruncatedUpToSeqNo = std::min(
+            row.GetValueOrDefault<Schema::TxCompletionLog::TruncatedUpToSeqNo>(0),
+            outbox.LastSeqNo);
+    }
+    return true;
+}
+
+bool TTxCompletionRepository::ReadNextBatch(
+    NIceDb::TNiceDb& db,
+    const TTxCompletionOutbox& outbox,
+    ui64 fromSeqNo,
+    ui64 maxBatchSize,
+    NKikimrScheme::TEvTxCompletionsBatch& batch)
+{
+    batch = outbox.BuildBatchHeader(fromSeqNo);
+    if (batch.GetTruncated()) {
+        return true;
+    }
+
+    const ui64 effectiveFromSeqNo = std::max<ui64>(1, fromSeqNo);
+    if (effectiveFromSeqNo > outbox.LastSeqNo) {
+        return true;
+    }
+
+    const ui64 itemLimit = std::max<ui64>(1, maxBatchSize);
+    const ui64 maxOffset = std::min(outbox.LastSeqNo - effectiveFromSeqNo, itemLimit - 1);
+    const ui64 endSeqNo = effectiveFromSeqNo + maxOffset;
+
+    auto range = db.Table<Schema::TxCompletionLog>()
+        .GreaterOrEqual(effectiveFromSeqNo)
+        .LessOrEqual(endSeqNo);
+    if (!range.Precharge()) {
+        return false;
+    }
+
+    auto rowset = range.Select();
     if (!rowset.IsReady()) {
         return false;
     }
 
     while (!rowset.EndOfSet()) {
         const ui64 seqNo = rowset.GetValue<Schema::TxCompletionLog::SeqNo>();
-        if (seqNo == MetadataRowKey) {
-            const ui64 lastSeqNo = rowset.GetValueOrDefault<Schema::TxCompletionLog::LastSeqNo>(0);
-            const ui64 truncatedUpTo = rowset.GetValueOrDefault<Schema::TxCompletionLog::TruncatedUpToSeqNo>(0);
-            outbox.LastSeqNo = std::max(outbox.LastSeqNo, lastSeqNo);
-            outbox.TruncatedUpToSeqNo = std::max(outbox.TruncatedUpToSeqNo, truncatedUpTo);
-        } else {
-            NKikimrScheme::TCompletedTx record;
-            Y_ENSURE(record.ParseFromString(rowset.GetValue<Schema::TxCompletionLog::Record>()));
-            record.SetSeqNo(seqNo);
-            outbox.LastSeqNo = std::max(outbox.LastSeqNo, seqNo);
-            outbox.SeqNoToRecord.emplace(seqNo, std::move(record));
-        }
+        auto& item = *batch.AddItems();
+        Y_ENSURE(item.ParseFromString(rowset.GetValue<Schema::TxCompletionLog::Record>()));
+        item.SetSeqNo(seqNo);
 
         if (!rowset.Next()) {
             return false;
@@ -43,15 +75,17 @@ bool TTxCompletionRepository::Load(NIceDb::TNiceDb& db, TTxCompletionOutbox& out
 
 void TTxCompletionRepository::Sync(NIceDb::TNiceDb& db, TTxCompletionOutbox& outbox) {
     auto& changes = outbox.PendingChanges;
-    for (const ui64 seqNo : changes.UpsertedSeqNos) {
-        if (const auto found = outbox.SeqNoToRecord.find(seqNo); found != outbox.SeqNoToRecord.end()) {
-            db.Table<Schema::TxCompletionLog>().Key(seqNo).Update(
-                NIceDb::TUpdate<Schema::TxCompletionLog::Record>(found->second.SerializeAsString()));
+    for (const auto& record : changes.Upserts) {
+        if (record.GetSeqNo() > outbox.TruncatedUpToSeqNo) {
+            db.Table<Schema::TxCompletionLog>().Key(record.GetSeqNo()).Update(
+                NIceDb::TUpdate<Schema::TxCompletionLog::Record>(record.SerializeAsString()));
         }
     }
 
-    for (const ui64 seqNo : changes.DeletedSeqNos) {
-        db.Table<Schema::TxCompletionLog>().Key(seqNo).Delete();
+    if (changes.DeleteFromSeqNo > 0) {
+        for (ui64 seqNo = changes.DeleteFromSeqNo; seqNo <= changes.DeleteToSeqNo; ++seqNo) {
+            db.Table<Schema::TxCompletionLog>().Key(seqNo).Delete();
+        }
     }
 
     if (changes.MetadataDirty) {

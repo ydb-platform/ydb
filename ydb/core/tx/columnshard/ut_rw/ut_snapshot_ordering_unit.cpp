@@ -282,7 +282,7 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForNoTxWrite(TTestPlannedTxs{}), TSnapshot(11, 1));
     }
 
-    Y_UNIT_TEST(AfterLastPlanScanAndPack) {
+    Y_UNIT_TEST(NoTxWriteUsesNextFreeSnapshotAtObservedStep) {
         const TTestMediatorTime mediator(9);
         TSnapshotOrdering ordering(mediator);
         const TTestPlannedTxs plans;
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(TNoTxWriteSnapshot) {
         UNIT_ASSERT_VALUES_EQUAL(next, TSnapshot(10, 62));
     }
 
-    Y_UNIT_TEST(CompactionBetweenPacks) {
+    Y_UNIT_TEST(CompactionBetweenNoTxWrites) {
         const TTestMediatorTime mediator(10);
         TSnapshotOrdering ordering(mediator);
         const TTestPlannedTxs plans;
@@ -508,7 +508,7 @@ Y_UNIT_TEST_SUITE(TScanSnapshotLimit) {
         UNIT_ASSERT_VALUES_EQUAL(ordering.GetMaxAllowedScanSnapshot(plans), TSnapshot(12, 69));
     }
 
-    Y_UNIT_TEST(ScanWaitsForFirstNoTxPackAtNextStep) {
+    Y_UNIT_TEST(ScanWaitsForFirstNoTxWriteAtNextStep) {
         const TTestMediatorTime mediator(11);
         TSnapshotOrdering ordering(mediator);
         TTestPlannedTxs plans;
@@ -516,7 +516,7 @@ Y_UNIT_TEST_SUITE(TScanSnapshotLimit) {
         UNIT_ASSERT_VALUES_EQUAL(ordering.GetMaxAllowedScanSnapshot(plans), TSnapshot::MaxForPlanStep(10));
     }
 
-    Y_UNIT_TEST(FutureNoTxPackCannotMakeItsStepReadable) {
+    Y_UNIT_TEST(FutureNoTxWriteCannotMakeItsStepReadable) {
         TTestMediatorTime mediator(10);
         TSnapshotOrdering ordering(mediator);
         TTestPlannedTxs plans;
@@ -573,7 +573,7 @@ Y_UNIT_TEST_SUITE(TPlannedTxCompletion) {
         UNIT_ASSERT(!ordering.IsTxFinished({ 10, 51 }, plans));
     }
 
-    Y_UNIT_TEST(NoTxPackBeforePlannedTxLimitsScansOnly) {
+    Y_UNIT_TEST(QueuedNoTxWriteLimitsScansButNotPlannedTxCompletion) {
         const TTestMediatorTime mediator(10);
         TSnapshotOrdering ordering(mediator);
         TTestPlannedTxs plans;

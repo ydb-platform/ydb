@@ -231,14 +231,8 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
         Self->SnapshotOrdering.OnNoTxWriteCommitted(CommitSnapshot);
     }
 
-    std::set<TOperationWriteId> finished;
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
-        const auto& meta = result.GetWriteMeta();
-        const auto id = static_cast<TOperationWriteId>(meta.GetWriteId());
-        if (!finished.insert(id).second) {
-            continue;
-        }
-        auto op = Self->OperationsManager->GetOperationVerified(id);
+        const auto op = Self->GetOperationsManager().GetOperationVerified(TOperationWriteId(result.GetWriteMeta().GetWriteId()));
         YDB_LOG_VERIFY(op->GetBehaviour() == EOperationBehaviour::NoTxWrite);
         op->PrepareImmediate();
         AddWriteReply(result, *op, NEvents::TDataEvents::TEvWriteResult::BuildCompleted(Self->TabletID()));

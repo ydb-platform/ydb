@@ -243,8 +243,9 @@ bool TTxController::CompleteOnCancel(const ui64 txId, const TActorContext& ctx) 
 }
 
 void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_VERIFY(!NoTxQueue.contains(snapshot), {"snapshot", snapshot});
-    YDB_LOG_VERIFY(PlanQueue.insert(snapshot).second, {"snapshot", snapshot});
+    YDB_LOG_ENSURE(!NoTxQueue.contains(snapshot), {"snapshot", snapshot});
+    const auto [_, inserted] = PlanQueue.insert(snapshot);
+    YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
 }
 
 bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrite::EModificationType modificationType) const {
@@ -273,7 +274,7 @@ bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrit
 }
 
 void TTxController::ReserveNoTxSnapshot(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_VERIFY(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
+    YDB_LOG_ENSURE(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
     const auto [_, inserted] = NoTxQueue.emplace(snapshot, nullptr);
     YDB_LOG_ENSURE(inserted, {"snapshot", snapshot});
 }
@@ -285,8 +286,9 @@ void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared
 }
 
 void TTxController::StartPlannedTx(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_VERIFY(!PlanQueue.empty() && *PlanQueue.begin() == snapshot);
-    YDB_LOG_VERIFY(RunningPlannedTxs.insert(PlanQueue.extract(PlanQueue.begin())).inserted);
+    YDB_LOG_ENSURE(!PlanQueue.empty() && *PlanQueue.begin() == snapshot, {"snapshot", snapshot});
+    const auto result = RunningPlannedTxs.insert(PlanQueue.extract(PlanQueue.begin()));
+    YDB_LOG_ENSURE(result.inserted, {"snapshot", snapshot});
 }
 
 std::shared_ptr<TQueuedNoTxWrite> TTxController::TryStartNoTxWrite(const NOlap::TSnapshot& snapshot) {
@@ -315,11 +317,13 @@ void TTxController::ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTra
 
 void TTxController::CompletePlannedTx(const NOlap::TSnapshot& snapshot) {
     FinishTxOperator(snapshot.GetTxId());
-    YDB_LOG_VERIFY(RunningPlannedTxs.erase(snapshot), {"snapshot", snapshot});
+    const auto erased = RunningPlannedTxs.erase(snapshot);
+    YDB_LOG_ENSURE(erased, {"snapshot", snapshot});
 }
 
 void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
-    YDB_LOG_VERIFY(RunningNoTxWrites.erase(snapshot), {"snapshot", snapshot});
+    const auto erased = RunningNoTxWrites.erase(snapshot);
+    YDB_LOG_ENSURE(erased, {"snapshot", snapshot});
 }
 
 void TTxController::OnWakeup(TMonotonic now) {

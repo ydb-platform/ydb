@@ -93,9 +93,9 @@ void TBuildBatchesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
     if (Context.GetPassWriteGate()) {
         NArrow::TSimpleRow minKey(
             NArrow::TColumnOperator().VerifyIfAbsent().Extract(batch.GetContainer(), Context.GetActualSchema()->GetPKColumnNames()), 0);
-        const bool needsScan = GetInternalScanMode(WriteData.GetWriteMeta().GetModificationType(), batch, Context) != EReadMode::NoScan;
-        TActorContext::AsActorContext().Send(
-            Context.GetTabletActorId(), new TEvPassWriteGate(std::move(WriteData), std::move(batch), Context, std::move(minKey), needsScan));
+        const bool needsInternalScan = GetInternalScanMode(WriteData.GetWriteMeta().GetModificationType(), batch, Context) != EReadMode::NoScan;
+        TActorContext::AsActorContext().Send(Context.GetTabletActorId(),
+            new TEvPassWriteGate(std::move(WriteData), std::move(batch), Context, std::move(minKey), needsInternalScan));
         return;
     }
     StartWritingPreparedBatch(std::move(WriteData), batch, Context);

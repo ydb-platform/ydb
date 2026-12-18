@@ -46,8 +46,7 @@ public:
                                    NWilson::TTraceId traceId,
                                    const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr,
                                    const TString& database = {})
-        : TBase(NKikimrServices::PQ_PARTITION_CHOOSER)
-        , Parent(parentId)
+        : Parent(parentId)
         , SourceId(sourceId)
         , PreferedPartition(preferedPartition)
         , Chooser(chooser)

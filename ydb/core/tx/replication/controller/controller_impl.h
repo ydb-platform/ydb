@@ -264,6 +264,8 @@ private:
     bool CanCommitIndexBuilds(const TRowVersion& version) const;
     void UpdateLag(const TWorkerId& id, TDuration lag);
     void UpdateLagCounters();
+    void UpdateSchemaSyncCounters(ui64 rid); // recounts one replication
+    void UpdateSchemaSyncCounters();
     void InvalidateLag(const TWorkerId& id);
     void ScheduleLagExpiry(const TActorContext& ctx);
     void Handle(TEvPrivate::TEvExpireWorkerLag::TPtr& ev, const TActorContext& ctx);
@@ -445,6 +447,7 @@ private:
         }
 
         replication->SetLagChangedCallback([this] { UpdateLagCounters(); });
+        replication->SetProgressCallback([this, id] { UpdateSchemaSyncCounters(id); });
         UpdateLagCounters();
         return replication;
     }
@@ -494,6 +497,14 @@ private:
     THashSet<ui64> ReplicationsWithSourceOffsetMismatch;
     TWorkerLagExpiryQueue LagExpiryQueue;
     bool LagExpiryScheduled = false;
+
+    struct TSchemaSyncCounts {
+        ui64 FailedTargets = 0;
+        ui64 NotReplicatedObjects = 0;
+        ui64 BlockedObjects = 0;
+        ui64 PendingObjects = 0;
+    };
+    THashMap<ui64, TSchemaSyncCounts> SchemaSyncCounts;
     THashSet<TWorkerId> StoppingWorkers;
     THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
 <<<<<<< HEAD

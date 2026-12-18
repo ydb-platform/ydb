@@ -156,8 +156,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
     }
 
     Y_UNIT_TEST(DoneStopsRoundsAndErasesCatalog) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
-        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && HasObject(env.Describe(), 1); }, "initial round");
+        // No round timer refreshes the gauges after the initial walk.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, "CREATE TOPIC `/Root/src/topic`;"},
+            "/Root/src", {}, {}, "root@builtin", 0, 600);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t"); }, "initial round");
+        env.WaitFor([&] { return env.Counters()["SchemaSyncNotReplicatedObjects"] == 1; }, "skipped topic counted");
 
         SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
         env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
@@ -167,6 +170,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 0, desc.ShortDebugString());
         UNIT_ASSERT(!desc.GetSchemaSync().HasLastRoundTime());
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncNotReplicatedObjects"], 0);
         const auto late = env.Destination.GetDescription("/Root/dst/late");
         UNIT_ASSERT_VALUES_UNEQUAL(late.GetSchemeStatus(), (int)NKikimrScheme::StatusSuccess);
 
@@ -264,6 +268,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
         env.RestartWorker(TWorkerId(env.GetReplicationId(), 1, 0));
         WaitTargetError(env);
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncFailedTargets"], 1);
         env.RebootController();
         WaitTargetError(env);
     }

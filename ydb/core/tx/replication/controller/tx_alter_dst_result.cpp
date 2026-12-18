@@ -148,6 +148,8 @@ public:
 
         if (Replication) {
             Replication->Progress(ctx);
+        } else {
+            Self->UpdateSchemaSyncCounters(Ev->Get()->ReplicationId);
         }
     }
 

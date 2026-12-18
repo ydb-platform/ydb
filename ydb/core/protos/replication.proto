@@ -223,6 +223,7 @@ message TReplicationState {
     message TStandBy {
         optional uint32 LagMilliSeconds = 1;
         optional float InitialScanProgress = 2; // pencentage
+        repeated Ydb.Issue.IssueMessage Issues = 3; // warnings: running, but degraded
     }
 
     message TPaused {

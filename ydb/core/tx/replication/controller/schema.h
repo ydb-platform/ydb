@@ -281,10 +281,29 @@ struct TControllerSchema: NIceDb::Schema {
         struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
         struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct NotReplicatedCount: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         using TKey = TableKey<ReplicationId>;
+<<<<<<< HEAD
         using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId,
+            NotReplicatedCount>;
+    };
+
+    struct ChecksumResults: Table<14> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct SourceStep: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct SourceTxId: Column<4, NScheme::NTypeIds::Uint64> {};
+        // The attempt and the retained result expire independently.
+        struct Result: Column<5, NScheme::NTypeIds::String> {};
+        struct ReplicaChecksumTable: Column<6, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<ReplicationId, TargetId, SourceStep, SourceTxId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, SourceStep, SourceTxId, Result, ReplicaChecksumTable>;
+>>>>>>> bee8a9dda46 (feat: schema sync degradation counters and describe warning (#63169))
     };
 
     using TTables = SchemaTables<

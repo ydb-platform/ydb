@@ -76,6 +76,7 @@ const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
 const TString FlexibleStatsLabel = "FlexibleStats";
+const TString IsDqFallbackLabel = "IsDqFallback";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
@@ -1814,6 +1815,10 @@ TFuture<IGraphTransformer::TStatus> TProgram::AsyncTransformWithFallback(bool ap
             ExprCtx_->IssueManager.AddIssues({info});
 
             ++FallbackCounter_;
+            TypeCtx_->IsDqFallback = true;
+            if (QContext_.CanWrite()) {
+                QContext_.GetWriter()->Put({FacadeComponent, IsDqFallbackLabel}, "1").GetValueSync();
+            }
             // don't execute recapture again
             ExprCtx_->Step.Done(TExprStep::Recapture);
             AbortHidden_();
@@ -1821,6 +1826,13 @@ TFuture<IGraphTransformer::TStatus> TProgram::AsyncTransformWithFallback(bool ap
         }
         if (status == IGraphTransformer::TStatus::Error && (TypeCtx_->DqFallbackPolicy == EFallbackPolicy::Never || TypeCtx_->ForceDq)) {
             YQL_LOG(INFO) << "Fallback skipped due to per query policy";
+        }
+        if (status == IGraphTransformer::TStatus::Ok && TypeCtx_->HasLineageReplayMismatch) {
+            if (!TypeCtx_->IsDqFallback) {
+                ExprCtx_->IssueManager.RaiseIssue(TIssue("Lineage in replay is different"));
+                return NThreading::MakeFuture<IGraphTransformer::TStatus>(IGraphTransformer::TStatus::Error);
+            }
+            YQL_LOG(INFO) << "Skip deferred lineage replay mismatch after DQ fallback";
         }
         return res;
     });
@@ -2280,6 +2292,10 @@ TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& us
     typeAnnotationContext->ArrowResolver = ArrowResolver_;
     typeAnnotationContext->FileStorage = FileStorage_;
     typeAnnotationContext->QContext = QContext_;
+    if (QContext_.CanRead()) {
+        const auto fallback = QContext_.GetReader()->Get({FacadeComponent, IsDqFallbackLabel}).GetValueSync();
+        typeAnnotationContext->IsDqFallback = fallback && fallback->Value == "1";
+    }
     typeAnnotationContext->HiddenMode = HiddenMode_;
     typeAnnotationContext->SqlFlags = SqlFlags_;
     typeAnnotationContext->FuzzUntypedLambda = FuzzUntypedLambda_;

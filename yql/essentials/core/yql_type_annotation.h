@@ -529,6 +529,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool WindowNewPipeline = true;
     bool ForceDq = false;
     bool DqCaptured = false; // TODO: Add before/after recapture transformers
+    // The current run or the recorded capture encountered DQ fallback.
+    bool IsDqFallback = false;
     bool EnableEvaluateExprCache = false;
     EFallbackPolicy DqFallbackPolicy = EFallbackPolicy::Default;
     bool StrictTableProps = true;
@@ -571,6 +573,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Report comparison failures after stages that can trigger DQ fallback.
+    bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;
     bool FuzzUniversal = false;
     TRuntimeSettings::TConstPtr RuntimeSettings;

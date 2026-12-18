@@ -10,6 +10,12 @@
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
 
+<<<<<<< HEAD
+=======
+#include <contrib/libs/apache/arrow/cpp/src/arrow/type_traits.h>
+#include <ydb/library/conclusion/verify/verify.h>
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 TDictStats TDictStats::SelectSeparatedColumns(const TSettings& settings, const ui32 recordsCount) const {
@@ -57,28 +63,49 @@ TDictStats TDictStats::Merge(const std::vector<TDictStats>& stats, const TSettin
 }
 
 ui32 TDictStats::GetColumnRecordsCount(const ui32 index) const {
+<<<<<<< HEAD
     AFL_VERIFY(index < DataRecordsCount->length());
+=======
+    YDB_LOG_VERIFY_OR_THROW(index < DataRecordsCount->length());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return DataRecordsCount->Value(index);
 }
 
 ui32 TDictStats::GetColumnSize(const ui32 index) const {
+<<<<<<< HEAD
     AFL_VERIFY(index < DataSize->length());
+=======
+    YDB_LOG_VERIFY_OR_THROW(index < DataSize->length());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return DataSize->Value(index);
 }
 
 std::string_view TDictStats::GetColumnName(const ui32 index) const {
+<<<<<<< HEAD
     AFL_VERIFY(index < DataNames->length());
+=======
+    YDB_LOG_VERIFY_OR_THROW(index < DataNames->length());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto view = DataNames->GetView(index);
     return std::string_view(view.data(), view.size());
 }
 
 TDictStats::TDictStats(const std::shared_ptr<arrow::RecordBatch>& original)
     : Original(original) {
+<<<<<<< HEAD
     AFL_VERIFY(Original->num_columns() == 4 || Original->num_columns() == 5)("count", Original->num_columns());
     AFL_VERIFY(Original->column(0)->type()->id() == arrow::binary()->id());
     AFL_VERIFY(Original->column(1)->type()->id() == arrow::uint32()->id());
     AFL_VERIFY(Original->column(2)->type()->id() == arrow::uint32()->id());
     AFL_VERIFY(Original->column(3)->type()->id() == arrow::uint8()->id());
+=======
+    YDB_LOG_VERIFY_OR_THROW(Original->num_columns() == 4 || Original->num_columns() == 5,
+        {"count", Original->num_columns()});
+    YDB_LOG_VERIFY_OR_THROW(Original->column(0)->type()->id() == arrow::binary()->id());
+    YDB_LOG_VERIFY_OR_THROW(Original->column(1)->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(Original->column(2)->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(Original->column(3)->type()->id() == arrow::uint8()->id());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (Original->num_columns() == 4) {
         // Legacy stats (pre native scalar columns): synthesize an all-BinaryJson value_type column.
         auto valueTypeArray = NArrow::TThreadSimpleArraysCache::Get(
@@ -86,12 +113,25 @@ TDictStats::TDictStats(const std::shared_ptr<arrow::RecordBatch>& original)
         Original = arrow::RecordBatch::Make(GetStatsSchema(), Original->num_rows(),
             { Original->column(0), Original->column(1), Original->column(2), Original->column(3), valueTypeArray });
     }
+<<<<<<< HEAD
     AFL_VERIFY(Original->column(4)->type()->id() == arrow::uint8()->id());
+=======
+    YDB_LOG_VERIFY_OR_THROW(Original->column(4)->type()->id() == arrow::uint8()->id());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     DataNames = std::static_pointer_cast<arrow::BinaryArray>(Original->column(0));
     DataRecordsCount = std::static_pointer_cast<arrow::UInt32Array>(Original->column(1));
     DataSize = std::static_pointer_cast<arrow::UInt32Array>(Original->column(2));
     AccessorType = std::static_pointer_cast<arrow::UInt8Array>(Original->column(3));
     ValueType = std::static_pointer_cast<arrow::UInt8Array>(Original->column(4));
+<<<<<<< HEAD
+=======
+    ColumnIndexes.reserve(DataNames->length());
+    for (ui32 i = 0; i < DataNames->length(); ++i) {
+        const auto insertResult = ColumnIndexes.emplace(GetColumnName(i), i);
+        YDB_LOG_VERIFY_OR_THROW(insertResult.second,
+            {"name", GetColumnName(i)});
+    }
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 }
 
 TConstructorContainer TDictStats::GetAccessorConstructor(const ui32 columnIndex) const {
@@ -108,7 +148,12 @@ TConstructorContainer TDictStats::GetAccessorConstructor(const ui32 columnIndex)
         case IChunkedArray::EType::SubColumnsArray:
         case IChunkedArray::EType::SubColumnsPartialArray:
         case IChunkedArray::EType::ChunkedArray:
+<<<<<<< HEAD
             AFL_VERIFY(false)("type", GetAccessorType(columnIndex));
+=======
+            YDB_LOG_VERIFY_OR_THROW(false,
+                {"type", type});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             return TConstructorContainer();
     }
 }
@@ -125,13 +170,22 @@ TDictStats TDictStats::DeserializeFromBlob(const TString& blob) {
         return TDictStats(*result);
     }
     auto legacy = serializer.Deserialize(blob, GetStatsSchemaLegacy());
+<<<<<<< HEAD
     AFL_VERIFY(legacy.ok())("error", legacy.status().ToString());
+=======
+    YDB_LOG_VERIFY_OR_THROW(legacy.ok(),
+        {"error", legacy.status()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return TDictStats(*legacy);
 }
 
 TString TDictStats::SerializeAsString(const std::shared_ptr<NSerialization::ISerializer>& serializer) const {
     if (serializer) {
+<<<<<<< HEAD
         AFL_VERIFY(serializer);
+=======
+        YDB_LOG_VERIFY_OR_THROW(serializer);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return serializer->SerializePayload(Original);
     } else {
         return NArrow::SerializeBatchNoCompression(Original);
@@ -139,23 +193,40 @@ TString TDictStats::SerializeAsString(const std::shared_ptr<NSerialization::ISer
 }
 
 IChunkedArray::EType TDictStats::GetAccessorType(const ui32 columnIndex) const {
+<<<<<<< HEAD
     AFL_VERIFY(columnIndex < AccessorType->length());
+=======
+    YDB_LOG_VERIFY_OR_THROW(columnIndex < AccessorType->length());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return (IChunkedArray::EType)AccessorType->Value(columnIndex);
 }
 
 EValueType TDictStats::GetValueType(const ui32 columnIndex) const {
+<<<<<<< HEAD
     AFL_VERIFY(columnIndex < ValueType->length());
+=======
+    YDB_LOG_VERIFY_OR_THROW(columnIndex < ValueType->length());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return (EValueType)ValueType->Value(columnIndex);
 }
 
 TDictStats::TBuilder::TBuilder() {
     Builders = NArrow::MakeBuilders(GetStatsSchema());
+<<<<<<< HEAD
     AFL_VERIFY(Builders.size() == 5);
     AFL_VERIFY(Builders[0]->type()->id() == arrow::binary()->id());
     AFL_VERIFY(Builders[1]->type()->id() == arrow::uint32()->id());
     AFL_VERIFY(Builders[2]->type()->id() == arrow::uint32()->id());
     AFL_VERIFY(Builders[3]->type()->id() == arrow::uint8()->id());
     AFL_VERIFY(Builders[4]->type()->id() == arrow::uint8()->id());
+=======
+    YDB_LOG_VERIFY_OR_THROW(Builders.size() == 5);
+    YDB_LOG_VERIFY_OR_THROW(Builders[0]->type()->id() == arrow::binary()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders[1]->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders[2]->type()->id() == arrow::uint32()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders[3]->type()->id() == arrow::uint8()->id());
+    YDB_LOG_VERIFY_OR_THROW(Builders[4]->type()->id() == arrow::uint8()->id());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     Names = static_cast<arrow::BinaryBuilder*>(Builders[0].get());
     Records = static_cast<arrow::UInt32Builder*>(Builders[1].get());
     DataSize = static_cast<arrow::UInt32Builder*>(Builders[2].get());
@@ -165,6 +236,7 @@ TDictStats::TBuilder::TBuilder() {
 
 void TDictStats::TBuilder::Add(const TString& name, const ui32 recordsCount, const ui32 dataSize, const IChunkedArray::EType accessorType,
     const EValueType valueType) {
+<<<<<<< HEAD
     AFL_VERIFY(Builders.size());
     if (!LastKeyName) {
         LastKeyName = name;
@@ -179,6 +251,25 @@ void TDictStats::TBuilder::Add(const TString& name, const ui32 recordsCount, con
     TStatusValidator::Validate(DataSize->Append(dataSize));
     TStatusValidator::Validate(AccessorType->Append((ui8)accessorType));
     TStatusValidator::Validate(ValueType->Append((ui8)valueType));
+=======
+    YDB_LOG_VERIFY_OR_THROW(Builders.size());
+    if (!LastKeyName) {
+        LastKeyName = name;
+    } else {
+        YDB_LOG_VERIFY_OR_THROW(*LastKeyName < name,
+            {"last", LastKeyName},
+            {"name", name});
+    }
+    YDB_LOG_VERIFY_OR_THROW(recordsCount);
+    YDB_LOG_VERIFY_OR_THROW(accessorType == IChunkedArray::EType::Array || accessorType == IChunkedArray::EType::SparsedArray ||
+               accessorType == IChunkedArray::EType::Dictionary,
+        {"type", accessorType});
+    TStatusValidator::ValidateOrThrow(Names->Append(name.data(), name.size()));
+    TStatusValidator::ValidateOrThrow(Records->Append(recordsCount));
+    TStatusValidator::ValidateOrThrow(DataSize->Append(dataSize));
+    TStatusValidator::ValidateOrThrow(AccessorType->Append((ui8)accessorType));
+    TStatusValidator::ValidateOrThrow(ValueType->Append((ui8)valueType));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     ++RecordsCount;
 }
 
@@ -188,7 +279,11 @@ void TDictStats::TBuilder::Add(
 }
 
 TDictStats TDictStats::TBuilder::Finish() {
+<<<<<<< HEAD
     AFL_VERIFY(Builders.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(Builders.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto arrays = NArrow::Finish(std::move(Builders));
     return TDictStats(arrow::RecordBatch::Make(GetStatsSchema(), RecordsCount, std::move(arrays)));
 }

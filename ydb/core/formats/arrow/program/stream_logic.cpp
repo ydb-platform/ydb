@@ -5,6 +5,7 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sparsed/accessor.h>
 
+#include <ydb/library/conclusion/verify/verify.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
 
@@ -18,11 +19,19 @@
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
+
 namespace NKikimr::NArrow::NSSA {
 
 TConclusion<TExecutionResult> TStreamLogicProcessor::DoExecute(
     const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
     AFL_VERIFY(context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce()));
+=======
+    YDB_LOG_VERIFY_OR_FAIL(context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce()),
+        {"event", "short_circuit_result_not_found"},
+        {"column_id", GetOutputColumnIdOnce()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
     return TExecutionResult::Done();
 }
 
@@ -70,8 +79,24 @@ TConclusion<bool> TStreamLogicProcessor::CombineInput(const ui32 inputId, const 
 
 TConclusion<bool> TStreamLogicProcessor::OnInputReady(
     const ui32 inputId, const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
     AFL_VERIFY(!context.GetResources().HasMarker(FinishMarker));
     const auto& accResult = context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce());
+=======
+    YDB_LOG_VERIFY_OR_FAIL(!context.GetResources().HasMarker(FinishMarker),
+        {"event", "short_circuit_input_after_finish"},
+        {"column_id", GetOutputColumnIdOnce()},
+        {"input_id", inputId});
+    const auto& accumulatedResult = context.GetResources().GetAccessorOptional(GetOutputColumnIdOnce());
+    std::optional<bool> monoResult;
+    if (accumulatedResult) {
+        auto isMonoResult = GetMonoInput(accumulatedResult);
+        if (isMonoResult.IsFail()) {
+            return isMonoResult;
+        }
+        monoResult = isMonoResult.DetachResult();
+    }
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
 
     if (auto accInput = context.GetResources().GetAccessorOptional(inputId)) {
         TConclusion<std::optional<bool>> isMonoInput = GetMonoInput(accInput);
@@ -81,21 +106,55 @@ TConclusion<bool> TStreamLogicProcessor::OnInputReady(
         if (isMonoInput.GetResult()) {
             return AddMonoValue(*isMonoInput.GetResult(), accResult, context);
         }
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
         if (!accResult) {
             AFL_VERIFY(accInput->GetDataType()->id() == arrow::uint8()->id())("type", accInput->GetDataType()->ToString());
             context.MutableResources().AddVerified(GetOutputColumnIdOnce(), accInput, false);
+=======
+        if (!accumulatedResult) {
+            YDB_LOG_VERIFY_OR_FAIL(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
+                {"event", "short_circuit_input_type_unexpected"},
+                {"input_id", inputId},
+                {"type", accessorInput->GetDataType()->ToString()});
+            context.MutableResources().AddVerified(GetOutputColumnIdOnce(), accessorInput, false);
+        } else if (monoResult) {
+            YDB_LOG_VERIFY_OR_FAIL(accessorInput->GetDataType()->id() == arrow::uint8()->id(),
+                {"event", "short_circuit_input_type_unexpected"},
+                {"input_id", inputId},
+                {"type", accessorInput->GetDataType()->ToString()});
+            context.MutableResources().Upsert(GetOutputColumnIdOnce(), accessorInput, false);
+            return IsFinishAccessor(accessorInput);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
         } else {
             return CombineInput(inputId, context);
         }
         return false;
     } else {
-        const auto& scalarInput = context.GetResources().GetConstantScalarVerified(inputId);
+        const auto& scalarInput = context.GetResources().GetConstantScalarOptional(inputId);
+        YDB_LOG_VERIFY_OR_FAIL(!!scalarInput,
+            {"event", "short_circuit_input_not_found"},
+            {"input_id", inputId});
         if (!scalarInput->is_valid) {
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
             AFL_VERIFY(scalarInput->type->id() == arrow::uint8()->id())("type", scalarInput->type->ToString());
             if (!accResult) {
                 context.MutableResources().AddVerified(GetOutputColumnIdOnce(),
                     std::make_shared<NAccessor::TTrivialArray>(TStatusValidator::GetValid(arrow::MakeArrayFromScalar(
                         *scalarInput, context.GetResources().GetRecordsCountRobustVerified()))), false);
+=======
+            YDB_LOG_VERIFY_OR_FAIL(scalarInput->type->id() == arrow::uint8()->id(),
+                {"event", "short_circuit_input_type_unexpected"},
+                {"input_id", inputId},
+                {"type", scalarInput->type->ToString()});
+            if (!accumulatedResult) {
+                auto nullArray = arrow::MakeArrayFromScalar(*scalarInput, context.GetResources().GetRecordsCountRobustVerified());
+                YDB_LOG_VERIFY_OR_FAIL(nullArray.ok(),
+                    {"event", "short_circuit_null_array_build_failed"},
+                    {"input_id", inputId},
+                    {"status", nullArray.status().ToString()});
+                context.MutableResources().AddVerified(
+                    GetOutputColumnIdOnce(), std::make_shared<NAccessor::TTrivialArray>(*nullArray), false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
                 return false;
             }
             return CombineInput(inputId, context);
@@ -152,14 +211,18 @@ public:
         }
         auto s = b.Serialize();
         Kernels = NYql::LoadKernels(s, *Registry, Factory);
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
         AFL_VERIFY(Kernels.size() == operations.size() * kernelsPerOperation);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Kernels.size() == operations.size() * kernelsPerOperation);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
 
         for (size_t operationIndex = 0; operationIndex < operations.size(); ++operationIndex) {
             const auto& firstKernel = Kernels[operationIndex * kernelsPerOperation];
             arrow::compute::Arity arity(firstKernel->signature->in_types().size(), firstKernel->signature->is_varargs());
             auto func = std::make_shared<arrow::compute::ScalarFunction>("local_function", arity, nullptr);
             for (size_t shapeIndex = 0; shapeIndex < kernelsPerOperation; ++shapeIndex) {
-                TStatusValidator::Validate(func->AddKernel(*Kernels[operationIndex * kernelsPerOperation + shapeIndex]));
+                TStatusValidator::ValidateOrThrow(func->AddKernel(*Kernels[operationIndex * kernelsPerOperation + shapeIndex]));
             }
             Functions.push_back(func);
         }
@@ -175,7 +238,11 @@ TStreamLogicProcessor::TStreamLogicProcessor(
     } else if (Operation == NKernels::EOperation::Or) {
         Function = std::make_shared<TKernelFunction>(Singleton<TSpecFunctionsOperator>()->GetORKernel());
     } else {
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
     }
 }
 
@@ -187,7 +254,11 @@ NJson::TJsonValue TStreamLogicProcessor::DoDebugJson() const {
 
 bool TStreamLogicProcessor::IsFinishDatum(const arrow::Datum& datum) const {
     const auto arrChecker = [&](const arrow::Array& arr) {
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
         AFL_VERIFY(arr.type()->id() == arrow::uint8()->id());
+=======
+        YDB_LOG_VERIFY_OR_THROW(arr.type()->id() == arrow::uint8()->id());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
         const arrow::UInt8Array& ui8Arr = static_cast<const arrow::UInt8Array&>(arr);
         const ui8* values = ui8Arr.raw_values();
         if (Operation == NKernels::EOperation::And) {
@@ -203,7 +274,12 @@ bool TStreamLogicProcessor::IsFinishDatum(const arrow::Datum& datum) const {
                 }
             }
         } else {
+<<<<<<< HEAD:ydb/core/formats/arrow/program/stream_logic.cpp
             AFL_VERIFY(false)("op", Operation);
+=======
+            YDB_LOG_VERIFY_OR_THROW(false,
+                {"op", Operation});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493)):ydb/core/formats/arrow/program/short_circuit_logic.cpp
         }
         return true;
     };

@@ -7,6 +7,7 @@
 
 #include <yql/essentials/core/arrow_kernels/request/request.h>
 #include <yql/essentials/types/binary_json/read.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -48,6 +49,7 @@ std::shared_ptr<IChunkedArray> TGetJsonPath::ExtractArray(const std::shared_ptr<
 
     if (jsonAcc->GetType() == IChunkedArray::EType::SubColumnsArray) {
         auto accJsonArray = std::static_pointer_cast<NAccessor::TSubColumnsArray>(jsonAcc);
+<<<<<<< HEAD
         auto accessorResult = accJsonArray->GetPathAccessor(svPath, jsonAcc->GetRecordsCount());
         AFL_VERIFY(accessorResult.IsSuccess());
         accessor = accessorResult.DetachResult();
@@ -56,6 +58,16 @@ std::shared_ptr<IChunkedArray> TGetJsonPath::ExtractArray(const std::shared_ptr<
         auto accJsonArray = std::static_pointer_cast<NAccessor::TSubColumnsPartialArray>(jsonAcc);
         auto accessorResult = accJsonArray->GetPathAccessor(svPath, jsonAcc->GetRecordsCount());
         AFL_VERIFY(accessorResult.IsSuccess());
+=======
+        auto accessorResult = accJsonArray->GetPathAccessor(path, jsonAcc->GetRecordsCount());
+        YDB_LOG_VERIFY_OR_THROW(accessorResult.IsSuccess());
+        accessor = accessorResult.DetachResult();
+    } else {
+        YDB_LOG_VERIFY_OR_THROW(jsonAcc->GetType() == IChunkedArray::EType::SubColumnsPartialArray);
+        auto accJsonArray = std::static_pointer_cast<NAccessor::TSubColumnsPartialArray>(jsonAcc);
+        auto accessorResult = accJsonArray->GetPathAccessor(path, jsonAcc->GetRecordsCount());
+        YDB_LOG_VERIFY_OR_THROW(accessorResult.IsSuccess());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         accessor = accessorResult.DetachResult();
     }
 

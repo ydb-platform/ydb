@@ -25,8 +25,15 @@
 #include <util/system/yassert.h>
 
 #include <memory>
+#include <ydb/library/conclusion/verify/verify.h>
 
+<<<<<<< HEAD
 #define Y_VERIFY_OK(status) Y_ABORT_UNLESS(status.ok(), "%s", status.ToString().c_str())
+=======
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
+
+#define Y_VERIFY_OK(status) YDB_ABORT_UNLESS_OR_THROW(status.ok(), "%s", status.ToString().c_str())
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 
 namespace NKikimr::NArrow {
 
@@ -250,10 +257,10 @@ std::shared_ptr<arrow::Table> ReallocateBatch(const std::shared_ptr<arrow::Table
     auto batches = NArrow::SliceToRecordBatches(original);
 
     for (auto&& i : batches) {
-        i = NArrow::TStatusValidator::GetValid(
+        i = NArrow::TStatusValidator::GetValidOrThrow(
             NArrow::NSerialization::TNativeSerializer(pool).Deserialize(NArrow::NSerialization::TNativeSerializer(pool).SerializeFull(i)));
     }
-    return NArrow::TStatusValidator::GetValid(arrow::Table::FromRecordBatches(batches));
+    return NArrow::TStatusValidator::GetValidOrThrow(arrow::Table::FromRecordBatches(batches));
 }
 
 std::shared_ptr<arrow::ChunkedArray> ReallocateArray(const std::shared_ptr<arrow::ChunkedArray>& original, arrow::MemoryPool* pool) {
@@ -263,7 +270,11 @@ std::shared_ptr<arrow::ChunkedArray> ReallocateArray(const std::shared_ptr<arrow
     auto f = std::make_shared<arrow::Field>("1", original->type());
     auto table = arrow::Table::Make(std::make_shared<arrow::Schema>(arrow::FieldVector({ f })), { original }, original->length());
     table = ReallocateBatch(table, pool);
+<<<<<<< HEAD
     AFL_VERIFY(table->num_columns() == 1);
+=======
+    YDB_LOG_VERIFY_OR_THROW(table->num_columns() == 1);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return table->column(0);
 }
 
@@ -276,7 +287,11 @@ std::shared_ptr<arrow::Array> ReallocateArray(
         return arr;
     }
     auto cArray = NArrow::ReallocateArray(std::make_shared<arrow::ChunkedArray>(arr), pool);
+<<<<<<< HEAD
     AFL_VERIFY(cArray->num_chunks() == 1);
+=======
+    YDB_LOG_VERIFY_OR_THROW(cArray->num_chunks() == 1);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return cArray->chunk(0);
 }
 

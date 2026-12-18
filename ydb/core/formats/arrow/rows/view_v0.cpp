@@ -4,6 +4,12 @@
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 
+<<<<<<< HEAD
+=======
+#include <util/system/unaligned_mem.h>
+#include <ydb/library/conclusion/verify/verify.h>
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 namespace NKikimr::NArrow {
 
 template <class TCustomActor>
@@ -31,7 +37,11 @@ public:
             using CType = typename arrow::TypeTraits<typename TWrap::T>::CType;
             return CustomActor.template OnValue<TWrap>(fieldIndex, *(CType*)(data));
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return false;
     }
 
@@ -79,21 +89,21 @@ private:
 
 public:
     bool OnNull(const ui32 fieldIndex) {
-        TStatusValidator::Validate(Builders[fieldIndex]->AppendNull());
+        TStatusValidator::ValidateOrThrow(Builders[fieldIndex]->AppendNull());
         return false;
     }
 
     template <class TWrap>
     bool OnBinary(const ui32 fieldIndex, const char* data, const ui32 size) {
         using TBuilder = typename arrow::TypeTraits<typename TWrap::T>::BuilderType;
-        TStatusValidator::Validate((static_cast<TBuilder*>(Builders[fieldIndex].get()))->Append(arrow::util::string_view(data, size)));
+        TStatusValidator::ValidateOrThrow((static_cast<TBuilder*>(Builders[fieldIndex].get()))->Append(arrow::util::string_view(data, size)));
         return false;
     }
 
     template <class TWrap, class CType = typename arrow::TypeTraits<typename TWrap::T>::CType>
     bool OnValue(const ui32 fieldIndex, const CType value) {
         using TBuilder = typename arrow::TypeTraits<typename TWrap::T>::BuilderType;
-        TStatusValidator::Validate((static_cast<TBuilder*>(Builders[fieldIndex].get()))->Append(value));
+        TStatusValidator::ValidateOrThrow((static_cast<TBuilder*>(Builders[fieldIndex].get()))->Append(value));
         return false;
     }
 
@@ -104,7 +114,11 @@ public:
 
 TConclusionStatus TSimpleRowViewV0::AddToBuilders(
     const std::vector<std::unique_ptr<arrow::ArrayBuilder>>& builders, const std::shared_ptr<arrow::Schema>& schema) const {
+<<<<<<< HEAD
     AFL_VERIFY((ui32)schema->num_fields() == builders.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW((ui32)schema->num_fields() == builders.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     TBuildersActor custom(builders);
     TGeneralActor<TBuildersActor> resultActor(std::move(custom));
     return Scan(schema, resultActor);
@@ -146,12 +160,20 @@ public:
             Result = std::partial_ordering::greater;
             return false;
         }
+<<<<<<< HEAD
         AFL_VERIFY(ItemView->size() == sizeof(CType));
         const CType itemValue = *(CType*)(ItemView->data());
         if (value < itemValue) {
             Result = std::partial_ordering::less;
         } else if (itemValue < value) {
             Result = std::partial_ordering::greater;
+=======
+        YDB_LOG_VERIFY_OR_THROW(ItemView->size() == sizeof(CType));
+        Result = TComparator::CompareValueNotNull(value, ReadUnaligned<CType>(ItemView->data()));
+        // Packed rows historically treat unordered floating-point values as equivalent.
+        if (Result == std::partial_ordering::unordered) {
+            Result = std::partial_ordering::equivalent;
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
         return false;
     }
@@ -162,8 +184,13 @@ public:
 };
 
 TConclusion<std::partial_ordering> TSimpleRowViewV0::Compare(
+<<<<<<< HEAD
     const TSimpleRowViewV0& item, const std::shared_ptr<arrow::Schema>& schema, const std::optional<ui32> columnsCount) const {
     AFL_VERIFY(!columnsCount || *columnsCount <= (ui32)schema->num_fields());
+=======
+    const TSimpleRowViewV0& item, const arrow::Schema& schema, const std::optional<ui32> columnsCount) const {
+    YDB_LOG_VERIFY_OR_THROW(!columnsCount || *columnsCount <= (ui32)schema.num_fields());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     TIterator itSelf(Values, schema);
     TIterator itItem(item.Values, schema);
     {
@@ -181,7 +208,11 @@ TConclusion<std::partial_ordering> TSimpleRowViewV0::Compare(
 
     ui32 idx = columnsCount.value_or((ui32)schema->num_fields());
     while (!itSelf.IsFinished()) {
+<<<<<<< HEAD
         AFL_VERIFY(!itItem.IsFinished());
+=======
+        YDB_LOG_VERIFY_OR_THROW(!itItem.IsFinished());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 
         TCompareActor customActor(itItem.GetCurrentValue());
         TGeneralActor<TCompareActor> actor(std::move(customActor));
@@ -227,7 +258,11 @@ TString TSimpleRowViewV0::BuildString(const std::shared_ptr<arrow::RecordBatch>&
             if constexpr (std::is_base_of<arrow::FixedSizeBinaryType, typename TWrap::T>()) {
                 const arrow::util::string_view sv = arrImpl.GetView(recordIndex);
                 const ui32 size = static_cast<const arrow::FixedSizeBinaryType*>(batch->schema()->field(i)->type().get())->byte_width();
+<<<<<<< HEAD
                 AFL_VERIFY(size == sv.size());
+=======
+                YDB_LOG_VERIFY_OR_THROW(size == sv.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 result.append(sv.data(), sv.size());
                 return true;
             }
@@ -244,7 +279,12 @@ TString TSimpleRowViewV0::BuildString(const std::shared_ptr<arrow::RecordBatch>&
                 result.append((const char*)&value, sizeof(CType));
                 return true;
             }
+<<<<<<< HEAD
             AFL_VERIFY(false)("type", batch->column(i)->type()->ToString());
+=======
+            YDB_LOG_VERIFY_OR_THROW(false,
+                {"type", batch->column(i)->type()->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             return false;
         });
     }
@@ -264,7 +304,11 @@ public:
         if (fieldIndex != ColumnIndex) {
             return false;
         }
+<<<<<<< HEAD
         AFL_VERIFY(fieldIndex == ColumnIndex);
+=======
+        YDB_LOG_VERIFY_OR_THROW(fieldIndex == ColumnIndex);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         if (!data) {
             Result = std::make_shared<arrow::NullScalar>();
             return true;
@@ -295,13 +339,22 @@ TConclusion<std::shared_ptr<arrow::Scalar>> TSimpleRowViewV0::GetScalar(
     if (conclusion.IsFail()) {
         return conclusion;
     }
+<<<<<<< HEAD
     AFL_VERIFY(resultActor.GetResult());
+=======
+    YDB_LOG_VERIFY_OR_THROW(resultActor.GetResult());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return resultActor.GetResult();
 }
 
 TConclusionStatus TSimpleRowViewV0::TIterator::InitCurrentData() {
+<<<<<<< HEAD
     AFL_VERIFY(StartedFlag);
     AFL_VERIFY(!IsFinishedFlag);
+=======
+    YDB_LOG_VERIFY_OR_THROW(StartedFlag);
+    YDB_LOG_VERIFY_OR_THROW(!IsFinishedFlag);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (1 > Values.size()) {
         IsFinishedFlag = true;
         return TConclusionStatus::Fail("unexpected string end");
@@ -350,7 +403,11 @@ TConclusionStatus TSimpleRowViewV0::TIterator::InitCurrentData() {
             CurrentValue = std::string_view(Values.data(), size);
             return false;
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return false;
     };
 

@@ -12,6 +12,11 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <util/generic/string.h>
+<<<<<<< HEAD
+=======
+#include <util/stream/output.h>
+#include <ydb/library/conclusion/verify/verify.h>
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -41,6 +46,23 @@ private:
     }
 
 public:
+<<<<<<< HEAD
+=======
+    std::optional<ui32> GetExactKeyIndexOptional(const std::string_view name) const {
+        const auto it = ColumnIndexes.find(name);
+        if (it != ColumnIndexes.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+
+    ui32 GetExactKeyIndexVerified(const std::string_view keyName) const {
+        const auto idx = GetExactKeyIndexOptional(keyName);
+        YDB_LOG_VERIFY_OR_THROW(idx.has_value());
+        return *idx;
+    }
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     ui32 GetFilledValuesCount() const {
         ui32 result = 0;
         for (ui32 i = 0; i < (ui32)DataRecordsCount->length(); ++i) {
@@ -65,8 +87,41 @@ public:
     // and the legacy (4-column) layout via try-decode-fallback.
     static TDictStats DeserializeFromBlob(const TString& blob);
 
+<<<<<<< HEAD
     void CreateJsonPathAccessorTrieCache() {
         CachedJsonPathAccessorTrie = GenerateJsonPathAccessorTrie();
+=======
+    template <class TColumnPredicate>
+    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TParsedJsonPath& jsonPath, const TColumnPredicate& isColumnAvailable) const {
+        const auto& [pathItems, pathTypes, startPositions] = jsonPath.Items;
+        YDB_LOG_VERIFY_OR_THROW(pathItems.size() == pathTypes.size());
+        YDB_LOG_VERIFY_OR_THROW(pathItems.size() == startPositions.size());
+
+        TString columnName;
+        columnName.reserve(EstimateSubcolumnNameSize(jsonPath.Source, pathItems.size()));
+        std::optional<ui32> columnIndex;
+        ui32 matchedItemsCount = 0;
+        for (ui32 i = 0; i < pathItems.size(); ++i) {
+            if (pathTypes[i] != NYql::NJsonPath::EJsonPathItemType::MemberAccess) {
+                break;
+            }
+            AppendSubcolumnName(columnName, pathItems[i]);
+            if (auto index = GetExactKeyIndexOptional(columnName); index && isColumnAvailable(*index)) {
+                columnIndex = index;
+                matchedItemsCount = i + 1;
+            }
+        }
+        if (!columnIndex) {
+            return std::optional<TResolvedPath>();
+        }
+
+        TString remainingPath;
+        // strict is required, because there is a memory problem in NYql::NJsonPath::ExecuteJsonPath with lax and BinaryJson
+        if (matchedItemsCount < startPositions.size()) {
+            remainingPath = "strict $" + TString(jsonPath.Source.data() + startPositions[matchedItemsCount], jsonPath.Source.size() - startPositions[matchedItemsCount]);
+        }
+        return std::optional<TResolvedPath>(TResolvedPath{ *columnIndex, GetValueType(*columnIndex), std::move(remainingPath) });
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     std::optional<ui32> GetKeyIndexOptional(const std::string_view keyName) const {
@@ -192,7 +247,11 @@ public:
     }
 
     std::shared_ptr<arrow::Field> GetField(const ui32 index) const {
+<<<<<<< HEAD
         AFL_VERIFY(index < DataNames->length());
+=======
+        YDB_LOG_VERIFY_OR_THROW(index < DataNames->length());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         auto name = DataNames->GetView(index);
         return std::make_shared<arrow::Field>(std::string(name.data(), name.size()), GetArrowTypeForValueType(GetValueType(index)));
     }

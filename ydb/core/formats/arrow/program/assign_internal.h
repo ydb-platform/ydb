@@ -4,6 +4,7 @@
 #include "kernel_logic.h"
 
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -26,8 +27,13 @@ private:
         : TBase(std::move(input), std::move(output), EProcessorType::Calculation)
         , KernelLogic(kernelLogic)
         , Function(function) {
+<<<<<<< HEAD
         AFL_VERIFY(KernelLogic);
         AFL_VERIFY(Function);
+=======
+        YDB_LOG_VERIFY_OR_THROW(KernelLogic);
+        YDB_LOG_VERIFY_OR_THROW(Function);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     virtual bool IsAggregation() const override {

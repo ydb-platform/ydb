@@ -9,6 +9,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/io/memory.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/ipc/reader.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -118,7 +119,7 @@ arrow::Status AppendValue(arrow::RecordBatchBuilder& builder, const NUdf::TUnbox
 NKikimr::NArrow::TRecordBatchConstructor::TRecordConstructor& TRecordBatchConstructor::TRecordConstructor::AddRecordValue(
     const std::shared_ptr<arrow::Scalar>& value)
 {
-    Y_ABORT_UNLESS(CurrentBuilder != Owner.Builders.end());
+    YDB_ABORT_UNLESS_OR_THROW(CurrentBuilder != Owner.Builders.end());
     AddValueToBuilder(**CurrentBuilder, value, WithCast);
     ++CurrentBuilder;
     return *this;
@@ -127,29 +128,29 @@ NKikimr::NArrow::TRecordBatchConstructor::TRecordConstructor& TRecordBatchConstr
 void TRecordBatchConstructor::AddValueToBuilder(arrow::ArrayBuilder& builder,
     const std::shared_ptr<arrow::Scalar>& value, const bool withCast) {
     if (!value) {
-        Y_ABORT_UNLESS(builder.AppendNull().ok());
+        YDB_ABORT_UNLESS_OR_THROW(builder.AppendNull().ok());
     } else if (!withCast) {
-        Y_ABORT_UNLESS(builder.AppendScalar(*value).ok());
+        YDB_ABORT_UNLESS_OR_THROW(builder.AppendScalar(*value).ok());
     } else {
         auto castStatus = value->CastTo(builder.type());
-        Y_ABORT_UNLESS(castStatus.ok());
-        Y_ABORT_UNLESS(builder.AppendScalar(*castStatus.ValueUnsafe()).ok());
+        YDB_ABORT_UNLESS_OR_THROW(castStatus.ok());
+        YDB_ABORT_UNLESS_OR_THROW(builder.AppendScalar(*castStatus.ValueUnsafe()).ok());
     }
 }
 
 NKikimr::NArrow::TRecordBatchConstructor& TRecordBatchConstructor::AddRecordsBatchSlow(
     const std::shared_ptr<arrow::RecordBatch>& value, const bool withCast /*= false*/, const bool withRemap /*= false*/)
 {
-    Y_ABORT_UNLESS(!!value);
-    Y_ABORT_UNLESS(!!Schema);
-    Y_ABORT_UNLESS(!InConstruction);
+    YDB_ABORT_UNLESS_OR_THROW(!!value);
+    YDB_ABORT_UNLESS_OR_THROW(!!Schema);
+    YDB_ABORT_UNLESS_OR_THROW(!InConstruction);
     std::vector<std::shared_ptr<arrow::Array>> batchColumns;
     if (withRemap) {
         for (auto&& f : Schema->fields()) {
             batchColumns.emplace_back(value->GetColumnByName(f->name()));
         }
     } else {
-        Y_ABORT_UNLESS(value->num_columns() <= Schema->num_fields());
+        YDB_ABORT_UNLESS_OR_THROW(value->num_columns() <= Schema->num_fields());
         for (auto&& i : value->columns()) {
             batchColumns.emplace_back(i);
         }
@@ -157,12 +158,12 @@ NKikimr::NArrow::TRecordBatchConstructor& TRecordBatchConstructor::AddRecordsBat
             batchColumns.emplace_back(nullptr);
         }
     }
-    Y_ABORT_UNLESS((int)batchColumns.size() == Schema->num_fields());
-    Y_ABORT_UNLESS((int)Builders.size() == Schema->num_fields());
+    YDB_ABORT_UNLESS_OR_THROW((int)batchColumns.size() == Schema->num_fields());
+    YDB_ABORT_UNLESS_OR_THROW((int)Builders.size() == Schema->num_fields());
     std::vector<std::unique_ptr<arrow::ArrayBuilder>>::const_iterator currentBuilder = Builders.begin();
     for (auto&& c : batchColumns) {
         if (!c) {
-            Y_ABORT_UNLESS((*currentBuilder)->AppendNulls(value->num_rows()).ok());
+            YDB_ABORT_UNLESS_OR_THROW((*currentBuilder)->AppendNulls(value->num_rows()).ok());
         } else {
             for (ui32 r = 0; r < value->num_rows(); ++r) {
                 std::shared_ptr<arrow::Scalar> value;
@@ -170,7 +171,7 @@ NKikimr::NArrow::TRecordBatchConstructor& TRecordBatchConstructor::AddRecordsBat
                     value = nullptr;
                 } else {
                     auto statusGet = c->GetScalar(r);
-                    Y_ABORT_UNLESS(statusGet.ok());
+                    YDB_ABORT_UNLESS_OR_THROW(statusGet.ok());
                     value = statusGet.ValueUnsafe();
                 }
                 AddValueToBuilder(**currentBuilder, value, withCast);
@@ -188,19 +189,19 @@ NKikimr::NArrow::TRecordBatchConstructor& TRecordBatchConstructor::InitColumns(c
     Builders.reserve(Schema->num_fields());
     for (auto&& f : Schema->fields()) {
         std::unique_ptr<arrow::ArrayBuilder> arrayBuilder;
-        Y_ABORT_UNLESS(arrow::MakeBuilder(arrow::default_memory_pool(), f->type(), &arrayBuilder).ok());
+        YDB_ABORT_UNLESS_OR_THROW(arrow::MakeBuilder(arrow::default_memory_pool(), f->type(), &arrayBuilder).ok());
         Builders.emplace_back(std::move(arrayBuilder));
     }
     return *this;
 }
 
 TRecordBatchReader TRecordBatchConstructor::Finish() {
-    Y_ABORT_UNLESS(!InConstruction);
+    YDB_ABORT_UNLESS_OR_THROW(!InConstruction);
     std::vector<std::shared_ptr<arrow::Array>> columns;
     columns.reserve(Builders.size());
     for (auto&& i : Builders) {
         arrow::Result<std::shared_ptr<arrow::Array>> aData = i->Finish();
-        Y_ABORT_UNLESS(aData.ok());
+        YDB_ABORT_UNLESS_OR_THROW(aData.ok());
         columns.emplace_back(aData.ValueUnsafe());
     }
     std::shared_ptr<arrow::RecordBatch> batch = arrow::RecordBatch::Make(Schema, RecordsCount, columns);
@@ -208,7 +209,7 @@ TRecordBatchReader TRecordBatchConstructor::Finish() {
     auto statusValidation = batch->ValidateFull();
     if (!statusValidation.ok()) {
         Cerr << statusValidation.ToString() << "/" << statusValidation.message() << Endl;
-        Y_ABORT_UNLESS(false);
+        YDB_ABORT_UNLESS_OR_THROW(false);
     }
 #endif
 
@@ -216,7 +217,7 @@ TRecordBatchReader TRecordBatchConstructor::Finish() {
 }
 
 void TRecordBatchReader::SerializeToStrings(TString& schema, TString& data) const {
-    Y_ABORT_UNLESS(!!Batch);
+    YDB_ABORT_UNLESS_OR_THROW(!!Batch);
     schema = NArrow::SerializeSchema(*Batch->schema());
     data = NArrow::SerializeBatchNoCompression(Batch);
 }
@@ -238,9 +239,9 @@ TArrowBatchBuilder::TArrowBatchBuilder(
     , NotNullColumns(notNullColumns)
     , MemoryPool(memoryPool)
 {
-    Y_ABORT_UNLESS(arrow::util::Codec::IsAvailable(codec));
+    YDB_ABORT_UNLESS_OR_THROW(arrow::util::Codec::IsAvailable(codec));
     auto resCodec = arrow::util::Codec::Create(codec);
-    Y_ABORT_UNLESS(resCodec.ok());
+    YDB_ABORT_UNLESS_OR_THROW(resCodec.ok());
 
     WriteOptions.codec.reset((*resCodec).release());
     WriteOptions.use_threads = false;
@@ -293,7 +294,7 @@ arrow::Status TArrowBatchBuilder::TryAppendCell(const TCell& cell, ui32 colNum) 
 
 void TArrowBatchBuilder::AppendCell(const TCell& cell, ui32 colNum) {
     auto status = TryAppendCell(cell, colNum);
-    Y_ABORT_UNLESS(status.ok(), "Failed to append cell: %s", status.ToString().c_str());
+    YDB_ABORT_UNLESS_OR_THROW(status.ok(), "Failed to append cell: %s", status.ToString().c_str());
 }
 
 void TArrowBatchBuilder::AppendValue(const NUdf::TUnboxedValue& value, ui32 colNum) {
@@ -304,16 +305,30 @@ void TArrowBatchBuilder::AppendValue(const NUdf::TUnboxedValue& value, ui32 colN
 }
 
 void TArrowBatchBuilder::AddRow(const TDbTupleRef& key, const TDbTupleRef& value) {
+<<<<<<< HEAD
     AFL_VERIFY(key.ColumnCount + value.ColumnCount == YdbSchema.size())("key", key.ColumnCount)("value", value.ColumnCount)(
                                                       "schema", YdbSchema.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(key.ColumnCount + value.ColumnCount == YdbSchema.size(),
+        {"key", key.ColumnCount},
+        {"value", value.ColumnCount},
+        {"schema", YdbSchema.size()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     ++NumRows;
 
     auto fnAppendTuple = [&] (const TDbTupleRef& tuple, size_t offsetInRow) {
         for (size_t i = 0; i < tuple.ColumnCount; ++i) {
             auto ydbType = tuple.Types[i];
             const ui32 colNum =  offsetInRow + i;
+<<<<<<< HEAD
             AFL_VERIFY(colNum < YdbSchema.size())("column", colNum)("schema", YdbSchema.size());
             Y_ABORT_UNLESS(ydbType == YdbSchema[colNum].second);
+=======
+            YDB_LOG_VERIFY_OR_THROW(colNum < YdbSchema.size(),
+                {"column", colNum},
+                {"schema", YdbSchema.size()});
+            YDB_ABORT_UNLESS_OR_THROW(ydbType == YdbSchema[colNum].second);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             auto& cell = tuple.Columns[i];
             AppendCell(cell, colNum);
         }
@@ -339,7 +354,7 @@ void TArrowBatchBuilder::AddRow(const TConstArrayRef<TCell>& key, const TConstAr
 
 void TArrowBatchBuilder::AddRow(const TConstArrayRef<TCell>& row) {
     auto status = TryAddRow(row);
-    Y_ABORT_UNLESS(status.ok(), "Failed to add row: %s", status.ToString().c_str());
+    YDB_ABORT_UNLESS_OR_THROW(status.ok(), "Failed to add row: %s", status.ToString().c_str());
 }
 
 arrow::Status TArrowBatchBuilder::TryAddRow(const TConstArrayRef<TCell>& row) {
@@ -354,7 +369,7 @@ arrow::Status TArrowBatchBuilder::TryAddRow(const TConstArrayRef<TCell>& row) {
 }
 
 void TArrowBatchBuilder::AddRow(const NUdf::TUnboxedValue& row, size_t membersCount, const TVector<ui32>* columnOrder) {
-    Y_ABORT_UNLESS(!YqlSchema.empty());
+    YDB_ABORT_UNLESS_OR_THROW(!YqlSchema.empty());
 
     ++NumRows;
 
@@ -369,10 +384,10 @@ void TArrowBatchBuilder::ReserveData(ui32 columnNo, size_t size) {
         return;
     }
 
-    Y_ABORT_UNLESS(columnNo < YdbSchema.size());
+    YDB_ABORT_UNLESS_OR_THROW(columnNo < YdbSchema.size());
     auto type = YdbSchema[columnNo].second;
 
-    Y_ABORT_UNLESS(SwitchYqlTypeToArrowType(type, [&](const auto& type) {
+    YDB_ABORT_UNLESS_OR_THROW(SwitchYqlTypeToArrowType(type, [&](const auto& type) {
         using TWrap = std::decay_t<decltype(type)>;
         using TBuilder = typename arrow::TypeTraits<typename TWrap::T>::BuilderType;
 
@@ -380,7 +395,7 @@ void TArrowBatchBuilder::ReserveData(ui32 columnNo, size_t size) {
                       std::is_same_v<typename TWrap::T, arrow::BinaryType>)
         {
             auto status = BatchBuilder->GetFieldAs<TBuilder>(columnNo)->ReserveData(size);
-            Y_ABORT_UNLESS(status.ok());
+            YDB_ABORT_UNLESS_OR_THROW(status.ok());
         }
         return true;
     }));
@@ -389,7 +404,7 @@ void TArrowBatchBuilder::ReserveData(ui32 columnNo, size_t size) {
 std::shared_ptr<arrow::RecordBatch> TArrowBatchBuilder::FlushBatch(bool reinitialize, bool flushEmpty) {
     if (NumRows || flushEmpty) {
         auto status = BatchBuilder->Flush(reinitialize, &Batch);
-        Y_ABORT_UNLESS(status.ok(), "Failed to flush batch: %s", status.ToString().c_str());
+        YDB_ABORT_UNLESS_OR_THROW(status.ok(), "Failed to flush batch: %s", status.ToString().c_str());
     }
     NumRows = NumBytes = 0;
     return Batch;

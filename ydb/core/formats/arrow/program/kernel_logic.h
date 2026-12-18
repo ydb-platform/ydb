@@ -7,6 +7,7 @@
 
 #include <library/cpp/object_factory/object_factory.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -215,10 +216,16 @@ public:
         : IKernelLogic([&] {
             {
                 using enum TIndexCheckOperation::EOperation;
+<<<<<<< HEAD
                 
                 AFL_VERIFY(op == Less || op == LessOrEqual || 
                     op == Greater || op == GreaterOrEqual || op == Equals
                 );
+=======
+
+                YDB_LOG_VERIFY_OR_THROW(op == Less || op == LessOrEqual ||
+                    op == Greater || op == GreaterOrEqual || op == Equals);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
         
             switch(op) {
@@ -233,7 +240,11 @@ public:
                 case TIndexCheckOperation::EOperation::GreaterOrEqual:
                     return (ui32)NYql::TKernelRequestBuilder::EBinaryOp::GreaterOrEqual;
                 default:
+<<<<<<< HEAD
                     AFL_VERIFY(false);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
         }()),
           IsSimpleFunction(isSimpleFunction)

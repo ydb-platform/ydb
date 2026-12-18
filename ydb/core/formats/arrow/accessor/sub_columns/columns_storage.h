@@ -11,6 +11,14 @@
 #include <ydb/core/formats/arrow/accessor/sparsed/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/json_value_path.h>
 
+<<<<<<< HEAD
+=======
+#include <util/generic/overloaded.h>
+
+#include <variant>
+#include <ydb/library/conclusion/verify/verify.h>
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 class TColumnsData {
@@ -102,8 +110,12 @@ public:
             if (recordIndex <= CurrentIndex) {
                 return true;
             }
+<<<<<<< HEAD
             AFL_VERIFY(IsValid());
             AFL_VERIFY(ChunkAddress->GetAddress().Contains(CurrentIndex));
+=======
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             CurrentIndex = recordIndex;
             for (; CurrentIndex < ChunkAddress->GetAddress().GetGlobalFinishPosition(); ++CurrentIndex) {
                 if (CurrentArrayData->IsNull(CurrentIndex - ChunkAddress->GetAddress().GetGlobalStartPosition())) {
@@ -116,8 +128,12 @@ public:
         }
 
         bool Next() {
+<<<<<<< HEAD
             AFL_VERIFY(IsValid());
             AFL_VERIFY(ChunkAddress->GetAddress().Contains(CurrentIndex));
+=======
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             ++CurrentIndex;
             for (; CurrentIndex < ChunkAddress->GetAddress().GetGlobalFinishPosition(); ++CurrentIndex) {
                 if (CurrentArrayData->IsNull(CurrentIndex - ChunkAddress->GetAddress().GetGlobalStartPosition())) {
@@ -141,10 +157,20 @@ public:
     TColumnsData(const TDictStats& dict, const std::shared_ptr<TGeneralContainer>& data)
         : Stats(dict)
         , Records(data) {
+<<<<<<< HEAD
         AFL_VERIFY(Records->num_columns() == Stats.GetColumnsCount())("records", Records->num_columns())("stats", Stats.GetColumnsCount());
         for (ui32 i = 0; i < (ui32)Records->num_columns(); ++i) {
             AFL_VERIFY(Records->GetColumnVerified(i)->GetDataType()->id() == Stats.GetField(i)->type()->id())(
                 "column", Records->GetColumnVerified(i)->GetDataType()->ToString())("stats", Stats.GetField(i)->type()->ToString());
+=======
+        YDB_LOG_VERIFY_OR_THROW(Records->num_columns() == Stats.GetColumnsCount(),
+            {"records", Records->num_columns()},
+            {"stats", Stats.GetColumnsCount()});
+        for (ui32 i = 0; i < (ui32)Records->num_columns(); ++i) {
+            YDB_LOG_VERIFY_OR_THROW(Records->GetColumnVerified(i)->GetDataType()->id() == Stats.GetField(i)->type()->id(),
+                {"column", Records->GetColumnVerified(i)->GetDataType()->ToString()},
+                {"stats", Stats.GetField(i)->type()->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
     }
 };

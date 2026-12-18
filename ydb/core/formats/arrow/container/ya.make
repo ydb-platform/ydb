@@ -5,6 +5,7 @@ RECURSE(
 LIBRARY()
 
 PEERDIR(
+    ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     ydb/library/accessor
     ydb/library/actors/core

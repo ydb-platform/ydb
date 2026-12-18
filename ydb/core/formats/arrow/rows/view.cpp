@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -24,6 +25,7 @@ std::shared_ptr<arrow::RecordBatch> TSimpleRow::ToBatch() const {
 }
 
 std::partial_ordering TSimpleRow::ComparePartNotNull(const TSimpleRow& item, const ui32 columnsCount) const {
+<<<<<<< HEAD
     AFL_VERIFY(columnsCount <= GetColumnsCount());
     AFL_VERIFY(columnsCount <= item.GetColumnsCount());
 #ifndef NDEBUG
@@ -32,15 +34,35 @@ std::partial_ordering TSimpleRow::ComparePartNotNull(const TSimpleRow& item, con
             "item", item.Schema->field(i)->ToString());
         AFL_VERIFY(Schema->field(i)->name() == item.Schema->field(i)->name())("self", Schema->field(i)->ToString())(
                                                  "item", item.Schema->field(i)->ToString());
+=======
+    YDB_LOG_VERIFY_OR_THROW(columnsCount <= GetColumnsCount());
+    YDB_LOG_VERIFY_OR_THROW(columnsCount <= item.GetColumnsCount());
+#ifndef NDEBUG
+    for (ui32 i = 0; i < columnsCount; ++i) {
+        YDB_LOG_VERIFY_OR_THROW(Schema->field(i)->type()->Equals(item.Schema->field(i)->type()),
+            {"self", Schema->field(i)->ToString()},
+            {"item", item.Schema->field(i)->ToString()});
+        YDB_LOG_VERIFY_OR_THROW(Schema->field(i)->name() == item.Schema->field(i)->name(),
+            {"self", Schema->field(i)->ToString()},
+            {"item", item.Schema->field(i)->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 #endif
     return TSimpleRowViewV0(Data).Compare(TSimpleRowViewV0(item.Data), Schema, columnsCount).GetResult();
 }
 
 std::partial_ordering TSimpleRow::CompareNotNull(const TSimpleRow& item) const {
+<<<<<<< HEAD
     AFL_VERIFY_DEBUG(Schema->Equals(*item.Schema))("rowSchema", Schema->ToString(true))("itemSchema", item.Schema->ToString(true));
     AFL_VERIFY(GetColumnsCount() <= item.GetColumnsCount());
     return TSimpleRowViewV0(Data).Compare(TSimpleRowViewV0(item.Data), Schema).GetResult();
+=======
+    YDB_LOG_VERIFY_DEBUG(Schema->Equals(*item.Schema),
+        {"rowSchema", Schema->ToString(true)},
+        {"itemSchema", item.Schema->ToString(true)});
+    YDB_LOG_VERIFY_OR_THROW(GetColumnsCount() <= item.GetColumnsCount());
+    return TSimpleRowViewV0(Data).Compare(TSimpleRowViewV0(item.Data), *Schema).GetResult();
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 }
 
 NMerger::TSortableBatchPosition TSimpleRow::BuildSortablePosition(const bool reverse /*= false*/) const {

@@ -8,9 +8,63 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/exec.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/function.h>
+<<<<<<< HEAD
 
 namespace NKikimr::NArrow::NSSA {
 
+=======
+#include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_scalar.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_vector.h>
+#include <ydb/library/conclusion/verify/verify.h>
+
+namespace NKikimr::NArrow::NSSA {
+
+// Either an arrow scalar or an IChunkedArray.
+// Arrow computations return arrow::Datum, but we want to be able to return a dictionary-encoded array from a function.
+// arrow::DictionaryArray is not suitable, because its element type is `dictionary<index, value>` instead of `value`,
+// so all arrays are returned as IChunkedArray.
+class TFunctionResult {
+private:
+    std::variant<std::shared_ptr<arrow::Scalar>, std::shared_ptr<NAccessor::IChunkedArray>> Data;
+
+public:
+    TFunctionResult(const std::shared_ptr<arrow::Scalar>& data)
+        : Data(data) {
+    }
+
+    TFunctionResult(const std::shared_ptr<NAccessor::IChunkedArray>& data)
+        : Data(data) {
+    }
+
+    bool IsScalar() const {
+        return std::holds_alternative<std::shared_ptr<arrow::Scalar>>(Data);
+    }
+
+    const std::shared_ptr<NAccessor::IChunkedArray>& GetAccessorVerified() const {
+        if (const auto* accessor = std::get_if<std::shared_ptr<NAccessor::IChunkedArray>>(&Data)) {
+            return *accessor;
+        }
+        YDB_LOG_VERIFY_OR_THROW(false);
+        return Default<std::shared_ptr<NAccessor::IChunkedArray>>();
+    }
+
+    const std::shared_ptr<arrow::Scalar>& GetScalarVerified() const {
+        if (const auto* scalar = std::get_if<std::shared_ptr<arrow::Scalar>>(&Data)) {
+            return *scalar;
+        }
+        YDB_LOG_VERIFY_OR_THROW(false);
+        return Default<std::shared_ptr<arrow::Scalar>>();
+    }
+
+    static TFunctionResult FromDatum(arrow::Datum&& data) {
+        if (data.is_scalar()) {
+            return data.scalar();
+        }
+        return NAccessor::TAccessorCollectedContainer(data).GetData();
+    }
+};
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 class TExecFunctionContext {
 private:
     YDB_READONLY_DEF(std::vector<TColumnChainInfo>, Columns);
@@ -343,13 +397,83 @@ private:
         return false;
     }
 
+<<<<<<< HEAD
+=======
+    static std::shared_ptr<arrow::DataType> GetKernelType(const std::shared_ptr<arrow::DataType>& type) {
+        if (type->id() == arrow::Type::TIMESTAMP &&
+            std::static_pointer_cast<arrow::TimestampType>(type)->unit() == arrow::TimeUnit::MICRO) {
+            return arrow::uint64();
+        }
+        return type;
+    }
+
+    TConclusion<arrow::Datum> Execute(std::vector<arrow::Datum>& arguments) const {
+        try {
+            for (auto& arg : arguments) {
+                const auto type = GetKernelType(arg.descr().type);
+                if (type != arg.descr().type) {
+                    if (arg.is_array()) {
+                        // ArrayData is shared with the source accessor (TableBatchReader hands out unsliced
+                        // chunks as-is). Retyping it in place would turn the column into uint64 for every
+                        // later consumer (PK comparisons in SYNC_LIMIT, merge, result), so retype a shallow copy.
+                        auto retyped = arg.array()->Copy();
+                        retyped->type = type;
+                        arg = arrow::Datum(std::move(retyped));
+                    } else if (arg.kind() == arrow::Datum::CHUNKED_ARRAY) {
+                        auto retyped = arg.chunked_array()->View(type);
+                        if (!retyped.ok()) {
+                            return TConclusionStatus::Fail(retyped.status().message());
+                        }
+                        arg = std::move(*retyped);
+                    }
+                }
+            }
+            auto result = Function->Execute(arguments, FunctionOptions.get(), GetContext());
+            if (result.ok()) {
+                return std::move(*result);
+            }
+            return TConclusionStatus::Fail(result.status().message());
+        } catch (const std::exception& ex) {
+            return TConclusionStatus::Fail(ex.what());
+        }
+    }
+
+    TConclusion<std::shared_ptr<arrow::Scalar>> GetKernelOutputForNullInput(
+        const TAccessorsCollection::TChunkedArguments::TBatch& batch) const {
+        YDB_LOG_VERIFY_OR_THROW(batch.Dictionary);
+        std::vector<arrow::Datum> nullArguments = batch.Arguments;
+        const auto nullInputType = GetKernelType(batch.Dictionary->GetDictionary()->type());
+        auto nullArgument = arrow::MakeArrayFromScalar(*arrow::MakeNullScalar(nullInputType), 1);
+        if (!nullArgument.ok()) {
+            return TConclusionStatus::Fail(nullArgument.status().message());
+        }
+        nullArguments[batch.DictionaryIndex] = *nullArgument;
+        auto nullResult = Execute(nullArguments);
+        if (nullResult.IsFail()) {
+            return nullResult.GetError();
+        }
+        if (!nullResult->is_array()) {
+            return TConclusionStatus::Fail("dictionary null kernel result is not an array");
+        }
+        const auto& nullValue = nullResult->make_array();
+        if (nullValue->length() != 1) {
+            return TConclusionStatus::Fail("dictionary null kernel result has incorrect length");
+        }
+        return TStatusValidator::GetValidOrThrow(nullValue->GetScalar(0));
+    }
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 public:
     TKernelFunction(const std::shared_ptr<const arrow::compute::ScalarFunction> kernelsFunction,
         const std::shared_ptr<arrow::compute::FunctionOptions>& functionOptions = nullptr, const bool needConcatenation = false)
         : TBase(needConcatenation)
         , Function(kernelsFunction)
         , FunctionOptions(functionOptions) {
+<<<<<<< HEAD
         AFL_VERIFY(Function);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Function);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     TConclusion<arrow::Datum> Call(const TExecFunctionContext& context, const TAccessorsCollection& resources) const override {

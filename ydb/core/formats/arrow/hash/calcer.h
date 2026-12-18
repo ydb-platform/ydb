@@ -14,6 +14,7 @@
 
 #include <optional>
 #include <vector>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NHash {
 
@@ -42,7 +43,13 @@ private:
                     case ENoColumnPolicy::Ignore:
                         break;
                     case ENoColumnPolicy::Verify:
+<<<<<<< HEAD
                         AFL_VERIFY(false)("reason", "no_column")("column_name", colName);
+=======
+                        YDB_LOG_VERIFY_OR_THROW(false,
+                            {"reason", "no_column"},
+                            {"columnName", colName});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                     case ENoColumnPolicy::ReturnEmpty:
                         return {};
                 }
@@ -67,7 +74,11 @@ public:
 
     template <class TAction>
     static void CalcForAll(const std::shared_ptr<arrow::Array>& array, const ui64 seed, const TAction& action) {
+<<<<<<< HEAD
         AFL_VERIFY(array);
+=======
+        YDB_LOG_VERIFY_OR_THROW(array);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         NArrow::SwitchType(array->type_id(), [&](const auto& type) {
             using TWrap = std::decay_t<decltype(type)>;
             using T = typename TWrap::T;
@@ -85,7 +96,11 @@ public:
                     action(CalcSimple(&value, sizeof(value), seed), idx);
                 } else {
                     static_assert(arrow::is_decimal_type<T>());
+<<<<<<< HEAD
                     AFL_VERIFY(false);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 }
             }
             return true;
@@ -133,7 +148,7 @@ public:
     std::shared_ptr<arrow::Array> ExecuteToArray(const std::shared_ptr<TDataContainer>& batch) const {
         auto builder = NArrow::MakeBuilder(arrow::TypeTraits<arrow::UInt64Type>::type_singleton());
         auto& intBuilder = static_cast<arrow::UInt64Builder&>(*builder);
-        TStatusValidator::Validate(intBuilder.Reserve(batch->num_rows()));
+        TStatusValidator::ValidateOrThrow(intBuilder.Reserve(batch->num_rows()));
 
         const auto acceptor = [&](const ui64 hash) {
             intBuilder.UnsafeAppend(hash);
@@ -143,7 +158,7 @@ public:
             return nullptr;
         }
 
-        return NArrow::TStatusValidator::GetValid(builder->Finish());
+        return NArrow::TStatusValidator::GetValidOrThrow(builder->Finish());
     }
 
     template <class TDataContainer>
@@ -155,7 +170,11 @@ public:
             result.emplace_back(hash);
         };
 
+<<<<<<< HEAD
         AFL_VERIFY(ExecuteToArrayImpl(batch, acceptor));
+=======
+        YDB_LOG_VERIFY_OR_THROW(ExecuteToArrayImpl(batch, acceptor));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return result;
     }
 };

@@ -37,15 +37,20 @@ void TExecutionContext::Stop() {
     ExecutionVisitor.reset();
 }
 
-void TExecutionContext::Start(
+TConclusionStatus TExecutionContext::Start(
     IDataSource& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program, const TFetchingScriptCursor& step) {
     auto readMeta = source.GetContext()->GetCommonContext()->GetReadMetadata();
     NArrow::NSSA::TProcessorContext context(
         source, source.MutableStageData().ExtractTable(), readMeta->GetLimitRobustOptional(), readMeta->IsDescSorted());
     auto visitor = std::make_shared<NArrow::NSSA::NGraph::NExecution::TExecutionVisitor>(std::move(context));
-    SetProgramIterator(program->BuildIterator(visitor), visitor);
+    auto iterator = program->BuildIterator(visitor);
+    if (iterator.IsFail()) {
+        return iterator;
+    }
+    SetProgramIterator(iterator.DetachResult(), visitor);
     SetCursorStep(step);
     PrevNode = TPrevNodeTracing{ .CategoryName = step.GetPrevName() };
+    return TConclusionStatus::Success();
 }
 
 const TFetchingStepSignals& TExecutionContext::GetCurrentStepSignalsVerified() const {

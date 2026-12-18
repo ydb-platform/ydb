@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/filter/filter.h>
 
 #include <ydb/library/formats/arrow/arrow_helpers.h>
+#include <ydb/library/conclusion/verify/verify.h>
 namespace NKikimr::NArrow::NAccessor {
 
 namespace {
@@ -48,7 +49,13 @@ std::shared_ptr<IChunkedArray> ICompositeChunkedArray::DoISlice(const ui32 offse
         } else {
             const ui32 localStart = std::max<ui32>(offset, currentIndex);
             const ui32 localFinish = std::min<ui32>(offset + count, currentIndex + arr->GetRecordsCount());
+<<<<<<< HEAD
             AFL_VERIFY(localStart < localFinish)("start", localStart)("finish", localFinish);
+=======
+            YDB_LOG_VERIFY_OR_THROW(localStart < localFinish,
+                {"start", localStart},
+                {"finish", localFinish});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             chunks.emplace_back(arrAddress->GetArray()->ISlice(localStart - currentIndex, localFinish - localStart));
         }
         currentIndex += arr->GetRecordsCount();
@@ -81,7 +88,11 @@ std::shared_ptr<IChunkedArray> ICompositeChunkedArray::DoApplyFilter(const TColu
 
 IChunkedArray::TLocalDataAddress TCompositeChunkedArray::DoGetLocalData(
     const std::optional<TCommonChunkAddress>& /*chunkCurrent*/, const ui64 /*position*/) const {
+<<<<<<< HEAD
     AFL_VERIFY(false);
+=======
+    YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return IChunkedArray::TLocalDataAddress(nullptr, 0, 0);
 }
 
@@ -90,7 +101,11 @@ IChunkedArray::TLocalChunkedArrayAddress TCompositeChunkedArray::DoGetLocalChunk
     std::optional<IChunkedArray::TLocalChunkedArrayAddress> result;
     TCompositeChunkAccessor accessor(Chunks, result);
     SelectChunk(chunkCurrent, position, accessor);
+<<<<<<< HEAD
     AFL_VERIFY(result);
+=======
+    YDB_LOG_VERIFY_OR_THROW(result);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return *result;
 }
 
@@ -108,7 +123,11 @@ std::optional<bool> TCompositeChunkedArray::DoCheckOneValueAccessor(std::shared_
             return false;
         }
     }
+<<<<<<< HEAD
     AFL_VERIFY(result);
+=======
+    YDB_LOG_VERIFY_OR_THROW(result);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     value = result;
     return true;
 }

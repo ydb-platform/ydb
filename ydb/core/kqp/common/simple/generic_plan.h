@@ -120,6 +120,8 @@ struct TGenericPlanResult {
     // Keep the exact candidate on failure so a retry can invalidate only the plan it tried.
     TGenericPlanPtr Reused;
     TGenericPlanPtr Captured;
+    // The query declared table bindings, so its plan names the tables of this request.
+    bool TableBindings = false;
 };
 
 } // namespace NKikimr::NKqp

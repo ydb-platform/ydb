@@ -1,5 +1,4 @@
 #include "kqp_translate.h"
-#include "new_parser/kqp_ast.h"
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
@@ -140,23 +139,8 @@ bool QueryRequestsPgSyntax(const TString& queryText) {
 
 } // namespace
 
-void CollectSqlSourceInfo(const NNewYql::TScriptAST& script, TKqpSqlParseInfo& info) {
-    info.FirstPragmaLiteralBytes = 0;
-    if (script.Statements.empty()) {
-        return;
-    }
-    const auto* pragma = std::get_if<NNewYql::TPragmaStatement>(&script.Statements.front().Value);
-    if (!pragma || pragma->ValueForm != NNewYql::EPragmaValueForm::Assignment || pragma->Values.size() != 1) {
-        return;
-    }
-    if (const auto* literal = std::get_if<NNewYql::TLiteral>(&pragma->Values.front().Value);
-        literal && literal->Kind == NNewYql::ELiteralKind::String) {
-        info.FirstPragmaLiteralBytes = literal->Spelling.size();
-    }
-}
-
 NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui16>& sqlVersion, bool& deprecatedSQL,
-        NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, TKqpSqlParseInfo& info,
+        NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, bool& keepInCache, TMaybe<TString>& commandTagName,
         NSQLTranslation::TTranslationSettings* effectiveSettings) {
     NYql::TAstParseResult astRes;
     if (isSql) {
@@ -165,17 +149,19 @@ NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui
         }
 
         auto settings = settingsBuilder.Build(ctx);
-        info.KeepInCache = true;
+        NYql::TStmtParseInfo stmtParseInfo;
 
         NSQLTranslation::TTranslators translators(
             nullptr,
-            MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/true, info.CollectSourceInfo ? &info : nullptr),
+            MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError()),
             nullptr
         );
 
-        auto ast = NSQLTranslation::SqlToYql(translators, queryText, settings, nullptr, &info, effectiveSettings);
+        auto ast = NSQLTranslation::SqlToYql(translators, queryText, settings, nullptr, &stmtParseInfo, effectiveSettings);
         deprecatedSQL = false;
         sqlVersion = 1;
+        keepInCache = stmtParseInfo.KeepInCache;
+        commandTagName = stmtParseInfo.CommandTagName;
         return std::move(ast);
     } else {
         sqlVersion = {};

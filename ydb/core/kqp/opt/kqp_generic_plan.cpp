@@ -11,6 +11,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
+#include <ydb/core/kqp/sql/translator.h>
 #include <yql/essentials/ast/serialize/yql_expr_serialize.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
@@ -431,8 +432,8 @@ private:
 
 } // namespace
 
-void TGenericPlanner::SetProgram(TStringBuf sql, size_t literalBytes, TExprNode::TPtr program) {
-    LogicalText = TString(TTableBindings::QueryBody(sql, literalBytes));
+void TGenericPlanner::SetProgram(const TString& sql, TExprNode::TPtr program) {
+    Sql = sql;
     Program = std::move(program);
 }
 
@@ -443,7 +444,7 @@ bool TGenericPlanner::Prepare(NOpt::TKqpOptimizeContext& opt, const TKiDataQuery
     }
     const auto& user = opt.UserRequestContext;
     auto program = std::move(planner->Program);
-    if (!program || planner->LogicalText.empty() || !opt.Tables->HasTableSlots()
+    if (!program || !opt.Tables->HasTableSlots()
         || (user && (user->IsStreamingQuery || user->StreamingDisposition))
         || opt.OptimizerInput.PreCboGraph || opt.OptimizerInput.PeepholeLookup || opt.GetOverrideStatistics()) {
         return false;
@@ -469,6 +470,12 @@ bool TGenericPlanner::Prepare(NOpt::TKqpOptimizeContext& opt, const TKiDataQuery
     })) {
         return false;
     }
+    // The first line holds only the bindings; the rest is shared by requests over other tables.
+    const auto body = TableBindingsQueryBody(planner->Sql);
+    if (!body) {
+        return false;
+    }
+    planner->LogicalText = TString(*body);
     planner->Paths = std::move(paths);
     return true;
 }

@@ -8,13 +8,6 @@
 namespace NKikimr {
 namespace NKqp {
 
-struct TKqpSqlParseInfo;
-namespace NNewYql {
-struct TScriptAST;
-}
-
-void CollectSqlSourceInfo(const NNewYql::TScriptAST& script, TKqpSqlParseInfo& info);
-
 class TKqpTranslationSettingsBuilder {
 public:
     TKqpTranslationSettingsBuilder(NYql::EKikimrQueryType queryType, const TString& cluster,
@@ -103,7 +96,7 @@ private:
 };
 
 NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui16>& sqlVersion, bool& deprecatedSQL,
-    NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, TKqpSqlParseInfo& info,
+    NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, bool& keepInCache, TMaybe<TString>& commandTagName,
     NSQLTranslation::TTranslationSettings* effectiveSettings = nullptr);
 
 } // namespace NKqp

@@ -21,22 +21,30 @@ namespace NKikimr::NKqp {
     } // namespace
 
     Y_UNIT_TEST_SUITE(KqpSqlTranslator) {
-        Y_UNIT_TEST(LeadingPragmaLiteralBytes) {
-            TKqpSqlParseInfo info;
-            NSQLTranslation::TTranslators translators(nullptr,
-                MakeKqpSqlV1Translator(false, /*enableRemoteEmbedderAlias=*/true, &info), nullptr);
-            const auto settings = MakeSettings();
-            const TString literal = R"sql('{"version":1,"tables":{"__ydb_bind/0_a-b_":"/Root/имя\'s;table"}}')sql";
-            const TString suffix = "; PRAGMA TablePathPrefix = '/Root';\nSELECT 1";
-            const TString prefix = "PRAGMA ydb.TableBindings = ";
-            const TString query = prefix + literal + suffix;
-            const auto result = NSQLTranslation::SqlToYql(translators, query, settings);
-            UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
-            UNIT_ASSERT_VALUES_EQUAL(query.substr(prefix.size() + info.FirstPragmaLiteralBytes), suffix);
-
-            const auto ordinary = NSQLTranslation::SqlToYql(translators, "SELECT 'text'", settings);
-            UNIT_ASSERT_C(ordinary.IsOk(), ordinary.Issues.ToString());
-            UNIT_ASSERT_VALUES_EQUAL(info.FirstPragmaLiteralBytes, 0);
+        Y_UNIT_TEST(FirstLineTableBindings) {
+            for (const auto& [query, body] : std::initializer_list<std::pair<TStringBuf, TStringBuf>>{
+                     {"PRAGMA ydb.TableBindings = '{\"version\":1}';\nSELECT 1", "SELECT 1"},
+                     {"pragma YDB.table_bindings='{}';\r\nSELECT 1;\nSELECT 2", "SELECT 1;\nSELECT 2"},
+                     {"/* bindings */ PRAGMA kikimr.TableBindings = '{\"a\":\"b\\'c\"}'; -- note\nSELECT 1", "SELECT 1"},
+                 }) {
+                const auto actual = TableBindingsQueryBody(query);
+                UNIT_ASSERT_C(actual, query);
+                UNIT_ASSERT_VALUES_EQUAL(*actual, body);
+            }
+            for (const auto* query : {
+                     "PRAGMA ydb.TableBindings = '{}'; SELECT 1",
+                     "PRAGMA ydb.TableBindings = '{}'; PRAGMA TablePathPrefix = '/Root';\nSELECT 1",
+                     "PRAGMA ydb.TablePathPrefix = '/Root';\nSELECT 1",
+                     "PRAGMA TableBindings = '{}';\nSELECT 1",
+                     "PRAGMA yt.TableBindings = '{}';\nSELECT 1",
+                     "EXPLAIN PRAGMA ydb.TableBindings = '{}';\nSELECT 1",
+                     "PRAGMA ydb.TableBindings = '{}'; /*\n*/ SELECT 1",
+                     "PRAGMA ydb.TableBindings = '{\n}';\nSELECT 1",
+                     "--!syntax_v1\nPRAGMA ydb.TableBindings = '{}';\nSELECT 1",
+                     "SELECT 1;\nPRAGMA ydb.TableBindings = '{}';",
+                 }) {
+                UNIT_ASSERT_C(!TableBindingsQueryBody(query), query);
+            }
         }
 
         Y_UNIT_TEST(ScalarRemoteEmbedderAliases) {

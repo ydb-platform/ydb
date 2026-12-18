@@ -2,16 +2,15 @@
 
 #include <yql/essentials/sql/settings/translator.h>
 
+#include <util/generic/maybe.h>
+#include <util/generic/strbuf.h>
+
 namespace NKikimr::NKqp {
 
-    struct TKqpSqlParseInfo : NYql::TStmtParseInfo {
-        // Only collect source information when requested. Count the raw token, including escapes.
-        bool CollectSourceInfo = false;
-        size_t FirstPragmaLiteralBytes = 0;
-    };
+    NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true);
 
-    // Optional output must outlive the translator.
-    NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true,
-        TKqpSqlParseInfo* parseInfo = nullptr);
+    // The query text after its first line if that line holds only `PRAGMA ydb.TableBindings`.
+    // Requests that differ only in their table bindings share this text.
+    TMaybe<TStringBuf> TableBindingsQueryBody(TStringBuf sql);
 
 } // namespace NKikimr::NKqp

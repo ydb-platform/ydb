@@ -8,7 +8,6 @@
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/opt/kqp_generic_plan.h>
-#include <ydb/core/kqp/sql/translator.h>
 #include "new_parser/kqp_new_parser.h"
 #include "new_parser/kqp_name_resolver.h"
 #include "new_parser/kqp_pragma.h"
@@ -1348,18 +1347,20 @@ class TKqpHost : public IKqpHost {
 public:
     TGenericPlanResult TakeGenericPlanResult() override {
         const auto& planner = SessionCtx->Query().GenericPlanner;
-        return planner ? planner->TakeResult() : TGenericPlanResult{};
+        auto result = planner ? planner->TakeResult() : TGenericPlanResult{};
+        result.TableBindings = SessionCtx->Tables().GetBindings() != nullptr;
+        return result;
     }
 
     TOptimizerCacheOutput TakeOptimizerCacheOutput() override {
         return TransformCtx ? std::exchange(TransformCtx->CacheOutput, {}) : TOptimizerCacheOutput{};
     }
 
-    struct TCompileExprResult : TKqpSqlParseInfo {
-        TCompileExprResult() { KeepInCache = false; }
-
+    struct TCompileExprResult {
         TExprNode::TPtr QueryExpr;
+        bool KeepInCache = false;
         bool NeedToSplit = false;
+        TMaybe<TString> CommandTagName;
     };
 
     TKqpHost(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster, const TString& database, const TGUCSettings::TPtr& gUCSettings,
@@ -1584,7 +1585,6 @@ private:
         TKqpTranslationSettingsBuilder& settingsBuilder) const
     {
         TCompileExprResult result;
-        result.CollectSourceInfo = bool(SessionCtx->Query().GenericPlanner);
         NYql::TAstParseResult queryAst;
         // Native parsing and deferred fallback share effective translation
         // settings, including parameters and table path prefixes.
@@ -1645,9 +1645,6 @@ private:
                 if (SessionCtx->Config().GetEnableNewRBO() && SessionCtx->Query().PrepareOnly
                     && IsIn({EKikimrQueryType::Dml, EKikimrQueryType::Query, EKikimrQueryType::Scan}, SessionCtx->Query().Type)) {
                     NativeFrontendActive = true;
-                    if (result.CollectSourceInfo) {
-                        CollectSqlSourceInfo(*NewParserAst, result);
-                    }
                     // Own text and settings across asynchronous metadata requests.
                     LegacyCompile = [this, text = TString(query.Text), parameters = query.ParameterTypes,
                         builder = settingsBuilder, version = sqlVersion](TExprContext& context) mutable {
@@ -1655,7 +1652,7 @@ private:
                         NativeFrontendActive = false;
                         auto result = CompileYqlQuery(TKqpQueryRef(text, parameters), true, context, version, builder);
                         if (auto& planner = SessionCtx->Query().GenericPlanner) {
-                            planner->SetProgram(text, result.FirstPragmaLiteralBytes, result.QueryExpr);
+                            planner->SetProgram(text, result.QueryExpr);
                         }
                         TransformCtx->FrontendKeepInCache = result.KeepInCache;
                         TransformCtx->FrontendCommandTag = result.CommandTagName;
@@ -1702,7 +1699,8 @@ private:
                 TypesCtx->DeprecatedSQL,
                 ctx,
                 settingsBuilder,
-                result,
+                result.KeepInCache,
+                result.CommandTagName,
                 &effectiveSettings
             );
             if (!astRes.IsOk() && isSql && SessionCtx->Config().GetEnableNewRBO()) {
@@ -1712,12 +1710,12 @@ private:
                 TExprContext samplingCtx;
                 auto samplingSqlVersion = sqlVersion;
                 bool samplingDeprecatedSQL = TypesCtx->DeprecatedSQL;
-                TKqpSqlParseInfo samplingInfo;
-                samplingInfo.CollectSourceInfo = result.CollectSourceInfo;
+                bool samplingKeepInCache = false;
+                TMaybe<TString> samplingCommandTag;
                 NSQLTranslation::TTranslationSettings samplingSettings;
                 settingsBuilder.SetYqlSelect(NSQLTranslation::EYqlSelect::Disable);
                 auto samplingAst = ParseQuery(query.Text, isSql, samplingSqlVersion, samplingDeprecatedSQL,
-                    samplingCtx, settingsBuilder, samplingInfo, &samplingSettings);
+                    samplingCtx, settingsBuilder, samplingKeepInCache, samplingCommandTag, &samplingSettings);
                 TExprNode::TPtr samplingExpr;
                 if (samplingAst.IsOk() &&
                     CompileExpr(*samplingAst.Root, samplingExpr, samplingCtx, ModuleResolver.get(), nullptr) &&
@@ -1726,7 +1724,8 @@ private:
                     astRes = std::move(samplingAst);
                     sqlVersion = samplingSqlVersion;
                     TypesCtx->DeprecatedSQL = samplingDeprecatedSQL;
-                    static_cast<TKqpSqlParseInfo&>(result) = std::move(samplingInfo);
+                    result.KeepInCache = samplingKeepInCache;
+                    result.CommandTagName = std::move(samplingCommandTag);
                     effectiveSettings = std::move(samplingSettings);
                 }
             }
@@ -2012,7 +2011,7 @@ private:
                     return nullptr;
                 }
                 if (auto& planner = SessionCtx->Query().GenericPlanner) {
-                    planner->SetProgram(query.Text, compileResult.FirstPragmaLiteralBytes, compileResult.QueryExpr);
+                    planner->SetProgram(query.Text, compileResult.QueryExpr);
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());

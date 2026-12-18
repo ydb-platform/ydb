@@ -17,15 +17,6 @@ bool IsNameChar(char c) {
 
 } // namespace
 
-TStringBuf TTableBindings::QueryBody(TStringBuf sql, size_t literalBytes) {
-    // The opening quote belongs to both the canonical prefix and the parser's raw token.
-    constexpr size_t offset = PragmaPrefix.size() - 1;
-    if (!HasPragma(sql) || !literalBytes || literalBytes >= sql.size() - offset) {
-        return {};
-    }
-    return sql.Tail(offset + literalBytes);
-}
-
 TMaybe<TTableBindings> TTableBindings::Parse(TStringBuf json, TString& error) {
     if (json.size() > MaxBytes) {
         error = TStringBuilder() << "table bindings exceed " << MaxBytes << " bytes";

@@ -23,7 +23,7 @@ public:
         : Settings(std::move(settings))
     {}
 
-    void SetProgram(TStringBuf sql, size_t literalBytes, NYql::TExprNode::TPtr program);
+    void SetProgram(const TString& sql, NYql::TExprNode::TPtr program);
     TGenericPlanResult TakeResult() { return std::exchange(Result, {}); }
 
     static bool Prepare(NOpt::TKqpOptimizeContext& opt, const NYql::NNodes::TKiDataQueryBlocks& blocks);
@@ -34,6 +34,7 @@ public:
 
 private:
     const std::shared_ptr<const TGenericPlanSettings> Settings;
+    TString Sql;
     TString LogicalText;
     NYql::TExprNode::TPtr Program;
     TVector<TString> Paths;

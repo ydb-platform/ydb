@@ -554,6 +554,7 @@ private:
         if (GenericPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
             responseEv->CapturedGenericPlan = std::move(GenericPlanResult.Captured);
         }
+        responseEv->TableBindings = GenericPlanResult.TableBindings;
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
@@ -635,9 +636,7 @@ private:
         }
 
         auto kqpResult = std::move(AsyncCompileResult->GetResult());
-        if (GenericPlan) {
-            GenericPlanResult = KqpHost->TakeGenericPlanResult();
-        }
+        GenericPlanResult = KqpHost->TakeGenericPlanResult();
         // Native frontend fallback can switch optimizers during asynchronous
         // preparation, after the initial Prepare call has returned.
         EnableNewRBO = Config->GetEnableNewRBO();

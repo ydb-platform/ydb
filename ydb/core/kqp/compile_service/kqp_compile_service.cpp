@@ -2,8 +2,6 @@
 #include "kqp_column_expression_validation.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
-#include <ydb/core/kqp/common/simple/table_bindings.h>
-
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
@@ -128,7 +126,8 @@ struct TKqpCompileRequest {
         bool RecompileByUid = false; // PG revalidation on a client compile request also requires the original UID.
         bool RevalidatePgCompatibility = false;
         bool HasExecutionSettingsOverride = false;
-        bool SkipExactCache = false;
+        bool MayBindTables = false;
+        bool SkipExactCache = false; // set from the compile actor's reply
         bool EnablePreCboCache = false;
         bool StartedWithSourceGraph = false;
     };
@@ -168,14 +167,14 @@ struct TKqpCompileRequest {
 
     // A bound execution stays private even when diagnostics or an unsupported program
     // prevent generic reuse. PREPARE and UID recompilations keep their exact entries.
-    bool ShouldSkipExactCache(bool bindingsEnabled) const {
+    // Whether the query declares bindings is known only after the compile actor parses it.
+    bool CanBindTables(bool bindingsEnabled) const {
         return bindingsEnabled && CompileSettings.KeepInCache && !CompileSettings.IsQueryActionPrepare
-            && !Attempt.RecompileByUid && !Attempt.SourceEntry && CompileSettings.Action == ECompileActorAction::COMPILE
-            && TTableBindings::HasPragma(Query.Text());
+            && !Attempt.RecompileByUid && !Attempt.SourceEntry && CompileSettings.Action == ECompileActorAction::COMPILE;
     }
 
     bool CanUseGenericPlan() const {
-        if (!Attempt.SkipExactCache || CollectDiagnostics || SplitExpr) {
+        if (!Attempt.MayBindTables || CollectDiagnostics || SplitExpr) {
             return false;
         }
         const auto& settings = Query.Settings();
@@ -1169,6 +1168,7 @@ private:
         };
         Y_ABORT_UNLESS(compileRequest.CompileActor == compileActorId);
         Y_ABORT_UNLESS(compileRequest.Uid == compileResult->Uid);
+        compileRequest.Attempt.SkipExactCache = compileRequest.Attempt.MayBindTables && ev->Get()->TableBindings;
         LinkDependsOn(compileRequest.WaitSpan, ev->TraceId);
         EndQueryTraceSpan(compileRequest.WaitSpan, compileResult->Status);
 
@@ -1237,8 +1237,10 @@ private:
                         if (!compileRequest.Attempt.SkipExactCache || AnyOf(waiting, [](auto it) {
                             return it->CompileSettings.IsQueryActionPrepare;
                         })) {
-                            auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
-                            if (compileRequest.Attempt.EnablePreCboCache && ev->Get()->PreCboSnapshot) {
+                            // A bound text keeps its exact entry for a joined PREPARE, without a source graph.
+                            const bool preCbo = compileRequest.Attempt.EnablePreCboCache && !compileRequest.Attempt.SkipExactCache;
+                            auto graph = preCbo ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
+                            if (preCbo && ev->Get()->PreCboSnapshot) {
                                 graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));
                             }
                             published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
@@ -1568,9 +1570,8 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
-        request.Attempt.SkipExactCache = request.ShouldSkipExactCache(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
-        request.Attempt.EnablePreCboCache = !request.Attempt.SkipExactCache
-            && QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
+        request.Attempt.MayBindTables = request.CanBindTables(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
+        request.Attempt.EnablePreCboCache = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
             && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
             && request.CompileSettings.Action == ECompileActorAction::COMPILE;

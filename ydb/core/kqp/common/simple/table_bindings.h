@@ -11,7 +11,7 @@ namespace NKikimr::NKqp {
 
 // Logical table names that a client binds to physical paths for one request. The SQL text names
 // the logical tables, so queries that differ only in the bound tables share one text and one plan.
-// A client sends the map as the first pragma, followed by the remaining settings and SQL.
+// A client sends the map in the first line of the query, and nothing else is on that line:
 //
 //   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}}';
 //
@@ -21,14 +21,6 @@ namespace NKikimr::NKqp {
 // A physical path replaces the whole translated path, including TablePathPrefix.
 class TTableBindings {
 public:
-    // Only the canonical spelling opts into generic plan reuse.
-    static bool HasPragma(TStringBuf sql) {
-        return sql.StartsWith(PragmaPrefix);
-    }
-
-    // Keep every byte after the literal, including settings on the same line.
-    static TStringBuf QueryBody(TStringBuf sql, size_t literalBytes);
-
     static constexpr TStringBuf Prefix = "__ydb_bind/";
     static constexpr size_t MaxBytes = 16 * 1024;
     static constexpr size_t MaxEntries = 256;
@@ -74,8 +66,6 @@ public:
     TString ToJson() const;
 
 private:
-    static constexpr TStringBuf PragmaPrefix = "PRAGMA ydb.TableBindings = '";
-
     struct TLocation {
         size_t Begin; // offset of the logical name in the path
         size_t End; // offset right after the logical name

@@ -136,11 +136,13 @@ class StandaloneTest(unittest.TestCase):
                     time.sleep(0.1)
                 self.fail("controller did not observe the standalone mock cluster")
         finally:
-            if controller is not None and controller.poll() is None:
-                controller.terminate()
-                try:
-                    controller.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    controller.kill()
-                    controller.wait(timeout=5)
-            subprocess.run(command + ["down"], env=env, check=True, capture_output=True, timeout=30)
+            try:
+                if controller is not None and controller.poll() is None:
+                    controller.terminate()
+                    try:
+                        controller.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        controller.kill()
+                        controller.wait(timeout=5)
+            finally:
+                subprocess.run(command + ["down"], env=env, check=True, capture_output=True, timeout=30)

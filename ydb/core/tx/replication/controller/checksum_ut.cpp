@@ -1265,7 +1265,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         });
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, worker);
+        const auto second = RegisterSecondWorker(env, info.ControllerId, worker);
         auto control = Checkpoint();
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, control));
         const auto pending = DescribeReplication(env, info);
@@ -1301,7 +1301,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto info = StartReplication(env);
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, worker);
+        RegisterSecondWorker(env, info.ControllerId, worker);
 
         const auto checkpoint = Checkpoint();
         auto failure = checkpoint;
@@ -1323,7 +1323,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, { worker });
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
 
         const auto controller = ResolveTablet(runtime, info.ControllerId);
         TBlockEvents<NChecksum::TEvSnapshot> holdSnapshot(runtime, [&](const auto& ev) {
@@ -1367,7 +1366,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto info = StartReplication(env);
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto first = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, first);
+        const auto second = RegisterSecondWorker(env, info.ControllerId, first);
         auto checkpoint = Checkpoint();
         auto result = checkpoint;
         auto* digest = SetResult(result, Ydb::StatusIds::SUCCESS).MutableChecksum();
@@ -1483,7 +1482,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, { worker });
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         TBlockEvents<NChecksum::TEvResult> holdLocalResult(runtime);
         auto control = Checkpoint();
         ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
@@ -1513,7 +1511,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, {worker});
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
 
         auto control = Checkpoint();
         ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
@@ -1583,7 +1580,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, { worker });
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         auto expectCounters = [&](ui64 inProgress, ui64 ok, ui64 mismatches, ui64 failures) {
             const auto response = env.Send<TEvTablet::TEvGetCountersResponse>(
                 info.ControllerId, new TEvTablet::TEvGetCounters());
@@ -1647,7 +1643,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
         // A newer pending attempt still exposes the last completed comparison.
         auto waiting = Checkpoint(100, 30);
-        RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, worker);
+        RegisterSecondWorker(env, info.ControllerId, worker);
         env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, waiting));
         const auto pending = DescribeReplication(env, info);
         const auto& pendingStatus = pending->Get()->Record.GetTargets(0).GetChecksumStatus();
@@ -1671,7 +1667,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, { worker });
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         auto readStatus = [&] {
             return DescribeReplication(env, info)->Get()->Record.GetTargets(0).GetChecksumStatus();
         };

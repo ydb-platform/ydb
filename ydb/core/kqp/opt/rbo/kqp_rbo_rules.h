@@ -507,7 +507,20 @@ public:
 class TExpandViewIndexReadRule: public ISimplifiedRule {
 public:
     TExpandViewIndexReadRule()
-        : ISimplifiedRule("Expand view index read") {
+        : ISimplifiedRule("Expand view index read", ERuleProperties::RequireParents) {
+    }
+
+    virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
+/**
+ * Apply an unordered LIMIT and OFFSET to the qualifying index keys before fetching the main table rows.
+ */
+class TPushLimitThroughIndexLookupRule: public ISimplifiedRule {
+public:
+    TPushLimitThroughIndexLookupRule()
+        : ISimplifiedRule("Push limit through index lookup", ERuleProperties::RequireParents) {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;

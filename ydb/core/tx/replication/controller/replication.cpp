@@ -185,15 +185,6 @@ public:
         return result;
     }
 
-    TVector<ITarget*> GetTargets() const {
-        TVector<ITarget*> result;
-        result.reserve(Targets.size());
-        for (const auto& [_, target] : Targets) {
-            result.push_back(target.Ptr.Get());
-        }
-        return result;
-    }
-
     const TVector<TString>& GetTargetTablePaths() const {
         if (!TargetTablePaths) {
             TargetTablePaths.reserve(Targets.size());

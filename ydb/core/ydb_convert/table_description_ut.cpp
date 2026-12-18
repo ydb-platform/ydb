@@ -3,6 +3,7 @@
 
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/testlib/actor_helpers.h>

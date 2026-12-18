@@ -278,7 +278,7 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::InitialRoundDone>(state.InitialRoundDone),
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
         NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId),
-        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedCount));
+        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedObjects.size()));
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));
     } else {

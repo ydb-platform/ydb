@@ -99,7 +99,6 @@ public:
             if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {
                 PersistNotReplicatedObjects(db, rid, state.NotReplicatedObjects);
             }
-            state.NotReplicatedCount = result.NotReplicated.size();
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
@@ -903,14 +902,15 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
 
 void TController::UpdateSchemaSyncCounters(ui64 rid) {
     auto replication = Find(rid);
-    if (!replication || !IsSchemaSync(replication->GetConfig())) {
+    // Rows kept at DONE only describe what was left out; nothing degrades any more.
+    if (!replication || !IsSchemaSync(replication->GetConfig()) || replication->GetState() == TReplication::EState::Done) {
         SchemaSyncCounts.erase(rid);
         return UpdateSchemaSyncCounters();
     }
     const auto& state = replication->GetSchemaSync();
     TSchemaSyncCounts counts;
     counts.FailedTargets = CountFailedTargets(*replication);
-    counts.NotReplicatedObjects = state.NotReplicatedCount;
+    counts.NotReplicatedObjects = state.NotReplicatedObjects.size();
     for (const auto& [_, object] : state.Objects) {
         counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
         counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;

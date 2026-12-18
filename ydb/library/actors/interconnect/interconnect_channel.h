@@ -64,9 +64,25 @@ namespace NActors {
 
     struct TExSerializedEventTooLarge : std::exception {
         const ui32 Type;
+        const TString Reason;
+        const ui32 ExpectedBytes;
+        const ui32 SerializedBytes;
+        const ui32 LimitBytes;
+        const size_t Sections;
+        const TActorId Sender;
+        const TActorId Recipient;
+        const TString EventDetails;
 
-        TExSerializedEventTooLarge(ui32 type)
-            : Type(type)
+        TExSerializedEventTooLarge(const TEventHolder& event, TStringBuf reason, ui32 limit, size_t sections)
+            : Type(event.Descr.Type)
+            , Reason(reason)
+            , ExpectedBytes(event.EventSerializedSize)
+            , SerializedBytes(event.EventActuallySerialized)
+            , LimitBytes(limit)
+            , Sections(sections)
+            , Sender(event.Descr.Sender)
+            , Recipient(event.Descr.Recipient)
+            , EventDetails(event.Event ? event.Event->GetSerializationDiagnostics() : TString{})
         {}
     };
 

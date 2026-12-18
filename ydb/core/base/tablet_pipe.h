@@ -91,6 +91,12 @@ namespace NKikimr {
                 Record.SetExtendedFormat(serializationInfo.IsExtendedFormat);
             }
 
+            TString GetSerializationDiagnostics() const override {
+                return TStringBuilder() << "tabletId=" << Record.GetTabletId()
+                    << " innerType=" << Record.GetType()
+                    << " innerBytes=" << (GetPayloadCount() ? GetPayload(0).GetSize() : Record.GetBuffer().size());
+            }
+
             void SetSeqNo(ui64 seqNo) {
                 Record.SetSeqNo(seqNo);
             }

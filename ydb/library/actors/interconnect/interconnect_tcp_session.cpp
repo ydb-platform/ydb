@@ -866,7 +866,15 @@ namespace NActors {
                 YDB_LOG_CRIT_COMP(::NActorsServices::INTERCONNECT, "Serialized event is too large",
                     {"logPrefix", LogPrefix},
                     {"marker", "ICS31"},
-                    {"exType", ex.Type});
+                    {"exType", ex.Type},
+                    {"reason", ex.Reason},
+                    {"expectedBytes", ex.ExpectedBytes},
+                    {"serializedBytes", ex.SerializedBytes},
+                    {"limitBytes", ex.LimitBytes},
+                    {"sections", ex.Sections},
+                    {"sender", ex.Sender},
+                    {"recipient", ex.Recipient},
+                    {"eventDetails", ex.EventDetails});
                 return Terminate(TDisconnectReason::EventTooLarge());
             }
         }

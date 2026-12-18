@@ -310,6 +310,10 @@ def assert_mutation(event, generation, update):
     assert event["method"] == BRIDGE_UPDATE, event
     match = re.fullmatch(r"updates=\[(.*)\] quorum=\[\] expected_generation=(\d+)", event["summary"])
     assert match, event
-    observed = dict(item.split("=", 1) for item in match[1].split(", "))
+    observed = {}
+    for item in match[1].split(", "):
+        pile, state = item.split("=", 1)
+        assert pile not in observed, ("duplicate pile update", pile, event)
+        observed[pile] = state
     assert observed == update, event
     assert int(match[2]) == generation, ("pre-send generation", generation, event)

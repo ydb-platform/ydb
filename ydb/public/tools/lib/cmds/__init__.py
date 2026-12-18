@@ -17,7 +17,7 @@ from yql.essentials.providers.common.proto.gateways_config_pb2 import TGenericCo
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common.types import Erasure
-from ydb.tests.library.harness.daemon import Daemon
+from ydb.tests.library.harness.daemon import Daemon, keep_daemons_at_exit
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.library.harness.kikimr_port_allocator import KikimrFixedPortAllocator
 from library.python.testing.recipe import set_env
@@ -320,6 +320,7 @@ def enable_pqcd(arguments):
 
 
 def deploy(arguments):
+    keep_daemons_at_exit()
     initialize_working_dir(arguments)
     recipe = Recipe(arguments)
 
@@ -503,6 +504,7 @@ def _cleanup_working_dir(arguments):
 
 
 def start(arguments):
+    keep_daemons_at_exit()
     recipe = Recipe(arguments)
     info = recipe.read_metafile()
     for node_id, node_meta in info['nodes'].items():

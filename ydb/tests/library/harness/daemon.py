@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import abc
+import atexit
 import logging
 import os
 import signal
@@ -13,6 +14,29 @@ from ydb.tests.library.common.wait_for import wait_for
 
 
 logger = logging.getLogger(__name__)
+
+# Strong references: a daemon object dropped by the test must still be killed.
+_started_daemons = set()
+_kill_daemons_at_exit = True
+
+
+def keep_daemons_at_exit():
+    """For tools that start a cluster and leave it running on purpose, e.g. recipes and local_ydb."""
+    global _kill_daemons_at_exit
+    _kill_daemons_at_exit = False
+
+
+# A test is not obliged to stop what it starts, and ya kills the leftovers only when the whole
+# ya make run ends. Until then every forgotten process keeps its memory.
+@atexit.register
+def _kill_started_daemons():
+    if not _kill_daemons_at_exit:
+        return
+    for daemon in list(_started_daemons):
+        try:
+            daemon.kill_at_exit()
+        except Exception:
+            logger.exception("Failed to kill a daemon at exit")
 
 
 def _extract_stderr_details(stderr_file, max_lines=0):
@@ -133,6 +157,7 @@ class Daemon(object):
             wait=False,
             core_pattern=self.__core_pattern,
         )
+        _started_daemons.add(self)
         wait_for(self.is_alive, self.__timeout)
 
         if not self.is_alive():
@@ -219,6 +244,16 @@ class Daemon(object):
                 )
         else:
             self.logger.warning("Exit code is not checked, cos binary was stopped by sigkill")
+
+    def kill_at_exit(self):
+        if self.__daemon is None or not self.__daemon.running:
+            return
+        self.logger.warning("Process %d was not stopped by the test, killing it", self.__daemon.process.pid)
+        self.__daemon.process.kill()
+        try:
+            self.__daemon.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
 
     def kill(self):
         if not self.__check_can_launch_stop("kill"):

@@ -1162,6 +1162,38 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
     }
 
+    // A refused adoption retries like a failed round, not after the full poll interval.
+    Y_UNIT_TEST(RefusedAdoptionRetriesSoon) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src", {}, {}, "root@builtin", 0, 600);
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        const auto ids = TargetsByPath(env.Describe());
+        const TString stream = env.Describe().GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` DROP CHANGEFEED `" << stream << "`;");
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: /Root/src/t1 lacks changefeed " + stream;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
+            << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted within the failure retry",
+            TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
     // B answers the listings, A only DescribeTable: A's changefeed does not vouch for B's table with the same TxId.
     Y_UNIT_TEST(UpgradedCatalogChecksTheChangefeedOnTheListedTable) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});

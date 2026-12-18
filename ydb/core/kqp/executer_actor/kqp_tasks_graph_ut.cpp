@@ -99,7 +99,7 @@ struct TTaskDistribution {
     // stage by its transaction-local index, while the graph keys stages by a graph-wide unique StageId.
     TVector<ui64> StageIdBases;
 
-    THashMap<TStageId, TVector<NKikimrTxDataShard::TKqpReadRangesSourceSettings>> SampledSources;
+    THashMap<TStageId, TVector<NKikimrTxDataShard::TKqpReadRangesSourceSettings>> ReadRangesSources;
 
     TStageId Key(ui32 txIdx, ui32 stageIdx) const {
         return TStageId(txIdx, StageIdBases.at(txIdx) + stageIdx);
@@ -164,6 +164,9 @@ struct TBuildConfig {
     // across node IDs 1..NodeCount.  Ignored when ShardToNode is non-empty.
     ui32 NodeCount = 1;
 
+    // Sampled sources are always collected; optionally inspect ordinary read-range sources too.
+    bool CollectReadRangesSources = false;
+
     // Available memory per node (bytes), stored in TKqpNodeResources for
     // TKqpPlanner.  Does NOT affect BuildAllTasks() task counts.
     ui64 MemoryBytesPerNode = 8ULL << 30;
@@ -179,6 +182,10 @@ struct TBuildConfig {
     ui64 NodeTotalMemoryBytes = 0;
     ui32 NodeComputeActors = 0;
 
+    // Nodes in the resource snapshot that own no shards, like the compute-only nodes of a database. Get IDs right
+    // after the shard-owning ones.
+    ui32 ExtraNodeCount = 0;
+
     // Emit the resource snapshot in descending node-id order instead of ascending.
     //
     // The snapshot order becomes TMaxTasksGraph::NodeIdByIdx (AddNodes), which is the order PlaceTasks() lays tasks
@@ -188,6 +195,9 @@ struct TBuildConfig {
     // production the RM board delivers the snapshot in arbitrary order, so reversing it here is a legitimate
     // scenario - and the only way to make that difference observable.
     bool ReverseSnapshotNodeOrder = false;
+
+    // Simulate an executer distinct from the node that owns a pruned shard.
+    TPlacementParams Placement = {};
 };
 
 namespace {
@@ -289,6 +299,9 @@ public:
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
+        if (Config.Placement.ExecuterNodeId) {
+            Graph->GetMeta().ExecuterId = NActors::TActorId(Config.Placement.ExecuterNodeId, 0, 1, 0);
+        }
         Graph->GetMeta().UserRequestContext = MakeIntrusive<TUserRequestContext>(
             "test-build-tasks", "/Root", "test-session");
 
@@ -352,11 +365,18 @@ public:
         // GetUsableThreads() reads the actor-system pool, not the snapshot.
         TVector<NKikimrKqp::TKqpNodeResources> snapshot;
         {
+            TVector<ui64> nodeIds;
             THashSet<ui64> seen;
             for (const auto& [_, nodeId] : shardToNode) {
-                if (!seen.insert(nodeId).second) {
-                    continue;
+                if (seen.insert(nodeId).second) {
+                    nodeIds.push_back(nodeId);
                 }
+            }
+            const ui64 maxNodeId = nodeIds.empty() ? 0 : *std::max_element(nodeIds.begin(), nodeIds.end());
+            for (ui32 i = 1; i <= Config.ExtraNodeCount; ++i) {
+                nodeIds.push_back(maxNodeId + i);
+            }
+            for (const ui64 nodeId : nodeIds) {
                 auto& res = snapshot.emplace_back();
                 res.SetNodeId(nodeId);
                 if (Config.MemoryBytesPerNode > 0) {
@@ -377,7 +397,7 @@ public:
             std::reverse(snapshot.begin(), snapshot.end());
         }
 
-        Graph->BuildAllTasks({}, snapshot, nullptr);
+        Graph->BuildAllTasks({}, snapshot, nullptr, Config.Placement);
 
         // Mirror the executer's placement phase. On revisions where BuildAllTasks() does not assign nodes itself,
         // TKqpPlanner stamps Meta.ExpectedNodeId here; on revisions where BuildAllTasks() already placed every task
@@ -400,8 +420,8 @@ public:
                     ++reply->Result.UnplacedTasks;
                 }
                 for (const auto& input : task.Inputs) {
-                    if (input.Meta.SourceSettings && input.Meta.SourceSettings->HasSampling()) {
-                        reply->Result.SampledSources[stageId].push_back(*input.Meta.SourceSettings);
+                    if (input.Meta.SourceSettings && (Config.CollectReadRangesSources || input.Meta.SourceSettings->HasSampling())) {
+                        reply->Result.ReadRangesSources[stageId].push_back(*input.Meta.SourceSettings);
                     }
                 }
             }
@@ -652,7 +672,7 @@ private:
 // Usage:
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<8>) { ... }
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<>)  { ... }
-template<ui32 N = 0>
+template<ui32 N = 0, bool BroadPrograms = false>
 class TKqpTasksGraphBuildFixture : public NUnitTest::TBaseFixture {
 public:
     void SetUp(NUnitTest::TTestContext& /* unused */) override {
@@ -661,6 +681,9 @@ public:
             .SetUseRealThreads(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
         ConfigureSettings(settings);
+        if constexpr (BroadPrograms) {
+            settings.AppConfig.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(true);
+        }
 
         if constexpr (N > 0) {
             using TExecutor = NKikimrConfig::TActorSystemConfig::TExecutor;
@@ -907,6 +930,61 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
+    // SPI-243286: the only pruned shard is assigned to node 1. Node 2 owns no
+    // shards and runs the executer. Check the source itself, not just the result stage.
+    template<bool BroadPrograms>
+    void CheckPointLookupPlacement(TKqpTasksGraphBuildFixture<4, BroadPrograms>& fixture) {
+        fixture.Execute(R"(
+            CREATE TABLE `/Root/Lookup` (Key Uint64 NOT NULL, Value String, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 4);
+        )");
+        TBuildConfig config;
+        config.ExtraNodeCount = 1;
+        config.CollectReadRangesSources = true;
+        config.Placement.ExecuterNodeId = 2;
+        config.Placement.LocalMemory = config.MemoryBytesPerNode;
+        config.Placement.LocalExecutionUnits = 8;
+
+        auto check = [&](TStringBuf projection) {
+            const TString sql = TStringBuilder() << "SELECT " << projection << " FROM `/Root/Lookup` WHERE Key = 42ul;";
+            const auto dist = fixture.BuildTasks(sql, config);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.ReadRangesSources.size(), 1, sql);
+            const auto& [stage, sources] = *dist.ReadRangesSources.begin();
+            UNIT_ASSERT_VALUES_EQUAL_C(sources.size(), 1, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.Total(), 1, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.TasksPerStageNode.at(stage).at(2), 1, sql);
+        };
+        check("Key");
+        check("Key AS exist");
+        check("1 AS exist");
+    }
+
+    Y_UNIT_TEST_F(PointLookupPlacement, TKqpTasksGraphBuildFixture<4>) {
+        CheckPointLookupPlacement(*this);
+    }
+
+    using TBroadProgramsFixture = TKqpTasksGraphBuildFixture<4, true>;
+    Y_UNIT_TEST_F(PointLookupPlacementBroadPrograms, TBroadProgramsFixture) {
+        CheckPointLookupPlacement(*this);
+    }
+
+    Y_UNIT_TEST_F(ProjectionPreservesDistributedRead, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Lookup` (Key Uint64 NOT NULL, Value String, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 4);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        config.ExtraNodeCount = 1;
+        config.Placement.ExecuterNodeId = 5;
+        config.CollectReadRangesSources = true;
+        const auto dist = BuildTasks("SELECT 1 AS exist FROM `/Root/Lookup`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& [stage, sources] = *dist.ReadRangesSources.begin();
+        UNIT_ASSERT_VALUES_EQUAL(sources.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStageNode.at(stage).size(), 4);
+    }
+
     Y_UNIT_TEST_F(SamplingBudgetAcrossNodes, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(
             CREATE TABLE `/Root/Sampled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
@@ -919,8 +997,8 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             WITH (sampling_rate="0.5", sampling_seed="42", sampling_memtable_stride="16");
         )", config);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 1);
-        const auto& [stageId, sources] = *dist.SampledSources.begin();
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& [stageId, sources] = *dist.ReadRangesSources.begin();
         UNIT_ASSERT(sources.size() > 1);
         UNIT_ASSERT(sources.size() <= 12);
         UNIT_ASSERT(dist.TasksPerStageNode.at(stageId).size() > 1);
@@ -953,11 +1031,11 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             SELECT SUM(Value) FROM `/Root/SampledB` WITH (sampling_rate="0.5", sampling_seed="43");
         )", config);
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 2);
         ui64 slots = 0;
         ui32 actors = 0;
         ui32 ranges = 0;
-        for (const auto& [_, sources] : dist.SampledSources) {
+        for (const auto& [_, sources] : dist.ReadRangesSources) {
             UNIT_ASSERT(!sources.empty());
             actors += sources.size();
             for (const auto& source : sources) {
@@ -980,8 +1058,8 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
             SELECT SUM(Value) FROM `/Root/Sampled` WITH (sampling_rate="0.5", sampling_seed="42");
         )");
 
-        UNIT_ASSERT_VALUES_EQUAL(dist.SampledSources.size(), 1);
-        const auto& sources = dist.SampledSources.begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& sources = dist.ReadRangesSources.begin()->second;
         UNIT_ASSERT(!sources.empty());
         UNIT_ASSERT(sources.size() <= 2);
         ui64 slots = 0;

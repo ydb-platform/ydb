@@ -537,6 +537,106 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
+    Y_UNIT_TEST_TWIN(ImportDataWaitsForSchemaPublication, WithTimeout) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        const auto shards = GetTableShards(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(), tablePath);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+        const auto operationTimeout = TDuration::Seconds(10);
+        if constexpr (WithTimeout) {
+            runtime.SetFastSimulatedTime(false);
+            importSettings.OperationTimeout(operationTimeout).ClientTimeout(TDuration::Minutes(1));
+        }
+
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> upload(runtime);
+        auto pending = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData upload before ALTER", [&] { return !upload.empty(); });
+        const auto rpc = upload.front()->Sender;
+        const auto oldVersion = upload.front()->Get()->Record.GetSchemaVersion();
+        UNIT_ASSERT(oldVersion);
+        runtime.EnableScheduleForActor(rpc);
+        upload.Stop();
+
+        // Delay publication to the replicas themselves, so even a synchronized lookup
+        // returns the old version while the DataShard has already applied the ALTER.
+        NActors::TBlockEvents<NSchemeBoard::NInternalEvents::TEvUpdate> publications(runtime, [&](const auto& ev) {
+            return ev->Get()->GetPath() == tablePath;
+        });
+        bool shardChanged = false;
+        auto changed = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](const auto& ev) {
+            shardChanged |= ev->Get()->Record.GetOrigin() == shards.front();
+        });
+        auto query = kikimr.GetQueryClient();
+        auto alter = query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD COLUMN Extra Int32",
+            NYdb::NQuery::TTxControl::NoTx());
+        runtime.WaitFor("DataShard schema changed before publication", [&] {
+            return shardChanged && !publications.empty();
+        });
+
+        bool mismatch = false;
+        auto response = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() == rpc) {
+                mismatch |= ev->Get()->Record.GetStatus() == NKikimrTxDataShard::TError::SCHEME_CHANGED;
+            }
+        });
+        NActors::TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> sync(runtime, [&](const auto& ev) {
+            return ev->Sender == rpc && ev->Get()->Request->ResultSet.front().SyncVersion;
+        });
+        bool staleSync = false;
+        auto lookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() == rpc) {
+                const auto& entry = ev->Get()->Request->ResultSet.front();
+                UNIT_ASSERT_VALUES_EQUAL(entry.Status, NSchemeCache::TSchemeCacheNavigate::EStatus::Ok);
+                staleSync |= entry.TableId.SchemaVersion == oldVersion;
+            }
+        });
+        upload.Unblock();
+        const auto importFinished = [&] { return pending.HasValue() || pending.HasException(); };
+        runtime.WaitFor("ImportData synchronized schema lookup", [&] { return !sync.empty() || importFinished(); });
+        UNIT_ASSERT(mismatch);
+        UNIT_ASSERT(!sync.empty());
+        sync.Unblock(1);
+        runtime.WaitFor("ImportData waits for publication", [&] { return !sync.empty() || importFinished(); });
+        UNIT_ASSERT(staleSync);
+        UNIT_ASSERT_C(!sync.empty(), "ImportData terminated before the new schema could be published");
+
+        if constexpr (WithTimeout) {
+            NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> retries(runtime);
+            runtime.AdvanceCurrentTime(operationTimeout);
+            runtime.WaitFor("ImportData operation timeout", importFinished, TDuration::Seconds(5));
+            const auto result = pending.ExtractValue();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::TIMEOUT, result.GetIssues().ToString());
+            publications.Stop().Unblock();
+            sync.Stop().Unblock();
+            const auto altered = runtime.WaitFuture(alter);
+            UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT(retries.empty());
+        } else {
+            publications.Stop().Unblock();
+            sync.Stop().Unblock();
+            const auto altered = runtime.WaitFuture(alter);
+            UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+            const auto result = runtime.WaitFuture(pending);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key FROM `/Root/Test` ORDER BY Key",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson(WithTimeout ? "[[1u]]" : "[[1u];[2u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
     Y_UNIT_TEST_TWIN(ImportDataRejectsStaleSchema, DuringDefaultBackfill) {
         TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();

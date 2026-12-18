@@ -45,6 +45,14 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     using TColumnInfo = TSysTables::TTableColumnInfo;
 
     static constexpr TDuration MAX_TIMEOUT = TDuration::Minutes(5);
+    static constexpr TDuration SCHEMA_REFRESH_DELAY = TDuration::MilliSeconds(100);
+    static constexpr ui64 SCHEMA_REFRESH_WAKEUP = 1;
+
+    enum class ESchemaRefreshReason {
+        None,
+        ColumnBuild,
+        SchemaMismatch,
+    };
 
     static TVector<NScheme::TTypeInfo> MakeKeyColumnTypes(const TNavigate::TEntry& entry) {
         TVector<NScheme::TTypeInfo> result;
@@ -129,23 +137,31 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = TNavigate::OpTable;
-        entry.SyncVersion = SchemaRefreshRequested;
+        entry.SyncVersion = SchemaRefreshReason != ESchemaRefreshReason::None;
         entry.Path = NKikimr::SplitPath(Request->NormalizePath(GetProtoRequest()->path()));
 
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()));
         Become(&TThis::StateResolvePath);
     }
 
-    void RefreshSchema() {
-        SchemaRefreshRequested = true;
+    void RefreshSchema(ESchemaRefreshReason reason, TString error) {
+        SchemaRefreshReason = reason;
+        SchemaRefreshError = std::move(error);
         ResolvePath();
     }
 
     STATEFN(StateResolvePath) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
-            sFunc(TEvents::TEvWakeup, ReplyTimeout);
+            hFunc(TEvents::TEvWakeup, HandleResolvePathWakeup);
         }
+    }
+
+    void HandleResolvePathWakeup(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag != SCHEMA_REFRESH_WAKEUP || AppData()->TimeProvider->Now() >= Deadline) {
+            return ReplyTimeout();
+        }
+        ResolvePath();
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -185,16 +201,24 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         if (buildingColumn != entry.Columns.end()) {
             const TString error = TStringBuilder() << "ImportData is unavailable while column "
                 << buildingColumn->second.Name << " is being built";
-            if (!SchemaRefreshRequested) {
+            if (SchemaRefreshReason == ESchemaRefreshReason::None) {
                 SaveSchema(entry);
-                SchemaRefreshError = error;
-                return RefreshSchema();
+                return RefreshSchema(ESchemaRefreshReason::ColumnBuild, error);
             }
             return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, error);
         }
 
-        if (SchemaRefreshError && !HasCompatibleSchema(entry)) {
-            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, *SchemaRefreshError);
+        if (SchemaRefreshReason == ESchemaRefreshReason::SchemaMismatch
+                && entry.TableId.HasSamePath(KeyDesc->TableId)
+                && entry.TableId.SchemaVersion <= KeyDesc->TableId.SchemaVersion) {
+            // DataShard may apply the schema before it is published to SchemeBoard.
+            // Keep the original schema for compatibility checks until publication catches up.
+            Schedule(SCHEMA_REFRESH_DELAY, new TEvents::TEvWakeup(SCHEMA_REFRESH_WAKEUP));
+            return;
+        }
+
+        if (SchemaRefreshReason != ESchemaRefreshReason::None && !HasCompatibleSchema(entry)) {
+            return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, SchemaRefreshError);
         }
 
         SaveSchema(entry);
@@ -519,9 +543,8 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         case NKikimrTxDataShard::TError::OK:
             return Reply(MakeOperation(StatusIds::SUCCESS));
         case NKikimrTxDataShard::TError::SCHEME_CHANGED:
-            if (!SchemaRefreshRequested) {
-                SchemaRefreshError = record.GetErrorDescription();
-                return RefreshSchema();
+            if (SchemaRefreshReason == ESchemaRefreshReason::None) {
+                return RefreshSchema(ESchemaRefreshReason::SchemaMismatch, record.GetErrorDescription());
             }
             [[fallthrough]];
         case NKikimrTxDataShard::TError::SCHEME_ERROR:
@@ -592,8 +615,8 @@ private:
     TInstant Deadline;
     TActorId TimeoutTimer;
     TSchedulerCookieHolder TimeoutCookie;
-    bool SchemaRefreshRequested = false;
-    TMaybe<TString> SchemaRefreshError;
+    ESchemaRefreshReason SchemaRefreshReason = ESchemaRefreshReason::None;
+    TString SchemaRefreshError;
 
 }; // TImportDataRPC
 

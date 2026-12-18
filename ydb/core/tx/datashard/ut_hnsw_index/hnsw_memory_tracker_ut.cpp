@@ -224,6 +224,23 @@ namespace NKikimr::NDataShard {
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 30);
         }
 
+        Y_UNIT_TEST(ColdBuildReservationCanUseAPartialChunk) {
+            THnswCacheMemoryTracker tracker;
+            auto consumer = MakeIntrusive<TTestMemoryConsumer>();
+            tracker.SetConsumer(consumer);
+            tracker.SetLimit(6_MB);
+            ui64 reserved = 0;
+            UNIT_ASSERT(tracker.TryGrowColdBuildReservation(4_MB + 1, reserved, 1));
+            UNIT_ASSERT_VALUES_EQUAL(reserved, 6_MB);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 6_MB);
+
+            UNIT_ASSERT(!tracker.TryGrowColdBuildReservation(6_MB + 1, reserved, 1));
+            UNIT_ASSERT_VALUES_EQUAL(reserved, 6_MB);
+            tracker.Release(reserved, 1);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 8_MB);
+        }
+
         Y_UNIT_TEST(AdmissionRetirementKeepsReservationsCharged) {
             THnswCacheMemoryTracker tracker;
             tracker.SetLimit(100);

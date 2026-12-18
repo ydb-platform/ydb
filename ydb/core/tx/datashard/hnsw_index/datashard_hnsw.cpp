@@ -80,15 +80,12 @@ namespace NKikimr::NDataShard {
                     return EScan::Final;
                 }
                 const auto required = graphBytes + count * cells[0].Size();
-                if (required > Reservation->Bytes) {
-                    const ui64 additional = required - Reservation->Bytes;
-                    if (!Reservation->Tracker->TryAcquire(additional, Reservation->Owner)) {
-                        Failed = true;
-                        MemoryExhausted = true;
-                        return EScan::Final;
-                    }
-                    Reservation->Bytes += additional;
+                if (required > Reservation->Bytes && !ReserveInputMemory(required)) {
+                    Failed = true;
+                    MemoryExhausted = true;
+                    return EScan::Final;
                 }
+                InputMemoryBytes = Max<ui64>(required, ScanMetadataBytes);
                 Rows.emplace_back(std::move(serialized), TString(cells[0].AsBuf()));
                 return EScan::Feed;
             }
@@ -105,6 +102,7 @@ namespace NKikimr::NDataShard {
                 result.BelowMinRows = result.Success && !Rebuilding && (Rows.empty() || Rows.size() < GetHnswMinRows(Settings));
                 result.Success &= !result.BelowMinRows;
                 if (result.Success) {
+                    Reservation->ReduceTo(InputMemoryBytes);
                     const auto connectivity = Settings.has_m() ? Settings.m() : DefaultHnswM;
                     const auto dimension = Settings.vector_dimension();
                     // Set aside the graph budget separately from the scan inputs,
@@ -138,6 +136,18 @@ namespace NKikimr::NDataShard {
             }
 
         private:
+            bool ReserveInputMemory(ui64 required) {
+                if (!Rebuilding) {
+                    return Reservation->Tracker->TryGrowColdBuildReservation(required, Reservation->Bytes, Reservation->Owner);
+                }
+                const ui64 additional = required - Reservation->Bytes;
+                if (!Reservation->Tracker->TryAcquire(additional, Reservation->Owner)) {
+                    return false;
+                }
+                Reservation->Bytes = required;
+                return true;
+            }
+
             struct TReservation {
                 explicit TReservation(std::shared_ptr<THnswCacheMemoryTracker> tracker, ui64 owner)
                     : Tracker(std::move(tracker))
@@ -163,6 +173,7 @@ namespace NKikimr::NDataShard {
             TFinish OnFinish;
             std::vector<std::pair<TString, TString>> Rows;
             size_t KeyBytes = 0;
+            ui64 InputMemoryBytes = ScanMetadataBytes;
             bool Failed = false;
             bool MemoryExhausted = false;
             bool Rebuilding;

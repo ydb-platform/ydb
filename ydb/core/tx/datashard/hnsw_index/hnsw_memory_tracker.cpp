@@ -3,6 +3,7 @@
 #include <util/generic/algorithm.h>
 
 #include <atomic>
+#include <bit>
 #include <utility>
 
 namespace NKikimr::NDataShard {
@@ -85,6 +86,25 @@ namespace NKikimr::NDataShard {
     bool THnswCacheMemoryTracker::TryAcquire(ui64 bytes, ui64 owner, bool requestOnFailure) {
         std::lock_guard guard(Mutex);
         return TryAcquireLocked(bytes, owner, requestOnFailure);
+    }
+
+    bool THnswCacheMemoryTracker::TryGrowColdBuildReservation(ui64 requiredBytes, ui64& reservedBytes, ui64 owner) {
+        std::lock_guard guard(Mutex);
+        Y_DEBUG_ABORT_UNLESS(requiredBytes > reservedBytes);
+        constexpr ui64 MaxPowerOfTwo = ui64{1} << 63;
+        const ui64 targetBytes = requiredBytes <= MaxPowerOfTwo ? std::bit_ceil(requiredBytes) : requiredBytes;
+        const ui64 required = requiredBytes - reservedBytes;
+        const ui64 preferred = targetBytes - reservedBytes;
+        const ui64 available = Limit - Min(Used, Limit);
+
+        // Fill only the available part of the chunk if it covers the current row.
+        // A failed chunk reservation lets the next scan make progress past that row.
+        const ui64 bytes = required <= available ? Min(preferred, available) : preferred;
+        if (!TryAcquireLocked(bytes, owner, true)) {
+            return false;
+        }
+        reservedBytes += bytes;
+        return true;
     }
 
     bool THnswCacheMemoryTracker::TryAcquireOptional(ui64 bytes, ui64 owner) {

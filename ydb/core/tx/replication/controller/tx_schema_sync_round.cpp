@@ -99,6 +99,7 @@ public:
             if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {
                 PersistNotReplicatedObjects(db, rid, state.NotReplicatedObjects);
             }
+            state.LegacyNotReplicatedCount = 0;
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
@@ -910,7 +911,7 @@ void TController::UpdateSchemaSyncCounters(ui64 rid) {
     const auto& state = replication->GetSchemaSync();
     TSchemaSyncCounts counts;
     counts.FailedTargets = CountFailedTargets(*replication);
-    counts.NotReplicatedObjects = state.NotReplicatedObjects.size();
+    counts.NotReplicatedObjects = state.NotReplicatedObjects.size() + state.LegacyNotReplicatedCount;
     for (const auto& [_, object] : state.Objects) {
         counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
         counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;

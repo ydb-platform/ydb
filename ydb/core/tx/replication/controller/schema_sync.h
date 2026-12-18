@@ -74,6 +74,7 @@ struct TSchemaSyncState {
     TVector<TNotReplicatedObject> NotReplicatedObjects; // the last walk's; kept as topic rows at DONE
     THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
     THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
+    ui64 LegacyNotReplicatedCount = 0; // an older controller's count without the list, until a walk replaces it
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);

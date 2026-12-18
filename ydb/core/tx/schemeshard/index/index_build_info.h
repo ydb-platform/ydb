@@ -37,6 +37,8 @@ struct TIndexBuildShardStatus {
     Ydb::StatusIds::StatusCode UploadStatus = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
     TString DebugMessage;
 
+    // Volatile high water for the current generated scan round; durable Processed spans all rounds.
+    TMeteringStats ReceivedMetering = TMeteringStatsHelper::ZeroValue();
     TMeteringStats Processed = TMeteringStatsHelper::ZeroValue();
 
     TIndexBuildShardStatus(TSerializedTableRange range, TString lastKeyAck);
@@ -444,6 +446,10 @@ public:
     bool ApplyTxDone = false;
     bool UnlockTxDone = false;
     bool DropColumnsTxDone = false;
+    TInstant CleanupRetryAt;
+    ui32 CleanupRetryCount = 0;
+    bool CleanupRetryReady = false;
+    bool CleanupAllocationPending = false;
     bool CreateBuildSequenceTxDone = false;
     bool TxIdAllocationRequested = false;
 

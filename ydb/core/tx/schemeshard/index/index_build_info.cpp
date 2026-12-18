@@ -1,7 +1,9 @@
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/engine/mkql_keys.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <yql/essentials/core/histogram/eq_height_histogram_reader.h>
 #include <yql/essentials/minikql/computation/presort.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
@@ -15,6 +17,35 @@ namespace NKikimr {
 namespace NSchemeShard {
 
 using namespace NKikimr::NSchemeShard;
+
+bool TIndexBuildInfo::TColumnBuildInfo::FillAlterColumnDescription(NKikimrSchemeOp::TColumnDescription& column) const {
+    NScheme::TTypeInfo typeInfo;
+    TString typeMod;
+    Ydb::StatusIds::StatusCode status;
+    TString error;
+    if (!ExtractColumnTypeInfo(typeInfo, typeMod, DefaultFromLiteral.type(), status, error)) {
+        return false;
+    }
+
+    column.SetType(NScheme::TypeName(typeInfo, typeMod));
+    column.SetName(ColumnName);
+    if (DefaultFromExpression) {
+        *column.MutableDefaultFromExpression() = *DefaultFromExpression;
+    } else if (IsFromSequence()) {
+        // Use the table-local leaf name, matching the create-table convention.
+        column.SetDefaultFromSequence(DefaultFromSequence);
+    } else {
+        column.MutableDefaultFromLiteral()->CopyFrom(DefaultFromLiteral);
+    }
+    column.SetIsBuildInProgress(true);
+    if (!FamilyName.empty()) {
+        column.SetFamilyName(FamilyName);
+    }
+    if (NotNull) {
+        column.SetNotNull(NotNull);
+    }
+    return true;
+}
 
 TIndexBuildShardStatus::TIndexBuildShardStatus(TSerializedTableRange range, TString lastKeyAck)
     : Range(std::move(range))

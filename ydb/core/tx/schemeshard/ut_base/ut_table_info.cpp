@@ -689,7 +689,6 @@ Y_UNIT_TEST(MergeWalkStopsAtWidthCap) {
     const TShardIdx middleShard = table->GetPartitions()[50]->ShardIdx;
     TVector<TShardIdx> shardsToMerge;
     TString reason;
-    bool mergeByLoad = false;
     const bool canMerge = table->CheckCanMergePartitions(
         splitSettings,
         forceSettings,
@@ -722,7 +721,6 @@ Y_UNIT_TEST(MergeWalkWidthCapConfigurable) {
     const TShardIdx middleShard = table->GetPartitions()[50]->ShardIdx;
     TVector<TShardIdx> shardsToMerge;
     TString reason;
-    bool mergeByLoad = false;
     const bool canMerge = table->CheckCanMergePartitions(
         splitSettings,
         forceSettings,

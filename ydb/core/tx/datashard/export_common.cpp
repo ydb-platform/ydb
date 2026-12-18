@@ -1,5 +1,6 @@
 #include "export_common.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
@@ -47,7 +48,8 @@ static TMaybe<Ydb::Table::CreateTableRequest> GenRowTableScheme(
     scheme.mutable_primary_key()->CopyFrom(tableDesc.GetKeyColumnNames());
 
     FillTableBoundary(scheme, tableDesc, mkqlKeyType);
-    FillIndexDescription(scheme, tableDesc);
+    const bool physicalBloomOnly = HasAppData() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+    FillIndexDescription(scheme, tableDesc, physicalBloomOnly);
 
     FillStorageSettings(scheme, tableDesc);
     FillColumnFamilies(scheme, tableDesc);

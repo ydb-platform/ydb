@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/formats/arrow/program/index_check
     ydb/library/actors/core
     ydb/library/conclusion
+    ydb/library/conclusion/verify
     ydb/library/services
     yql/essentials/core/arrow_kernels/registry
     yql/essentials/core/arrow_kernels/request

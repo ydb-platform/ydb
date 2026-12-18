@@ -36,6 +36,7 @@
 #include <thread>
 
 #include <algorithm>
+#include <bit>
 #include <map>
 
 namespace NKikimr {
@@ -6681,6 +6682,84 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         TestHnswSmallShardBuildResumesAfterGrowth(false);
     }
 
+    Y_UNIT_TEST(HnswColdBuildGrowsItsReservationAfterMemoryExhaustion) {
+        constexpr ui32 Dimension = 4096;
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetEnableHnswIndex(true).SetDomainName("Root").SetUseRealThreads(false).SetNeedStatsCollectors(true);
+        settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
+        settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
+        TTestHelper helper(settings);
+        auto& runtime = *helper.Server->GetRuntime();
+        const auto cache = runtime.GetLocalServiceId(MakeHnswCacheId());
+
+        ui64 grant = 0;
+        ui64 firstRetryDemand = 0;
+        ui32 attempts = 0;
+        TIntrusivePtr<NMemory::TRegistrantConsumer> consumer;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cache) {
+                if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType) {
+                    consumer = dynamic_cast<NMemory::TRegistrantConsumer*>(ev->Get<NMemory::TEvConsumerRegistered>()->Consumer.Get());
+                } else if (ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                    ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = grant;
+                }
+            } else if (ev->GetTypeRewrite() == TDataShard::HnswIndexBuildResultEvent && ++attempts == 1) {
+                // Sample after the failed scan has released its input buffers.
+                UNIT_ASSERT(consumer);
+                firstRetryDemand = consumer->GetReport().Demand;
+                grant = Min<ui64>(firstRetryDemand, 64_MB);
+            }
+        });
+        helper.CreateCustomTable("cold-build", {{"key", "Uint32", true, false}, {"emb", "String", false, false}},
+            true, {}, [](auto& table) {
+                table.MutableLocalHnswIndex()->MutableHnswIndexDescription()->MutableSettings()->mutable_settings()
+                    ->set_vector_dimension(Dimension);
+            });
+        TStringBuilder write;
+        write << "$embedding = \"";
+        for (ui32 coord = 0; coord < Dimension; ++coord) {
+            write << "\\x00\\x00\\x80\\x3F";
+        }
+        write << "\\x01\";" << R"(
+            $rows = ListMap(ListFromRange(0u, 128u), ($key) -> {
+                RETURN AsStruct($key AS key, $embedding AS emb);
+            });
+            UPSERT INTO `/Root/cold-build` SELECT * FROM AS_TABLE($rows);
+        )";
+        ExecSQL(helper.Server, helper.Sender, write);
+        grant = 4_MB;
+
+        auto* shard = dynamic_cast<TDataShard*>(runtime.FindActor(
+            ResolveTablet(runtime, helper.Tables.at("cold-build").TabletId)));
+        UNIT_ASSERT(shard);
+        const auto& table = *shard->GetUserTables().begin()->second;
+        const auto& indexSettings = table.HnswIndexes.begin()->second.Settings;
+        TString target(indexSettings.vector_dimension() * sizeof(float), '\0');
+        target[2] = '\x80';
+        target[3] = '\x3F';
+        target.push_back('\x01');
+        auto request = helper.GetBaseReadRequest("cold-build", 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        request->Record.ClearSnapshot();
+        AddRangeQuery<ui32>(*request, {}, true, {}, true);
+        auto* top = request->Record.MutableVectorTopK();
+        top->SetColumn(1);
+        top->SetLimit(1);
+        top->SetTargetVector(std::move(target));
+        *top->MutableSettings() = indexSettings;
+        const auto result = helper.SendRead("cold-build", request.release());
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+
+        runtime.WaitFor("cold HNSW retry demand", [&] { return attempts > 0; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(firstRetryDemand, 8_MB);
+        // Graph construction runs on the batch pool, outside simulated time.
+        runtime.WaitFor("cold HNSW build after grant growth", [&] {
+            return bool(shard->GetHnswIndex(table.LocalTid, 2, indexSettings, false));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(attempts, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(shard->GetHnswIndex(table.LocalTid, 2, indexSettings, false)->Size(), 128u);
+    }
+
     Y_UNIT_TEST(HnswSmallShardGrowthDuringScan) {
         TestHnswSmallShardBuildResumesAfterGrowth(true);
     }
@@ -7957,6 +8036,76 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         fixture.Check(*fixture.ReadAt(0), 2);
     }
 
+    Y_UNIT_TEST(HnswRebuildGrowsItsGrantAfterMemoryExhaustion) {
+        THnswIndexFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto service = MakeHnswCacheId();
+        const auto cache = runtime.GetLocalServiceId(service);
+        ui64 memoryOwner = 0;
+        std::optional<ui64> limit;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() != cache) {
+                return;
+            }
+            if (ev->GetTypeRewrite() == TEvHnswCache::TEvPublish::EventType) {
+                memoryOwner = ev->Get<TEvHnswCache::TEvPublish>()->MemoryOwner;
+            } else if (limit && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = *limit;
+            }
+        });
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        const auto original = fixture.Graph(0);
+
+        const auto client = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        const auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+        UNIT_ASSERT(memoryOwner);
+        const auto originalGrant = tracker->GetLimit();
+
+        const TVector<TCell> keyCells{TCell::Make<ui32>(1)};
+        const auto key = TSerializedCellVec::Serialize(keyCells);
+        constexpr ui64 vectorBytes = 2 * sizeof(float) + 1;
+        const auto scanBytes = [&](ui64 rows) {
+            return THnswIndex::EstimateMemoryBytes(rows, 2, 16, 2 * rows * key.size()) + rows * vectorBytes;
+        };
+        const ui64 residentBytes = tracker->GetUsed() + 2 * THnswIndexChanges::EstimateBytes(key, vectorBytes);
+        const ui64 tightGrant = residentBytes + scanBytes(3) - 1;
+        UNIT_ASSERT_LT(tightGrant, originalGrant);
+        limit = tightGrant;
+        tracker->SetLimit(*limit);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (3, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01"),
+                (4, "\x00\x00\x00\x00\x00\x00\x80\xBF\x01");
+        )");
+
+        auto* shard = fixture.Shard();
+        const auto tid = shard->GetUserTables().begin()->second->LocalTid;
+        runtime.WaitFor("HNSW rebuild memory exhaustion", [&] {
+            const auto stats = shard->GetHnswIndexStats(tid, fixture.Id(0));
+            return stats && stats->Rebuilds == 1 && !stats->Building;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(fixture.Graph(0) == original);
+        UNIT_ASSERT_LE(tracker->GetUsed(), tightGrant);
+        // The failed third row requests enough memory to scan all four rows on the retry.
+        const ui64 demand = tracker->GetDemand(memoryOwner);
+        UNIT_ASSERT_VALUES_EQUAL(demand, std::bit_ceil(tightGrant + 1));
+        UNIT_ASSERT_GE(demand, residentBytes + scanBytes(4));
+        UNIT_ASSERT_LE(demand, originalGrant);
+
+        limit = demand;
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.WaitFor("HNSW rebuilt after a larger grant", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > original->GetBaseVersion();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(0)->Size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(shard->GetHnswIndexStats(tid, fixture.Id(0))->Rebuilds, 2u);
+    }
+
     Y_UNIT_TEST(HnswIndexKeepsHistoricalAndProjectedOnlyWrites) {
         THnswIndexFixture fixture;
         fixture.WarmAll();
@@ -8972,6 +9121,78 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(requests, 2u);
         UNIT_ASSERT_GT(runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); }), 0u);
+    }
+
+    Y_UNIT_TEST(HnswReclaimableGraphsExcludeReadersAndInFlightRebuilds) {
+        THnswIndexFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto cache = runtime.GetLocalServiceId(MakeHnswCacheId());
+        const auto shard = ResolveTablet(runtime, fixture.Helper.Tables.at("hnsw-lifecycle").TabletId);
+        TIntrusivePtr<NMemory::TRegistrantConsumer> consumer;
+        TAutoPtr<IEventHandle> buildResult;
+        bool holdBuildResult = false;
+        bool forceZeroLimit = false;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == cache) {
+                if (ev->GetTypeRewrite() == NMemory::TEvConsumerRegistered::EventType) {
+                    consumer = dynamic_cast<NMemory::TRegistrantConsumer*>(ev->Get<NMemory::TEvConsumerRegistered>()->Consumer.Get());
+                } else if (forceZeroLimit && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                    ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = 0;
+                }
+            } else if (holdBuildResult && ev->GetRecipientRewrite() == shard
+                    && ev->GetTypeRewrite() == TDataShard::HnswIndexBuildResultEvent) {
+                UNIT_ASSERT(!buildResult);
+                buildResult = ev.Release();
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        fixture.Thresholds[0] = 0;
+        fixture.Alter(0, true);
+        fixture.WarmAll();
+        UNIT_ASSERT(consumer);
+        const auto graphBytes = fixture.Graph(0)->EstimatedMemoryBytes();
+        const auto originalVersion = fixture.Graph(0)->GetBaseVersion();
+        UNIT_ASSERT_GT(graphBytes, 0u);
+        auto waitForReclaimable = [&](ui64 expected) {
+            runtime.WaitFor("HNSW reclaimable bytes", [&] {
+                return consumer->GetReport().Reclaimable == expected;
+            }, TDuration::Seconds(30));
+        };
+
+        waitForReclaimable(graphBytes);
+        auto reader = fixture.Graph(0);
+        UNIT_ASSERT_VALUES_EQUAL(reader->GraphUseCount(), 2u);
+        waitForReclaimable(0);
+        reader.reset();
+        waitForReclaimable(graphBytes);
+
+        holdBuildResult = true;
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
+        )");
+        runtime.WaitFor("HNSW replacement graph", [&] { return bool(buildResult); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Graph(0)->GetBaseVersion(), originalVersion);
+        waitForReclaimable(0);
+
+        holdBuildResult = false;
+        runtime.Send(buildResult.Release(), 0, true);
+        runtime.WaitFor("HNSW replacement installed", [&] {
+            const auto graph = fixture.Graph(0);
+            return graph && graph->GetBaseVersion() > originalVersion;
+        }, TDuration::Seconds(30));
+        const auto rebuiltGraphBytes = fixture.Graph(0)->EstimatedMemoryBytes();
+        waitForReclaimable(rebuiltGraphBytes);
+        UNIT_ASSERT_GT(consumer->GetReport().Used, 0u);
+
+        forceZeroLimit = true;
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.WaitFor("HNSW graph memory released after retirement", [&] {
+            return !fixture.Graph(0) && consumer->GetReport().Used == 0;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(consumer->GetReport().Reclaimable, 0u);
     }
 
     Y_UNIT_TEST(HnswAdmissionEvictsIdleGraphAndRecoversAtSameGrant) {

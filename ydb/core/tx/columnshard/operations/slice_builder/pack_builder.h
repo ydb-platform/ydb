@@ -34,9 +34,11 @@ private:
     const std::vector<TWriteUnit> WriteUnits;
     const NOlap::TWritingContext Context;
     std::optional<std::vector<NArrow::TSerializedBatch>> BuildSlices();
+    void ReplyError(const TString& message, const bool isInternal);
 
 protected:
     virtual void DoExecute(const std::shared_ptr<ITask>& taskPtr) override;
+    virtual void DoOnCannotExecute(const TString& reason) override;
 
 public:
     virtual TString GetTaskClassIdentifier() const override {

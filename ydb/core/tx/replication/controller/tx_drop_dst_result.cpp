@@ -164,6 +164,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     auto* removed = replication.FindTarget(targetId);
     // Members are rows of this target only; nothing else erases them once it is gone.
     EraseSchemaBarrier(db, {rid, targetId});
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
         && HasIndexTargets(replication, *removed))
@@ -209,6 +210,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             SaveGlobalWriteTxs(db);
         }
         IndexBuilds.erase(build);
+    }
+    if (const auto actor = IndexReadyActors.find(key); actor != IndexReadyActors.end()) {
+        Send(actor->second, new TEvents::TEvPoison());
+        IndexReadyActors.erase(actor);
     }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {

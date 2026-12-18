@@ -4,6 +4,7 @@
 #include "ydb_dynamic_config.h"
 #include "ydb_node_config.h"
 #include "ydb_storage_config.h"
+#include "ydb_tablet.h"
 #include "ydb_cluster.h"
 
 #include <ydb/public/lib/ydb_cli/common/command_utils.h>
@@ -128,6 +129,7 @@ TCommandAdmin::TCommandAdmin()
     AddHiddenCommand(std::make_unique<NStorageConfig::TCommandStorageConfig>(false));
     AddCommand(std::make_unique<NCluster::TCommandCluster>());
     AddCommand(std::make_unique<TCommandNode>());
+    AddCommand(std::make_unique<TCommandTablet>());
     AddCommand(std::make_unique<TCommandDatabase>());
 }
 

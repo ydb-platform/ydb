@@ -121,6 +121,7 @@ STFUNC(TController::StateWork) {
 void TController::Cleanup(const TActorContext& ctx) {
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
         replication->Shutdown(ctx);
     }
 
@@ -202,18 +203,23 @@ void TController::Reset() {
     ReplicationsWithSourceOffsetMismatch.clear();
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
     }
     Replications.clear();
     ReplicationsByPathId.clear();
     UpdateLagCounters();
+    SchemaSyncCounts.clear();
+    UpdateSchemaSyncCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    ReplicationsWithProposedFirstCommit.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
     TargetsWithStoppedIndexedTable.clear();
+    TargetsWithDeferredSchemaReport.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
@@ -240,6 +246,13 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
 bool TController::HasPendingAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
+    }) || AnyOf(TargetsWithDeferredSchemaReport, [this, replicationId](const auto& key) {
+        if (key.first != replicationId) {
+            return false;
+        }
+        const auto replication = Find(replicationId);
+        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        return target && target->GetDstState() != TReplication::EDstState::Error;
     })) {
         return true;
     }
@@ -1333,10 +1346,14 @@ void TController::Remove(ui64 id) {
     }
 
     ReplicationsWithSourceOffsetMismatch.erase(id);
+    ReplicationsWithProposedFirstCommit.erase(id);
     it->second->SetLagChangedCallback({});
+    it->second->SetProgressCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);
     UpdateLagCounters();
+    SchemaSyncCounts.erase(id);
+    UpdateSchemaSyncCounters();
 }
 
 } // NController

@@ -77,7 +77,9 @@ public:
                         "Partition mapping migration requires a topic database", ctx);
                     return false;
                 }
-                SharedTableHelper = std::make_unique<TTableHelper>(TableHelper);
+                if (!AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase2()) {
+                    SharedTableHelper = std::make_unique<TTableHelper>(TableHelper);
+                }
                 TableHelper.UseLocalTable(LocalDatabase);
             }
             return true;
@@ -259,7 +261,8 @@ protected:
             Partition = Chooser->GetPartition(TableHelper.PartitionId().value());
         }
         // A missing or inactive local binding may already have an active successor in T0.
-        if (MigrationEnabled && !sharedTableAlreadyRead && !Partition) {
+        if (SharedTableHelper && !AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase2()
+                && !sharedTableAlreadyRead && !Partition) {
             return StartSharedSelect(ctx);
         }
         SeqNo = TableHelper.SeqNo();
@@ -424,7 +427,8 @@ protected:
             LOG_D(
                 "Update the table"
             );
-            if (MigrationEnabled) {
+            // check EnablePartitionMappingTableMigrationPhase2 flag as well because its value could check after init
+            if (SharedTableHelper && !AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase2()) {
                 MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
                 TTableHelper::EUpdateMode mode;
                 if (!PartitionPersisted && !SharedTableHelper->HasOpenTransaction()) {

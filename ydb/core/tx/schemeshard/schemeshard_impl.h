@@ -27,6 +27,7 @@
 #include "schemeshard_types.h"
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
+#include "tx_event_log/service.h"
 
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/hive.h>
@@ -373,6 +374,8 @@ public:
     void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
     struct TTxDatabaseFreeze;
     struct TTxDatabaseFreezeDone;
+
+    void Handle(TEvSchemeShard::TEvReadTxEvents::TPtr& ev, const TActorContext& ctx);
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.
@@ -2385,6 +2388,9 @@ public:
     void SetShardsQuota(ui64 value) override;
 
     NLogin::TLoginProvider LoginProvider;
+    TTxEventLogControls TxEventLogControls;
+    TTxEventLogRepository TxEventLogRepository;
+    std::optional<TTxEventLogService> TxEventLogService;
 
     THolder<TRootShredManager> RootShredManager = nullptr;
     THolder<TTenantShredManager> TenantShredManager = nullptr;

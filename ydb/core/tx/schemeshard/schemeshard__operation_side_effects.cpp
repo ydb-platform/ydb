@@ -251,6 +251,7 @@ void TSideEffects::ApplyOnComplete(TSchemeShard* ss, const TActorContext& ctx) {
     DoTriggerDeleteSystemShards(ss, ctx);
 
     DoFireFullBackupItemDone(ss, ctx);
+    DoPublishTxEvents(ss, ctx);
 
     ResumeLongOps(ss, ctx);
 }
@@ -1080,6 +1081,18 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
     PendingFullBackupItemDone.clear();
 }
 
+void TSideEffects::DoPublishTxEvents(TSchemeShard* ss, const TActorContext& ctx) {
+    if (!ss->TxEventLogService) {
+        PendingTxEvents.clear();
+        return;
+    }
+    if (!PendingTxEvents.empty()) {
+        ss->TxEventLogService->PublishTxEvents(PendingTxEvents, ctx);
+        PendingTxEvents.clear();
+    }
+    ss->TxEventLogService->StartStaleEventsCleanup(ctx);
+}
+
 void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) {
     for (auto& txId: DoneTransactions) {
 
@@ -1144,7 +1157,15 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
             YDB_LOG_NOTICE_CTX(ctx, "Operation and all the parts is done",
                 {"operationId", TOperationId(txId, partId)},
             );
-            ss->RemoveTx(ctx, db, TOperationId(txId, partId), nullptr);
+            const TOperationId operationId(txId, partId);
+            if (AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxEventLog() && ss->TxEventLogService) {
+                if (const auto* txState = ss->FindTx(operationId); txState && !txState->Cancel) {
+                    if (auto event = ss->TxEventLogService->RegisterTxEvent(db, txId, *txState, ctx.Now())) {
+                        PendingTxEvents.push_back(std::move(*event));
+                    }
+                }
+            }
+            ss->RemoveTx(ctx, db, operationId, nullptr);
         }
 
         if (!operation->IsPublished()) {

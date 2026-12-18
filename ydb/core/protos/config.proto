@@ -1818,6 +1818,26 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 1,
             DefaultValue: 1 }];
+        optional uint64 TxEventLogMaxEntries = 22 [(ControlOptions) = {
+            Description: "Max entries retained in SchemeShard tx event log before overflow",
+            MinValue: 1,
+            MaxValue: 1000000,
+            DefaultValue: 100000 }];
+        optional uint64 TxEventLogMaxBatchSize = 23 [(ControlOptions) = {
+            Description: "Max tx events read or purged per transaction",
+            MinValue: 1,
+            MaxValue: 10000,
+            DefaultValue: 1000 }];
+        optional uint64 TxEventLogReadEnabled = 24 [(ControlOptions) = {
+            Description: "Enables reading and background purging of SchemeShard tx event log",
+            MinValue: 0,
+            MaxValue: 1,
+            DefaultValue: 1 }];
+        optional uint64 TxEventLogReadIntervalDelayMs = 25 [(ControlOptions) = {
+            Description: "Minimum delay in milliseconds between consecutive tx event log reads",
+            MinValue: 0,
+            MaxValue: 60000,
+            DefaultValue: 0 }];
     }
 
     message TTCMallocControls {

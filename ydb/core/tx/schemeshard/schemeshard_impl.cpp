@@ -6350,6 +6350,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
         HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressGeneratedCleanup, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
@@ -8596,9 +8597,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
             descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
-            if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                descr->SetDefaultFromSequence(colInfo.DefaultValue);
-            }
+            FillDataShardColumnDefault(colInfo, *descr);
         }
     }
 

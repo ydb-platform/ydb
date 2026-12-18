@@ -15,4 +15,27 @@ inline bool IsVirtualGeneratedColumn(const TTableInfo::TColumn& column) {
     return generatedDesc.ParseFromString(column.DefaultValue) && !generatedDesc.GetStored();
 }
 
+inline void FillDataShardColumnDefault(const TTableInfo::TColumn& column, NKikimrSchemeOp::TColumnDescription& descr) {
+    if (column.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+        descr.SetDefaultFromSequence(column.DefaultValue);
+    } else if (column.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+        NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+        Y_ENSURE(expression.ParseFromString(column.DefaultValue));
+        if (expression.GetStored() && !expression.GetWritable()) {
+            descr.MutableDefaultFromExpression()->Swap(&expression);
+        }
+    }
+}
+
+inline bool ValidateStoredGeneratedSerialDependency(
+    const TTableInfo::TColumn& dependency, const TString& generatedColumnName, TString& error)
+{
+    if (dependency.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+        error = TStringBuilder() << "STORED generated column '" << generatedColumnName
+            << "' cannot depend on Serial column '" << dependency.Name << "'";
+        return false;
+    }
+    return true;
+}
+
 } // namespace NKikimr::NSchemeShard

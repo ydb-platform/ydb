@@ -3,7 +3,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
-#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -89,6 +88,11 @@ ISubOperation::TPtr DropIndexImplTable(const TPath& index, const TOperationId& n
     return CreateDropTable(partId, transaction);
 }
 
+const TIndexBuildInfo* FindBuildInfo(const TSchemeShard& ss, ui64 buildIndexId) {
+    const auto* build = ss.IndexBuilds.FindPtr(TIndexBuildId(buildIndexId));
+    return build ? build->get() : nullptr;
+}
+
 }
 
 TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
@@ -121,6 +125,9 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             "Replication index finalization requires an internal operation on a replica")};
     }
 
+    const auto* buildInfo = FindBuildInfo(*context.SS, config.GetBuildIndexId());
+    const ui32 buildColumnId = buildInfo && buildInfo->IsBuildGeneratedColumn() ? buildInfo->BuildColumns.front().ColumnId : 0;
+
     TVector<ISubOperation::TPtr> result;
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
@@ -143,6 +150,10 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
                     }
                 }
             }
+        }
+        if (buildColumnId) {
+            op->SetBuildColumnId(buildColumnId);
+            op->MutableOutcome()->MutableApplyColumn();
         }
         if (!indexName.empty()) {
             TPath index = table.Child(indexName);
@@ -241,6 +252,9 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             "Replication index cancellation requires an internal operation on a replica")};
     }
 
+    const auto* buildInfo = FindBuildInfo(*context.SS, config.GetBuildIndexId());
+    const ui32 buildColumnId = buildInfo && buildInfo->IsBuildGeneratedColumn() ? buildInfo->BuildColumns.front().ColumnId : 0;
+
     TVector<ISubOperation::TPtr> result;
 
     {
@@ -252,9 +266,11 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetTableName(table.LeafName());
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
+        if (buildColumnId) {
+            op->SetBuildColumnId(buildColumnId);
+        }
 
-        const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-        if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
+        if (buildInfo && buildInfo->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.
             const auto tablePathId = table.Base()->PathId;
             if (auto it = context.SS->TablesWithSnapshots.find(tablePathId); it != context.SS->TablesWithSnapshots.end()) {
@@ -322,6 +338,26 @@ ISubOperation::TPtr DropBuildColumn(TOperationId id, const TTxTransaction& tx, T
 
         if (!checks) {
             return CreateReject(id, checks.GetStatus(), checks.GetError());
+        }
+    }
+
+    const auto* build = FindBuildInfo(*context.SS, config.GetBuildIndexId());
+    const bool generated = config.GetSettings().column_size() == 1 &&
+        config.GetSettings().Getcolumn(0).has_default_from_expression();
+    if (generated || (build && build->IsBuildGeneratedColumn())) {
+        const auto* table = context.SS->Tables.FindPtr(tablePath.Base()->PathId);
+        const ui32 columnId = build && build->IsBuildGeneratedColumn() ? build->BuildColumns.front().ColumnId : 0;
+        const auto* column = table ? (*table)->Columns.FindPtr(columnId) : nullptr;
+        if (!generated || !build || !build->IsBuildGeneratedColumn() || build->DropColumnsTxId != id.GetTxId() ||
+            build->TablePathId != tablePath.Base()->PathId || !columnId ||
+            config.GetSettings().Getcolumn(0).GetColumnId() != columnId ||
+            !column || column->IsDropped() || !column->IsBuildInProgress ||
+            column->Name != config.GetSettings().Getcolumn(0).GetColumnName() ||
+            tx.GetLockGuard().GetOwnerTxId() != ui64(build->LockTxId) ||
+            (build->State != TIndexBuildInfo::EState::Cancellation_DroppingColumns &&
+                build->State != TIndexBuildInfo::EState::Rejection_DroppingColumns))
+        {
+            return CreateReject(id, NKikimrScheme::StatusInvalidParameter, "Generated-column rollback target changed or published");
         }
     }
 

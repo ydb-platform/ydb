@@ -578,8 +578,8 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
         return false;
     }
 
-    if (isAlter && stored) {
-        errStr = "Adding STORED GENERATED columns is not supported";
+    if (isAlter && stored && !col.GetIsBuildInProgress()) {
+        errStr = "Adding a STORED GENERATED column requires a column build operation";
         return false;
     }
 
@@ -631,6 +631,11 @@ bool ValidateGeneratedColumnDependencies(
             }
             if (dependencyColumn->IsGenerated()) {
                 errStr = TStringBuilder() << "Generated column " << columnName << " references another generated column: " << dependency;
+                return false;
+            }
+            if (column.GetDefaultFromExpression().GetStored()
+                && !ValidateStoredGeneratedSerialDependency(*dependencyColumn, columnName, errStr))
+            {
                 return false;
             }
             if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {
@@ -1508,9 +1513,7 @@ TVector<ui32> TTableInfo::FillDescriptionCache(const TString& name, TPathId path
             colDescr->SetSetNotNullInProgress(column.SetNotNullInProgress);
             colDescr->SetIsBuildInProgress(column.IsBuildInProgress);
             colDescr->SetFamily(column.Family);
-            if (column.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                colDescr->SetDefaultFromSequence(column.DefaultValue);
-            }
+            FillDataShardColumnDefault(column, *colDescr);
         }
         for (auto ci : keyColumnIds) {
             TableDescription.AddKeyColumnIds(ci);

@@ -202,7 +202,7 @@ IDataShardChangeCollector* CreateChangeCollector(
         EAsyncIndexKeySizePolicy indexKeySizePolicy)
 {
     const bool hasAsyncIndexes = table.HasAsyncIndexes();
-    const bool hasCdcStreams = table.HasCdcStreams();
+    const bool hasCdcStreams = table.HasCdcStreams() && !table.IsReplicated();
 
     if (!hasAsyncIndexes && !hasCdcStreams) {
         return nullptr;
@@ -231,23 +231,6 @@ IDataShardChangeCollector* CreateChangeCollector(
     Y_ENSURE(dataShard.GetUserTables().contains(tableId));
     const TUserTable& tableInfo = *dataShard.GetUserTables().at(tableId);
     return CreateChangeCollector(dataShard, userDb, groupProvider, db, tableInfo);
-}
-
-IDataShardChangeCollector* CreateAsyncIndexChangeCollector(
-        TDataShard& dataShard,
-        IDataShardUserDb& userDb,
-        IDataShardChangeGroupProvider& groupProvider,
-        NTable::TDatabase& db,
-        const TUserTable& table,
-        EAsyncIndexKeySizePolicy indexKeySizePolicy)
-{
-    if (!table.HasAsyncIndexes()) {
-        return nullptr;
-    }
-
-    auto proxy = MakeHolder<TChangeCollectorProxy>(&dataShard, db, groupProvider);
-    proxy->AddUnderlying(MakeHolder<TAsyncIndexChangeCollector>(&dataShard, userDb, *proxy, indexKeySizePolicy));
-    return proxy.Release();
 }
 
 } // NDataShard

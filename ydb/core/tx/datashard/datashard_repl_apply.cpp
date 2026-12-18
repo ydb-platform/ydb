@@ -332,9 +332,7 @@ public:
             const auto indexKeySizePolicy = userTable.IsReplicated()
                 ? EAsyncIndexKeySizePolicy::SkipOversizedIntermediateKeys
                 : EAsyncIndexKeySizePolicy::Reject;
-            collector.Reset(userTable.IsReplicated()
-                ? CreateAsyncIndexChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy)
-                : CreateChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy));
+            collector.Reset(CreateChangeCollector(*Self, userDb, groupProvider, txc.DB, userTable, indexKeySizePolicy));
             // Previously staged base writes are the logical pre-image for new
             // global-consistency stream records, including after a shard reboot.
             bool hasStagedIndexChanges = false;

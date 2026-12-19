@@ -256,6 +256,7 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvContinueReadSessionCleanup,
         EvEnd,
     };
 
@@ -1424,6 +1425,10 @@ struct TEvPQ {
             error->SetService(service);
             error->SetTimestamp(timestamp.Seconds());
         }
+    };
+
+    struct TEvContinueReadSessionCleanup
+        : TEventLocal<TEvContinueReadSessionCleanup, EvContinueReadSessionCleanup> {
     };
 
     struct TEvBalanceConsumer : TEventLocal<TEvBalanceConsumer, EvBalanceConsumer> {

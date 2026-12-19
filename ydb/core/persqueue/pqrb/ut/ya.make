@@ -20,6 +20,7 @@ SRCS(
     partitions_location_queue_ut.cpp
     scale_and_mirror_ut.cpp
     sdk_balancing_ut.cpp
+    session_cleanup_ut.cpp
     write_partition_ut.cpp
 )
 

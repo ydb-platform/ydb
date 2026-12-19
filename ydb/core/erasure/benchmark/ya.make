@@ -1,14 +1,11 @@
-G_BENCHMARK(erasure-bench)
-
-SIZE(SMALL)
-
-BENCHMARK_OPTS(--benchmark_min_time=0.5s)
+PROGRAM(erasure-bench)
 
 SRCS(
     erasure_bench.cpp
 )
 
 PEERDIR(
+    library/cpp/testing/gbenchmark
     ydb/core/erasure
 )
 

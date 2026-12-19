@@ -1,4 +1,4 @@
-#include "erasure.h"
+#include "erasure_impl.h"
 
 static const char ZeroData[4096] = {0};
 
@@ -177,22 +177,34 @@ namespace NKikimr {
         return bytesProcessed;
     }
 
-    bool ErasureSplit(TErasureType::ECrcMode crcMode, TErasureType erasure, const TRope& whole, std::span<TRope> parts,
-            TErasureSplitContext *context, IRcBufAllocator* allocator) {
+    bool ErasureSplit(TErasureType::ECrcMode crcMode, TErasureType erasure,
+            const TRope& whole, std::span<TRope> parts,
+            TErasureSplitContext* context, IRcBufAllocator* allocator, EErasureBackend backend) {
         Y_ABORT_UNLESS(parts.size() == erasure.TotalPartCount());
-
-        if (erasure.GetErasure() == TErasureType::Erasure4Plus2Block && crcMode == TErasureType::CrcModeNone) {
-            ErasureSplitBlock42Prepare(whole, parts, allocator);
-            if (context) {
-                Y_ABORT_UNLESS(context->MaxSizeAtOnce % 32 == 0);
-                context->Offset += ErasureSplitBlock42(parts, context->Offset, context->MaxSizeAtOnce);
-                return context->Offset == parts[0].size();
-            } else {
-                ErasureSplitBlock42(parts, 0, Max<size_t>());
-                return true;
-            }
+        backend = ResolveErasureBackend(crcMode, erasure, backend);
+        switch (backend) {
+            case EErasureBackend::Block42Optimized:
+                ErasureSplitBlock42Prepare(whole, parts, allocator);
+                if (context) {
+                    Y_ABORT_UNLESS(context->MaxSizeAtOnce % 32 == 0);
+                    context->Offset += ErasureSplitBlock42(parts, context->Offset, context->MaxSizeAtOnce);
+                    return context->Offset == parts[0].size();
+                } else {
+                    ErasureSplitBlock42(parts, 0, Max<size_t>());
+                    return true;
+                }
+            case EErasureBackend::Scalar:
+            case EErasureBackend::Avx2:
+                return ErasureSplitBlock(erasure, whole, parts, context, allocator, backend);
+            case EErasureBackend::Default:
+            case EErasureBackend::Fallback:
+                break;
         }
+        return ErasureSplitFallback(crcMode, erasure, whole, parts);
+    }
 
+    bool ErasureSplitFallback(TErasureType::ECrcMode crcMode, TErasureType erasure,
+            const TRope& whole, std::span<TRope> parts) {
         TDataPartSet p;
         TRope copy(whole);
         copy.Compact();

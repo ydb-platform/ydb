@@ -194,7 +194,7 @@ public:
     TKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
         const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
         const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry,
-        TActorSystem* actorSystem, bool usePessimisticLocks = false)
+        TActorSystem* actorSystem, bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {})
         : Gateway(gateway)
         , Cluster(cluster)
         , TypesCtx(*typesCtx)
@@ -211,6 +211,7 @@ public:
             Config))
         , ActorSystem(actorSystem)
     {
+        OptimizeCtx->OptimizerInput = std::move(optimizerInput);
         if (!Config->GetEnableCompilerOptimizations()) {
             CreateGraphTransformer(typesCtx, sessionCtx, funcRegistry);
             return;
@@ -455,6 +456,7 @@ private:
                 .AddCommonOptimization()
                 .Add(CreateKqpConstantFoldingTransformer(OptimizeCtx, *typesCtx, Config), "ConstantFolding")
                 .Add(CreateKqpColumnStatisticsRequester(Config, *typesCtx, SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, getTrace), "ColumnStatisticsRequester")
+                .Add(CreateKqpJoinKeyCastsTransformer(OptimizeCtx, *typesCtx), "CastJoinKeys")
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
                 .Add(CreateKqpLogOptTransformer(OptimizeCtx, *typesCtx, Config), "LogicalOptimize")
                 .Add(CreateLogicalDataProposalsInspector(*typesCtx), "ProvidersLogicalOptimize")
@@ -493,7 +495,9 @@ private:
                 .AddTypeAnnotationTransformer()
                 .AddPostTypeAnnotation()
                 .Add(CreateKqpBuildPhysicalQueryTransformer(OptimizeCtx, BuildQueryCtx), "BuildPhysicalQuery")
-                .Add(CreateKqpTxsHashFuncPropagateTransformer(*typesCtx, Config), "HashFuncPropagate")
+                .Add(CreateKqpTxsHashFuncPropagateTransformer(Config), "HashFuncPropagate")
+                .AddTypeAnnotationTransformer()
+                .AddPostTypeAnnotation()
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
                 .Build(false);
 
@@ -668,9 +672,9 @@ private:
 TIntrusivePtr<IKqpRunner> CreateKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
     const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
     const TIntrusivePtr<TKqlTransformContext>& transformCtx, const NMiniKQL::IFunctionRegistry& funcRegistry, TActorSystem* actorSystem,
-    bool usePessimisticLocks)
+    bool usePessimisticLocks, TOptimizerInput optimizerInput)
 {
-    return new TKqpRunner(gateway, cluster, typesCtx, sessionCtx, transformCtx, funcRegistry, actorSystem, usePessimisticLocks);
+    return new TKqpRunner(gateway, cluster, typesCtx, sessionCtx, transformCtx, funcRegistry, actorSystem, usePessimisticLocks, std::move(optimizerInput));
 }
 
 } // namespace NKikimr::NKqp

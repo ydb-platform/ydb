@@ -158,6 +158,8 @@ struct TBackupToS3Settings {
     TControlWrapper EnableSysViewPermissionsImport;
     // Coordination Nodes
     TControlWrapper EnableKesusExport;
+    // Secrets
+    TControlWrapper EnableSecretsExport;
 
     TBackupToS3Settings()
         : EnableAsyncReplicationExport(1, 0, 1)
@@ -170,7 +172,8 @@ struct TBackupToS3Settings {
         , EnableExternalTableImport(1, 0, 1)
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
-        , EnableKesusExport(0, 0, 1)
+        , EnableKesusExport(1, 0, 1)
+        , EnableSecretsExport(0, 0, 1)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -190,6 +193,7 @@ struct TBackupToS3Settings {
         TControlBoard::RegisterSharedControl(EnableSysViewPermissionsImport, icb->BackupControls.S3Controls.EnableSysViewPermissionsImport);
 
         TControlBoard::RegisterSharedControl(EnableKesusExport, icb->BackupControls.S3Controls.EnableKesusExport);
+        TControlBoard::RegisterSharedControl(EnableSecretsExport, icb->BackupControls.S3Controls.EnableSecretsExport);
     }
 };
 
@@ -304,7 +308,7 @@ struct TPartitionConfigMerger {
         NKikimrSchemeOp::TPartitionConfig& result,
         const NKikimrSchemeOp::TPartitionConfig& src, const NKikimrSchemeOp::TPartitionConfig& changes,
         const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-        const TAppData* appData, const bool isServerlessDomain, TString& errDescr);
+        const TAppData* appData, const bool isServerlessDomain, TString& errDescr, bool allowDisabledKeyWithPrefixes = false);
 
     static bool ApplyChangesInColumnFamilies(
         NKikimrSchemeOp::TPartitionConfig& result,
@@ -1013,6 +1017,11 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         ui32 SuccessShardCount;
         THashMap<TShardIdx, TTxState::TShardStatus> ShardStatuses;
         ui64 DataTotalSize;
+        TString TableDigest;
+
+        NYql::NDigest::TState GetMergedTableDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     struct TAlterTableInfo : TSimpleRefCount<TAlterTableInfo> {
@@ -1309,6 +1318,7 @@ public:
         bool EnableGeneratedVirtual = false;
         bool EnableDataTiering = false;
         bool EnableDefaultFromExpression = false;
+        bool EnableAddColumnGeneratedVirtual = false;
     };
 
     static TAlterDataPtr CreateAlterData(
@@ -1330,6 +1340,8 @@ public:
 
     void ResetDescriptionCache();
     TVector<ui32> FillDescriptionCache(TPathElement::TPtr pathInfo);
+    // Tablet-free overload for the CopyTable proposal builders and the benchmark.
+    TVector<ui32> FillDescriptionCache(const TString& name, TPathId pathId);
 
     void SetRoom(const TStorageRoom& room) {
         // WARNING: this is legacy support code
@@ -4056,6 +4068,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TMaybe<TString> CancelRequestedBy;
 
+    bool EnableBackupTableChecksum = false;
     bool EnableChecksums = false;
     bool EnablePermissions = false;
     bool IncludeIndexData = false;
@@ -4101,6 +4114,12 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool IsWorking() const {
         return State == EState::Transferring;
+    }
+
+    bool ShouldComputeTableChecksum(ui32 itemIdx) const {
+        return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
+            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+            && Items[itemIdx].ParentIdx == Max<ui32>();
     }
 
     bool IsDropping() const {
@@ -4203,6 +4222,11 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TString Issue;
         TPathId StreamImplPathId;
         TMaybe<NBackup::TEncryptionIV> ExportItemIV;
+        NKikimrSchemeOp::TExportIndexIVs ExportIndexIVs;
+
+        bool HasIndexMapping() const {
+            return ExportIndexIVs.IVsSize() || ExportIndexIVs.ExportPrefixesSize();
+        }
 
         ui32 ParentIdx = Max<ui32>();
         TVector<ui32> ChildItems;
@@ -4240,6 +4264,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
 
+    bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
     TString Issue;
     TVector<TItem> Items;
@@ -4324,6 +4349,10 @@ public:
         });
     }
 
+    bool ShouldValidateTableChecksum() const {
+        return EnableBackupTableChecksum && !GetSkipChecksumValidation();
+    }
+
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {
         return Visit([](const auto& settings) {
             return settings.index_population_mode();
@@ -4388,7 +4417,8 @@ public:
 
     void AddNotifySubscriber(const TActorId& actorId);
 
-    struct TFillItemsFromSchemaMappingResult {
+    struct TResolveItemsFromSchemaMappingResult {
+        TVector<TItem> Items;
         bool Success = true;
         TString ErrorMessage;
         size_t ErrorsCount = 0;
@@ -4413,9 +4443,8 @@ public:
     // - if user specified no items, fills all from schema mapping;
     // - if user specified explicit filtering, takes from schema mapping only those allowed by filter.
     //
-    // Replaces current items list with a new list of items.
     // Generates an error if there are no item explicitly specified by filter.
-    TFillItemsFromSchemaMappingResult FillItemsFromSchemaMapping(TSchemeShard* ss);
+    TResolveItemsFromSchemaMappingResult ResolveItemsFromSchemaMapping(TSchemeShard* ss);
 }; // TImportInfo
 // } // NImport
 

@@ -86,7 +86,7 @@ TString GetUpdateSourceIdQueryFromPath(const TString& path, ESourceIdTableGenera
     }
 }
 
-TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGeneration generation) {
+TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGeneration generation, bool returnPartition) {
     switch (generation) {
         case ESourceIdTableGeneration::SrcIdMeta2:
             return TStringBuilder() << "--!syntax_v1\n"
@@ -98,7 +98,8 @@ TString GetUpdateAccessTimeQueryFromPath(const TString& path, ESourceIdTableGene
                    "DECLARE $AccessTime AS Uint64;\n"
                    "UPDATE `" << path << "` "
                    "SET AccessTime = $AccessTime "
-                   "WHERE Hash = $Hash AND Topic = $Topic AND SourceId = $SourceId AND Partition = $Partition;";
+                   "WHERE Hash = $Hash AND Topic = $Topic AND SourceId = $SourceId AND Partition = $Partition"
+                   << (returnPartition ? " RETURNING Partition;" : ";");
         case ESourceIdTableGeneration::PartitionMapping:
             return TStringBuilder() << "--!syntax_v1\n"
                    "DECLARE $SourceId AS Utf8; "

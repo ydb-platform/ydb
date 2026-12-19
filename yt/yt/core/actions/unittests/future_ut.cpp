@@ -1878,9 +1878,11 @@ TEST_F(TFutureTest, WithDeadlineOnSetValue)
 TEST_F(TFutureTest, WithDeadlineWithError)
 {
     auto deadline = TInstant::Zero();
-    auto result = OKFuture.WithDeadline(deadline, {
-        .Error = TError("Update timed out"),
-    });
+    auto result = OKFuture.WithDeadline(
+        deadline,
+        {
+            .Error = TError("Update timed out"),
+        });
 
     const auto& error = result.GetOrCrash();
     EXPECT_EQ("Update timed out", error.GetMessage());
@@ -1900,9 +1902,11 @@ TEST_F(TFutureTest, WithDeadlineBeforeExpiry)
 TEST_F(TFutureTest, WithDeadlinePreservesCompletedError)
 {
     auto future = MakeFuture<int>(TError("Read failed").With("chunk_id", 42));
-    auto result = future.WithDeadline(TInstant::Zero(), {
-        .Error = TError("Read timed out"),
-    });
+    auto result = future.WithDeadline(
+        TInstant::Zero(),
+        {
+            .Error = TError("Read timed out"),
+        });
 
     EXPECT_EQ(future, result);
     EXPECT_EQ("Read failed", result.GetOrCrash().GetMessage());
@@ -1945,9 +1949,11 @@ TEST_F(TFutureTest, WithDeadlineCancelsInInvoker)
         canceled.Set();
     }));
 
-    auto result = promise.ToFuture().WithDeadline(TInstant::Zero(), {
-        .Invoker = invoker,
-    });
+    auto result = promise.ToFuture().WithDeadline(
+        TInstant::Zero(),
+        {
+            .Invoker = invoker,
+        });
     ASSERT_TRUE(result.IsSet());
     EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
     EXPECT_FALSE(promise.IsCanceled());

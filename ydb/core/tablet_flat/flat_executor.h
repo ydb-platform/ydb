@@ -95,7 +95,7 @@ struct TPendingPartSwitch {
     struct TLoaderStage {
         NTable::TLoader Loader;
         TLargeGlobLoaders Loaders;
-        const NPageCollection::IPageCollection* Fetching = nullptr;
+        ui64 FetchCookie = 0;
 
         TLoaderStage(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents&& pc)
             : Loader(std::move(environment), std::move(pc))
@@ -460,6 +460,8 @@ class TExecutor
     TWaitingSnaps WaitingSnapshots;
 
     ui64 BootAttempt = 0;
+    // Part loads can overlap across boot attempts and share a page collection
+    ui64 LastPartLoadCookie = 0;
     THolder<TPrivatePageCache> PrivatePageCache;
     TPrivatePageCacheBackend PageCache{ PrivatePageCache };
     // Boot steps borrow PageCache and may run while boot logic is destroyed

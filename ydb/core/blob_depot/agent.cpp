@@ -39,6 +39,7 @@ namespace NKikimr::NBlobDepot {
                 agentIt->second.Connection.reset();
                 TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_AGENTS_CONNECTED] -= 1;
                 agentIt->second.ExpirationTimestamp = TActivationContext::Now() + ExpirationTimeout;
+                agentIt->second.ExpirationDeadline = TActivationContext::Monotonic() + ExpirationTimeout;
                 ScheduleCheckExpiredAgents();
             }
         }
@@ -104,6 +105,7 @@ namespace NKikimr::NBlobDepot {
         };
         agent.LastConnectionSequence = it->second.ConnectionSequence;
         agent.ExpirationTimestamp = TInstant::Max();
+        agent.ExpirationDeadline = TMonotonic::Max();
         agent.LastPushedSpaceColor = SpaceMonitor->GetSpaceColor();
         agent.LastPushedApproximateFreeSpaceShare = SpaceMonitor->GetApproximateFreeSpaceShare();
 
@@ -123,6 +125,7 @@ namespace NKikimr::NBlobDepot {
         record->SetApproximateFreeSpaceShare(agent.LastPushedApproximateFreeSpaceShare);
         if (IsHotWriteAdmissionEnabled()) {
             record->SetHotWriteCreditEpoch(agent.LastConnectionSequence);
+            record->SetSupportsHotWriteCreditRefill(true);
         }
 
         for (const auto& [k, v] : ChannelKinds) {
@@ -332,7 +335,7 @@ namespace NKikimr::NBlobDepot {
     void TBlobDepot::HandleCheckExpiredAgents() {
         CheckExpiredAgentsScheduled = false;
 
-        const TInstant now = TActivationContext::Now();
+        const TMonotonic now = TActivationContext::Monotonic();
         bool morePending = false;
 
         // Collected first and expired afterwards: ExpireAgent unblocks garbage collection, which walks Agents of
@@ -350,7 +353,7 @@ namespace NKikimr::NBlobDepot {
                 continue;
             }
 
-            if (agent.ExpirationTimestamp <= now) {
+            if (agent.ExpirationDeadline <= now) {
                 expired.push_back(nodeId);
             } else {
                 morePending = true;

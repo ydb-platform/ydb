@@ -208,7 +208,7 @@ After replication is completed, replicas become writable. You cannot resume comp
 
 ## Dropping an Asynchronous Replication Instance {#drop}
 
-Dropping a replication instance removes its changefeeds. Using `CASCADE` also deletes replica objects. See [how to drop a replication instance](async-replication-management.md#drop).
+By default, dropping a replication instance removes its changefeeds. With `FORCE`, clean up the source manually. Using `CASCADE` also deletes replica objects. See [how to drop a replication instance](async-replication-management.md#drop).
 
 ## Practical Guides {#guides}
 

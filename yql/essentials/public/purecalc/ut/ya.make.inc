@@ -37,7 +37,7 @@ DEPENDS(
 RESOURCE(
     yql/essentials/public/purecalc/ut/host_module.sql /home/purecalc_host.sql
     yql/essentials/public/purecalc/ut/host_file.txt /purecalc_host.txt
-    - /purecalc_empty=
+    yql/essentials/public/purecalc/ut/host_empty.txt /purecalc_empty
 )
 
 SIZE(MEDIUM)

@@ -10,6 +10,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/function.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/kernel.h>
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -317,7 +318,7 @@ public:
             {
                 using enum TIndexCheckOperation::EOperation;
 
-                YDB_LOG_VERIFY(op == Less || op == LessOrEqual ||
+                YDB_LOG_VERIFY_OR_THROW(op == Less || op == LessOrEqual ||
                     op == Greater || op == GreaterOrEqual || op == Equals);
             }
 
@@ -333,7 +334,7 @@ public:
                 case TIndexCheckOperation::EOperation::GreaterOrEqual:
                     return (ui32)NYql::TKernelRequestBuilder::EBinaryOp::GreaterOrEqual;
                 default:
-                    YDB_LOG_VERIFY(false);
+                    YDB_LOG_VERIFY_OR_THROW(false);
             }
         }()),
           IsSimpleFunction(isSimpleFunction)

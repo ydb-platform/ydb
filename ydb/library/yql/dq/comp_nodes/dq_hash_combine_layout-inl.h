@@ -124,7 +124,8 @@ Y_FORCE_INLINE NUdf::TUnboxedValuePod TDqHashCombineTupleLayout::UnpackNativeIte
 }
 
 Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackBorrowed(
-    TArrayRef<const NUdf::TUnboxedValuePod> values, void* storage) const
+    TArrayRef<const NUdf::TUnboxedValuePod> values, void* storage,
+    TArrayRef<const TDqHashCombineString> strings) const
 {
     Y_ABORT_UNLESS(values.size() == Items.size());
     if (ValidityWordCount) {
@@ -134,8 +135,14 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackBorrowed(
     for (size_t i = 0; i < UnboxedCount; ++i) {
         unboxed[i] = values[Items[i].LogicalIndex];
     }
-    const size_t native64End = UnboxedCount + Native64Count;
-    for (size_t i = UnboxedCount; i < native64End; ++i) {
+    const size_t stringEnd = UnboxedCount + StringCount;
+    for (size_t i = UnboxedCount; i < stringEnd; ++i) {
+        const auto& item = Items[i];
+        auto* destination = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + item.Offset);
+        *destination = strings.empty() ? TDqHashCombineString::Borrow(values[item.LogicalIndex]) : strings[item.LogicalIndex];
+    }
+    const size_t native64End = stringEnd + Native64Count;
+    for (size_t i = stringEnd; i < native64End; ++i) {
         const auto& item = Items[i];
         PackNativeItem<ui64>(item, values[item.LogicalIndex], storage);
     }
@@ -151,18 +158,23 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackBorrowed(
 }
 
 Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackWithRefs(
-    TArrayRef<const NUdf::TUnboxedValuePod> values, void* storage) const
+    TArrayRef<const NUdf::TUnboxedValuePod> values, void* storage,
+    TArrayRef<const TDqHashCombineString> strings) const
 {
     try {
-        PackBorrowed(values, storage);
+        PackBorrowed(values, storage, strings);
     } catch (...) {
         // The copied values have not acquired references yet
         Clear(storage);
         throw;
     }
-    auto* unboxed = static_cast<NUdf::TUnboxedValuePod*>(storage);
-    for (size_t i = 0; i < UnboxedCount; ++i) {
-        unboxed[i].Ref();
+    if (StringCount) {
+        AcquireReferences(storage);
+    } else {
+        auto* unboxed = static_cast<NUdf::TUnboxedValuePod*>(storage);
+        for (size_t i = 0; i < UnboxedCount; ++i) {
+            unboxed[i].Ref();
+        }
     }
 }
 
@@ -183,6 +195,9 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackMoveFrom(void* storage, TGetV
         auto& pod = static_cast<NUdf::TUnboxedValuePod&>(value);
         if (item.Storage == EStorage::Unboxed) {
             *reinterpret_cast<NUdf::TUnboxedValuePod*>(static_cast<char*>(storage) + item.Offset) = pod;
+        } else if (item.Storage == EStorage::String) {
+            *reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + item.Offset) = TDqHashCombineString::Borrow(value).Copy();
+            pod.UnRef();
         } else if (item.Storage == EStorage::Native64) {
             PackNativeItem<ui64>(item, value, storage);
         } else if (item.Storage == EStorage::Native32) {
@@ -203,6 +218,12 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackMoveReplacingFrom(void* stora
             auto* old = reinterpret_cast<NUdf::TUnboxedValuePod*>(static_cast<char*>(storage) + item.Offset);
             old->UnRef();
             *old = pod;
+        } else if (item.Storage == EStorage::String) {
+            auto replacement = TDqHashCombineString::Borrow(value).Copy();
+            auto* old = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + item.Offset);
+            old->Destroy();
+            *old = replacement;
+            pod.UnRef();
         } else {
             if (item.ValidityMask && !value.HasValue()) {
                 char* wordPtr = static_cast<char*>(storage) + item.ValidityOffset;
@@ -231,8 +252,13 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackCopyTo(
         destination.UnRef();
         static_cast<NUdf::TUnboxedValuePod&>(destination) = unboxed[i];
     }
-    const size_t native64End = UnboxedCount + Native64Count;
-    for (size_t i = UnboxedCount; i < native64End; ++i) {
+    const size_t stringEnd = UnboxedCount + StringCount;
+    for (size_t i = UnboxedCount; i < stringEnd; ++i) {
+        const auto& item = Items[i];
+        getDestination(item.LogicalIndex) = GetString(storage, item.LogicalIndex).ToValue();
+    }
+    const size_t native64End = stringEnd + Native64Count;
+    for (size_t i = stringEnd; i < native64End; ++i) {
         const auto& item = Items[i];
         auto& destination = getDestination(item.LogicalIndex);
         destination.UnRef();
@@ -263,7 +289,7 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackMove(
 }
 
 template <typename TSetValue>
-Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackMoveTo(void* storage, TSetValue&& setValue) const {
+Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackMoveTo(void* storage, TSetValue&& setValue, bool unpackStrings) const {
     auto* unboxed = static_cast<NUdf::TUnboxedValuePod*>(storage);
     for (size_t i = 0; i < UnboxedCount; ++i) {
         NUdf::TUnboxedValue value;
@@ -271,8 +297,18 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackMoveTo(void* storage, TSetV
         unboxed[i] = NUdf::TUnboxedValuePod{};
         setValue(Items[i].LogicalIndex, std::move(value));
     }
-    const size_t native64End = UnboxedCount + Native64Count;
-    for (size_t i = UnboxedCount; i < native64End; ++i) {
+    const size_t stringEnd = UnboxedCount + StringCount;
+    if (unpackStrings) {
+        for (size_t i = UnboxedCount; i < stringEnd; ++i) {
+            const auto& item = Items[i];
+            auto* string = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + item.Offset);
+            auto value = string->ToValue();
+            string->Destroy();
+            setValue(item.LogicalIndex, std::move(value));
+        }
+    }
+    const size_t native64End = stringEnd + Native64Count;
+    for (size_t i = stringEnd; i < native64End; ++i) {
         const auto& item = Items[i];
         setValue(item.LogicalIndex, NUdf::TUnboxedValue(UnpackNativeItem<ui64>(item, storage)));
     }
@@ -289,6 +325,12 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackMoveTo(void* storage, TSetV
 
 Y_FORCE_INLINE bool TDqHashCombineTupleLayout::Equals(const void* left, const void* right) const {
     for (const auto& item : Items) {
+        if (item.Storage == EStorage::String) {
+            if (!GetString(left, item.LogicalIndex).Equals(GetString(right, item.LogicalIndex))) {
+                return false;
+            }
+            continue;
+        }
         if (item.Storage == EStorage::Unboxed) {
             const auto& lhs = *reinterpret_cast<const NUdf::TUnboxedValuePod*>(
                 static_cast<const char*>(left) + item.Offset);
@@ -324,12 +366,20 @@ Y_FORCE_INLINE bool TDqHashCombineTupleLayout::Equals(const void* left, const vo
     return true;
 }
 
-Y_FORCE_INLINE bool TDqHashCombineTupleLayout::EqualsLogical(
-    const void* packed, TArrayRef<const NUdf::TUnboxedValuePod> logical) const
+inline bool TDqHashCombineTupleLayout::EqualsLogical(
+    const void* packed, TArrayRef<const NUdf::TUnboxedValuePod> logical,
+    TArrayRef<const TDqHashCombineString> strings) const
 {
     Y_ABORT_UNLESS(logical.size() == Items.size());
     for (const auto& item : Items) {
         const auto& value = logical[item.LogicalIndex];
+        if (item.Storage == EStorage::String) {
+            const auto probe = strings.empty() ? TDqHashCombineString::Borrow(value) : strings[item.LogicalIndex];
+            if (!GetString(packed, item.LogicalIndex).Equals(probe)) {
+                return false;
+            }
+            continue;
+        }
         if (item.Storage == EStorage::Unboxed) {
             const auto& stored = *reinterpret_cast<const NUdf::TUnboxedValuePod*>(
                 static_cast<const char*>(packed) + item.Offset);

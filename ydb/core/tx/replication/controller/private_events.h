@@ -53,6 +53,8 @@ struct TEvPrivate {
         EvRetryCommit,
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
+        EvJoinTargetDescriber,
+        EvResolveSecretsResult,
 
         EvEnd,
     };
@@ -243,6 +245,19 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
+    // Values[i] belongs to the i-th requested secret name.
+    struct TEvResolveSecretsResult: public TEventLocal<TEvResolveSecretsResult, EvResolveSecretsResult> {
+        const ui64 ReplicationId;
+        const TVector<TString> Values;
+        const bool Success;
+        const TString Error;
+
+        explicit TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values);
+        explicit TEvResolveSecretsResult(ui64 rid, bool success, const TString& error);
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
     struct TEvResolveResourceIdResult
         : public TEventLocal<TEvResolveResourceIdResult, EvResolveResourceIdResult>
         , public TResolveValueResult
@@ -327,10 +342,25 @@ struct TEvPrivate {
 
         const TActorId Sender;
         const ui64 ReplicationId;
-        TResult Result;
+        // Source connection revision the describer started with.
+        const ui64 Revision;
+        // Target the next round starts from, if it should move.
+        const std::optional<ui64> Cursor;
+        // Shared: expiring waiters of one describer reuse a snapshot until new stats arrive.
+        const std::shared_ptr<const TResult> Result;
+        // Stats collected so far for a waiter out of time; the describer keeps running.
+        const bool Partial;
 
-        explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, TResult&& result);
+        explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
+            std::optional<ui64> cursor, std::shared_ptr<const TResult> result, bool partial = false);
         TString ToString() const override;
+    };
+
+    struct TEvJoinTargetDescriber: public TEventLocal<TEvJoinTargetDescriber, EvJoinTargetDescriber> {
+        const TActorId Waiter;
+        const TInstant Deadline;
+
+        explicit TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline);
     };
 
     struct TEvRequestCreateStream: public TEventLocal<TEvRequestCreateStream, EvRequestCreateStream> {
@@ -366,12 +396,19 @@ struct TEvPrivate {
     struct TEvSchemaRoundResult: public TEventLocal<TEvSchemaRoundResult, EvSchemaRoundResult> {
         using TAddEntry = TEvDiscoveryTargetsResult::TAddEntry;
 
-        struct TSeenTable {
+        struct TSeenObject {
+            TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
             TString SrcPath;
             TString DstPath;
             TString Identity;
             bool Finished = false;
             TVector<TAddEntry> Targets; // filled only when described
+            TVector<TString> Streams; // filled only when described: table changefeeds or topic consumers
+            TVector<TString> Indexes; // filled only when described
+            std::optional<TVector<TString>> DstIndexes; // a legacy target's destination, when described
+            ui32 PartitionCount = 0; // topics only
+            TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
+            TString Issue; // a known topic that can no longer be followed, or why a new table waits
         };
 
         struct TGoneCheck {
@@ -383,7 +420,7 @@ struct TEvPrivate {
         const ui64 RoundId;
         bool Success = true;
         TString Error;
-        TVector<TSeenTable> Tables;
+        TVector<TSeenObject> Objects;
         THashSet<TString> ListedDirs;
         TVector<TGoneCheck> Absent;
         TVector<TString> NotReplicated;
@@ -392,6 +429,8 @@ struct TEvPrivate {
         bool RootNotDirectory = false;
         // Whether the source database's version moves for every change in the walked scope.
         bool VersionCoversScope = false;
+        THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
+        THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

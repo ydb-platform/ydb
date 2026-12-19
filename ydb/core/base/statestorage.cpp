@@ -253,6 +253,8 @@ void TStateStorageInfo::TSelection::MergeReply(EStatus status, EStatus *owner, u
                 *owner = StatusOutdated;
             else
                 *owner = StatusNoInfo;
+        } else {
+            *owner = StatusUnknown;
         }
     }
 }

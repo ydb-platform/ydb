@@ -245,12 +245,12 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 {"msgGuid", clusterStateGuid});
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
                 new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), clusterStateGeneration, clusterStateGuid));
+            if (NotifyRingGroupProxy) {
+                Send(Source, new TEvStateStorage::TEvConfigVersionInfo(clusterStateGeneration, clusterStateGuid), 0, SourceCookie);
+            }
             if (CurrentStateFunc() == &TThis::StateUpdateSig) {
                 PassAway();
                 return false;
-            }
-            if (NotifyRingGroupProxy) {
-                Send(Source, new TEvStateStorage::TEvConfigVersionInfo(clusterStateGeneration, clusterStateGuid), 0, SourceCookie);
             }
             ReplyAndDie(NKikimrProto::ERROR);
             return false;
@@ -444,7 +444,9 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     TStateStorageInfo::TSelection::EStatus LookupStatus(bool timedOut = false) const {
         using TSelection = TStateStorageInfo::TSelection;
-        if (!Info->RingGroups[RingGroupIndex].MinQuorum || ReplyStatus == TSelection::StatusOk || ReplyStatus == TSelection::StatusUnavailable) {
+        // After the last DC rejoins, its replicas may still be empty even though the ordinary quorum is restored.
+        const bool dataCenterQuorum = Info->RingGroups[RingGroupIndex].MinQuorum || (!Info->ClusterStateGeneration && Info->ClusterStateGuid);
+        if (!dataCenterQuorum || ReplyStatus == TSelection::StatusOk || ReplyStatus == TSelection::StatusUnavailable) {
             return ReplyStatus;
         }
         // MergeReply marks empty replies received before the first leader as outdated.
@@ -682,11 +684,14 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
         TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
 
+        const ui64 cookie = msg->Record.GetCookie();
+        if (IsOlderDataCenterReply(*Info, msg->Record)) {
+            return UpdateSigFor(cookie, Max<ui64>());
+        }
         if (!CheckConfigVersion(ev->Sender, msg)) {
             return;
         }
 
-        const ui64 cookie = msg->Record.GetCookie();
         Y_ABORT_UNLESS(cookie < Replicas);
         const auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
         if (Signature.HasReplicaSignature(replicaId)) {

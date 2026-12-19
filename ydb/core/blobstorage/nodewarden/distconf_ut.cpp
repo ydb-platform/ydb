@@ -6456,7 +6456,7 @@ selector_config: []
         dc->SetName("dc-3");
         dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
         UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&prepared, states));
-        prepared.SetSchemeBoardReplicaGroup(2);
+        prepared.SetSchemeBoardReplicaGroup(static_cast<ui32>(NStorage::ExpectedSchemeBoardReplicaGroup(config, prepared)));
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&prepared);
         return prepared;
     }
@@ -6508,6 +6508,60 @@ selector_config: []
         UNIT_ASSERT(!NStorage::ValidateConfig(current));
         std::optional<TString> error = NStorage::ValidateConfigUpdate(current, MakeTwoDataCenterConfig(current));
         UNIT_ASSERT_C(error && error->Contains("StateStorage") && error->Contains("1 enabled ring"), error.value_or("accepted a disabled DC"));
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverRejectsResidualBridgeVersion) {
+        TCommitConfirmationFixture fixture;
+        StartDataCenterFixture(fixture);
+        for (bool generation : {false, true}) {
+            auto current = fixture.Config;
+            if (generation) {
+                current.MutableStateStorageConfig()->SetClusterStateGeneration(7);
+            } else {
+                current.MutableStateStorageConfig()->SetClusterStateGuid(2);
+            }
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+            auto error = NStorage::ValidateConfigUpdate(current, MakeTwoDataCenterConfig(current));
+            UNIT_ASSERT(error && error->Contains("Bridge version"));
+        }
+    }
+
+    Y_UNIT_TEST(DataCenterFailoverReservesSchemeBoardGroupsForRejoin) {
+        using TRole = NKikimrBlobStorage::TDataCenterState;
+        TCommitConfirmationFixture fixture;
+        StartDataCenterFixture(fixture);
+        auto current = fixture.Config;
+        current.SetSchemeBoardReplicaGroup(Max<ui32>() - 2);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+        auto two = MakeTwoDataCenterConfig(current);
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(current, two));
+        UNIT_ASSERT_VALUES_EQUAL(two.GetSchemeBoardReplicaGroup(), Max<ui32>() - 1);
+
+        auto restored = MakeNextConfig(two, 3);
+        UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&restored, {}));
+        restored.SetSchemeBoardReplicaGroup(Max<ui32>());
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&restored);
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(two, restored));
+
+        auto *group = two.MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups(0);
+        group->SetMirror3dcState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
+        group->MutableRings(2)->SetState(TRole::EXCLUDED);
+        for (bool legacy : {false, true}) {
+            if (legacy) {
+                two.ClearSchemeBoardReplicaGroup();
+            }
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&two);
+            auto solo = MakeNextConfig(two, 3);
+            auto states = two.GetDataCenterStates();
+            auto *dc = states.AddDataCenter();
+            dc->SetName("dc-2");
+            dc->SetState(TRole::EXCLUDED);
+            UNIT_ASSERT(NStorage::ApplyStaticDataCenterStates(&solo, states));
+            solo.SetSchemeBoardReplicaGroup(legacy ? 2 : Max<ui32>());
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&solo);
+            auto error = NStorage::ValidateConfigUpdate(two, solo);
+            UNIT_ASSERT(error && error->Contains(legacy ? "Restore all data centers" : "Not enough SchemeBoard replica group numbers"));
+        }
     }
 
     Y_UNIT_TEST(DataCenterFailoverChangesOneDataCenterAtATime) {
@@ -16776,6 +16830,52 @@ selector_config: []
 }
 
 Y_UNIT_TEST_SUITE(TDistconfGenerateConfigTest) {
+
+    Y_UNIT_TEST_TWIN(DataCenterStateStorageWithOneRingPerNode, nineNodes) {
+        const ui32 nodesPerDc = nineNodes ? 3 : 1;
+        const ui32 quorum = nineNodes ? 5 : 2;
+        NKikimrBlobStorage::TStorageConfig config;
+        auto& ss = *config.MutableStateStorageConfig();
+        auto* group = ss.AddRingGroups();
+        group->SetNToSelect(3 * nodesPerDc);
+        for (const char* dc : {"dc-1", "dc-2", "dc-3"}) {
+            for (ui32 i = 0; i < nodesPerDc; ++i) {
+                auto* node = config.AddAllNodes();
+                node->SetNodeId(config.AllNodesSize());
+                node->MutableLocation()->SetDataCenter(dc);
+                group->AddRing()->AddNode(node->GetNodeId());
+            }
+        }
+
+        TStateStorageInfo::TSelection original;
+        BuildStateStorageInfo(ss)->SelectReplicas(100, &original, 0);
+        auto check = [&](ui32 size, ui32 expectedQuorum) {
+            auto info = BuildStateStorageInfo(ss);
+            auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
+            UNIT_ASSERT_C(!error, error.value_or(""));
+            TStateStorageInfo::TSelection selection;
+            info->SelectReplicas(100, &selection, 0);
+            UNIT_ASSERT_VALUES_EQUAL(selection.Sz, size);
+            UNIT_ASSERT_VALUES_EQUAL(selection.Quorum, expectedQuorum);
+            for (ui32 i : xrange(size)) {
+                UNIT_ASSERT_VALUES_EQUAL(selection.SelectedReplicas[i], original.SelectedReplicas[original.Sz - size + i]);
+            }
+        };
+        auto* states = config.MutableDataCenterStates();
+        auto exclude = [&](const char* name) {
+            auto* dc = states->AddDataCenter();
+            dc->SetName(name);
+            dc->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        };
+        exclude("dc-1");
+        check(2 * nodesPerDc, quorum);
+        exclude("dc-2");
+        check(nodesPerDc, nineNodes ? 2 : 1);
+        states->MutableDataCenter()->RemoveLast();
+        check(2 * nodesPerDc, quorum);
+        states->MutableDataCenter()->RemoveLast();
+        check(3 * nodesPerDc, quorum);
+    }
 
     Y_UNIT_TEST(DataCenterStateStoragePreservesVotesAndSelection) {
         NKikimrBlobStorage::TStorageConfig config;

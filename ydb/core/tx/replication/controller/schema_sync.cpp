@@ -2,9 +2,11 @@
 #include "schema_sync.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <google/protobuf/timestamp.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
 
@@ -110,6 +112,20 @@ ui64 CountFailedTargets(const TReplication& replication) {
             || (target->GetDstState() == TReplication::EDstState::Error && stream != TReplication::EStreamState::Removing);
     }
     return count;
+}
+
+static TString TopicConsumerPublicName(const TString& consumer) {
+    return TString(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer)));
+}
+
+bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
+    const auto publicName = TopicConsumerPublicName(consumer);
+    return IsIn(listed, consumer) || (publicName == marked && IsIn(listed, publicName));
+}
+
+bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
+    const auto publicName = TopicConsumerPublicName(consumer);
+    return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {

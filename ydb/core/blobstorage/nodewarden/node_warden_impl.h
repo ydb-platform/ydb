@@ -188,8 +188,10 @@ namespace NKikimr::NStorage {
         ui32 AvailDomainId;
         std::optional<TString> InstanceId; // instance ID of BS_CONTROLLER running this node
         TActorId PipeClientId;
+        ui64 RegisterNodeCookie = 0;
         ui64 ControllerServiceSetGeneration = 0;
         ui64 LastConfirmedControllerServiceSetGeneration = 0;
+        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
         bool ControllerServicesDropped = false; // BSC has to resend disk services this node had to ignore
 
         ui64 NextConfigCookie = 1;
@@ -517,7 +519,6 @@ namespace NKikimr::NStorage {
         };
 
         std::map<TPathId, TDatabaseSpaceSubscription> DatabaseSpaceSubscriptions; // database's domain key -> subscription
-        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
 
         void OnRegisteredAtController();
         void Handle(TEvBlobStorage::TEvControllerSubscribeDatabaseSpace::TPtr ev);

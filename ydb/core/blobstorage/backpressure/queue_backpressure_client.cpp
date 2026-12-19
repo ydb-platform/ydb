@@ -36,6 +36,7 @@ class TVDiskBackpressureClientActor : public TActorBootstrapped<TVDiskBackpressu
     TBSProxyContextPtr BSProxyCtx;
     TString LogPrefix;
     const TString QueueName;
+    const std::function<void(ui64)> OnVGetResponse;
     const ::NMonitoring::TDynamicCounterPtr Counters;
     TBlobStorageQueue Queue;
     TActorId BlobStorageProxy;
@@ -100,9 +101,10 @@ public:
             const TBSProxyContextPtr& bspctx, const NBackpressure::TQueueClientId& clientId, const TString& queueName,
             ui32 interconnectChannel, bool /*local*/, TDuration watchdogTimeout,
             TIntrusivePtr<NBackpressure::TFlowRecord> &flowRecord, NMonitoring::TCountableBase::EVisibility visibility,
-            bool useActorSystemTime)
+            bool useActorSystemTime, std::function<void(ui64)> onVGetResponse)
         : BSProxyCtx(bspctx)
         , QueueName(queueName)
+        , OnVGetResponse(std::move(onVGetResponse))
         , Counters(counters->GetSubgroup("queue", queueName))
         , Queue(Counters, LogPrefix, bspctx, clientId, interconnectChannel,
                 (info ? info->Type : TErasureType::ErasureNone), visibility, useActorSystemTime)
@@ -347,6 +349,11 @@ private:
 
         auto *msg = ev->Get();
         using TEv = std::decay_t<decltype(*msg)>;
+        if constexpr (std::is_same_v<TEv, TEvBlobStorage::TEvVGetResult>) {
+            if (OnVGetResponse) {
+                OnVGetResponse(msg->GetCachedByteSize());
+            }
+        }
         const auto& record = msg->Record;
         NKikimrProto::EReplyStatus status;
         ui64 msgId, sequenceId;
@@ -1254,9 +1261,9 @@ IActor* CreateVDiskBackpressureClient(const TIntrusivePtr<TBlobStorageGroupInfo>
         const TBSProxyContextPtr& bspctx, const NBackpressure::TQueueClientId& clientId, const TString& queueName,
         ui32 interconnectChannel, bool local, TDuration watchdogTimeout,
         TIntrusivePtr<NBackpressure::TFlowRecord> &flowRecord, NMonitoring::TCountableBase::EVisibility visibility,
-        bool useActorSystemTime) {
+        bool useActorSystemTime, std::function<void(ui64)> onVGetResponse) {
     return new NBsQueue::TVDiskBackpressureClientActor(info, vdiskId, queueId, counters, bspctx, clientId, queueName,
-        interconnectChannel, local, watchdogTimeout, flowRecord, visibility, useActorSystemTime);
+        interconnectChannel, local, watchdogTimeout, flowRecord, visibility, useActorSystemTime, std::move(onVGetResponse));
 }
 
 } // NKikimr

@@ -363,6 +363,7 @@ namespace NKikimr {
         }
         if (Sessions) { // may be null if not properly configured yet
             Sessions->Poison();
+            Sessions.Reset();
         }
         if (MonActor) {
             Send(MonActor, new NActors::TEvents::TEvPoison());

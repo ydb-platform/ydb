@@ -5,6 +5,7 @@
 #include "dsproxy_test_helpers.h"
 
 #include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
 
@@ -493,9 +494,26 @@ public:
         }
     }
 
+    template<bool Timeout, typename TPtr>
+    void HandleEstablishingSessions(TPtr& ev) {
+        if constexpr (std::is_same_v<TPtr, TEvBlobStorage::TEvGet::TPtr>) {
+            // A physical part can be reconstructed without a quorum of ordinary DSProxy queues.
+            // The scheduler admits the read on its own queues. We still need a configured group and a cost model.
+            if (ev->Get()->ReplicationQueues && Info && Sessions && Sessions->GroupQueues->CostModel &&
+                    Info->CheckQuorumForConfiguredGroup(~TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology()))) {
+                return HandleWork(ev);
+            }
+        }
+        if constexpr (Timeout) {
+            HandleError(ev);
+        } else {
+            HandleEnqueue(ev);
+        }
+    }
+
     STFUNC(StateEstablishingSessions) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleEnqueue);
+            HANDLE_EVENTS(HandleEstablishingSessions<false>);
             hFunc(TEvEstablishingSessionTimeout, WakeupEstablishingSessions);
             default: return StateCommon(ev);
         }
@@ -503,7 +521,7 @@ public:
 
     STFUNC(StateEstablishingSessionsTimeout) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleError);
+            HANDLE_EVENTS(HandleEstablishingSessions<true>);
             default: return StateEstablishingSessions(ev);
         }
     }

@@ -448,14 +448,20 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             const TPathId originalId(description.GetSelf().GetSchemeshardId(), description.GetSelf().GetPathId());
             TestDropTable(runtime, ++txId, "/MyRoot", "Table");
             env.TestWaitNotification(runtime, txId);
-            runtime.WaitFor("original table path physically removed", [&] {
+            const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(30);
+            while (true) {
                 const auto reader = runtime.AllocateEdgeActor();
                 ForwardToTablet(runtime, TTestTxConfig::SchemeShard, reader, new TEvSchemeShard::TEvDescribeScheme(originalId));
                 const auto result = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDescribeSchemeResult>(reader);
                 const auto& record = result->Get()->GetRecord();
-                return record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist
-                    && record.GetReason().Contains("path is empty");
-            }, TDuration::Seconds(30));
+                if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist
+                    && record.GetReason().Contains("path is empty"))
+                {
+                    break;
+                }
+                UNIT_ASSERT_C(runtime.GetCurrentTime() < deadline, record.DebugString());
+                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            }
             const auto replacement = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
             const auto& self = replacement.GetPathDescription().GetSelf();
             replacementId = TPathId(self.GetSchemeshardId(), self.GetPathId());

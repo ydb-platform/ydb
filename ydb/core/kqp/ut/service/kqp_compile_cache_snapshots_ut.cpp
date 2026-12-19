@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/opt/rbo/kqp_plan_observer.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
@@ -14,6 +15,8 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <yql/essentials/public/langver/yql_langver.h>
+
+#include <util/generic/size_literals.h>
 
 namespace NKikimr::NKqp {
 
@@ -98,7 +101,7 @@ struct TPreCboFixture {
         bool warmup = false, TInstant deadline = TInstant::Max(),
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), TKqpTempTablesState::TConstPtr tempTables = nullptr) {
         auto request = MakeHolder<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
-            Nothing(), true, false, deadline, nullptr, std::move(guc), Nothing(),
+            Nothing(), true, false, deadline, DbCounters, std::move(guc), Nothing(),
             std::make_shared<std::atomic<bool>>(true), Context());
         request->TempTablesState = std::move(tempTables);
         request->UsePessimisticLocks = usePessimisticLocks;
@@ -186,6 +189,7 @@ struct TPreCboFixture {
     TActorId Edge;
     TActorId ServiceActor;
     std::shared_ptr<IRBOPlanObserver> PlanObserver;
+    TKqpDbCountersPtr DbCounters;
     TPreCboGraphPtr Output;
     NTesting::TRboCacheHook RboHook;
     bool EchoInput = false;
@@ -235,14 +239,33 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         auto settings = MakeSettings(true, true, 100, {});
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
         TPreCboFixture f(settings, /*mockOptimizer=*/false);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
+        UNIT_ASSERT_VALUES_EQUAL(counters.CompileQueryCacheVersion->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphEnabled->Val(), 1);
+        auto samples = [](const ::NMonitoring::THistogramPtr& histogram) {
+            const auto snapshot = histogram->Snapshot();
+            ui64 total = 0;
+            for (ui32 i = 0; i < snapshot->Count(); ++i) {
+                total += snapshot->Value(i);
+            }
+            return total;
+        };
+        const auto coldSamples = samples(counters.WithoutPreCboGraphDuration);
+        const auto coldCpu = counters.WithoutPreCboGraphCpuTimeUs->Val();
 
         f.Send("root@builtin", nullptr, Query, /*prepare=*/true);
         f.Hold();
         const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
         UNIT_ASSERT(cold->PreCboSnapshot && !cold->PreCboSnapshot->empty());
         const TString bytes = *cold->PreCboSnapshot;
+        const auto coldCpuUs = cold->Stats.CpuTimeUs;
         f.Release();
         const auto uid = f.Receive(false)->Uid;
+        UNIT_ASSERT_VALUES_EQUAL(samples(counters.WithoutPreCboGraphDuration), coldSamples + 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.WithoutPreCboGraphCpuTimeUs->Val(), coldCpu + coldCpuUs);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphs->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphBytes->Val(), bytes.size());
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphStored->Val(), 1);
 
         {
             using TNavigate = NSchemeCache::TSchemeCacheNavigate;
@@ -261,6 +284,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNAVAILABLE);
             UNIT_ASSERT(injected);
         }
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 0);
 
         f.SendByUid(uid);
         f.Hold();
@@ -268,8 +294,57 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT(!warm->PreCboSnapshot);
         UNIT_ASSERT(warm->CacheOutput.PreCboGraph);
         UNIT_ASSERT_VALUES_EQUAL(warm->CacheOutput.PreCboGraph->Serialized, bytes);
+        const auto warmCpuUs = warm->Stats.CpuTimeUs;
         f.Release();
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphStored->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(samples(counters.PreCboGraphDuration), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphCpuTimeUs->Val(), warmCpuUs);
+        UNIT_ASSERT_VALUES_EQUAL(samples(counters.WithoutPreCboGraphDuration), coldSamples + 1);
+    }
+
+    Y_UNIT_TEST(GraphOutcomesByDatabase) {
+        TPreCboFixture f(true);
+        f.DbCounters = MakeIntrusive<TKqpDbCounters>();
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        const auto uid = f.Receive(false)->Uid;
+
+        f.SendByUid(uid);
+        f.Receive(false);
+        f.RejectInput = true;
+        f.Output.reset();
+        f.SendByUid(uid);
+        f.Receive(false);
+        f.SendByUid(uid);
+        f.Receive(true);
+
+        // Check the counters exported by the system view processor after the node-to-DB round trip.
+        NSysView::TDbServiceCounters proto;
+        f.DbCounters->ToProto(proto);
+        auto group = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TKqpDbCounters exported(MakeIntrusive<::NMonitoring::TDynamicCounters>(), group);
+        exported.FromProto(proto);
+        UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 1);
+    }
+
+    Y_UNIT_TEST(GraphBudgetRejectionKeepsPlan) {
+        TPreCboFixture f(true);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphBudgetBytes->Val(), 64_MB);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>(65_MB);
+        f.Send();
+        const auto uid = f.Receive(false)->Uid;
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphBudgetRejected->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphStored->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphBytes->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 0);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
     }
 
     // The optimizer's answer decides the record: the same graph keeps it, a new one replaces it,
@@ -363,6 +438,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         auto settings = MakeSettings(true, true, 100, {});
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
         TPreCboFixture f(settings);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
         f.Send();
         const TString uid = f.Receive(false)->Uid;
@@ -377,6 +453,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
         }
 
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 0);
         f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
             if (input.PreCboGraph) {
                 output.ShouldInvalidateInputGraph = true;
@@ -396,6 +473,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::INTERNAL_ERROR);
             f.Receive(false);
         }
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 0);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
         f.Send();
@@ -545,6 +624,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
     Y_UNIT_TEST(CountsClientsSharingSnapshotCompilation) {
         TPreCboFixture f(true);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
         f.Send();
         const TString uid = f.Receive(false)->Uid;
@@ -564,6 +644,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_EQUAL(f.Receive(false), plan);
         const auto reused = f.Row(uid);
         UNIT_ASSERT_VALUES_EQUAL(reused.GetAccessCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 1);
         UNIT_ASSERT_GT(reused.GetLastAccessedAt(), insertedAt);
     }
 
@@ -892,8 +974,25 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 2);
     }
 
+    Y_UNIT_TEST(ParameterizedPrepareCountsBothEvictions) {
+        TPreCboFixture f(true, true, 1);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
+        f.Send();
+        f.Receive(false);
+        const auto before = counters.CompileQueryCacheEvicted->Val();
+
+        // The untyped and typed publications each displace the previous entry in the single slot.
+        const TString sql = "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;";
+        f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
+        f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(counters.CompileQueryCacheEvicted->Val(), before + 2);
+    }
+
     Y_UNIT_TEST(PrepareWithAutomaticCacheDisabled) {
         TPreCboFixture f(true, true, 0);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphBudgetBytes->Val(), 64_MB);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PreCboGraphEnabled->Val(), 0);
         f.Send("root@builtin", nullptr, Query, true);
         const TString uid = f.Receive(false)->Uid;
         f.Send();

@@ -330,7 +330,7 @@ public:
         // The implementation is chosen once per node start (EnableCompileCacheV2 requires a restart).
         const bool compileCacheV2 = FeatureFlags.GetEnableCompileCacheV2();
         QueryCache = CreateKqpQueryCache(compileCacheV2,
-            TableServiceConfig.GetCompileQueryCacheSize(), TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()));
+            TableServiceConfig.GetCompileQueryCacheSize(), TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()), Counters);
         WarmupApplicable = IsCompileCacheWarmupEnabled(TableServiceConfig, AppData()->TenantName,
             AppData()->DomainsInfo->Domain ? AppData()->DomainsInfo->Domain->Name : TString());
         WarmupGateOpen = !WarmupApplicable;

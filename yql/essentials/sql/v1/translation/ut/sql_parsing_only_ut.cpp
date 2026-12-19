@@ -2244,15 +2244,11 @@ Y_UNIT_TEST(CreateTableDefaultAndNotNullInOrderWithComma) {
 
     UNIT_ASSERT_C(defaultBeforeConstraint.IsOk(), defaultBeforeConstraint.Issues.ToString());
 
-    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
-        if (word == "Write!") {
-            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos,
-                                       line.find(R"__(('columnConstrains '('('not_null) '('default (Bool '"false")) '('defaultSource '('"USE ydb;\n" '"false")))) '()))))__"));
-        }
-    };
+    UNIT_ASSERT_STRING_CONTAINS(defaultBeforeConstraint.Root->ToString(),
+                                R"__(('columnConstrains '('('not_null) '('default (Apply (lambda '(row) (Bool '"false")) (AsStruct))) '('defaultSource '('"USE ydb;\n" '"false")))))__");
 
     TWordCountHive elementStat = {{TString("Write!"), 0}};
-    VerifyProgram(defaultBeforeConstraint, elementStat, verifyLine);
+    VerifyProgram(defaultBeforeConstraint, elementStat);
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write!"]);
 }
 
@@ -2268,15 +2264,11 @@ Y_UNIT_TEST(CreateTableDefaultAndNotNullReversed) {
 
     UNIT_ASSERT_C(defaultAfterConstraint.IsOk(), defaultAfterConstraint.Issues.ToString());
 
-    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
-        if (word == "Write!") {
-            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos,
-                                       line.find(R"__('('columnConstrains '('('not_null) '('default (Int32 '"0")) '('defaultSource '('"USE ydb;\n" '"0")))) '()))))__"));
-        }
-    };
+    UNIT_ASSERT_STRING_CONTAINS(defaultAfterConstraint.Root->ToString(),
+                                R"__(('columnConstrains '('('not_null) '('default (Apply (lambda '(row) (Int32 '"0")) (AsStruct))) '('defaultSource '('"USE ydb;\n" '"0")))))__");
 
     TWordCountHive elementStat = {{TString("Write!"), 0}};
-    VerifyProgram(defaultAfterConstraint, elementStat, verifyLine);
+    VerifyProgram(defaultAfterConstraint, elementStat);
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write!"]);
 }
 
@@ -4406,7 +4398,7 @@ Y_UNIT_TEST(DefaultValueColumn2) {
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
-Y_UNIT_TEST(DefaultValueColumn3) {
+Y_UNIT_TEST(DefaultValueColumnReferenceRejected) {
     auto res = SqlToYql(R"(
             use ydb;
             CREATE TABLE tableName (
@@ -4417,8 +4409,8 @@ Y_UNIT_TEST(DefaultValueColumn3) {
             );
         )");
 
-    UNIT_ASSERT_VALUES_EQUAL(Err2Str(res), "<main>:6:40: Error: Column reference \"database_id\" is not allowed in current scope\n");
     UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_VALUES_EQUAL(Err2Str(res), "<main>:6:40: Error: Column reference \"database_id\" is not allowed in current scope\n");
 }
 
 Y_UNIT_TEST(DefaultValueColumn) {

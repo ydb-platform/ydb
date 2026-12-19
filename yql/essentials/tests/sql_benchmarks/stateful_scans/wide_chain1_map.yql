@@ -1,0 +1,11 @@
+$apply = ($items) -> {
+    $wide = YQL::ExpandMap(YQL::ToFlow($items), ($item) -> ($item));
+    $scan = YQL::WideChain1Map($wide, ($item) -> ($item), ($item, $state) -> ($state + $item));
+    RETURN ListLast(YQL::ForwardList(YQL::NarrowMap($scan, ($state) -> ($state))));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

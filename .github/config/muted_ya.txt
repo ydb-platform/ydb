@@ -1,5 +1,6 @@
 ydb/apps/bridge_skipper/acceptance/tests test_e2e.py.ExecutableTest.test_e17_black_holed_pile_with_slow_selfcheck
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
+ydb/core/blobstorage/ddisk/ut_large TPersistentBufferBenchmark.Zero4KiBFill32GiBAndRestartSectorMap
 ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4
 ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotCheckpointPreservesPromiseAcrossRestart
 ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotPreservesVoteAcrossRootChangeAndRestart
@@ -35,6 +36,8 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeAddPile.RemoveUnprovisionedBackupAfterBootstrap
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeLocalLeases.RecoveredTakedownWaitsOutPileLease
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
+ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing ClusterBalancing.PDiskLocationFilterExcludesUnreachableBalancingTargets
+ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_vdisk_leader VDiskLeaderIntegration.PersistedVoteRejectsConflictingSameTermRequestAfterRestart
 ydb/core/blobstorage/ut_vdisk/ut_selector_coro SelectorEquivalence.DeleteHugeBlobsAfterYield
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.LocalSyncDataUnsuccessfulFullRecoveryDoesNotExhaustLogChunks
@@ -68,6 +71,13 @@ ydb/core/kqp/ut/new_parser/fallback KqpYqlCoverage.TemporaryTablesUseSessionMeta
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup
 ydb/core/kqp/ut/olap unittest.[*/*] chunk
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.AbsorbingConstantInLogicalPredicate+TrivialReader
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.AbsorbingConstantInLogicalPredicate-TrivialReader
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.ScalarPredicateInOlapApply+NewRbo+TrivialReader
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.ScalarPredicateInOlapApply+NewRbo-TrivialReader
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.ScalarPredicateInOlapApply-NewRbo+TrivialReader
+ydb/core/kqp/ut/olap/pushdown KqpOlapFilter.ScalarPredicateInOlapApply-NewRbo-TrivialReader
+ydb/core/kqp/ut/olap/pushdown unittest.[*/*] chunk
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query KqpLimits.QueryExecTimeout
 ydb/core/kqp/ut/query unittest.[*/*] chunk
@@ -91,14 +101,13 @@ ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/columnshard/ut_local_db_backup ColumnShardLocalDbBackup.TwoBackupsInARow
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
+ydb/core/tx/replication/controller/ut_dst_creator TopicMirroring.PauseWhileConsumerLagIsPending
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
-ydb/core/tx/replication/controller/ut_schema_change TargetDiscoveryResults.ReplacedDiscovery-NewFirst
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithLaterMessageReportsDataLoss
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageFromNonZeroOffsetReportsDataLoss
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageReportsDataLoss
-ydb/core/tx/replication/ydb_proxy/ut YdbProxy.SessionAcquisitionFailureUsesOperationResponse
 ydb/library/actors/http/ut Http2Integration.Http2UpgradeFrom101
 ydb/library/actors/interconnect/rdma/ut TRdmaLow/TCqMode.ReadInOneProcessWithQpInterruption/EVENT
 ydb/library/actors/interconnect/rdma/ut gtest.sole chunk
@@ -112,6 +121,7 @@ ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.GetAllStartPartition
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDatabases
 ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
+ydb/public/sdk/cpp/src/client/topic/ut unittest.[*/*] chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/tests/integration/topic TxUsageTable.WriteToTopic_Invalid_Session
@@ -124,7 +134,6 @@ ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.S
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootBalancerOnlyCombinedStress
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootTabletOnlyCombinedStress
 ydb/services/scheme_secret/ut/fast DescribeSchemaSecretsService.GroupGrants
-ydb/services/ydb/table_split_ut YdbTableSplit.SplitByLoadWithReadsMultipleSplitsWithData
 ydb/services/ydb/table_split_ut unittest.[*/*] chunk
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_prestable-27-1-1-COLUMN]
 ydb/tests/compatibility/common test_data_type.py.TestDataType.test_parametrized_data_type[restart_stable-26-4-1_to_stable-26-3-1-COLUMN]
@@ -138,7 +147,6 @@ ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fu
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_current_proxy_returns_overloaded[mixed_current_and_intermediate-limit_enabled]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]
@@ -150,7 +158,6 @@ ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.te
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingPartitionGrowthCompatibility.test_partition_growth_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingPartitionGrowthCompatibility.test_partition_growth_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_join[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_multi_output[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_multi_output[rolling_stable-26-4-1_to_prestable-27-1-1-True]
@@ -164,19 +171,21 @@ ydb/tests/compatibility/topics py3test.[test_topic.py */*] chunk
 ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_write_and_read_with_availability_period[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/udf test_datetime2.py.TestDatetime2.test_all[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/mem_alloc test_alloc_default.py.TestAlloc.test_default_delta[kikimr0]
 ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_rescaling.py.TestRescaling.test_pq_source_rescaling_partition_increase[local]
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
 ydb/tests/fq/yt/yt_integration py3test.sole chunk
-ydb/tests/functional/cms test_cms_restart.py.TestCmsStateStorageRestartsMirrorKeep.test_restart_as_much_as_can
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk
+ydb/tests/functional/hive test_create_tablets.py.TestHive.test_when_create_tablets_after_bs_groups_and_kill_hive_then_tablets_start
 ydb/tests/functional/hive test_drain.py.TestHive.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHive.test_drain_tablets
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_tablets
+ydb/tests/functional/mvp/oidc_proxy test_streaming.py.test_full_authorization_flow_multipart_counter_client_abort
 ydb/tests/functional/restarts test_restarts.py.TestRestartClusterMirror34.test_when_create_many_tablets_and_restart_cluster_then_every_thing_is_ok
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleBlock42.test_tablets_are_successfully_started_after_few_killed_nodes
 ydb/tests/functional/restarts test_restarts.py.TestRestartMultipleMirror34.test_tablets_are_successfully_started_after_few_killed_nodes

@@ -198,7 +198,7 @@ public:
     NCommon::TConfSetting<NYT::TNode, Static> _SecureTmpAttributes;
     NCommon::TConfSetting<ETmpSecurityMode, Static> TmpSecurity;
     NCommon::TConfSetting<bool, Static> _ParseExpressionColumns;
-    NCommon::TConfSetting<TDuration, Static> _SecureTmpTokenUsersAccessPeriod;
+    NCommon::TConfSetting<TDuration, Static> _SecureTmpAccessPeriod;
     NCommon::TConfSetting<bool, Static> _FixEndlessLoopInDropIfExists;
     NCommon::TConfSetting<bool, Static> _ForbidReservedColumns;
     NCommon::TConfSetting<bool, Static> _ReplaceEmptyOpWithTouch;
@@ -370,6 +370,7 @@ public:
     NCommon::TConfSetting<ui16, Static> WideFlowLimit;
     NCommon::TConfSetting<bool, Static> UseSystemColumns;
     NCommon::TConfSetting<bool, Static> HybridDqExecution;
+    NCommon::TConfSetting<bool, Static> EnableHybridSortWithAuxColumns;
     NCommon::TConfSetting<TDuration, Static> HybridDqTimeSpentLimit;
     NCommon::TConfSetting<NSize::TSize, Static> HybridDqDataSizeLimitForOrdered;
     NCommon::TConfSetting<NSize::TSize, Static> HybridDqDataSizeLimitForUnordered;
@@ -417,6 +418,7 @@ EJoinCollectColumnarStatisticsMode GetJoinCollectColumnarStatisticsMode(const TY
 using TSecureTmpStatePtr = std::shared_ptr<const std::atomic<bool>>;
 
 TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& cluster);
+TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions);
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions);
 
 struct TYtConfiguration : public NCommon::TDispatcherAndSettings<TYtSettings> {

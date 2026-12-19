@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST('P123DT12H34M56.123456S' AS Interval)) AS operand
+FROM
+    Input
+;

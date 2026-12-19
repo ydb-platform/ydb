@@ -184,7 +184,7 @@ const ui64 DEFAULT_MIN_JOB_STATE_SIZE_TO_PASS_VIA_FILE = 32_KB;
 
 constexpr bool DEFAULT_PARSE_EXPRESSION_COLUMNS = false;
 
-constexpr TDuration DEFAULT_SECURE_TMP_TOKEN_USERS_ACCESS_PERIOD = TDuration::Days(10);
+constexpr TDuration DEFAULT_SECURE_TMP_ACCESS_PERIOD = TDuration::Days(10);
 
 constexpr bool DEFAULT_JOIN_COMMON_ANY_SIDE_FIRST = false;
 

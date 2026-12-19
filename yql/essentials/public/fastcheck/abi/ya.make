@@ -6,6 +6,7 @@ ENDIF()
 
 PEERDIR(
     yql/essentials/public/fastcheck/abi/impl
+    yql/essentials/public/fastcheck/metadata
 )
 
 END()

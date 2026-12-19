@@ -340,8 +340,10 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
         }
     }
 
-    Y_UNIT_TEST(LegacyCompactMembershipPreservesNullSemantics) {
-        TCoverageFixture f(false);
+    Y_UNIT_TEST_TWIN(CompactMembershipPreservesNullSemantics, Native) {
+        // Legacy YqlSelect rejects COMPACT and needs the YQL optimizer retry.
+        // The native frontend must handle it with optimizer fallback disabled.
+        TCoverageFixture f(Native, /*optimizerFallback=*/!Native);
         f.Schema("CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");
         f.Run("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 10l), (2l, NULL), (3l, 30l);");
         for (const TString rhs : {"(10l, NULL)", "(SELECT v FROM `/Root/t` WHERE k <= 2l)",
@@ -349,8 +351,12 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
             for (const TString negation : {"", "NOT "}) {
                 const TString prefix = "SELECT k, v " + negation + "IN ";
                 const TString suffix = " AS member FROM `/Root/t` ORDER BY k;";
-                const auto baseline = f.Run(prefix + rhs + suffix);
-                const auto compact = f.Run(prefix + "COMPACT " + rhs + suffix);
+                const auto baseline = f.Run(prefix + rhs + suffix, Native);
+                const auto before = GetNewRBOCompileCounters(f.Kikimr);
+                const auto compact = f.Run(prefix + "COMPACT " + rhs + suffix, Native);
+                const auto after = GetNewRBOCompileCounters(f.Kikimr);
+                UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (Native ? 1 : 0));
+                UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (Native ? 0 : 1));
                 CompareYson(FormatResultSetYson(compact.GetResultSet(0)), FormatResultSetYson(baseline.GetResultSet(0)));
             }
         }

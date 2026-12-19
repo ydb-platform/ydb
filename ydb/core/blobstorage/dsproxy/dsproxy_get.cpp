@@ -500,7 +500,10 @@ public:
 
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> vGets;
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
-        GetImpl.GenerateInitialRequests(LogCtx, vGets);
+        if (auto result = GetImpl.GenerateInitialRequests(LogCtx, vGets)) {
+            SendReplyAndDie(result);
+            return;
+        }
         SendVGetsAndVPuts(vGets, vPuts);
         TryScheduleGetAcceleration();
 

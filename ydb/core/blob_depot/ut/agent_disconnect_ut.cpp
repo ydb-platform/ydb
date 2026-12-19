@@ -428,7 +428,7 @@ void CheckQueryBlocksCommit(bool reboot) {
     }
 }
 
-void CheckExpiredCommit(bool pinGarbageCollection) {
+void CheckExpiredCommit(bool pinGarbageCollection, bool rewindWallClock = false) {
     TTestEnv env(TLocalMode{});
     const auto otherAgent = env.Connect(1);
     const auto otherId = pinGarbageCollection ? std::make_optional(env.AllocateBlobSeqId(otherAgent)) : std::nullopt;
@@ -457,7 +457,13 @@ void CheckExpiredCommit(bool pinGarbageCollection) {
         env.Commit(otherAgent, keptId, NKikimrProto::OK);
         env.CollectGarbage(otherAgent, expiredId.Step, false, keptId);
     }
+    if (rewindWallClock) {
+        env.Runtime.UpdateCurrentWallTime(env.Runtime.GetCurrentTime() + TDuration::Hours(1));
+    }
     env.Disconnect(agent);
+    if (rewindWallClock) {
+        env.Runtime.UpdateCurrentWallTime(env.Runtime.GetCurrentTime() - TDuration::Hours(1));
+    }
     env.Runtime.SimulateSleep(TDuration::Minutes(2));
     if (!pinGarbageCollection) {
         env.Runtime.WaitFor("soft barrier covering the expired id", [&] { return softBarrierIssued; },
@@ -1027,6 +1033,10 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
 
     Y_UNIT_TEST(ExpiredCommitAfterGarbageCollection) {
         CheckExpiredCommit(false);
+    }
+
+    Y_UNIT_TEST(ExpiredCommitAfterWallClockStepBack) {
+        CheckExpiredCommit(true, true);
     }
 
     Y_UNIT_TEST(PutCompletesBeforeReconnectRegistration) {

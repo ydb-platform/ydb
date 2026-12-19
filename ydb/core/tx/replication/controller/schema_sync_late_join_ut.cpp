@@ -18,6 +18,8 @@ struct TStreamLimiterLog {
     TMutex Lock;
     TVector<std::pair<ui64, NYdb::EStatus>> Creates;
     TVector<TActorId> Requests;
+    TVector<TActorId> Grants; // creators, in the order each first received TEvAllowCreateStream
+    THashSet<TActorId> GatedRecipients;
     THashMap<TActorId, ui64> RequesterTargets;
     THashMap<ui64, ui32> Drops;
     std::atomic<ui32> HeldCreates = 0;
@@ -28,12 +30,12 @@ struct TStreamLimiterLog {
         }
     }
 
-    // Targets in the order their creators first asked for a slot.
-    TVector<ui64> GetInitialGrantOrder() {
+    // Targets in the order their creators first received a grant.
+    TVector<ui64> GetGrantOrder() {
         with_lock (Lock) {
             TVector<ui64> order;
-            for (const auto& requester : Requests) {
-                const ui64 target = RequesterTargets.Value(requester, 0);
+            for (const auto& creator : Grants) {
+                const ui64 target = RequesterTargets.Value(creator, 0);
                 if (Find(order, target) == order.end()) {
                     order.push_back(target);
                 }
@@ -103,6 +105,29 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+// Wraps a stream-creator actor to record when it first receives its grant.
+class TGrantRecipientGate: public TDecorator {
+public:
+    TGrantRecipientGate(THolder<IActor> actor, TActorId creator, std::shared_ptr<TStreamLimiterLog> log)
+        : TDecorator(std::move(actor))
+        , Creator(creator)
+        , Log(std::move(log))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvAllowCreateStream::EventType) {
+            with_lock (Log->Lock) {
+                Log->Grants.push_back(Creator);
+            }
+        }
+        return true;
+    }
+
+private:
+    TActorId Creator;
+    std::shared_ptr<TStreamLimiterLog> Log;
+};
+
 class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
 public:
     explicit TRegisterGateInstaller(THolder<IActor> installer)
@@ -136,6 +161,37 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
     runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
+}
+
+// Wraps a stream-creator actor on its own mailbox; it has no grant yet, so installing is race-free.
+void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::shared_ptr<TStreamLimiterLog> log) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([creator, log] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(new TGrantRecipientGate(THolder<IActor>(mailbox.DetachActor(creator.LocalId())), creator, log));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), creator, {});
+        mailbox.AttachActor(creator.LocalId(), gate.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TRegisterGateInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(creator, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
+}
+
+// Installs a grant-recipient gate on every creator recorded in Requests that isn't gated yet.
+void GateNewRequesters(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    TVector<TActorId> fresh;
+    with_lock (log->Lock) {
+        for (const auto& sender : log->Requests) {
+            if (log->GatedRecipients.insert(sender).second) {
+                fresh.push_back(sender);
+            }
+        }
+    }
+    for (const auto& creator : fresh) {
+        InstallGrantRecipientGate(env, creator, log);
+    }
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
@@ -1198,8 +1254,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto sameBatch = [&](auto first, auto second) {
             first();
             env.WaitFor([&] { return log->HeldCreates.load() == 1; }, "first create held");
+            GateNewRequesters(env, log); // the first creator has no grant yet: safe to gate it now
             second();
             env.WaitFor([&] { return log->HeldCreates.load() == 2; }, "second create held");
+            GateNewRequesters(env, log); // neither creator has a grant yet: both requests are still held
             release();
         };
 
@@ -1277,12 +1335,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             UNIT_ASSERT_C(t3Final == NYdb::EStatus::UNAUTHORIZED, "t3 final create status");
         }
         UNIT_ASSERT_C(t4Final == NYdb::EStatus::SUCCESS, "t4 final create status");
-        // The order of the initial grants: the first request holds the only slot.
-        const auto grants = log->GetInitialGrantOrder();
+        // The order recipients first received TEvAllowCreateStream: the first request holds the only slot.
+        const auto grants = log->GetGrantOrder();
         if (order == EForbiddenOrder::SameBatchForbiddenFirst) {
-            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not queued behind t3");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t3 && grants[1] == t4, "t4 not granted behind t3");
         } else if (order == EForbiddenOrder::SameBatchForbiddenLast) {
-            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not queued behind t4");
+            UNIT_ASSERT_C(grants.size() >= 2 && grants[0] == t4 && grants[1] == t3, "t3 not granted behind t4");
         }
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t4` (key, value) VALUES (2u, "b"u);)");

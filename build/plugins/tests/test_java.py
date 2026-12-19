@@ -261,6 +261,31 @@ def test_epilogue_is_silent_without_nullaway(tmp_path, errors):
 
 
 @pytest.mark.parametrize(
+    'args, expected',
+    [
+        ((), None),
+        (('2.16',), None),
+        (('2.99.99',), None),
+        (('2.53.0', '2.47.0'), 'at most one version'),
+        (('2.99.98',), 'is not in Arcadia'),
+        (('../2.53.0',), 'major.minor[.patch]'),
+    ],
+)
+def test_error_prone_version_arguments(tmp_path, errors, args, expected):
+    if args and expected is None:
+        (tmp_path / java.ERROR_PRONE_CONTRIB_DIR / args[0]).mkdir(parents=True)
+    unit = FakeUnit(str(tmp_path))
+
+    java._CONFIGURE_ERROR_PRONE_VERSION(unit, *args)
+
+    if expected is None:
+        assert not errors
+    else:
+        assert len(errors) == 1
+        assert expected in errors[0]
+
+
+@pytest.mark.parametrize(
     'flag',
     [
         '-XepOpt:NullAway:OnlyNullMarked=true',
@@ -300,11 +325,6 @@ def test_unrelated_javac_flags_do_not_require_nullaway(errors, error_prone, flag
             {'USE_NULLAWAY_VALUE': 'yes'},
             'USE_NULLAWAY() requires USE_ERROR_PRONE()',
             id='nullaway_without_error_prone',
-        ),
-        pytest.param(
-            with_nullaway(USE_SYSTEM_ERROR_PRONE='yes', NULLAWAY_REAL_VERSION='0.10.14'),
-            'not available with USE_SYSTEM_ERROR_PRONE',
-            id='system_error_prone',
         ),
         pytest.param(
             with_nullaway(JDK_REAL_VERSION='8'),
@@ -382,6 +402,7 @@ def test_epilogue_rejects_only_known_version_incompatibility(tmp_path, errors, v
         ),
     )
 
+    java._CONFIGURE_ERROR_PRONE(unit)
     java._CHECK_NULLAWAY(unit)
 
     if expected:
@@ -389,3 +410,25 @@ def test_epilogue_rejects_only_known_version_incompatibility(tmp_path, errors, v
         assert expected in errors[0]
     else:
         assert errors == []
+
+
+@pytest.mark.parametrize('version', ['2.42.0', '2.43.0', '2.45.0', '2.46.0'])
+@pytest.mark.parametrize('jdk', ['17', '21'])
+@pytest.mark.parametrize('system', ['', '/opt/jdk'])
+def test_error_prone_system_jdk_and_flags(errors, version, jdk, system):
+    unit = FakeUnit(
+        ERROR_PRONE_VALUE='yes',
+        ERROR_PRONE_VERSION=version,
+        JDK_REAL_VERSION=jdk,
+        USE_SYSTEM_JDK=system,
+        ERROR_PRONE_SHOULD_STOP_OPTS='--should-stop=ifError=FLOW',
+    )
+    java._CONFIGURE_ERROR_PRONE(unit)
+    if not system and jdk == '17' and version != '2.42.0':
+        assert errors == [f'USE_ERROR_PRONE: {version} requires JDK 21 or newer, got 17']
+        return
+    assert not errors
+    flags = unit.get('_ERROR_PRONE_JAVAC_FLAGS').split()
+    assert flags.count('--should-stop=ifError=FLOW') == 1
+    assert ('-XDaddTypeAnnotationsToSymbol=true' in flags) == (jdk == '21' and version == '2.46.0')
+    assert bool(unit.get('_ERROR_PRONE_TYPE_ANNOTATIONS_SEM')) == (version == '2.46.0')

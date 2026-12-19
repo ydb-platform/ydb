@@ -1644,6 +1644,28 @@ TExprNode::TPtr BuildLimit(TExprNode::TPtr input, TExprNode::TPtr limit, TExprNo
     return limitBuilder.Done().Ptr();
 }
 
+bool HasSplitOrderByAndLimit(const TExprNode& from, const TExprNode& projection, const TExprContext& ctx) {
+    // ToTableExpression builds SELECT * at a single SQL position. In an
+    // explicit SELECT * the star has its own position. The source position
+    // is unreliable because identical limited inputs can be shared.
+    if (from.Child(1)->ChildrenSize() != 1 || projection.Pos(ctx) != projection.Head().Pos(ctx)) {
+        return false;
+    }
+
+    const auto& source = from.Child(1)->Head().Head();
+    if (!source.IsCallable("YqlSelect") || !GetSetting(source.Head(), "limit")) {
+        return false;
+    }
+
+    // FIXME: For a single SELECT, FinalizeOnly stores LIMIT/OFFSET on TYqlSelectNode,
+    // but ExtractLimit and ExtractOffset read them from TYqlSetItemNode. As a result,
+    // ToTableExpression moves only ORDER BY to the wrapper and we limit before sorting.
+    // Remove this guard once SQL translation moves all three clauses together.
+    const auto& items = GetSetting(source.Head(), "set_items")->Tail();
+    return items.ChildrenSize() == 1 && !GetSetting(items.Head().Tail(), "sort")
+        && !GetSetting(source.Head(), "sort");
+}
+
 bool HasRollup(const TVector<TVector<TVector<ui32>>>& groupingSetComponents) {
     bool hasRollup = false;
     for (const auto& component : groupingSetComponents) {
@@ -2504,6 +2526,11 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
 
         auto sort = GetSetting(setItem->Tail(), "sort");
+        if (starResult && sort && !limit && !offset && from && setItems->ChildrenSize() == 1) {
+            Y_ENSURE(!HasSplitOrderByAndLimit(*from, result->Child(1)->Head(), ctx),
+                     "New RBO cannot preserve ORDER BY before LIMIT in a named SELECT");
+        }
+
         // Different groups can project the same row. Including unselected grouping keys would keep duplicates.
         const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty();
         Y_ENSURE(!groupedDistinct || CanHashDistinctProjection(*originalSetItems.Child(i)),

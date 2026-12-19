@@ -750,17 +750,21 @@ TConclusion<bool> TGraph::OptimizeFilterWithCoalesce(TGraphNode* cNode) {
     }
 
     auto* nextNode = cNode->GetOutputEdges().begin()->second;
-    if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::Filter) {
-        if (nextNode->GetProcessor()->GetProcessorType() != EProcessorType::ShortCircuitLogic) {
+    // NULL and false are interchangeable only when the entire AND chain is used
+    // as a filter. NOT, XOR and projected results must retain COALESCE.
+    auto* filterNode = nextNode;
+    while (!filterNode->Is(EProcessorType::Filter)) {
+        if (!filterNode->Is(EProcessorType::ShortCircuitLogic)) {
             return false;
         }
-        const auto outputCalc = nextNode->GetProcessorAs<TShortCircuitLogicProcessor>();
+        const auto outputCalc = filterNode->GetProcessorAs<TShortCircuitLogicProcessor>();
         if (outputCalc->GetOperation() != NKernels::EOperation::And) {
             return false;
         }
-        if (nextNode->GetOutputEdges().size() != 1) {
+        if (filterNode->GetOutputEdges().size() != 1) {
             return false;
         }
+        filterNode = filterNode->GetOutputEdges().begin()->second;
     }
     if (scalar) {
         bool doOptimize = false;

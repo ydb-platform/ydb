@@ -7,7 +7,7 @@
 
 namespace NKikimr::NKqp {
 
-// A single local coordinator replaces the three DQ stages of a checked vector
+// A single local coordinator replaces the DQ stages of a checked vector
 // transaction. The owning data executer keeps authorization, snapshot selection,
 // cancellation, reply limits and session lifecycle. No tablet addresses are cached.
 class TKqpVectorExecution {

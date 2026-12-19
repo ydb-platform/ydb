@@ -9,6 +9,8 @@ namespace {
 using namespace NYql;
 using namespace NYql::NNodes;
 
+constexpr ui32 SearchStageIndex = 1;
+
 bool IsMember(const TExprNode& node, const TExprNode* row, TStringBuf name) {
     return node.IsCallable("Member") && node.ChildrenSize() == 2
         && node.Child(0) == row && node.Child(1)->IsAtom(name);
@@ -115,15 +117,36 @@ bool CompileProjection(const TExprNode& expression, const TExprNode* row,
     return plan.ProjectionSize() > 0;
 }
 
+bool HasSupportedResultStage(const TKqpPhysicalTx& tx, const NKqpProto::TKqpPhyTx& proto) {
+    const auto& result = proto.GetResults(0).GetConnection();
+    if (result.GetOutputIndex() != 0) {
+        return false;
+    }
+    if (proto.StagesSize() == 2) {
+        return result.GetStageIndex() == SearchStageIndex && proto.GetStages(SearchStageIndex).GetIsSinglePartition();
+    }
+
+    constexpr ui32 collectorIndex = SearchStageIndex + 1;
+    const auto& collector = proto.GetStages(collectorIndex);
+    if (result.GetStageIndex() != collectorIndex || collector.InputsSize() != 1) {
+        return false;
+    }
+    const auto& input = collector.GetInputs(0);
+    const auto program = tx.Stages().Item(collectorIndex).Program();
+    return input.HasUnionAll() && input.GetStageIndex() == SearchStageIndex && input.GetOutputIndex() == 0
+        && program.Args().Size() == 1 && program.Body().Raw() == program.Args().Arg(0).Raw();
+}
+
 } // namespace
 
 void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto::TKqpPhyTx& proto) {
     if (proto.GetType() != NKqpProto::TKqpPhyTx::TYPE_GENERIC || proto.GetHasEffects()
-        || proto.StagesSize() != 3 || proto.ResultsSize() != 1 || !proto.GetResults(0).GetIsStream()) {
+        || (proto.StagesSize() != 2 && proto.StagesSize() != 3)
+        || proto.ResultsSize() != 1 || !proto.GetResults(0).GetIsStream() || !HasSupportedResultStage(tx, proto)) {
         return;
     }
-    // Match exactly: singleton vector -> vector search + TopSort/projection ->
-    // identity result collector. No other stage may have side effects or I/O.
+    // Match a singleton vector feeding vector search with TopSort and projection.
+    // The result can come directly from the single-partition search stage or through an identity collector.
     for (const auto& stage : proto.GetStages()) {
         if (stage.SourcesSize() || stage.SinksSize() || stage.OutputTransformsSize()
             || stage.TableOpsSize() || stage.GetIsEffectsStage() || stage.WasmUdfModulesSize()
@@ -132,15 +155,10 @@ void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto
         }
     }
     const auto& source = proto.GetStages(0);
-    const auto& stage = proto.GetStages(1);
-    const auto& collector = proto.GetStages(2);
-    if (source.InputsSize() || stage.InputsSize() != 1 || collector.InputsSize() != 1
+    const auto& stage = proto.GetStages(SearchStageIndex);
+    if (source.InputsSize() || stage.InputsSize() != 1
         || !stage.GetInputs(0).HasVectorSearch() || stage.GetInputs(0).GetStageIndex() != 0
-        || stage.GetInputs(0).GetOutputIndex() != 0
-        || !collector.GetInputs(0).HasUnionAll() || collector.GetInputs(0).GetStageIndex() != 1
-        || collector.GetInputs(0).GetOutputIndex() != 0
-        || proto.GetResults(0).GetConnection().GetStageIndex() != 2
-        || proto.GetResults(0).GetConnection().GetOutputIndex() != 0) {
+        || stage.GetInputs(0).GetOutputIndex() != 0) {
         return;
     }
     const auto& search = stage.GetInputs(0).GetVectorSearch();
@@ -152,10 +170,8 @@ void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto
         return;
     }
     const auto sourceProgram = tx.Stages().Item(0).Program();
-    const auto searchProgram = tx.Stages().Item(1).Program();
-    const auto resultProgram = tx.Stages().Item(2).Program();
-    if (sourceProgram.Args().Size() || searchProgram.Args().Size() != 1 || resultProgram.Args().Size() != 1
-        || resultProgram.Body().Raw() != resultProgram.Args().Arg(0).Raw()) {
+    const auto searchProgram = tx.Stages().Item(SearchStageIndex).Program();
+    if (sourceProgram.Args().Size() || searchProgram.Args().Size() != 1) {
         return;
     }
     const TExprNode* target = sourceProgram.Body().Raw();
@@ -176,7 +192,7 @@ void TryCompileVectorExecution(const NYql::NNodes::TKqpPhysicalTx& tx, NKqpProto
         return;
     }
     NKqpProto::TKqpPhyVectorExecution plan;
-    plan.SetSearchStageIndex(1);
+    plan.SetSearchStageIndex(SearchStageIndex);
     if (!CompileTarget(*target, plan)) {
         return;
     }

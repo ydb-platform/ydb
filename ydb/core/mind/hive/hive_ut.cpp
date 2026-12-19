@@ -16851,10 +16851,39 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 testerTablet = MakeTabletID(false, 1);
 
         bool done = false;
-        auto observer = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        using TTabletGroup = std::pair<ui64, ui32>;
+        TSet<TTabletGroup> receivedMoves;
+        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&& ev) {
+            const auto& groups = ev->Get()->Record.GetGroups();
+            UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+            auto* recipient = runtime.FindActor(ev->GetRecipientRewrite());
+            if (recipient) {
+                auto* tablet = dynamic_cast<NTabletFlatExecutor::TTabletExecutedFlat*>(recipient);
+                UNIT_ASSERT(tablet);
+                receivedMoves.emplace(tablet->TabletID(), groups[0]);
+            }
+        });
 
-        THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
-        ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
+        THashMap<ui32, TVector<std::pair<ui64, ui32>>> channelsByGroup;
+        for (ui64 ownerIdx : {100500, 100501}) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, ownerIdx, TTabletTypes::Dummy,
+                TChannelsBindings(3, GetChannelBind("def1")));
+            const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(create), 0, true);
+            SendGetTabletStorageInfo(runtime, hiveTablet, tabletId, 0);
+            TAutoPtr<IEventHandle> handle;
+            const auto* reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvGetTabletStorageInfoResult>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetTabletID(), tabletId);
+            const auto& channels = reply->Record.GetInfo().GetChannels();
+            UNIT_ASSERT_VALUES_EQUAL(channels.size(), 3);
+            for (const auto& channel : channels) {
+                UNIT_ASSERT_VALUES_EQUAL(channel.HistorySize(), 1);
+                const auto& entry = channel.GetHistory(0);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetFromGeneration(), 0);
+                channelsByGroup[entry.GetGroupID()].emplace_back(tabletId, channel.GetChannel());
+            }
+        }
         activeZone = true;
         ui32 group;
         for (int attempt = 0;; ++attempt) {
@@ -16869,6 +16898,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             TAutoPtr<IEventHandle> handle;
             auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(handle, TDuration::MilliSeconds(100));
             if (response) {
+                UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(response->Record.GroupsToRemoveSize(), 1);
                 group = response->Record.GetGroupsToRemove(0);
                 break;
             }
@@ -16877,22 +16908,23 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             // test concurrently creating tablet
             TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> block(runtime);
             activeZone = false;
-            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100501, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
+            THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100502, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
             SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, false);
             activeZone = true;
+            block.Stop().Unblock();
         }
-        {
-            auto observer = runtime.AddObserver<TEvTablet::TEvMoveData>([group] (auto&& ev) {
-                const auto& groups = ev->Get()->Record.GetGroups();
-                UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(groups[0], group);
-            });
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(TEvTablet::EvMoveData);
-            runtime.DispatchEvents(options);
+        const auto& affectedChannels = channelsByGroup[group];
+        TSet<TTabletGroup> expectedMoves;
+        for (const auto& [tabletId, _] : affectedChannels) {
+            expectedMoves.emplace(tabletId, group);
         }
-        for (int attempt = 0; attempt < 10; ++attempt) {
-            for (ui32 channel = 0; channel < 3; ++channel) {
+        runtime.WaitFor("MoveData for affected tablets or ShrinkStoragePoolDone", [&] {
+            return done || (!expectedMoves.empty() && receivedMoves == expectedMoves);
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);
+
+        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
+            for (const auto& [tabletId, channel] : affectedChannels) {
                 auto ev = std::make_unique<TEvTablet::TEvCutTabletHistory>();
                 ev->Record.SetTabletID(tabletId);
                 ev->Record.SetChannel(channel);
@@ -16900,12 +16932,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 ev->Record.SetGroupID(group);
                 runtime.SendToPipe(hiveTablet, senderA, ev.release(), 0, GetPipeConfigWithRetries());
             }
-            if (done) {
-                break;
-            }
             runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT(done);
+        UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);
         activeZone = false;
     }
 
@@ -17036,6 +17066,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 Ctest << "At dispatch " << dispatchName << Endl;
             }
             TTestBasicRuntime runtime(1, false);
+            // MoveData waits for vacuum compaction before Hive can move the next tablet.
+            SetupResourceBroker(runtime, 0, {});
+            SetupSharedPageCache(runtime, 0, {});
             Setup(runtime, true, 2, [](TAppPrepare& app) {
                 app.HiveConfig.SetCutHistoryAllowList("Dummy");
             });

@@ -1787,6 +1787,10 @@ void TDirectBlockGroup::DoEstablishConnection(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (Connections.IsSlotDead(hostIndex)) {
+        return;
+    }
+
     Counters.OnConnectAttempt(ToDBGConnectionType(connectionType));
 
     auto& connection = Connections.Get(connectionType, hostIndex);

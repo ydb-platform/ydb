@@ -6,6 +6,8 @@
 
 #include <util/generic/fwd.h>
 
+#include <algorithm>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NActors;
@@ -122,6 +124,7 @@ bool TPartitionActor::PrepareLoadState(
         db.ReadAllTouchedVChunks(args.TouchedVChunks),
         db.ReadAddHostInProgress(args.AddHostInProgress),
         db.ReadRemoveHostInProgress(args.RemoveHostInProgress),
+        db.ReadPBufferRetirements(args.PBufferRetirements),
     };
 
     bool ready = std::accumulate(
@@ -174,6 +177,35 @@ void TPartitionActor::ExecuteLoadState(
             }
         }
 
+        // Older tablets did not persist pending unregisters. An endpoint
+        // already reused by a live slot must not be unregistered.
+        const auto& slots = dbgConnections->GetConnections();
+        for (const auto& connection: slots) {
+            if (!connection.GetRemovedFromBSC() ||
+                connection.GetPBufferRetirementRecorded())
+            {
+                continue;
+            }
+            const auto id =
+                connection.GetPersistentBufferDDiskId().SerializeAsString();
+            const bool reused = std::ranges::any_of(
+                slots,
+                [&id](const auto& slot)
+                {
+                    return !slot.GetRemovedFromBSC() &&
+                           slot.GetPersistentBufferDDiskId()
+                                   .SerializeAsString() == id;
+                });
+            const auto retirement = std::pair{static_cast<ui32>(dbgId), id};
+            if (!reused &&
+                std::ranges::find(args.PBufferRetirements, retirement) ==
+                    args.PBufferRetirements.end())
+            {
+                db.StorePBufferRetirement(dbgId, id);
+                args.PBufferRetirements.push_back(retirement);
+            }
+        }
+
         *dbgConnections = MakeCompactedConnections(*dbgConnections, deadSlots);
         connectionsChanged = true;
     }
@@ -199,6 +231,10 @@ void TPartitionActor::CompleteLoadState(
                 std::move(*args.DirectBlockGroupsConnections),
                 args.VChunkConfigs,
                 args.DirtyMapStates);
+
+            for (const auto& [dbgId, pbufferId]: args.PBufferRetirements) {
+                StartPBufferRetirement(ctx, dbgId, pbufferId);
+            }
 
             // An add-host was in flight at the last restart: hold the single
             // in-flight slot and replay the BSController request once the fast

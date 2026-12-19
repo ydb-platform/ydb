@@ -99,12 +99,14 @@ private:
 
     TVector<TDeleteWaiter> InflightDeleteRequests;
     NActors::TActorId CleanupActor;
+    THashMap<NActors::TActorId, std::pair<ui32, TString>> PBufferRetirements;
 
     struct TAddHostInFlight
     {
         size_t DirectBlockGroupId = 0;
         ui32 LiveHostCount = 0;
         ui32 DBGConnectionsConfigGeneration = 0;
+        std::optional<TString> WaitingForPBuffer;
     };
 
     // At most one add-host runs at a time across the whole partition.
@@ -232,6 +234,14 @@ private:
     void HandleAddHostAllocationResult(
         const NKikimr::TEvBlobStorage::
             TEvControllerAllocateDDiskBlockGroupResult::TPtr& ev,
+        const NActors::TActorContext& ctx);
+
+    void StartPBufferRetirement(
+        const NActors::TActorContext& ctx,
+        ui32 dbgId,
+        const TString& pbufferId);
+    void HandlePBufferRetired(
+        const TEvPartitionDirectPrivate::TEvPBufferRetired::TPtr& ev,
         const NActors::TActorContext& ctx);
 
     // Sends the in-flight remove's deletion to BSController.

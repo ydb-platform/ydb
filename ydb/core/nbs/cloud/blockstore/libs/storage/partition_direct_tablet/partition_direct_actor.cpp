@@ -127,6 +127,9 @@ void TPartitionActor::PassAway()
         LogTitle.GetWithTime().c_str());
 
     // Do not call Die() here: Die() invokes PassAway() again.
+    for (const auto& [actor, _]: PBufferRetirements) {
+        ctx.Send(actor, new TEvents::TEvPoisonPill());
+    }
     CleanupResources(ctx);
     TActor::PassAway();
 }
@@ -1133,6 +1136,7 @@ STFUNC(TPartitionActor::StateWork)
             HandleFastPathServiceStopped);
 
         HFunc(TEvService::TEvDeletePartitionRequest, HandleDeletePartition);
+        HFunc(TEvPartitionDirectPrivate::TEvPBufferRetired, HandlePBufferRetired);
 
         default:
             HandleCommonEvents(ev);

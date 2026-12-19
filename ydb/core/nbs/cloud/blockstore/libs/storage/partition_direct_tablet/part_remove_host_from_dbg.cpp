@@ -68,6 +68,7 @@ using TDirectBlockGroupConnections =
         dbgId);
 
     removed->SetRemovedFromBSC(true);
+    removed->SetPBufferRetirementRecorded(true);
     dbgConnections->SetDBGConnectionsConfigGeneration(
         dbgConnections->GetDBGConnectionsConfigGeneration() + 1);
     return removeIndex;
@@ -133,6 +134,13 @@ void TPartitionActor::ExecuteCommitRemoveHost(
     TPartitionDatabase db(tx.DB);
     db.StoreDirectBlockGroupsConnections(args.DirectBlockGroupsConnections);
     db.ClearRemoveHostInProgress();
+    db.StorePBufferRetirement(
+        args.DirectBlockGroupId,
+        args.DirectBlockGroupsConnections
+            .GetDirectBlockGroupConnections(args.DirectBlockGroupId)
+            .GetConnections(args.RemoveIndex)
+            .GetPersistentBufferDDiskId()
+            .SerializeAsString());
 }
 
 void TPartitionActor::CompleteCommitRemoveHost(
@@ -166,6 +174,13 @@ void TPartitionActor::CompleteCommitRemoveHost(
                 dbgConnectionsConfigGeneration);
         });
 
+    StartPBufferRetirement(
+        ctx,
+        dbgId,
+        args.DirectBlockGroupsConnections.GetDirectBlockGroupConnections(dbgId)
+            .GetConnections(args.RemoveIndex)
+            .GetPersistentBufferDDiskId()
+            .SerializeAsString());
     RemoveHostInFlight.reset();
 }
 

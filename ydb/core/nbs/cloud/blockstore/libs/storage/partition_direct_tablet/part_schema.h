@@ -116,8 +116,25 @@ struct TPartitionSchema: public NKikimr::NIceDb::Schema
         using TColumns = TableColumns<VChunkStartIndex, Mask>;
     };
 
-    using TTables =
-        SchemaTables<TabletInfo, VChunkConfigs, DirtyMapStates, TouchedVChunks>;
+    // Unregister remains pending after recovery compacts the removed slot.
+    struct PBufferRetirements: public TTableSchema<5>
+    {
+        struct DBGIndex: public Column<1, NKikimr::NScheme::NTypeIds::Uint32>
+        {};
+
+        struct PBufferId: public Column<2, NKikimr::NScheme::NTypeIds::String>
+        {};
+
+        using TKey = TableKey<DBGIndex, PBufferId>;
+        using TColumns = TableColumns<DBGIndex, PBufferId>;
+    };
+
+    using TTables = SchemaTables<
+        TabletInfo,
+        VChunkConfigs,
+        DirtyMapStates,
+        TouchedVChunks,
+        PBufferRetirements>;
 
     using TSettings =
         SchemaSettings<ExecutorLogBatching<true>, ExecutorLogFlushPeriod<0>>;

@@ -328,4 +328,36 @@ void TPartitionDatabase::ClearRemoveHostInProgress()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TPartitionDatabase::ReadPBufferRetirements(
+    TVector<std::pair<ui32, TString>>& out)
+{
+    using TTable = TPartitionSchema::PBufferRetirements;
+    auto rows = Table<TTable>().Range().Select();
+    while (rows.IsReady() && rows.IsValid()) {
+        out.emplace_back(
+            rows.GetValue<TTable::DBGIndex>(),
+            rows.GetValue<TTable::PBufferId>());
+        if (!rows.Next()) {
+            return false;
+        }
+    }
+    return rows.IsReady();
+}
+
+void TPartitionDatabase::StorePBufferRetirement(
+    ui32 dbgId,
+    const TString& pbufferId)
+{
+    using TTable = TPartitionSchema::PBufferRetirements;
+    Table<TTable>().Key(dbgId, pbufferId).Update();
+}
+
+void TPartitionDatabase::DeletePBufferRetirement(
+    ui32 dbgId,
+    const TString& pbufferId)
+{
+    using TTable = TPartitionSchema::PBufferRetirements;
+    Table<TTable>().Key(dbgId, pbufferId).Delete();
+}
+
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

@@ -10,6 +10,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <algorithm>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NActors;
@@ -247,6 +249,25 @@ void TPartitionActor::HandleAddHostAllocationResult(
             LogTitle.GetWithTime().c_str(),
             dbgId,
             FormatError(error).Quote().c_str());
+        return;
+    }
+
+    const auto pbufferId =
+        updated.GetDirectBlockGroupConnections(dbgId)
+            .GetConnections(newHostIndex)
+            .GetPersistentBufferDDiskId()
+            .SerializeAsString();
+    const auto retirement = std::pair{static_cast<ui32>(dbgId), pbufferId};
+    if (std::ranges::any_of(
+            PBufferRetirements,
+            [&retirement](const auto& entry)
+            {
+                return entry.second == retirement;
+            }))
+    {
+        // BSC already granted the allocation. Keep the AddHost intent
+        // until the previous registration and its token have been retired.
+        AddHostInFlight->WaitingForPBuffer = pbufferId;
         return;
     }
 

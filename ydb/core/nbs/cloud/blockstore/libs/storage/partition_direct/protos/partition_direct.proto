@@ -12,6 +12,7 @@ message TDirectBlockGroupConnections {
         NKikimrBlobStorage.NDDisk.TDDiskId DDiskId = 1;
         NKikimrBlobStorage.NDDisk.TDDiskId PersistentBufferDDiskId = 2;
         bool RemovedFromBSC = 3;
+        bool PBufferRetirementRecorded = 4;
     }
 
     repeated TConnection Connections = 1;

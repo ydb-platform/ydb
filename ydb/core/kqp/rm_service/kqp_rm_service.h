@@ -260,7 +260,7 @@ public:
             exchanged = TxMaxAllocationSize.compare_exchange_weak(maxAlloc, resources.Memory);
         }
 
-        if (exchanged) {
+        if (exchanged && CollectBacktrace) {
             auto* newBacktrace = new TBackTrace();
             newBacktrace->Capture();
             if (TxMaxAllocationBacktrace.compare_exchange_strong(oldBacktrace, newBacktrace)) {

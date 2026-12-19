@@ -7,18 +7,18 @@
 
 namespace NKikimr::NOlap::NIndexes {
 
-bool IIndexMeta::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
+TConclusionStatus IIndexMeta::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
     if (!proto.GetId()) {
         YDB_LOG_ERROR("",
             {"error", "cannot parse secondary data builder"},
             {"reason", "incorrect id - 0"});
-        return false;
+        return TConclusionStatus::Fail("Index id cannot be zero");
     }
     if (!proto.GetName()) {
         YDB_LOG_ERROR("",
             {"error", "cannot parse secondary data builder"},
             {"reason", "incorrect name - empty string"});
-        return false;
+        return TConclusionStatus::Fail("Index name cannot be empty");
     }
     IndexId = proto.GetId();
     IndexName = proto.GetName();

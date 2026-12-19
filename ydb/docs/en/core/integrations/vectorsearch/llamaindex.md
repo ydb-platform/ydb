@@ -1,0 +1,116 @@
+# LlamaIndex
+
+[LlamaIndex](https://developers.llamaindex.ai/python/framework/) is a Python framework for building applications that retrieve information from your data and pass it to a language model. The `llama-index-ydb` integration uses {{ ydb-short-name }} as a vector store for [RAG](https://developers.llamaindex.ai/python/framework/understanding/rag/) applications. It stores document fragments and their embeddings in {{ ydb-short-name }}.
+
+## Installation {#setup}
+
+Use Python 3.10 or later. Install the integration into your Python environment.
+
+```shell
+pip install llama-index-ydb
+```
+
+## Configure the vector store {#configuration}
+
+Create a `YDBVectorStore` from `llama_index.vector_stores.ydb` and pass it to the LlamaIndex [`VectorStoreIndex`](https://developers.llamaindex.ai/python/framework/module_guides/indexing/vector_store_index/). Supply an embedding model when creating the index. When opening a populated store with `VectorStoreIndex.from_vector_store()`, use the same model that produced the stored embeddings.
+
+| `YDBVectorStore` parameter | Default | Description |
+| --- | --- | --- |
+| `host`, `port`, `database` | `localhost`, `2136`, `/local` | Database host, gRPC port, and database path. |
+| `secure` | `False` | Set to `True` to connect over TLS (`grpcs`). |
+| `credentials` | `None` | Anonymous access by default. To authenticate, pass a `ydb.Credentials` object or a dictionary with `token`, `username` and `password`, or `service_account_json`. |
+| `table_name` | `llamaindex_nodes` | Table for document fragments, metadata, and embeddings. Start the name with a letter or underscore and use only Latin letters, digits, and underscores. |
+| `embed_dim` | `1536` | Dimension of the embeddings used for both documents and queries. Match this value to the model output. |
+| `perform_setup` | `True` | Create the table on initialization if it is missing. With `False`, use an existing table with the store schema. |
+| `batch_size` | `100` | Maximum number of document fragments in one write batch. |
+
+## Search {#search}
+
+The following snippets use an initialized `VectorStoreIndex` named `index`. Select a search mode with `vector_store_query_mode` in `index.as_retriever()`. Call `retrieve()` with the query text to get the matching fragments.
+
+### Vector search {#vector-search}
+
+Use `default` mode to find fragments by semantic similarity. The integration embeds the query text and compares it with stored embeddings. `similarity_top_k` is the maximum number of results and defaults to `2`.
+
+```python
+retriever = index.as_retriever(vector_store_query_mode="default", similarity_top_k=5)
+results = retriever.retrieve("What search modes does YDB support?")
+```
+
+| `YDBVectorStore` parameter | Default | Description |
+| --- | --- | --- |
+| `strategy` | `CosineSimilarity` | Vector metric. Other values are `InnerProductSimilarity`, `CosineDistance`, `EuclideanDistance`, and `ManhattanDistance`. Use the same metric as the existing vector index when reusing one. |
+
+### Metadata filters {#metadata-filters}
+
+Pass LlamaIndex `MetadataFilters` as `filters` to `index.as_retriever()` for vector search. For example, to search only fragments whose metadata contains `source="guide"`, use an equality filter.
+
+```python
+from llama_index.core.vector_stores.types import MetadataFilter, MetadataFilters
+
+filters = MetadataFilters(filters=[MetadataFilter(key="source", value="guide")])
+results = index.as_retriever(filters=filters, similarity_top_k=5).retrieve("vector search")
+```
+
+Filters work on top-level metadata keys. You can compare values, test membership in a list or array, match a substring, or test whether a value is missing, null, or an empty array. Combine conditions with `AND`, `OR`, or unary `NOT`.
+
+To restrict search by document ID, pass `doc_ids` to `index.as_retriever()`. To restrict search by fragment ID, create a `VectorIndexRetriever` directly and pass the fragment IDs as `node_ids`. This example uses the ID of the first match from the preceding search.
+
+```python
+from llama_index.core.indices.vector_store.retrievers import VectorIndexRetriever
+
+fragment_id = results[0].node.node_id
+retriever = VectorIndexRetriever(index=index, node_ids=[fragment_id], similarity_top_k=5)
+results = retriever.retrieve("vector search")
+```
+
+## Example on local {{ ydb-short-name }} {#usage}
+
+[Start {{ ydb-short-name }} in Docker](../../quickstart.md#install). Install the embedding package used by this example.
+
+```shell
+pip install llama-index-embeddings-huggingface
+```
+
+[The embedding model](https://huggingface.co/BAAI/bge-small-en-v1.5) downloads on the first run and produces 384-dimensional vectors. The example uses `VectorStoreIndex.from_documents()` to write the fragments and their embeddings to the `llamaindex_example` table, then runs a vector search.
+
+```python
+from llama_index.core import Document, StorageContext, VectorStoreIndex
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.vector_stores.ydb import YDBVectorStore
+
+model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
+store = YDBVectorStore(
+    host="localhost",
+    port=2136,
+    database="/local",
+    table_name="llamaindex_example",
+    embed_dim=384,
+)
+
+index = VectorStoreIndex.from_documents(
+    [
+        Document(text="YDB supports vector, full-text, and hybrid search."),
+        Document(text="Transactions group operations into a single unit of work."),
+    ],
+    storage_context=StorageContext.from_defaults(vector_store=store),
+    embed_model=model,
+)
+
+retriever = index.as_retriever(similarity_top_k=1)
+for hit in retriever.retrieve("What search modes does YDB support?"):
+    print(hit.node.get_content())
+
+store.close()
+```
+
+The example prints the retrieved fragment.
+
+```text
+YDB supports vector, full-text, and hybrid search.
+```
+
+## See also {#see-also}
+
+- [Integration source code and configuration](https://github.com/ydb-platform/llama-index-ydb)
+- [Jupyter notebook with vector search, metadata filters, and hybrid search](https://github.com/ydb-platform/llama-index-ydb/blob/main/examples/basic_example.ipynb)

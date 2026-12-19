@@ -5396,6 +5396,60 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    Y_UNIT_TEST(GeneratedAlterCopyRetryRetiresTransactionRouting) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alters(runtime, [](const auto& event) {
+            const auto& tx = event->Get()->Record.GetTransaction(0);
+            return tx.GetInternal() && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
+        });
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("hidden ALTER", [&] { return !alters.empty(); }, TDuration::Seconds(30));
+        const auto oldAlterId = alters.front()->Get()->Record.GetTxId();
+        const auto copyId = ++txId;
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> copyPlans(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction().GetTxId() == copyId;
+        });
+        AsyncCreateTable(runtime, copyId, "/MyRoot", R"(
+            Name: "Copy" CopyFromTable: "/MyRoot/Table" IsBackup: true
+        )");
+        TestModificationResult(runtime, copyId, NKikimrScheme::StatusAccepted);
+        runtime.WaitFor("copy planning", [&] { return !copyPlans.empty(); }, TDuration::Seconds(30));
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> refusal(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == oldAlterId;
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocate> allocations(runtime, [&](const auto& event) {
+            return event->Cookie == buildId;
+        });
+        alters.Stop().Unblock();
+        runtime.WaitFor("copy conflicts with ALTER", [&] { return !refusal.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(refusal.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusMultipleModifications);
+        refusal.Stop().Unblock();
+        auto* ss = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, TTestTxConfig::SchemeShard)));
+        UNIT_ASSERT(ss);
+        runtime.WaitFor("ALTER retry retires id", [&] {
+            return !ss->IndexBuilds.at(TIndexBuildId(buildId))->AlterMainTableTxId;
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(!ss->TxIdToIndexBuilds.contains(TTxId(oldAlterId)), "Refused ALTER retained stale build routing");
+        runtime.SimulateSleep(TDuration::Seconds(40));
+        UNIT_ASSERT_C(allocations.empty(), "Copy dependency must not consume retry transaction ids");
+        copyPlans.Stop().Unblock();
+        runtime.WaitFor("ALTER resumes after copy", [&] { return !allocations.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(allocations.size(), 1u);
+        allocations.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        TestForgetBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(TTxId(oldAlterId)));
+    }
+
     Y_UNIT_TEST(GeneratedCleanupWaitsForLongCopy) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));

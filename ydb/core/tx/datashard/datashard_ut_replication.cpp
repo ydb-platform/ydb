@@ -7,12 +7,14 @@
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tablet_flat/flat_table_observer.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
+#include <util/string/join.h>
 #include <util/string/strip.h>
 
 #include <functional>
@@ -46,6 +48,43 @@ namespace {
         upsert->SetData(TSerializedCellVec::Serialize({&valueCell, 1}));
 
         return request;
+    }
+
+    void ApplyCompositeKeyChange(
+            const Tests::TServer::TPtr& server, ui64 shard, const TTableId& tableId,
+            i64 sourceOffset, ui64 writeTxId, ui32 user, ui64 ts, ui32 value)
+    {
+        auto& runtime = *server->GetRuntime();
+        auto request = MakeHolder<TEvDataShard::TEvApplyReplicationChanges>(tableId.PathId, tableId.SchemaVersion);
+        request->Record.SetSource("source");
+        auto* change = request->Record.AddChanges();
+        change->SetSourceOffset(sourceOffset);
+        change->SetWriteTxId(writeTxId);
+        const TVector<TCell> keyCells{TCell::Make<ui32>(user), TCell::Make<ui64>(ts)};
+        change->SetKey(TSerializedCellVec::Serialize(keyCells));
+        auto* upsert = change->MutableUpsert();
+        upsert->AddTags(3);
+        const TCell valueCell = TCell::Make<ui32>(value);
+        upsert->SetData(TSerializedCellVec::Serialize({&valueCell, 1}));
+
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(shard, sender, request.Release(), 0, GetPipeConfigWithRetries());
+        const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(result->Get()->Record.GetStatus()),
+            static_cast<ui32>(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK));
+    }
+
+    TString ReadCompositeKey(const TString& body) {
+        NKikimrChangeExchange::TDataChange change;
+        UNIT_ASSERT(change.ParseFromString(body));
+        const TSerializedCellVec cells(change.GetKey().GetData());
+        const auto& tags = change.GetKey().GetTags();
+        const auto user = std::find(tags.begin(), tags.end(), 1u);
+        const auto ts = std::find(tags.begin(), tags.end(), 2u);
+        UNIT_ASSERT(user != tags.end() && ts != tags.end());
+        return TStringBuilder()
+            << cells.GetCells()[user - tags.begin()].AsValue<ui32>() << ":"
+            << cells.GetCells()[ts - tags.begin()].AsValue<ui64>();
     }
 
     // Table with `value` defaulting from the table-local sequence `seq`.
@@ -130,6 +169,16 @@ namespace {
         TMediatorTimecastSharedEntry::TPtr Step;
         const ui64 NextStep;
     };
+
+    ui32 ReadLockChangeRecordKey(const TString& body) {
+        NKikimrChangeExchange::TDataChange change;
+        UNIT_ASSERT(change.ParseFromString(body));
+        const TSerializedCellVec cells(change.GetKey().GetData());
+        const auto& tags = change.GetKey().GetTags();
+        const auto it = std::find(tags.begin(), tags.end(), 1u);
+        UNIT_ASSERT(it != tags.end());
+        return cells.GetCells()[it - tags.begin()].AsValue<ui32>();
+    }
 
 } // anonymous namespace
 
@@ -1657,6 +1706,244 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
 
         // then
         WaitForContent(server, "/Root/table-1/by_value/indexImplTable", "value = 22, key = 1");
+    }
+
+    Y_UNIT_TEST_QUAD(ShouldIndexGlobalWritesWhenShardSplitsBeforeCommit, Merge, Reboot) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+            TChange{.Offset = 1, .WriteTxId = 123, .Key = 5, .Value = 55},
+        });
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, ui64> dstActorToTabletId;
+        THashMap<ui64, TSet<ui32>> dstTabletIdToKeys;
+        ui64 restarted = 0;
+        bool resumed = false;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            auto& request = ev->Get()->Record;
+            dstActorToTabletId[ev->Sender] = request.GetDstTabletId();
+            request.SetMaxBytes(1);
+            if (Reboot && !restarted && request.GetCursor().GetRecordIndex() == 1) {
+                restarted = request.GetDstTabletId();
+                RebootTablet(runtime, restarted, sender);
+            } else if (restarted && request.GetDstTabletId() == restarted) {
+                UNIT_ASSERT_VALUES_EQUAL(request.GetCursor().GetRecordIndex(), 1u);
+                resumed = true;
+            }
+        });
+        auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            const auto dstTabletId = dstActorToTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != dstActorToTabletId.end());
+            for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
+                dstTabletIdToKeys[dstTabletId->second].insert(ReadLockChangeRecordKey(record.GetBody()));
+            }
+        });
+        WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));
+        const auto shards = GetTableShards(server, sender, "/Root/table-1");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(resumed, Reboot);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(0)]), "1");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(1)]), "5");
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 2, .WriteTxId = 123, .Key = 2, .Value = 22},
+        });
+        ApplyChanges(server, shards.at(1), tableId, "source", {
+            TChange{.Offset = 3, .WriteTxId = 123, .Key = 6, .Value = 66},
+        });
+        if (Merge) {
+            for (ui64 child : shards) {
+                CompactTable(runtime, child, tableId, true);
+            }
+            WaitTxNotification(server, splitSender, AsyncMergeTable(server, splitSender, "/Root/table-1", shards));
+            const auto merged = GetTableShards(server, sender, "/Root/table-1");
+            UNIT_ASSERT_VALUES_EQUAL(merged.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[merged.at(0)]), "1,2,5,6");
+        }
+        if (Reboot) {
+            for (ui64 child : GetTableShards(server, sender, "/Root/table-1")) {
+                RebootTablet(runtime, child, sender);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, indexPath), "");
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"),
+            "key = 1, value = 11\nkey = 2, value = 22\nkey = 5, value = 55\nkey = 6, value = 66\n");
+        WaitForContent(server, indexPath,
+            "value = 11, key = 1\nvalue = 22, key = 2\nvalue = 55, key = 5\nvalue = 66, key = 6");
+    }
+
+    Y_UNIT_TEST(ShouldSendEachRecordToItsShardWhenShardSplitsIntoThree) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+            TChange{.Offset = 1, .WriteTxId = 123, .Key = 5, .Value = 55},
+            TChange{.Offset = 2, .WriteTxId = 123, .Key = 9, .Value = 99},
+        });
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, ui64> dstActorToTabletId;
+        THashMap<ui64, TSet<ui32>> dstTabletIdToKeys;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            dstActorToTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
+        });
+        auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            const auto dstTabletId = dstActorToTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != dstActorToTabletId.end());
+            for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
+                dstTabletIdToKeys[dstTabletId->second].insert(ReadLockChangeRecordKey(record.GetBody()));
+            }
+        });
+
+        // when
+        WaitTxNotification(server, splitSender, AsyncSplitTableAtKeys(server, splitSender, "/Root/table-1", shard, {4, 8}));
+
+        // then
+        const auto shards = GetTableShards(server, sender, "/Root/table-1");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(0)]), "1");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(1)]), "5");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(2)]), "9");
+    }
+
+    Y_UNIT_TEST(ShouldSendEachCompositeKeyRecordToOneShardWhenSplitBorderIsPrefix) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Columns({
+                {"user", "Uint32", true, false},
+                {"ts", "Uint64", true, false},
+                {"value", "Uint32", false, false},
+            })
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+
+        ApplyCompositeKeyChange(server, shard, tableId, 0, 123, 4, 1, 11);
+        ApplyCompositeKeyChange(server, shard, tableId, 1, 123, 5, 100, 22);
+        ApplyCompositeKeyChange(server, shard, tableId, 2, 123, 6, 1, 33);
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, ui64> dstActorToTabletId;
+        THashMap<ui64, TVector<TString>> dstTabletIdToKeys;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            dstActorToTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
+        });
+        auto responses = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            const auto dstTabletId = dstActorToTabletId.find(ev->Recipient);
+            UNIT_ASSERT(dstTabletId != dstActorToTabletId.end());
+            for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
+                dstTabletIdToKeys[dstTabletId->second].push_back(ReadCompositeKey(record.GetBody()));
+            }
+        });
+        WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));
+        const auto shards = GetTableShards(server, sender, "/Root/table-1");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(0)]), "4:1");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(1)]), "5:100,6:1");
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        // then
+        WaitForContent(server, indexPath,
+            "value = 11, user = 4, ts = 1\nvalue = 22, user = 5, ts = 100\nvalue = 33, user = 6, ts = 1");
+    }
+
+    Y_UNIT_TEST(ShouldTransferLockChangeRecordsWhenSourceRepliesAfterTimeout) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+            TChange{.Offset = 1, .WriteTxId = 123, .Key = 5, .Value = 55},
+        });
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, std::unique_ptr<IEventHandle>> heldReplies;
+        THashSet<IEventHandle*> releasedReplies;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            ev->Get()->Record.SetMaxBytes(1);
+            if (auto held = heldReplies.find(ev->Sender); held != heldReplies.end()) {
+                releasedReplies.insert(held->second.get());
+                runtime.Send(held->second.release(), 0, true);
+                heldReplies.erase(held);
+            }
+        });
+        auto replies = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            IEventHandle* reply = ev.Get();
+            if (!releasedReplies.erase(reply)) {
+                const TActorId recipient = ev->Recipient;
+                heldReplies[recipient].reset(ev.Release());
+            }
+        });
+
+        // when
+        WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        // then
+        WaitForContent(server, "/Root/table-1/by_value/indexImplTable", "value = 11, key = 1\nvalue = 55, key = 5");
     }
 
     Y_UNIT_TEST(AsyncIndexNewSourceAfterPageFault) {

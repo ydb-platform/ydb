@@ -988,6 +988,28 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         setup.Finish();
     }
 
+    Y_UNIT_TEST(StaleConsumerDescribeRetries) {
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1));
+        const auto consumer = setup.CreateConsumer();
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(consumer->Cookie);
+        // The source has not yet published the added consumer.
+        const auto stale = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(setup.Proxy);
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), Ydb::Topic::DescribeTopicResult()), 0, stale->Cookie));
+        UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
+        setup.Allow();
+        const auto again = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(TStreamSetup::Settings(again).AddConsumers_.size(), 1);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(again->Cookie, NYdb::EStatus::ALREADY_EXISTS);
+        const auto configure = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(TStreamSetup::Settings(configure).AlterConsumers_.size(), 1);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(configure->Cookie);
+        setup.VerifyConsumer();
+        const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+        setup.Finish();
+    }
+
     Y_UNIT_TEST(CreateErrorsDoNotDisableOmitBackup) {
         for (const auto& [status, message] : TVector<std::pair<NYdb::EStatus, TString>>{
                 {NYdb::EStatus::BAD_REQUEST, "UserAttributes: unsupported attribute '__omit_backup'"},

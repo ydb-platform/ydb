@@ -2,6 +2,7 @@
 
 #include <ydb/public/api/client/yc_private/iam/service_control_service.grpc.pb.h>
 
+#include <google/protobuf/empty.pb.h>
 #include <google/rpc/error_details.pb.h>
 #include <google/rpc/status.pb.h>
 
@@ -119,6 +120,7 @@ private:
                 }
             } else {
                 response->set_done(true);
+                response->mutable_response()->PackFrom(google::protobuf::Empty{});
             }
             return grpc::Status::OK;
         }

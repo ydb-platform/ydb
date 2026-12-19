@@ -179,18 +179,21 @@ private:
     void ScheduleFlush(bool immediate, bool acquireStopLock);
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
+    TLockedSharedPtr<grpc::Channel> Channel;
+    TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
+    
+    std::atomic<bool> Stopped{false};
+    std::shared_mutex StopLock;
+    
+    std::recursive_mutex FlushAlarmLock;
+    std::shared_ptr<grpc::Alarm> FlushAlarm;
     enum class TFlushScheduleState : ui8 {
         NotScheduled = 0,
         ScheduledDelayed,
         ScheduledImmediate,
     };
-
-    TLockedSharedPtr<grpc::Channel> Channel;
-    TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
-    TLockedSharedPtr<grpc::Alarm> FlushAlarm;
-    std::atomic<TFlushScheduleState> FlushScheduleState{TFlushScheduleState::NotScheduled};
-    std::atomic<bool> Stopped{false};
-    std::shared_mutex StopLock;
+    TFlushScheduleState FlushScheduleState{TFlushScheduleState::NotScheduled};
+    std::atomic<bool> AutoFlushByTimeStarted{false};
 
     std::atomic<ui64> SkipedRecords{0};
     std::atomic<bool> DumpScheduled{false};

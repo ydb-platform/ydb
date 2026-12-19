@@ -231,65 +231,56 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate, bool acquireStopLock) {
         ? TFlushScheduleState::ScheduledImmediate
         : TFlushScheduleState::ScheduledDelayed;
 
-    bool upgradeDelayedToImmediate = false;
-    if (immediate) {
-        const auto previousState = FlushScheduleState.exchange(
-            scheduledState,
-            std::memory_order_acq_rel);
-        if (previousState == TFlushScheduleState::ScheduledImmediate) {
-            return;
-        }
-        upgradeDelayedToImmediate = previousState == TFlushScheduleState::ScheduledDelayed;
-    } else {
-        TFlushScheduleState expected = TFlushScheduleState::NotScheduled;
-        if (!FlushScheduleState.compare_exchange_strong(
-                expected,
-                scheduledState,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            return;
-        }
-    }
-
     const auto createFlushAlarm = [&]() {
+        std::lock_guard lock(FlushAlarmLock);
+
         if (!IsAlive()) {
-            FlushScheduleState.store(TFlushScheduleState::NotScheduled, std::memory_order_release);
+            FlushScheduleState = TFlushScheduleState::NotScheduled;
             return;
         }
 
-        if (upgradeDelayedToImmediate) {
-            if (auto existingAlarm = FlushAlarm.GetAtomic()) {
-                existingAlarm->Cancel();
+        if (immediate) {
+            if (FlushScheduleState == TFlushScheduleState::ScheduledImmediate) {
+                return;
             }
-            FlushAlarm.ResetAtomic();
+            const bool upgradeDelayedToImmediate =
+                FlushScheduleState == TFlushScheduleState::ScheduledDelayed;
+            FlushScheduleState = scheduledState;
+
+            if (upgradeDelayedToImmediate && FlushAlarm != nullptr) {
+                FlushAlarm->Cancel();
+                FlushAlarm.reset();
+            }
+        } else {
+            if (FlushScheduleState != TFlushScheduleState::NotScheduled) {
+                return;
+            }
+            FlushScheduleState = scheduledState;
         }
 
-        auto flushAlarm = std::make_shared<grpc::Alarm>();
-        FlushAlarm.SetAtomic(flushAlarm);
         const auto t = std::chrono::system_clock::now() +
             (immediate ? std::chrono::milliseconds(0)
                        : std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds()));
-        flushAlarm->Set(t, [self, scheduledState](bool expired) {
+        FlushAlarm = std::make_shared<grpc::Alarm>();
+        FlushAlarm->Set(t, [self, scheduledState](bool expired) {
             std::shared_lock lock(self->StopLock);
             const TInCallbackGuard inCallback(*self);
             if (!expired) {
                 return;
             }
-            if (!self->IsAlive()) {
-                self->FlushScheduleState.store(TFlushScheduleState::NotScheduled, std::memory_order_release);
-                return;
-            }
 
-            TFlushScheduleState expected = scheduledState;
-            if (!self->FlushScheduleState.compare_exchange_strong(
-                    expected,
-                    TFlushScheduleState::NotScheduled,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                return;
+            {
+                std::lock_guard alarmLock(self->FlushAlarmLock);
+                if (!self->IsAlive()) {
+                    self->FlushScheduleState = TFlushScheduleState::NotScheduled;
+                    return;
+                }
+                if (self->FlushScheduleState != scheduledState) {
+                    return;
+                }
+                self->FlushScheduleState = TFlushScheduleState::NotScheduled;
+                self->FlushAlarm.reset();
             }
-
-            self->FlushAlarm.ResetAtomic();
             self->Flush(false);
         });
     };
@@ -408,7 +399,13 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
     if (shouldFlush) {
         ScheduleFlush(true, true);
     } else if (Settings.AutoFlushInterval.has_value()) {
-        ScheduleFlush(false, true);
+        bool autoFlushByTimeStarted = false;
+        if (AutoFlushByTimeStarted.compare_exchange_strong(
+                autoFlushByTimeStarted,
+                true,
+                std::memory_order_acq_rel)) {
+            ScheduleFlush(false, true);
+        }
     }
 
     bool dumpScheduled = false;
@@ -423,6 +420,7 @@ void TBaseOtelLogSink::Flush(bool acquireStopLock) {
         std::lock_guard lock(ActiveRequestsMutex);
         if (ActiveRequests.size() >= Settings.MaxActiveRequests) {
             AutoFlushOnCompleteRequest = true;
+            AutoFlushByTimeStarted.store(false, std::memory_order_release);
             return;
         }
     }
@@ -434,6 +432,7 @@ void TBaseOtelLogSink::Flush(bool acquireStopLock) {
     }
 
     if (batch.empty()) {
+        AutoFlushByTimeStarted.store(false, std::memory_order_release);
         return;
     }
 
@@ -516,8 +515,15 @@ void TBaseOtelLogSink::Stop() {
             RecordsInFly.fetch_sub(droppedAwaitingRetry, std::memory_order_acq_rel);
         }
 
-        FlushAlarm.ResetAtomic();
-        FlushScheduleState.store(TFlushScheduleState::NotScheduled, std::memory_order_release);
+        {
+            std::lock_guard lock(FlushAlarmLock);
+            if (FlushAlarm != nullptr) {
+                FlushAlarm->Cancel();
+                FlushAlarm.reset();
+            }
+            FlushScheduleState = TFlushScheduleState::NotScheduled;
+        }
+        AutoFlushByTimeStarted.store(false, std::memory_order_release);
     }
 
     {

@@ -110,6 +110,9 @@ public:
         char** ArgV;
         int InitialArgC;
         char** InitialArgV;
+        bool IsEmbeddedClient = false;
+        // Commands that print follow-up invocations can request explicit, non-secret connection arguments.
+        std::optional<TVector<TString>> ConnectionHintArgs;
         TClientCommandOptions* Opts = nullptr;
         const TOptionsParseResult* ParseResult;
         TVector<TString> Tokens;
@@ -295,6 +298,10 @@ public:
             bool optionArgument = false;
             for (int i = 1; i < ArgC; ++i) {
                 char* pos = ArgV[i];
+                if (!optionArgument && TStringBuf(pos) == "--") {
+                    // Everything after the option terminator is a positional argument, even "-id".
+                    return result + (ArgC - i - 1);
+                }
                 while (*pos == '\"' || *pos == '\'') {
                     ++pos;
                 }

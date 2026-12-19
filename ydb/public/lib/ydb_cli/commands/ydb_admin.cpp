@@ -2,6 +2,7 @@
 
 #include "ydb_database_attribute.h"
 #include "ydb_dynamic_config.h"
+#include "ydb_maintenance.h"
 #include "ydb_node_config.h"
 #include "ydb_storage_config.h"
 #include "ydb_tablet.h"
@@ -27,6 +28,7 @@ public:
         : TClientCommandTree("node", {}, "Node-wide administration")
     {
         AddCommand(std::make_unique<NNodeConfig::TCommandNodeConfig>());
+        NMaintenance::AddNodeCommands(*this);
     }
 };
 

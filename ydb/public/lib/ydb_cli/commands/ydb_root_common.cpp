@@ -761,6 +761,36 @@ void TClientCommandRootCommon::ExtractParams(TConfig& config) {
         return;
     }
 
+    if (config.ConnectionHintArgs) {
+        // Only copy explicit connection options, before resolving credentials.
+        auto& args = *config.ConnectionHintArgs;
+        args.clear();
+        const auto copyArg = [&](const char* name, const TString& canonical) {
+            const auto* parsed = ParseResult->FindResult(name);
+            if (parsed && parsed->GetValueSource() == EOptionValueSource::Explicit) {
+                for (const auto& value : parsed->Values()) {
+                    args.push_back(canonical);
+                    args.push_back(value);
+                }
+            }
+        };
+        copyArg("profile", "-p");
+        copyArg("endpoint", "-e");
+        copyArg("database", "-d");
+        for (const char* name : {"profile-file", "ca-file", "client-cert-file", "client-cert-key-file",
+                                "client-cert-key-password-file", "token-file", "iam-token-file", "yc-token-file",
+                                "sa-key-file", "oauth2-key-file", "iam-endpoint", "user", "password-file",
+                                "oidc-config", "oidc-issuer", "oidc-flow", "oidc-client-id", "oidc-client-secret-file",
+                                "oidc-access-token-file", "oidc-scope", "oidc-cache-path"}) {
+            copyArg(name, TStringBuilder() << "--" << name);
+        }
+        for (const char* flag : {"no-discovery", "use-metadata-credentials", "no-password"}) {
+            if (ParseResult->Has(flag)) {
+                args.push_back(TStringBuilder() << "--" << flag);
+            }
+        }
+    }
+
     ProfileManager = CreateProfileManager(config.ProfileFile);
     ParseProfile();
 

@@ -441,22 +441,45 @@ void TReplicaTest::DataCenterFailoverWaitsForPublisherSnapshot() {
     const auto reader = Context->AllocateEdgeActor();
     const TPathId pathId(1, 123);
     constexpr ui64 owner = 42;
+    const auto timeout = TDuration::Seconds(10);
+    auto checkSync = [&](const TActorId& subscriber, ui64 cookie, bool partial, ui64 version) {
+        Context->Send(replica, subscriber, new NInternalEvents::TEvSyncVersionRequest(pathId), 0, cookie);
+        auto response = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(subscriber, timeout);
+        UNIT_ASSERT(response && response->Cookie == cookie);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetPartial(), partial);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetVersion(), version);
+    };
+
     Context->HandshakeReplica(replica, publisher, owner, 1);
     Context->Send(replica, publisher, GenerateUpdate(GenerateDescribe("path", pathId, 17), owner, 1));
 
     Context->SubscribeReplica(replica, reader, pathId, false);
-    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(reader));
-    Context->Send(replica, reader, new NInternalEvents::TEvSyncVersionRequest(pathId), 0, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(reader)->Get()->Record.GetPartial());
+    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(reader, timeout));
+    checkSync(reader, 1, true, 0);
 
     Context->CommitReplica(replica, publisher, owner, 1);
-    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(publisher));
+    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(publisher, timeout));
+    Context->HandshakeReplica(replica, publisher, owner, 1);
     auto notify = Context->SubscribeReplica(replica, reader, pathId);
     UNIT_ASSERT_VALUES_EQUAL(notify->Get()->GetRecord().GetVersion(), 17);
-    Context->Send(replica, reader, new NInternalEvents::TEvSyncVersionRequest(pathId), 0, 2);
-    const auto sync = Context->GrabEdgeEvent<NInternalEvents::TEvSyncVersionResponse>(reader);
-    UNIT_ASSERT(!sync->Get()->Record.GetPartial());
-    UNIT_ASSERT_VALUES_EQUAL(sync->Get()->Record.GetVersion(), 17);
+    checkSync(reader, 2, false, 17);
+
+    const auto nextPublisher = Context->AllocateEdgeActor();
+    const auto nextReader = Context->AllocateEdgeActor();
+    const auto handshake = Context->HandshakeReplica(replica, nextPublisher, owner, 2);
+    UNIT_ASSERT_VALUES_EQUAL(handshake->Get()->Record.GetGeneration(), 1);
+    checkSync(reader, 3, true, 0);
+    Context->Send(replica, nextPublisher, GenerateUpdate(GenerateDescribe("path", pathId, 18), owner, 2));
+    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(reader, timeout));
+    Context->UnsubscribeReplica(replica, reader, pathId);
+    Context->SubscribeReplica(replica, nextReader, pathId, false);
+    UNIT_ASSERT(Context->GrabEdgeEvent<TEvStateStorage::TEvReplicaShutdown>(nextReader, timeout));
+
+    Context->CommitReplica(replica, nextPublisher, owner, 2);
+    UNIT_ASSERT(Context->GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(nextPublisher, timeout));
+    notify = Context->SubscribeReplica(replica, nextReader, pathId);
+    UNIT_ASSERT_VALUES_EQUAL(notify->Get()->GetRecord().GetVersion(), 18);
+    checkSync(nextReader, 4, false, 18);
 }
 
 void TReplicaTest::DataCenterFailoverResolvesTenantPathAbsence() {

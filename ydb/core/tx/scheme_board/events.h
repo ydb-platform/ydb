@@ -19,6 +19,7 @@ struct TSchemeBoardEvents {
         EvRequestDescribe = EventSpaceBegin(TKikimrEvents::ES_SCHEME_BOARD),
         EvDescribeResult,
         EvRequestUpdate,
+        EvPathsMigrated,
 
         // replica <--> populator events
         EvHandshakeRequest = EvRequestDescribe + 512, // <-

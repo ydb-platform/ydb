@@ -1068,6 +1068,150 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(mainAck->Get()->GetPathId(), pathId);
     }
 
+    Y_UNIT_TEST(DelayedPublicationCannotUndoMigration) {
+        TTestBasicRuntime runtime;
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, ReplicasInRingGroup));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto timeout = TDuration::Seconds(10);
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 100);
+        TBlockEvents<TEvStateStorage::TEvListSchemeBoardResult> config(runtime);
+        const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, {}, 0));
+        runtime.WaitFor("initial SchemeBoard layout", [&] { return !config.empty(); }, timeout);
+
+        auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        desc->Record = GenerateDescribe("/Root/Tenant/Table", pathId, 17);
+        desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, 123));
+        config.Stop().Unblock();
+        runtime.SendAsync(new IEventHandle(populator, edge, new NSchemeshardEvents::TEvPathsMigrated({pathId})));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TUpdateAck>(edge, timeout));
+
+        runtime.Send(populator, edge, new TSchemeBoardMonEvents::TEvDescribeRequest(pathId));
+        auto reply = runtime.GrabEdgeEvent<TSchemeBoardMonEvents::TEvDescribeResponse>(edge, timeout);
+        UNIT_ASSERT(reply && reply->Get()->Record.GetJson() == "{}");
+    }
+
+    Y_UNIT_TEST(MigratedPathReleasesPendingUpdateOnReconnect) {
+        TTestBasicRuntime runtime;
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, ReplicasInRingGroup));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto timeout = TDuration::Seconds(10);
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 100);
+        const auto info = GetStateStorageInfo(runtime);
+        const auto replica = runtime.GetLocalServiceId(info->RingGroups.front().Rings.front().Replicas.front());
+        TBlockEvents<NInternalEvents::TEvHandshakeResponse> delayed(runtime, [&](const auto& ev) {
+            return ev->Sender == replica;
+        });
+        const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, {}, 0));
+        runtime.WaitFor("delayed handshake", [&] { return delayed.size() == 1; }, timeout);
+        const auto child = delayed.front()->Recipient;
+        auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        desc->Record = GenerateDescribe("/Root/Tenant/Table", pathId, 17);
+        desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        runtime.Send(new IEventHandle(populator, edge, desc.Release(), 0, 123));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TUpdateAck>(edge, timeout));
+        runtime.Send(populator, edge, new NSchemeshardEvents::TEvPathsMigrated({pathId}));
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        AssertPendingPublications(runtime, child, edge, pathId, {}, 1);
+
+        bool refreshed = false;
+        auto updates = runtime.AddObserver<NInternalEvents::TEvUpdate>([&](auto& ev) {
+            if (ev->Sender == child) {
+                const auto& record = ev->Get()->GetRecord();
+                UNIT_ASSERT(!record.HasLocalPathId());
+                if (record.HasMigratedLocalPathIds() && record.GetNeedAck()) {
+                    refreshed = true;
+                }
+            }
+        });
+        delayed.Stop().Unblock();
+        runtime.WaitFor("migration marker for the queued update", [&] { return refreshed; }, timeout);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        AssertPendingPublications(runtime, child, edge, pathId, {}, 0);
+    }
+
+    Y_UNIT_TEST(CommittedMigrationDoesNotRepublishDroppedTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "Tenant")");
+        TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        THashMap<ui64, TActorId> populators;
+        auto publications = runtime.AddObserver<NInternalEvents::TEvUpdate>([&](auto& ev) {
+            if (ev->Cookie == txId) {
+                const auto& record = static_cast<NInternalEvents::TEvUpdateBuilder*>(ev->Get())->Record;
+                populators[record.GetOwner()] = ev->Sender;
+            }
+        });
+        for (const char* name : {"Dropped", "Kept"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", TStringBuilder()
+                << "Name: \"" << name << "\" Columns { Name: \"Key\" Type: \"Uint64\" } KeyColumnNames: [\"Key\"]");
+            env.TestWaitNotification(runtime, txId);
+        }
+        constexpr ui64 root = TTestTxConfig::SchemeShard;
+        const auto rootPopulator = populators.at(root);
+        TestUpgradeSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+        env.TestWaitNotification(runtime, txId);
+        TestUpgradeSubDomainDecision(runtime, ++txId, "/MyRoot", "Tenant", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+        env.TestWaitNotification(runtime, txId);
+        ui64 tenant = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Tenant"), {NLs::ExtractTenantSchemeshard(&tenant)});
+        TestDropTable(runtime, tenant, ++txId, "/MyRoot/Tenant", "Dropped");
+        env.TestWaitNotification(runtime, txId, tenant);
+        publications.Remove();
+
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.AddRingGroups();
+        group->SetNToSelect(1);
+        group->AddRing()->AddNode(runtime.GetNodeId(0));
+        auto info = BuildSchemeBoardInfoForReplicaGroup(config, 2);
+        const auto replica = runtime.Register(CreateSchemeBoardReplica(info, 0));
+        const auto service = info->SelectAllReplicas().front();
+        runtime.RegisterService(service, replica);
+        auto snapshots = runtime.AddObserver<NInternalEvents::TEvUpdate>([&](auto& ev) {
+            if (ev->Recipient != service && ev->GetRecipientRewrite() != replica) {
+                return;
+            }
+            const auto& record = ev->Get()->GetRecord();
+            if (record.GetPath() == "/MyRoot/Tenant/Kept") {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetOwner(), tenant);
+            }
+            UNIT_ASSERT_UNEQUAL(record.GetPath(), "/MyRoot/Tenant/Dropped");
+        });
+        THashSet<ui64> committed;
+        auto commits = runtime.AddObserver<NInternalEvents::TEvCommitResponse>([&](auto& ev) {
+            if (ev->Sender == replica) {
+                committed.insert(ev->Get()->Record.GetOwner());
+            }
+        });
+        const auto edge = runtime.AllocateEdgeActor();
+        for (TActorId populator : {rootPopulator, populators.at(tenant)}) {
+            runtime.Send(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(info));
+        }
+        const auto timeout = TDuration::Seconds(10);
+        runtime.WaitFor("root and tenant snapshots", [&] { return committed.contains(root) && committed.contains(tenant); }, timeout);
+        auto check = [&](const TString& path, bool deleted) {
+            const auto reader = runtime.AllocateEdgeActor();
+            runtime.Send(replica, reader, new NInternalEvents::TEvSubscribe(path, root));
+            auto notify = runtime.GrabEdgeEvent<NInternalEvents::TEvNotify>(reader, timeout);
+            UNIT_ASSERT(notify);
+            UNIT_ASSERT(notify->Get()->GetRecord().GetStrong());
+            UNIT_ASSERT_VALUES_EQUAL(notify->Get()->GetRecord().GetIsDeletion(), deleted);
+        };
+        check("/MyRoot/Tenant/Dropped", true);
+        check("/MyRoot/Tenant/Kept", false);
+    }
+
     // The owner has paths 1 and 3, path 2 is deleted. The full sync of every replica must tell it to delete path 2,
     // the interval [2; 2] holding the one path.
     Y_UNIT_TEST(FullSyncDeletesOneIdGap) {
@@ -1330,8 +1474,43 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         migrate(makeLayout(false, 8));
     }
 
+    NKikimrBlobStorage::TStorageConfig MakeSchemeBoardLayout(TTestBasicRuntime& runtime) {
+        NKikimrBlobStorage::TStorageConfig config;
+        auto* group = config.MutableSchemeBoardConfig()->AddRingGroups();
+        group->SetNToSelect(runtime.GetNodeCount());
+        const ui32 nodesPerDc = runtime.GetNodeCount() / 3;
+        for (ui32 i : xrange(runtime.GetNodeCount())) {
+            auto* node = config.AddAllNodes();
+            node->SetNodeId(runtime.GetNodeId(i));
+            node->MutableLocation()->SetDataCenter(ToString(i / nodesPerDc));
+            group->AddRing()->AddNode(node->GetNodeId());
+        }
+        return config;
+    }
+
+    void ApplySchemeBoardLayout(TTestBasicRuntime& runtime, TActorId writer, NKikimrBlobStorage::TStorageConfig& config, ui32 activeDcs) {
+        auto next = config;
+        next.ClearDataCenterStates();
+        for (ui32 dc = activeDcs; dc < 3; ++dc) {
+            auto* state = next.MutableDataCenterStates()->AddDataCenter();
+            state->SetName(ToString(dc));
+            state->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
+        }
+        next.SetSchemeBoardReplicaGroup(NStorage::ExpectedSchemeBoardReplicaGroup(config, next));
+        config.Swap(&next);
+        auto info = BuildSchemeBoardInfoForReplicaGroup(config.GetSchemeBoardConfig(), config.GetSchemeBoardReplicaGroup());
+        const auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
+        UNIT_ASSERT_C(!error, error.value_or(""));
+        ui32 index = 0;
+        for (const auto& replica : info->SelectAllReplicas()) {
+            const ui32 node = replica.NodeId() - runtime.GetNodeId(0);
+            runtime.RegisterService(replica, runtime.Register(CreateSchemeBoardReplica(info, index++), node), node);
+        }
+        runtime.Send(MakeStateStorageProxyID(), writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+    }
+
     Y_UNIT_TEST(AcknowledgedSchemaSurvivesDataCenterFailover) {
-        TTestBasicRuntime runtime(3, false);
+        TTestBasicRuntime runtime(9, false);
         SetupMinimalRuntime(runtime);
         const auto writer = runtime.AllocateEdgeActor();
         const auto reader = runtime.AllocateEdgeActor();
@@ -1339,54 +1518,11 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         constexpr ui64 owner = TTestTxConfig::SchemeShard;
         const TPathId pathId(owner, 100);
         const TString path = "/Root/Table";
-
-        NKikimrBlobStorage::TStorageConfig config;
-        auto* group = config.MutableSchemeBoardConfig()->AddRingGroups();
-        group->SetNToSelect(9);
-        for (ui32 dc : xrange(3)) {
-            auto* node = config.AddAllNodes();
-            node->SetNodeId(runtime.GetNodeId(dc));
-            node->MutableLocation()->SetDataCenter(ToString(dc));
-            for (ui32 i = 0; i < 3; ++i) {
-                group->AddRing()->AddNode(node->GetNodeId());
-            }
-        }
-
-        THashSet<TActorId> registered;
-        auto apply = [&] {
-            auto info = BuildSchemeBoardInfoForReplicaGroup(config.GetSchemeBoardConfig(), config.GetSchemeBoardReplicaGroup());
-            const auto error = NStorage::ApplyDataCenterStateStorage(config, {info});
-            UNIT_ASSERT_C(!error, error.value_or(""));
-            ui32 index = 0;
-            for (const auto& replica : info->SelectAllReplicas()) {
-                const auto node = replica.NodeId() - runtime.GetNodeId(0);
-                if (registered.insert(replica).second) {
-                    runtime.RegisterService(replica, runtime.Register(CreateSchemeBoardReplica(info, index), node), node);
-                } else {
-                    runtime.Send(replica, writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
-                }
-                ++index;
-            }
-            runtime.Send(MakeStateStorageProxyID(), writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
-            return info;
-        };
-        auto exclude = [&](const char* dc) {
-            auto next = config;
-            auto* state = next.MutableDataCenterStates()->AddDataCenter();
-            state->SetName(dc);
-            state->SetState(NKikimrBlobStorage::TDataCenterState::EXCLUDED);
-            next.SetSchemeBoardReplicaGroup(NStorage::ExpectedSchemeBoardReplicaGroup(config, next));
-            config.Swap(&next);
-            return apply();
-        };
-
-        const auto original = apply();
-        // All five acknowledgements for v2 come from outside the surviving DC.
-        const auto fourth = original->RingGroups.front().Rings[3].Replicas.front();
+        auto config = MakeSchemeBoardLayout(runtime);
+        ApplySchemeBoardLayout(runtime, writer, config, 3);
         THashSet<TActorId> laggingChildren;
         auto children = runtime.AddObserver<NInternalEvents::TEvRequestDescribe>([&](auto& ev) {
-            const auto& replica = ev->Get()->Replica;
-            if (replica.NodeId() == runtime.GetNodeId(0) || replica == fourth) {
+            if (ev->Get()->Replica.NodeId() < runtime.GetNodeId(4)) {
                 laggingChildren.insert(ev->Sender);
             }
         });
@@ -1414,10 +1550,10 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         runtime.WaitFor("four lagging v2 updates", [&] { return delayed.size() == 4; }, timeout);
 
         TBlockEvents<NInternalEvents::TEvRequestDescribe> snapshots(runtime);
-        exclude("2");
+        ApplySchemeBoardLayout(runtime, writer, config, 2);
         runtime.WaitFor("six new replicas requesting a snapshot", [&] { return snapshots.size() == 6; }, timeout);
         snapshots.clear();
-        exclude("1");
+        ApplySchemeBoardLayout(runtime, writer, config, 1);
         runtime.WaitFor("three surviving replicas requesting a snapshot", [&] { return snapshots.size() == 3; }, timeout);
 
         auto retry = runtime.AddObserver<TEvents::TEvGone>([&](auto& ev) {
@@ -1454,6 +1590,63 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), 2);
         runtime.WaitFor("two ready subscriber proxies", [&] { return ready.size() >= 2; }, timeout);
         UNIT_ASSERT(!sync(2));
+    }
+
+    Y_UNIT_TEST_FLAG(PublishAndReadAcrossDataCenterFailoverAndRejoin, NineNodes) {
+        const ui32 nodesPerDc = NineNodes ? 3 : 1;
+        TTestBasicRuntime runtime(3 * nodesPerDc, false);
+        SetupMinimalRuntime(runtime);
+        const auto writer = runtime.AllocateEdgeActor();
+        const auto timeout = TDuration::Seconds(10);
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 100);
+        const TString path = "/Root/Table";
+        ui64 version = 1;
+        auto config = MakeSchemeBoardLayout(runtime);
+        TActorId populator;
+        THashSet<TActorId> children;
+        THashSet<TActorId> committed;
+        auto commits = runtime.AddObserver<NInternalEvents::TEvCommitResponse>([&](auto& ev) {
+            committed.insert(ev->Recipient);
+        });
+
+        for (ui32 activeDcs : {3u, 2u, 1u, 2u, 3u}) {
+            committed.clear();
+            ApplySchemeBoardLayout(runtime, writer, config, activeDcs);
+            if (!populator) {
+                auto initial = GenerateDescribe(path, pathId, version);
+                initial.SetStatus(NKikimrScheme::StatusSuccess);
+                std::vector<std::pair<TPathId, TTwoPartDescription>> descriptions;
+                descriptions.emplace_back(pathId, TTwoPartDescription("", std::move(initial)));
+                populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, std::move(descriptions), pathId.LocalPathId + 1));
+            }
+            runtime.WaitFor("snapshot on every active replica", [&] { return committed.size() == activeDcs * nodesPerDc; }, timeout);
+            for (TActorId child : children) {
+                runtime.WaitFor("retired replica populator", [&] { return !runtime.FindActor(child); }, timeout);
+            }
+            children = committed;
+
+            const auto reader = runtime.AllocateEdgeActor();
+            const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(reader, path, owner));
+            auto checkVersion = [&] {
+                auto update = runtime.GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyUpdate>(reader, timeout);
+                UNIT_ASSERT(update && update->Get()->PathId == pathId);
+                UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), version);
+                runtime.Send(new IEventHandle(subscriber, reader, new NInternalEvents::TEvSyncRequest(), 0, version));
+                auto sync = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(reader, timeout);
+                UNIT_ASSERT(sync && sync->Cookie == version && !sync->Get()->Partial);
+            };
+            checkVersion();
+
+            auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            desc->Record = GenerateDescribe(path, pathId, ++version);
+            desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            runtime.Send(new IEventHandle(populator, writer, desc.Release(), 0, version));
+            auto ack = runtime.GrabEdgeEvent<TUpdateAck>(writer, timeout);
+            UNIT_ASSERT(ack && ack->Cookie == version && ack->Get()->Record.GetVersion() == version);
+            checkVersion();
+            runtime.Send(subscriber, reader, new TEvents::TEvPoison);
+        }
     }
 
     Y_UNIT_TEST(OneRingGroup) {

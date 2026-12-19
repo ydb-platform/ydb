@@ -6,9 +6,19 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/scheme_board.pb.h>
 
+#include <util/generic/hash_set.h>
+
 namespace NKikimr::NSchemeBoard {
 
 namespace NSchemeshardEvents {
+
+struct TEvPathsMigrated: public TEventLocal<TEvPathsMigrated, TSchemeBoardEvents::EvPathsMigrated> {
+    THashSet<TPathId> Paths;
+
+    explicit TEvPathsMigrated(THashSet<TPathId>&& paths)
+        : Paths(std::move(paths))
+    {}
+};
 
 // populator --> schemeshard events
 struct TEvUpdateAck: public TEventPB<TEvUpdateAck, NKikimrSchemeBoard::TEvUpdateAck, TSchemeBoardEvents::EvUpdateAck> {

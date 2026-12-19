@@ -541,12 +541,9 @@ private:
     };
 
     bool IsPopulatorCommited(ui64 ownerId) const {
-        auto it = Populators.find(ownerId);
-        if (it != Populators.end() && it->second.IsCommited) {
-            return true;
-        }
-
-        return false;
+        const auto* populator = Populators.FindPtr(ownerId);
+        return populator && populator->IsCommited &&
+            (!Info || !Info->SchemeBoardReplicaGroup || populator->Generation == populator->PendingGeneration);
     }
 
     bool CanServeSubscription(const TDescription* desc, ui64 domainOwnerId, ESubscriptionType type) const {
@@ -971,7 +968,9 @@ private:
             ackPathId = TPathId(owner, record.GetMigratedLocalPathIds().GetEnd());
         }
 
-        const ui64 version = GetVersion(ackPathId);
+        const ui64 version = record.HasMigratedLocalPathIds() && record.HasPathDirEntryPathVersion()
+            ? record.GetPathDirEntryPathVersion()
+            : GetVersion(ackPathId);
         Send(ev->Sender, new NSchemeshardEvents::TEvUpdateAck(owner, generation, ackPathId, version), 0, ev->Cookie);
     }
 

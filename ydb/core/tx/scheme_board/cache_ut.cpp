@@ -252,6 +252,7 @@ public:
     UNIT_TEST(TableDescription);
     UNIT_TEST(MigrationCommon);
     UNIT_TEST(MigrationCommit);
+    UNIT_TEST(TenantDeletionAfterWeakNotification);
     UNIT_TEST(MigrationLostMessage);
     UNIT_TEST(MigrationUndo);
     UNIT_TEST(MigrationDeletedPathNavigate);
@@ -275,6 +276,7 @@ public:
     void TableDescription();
     void MigrationCommon();
     void MigrationCommit();
+    void TenantDeletionAfterWeakNotification();
     void MigrationLostMessage();
     void MigrationUndo();
     void MigrationDeletedPathNavigate();
@@ -720,6 +722,39 @@ void TCacheTest::MigrationCommit() {
     RebootTablet(*Context, RootSchemeshardTabletId, Context->AllocateEdgeActor());
 
     checkMigratedPathes();
+}
+
+void TCacheTest::TenantDeletionAfterWeakNotification() {
+    TurnOnTabletsScheduling();
+    ui64 txId = 100;
+    CreateAndMigrateWithoutDecision(txId);
+    TestUpgradeSubDomainDecision(*Context, RootSchemeshardTabletId, ++txId, "/Root", "USER_0", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+    TestWaitNotification(*Context, {txId}, CreateNotificationSubscriber(*Context, RootSchemeshardTabletId));
+
+    const TString path = "/Root/USER_0";
+    auto entry = TestNavigate(path);
+    UNIT_ASSERT_UNEQUAL(entry.TableId.PathId.OwnerId, RootSchemeshardTabletId);
+    const TPathId domainId = entry.DomainInfo->DomainKey;
+    UNIT_ASSERT_VALUES_EQUAL(domainId.OwnerId, RootSchemeshardTabletId);
+
+    const auto edge = Context->AllocateEdgeActor();
+    auto checkDeletion = [&](TPathId deleted) {
+        auto updates = Context->AddObserver<TSchemeBoardEvents::TEvNotifyUpdate>([&](auto& ev) {
+            if (ev->Recipient == SchemeCache && ev->Get()->Path == path) {
+                ev.Reset();
+            }
+        });
+        Context->Send(SchemeCache, edge, new TSchemeBoardEvents::TEvNotifyDelete(path, false));
+        TestNavigate(path, TNavigate::EStatus::LookupError);
+        Context->Send(SchemeCache, edge, new TSchemeBoardEvents::TEvNotifyDelete(path, deleted, true));
+        TestNavigate(path, TNavigate::EStatus::PathErrorUnknown);
+    };
+    checkDeletion(domainId);
+
+    Context->Send(SchemeCache, edge, new TEvents::TEvPoison);
+    BootSchemeCache();
+    UNIT_ASSERT_VALUES_EQUAL(TestNavigate(path).TableId.PathId, entry.TableId.PathId);
+    checkDeletion(TPathId(domainId.OwnerId, domainId.LocalPathId + 100));
 }
 
 void TCacheTest::MigrationLostMessage() {

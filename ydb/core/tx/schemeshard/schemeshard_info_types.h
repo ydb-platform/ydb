@@ -93,6 +93,8 @@ struct TSplitSettings {
     TControlWrapper DisableForceShardSplit;
     TControlWrapper EnableSplitMergeFairScheduling;
     TControlWrapper MergeBySizeEnabled;
+    TControlWrapper MaxShardsToMerge;
+    TControlWrapper SplitMergeInFlightLimit;
 
     TSplitSettings()
         : SplitMergePartCountLimit(2000, -1, 1000000)
@@ -107,6 +109,8 @@ struct TSplitSettings {
         , DisableForceShardSplit(0, 0, 1)
         , EnableSplitMergeFairScheduling(0, 0, 1)
         , MergeBySizeEnabled(1, 0, 1)
+        , MaxShardsToMerge(64, 2, 100000)
+        , SplitMergeInFlightLimit(500, 1, 100000)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -125,6 +129,8 @@ struct TSplitSettings {
 
         TControlBoard::RegisterSharedControl(EnableSplitMergeFairScheduling,   icb->SchemeShardControls.EnableSplitMergeFairScheduling);
         TControlBoard::RegisterSharedControl(MergeBySizeEnabled,               icb->SchemeShardControls.MergeBySizeEnabled);
+        TControlBoard::RegisterSharedControl(MaxShardsToMerge,                 icb->SchemeShardControls.MaxShardsToMerge);
+        TControlBoard::RegisterSharedControl(SplitMergeInFlightLimit,          icb->SchemeShardControls.SplitMergeInFlightLimit);
     }
 
     TForceShardSplitSettings GetForceShardSplitSettings() const {

@@ -66,6 +66,9 @@ void FillCdcStream(TNavigate::TEntry& entry, const TString& streamName = "feed")
     auto self = MakeIntrusive<TNavigate::TDirEntryInfo>();
     self->Info.SetName(streamName);
     entry.Self = self;
+    auto list = MakeIntrusive<TNavigate::TListNodeEntry>();
+    list->Children.emplace_back("streamImpl", TPathId(1, 1), TNavigate::KindTopic);
+    entry.ListNodeEntry = list;
 }
 
 struct TDescribeEnv {
@@ -278,6 +281,39 @@ Y_UNIT_TEST_SUITE(TDescriberFakeSchemeCacheTests) {
         UNIT_ASSERT(info.CdcStream);
         UNIT_ASSERT_VALUES_EQUAL(info.CdcStreamName, "feed");
         UNIT_ASSERT_VALUES_EQUAL(info.Info->Description.GetBalancerTabletID(), 99u);
+    }
+
+    Y_UNIT_TEST(CdcWithoutSingleChildIsNotFound) {
+        for (const int childrenCount : {-1, 0, 2}) {
+            ui32 requests = 0;
+            TDescribeEnv env([childrenCount, &requests](ui32 requestIndex, TNavigate&, TNavigate::TEntry& entry) {
+                requests = requestIndex + 1;
+                UNIT_ASSERT_VALUES_EQUAL(requestIndex, 0u);
+                UNIT_ASSERT_VALUES_EQUAL(EntryPath(entry), "/Root/table1/feed");
+                entry.Status = TNavigate::EStatus::Ok;
+                entry.Kind = TNavigate::EKind::KindCdcStream;
+                auto self = MakeIntrusive<TNavigate::TDirEntryInfo>();
+                self->Info.SetName("feed");
+                entry.Self = self;
+                if (childrenCount >= 0) {
+                    auto list = MakeIntrusive<TNavigate::TListNodeEntry>();
+                    for (int i = 0; i < childrenCount; ++i) {
+                        list->Children.emplace_back(
+                            "streamImpl" + ToString(i), TPathId(1, i + 1), TNavigate::KindTopic);
+                    }
+                    entry.ListNodeEntry = list;
+                }
+            });
+
+            env.StartDescribe({"/Root/table1/feed"});
+            auto ev = env.WaitResponse();
+
+            UNIT_ASSERT_VALUES_EQUAL(requests, 1u);
+            UNIT_ASSERT(ev->Topics.contains("/Root/table1/feed"));
+            const auto& info = ev->Topics["/Root/table1/feed"];
+            UNIT_ASSERT_VALUES_EQUAL(info.Status, NDescriber::EStatus::NotFound);
+            UNIT_ASSERT(info.CdcStream);
+        }
     }
 
     Y_UNIT_TEST(CdcThenStreamImplNotFound) {

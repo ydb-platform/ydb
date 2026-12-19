@@ -1899,6 +1899,60 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
+    Y_UNIT_TEST_QUAD(LegacyActiveBackupWithLostReplyAfterRestart, IsFs, Cancel) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+        TBackupReplies backups(test);
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(test.Runtime, [&](const auto& ev) {
+            return backups.TxIds.contains(ev->Get()->Record.GetTxId());
+        });
+
+        const ui64 exportId = test.Export();
+        test.Runtime.WaitFor("accepted active backup without reply", [&] {
+            return backups.Replies.size() == 1 && !tasks.empty();
+        });
+        backups.CheckAccepted();
+        const ui64 backupTxId = backups.Replies.front()->Get()->Record.GetTxId();
+        backups.CheckSavedTxIds(exportId);
+
+        TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
+        if (Cancel) {
+            TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
+            test.Runtime.WaitFor("original backup cancellation", [&] {
+                return GetCancellationTargets(cancellations).contains(backupTxId);
+            }, TDuration::Seconds(10));
+            cancellations.clear();
+        }
+
+        // Older SchemeShards saved ordinary backup IDs only after processing the reply.
+        ClearSavedExportBackupTxId(test, exportId);
+        backups.DiscardReplies();
+        tasks.clear();
+        test.Reboot();
+        test.Runtime.WaitFor("legacy active backup recovered or export cancelled", [&] {
+            return ReadExportBackupTxIds(test, exportId).front() != 0
+                || ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{backupTxId}));
+
+        if (Cancel) {
+            test.Runtime.WaitFor("recovered legacy backup cancellation", [&] {
+                return GetCancellationTargets(cancellations).contains(backupTxId);
+            }, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(GetCancellationTargets(cancellations).size(), 1);
+            cancellations.Stop().Unblock();
+        } else {
+            UNIT_ASSERT(cancellations.empty());
+        }
+        tasks.Stop().Unblock();
+        test.WaitForExport(exportId, Cancel ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
+        if (!Cancel) {
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
+        }
+        test.Env.TestWaitNotification(test.Runtime, backupTxId);
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_TWIN(PendingPlainBackupsResumeAfterRestart, IsFs) {
         ResumePendingBackupsAfterRestart(IsFs, ERecoveryBackupMode::Plain);
     }
@@ -2267,7 +2321,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
-    Y_UNIT_TEST_QUAD(ExportDoesNotAdoptUnrelatedBackup, IsFs, Restart) {
+    Y_UNIT_TEST_OCTET(ExportDoesNotAdoptUnrelatedBackup, IsFs, Restart, SameDestination) {
         TExportEnv test(IsFs);
         test.CreateTable();
 
@@ -2279,7 +2333,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         const ui64 exportId = test.Export(Restart ? "" : R"(compression: "zstd")");
         test.Runtime.WaitFor("export backup proposal", [&] { return !proposals.empty(); });
         const ui64 exportBackupTxId = proposals.front()->Get()->Record.GetTxId();
-        if (Restart) {
+        if (Restart && SameDestination) {
             ReplaceExportCopy(test, exportId);
         }
 
@@ -2289,10 +2343,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         auto& task = *transaction.MutableBackup();
         task.ClearTableId();
         task.ClearCompression();
-        if (IsFs) {
-            task.MutableFSSettings()->SetPath("unrelated");
-        } else {
-            task.MutableS3Settings()->SetObjectKeyPattern("unrelated");
+        if (!SameDestination) {
+            if (IsFs) {
+                task.MutableFSSettings()->SetPath("unrelated");
+            } else {
+                task.MutableS3Settings()->SetObjectKeyPattern("unrelated");
+            }
         }
 
         TBlockEvents<TEvDataShard::TEvProposeTransaction> unrelatedTasks(test.Runtime, [unrelatedTxId](const auto& ev) {
@@ -2313,6 +2369,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             proposals.Stop();
             test.Reboot();
         } else {
+            if (SameDestination) {
+                // The explicit pending proposal ID rules out the active backup even with matching settings.
+                TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
+                UNIT_ASSERT(cancellations.empty());
+            }
             proposals.Stop().Unblock();
         }
 
@@ -2327,7 +2388,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT(cancellations.empty());
 
         const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
-        if (Restart) {
+        if (Restart && SameDestination) {
             UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Export table copy changed");
         }
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
@@ -2335,7 +2396,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
 
         unrelatedTasks.Stop().Unblock();
         test.Env.TestWaitNotification(test.Runtime, unrelatedTxId);
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv", "unrelated"), Restart ? "1,\"replacement\"\n" : "1,\"before\"\n");
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv", SameDestination ? "backup" : "unrelated"), Restart && SameDestination ? "1,\"replacement\"\n" : "1,\"before\"\n");
         UNIT_ASSERT(cancellations.empty());
         test.Forget(exportId);
     }

@@ -103,6 +103,7 @@ void TSchemeShard::TXxport::TTxBase::CancelExportItems(NIceDb::TNiceDb& db, TExp
     }
 
     for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
+        RecoverActiveBackup(Self, exportInfo, itemIdx, db);
         CancelExportItemPublication(db, exportInfo, itemIdx);
         const auto& item = exportInfo.Items.at(itemIdx);
         if (item.State != TExportInfo::EState::Transferring) {

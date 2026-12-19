@@ -1286,6 +1286,7 @@ private:
                 continue;
             }
 
+            RecoverActiveBackup(Self, exportInfo, itemIdx, db);
             if (item.WaitTxId != InvalidTxId) {
                 SubscribeTx(exportInfo, itemIdx);
             } else if (IsPathTypeTransferrable(item) && item.State <= EState::Transferring) {

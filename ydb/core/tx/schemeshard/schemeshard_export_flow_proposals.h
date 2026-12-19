@@ -49,6 +49,7 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
 );
 
 TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db);
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,

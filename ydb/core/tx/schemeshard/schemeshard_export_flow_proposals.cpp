@@ -312,6 +312,90 @@ TConclusion<TString> ComputeIndexItemPath(
     return itemPath;
 }
 
+void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
+    auto& item = exportInfo.Items.at(itemIdx);
+    // Explicit transaction IDs take precedence over evidence from the table's active backup.
+    if (item.WaitTxId != InvalidTxId || item.ProposedBackupTxId != InvalidTxId
+        || item.State != TExportInfo::EState::Transferring
+        || (!IsPathTypeTable(item) && item.SourcePathType != NKikimrSchemeOp::EPathTypeTableIndex))
+    {
+        return;
+    }
+
+    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+    if (!path.IsResolved() || path.IsDeleted() || path->PathState != NKikimrSchemeOp::EPathStateBackup
+        || (exportInfo.CopyTxId != InvalidTxId && path->CreateTxId != exportInfo.CopyTxId))
+    {
+        return;
+    }
+
+    const auto txId = path->LastTxId;
+    const auto* tx = ss->FindTx(TOperationId(txId, FirstSubTxId));
+    const auto* backup = FindTableBackupSettings(ss, path->PathId);
+    if (!tx || tx->TxType != TTxState::TxBackup || tx->TargetPathId != path->PathId || !backup) {
+        return;
+    }
+    const auto route = ss->TxIdToExport.find(txId);
+    if (route != ss->TxIdToExport.end()
+        && (route->second.first != exportInfo.Id || route->second.second != itemIdx))
+    {
+        return;
+    }
+
+    bool matches = false;
+    switch (exportInfo.Kind) {
+    case TExportInfo::EKind::S3: {
+        Ydb::Export::ExportToS3Settings settings;
+        if (!backup->HasS3Settings() || !settings.ParseFromString(exportInfo.Settings)) {
+            return;
+        }
+        const auto prefix = ComputeIndexItemPath(ss, item, itemIdx, exportInfo, settings);
+        if (!prefix) {
+            return;
+        }
+        const auto& active = backup->GetS3Settings();
+        matches = active.GetEndpoint() == settings.endpoint() && active.GetBucket() == settings.bucket()
+            && active.GetObjectKeyPattern() == prefix.GetResult()
+            && active.GetScheme() == (settings.scheme() == Ydb::Export::ExportToS3Settings::HTTP
+                ? NKikimrSchemeOp::TS3Settings::HTTP : NKikimrSchemeOp::TS3Settings::HTTPS);
+        break;
+    }
+    case TExportInfo::EKind::FS: {
+        Ydb::Export::ExportToFsSettings settings;
+        if (!backup->HasFSSettings() || !settings.ParseFromString(exportInfo.Settings)) {
+            return;
+        }
+        const auto prefix = ComputeIndexItemPath(ss, item, itemIdx, exportInfo, settings);
+        if (!prefix) {
+            return;
+        }
+        matches = backup->GetFSSettings().GetBasePath() == settings.base_path()
+            && backup->GetFSSettings().GetPath() == prefix.GetResult();
+        break;
+    }
+    case TExportInfo::EKind::YT: {
+        Ydb::Export::ExportToYtSettings settings;
+        if (!backup->HasYTSettings() || !settings.ParseFromString(exportInfo.Settings)
+            || itemIdx >= static_cast<ui32>(settings.items_size()))
+        {
+            return;
+        }
+        const auto& active = backup->GetYTSettings();
+        matches = active.GetHost() == settings.host() && active.GetPort() == settings.port()
+            && active.GetTablePattern() == settings.items(itemIdx).destination_path();
+        break;
+    }
+    }
+    if (!matches) {
+        return;
+    }
+
+    // Legacy SchemeShards could accept an ordinary backup without saving its ID before a lost reply.
+    item.WaitTxId = txId;
+    ss->TxIdToExport[txId] = {exportInfo.Id, itemIdx};
+    ss->PersistExportItemState(db, exportInfo, itemIdx);
+}
+
 TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
     Ydb::Export::ExportToS3Settings settings;
     Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));

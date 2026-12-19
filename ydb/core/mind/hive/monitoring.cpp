@@ -5509,8 +5509,8 @@ public:
         result["VolatileState"] = TTabletInfo::EVolatileStateName(tablet.VolatileState);
         result["VolatileStateChangeTime"] = tablet.VolatileStateChangeTime.ToString();
         result["TabletRole"] = TTabletInfo::ETabletRoleName(tablet.TabletRole);
-        result["LastBalancerDecisionTime"] = tablet.LastBalancerDecisionTime.ToString();
-        result["BalancerPolicy"] = NKikimrHive::EBalancerPolicy_Name(tablet.BalancerPolicy);
+        result["LastBalancerDecisionTime"] = tablet.GetPlacementState().LastDecision.ToString();
+        result["BalancerPolicy"] = NKikimrHive::EBalancerPolicy_Name(tablet.GetPlacementState().Policy);
         result["IsBackup"] = tablet.IsBackup;
         result["NodeId"] = tablet.NodeId;
         result["LastNodeId"] = tablet.LastNodeId;

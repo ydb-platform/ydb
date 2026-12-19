@@ -29,10 +29,7 @@ bool SameThroughputRecord(
         return false;
     }
 
-    static const auto* reflection = lhs.GetReflection();
-    if (reflection->GetUnknownFields(lhs).field_count() == 0
-            && reflection->GetUnknownFields(rhs).field_count() == 0)
-    {
+    if (lhs.unknown_fields().empty() && rhs.unknown_fields().empty()) {
         return true;
     }
 
@@ -54,7 +51,8 @@ void TTabletInfo::MarkProtoMetricsDirty() {
     ProtoMetricsRevision = Hive.AllocateMetricsRevision();
 }
 
-void TTabletInfo::MarkAggregatesDirty() {
+void TTabletInfo::MarkAggregatesDirty(ui8 columns) {
+    PendingAggregateColumns |= columns;
     AggregatesRevision = Hive.AllocateMetricsRevision();
 }
 
@@ -62,7 +60,6 @@ TTabletInfo::TTabletInfo(ETabletRole role, THive& hive)
     : VolatileState(EVolatileState::TABLET_VOLATILE_STATE_UNKNOWN)
     , TabletRole(role)
     , VolatileStateChangeTime()
-    , LastBalancerDecisionTime()
     , Hive(hive)
     , PreferredNodeId(0)
     , NodeId(0)
@@ -72,7 +69,6 @@ TTabletInfo::TTabletInfo(ETabletRole role, THive& hive)
     , AggregatesRevision(Hive.AllocateMetricsRevision())
     , ResourceMetricsAggregates(Hive.GetDefaultResourceMetricsAggregates())
     , Weight(0)
-    , BalancerPolicy(EBalancerPolicy::POLICY_BALANCE)
     , NodeFilter(hive)
 {}
 
@@ -266,12 +262,12 @@ bool TTabletInfo::IsStopped() const {
 }
 
 bool TTabletInfo::IsAllowedByBalancerPolicy() const {
-    return (BalancerPolicy == EBalancerPolicy::POLICY_BALANCE)
-            && !Hive.IsInBalancerIgnoreList(GetTabletType());
+    return (GetPlacementState().Policy == EBalancerPolicy::POLICY_BALANCE)
+            && (Hive.BalancerIgnoreTabletTypes.empty() || !Hive.IsInBalancerIgnoreList(GetTabletType()));
 }
 
 bool TTabletInfo::IsInBalancerCooldown(TInstant now) const {
-    return now - LastBalancerDecisionTime <= Hive.GetTabletKickCooldownPeriod();
+    return now - GetPlacementState().LastDecision <= Hive.GetTabletKickCooldownPeriod();
 }
 
 void TTabletInfo::SetUsageImpact(double usageImpact) {
@@ -479,7 +475,7 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
     };
     auto maximum = GetResourceMaximumValues();
     bool groupsChanged = false;
-    bool aggregatesChanged = false;
+    ui8 changedColumns = 0;
     if (HasAllowedMetric(allowedMetricIds, EResourceToBalance::CPU)) {
         if (metrics.HasCPU()) {
             if (metrics.GetCPU() > static_cast<ui64>(std::get<NMetrics::EResource::CPU>(maximum))) {
@@ -489,10 +485,14 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxCpu", std::get<NMetrics::EResource::CPU>(maximum)},
                     {"tablet", ToString()});
             } else {
-                aggregatesChanged |= ResourceMetricsAggregates.MaximumCPU.SetValue(metrics.GetCPU(), now);
+                if (ResourceMetricsAggregates.MaximumCPU.SetValue(metrics.GetCPU(), now)) {
+                    changedColumns |= CpuColumn;
+                }
             }
         } else {
-            aggregatesChanged |= ResourceMetricsAggregates.MaximumCPU.AdvanceTime(now);
+            if (ResourceMetricsAggregates.MaximumCPU.AdvanceTime(now)) {
+                changedColumns |= CpuColumn;
+            }
         }
         ResourceValues.CPU = ResourceMetricsAggregates.MaximumCPU.GetValue();
     }
@@ -505,10 +505,14 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxMemory", std::get<NMetrics::EResource::Memory>(maximum)},
                     {"tablet", ToString()});
             } else {
-                aggregatesChanged |= ResourceMetricsAggregates.MaximumMemory.SetValue(metrics.GetMemory(), now);
+                if (ResourceMetricsAggregates.MaximumMemory.SetValue(metrics.GetMemory(), now)) {
+                    changedColumns |= MemoryColumn;
+                }
             }
         } else {
-            aggregatesChanged |= ResourceMetricsAggregates.MaximumMemory.AdvanceTime(now);
+            if (ResourceMetricsAggregates.MaximumMemory.AdvanceTime(now)) {
+                changedColumns |= MemoryColumn;
+            }
         }
         ResourceValues.Memory = ResourceMetricsAggregates.MaximumMemory.GetValue();
     }
@@ -521,15 +525,19 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
                     {"maxNetwork", std::get<NMetrics::EResource::Network>(maximum)},
                     {"tablet", ToString()});
             } else {
-                aggregatesChanged |= ResourceMetricsAggregates.MaximumNetwork.SetValue(metrics.GetNetwork(), now);
+                if (ResourceMetricsAggregates.MaximumNetwork.SetValue(metrics.GetNetwork(), now)) {
+                    changedColumns |= NetworkColumn;
+                }
             }
         } else {
-            aggregatesChanged |= ResourceMetricsAggregates.MaximumNetwork.AdvanceTime(now);
+            if (ResourceMetricsAggregates.MaximumNetwork.AdvanceTime(now)) {
+                changedColumns |= NetworkColumn;
+            }
         }
         ResourceValues.Network = ResourceMetricsAggregates.MaximumNetwork.GetValue();
     }
-    if (aggregatesChanged) {
-        MarkAggregatesDirty();
+    if (changedColumns) {
+        MarkAggregatesDirty(changedColumns);
     }
     if (metrics.HasStorage()) {
         ResourceValues.Storage = metrics.GetStorage();
@@ -542,14 +550,14 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
     }
     if (metrics.GroupReadThroughputSize() > 0) {
         const auto& records = metrics.GetGroupReadThroughput();
-        if (IsProtoMetricsDirty() || !SameThroughputRecords(ResourceValues.GroupReadThroughput, records)) {
+        if (!SameThroughputRecords(ResourceValues.GroupReadThroughput, records)) {
             ResourceValues.GroupReadThroughput.assign(records.begin(), records.end());
             groupsChanged = true;
         }
     }
     if (metrics.GroupWriteThroughputSize() > 0) {
         const auto& records = metrics.GetGroupWriteThroughput();
-        if (IsProtoMetricsDirty() || !SameThroughputRecords(ResourceValues.GroupWriteThroughput, records)) {
+        if (!SameThroughputRecords(ResourceValues.GroupWriteThroughput, records)) {
             ResourceValues.GroupWriteThroughput.assign(records.begin(), records.end());
             groupsChanged = true;
         }
@@ -745,6 +753,9 @@ void TTabletInfo::AddRestartTimestamp(TInstant now) {
 }
 
 void TTabletInfo::ActualizeTabletStatistics(TInstant now) {
+    if (Statistics.RestartTimestampSize() == 0) {
+        return;
+    }
     TInstant barierTime = now - Hive.GetTabletRestartWatchPeriod();
     Hive.ActualizeRestartStatistics(*Statistics.MutableRestartTimestamp(), barierTime.MilliSeconds());
 }

@@ -1,4 +1,5 @@
 #include "hive_impl.h"
+#include <util/system/compiler.h>
 #include "hive_log.h"
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/mon_auth.h>
@@ -2677,8 +2678,8 @@ void THive::FillTabletInfo(NKikimrHive::TEvResponseHiveInfo& response, ui64 tabl
         tabletInfo.MutableTabletOwner()->SetOwnerIdx(info->Owner.second);
         tabletInfo.SetGeneration(info->KnownGeneration);
         tabletInfo.MutableObjectDomain()->CopyFrom(info->ObjectDomain);
-        if (info->BalancerPolicy != NKikimrHive::EBalancerPolicy::POLICY_BALANCE) {
-            tabletInfo.SetBalancerPolicy(info->BalancerPolicy);
+        if (info->GetPlacementState().Policy != NKikimrHive::EBalancerPolicy::POLICY_BALANCE) {
+            tabletInfo.SetBalancerPolicy(info->GetPlacementState().Policy);
         }
         if (info->IsBackup) {
             tabletInfo.SetIsBackup(true);
@@ -2800,7 +2801,7 @@ NKikimrTabletBase::TMetrics& operator +=(NKikimrTabletBase::TMetrics& metrics, c
 
 void THive::Handle(TEvHive::TEvRequestHiveDomainStats::TPtr& ev) {
     struct TSubDomainStats {
-        THashMap<TTabletInfo::EVolatileState, ui32> StateCounter;
+        std::array<ui32, NKikimrHive::ETabletVolatileState_ARRAYSIZE> StateCounter{};
         THashSet<TNodeId> NodeIds;
         ui32 AliveNodes = 0;
         TMetrics Metrics;
@@ -2808,13 +2809,30 @@ void THive::Handle(TEvHive::TEvRequestHiveDomainStats::TPtr& ev) {
 
     THashMap<TSubDomainKey, TSubDomainStats> subDomainStats;
 
-    for (auto it = Tablets.begin(); it != Tablets.end(); ++it) {
-        const TLeaderTabletInfo& tablet = it->second;
-        TSubDomainKey domain = tablet.ObjectDomain;
-        TSubDomainStats& stats = subDomainStats[domain];
-        stats.StateCounter[tablet.GetVolatileState()]++;
-        if (ev->Get()->Record.GetReturnMetrics()) {
-            stats.Metrics += tablet.GetResourceValues();
+    const bool returnMetrics = ev->Get()->Record.GetReturnMetrics();
+    TSubDomainStats* stats = nullptr;
+    TSubDomainKey previousDomain;
+    // The tablet map and the leader payload do not share a cache line.
+    auto ahead = Tablets.begin();
+    for (size_t i = 0; i < 16 && ahead != Tablets.end(); ++i) {
+        ++ahead;
+    }
+    for (const auto& [id, tablet] : Tablets) {
+        if (ahead != Tablets.end()) {
+            const auto& next = (ahead++)->second;
+            Y_PREFETCH_READ(&next, 1);
+            Y_PREFETCH_READ(&next.ObjectDomain, 1);
+            if (returnMetrics) {
+                Y_PREFETCH_READ(&next.GetResourceValues(), 1);
+            }
+        }
+        if (!stats || previousDomain != tablet.ObjectDomain) {
+            previousDomain = tablet.ObjectDomain;
+            stats = &subDomainStats[previousDomain];
+        }
+        ++stats->StateCounter[tablet.GetVolatileState()];
+        if (returnMetrics) {
+            stats->Metrics += tablet.GetResourceValues();
         }
     }
 
@@ -2839,10 +2857,12 @@ void THive::Handle(TEvHive::TEvRequestHiveDomainStats::TPtr& ev) {
         if (ev->Get()->Record.GetReturnMetrics()) {
             pr1.second.Metrics.ToProto(domainStats.MutableMetrics());
         }
-        for (const auto& pr2 : pr1.second.StateCounter) {
-            auto& stateStats = *domainStats.AddStateStats();
-            stateStats.SetVolatileState(pr2.first);
-            stateStats.SetCount(pr2.second);
+        for (size_t state = 0; state < pr1.second.StateCounter.size(); ++state) {
+            if (const auto count = pr1.second.StateCounter[state]) {
+                auto& stateStats = *domainStats.AddStateStats();
+                stateStats.SetVolatileState(static_cast<TTabletInfo::EVolatileState>(state));
+                stateStats.SetCount(count);
+            }
         }
         for (const TNodeId nodeId : pr1.second.NodeIds) {
             domainStats.AddNodeIds(nodeId);
@@ -3442,11 +3462,20 @@ std::optional<EResourceToBalance> THive::CheckScatter(const TResourceNormalizedV
 }
 
 void THive::EnqueueUpdateMetrics(TTabletInfo* tablet) {
-    if (std::exchange(tablet->UpdateMetricsEnqueued, true)) {
+    QueueTabletMetrics(tablet);
+    ScheduleProcessTabletMetrics();
+}
+
+void THive::QueueTabletMetrics(TTabletInfo* tablet) {
+    if ((!tablet->GetUnsubmittedProtoMetricsRevision() && !tablet->GetUnsubmittedAggregatesRevision())
+            || std::exchange(tablet->UpdateMetricsEnqueued, true)) {
         return;
     }
     ProcessTabletMetricsQueue.push(tablet->GetFullTabletId());
-    if (!std::exchange(ProcessTabletMetricsScheduled, true)) {
+}
+
+void THive::ScheduleProcessTabletMetrics() {
+    if (!ProcessTabletMetricsQueue.empty() && !std::exchange(ProcessTabletMetricsScheduled, true)) {
         Send(SelfId(), new TEvPrivate::TEvProcessTabletMetrics);
     }
 }
@@ -3742,10 +3771,8 @@ void THive::UpdateTotalResourceValues(
 
     if (tablet != nullptr) {
         auto& objectMetrics = ObjectToTabletMetrics[tablet->GetObjectId()];
-        auto beforeMetrics = objectMetrics.Metrics;
         objectMetrics.AggregateDiff(before, after, tablet);
         auto& typeMetrics = TabletTypeToTabletMetrics[tablet->GetTabletType()];
-        beforeMetrics = typeMetrics.Metrics;
         typeMetrics.AggregateDiff(before, after, tablet);
     }
     TabletCounters->Simple()[NHive::COUNTER_METRICS_COUNTER].Set(std::get<NMetrics::EResource::Counter>(TotalRawResourceValues));
@@ -3833,14 +3860,14 @@ void THive::AggregateMetricsMax(NKikimrTabletBase::TMetrics& aggregate, const NK
 }
 
 template <ui64 TMetrics::* field>
-static void AggregateDiff(TMetrics& aggregate, const TMetrics& before, const TMetrics& after, TTabletId tabletId, TStringBuf name) {
+static void AggregateDiff(TMetrics& aggregate, const TMetrics& before, const TMetrics& after, const TTabletInfo* tablet, TStringBuf name) {
     i64 oldValue = aggregate.*field;
     i64 delta = after.*field - before.*field;
     i64 newValue = oldValue + delta;
     if (!(newValue >= 0)) {
         YDB_LOG_ERROR("AggregateMetricsDiff: aggregated metric value became negative",
             {"logPrefix", GetLogPrefix()},
-            {"tabletId", tabletId},
+            {"tabletId", tablet->GetLeader().Id},
             {"metricName", TString(name)},
             {"oldValue", oldValue},
             {"delta", delta},
@@ -3851,15 +3878,15 @@ static void AggregateDiff(TMetrics& aggregate, const TMetrics& before, const TMe
 }
 
 void THive::AggregateMetricsDiff(TMetrics& aggregate, const TMetrics& before, const TMetrics& after, const TTabletInfo* tablet) {
-    AggregateDiff<&TMetrics::CPU>(aggregate, before, after, tablet->GetLeader().Id, "cpu");
-    AggregateDiff<&TMetrics::Memory>(aggregate, before, after, tablet->GetLeader().Id, "memory");
-    AggregateDiff<&TMetrics::Network>(aggregate, before, after, tablet->GetLeader().Id, "network");
-    AggregateDiff<&TMetrics::Counter>(aggregate, before, after, tablet->GetLeader().Id, "counter");
-    AggregateDiff<&TMetrics::Storage>(aggregate, before, after, tablet->GetLeader().Id, "storage");
-    AggregateDiff<&TMetrics::ReadThroughput>(aggregate, before, after, tablet->GetLeader().Id, "read");
-    AggregateDiff<&TMetrics::WriteThroughput>(aggregate, before, after, tablet->GetLeader().Id, "write");
-    AggregateDiff<&TMetrics::ReadIops>(aggregate, before, after, tablet->GetLeader().Id, "readiops");
-    AggregateDiff<&TMetrics::WriteIops>(aggregate, before, after, tablet->GetLeader().Id, "writeiops");
+    AggregateDiff<&TMetrics::CPU>(aggregate, before, after, tablet, "cpu");
+    AggregateDiff<&TMetrics::Memory>(aggregate, before, after, tablet, "memory");
+    AggregateDiff<&TMetrics::Network>(aggregate, before, after, tablet, "network");
+    AggregateDiff<&TMetrics::Counter>(aggregate, before, after, tablet, "counter");
+    AggregateDiff<&TMetrics::Storage>(aggregate, before, after, tablet, "storage");
+    AggregateDiff<&TMetrics::ReadThroughput>(aggregate, before, after, tablet, "read");
+    AggregateDiff<&TMetrics::WriteThroughput>(aggregate, before, after, tablet, "write");
+    AggregateDiff<&TMetrics::ReadIops>(aggregate, before, after, tablet, "readiops");
+    AggregateDiff<&TMetrics::WriteIops>(aggregate, before, after, tablet, "writeiops");
 }
 
 void THive::DivideMetrics(TMetrics& metrics, ui64 divider) {
@@ -4507,7 +4534,40 @@ void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
     }
 }
 
+void THive::FlushTabletMetricReports() {
+    for (auto& ev : BufferedTabletMetricReports) {
+        EventQueue.EnqueueIncomingEvent(ev);
+    }
+    BufferedTabletMetricReports.clear();
+}
+
+void THive::Handle(TEvPrivate::TEvFlushTabletMetricReports::TPtr&) {
+    TabletMetricFlushScheduled = false;
+    FlushTabletMetricReports();
+}
+
+void THive::EnqueueTabletMetrics(STATEFN_SIG) {
+    // At low load the first report goes straight to the priority queue. While
+    // earlier reports are committing, collect a bounded group across arrivals.
+    if (BufferedTabletMetricReports.empty() &&
+            (!UpdateTabletMetricsInProgress || UpdateTabletMetricsInProgress >= MAX_UPDATE_TABLET_METRICS_IN_PROGRESS)) {
+        EnqueueIncomingEvent(ev);
+        return;
+    }
+    BufferedTabletMetricReports.emplace_back(ev.Release());
+    UpdateCounterEventQueueSize(+1);
+    if (BufferedTabletMetricReports.size() == MaxTabletMetricReports) {
+        FlushTabletMetricReports();
+    } else if (!TabletMetricFlushScheduled) {
+        TabletMetricFlushScheduled = true;
+        Schedule(TDuration::MicroSeconds(750), new TEvPrivate::TEvFlushTabletMetricReports());
+    }
+}
+
 void THive::EnqueueIncomingEvent(STATEFN_SIG) {
+    if (!BufferedTabletMetricReports.empty()) {
+        FlushTabletMetricReports();
+    }
     EventQueue.EnqueueIncomingEvent(ev);
     UpdateCounterEventQueueSize(+1);
 }
@@ -4570,7 +4630,8 @@ STFUNC(THive::StateWork) {
         fFunc(TEvPrivate::TEvProcessDisconnectNode::EventType, EnqueueIncomingEvent);
         fFunc(TEvLocal::TEvSyncTablets::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvKickTablet::EventType, EnqueueIncomingEvent);
-        fFunc(TEvHive::TEvTabletMetrics::EventType, EnqueueIncomingEvent);
+        fFunc(TEvHive::TEvTabletMetrics::EventType, EnqueueTabletMetrics);
+        hFunc(TEvPrivate::TEvFlushTabletMetricReports, Handle);
         fFunc(TEvTabletBase::TEvBlockBlobStorageResult::EventType, EnqueueIncomingEvent);
         fFunc(TEvTabletBase::TEvDeleteTabletResult::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvReassignTablet::EventType, EnqueueIncomingEvent);
@@ -5104,6 +5165,11 @@ void THive::Handle(TEvHive::TEvSetDown::TPtr& ev) {
 }
 
 void THive::Handle(TEvPrivate::TEvProcessTabletMetrics::TPtr&) {
+    if (ProcessTabletMetricsQueue.empty()) {
+        // An incoming report may have persisted the pending batch in its own transaction.
+        ProcessTabletMetricsScheduled = false;
+        return;
+    }
     Execute(CreateProcessTabletMetrics());
 }
 

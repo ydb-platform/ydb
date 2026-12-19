@@ -103,15 +103,35 @@ public:
         Follower
     };
 
+    // A running node keeps these frequently scanned fields together. When a
+    // tablet stops or moves, the same state is carried back to the tablet.
+    struct TPlacementState {
+        TTabletInfo* Tablet = nullptr;
+        TInstant LastDecision;
+        EBalancerPolicy Policy = EBalancerPolicy::POLICY_BALANCE;
+        ui32 RunId = 0;
+        ui16 Counted = 0;
+        bool Eligible = false;
+
+        ui16 MarkCounted(ui32 runId, ui16 mask) {
+            if (RunId < runId) {
+                RunId = runId;
+                Counted = mask;
+                return mask;
+            }
+            const ui16 added = mask & ~Counted;
+            Counted |= mask;
+            return added;
+        }
+    };
+
 protected:
     EVolatileState VolatileState;
     ETabletRole TabletRole;
     TInstant VolatileStateChangeTime;
-    TInstant LastBalancerDecisionTime;
-    // Stamp of the last balancer run that counted this tablet and the bit set of the counters
-    // (TBalancerRunStats::ETabletCounter) it was counted in, see MarkCountedByBalancerRun.
-    ui32 BalancerRunId = 0;
-    ui16 BalancerRunCounted = 0;
+    TPlacementState DetachedPlacement;
+    TPlacementState* RunningPlacement = nullptr;
+    friend struct TNodeInfo;
 
 public:
     static TString EVolatileStateName(EVolatileState value) {
@@ -141,23 +161,21 @@ public:
     bool IsAllowedByBalancerPolicy() const; // balancer policy allows moves and the tablet type is not in the ignore list
     bool IsInBalancerCooldown(TInstant now) const; // moved by the balancer too recently
 
-    // Returns true the first time balancer run runId marks this tablet with the given counter bit, false on
-    // repeats within the same run. Lets a run count a tablet once per counter without a per-run map of tablets.
-    bool MarkCountedByBalancerRun(ui32 runId, ui8 counterBit) {
-        if (BalancerRunId < runId) { // stamped by an older run, ids only grow
-            BalancerRunId = runId;
-            BalancerRunCounted = 0;
-        }
-        const ui16 mask = static_cast<ui16>(1) << counterBit;
-        if (BalancerRunCounted & mask) {
-            return false;
-        }
-        BalancerRunCounted |= mask;
-        return true;
+    // Return the subset of requested counters first observed by this run.
+    const TPlacementState& GetPlacementState() const {
+        return RunningPlacement ? *RunningPlacement : DetachedPlacement;
+    }
+
+    TPlacementState& GetPlacementState() {
+        return RunningPlacement ? *RunningPlacement : DetachedPlacement;
+    }
+
+    ui16 MarkCountedByBalancerRun(ui32 runId, ui16 mask) {
+        return GetPlacementState().MarkCounted(runId, mask);
     }
 
     void MakeBalancerDecision(TInstant now) {
-        LastBalancerDecisionTime = now;
+        GetPlacementState().LastDecision = now;
     }
 
     THive& Hive;
@@ -176,10 +194,13 @@ protected:
     TMetrics ResourceValues; // current values of various metrics
     ui64 ProtoMetricsRevision = 0;
     ui64 PersistedProtoMetricsRevision = 0;
+    // Both columns use the Hive's monotonic revision sequence. Execute submits all outstanding columns.
+    ui64 LastSubmittedMetricsRevision = 0;
     void MarkProtoMetricsDirty();
     // Zero after commit, otherwise a revision unique across tablet incarnations in this Hive.
     ui64 AggregatesRevision;
-    void MarkAggregatesDirty();
+    void MarkAggregatesDirty(ui8 columns = AllAggregateColumns);
+    ui8 PendingAggregateColumns = AllAggregateColumns;
     TTabletMetricsAggregates ResourceMetricsAggregates;
     TResourceNormalizedValues ResourceNormalizedValues;
     // Estimated share of the node's total usage caused by this tablet, including load it causes
@@ -195,7 +216,6 @@ public:
     // diagnostics only: newest events of this tablet, constructed on the first event, see THive::RecordTabletEvent
     mutable TEventHistory EventHistory;
     TInstant PostponedStart;
-    EBalancerPolicy BalancerPolicy;
     bool IsBackup = false;
     TNodeId FailedNodeId = 0; // last time we tried to start the tablet, we failed on this node
     TInstant BootTime;
@@ -345,6 +365,32 @@ public:
 
     ui64 GetProtoMetricsRevision() const {
         return ProtoMetricsRevision;
+    }
+
+    ui64 GetUnsubmittedProtoMetricsRevision() const {
+        return IsProtoMetricsDirty() && ProtoMetricsRevision > LastSubmittedMetricsRevision ? ProtoMetricsRevision : 0;
+    }
+
+    enum EAggregateColumn : ui8 {
+        CpuColumn = 1,
+        MemoryColumn = 2,
+        NetworkColumn = 4,
+        AllAggregateColumns = CpuColumn | MemoryColumn | NetworkColumn,
+    };
+
+    ui8 GetPendingAggregateColumns() const {
+        return PendingAggregateColumns;
+    }
+
+    ui64 GetUnsubmittedAggregatesRevision() const {
+        return AggregatesRevision > LastSubmittedMetricsRevision ? AggregatesRevision : 0;
+    }
+
+    void MarkMetricsSubmitted(ui64 protoRevision, ui64 aggregatesRevision) {
+        LastSubmittedMetricsRevision = std::max(protoRevision, aggregatesRevision);
+        if (aggregatesRevision && aggregatesRevision == AggregatesRevision) {
+            PendingAggregateColumns = 0;
+        }
     }
 
     void ConfirmProtoMetricsPersistence(ui64 revision) {

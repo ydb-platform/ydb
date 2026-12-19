@@ -75,6 +75,18 @@ bool TNodeInfo::OnTabletChangeVolatileState(TTabletInfo* tablet, TTabletInfo::EV
     TTabletInfo::EVolatileState oldState = tablet->GetVolatileState();
     if (IsResourceDrainingState(oldState)) {
         if (Tablets[oldState].erase(tablet) != 0) {
+            if (oldState == TTabletInfo::EVolatileState::TABLET_VOLATILE_STATE_RUNNING) {
+                auto* slot = tablet->RunningPlacement;
+                Y_ABORT_UNLESS(slot && slot->Tablet == tablet);
+                tablet->DetachedPlacement = *slot;
+                tablet->DetachedPlacement.Tablet = nullptr;
+                tablet->RunningPlacement = nullptr;
+                if (slot != &RunningPlacement.back()) {
+                    *slot = RunningPlacement.back();
+                    slot->Tablet->RunningPlacement = slot;
+                }
+                RunningPlacement.pop_back();
+            }
             UpdateResourceValues(tablet, tablet->GetResourceValues(), {});
             if (!IsResourceDrainingState(newState)) {
                 LastScheduledTablet.reset();
@@ -103,6 +115,12 @@ bool TNodeInfo::OnTabletChangeVolatileState(TTabletInfo* tablet, TTabletInfo::EV
     }
     if (IsResourceDrainingState(newState)) {
         if (Tablets[newState].insert(tablet).second) {
+            if (newState == TTabletInfo::EVolatileState::TABLET_VOLATILE_STATE_RUNNING) {
+                Y_ABORT_UNLESS(!tablet->RunningPlacement);
+                auto& slot = RunningPlacement.emplace_back(tablet->DetachedPlacement);
+                slot.Tablet = tablet;
+                tablet->RunningPlacement = &slot;
+            }
             UpdateResourceValues(tablet, {}, tablet->GetResourceValues());
             if (!IsResourceDrainingState(oldState)) {
                 LastScheduledTablet = {
@@ -167,20 +185,23 @@ const TTabletInfo* TNodeInfo::GetPinnedTablet() const {
 
 void TNodeInfo::UpdateResourceValues(const TTabletInfo* tablet, const TMetrics& before, const TMetrics& after) {
     TResourceRawValues delta = ResourceRawValuesFromMetrics(after) - ResourceRawValuesFromMetrics(before);
-    auto oldResourceValues = ResourceValues;
-    auto oldNormalizedValues = NormalizeRawValues(ResourceValues, ResourceMaximumValues);
+    const auto oldResourceValues = ResourceValues;
     ResourceValues += delta;
     if (!before.NamedResources.Empty() || !after.NamedResources.Empty()) {
         NamedResourceValues.Subtract(before.NamedResources);
         NamedResourceValues.Add(after.NamedResources);
     }
-    auto normalizedValues = NormalizeRawValues(ResourceValues, ResourceMaximumValues);
+    TResourceNormalizedValues normalizedDelta{};
+    if (ResourceValues != oldResourceValues) {
+        normalizedDelta = NormalizeRawValues(ResourceValues, ResourceMaximumValues)
+            - NormalizeRawValues(oldResourceValues, ResourceMaximumValues);
+    }
     YDB_LOG_TRACE("TNodeInfo::UpdateResourceValues updated resource values",
         {"logPrefix", GetLogPrefix()},
         {"nodeId", Id},
         {"oldResourceValues", oldResourceValues},
         {"resourceValues", ResourceValues});
-    Hive.UpdateTotalResourceValues(this, tablet, before, after, ResourceValues - oldResourceValues, normalizedValues - oldNormalizedValues);
+    Hive.UpdateTotalResourceValues(this, tablet, before, after, ResourceValues - oldResourceValues, normalizedDelta);
 }
 
 bool TNodeInfo::MatchesFilter(const TNodeFilter& filter, TTabletDebugState* debugState, bool checkPile) const {
@@ -757,6 +778,9 @@ TResourceRawValues TNodeInfo::GetResourceCurrentValues() const {
 }
 
 void TNodeInfo::ActualizeNodeStatistics(TInstant now) {
+    if (Statistics.RestartTimestampSize() == 0) {
+        return;
+    }
     TInstant barierTime = now - Hive.GetNodeRestartWatchPeriod();
     Hive.ActualizeRestartStatistics(*Statistics.MutableRestartTimestamp(), barierTime.MilliSeconds());
 }

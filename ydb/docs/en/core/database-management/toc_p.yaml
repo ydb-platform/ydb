@@ -22,6 +22,9 @@ items:
     href: ../reference/ydb-cli/export-import/import-file.md
 - name: Asynchronous replication
   items:
+  - name: "Overview: purpose and use cases"
+    href: ../concepts/async-replication-overview.md
+    when: feature_async_replication
   - name: How it works, consistency, and restrictions
     href: ../concepts/async-replication.md
     when: feature_async_replication
@@ -29,6 +32,11 @@ items:
     items:
     - name: Initial synchronization using backup and restore
       href: ../devops/async-replication-initial-sync.md
+  - name: Managing replication
+    when: feature_async_replication
+    items:
+    - name: "Pausing, resuming, completing, and dropping replication"
+      href: ../concepts/async-replication-management.md
   - name: Related scenarios and references
     items:
     - name: CREATE ASYNC REPLICATION

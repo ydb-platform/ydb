@@ -22,12 +22,18 @@ items:
     href: ../reference/ydb-cli/export-import/import-file.md
 - name: Асинхронная репликация
   items:
+  - name: "Обзор: назначение и сценарии применения"
+    href: ../concepts/async-replication-overview.md
   - name: Принцип работы, согласованность и ограничения
     href: ../concepts/async-replication.md
   - name: Подготовка и настройка
     items:
     - name: Первоначальная синхронизация с помощью резервного копирования и восстановления
       href: ../devops/async-replication-initial-sync.md
+  - name: Управление репликацией
+    items:
+    - name: "Приостановка, возобновление, завершение и удаление"
+      href: ../concepts/async-replication-management.md
   - name: Связанные сценарии и справочники
     items:
     - name: CREATE ASYNC REPLICATION

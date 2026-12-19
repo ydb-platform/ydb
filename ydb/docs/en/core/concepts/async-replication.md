@@ -204,38 +204,11 @@ The change commit interval directly affects the barrier emission interval in the
 
 ## Asynchronous Replication Completion {#done}
 
-After replication is completed, replicas become available both for reading and writing. Before completion, stop writes to the source and verify that the remaining changes have been applied, as described in [Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
-
-{% note info %}
-
-You cannot resume completed asynchronous replication.
-
-{% endnote %}
-
-{% note warning %}
-
-{{ ydb-short-name }} currently supports only **forced** completion of asynchronous replication, when no additional checks are performed for data consistency, replication lag, etc.
-
-{% endnote %}
-
-To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md) YQL expression.
+After replication is completed, replicas become writable. You cannot resume completed replication. See [how to prepare for and complete replication](async-replication-management.md#done).
 
 ## Dropping an Asynchronous Replication Instance {#drop}
 
-When you drop an asynchronous replication instance:
-
-* Changefeeds are deleted in the source tables.
-* The source tables are unlocked, and you can add and delete columns again.
-* Optionally, all replicas are deleted.
-* Asynchronous replication instance is deleted.
-
-{% note warning %}
-
-If asynchronous replication is dropped without prior [completion](#done) and replica objects are not deleted, they will remain available only for reading. Do not use dropping as a substitute for completing replication. `DROP ASYNC REPLICATION ... CASCADE` also deletes the replica objects.
-
-{% endnote %}
-
-To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](../yql/reference/syntax/drop-async-replication.md) YQL expression.
+Dropping a replication instance removes its changefeeds. Using `CASCADE` also deletes replica objects. See [how to drop a replication instance](async-replication-management.md#drop).
 
 ## Practical Guides {#guides}
 

@@ -555,19 +555,18 @@ private:
         const TGrpcSslSettings& grpcSettings,
         const TString& addrs,
         const IEnv& env,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort)
+        const TSeedNodeFetchSettings& settings)
     {
-        NYdb::TDriverConfig config = CreateDriverConfig(grpcSettings, addrs, env);
+        NYdb::TDriverConfig config = CreateDriverConfig(grpcSettings, addrs, env, {}, settings.NodeRegistrationToken);
 
         auto connection = NYdb::TDriver(config);
 
         auto client = NYdb::NConfig::TConfigClient(connection);
         std::vector<std::string> hostOptionsAdopted;
-        for (const TString& host : hostOptions) {
+        for (const TString& host : settings.HostOptions) {
             hostOptionsAdopted.emplace_back(host.data(), host.size());
         }
-        NYdb::NConfig::TFetchConfigResult result = client.FetchAllConfigs(hostOptionsAdopted, interconnectPort).GetValueSync();
+        NYdb::NConfig::TFetchConfigResult result = client.FetchAllConfigs(hostOptionsAdopted, settings.InterconnectPort).GetValueSync();
         connection.Stop(true);
         return result;
     }
@@ -582,8 +581,7 @@ private:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort)
+        const TSeedNodeFetchSettings& settings)
     {
         std::optional<NYdb::NConfig::TFetchConfigResult> result;
         TString sourceAddress;
@@ -591,7 +589,7 @@ private:
 
         auto attempt = [&](const TString& addr) {
             logger.Out() << "Trying to fetch config from " << addr << Endl;
-            result = TryToFetchConfig(grpcSettings, addr, env, hostOptions, interconnectPort);
+            result = TryToFetchConfig(grpcSettings, addr, env, settings);
             if (result->IsSuccess()) {
                 logger.Out() << "Success. Fetched config from " << addr << Endl;
                 sourceAddress = addr;
@@ -617,10 +615,9 @@ public:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort) const override
+        const TSeedNodeFetchSettings& settings) const override
     {
-        auto fetchResult = FetchConfigImpl(grpcSettings, addrs, env, logger, hostOptions, interconnectPort);
+        auto fetchResult = FetchConfigImpl(grpcSettings, addrs, env, logger, settings);
         return std::make_shared<TConfigResultWrapper>(std::move(fetchResult.Result), std::move(fetchResult.SourceAddress));
     }
 };
@@ -781,22 +778,31 @@ void AddProtoConfigOptions(IProtoConfigFileProvider& out) {
     }
 }
 
+static bool ReadProtoConfigFile(IProtoConfigFileProvider& provider, IErrorCollector& errorCollector,
+        const TString& path, google::protobuf::Message* config) {
+    const TString protoString = provider.GetProtoFromFile(path, errorCollector);
+    TString parseError;
+    if (!ParsePBFromString(protoString, config, &parseError)) {
+        TStringBuilder message;
+        message << "Failed to parse protobuf file " << path.Quote();
+        if (parseError) {
+            message << ": " << parseError;
+        }
+        errorCollector.Fatal(message, "YDBE-10024");
+        return false;
+    }
+    return true;
+}
+
+bool ReadConfigPartFromFile(TConfigRefs refs, const char* optname, google::protobuf::Message* config) {
+    const TString path = refs.ProtoConfigFileProvider.Get(optname);
+    return ReadProtoConfigFile(refs.ProtoConfigFileProvider, refs.ErrorCollector, path, config);
+}
+
 void LoadBootstrapConfig(IProtoConfigFileProvider& protoConfigFileProvider, IErrorCollector& errorCollector, TVector<TString> configFiles, NKikimrConfig::TAppConfig& out) {
     for (const TString& path : configFiles) {
         NKikimrConfig::TAppConfig parsedConfig;
-        const TString protoString = protoConfigFileProvider.GetProtoFromFile(path, errorCollector);
-        /*
-         * FIXME: if (ErrorCollector.HasFatal()) { return; }
-         */
-        TString parseError;
-        const bool result = ParsePBFromString(protoString, &parsedConfig, &parseError);
-        if (!result) {
-            TStringBuilder message;
-            message << "Failed to parse protobuf file " << path.Quote();
-            if (parseError) {
-                message << ": " << parseError;
-            }
-            errorCollector.Fatal(message, "YDBE-10024");
+        if (!ReadProtoConfigFile(protoConfigFileProvider, errorCollector, path, &parsedConfig)) {
             return;
         }
         out.MergeFrom(parsedConfig);
@@ -985,6 +991,8 @@ NYdb::TDriverConfig CreateDriverConfig(const TGrpcSslSettings& grpcSettings, con
     if (endpoint.EnableSsl.Defined() && endpoint.EnableSsl.GetRef()) {
         if (grpcSettings.PathToGrpcCaFile) {
             config.UseSecureConnection(env.ReadFromFile(grpcSettings.PathToGrpcCaFile, "CA certificates").c_str());
+        } else {
+            config.UseSecureConnection();
         }
         if (grpcSettings.PathToGrpcCertFile && grpcSettings.PathToGrpcPrivateKeyFile) {
             auto certificate = env.ReadFromFile(grpcSettings.PathToGrpcCertFile, "Client certificates");

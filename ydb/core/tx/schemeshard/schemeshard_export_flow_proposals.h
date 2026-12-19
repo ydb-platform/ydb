@@ -66,6 +66,8 @@ TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TScheme
 void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db,
     TExportInfo::EState droppingState, std::function<void(ui64)> func);
 void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db);
+bool IsCancelledExportDroppingEnabled();
+bool PrepareCancelledExportDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db);
 
 } // NSchemeShard
 } // NKikimr

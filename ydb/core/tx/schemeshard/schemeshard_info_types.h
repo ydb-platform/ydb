@@ -3990,6 +3990,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
         Dropping = 241,
         Dropped = 242,
         AutoDropping = 243,
+        AutoDroppingCancelled = 244,
         Cancellation = 250,
         Cancelled = 251,
     };
@@ -4005,6 +4006,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            WaitingForBackup,
+            DropFailed, // Recovery retries a rejected drop while its siblings are still pending.
         };
 
         TString SourcePathName;
@@ -4057,6 +4060,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;
+    TString DropIssue; // Cleared when a new cleanup attempt starts.
 
     TSet<TActorId> Subscribers;
 
@@ -4127,7 +4131,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     }
 
     bool IsAutoDropping() const {
-        return State == EState::AutoDropping;
+        return State == EState::AutoDropping || State == EState::AutoDroppingCancelled;
     }
 
     bool IsCancelling() const {

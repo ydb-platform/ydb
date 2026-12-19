@@ -32,6 +32,10 @@ namespace {
                 AddIssue(exprt, item.Issue);
             }
         }
+
+        if (exportInfo.IsCancelled() && exportInfo.DropIssue && exportInfo.DropIssue != exportInfo.Issue) {
+            AddIssue(exprt, "Export cleanup failed: " + exportInfo.DropIssue);
+        }
     }
 
     void FillItemProgress(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx,
@@ -119,6 +123,7 @@ void TSchemeShard::FromXxportInfo(NKikimrExport::TExport& exprt, const TExportIn
         break;
 
     case TExportInfo::EState::Cancellation:
+    case TExportInfo::EState::AutoDroppingCancelled:
         FillIssues(exprt, exportInfo);
         exprt.SetProgress(Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
         break;
@@ -223,6 +228,7 @@ void TSchemeShard::PersistExportState(NIceDb::TNiceDb& db, const TExportInfo& ex
         NIceDb::TUpdate<Schema::Exports::State>(static_cast<ui8>(exportInfo.State)),
         NIceDb::TUpdate<Schema::Exports::WaitTxId>(exportInfo.WaitTxId),
         NIceDb::TUpdate<Schema::Exports::Issue>(exportInfo.Issue),
+        NIceDb::TUpdate<Schema::Exports::DropIssue>(exportInfo.DropIssue),
         NIceDb::TUpdate<Schema::Exports::StartTime>(exportInfo.StartTime.Seconds()),
         NIceDb::TUpdate<Schema::Exports::EndTime>(exportInfo.EndTime.Seconds())
     );

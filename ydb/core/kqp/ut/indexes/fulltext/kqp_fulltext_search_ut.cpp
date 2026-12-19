@@ -5377,7 +5377,7 @@ Y_UNIT_TEST_QUAD(FullTextReadResultStatusRetry, LimitRowsPerRequest, EnableIndex
     UNIT_ASSERT_C(exhausted.GetIssues().ToString().find("Max retries") != std::string::npos, exhausted.GetIssues().ToString());
 }
 
-Y_UNIT_TEST(FullTextReadResultStatusAbort) {
+Y_UNIT_TEST_TWIN(FullTextReadResultStatusAbort, SchemeError) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
 
@@ -5394,14 +5394,14 @@ Y_UNIT_TEST(FullTextReadResultStatusAbort) {
     kikimr.RunCall([&]() { UpsertTexts(db); return true; });
     kikimr.RunCall([&]() { AddIndex(db, "fulltext_relevance"); return true; });
 
+    const auto errorCode = SchemeError ? Ydb::StatusIds::SCHEME_ERROR : Ydb::StatusIds::BAD_SESSION;
     bool errorInjected = false;
 
     auto observer = [&](TAutoPtr<NActors::IEventHandle>& ev) -> TTestActorRuntimeBase::EEventAction {
         if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvReadResult::EventType) {
             auto* msg = ev->Get<NKikimr::TEvDataShard::TEvReadResult>();
             if (!errorInjected && msg->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
-                Cerr << "Injecting BAD_SESSION for ReadId=" << msg->Record.GetReadId() << Endl;
-                msg->Record.MutableStatus()->SetCode(Ydb::StatusIds::BAD_SESSION);
+                msg->Record.MutableStatus()->SetCode(errorCode);
                 msg->Record.ClearArrowBatch();
                 msg->Record.ClearCellVec();
                 msg->Record.SetRowCount(0);
@@ -5427,9 +5427,10 @@ Y_UNIT_TEST(FullTextReadResultStatusAbort) {
     });
 
     UNIT_ASSERT(errorInjected);
-    UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), EStatus::SUCCESS);
-    Cerr << "Non-retryable error correctly aborted the query, status: "
-         << result.GetStatus() << Endl;
+    const auto& issues = result.GetIssues();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, issues.ToString());
+    UNIT_ASSERT_VALUES_EQUAL_C(HasIssue(issues, NYql::TIssuesIds::KIKIMR_QUERY_INVALIDATED),
+        SchemeError, issues.ToString());
 }
 
 Y_UNIT_TEST_TWIN(FullTextReadResultStatusRetryL2, LimitRowsPerRequest) {

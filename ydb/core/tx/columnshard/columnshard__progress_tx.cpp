@@ -77,7 +77,7 @@ public:
     void Complete(const TActorContext& ctx) override {
         if (const auto* noTx = std::get_if<TNoTxWriteCompletion>(&Completion)) {
             noTx->Write->Complete(ctx);
-            Self->ProgressTxController->CompleteNoTxWrite(noTx->Snapshot);
+            Self->ProgressTxController->CompleteNoTxWrite(noTx->Snapshot, *noTx->Write);
             Self->RescheduleWaitingReads();
             return;
         }

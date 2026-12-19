@@ -92,7 +92,9 @@ public:
 class TNoTxWrite final: public TWriteBase {
     std::optional<NOlap::TSnapshot> CommitSnapshot;
     std::vector<NOlap::TUnifiedBlobId> PendingBlobs;
+    YDB_READONLY(ui64, QueuedMemoryUsage, 0);
 
+    ui64 CalculateQueuedMemoryUsage() const;
     void DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override;
     void InstallPortions() override;
     void FinishOperation(const TWriteOperation& op) override;
@@ -101,7 +103,7 @@ class TNoTxWrite final: public TWriteBase {
 public:
     using TWriteBase::TWriteBase;
     TSnapshotOrdering::TNoTxWritePlan AssignCommitSnapshot();
-    void RecordPendingBlobIds(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion);
+    void PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion);
 };
 
 class TTxBlobsWritingFailed: public TExtendedTransactionBase {

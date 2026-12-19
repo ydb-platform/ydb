@@ -6,6 +6,28 @@
 
 namespace NKikimr::NOlap {
 
+ui64 TPortionAccessorConstructor::GetMemoryUsage() const {
+    ui64 bytes = sizeof(*this) + TPortionMetaBase::GetMetadataMemorySize();
+    bytes += PortionInfo->GetType() == EPortionType::Written ? sizeof(TWrittenPortionInfoConstructor) : sizeof(TCompactedPortionInfoConstructor);
+    if (const auto& keys = PortionInfo->MetaConstructor.FirstAndLastPK) {
+        bytes += keys->GetMemorySize();
+    }
+    bytes += Records.capacity() * sizeof(TColumnRecord);
+    for (const auto& record : Records) {
+        if (const auto& data = record.GetMeta().GetAdditionalAccessorData()) {
+            bytes += data->GetMemoryUsage();
+        }
+    }
+    bytes += BlobIdxs.capacity() * sizeof(TAddressBlobId);
+    bytes += Indexes.capacity() * sizeof(TIndexChunk);
+    for (const auto& index : Indexes) {
+        if (const auto* data = index.GetBlobDataOptional()) {
+            bytes += data->capacity();
+        }
+    }
+    return bytes;
+}
+
 void TPortionAccessorConstructor::ChunksValidation() const {
     YDB_LOG_VERIFY(Records.size());
     CheckChunksOrder(Records);

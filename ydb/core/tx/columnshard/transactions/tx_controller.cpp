@@ -2,6 +2,7 @@
 
 #include "transactions/tx_finish_async.h"
 
+#include <ydb/core/tx/columnshard/blobs_action/transaction/tx_blobs_written.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -30,7 +31,7 @@ bool TTxController::HaveOutdatedTxs() const {
 ui64 TTxController::GetMemoryUsage() const {
     return (Operators.size() + CompletingOperators.size()) * (sizeof(TTxController::ITransactionOperator) + 24) +
            (PlanQueue.size() + RunningPlannedTxs.size() + RunningNoTxWrites.size()) * sizeof(NOlap::TSnapshot) +
-           NoTxQueue.size() * sizeof(decltype(NoTxQueue)::value_type) + DeadlineQueue.size() * sizeof(TPlanQueueItem);
+           NoTxQueue.size() * sizeof(decltype(NoTxQueue)::value_type) + PendingNoTxWriteBytes + DeadlineQueue.size() * sizeof(TPlanQueueItem);
 }
 
 std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingSnapshot() const {
@@ -246,6 +247,7 @@ void TTxController::QueuePlannedTx(const NOlap::TSnapshot& snapshot) {
 void TTxController::QueueNoTxWrite(const NOlap::TSnapshot& snapshot, std::shared_ptr<TNoTxWrite> noTxWrite) {
     YDB_LOG_VERIFY(noTxWrite);
     YDB_LOG_VERIFY(!PlanQueue.contains(snapshot), {"snapshot", snapshot});
+    PendingNoTxWriteBytes += noTxWrite->GetQueuedMemoryUsage();
     YDB_LOG_VERIFY(NoTxQueue.emplace(snapshot, std::move(noTxWrite)).second, {"snapshot", snapshot});
 }
 
@@ -275,8 +277,10 @@ void TTxController::CompletePlannedTx(const NOlap::TSnapshot& snapshot) {
     YDB_LOG_VERIFY(RunningPlannedTxs.erase(snapshot), {"snapshot", snapshot});
 }
 
-void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot) {
+void TTxController::CompleteNoTxWrite(const NOlap::TSnapshot& snapshot, const TNoTxWrite& write) {
     YDB_LOG_VERIFY(RunningNoTxWrites.erase(snapshot), {"snapshot", snapshot});
+    YDB_LOG_VERIFY(PendingNoTxWriteBytes >= write.GetQueuedMemoryUsage());
+    PendingNoTxWriteBytes -= write.GetQueuedMemoryUsage();
 }
 
 TTxController::ITransactionOperator::TPtr TTxController::MoveOperatorToCompleting(const ui64 txId) {

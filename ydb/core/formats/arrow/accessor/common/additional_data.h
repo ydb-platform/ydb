@@ -14,6 +14,8 @@ namespace NKikimr::NArrow::NAccessor {
 
 struct IAdditionalAccessorData {
     virtual ~IAdditionalAccessorData() = default;
+    virtual ui64 GetMemoryUsage() const = 0;
+
     // The proto to persist alongside the column, or nullopt when there is nothing to store.
     virtual std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const = 0;
 
@@ -25,6 +27,10 @@ struct IAdditionalAccessorData {
 // Default "no extra metadata" implementation: carries nothing and serializes nothing.
 // Used by accessors whose blob is self-describing (for now everything except dictionary encoding).
 struct TEmptyAdditionalData : IAdditionalAccessorData {
+    ui64 GetMemoryUsage() const override {
+        return sizeof(*this);
+    }
+
     std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const override {
         return std::nullopt;
     }
@@ -40,6 +46,10 @@ struct TDictionaryAccessorData : IAdditionalAccessorData {
     TDictionaryAccessorData(ui32 dictionaryBlobSize, ui32 positionsBlobSize)
         : DictionaryBlobSize(dictionaryBlobSize)
         , PositionsBlobSize(positionsBlobSize) {
+    }
+
+    ui64 GetMemoryUsage() const override {
+        return sizeof(*this);
     }
 
     std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const override;

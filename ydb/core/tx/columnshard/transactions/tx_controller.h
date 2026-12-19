@@ -496,6 +496,7 @@ private:
     std::map<NOlap::TSnapshot, std::shared_ptr<TNoTxWrite>> NoTxQueue;
     std::set<NOlap::TSnapshot> RunningPlannedTxs;
     std::set<NOlap::TSnapshot> RunningNoTxWrites;
+    ui64 PendingNoTxWriteBytes = 0;
     TTxProgressCounters Counters;
 
     THashMap<ui64, ITransactionOperator::TPtr> Operators;
@@ -566,7 +567,7 @@ public:
     void StartPlannedTx(const NOlap::TSnapshot& snapshot);
     std::shared_ptr<TNoTxWrite> StartNoTxWrite(const NOlap::TSnapshot& snapshot);
     void CompletePlannedTx(const NOlap::TSnapshot& snapshot);
-    void CompleteNoTxWrite(const NOlap::TSnapshot& snapshot);
+    void CompleteNoTxWrite(const NOlap::TSnapshot& snapshot, const TNoTxWrite& write);
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     THashSet<ui64> GetTxs() const;
 

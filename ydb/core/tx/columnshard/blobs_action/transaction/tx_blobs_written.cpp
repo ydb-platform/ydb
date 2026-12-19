@@ -8,6 +8,7 @@
 #include <ydb/core/tx/columnshard/transactions/locks/write.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
+#include <ydb/library/formats/arrow/size_calcer.h>
 
 namespace NKikimr::NColumnShard {
 
@@ -63,7 +64,7 @@ std::unique_ptr<TNoTxWrite> TTxBlobsWritingFinished::PrepareNoTxWrite(TTransacti
     }
 
     YDB_LOG_VERIFY(BlobWriteCompletion);
-    noTxWrite->RecordPendingBlobIds(txc, *BlobWriteCompletion);
+    noTxWrite->PrepareForQueue(txc, *BlobWriteCompletion);
     Self->GetProgressTxController().QueueNoTxWrite(plan.Snapshot, std::move(noTxWrite));
     Self->EnqueueProgressTx(ctx);
     return nullptr;
@@ -212,12 +213,41 @@ TSnapshotOrdering::TNoTxWritePlan TNoTxWrite::AssignCommitSnapshot() {
     return plan;
 }
 
-void TNoTxWrite::RecordPendingBlobIds(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion) {
+void TNoTxWrite::PrepareForQueue(NTabletFlatExecutor::TTransactionContext& txc, const NOlap::IBlobsWritingAction& blobWriteCompletion) {
+    // We only need the keys to check read locks at commit. A shared Arrow buffer would keep the other columns in memory too.
+    for (auto& result : PortionsToInsert.MutableWriteResults()) {
+        result.DetachPrimaryKeysFromPayload();
+    }
+
     NOlap::TBlobManagerDb db(txc.DB);
     for (const auto& [id, _] : blobWriteCompletion.GetBlobsForWrite()) {
         db.AddPendingNoTxBlob(id);
         PendingBlobs.push_back(id);
     }
+    QueuedMemoryUsage = CalculateQueuedMemoryUsage();
+}
+
+ui64 TNoTxWrite::CalculateQueuedMemoryUsage() const {
+    ui64 bytes = sizeof(*this) + PendingBlobs.capacity() * sizeof(NOlap::TUnifiedBlobId);
+    const auto& results = PortionsToInsert.GetWriteResults();
+    bytes += results.capacity() * sizeof(TWriteResult);
+    for (const auto& result : results) {
+        bytes += sizeof(NEvWrite::TWriteMeta);
+        if (result.GetNoDataToWrite()) {
+            continue;
+        }
+        // Avoid GetBatchMemorySize(). It calls columns(), which can allocate one Arrow array per key column and retain it until the write completes.
+        for (const auto& column : result.GetPKBatchVerified()->column_data()) {
+            bytes += NArrow::GetArrayMemorySize(column);
+        }
+    }
+
+    const auto& portions = PortionsToInsert.GetPortions();
+    bytes += portions.capacity() * sizeof(TInsertedPortion);
+    for (const auto& portion : portions) {
+        bytes += portion.GetPortionInfoConstructor()->GetMemoryUsage();
+    }
+    return bytes;
 }
 
 void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {

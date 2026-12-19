@@ -55,8 +55,12 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
 
     // Do not inline filters for cross join, unless we force the inlining with a flag
     if (isRealCrossJoin && usingBlockCrossJoin && !forceInlining) {
-        join->JoinKind = "Cross";
-        return join;
+        if (join->JoinKind == "Cross") {
+            return input;
+        }
+        auto cross = MakeIntrusive<TOpJoin>(join->GetLeftInput(), join->GetRightInput(), join->Pos, "Cross", join->JoinKeys, join->JoinFilters);
+        cross->Props = join->Props;
+        return cross;
     }
 
     // We inline join filters in the following cases:

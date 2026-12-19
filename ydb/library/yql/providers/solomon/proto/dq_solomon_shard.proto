@@ -44,6 +44,7 @@ message TDqSolomonShard {
 
     optional uint64 MaxRequestsInflight = 50;
     optional uint64 MaxPointsPerRequest = 51;
+    optional string MetricNameLabel = 52;
 }
 
 message TDownsampling {

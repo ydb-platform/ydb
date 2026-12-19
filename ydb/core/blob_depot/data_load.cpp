@@ -348,7 +348,9 @@ namespace NKikimr::NBlobDepot {
         S3Manager->OnDataLoaded();
         ScheduleHotWriteAdmission();
         StartGroupAssimilator();
-        StartRecommissioner();
+        if (!RecommissionSealed) {
+            StartRecommissioner();
+        }
         TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_LOADING_KEYS] = 0;
         TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_LOADED] = 1;
     }

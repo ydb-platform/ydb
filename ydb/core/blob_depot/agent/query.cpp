@@ -328,7 +328,8 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::TQuery::HandleGenerationCheck(const NKikimrBlobDepot::TEvBridgeScanResult& result) {
         if (result.GetStatus() != NKikimrProto::OK) {
-            EndWithError(result.GetStatus(), "bridge group generation changed");
+            EndWithError(result.GetStatus(), Agent.Recommissioning ? "group is switching to physical service" :
+                "bridge group generation changed");
         } else if (CheckLocalBridgeGeneration() && !CheckDeadline(TActivationContext::Monotonic())) {
             if (PendingBridgeRead) {
                 SendSuccess(std::move(PendingBridgeRead));
@@ -545,7 +546,7 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepotAgent::TQuery::EndWithSuccess(std::unique_ptr<IEventBase> response) {
-        if (GetBridgeGroupGeneration()) {
+        if (Agent.Recommissioning || GetBridgeGroupGeneration()) {
             switch (Event->GetTypeRewrite()) {
                 case TEvBlobStorage::EvGet:
                 case TEvBlobStorage::EvRange:

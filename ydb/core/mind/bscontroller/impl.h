@@ -1001,6 +1001,12 @@ public:
             return !BlobDepotId && DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE;
         }
 
+        bool IsRecommissionTargetReady() const {
+            return !VDisksInGroup.empty() && std::ranges::all_of(VDisksInGroup, [](const TVSlotInfo *slot) {
+                return slot->IsReady && slot->Mood == TMood::Normal;
+            });
+        }
+
         // Do the writes to this group (to its parts, for a bridged one) go to VDisks? The group to be decommitted keeps
         // taking them until it is switched to BlobDepot (see TBlobStorageGroupInfo::DecommitBlocksWrites).
         bool WritesGoToVDisks() const {
@@ -3204,7 +3210,7 @@ public:
         for (TGroupInfo *group : groups) {
             if (group->CalculateGroupStatus()) {
                 if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
-                        group->VirtualGroupSetupMachineId && group->Status.OperatingStatus == NKikimrBlobStorage::TGroupStatus::FULL) {
+                        group->VirtualGroupSetupMachineId && group->IsRecommissionTargetReady()) {
                     Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
                 }
                 SysViewChangedGroups.insert(group->ID);

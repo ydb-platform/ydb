@@ -23,12 +23,43 @@ namespace NKikimr::NBlobDepot {
         PendingS3EmptyChecks.clear();
     }
 
+    void TBlobDepot::OnRecommissionLeasesExpired() {
+        RecommissionLeasesExpired = true;
+        ReplyToRecommissionChecks();
+    }
+
+    void TBlobDepot::OnRecommissionCopyComplete() {
+        class TTxSeal : public NTabletFlatExecutor::TTransactionBase<TBlobDepot> {
+        public:
+            explicit TTxSeal(TBlobDepot* self)
+                : TTransactionBase(self)
+            {}
+
+            TTxType GetTxType() const override { return NKikimrBlobDepot::TXTYPE_APPLY_CONFIG; }
+
+            bool Execute(TTransactionContext& txc, const TActorContext&) override {
+                Y_ABORT_UNLESS(Self->RecommissionClosing);
+                NIceDb::TNiceDb db(txc.DB);
+                db.Table<Schema::Config>().Key(Schema::Config::Key::Value).Update(
+                    NIceDb::TUpdate<Schema::Config::RecommissionedGeneration>(Self->Config.GetRecommissionGeneration()));
+                return true;
+            }
+
+            void Complete(const TActorContext&) override {
+                Self->RecommissionSealed = true;
+                Self->ReplyToRecommissionChecks();
+            }
+        };
+        Execute(std::make_unique<TTxSeal>(this));
+    }
+
     void TBlobDepot::ReplyToRecommissionChecks() {
         if (PendingRecommissionChecks.empty() || !DecommitCompleted || !Data->IsLoaded() ||
                 RecommissionConfigGeneration != Config.GetRecommissionGeneration()) {
             return;
         }
-        if (!Config.GetPrepareRecommission() && !Config.GetCancelRecommission()) {
+        if (Config.GetPrepareRecommission() ? !RecommissionLeasesExpired :
+                !Config.GetCancelRecommission() && !RecommissionSealed) {
             return;
         }
         for (auto& response : PendingRecommissionChecks) {

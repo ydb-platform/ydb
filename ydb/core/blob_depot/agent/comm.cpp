@@ -68,6 +68,7 @@ namespace NKikimr::NBlobDepot {
             ExpiredSteps.clear();
         }
         ManagedBridgeChild = msg.HasBridgeGroupGeneration();
+        Recommissioning = msg.GetRecommissioning();
         BlobDepotGeneration = msg.GetGeneration();
         HotWriteCreditEpoch = msg.GetHotWriteCreditEpoch();
         SupportsHotWriteCreditRefill = msg.GetSupportsHotWriteCreditRefill();

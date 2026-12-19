@@ -140,6 +140,9 @@ namespace NKikimr::NBlobDepot {
 
         if (Config.GetIsDecommittingGroup()) {
             record->SetDecommitGroupId(Config.GetVirtualGroupId());
+            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                record->SetRecommissioning(true);
+            }
         }
 
         if (Config.HasS3BackendSettings()) {

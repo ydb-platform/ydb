@@ -31,6 +31,11 @@ namespace NKikimr::NBlobDepot {
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
             auto& response = Response->Get<TEvBlobDepot::TEvBlockResult>()->Record;
+            if (Self->RecommissionClosing) {
+                response.SetStatus(NKikimrProto::ERROR);
+                response.SetErrorReason("group is switching to physical service");
+                return true;
+            }
             if (!Self->CheckBridgeGeneration(BridgeGeneration)) {
                 response.SetStatus(NKikimrProto::RACE);
                 response.SetBridgeGroupGeneration(Self->Config.GetBridgeGroupGeneration());

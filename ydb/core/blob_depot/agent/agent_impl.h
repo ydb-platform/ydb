@@ -459,6 +459,7 @@ namespace NKikimr::NBlobDepot {
 
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         bool ManagedBridgeChild = false;
+        bool Recommissioning = false;
         ui32 BlobDepotGeneration = 0;
         std::optional<ui32> DecommitGroupId;
         NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColor = {};

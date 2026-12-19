@@ -793,6 +793,9 @@ namespace NKikimr::NBsController {
                     }
                     db.Table<Schema::Group>().Key(overlay->first.GetRawId())
                         .Update<Schema::Group::FailRealmStates>(states);
+                    if (base && base->second->GroupMetrics && !overlay->second->GroupMetrics) {
+                        db.Table<Schema::Group>().Key(overlay->first.GetRawId()).UpdateToNull<Schema::Group::Metrics>();
+                    }
                 }
             }
 

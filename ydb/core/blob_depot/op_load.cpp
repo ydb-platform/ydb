@@ -39,6 +39,12 @@ namespace NKikimr::NBlobDepot {
                             Self->Configured = Self->Config.ParseFromString(table.GetValue<Schema::Config::ConfigProtobuf>());
                             Y_ABORT_UNLESS(Self->Configured);
                             Self->RecommissionConfigGeneration = Self->Config.GetRecommissionGeneration();
+                            if (Self->RecommissionConfigGeneration && !Self->Config.GetCancelRecommission() &&
+                                    !Self->Config.GetPrepareRecommission()) {
+                                Self->RecommissionSealed = Self->RecommissionConfigGeneration ==
+                                    table.GetValueOrDefault<Schema::Config::RecommissionedGeneration>();
+                                Self->RecommissionClosing = true;
+                            }
                         }
                         auto& s3 = *Self->S3Manager;
                         s3.SetNumPutWatches(table.GetValueOrDefault<Schema::Config::NumPutWatches>());
@@ -136,6 +142,12 @@ namespace NKikimr::NBlobDepot {
 
                 if (Self->Configured) {
                     Self->StartOperation();
+                    if (Self->Config.GetPrepareRecommission()) {
+                        // Registrations on this incarnation validate cached reads. Expire the leases
+                        // issued by the previous incarnation before permitting physical publication.
+                        TActivationContext::Schedule(TBlocksManager::BlockLeaseTime, new IEventHandle(
+                            TEvPrivate::EvRecommissionLeasesExpired, 0, Self->SelfId(), {}, nullptr, 0));
+                    }
                 }
 
                 Self->OnLoadFinished();

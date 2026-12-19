@@ -41,6 +41,10 @@ namespace NKikimr::NBlobDepot {
 
             Y_ABORT_UNLESS(Self->Data->IsLoaded());
 
+            if (Self->RecommissionClosing) {
+                Finish("group is switching to physical service");
+                return true;
+            }
             if (!Self->CheckBridgeGeneration(Request->Get()->Record.GetBridgeGroupGeneration())) {
                 Finish("bridge group generation changed", NKikimrProto::RACE);
                 return true;

@@ -45,6 +45,7 @@ namespace NKikimr::NBlobDepot {
                 EvScanFound,
                 EvDeleteThrottleWakeup,
                 EvPutThrottleWakeup,
+                EvRecommissionLeasesExpired,
                 EvMoveDataContinue,
                 EvMoveDataBlobCopied,
                 EvRunCooling,
@@ -606,7 +607,11 @@ namespace NKikimr::NBlobDepot {
         TString RecommissionError;
         TString RecommissionPhase;
         void StartRecommissioner();
-        void OnRecommissionCopyComplete() {}
+        bool RecommissionClosing = false;
+        bool RecommissionSealed = false;
+        bool RecommissionLeasesExpired = false;
+        void OnRecommissionLeasesExpired();
+        void OnRecommissionCopyComplete();
 
         void StartGroupAssimilator();
         void OnUpdateDecommitState();

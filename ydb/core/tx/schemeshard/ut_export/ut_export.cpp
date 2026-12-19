@@ -2019,6 +2019,8 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
         }
 
+        void EncryptedExport(bool tableChecksum);
+
     protected:
         TS3Mock::TSettings& S3Settings() {
             if (!S3ServerSettings) {
@@ -2357,6 +2359,86 @@ namespace {
         TMaybe<TTestEnvOptions> TestEnvOptions;
         TMaybe<TTestEnv> TestEnv;
     };
+
+    void TExportFixture::EncryptedExport(bool tableChecksum) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+        RunS3(
+            {
+                R"(
+                Name: "Table1"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+                R"(
+                Name: "Table2"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+            },
+            R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              destination_prefix: "my_export"
+              items {
+                source_path: "/MyRoot/Table1"
+              }
+              items {
+                source_path: "/MyRoot/Table2"
+              }
+              encryption_settings {
+                encryption_algorithm: "AES-128-GCM"
+                symmetric_key {
+                    key: "0123456789012345"
+                }
+              }
+            }
+        )");
+
+        CheckHasAllS3Files(
+            {
+                "/my_export/metadata.json",
+                "/my_export/SchemaMapping/metadata.json.enc",
+                "/my_export/SchemaMapping/mapping.json.enc",
+                "/my_export/001/scheme.pb.enc",
+                "/my_export/001/data_00.csv.enc",
+                "/my_export/001/data_01.csv.enc",
+                "/my_export/002/scheme.pb.enc",
+                "/my_export/002/data_00.csv.enc",
+                "/my_export/002/data_01.csv.enc",
+            });
+
+        THashSet<TString> ivs;
+        for (auto [key, content] : S3Mock().GetData()) {
+            const bool completionMarker =
+                key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
+            const bool readableMetadata =
+                key == "/my_export/metadata.json" || key.EndsWith(".sha256");
+            if (readableMetadata || completionMarker) {
+                continue;
+            }
+
+            // Backup metadata, checksums, and completion markers are readable without a key.
+            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
+
+            // Check that we can decrypt content with our key (== it is really encrypted with our key)
+            TBuffer decryptedData;
+            NBackup::TEncryptionIV iv;
+            UNIT_ASSERT_NO_EXCEPTION_C(
+                std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                    NBackup::TEncryptionKey("0123456789012345"),
+                    TBuffer(content.data(), content.size())),
+                key);
+
+            // All ivs are unique
+            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
+        }
+    }
 
 } // anonymous
 
@@ -5943,78 +6025,13 @@ state: STATE_ENABLED
         )", Ydb::StatusIds::CANCELLED);
     }
 
-    Y_UNIT_TEST_TWIN(EncryptedExport, TableChecksum) {
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
-        RunS3({
-            R"(
-                Name: "Table1"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-            R"(
-                Name: "Table2"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-        }, R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              destination_prefix: "my_export"
-              items {
-                source_path: "/MyRoot/Table1"
-              }
-              items {
-                source_path: "/MyRoot/Table2"
-              }
-              encryption_settings {
-                encryption_algorithm: "AES-128-GCM"
-                symmetric_key {
-                    key: "0123456789012345"
-                }
-              }
-            }
-        )");
-
-        CheckHasAllS3Files({
-            "/my_export/metadata.json",
-            "/my_export/SchemaMapping/metadata.json.enc",
-            "/my_export/SchemaMapping/mapping.json.enc",
-            "/my_export/001/scheme.pb.enc",
-            "/my_export/001/data_00.csv.enc",
-            "/my_export/001/data_01.csv.enc",
-            "/my_export/002/scheme.pb.enc",
-            "/my_export/002/data_00.csv.enc",
-            "/my_export/002/data_01.csv.enc",
-        });
-
-        THashSet<TString> ivs;
-        for (auto [key, content] : S3Mock().GetData()) {
-            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
-            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
-            if (readableMetadata || completionMarker) {
-                continue;
-            }
-
-            // Backup metadata, checksums, and completion markers are readable without a key.
-            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
-
-            // Check that we can decrypt content with our key (== it is really encrypted with our key)
-            TBuffer decryptedData;
-            NBackup::TEncryptionIV iv;
-            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
-                NBackup::TEncryptionKey("0123456789012345"),
-                TBuffer(content.data(), content.size())
-            ), key);
-
-            // All ivs are unique
-            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
-        }
+    Y_UNIT_TEST_FLAG(EncryptedExport, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.EncryptedExport(TableChecksum);
     }
 
     Y_UNIT_TEST(AutoDropping) {

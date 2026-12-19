@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join.h>
 
 #include <util/string/split.h>
+#include <util/string/join.h>
 
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_join_condition_completion.h"
@@ -51,9 +52,8 @@ struct TTestContext : public TBaseProviderContext {
     }
 };
 
-template <typename TProviderContext = TTestContext>
-std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = false) {
-    auto ctx = TProviderContext();
+// Runs the enumerator with a caller-owned provider context, so a test can inspect what the provider received.
+std::shared_ptr<IBaseOptimizerNode> Enumerate(IProviderContext& ctx, const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints, bool shuffleElimination) {
     NYql::TExprContext dummyCtx;
 
     TSimpleSharedPtr<TOrderingsStateMachine> orderings;
@@ -85,6 +85,75 @@ std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimiz
     Cout << ss.str() << Endl;
     return res;
 }
+
+template <typename TProviderContext = TTestContext>
+std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = false) {
+    auto ctx = TProviderContext();
+    return Enumerate(ctx, root, hints, shuffleElimination);
+}
+
+// Records the relations on each side of every join the enumerator costs, and the keys it passes.
+// Join outputs carry no labels, so the recorder sets them as the union of both inputs.
+struct TJoinKeysRecorder : public TTestContext {
+    struct TCall {
+        std::set<TString> Left;
+        std::set<TString> Right;
+        std::set<std::pair<TString, TString>> Keys;  // unordered column pairs, "rel.attr"
+        std::set<TString> LeftColumns;
+        std::set<TString> RightColumns;
+        size_t KeyCount = 0;
+        EStatisticsType Type = EStatisticsType::BaseTable;
+        TString LeftKeyRelation;  // the relation the key of an input is bound to, empty if it has none
+        TString RightKeyRelation;
+    };
+
+    TOptimizerStatistics ComputeJoinStatsV2(
+        const TOptimizerStatistics& leftStats,
+        const TOptimizerStatistics& rightStats,
+        const TVector<TJoinColumn>& leftJoinKeys,
+        const TVector<TJoinColumn>& rightJoinKeys,
+        EJoinAlgoType joinAlgo,
+        EJoinKind joinKind,
+        TCardinalityHints::TCardinalityHint* maybeHint,
+        bool shuffleLeftSide,
+        bool shuffleRightSide,
+        TCardinalityHints::TCardinalityHint* maybeBytesHint
+    ) const override {
+        auto result = TBaseProviderContext::ComputeJoinStatsV2(leftStats, rightStats, leftJoinKeys, rightJoinKeys,
+            joinAlgo, joinKind, maybeHint, shuffleLeftSide, shuffleRightSide, maybeBytesHint);
+        TCall call{.Left = LabelSet(leftStats), .Right = LabelSet(rightStats)};
+        for (size_t i = 0; i < leftJoinKeys.size(); ++i) {
+            call.Keys.insert(ColumnPair(leftJoinKeys[i], rightJoinKeys[i]));
+            call.LeftColumns.insert(leftJoinKeys[i].RelName + "." + leftJoinKeys[i].AttributeName);
+            call.RightColumns.insert(rightJoinKeys[i].RelName + "." + rightJoinKeys[i].AttributeName);
+        }
+        call.KeyCount = leftJoinKeys.size();
+        call.Type = result.Type;
+        call.LeftKeyRelation = leftStats.KeyColumns ? leftStats.KeyColumns->Relation : TString();
+        call.RightKeyRelation = rightStats.KeyColumns ? rightStats.KeyColumns->Relation : TString();
+        Calls.push_back(std::move(call));
+        result.Labels = std::make_shared<TVector<TString>>();
+        for (const auto* side : {&leftStats, &rightStats}) {
+            if (side->Labels) {
+                result.Labels->insert(result.Labels->end(), side->Labels->begin(), side->Labels->end());
+            }
+        }
+        return result;
+    }
+
+    static std::set<TString> LabelSet(const TOptimizerStatistics& stats) {
+        UNIT_ASSERT_C(stats.Labels, "every costed input must be labeled");
+        return {stats.Labels->begin(), stats.Labels->end()};
+    }
+
+    static std::pair<TString, TString> ColumnPair(const TJoinColumn& lhs, const TJoinColumn& rhs) {
+        TString a = lhs.RelName + "." + lhs.AttributeName;
+        TString b = rhs.RelName + "." + rhs.AttributeName;
+        return a < b ? std::make_pair(a, b) : std::make_pair(b, a);
+    }
+
+    mutable TVector<TCall> Calls;
+};
 
 using TTestCondition = std::tuple<TJoinColumn, TJoinColumn, bool>;
 
@@ -1122,4 +1191,222 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         std::cerr << Sprintf("Time for Enumerate(MakeStar(%u)): mean: %f, values: [%s] seconds", StarSize, mean(starTime), JoinSeq(",", toString(starTime)).c_str()) << std::endl;
         std::cerr << Sprintf("Time for Enumerate(MakeChain(%u)): mean: %f, values [%s] seconds", ChainSize, mean(chainTime), JoinSeq(",", toString(chainTime)).c_str()) << std::endl;
     }
+
+    // TPC-H q9 as the new RBO hands it to the CBO: the FROM list in order (part, supplier, lineitem,
+    // partsupp, orders, nation), part x supplier as a cross join, each WHERE equality on the lowest join that covers it.
+    std::shared_ptr<IBaseOptimizerNode> TpchQ9Rel(const TString& name, double rows, TVector<TString> key = {}) {
+        auto node = std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics());
+        node->Stats.Nrows = rows;
+        node->Stats.ByteSize = rows * 64;
+        node->Stats.Labels = std::make_shared<TVector<TString>>(TVector<TString>{name});
+        if (!key.empty()) {
+            node->Stats.KeyColumns = MakeIntrusive<TOptimizerStatistics::TKeyColumns>(std::move(key));
+        }
+        return node;
+    }
+
+    std::shared_ptr<IBaseOptimizerNode> TpchQ9JoinTree() {
+        auto partSupplier = CrossJoin(TpchQ9Rel("part", 20000, {"p_partkey"}), TpchQ9Rel("supplier", 10000, {"s_suppkey"}));
+        auto withLineitem = Join(partSupplier, TpchQ9Rel("lineitem", 6001215, {"l_orderkey", "l_linenumber"}),
+            "part.p_partkey=lineitem.l_partkey,supplier.s_suppkey=lineitem.l_suppkey");
+        auto withPartsupp = Join(withLineitem, TpchQ9Rel("partsupp", 800000, {"ps_partkey", "ps_suppkey"}),
+            "lineitem.l_partkey=partsupp.ps_partkey,lineitem.l_suppkey=partsupp.ps_suppkey");
+        auto withOrders = Join(withPartsupp, TpchQ9Rel("orders", 1500000, {"o_orderkey"}), "lineitem.l_orderkey=orders.o_orderkey");
+        return Join(withOrders, TpchQ9Rel("nation", 25, {"n_nationkey"}), "supplier.s_nationkey=nation.n_nationkey");
+    }
+
+    // Every equality q9 implies between two relations: its 6 WHERE predicates plus the transitive
+    // part.p_partkey = partsupp.ps_partkey and supplier.s_suppkey = partsupp.ps_suppkey.
+    const TVector<std::pair<TString, TString>>& TpchQ9Equalities() {
+        static const TVector<std::pair<TString, TString>> equalities = {
+            {"part.p_partkey", "lineitem.l_partkey"},
+            {"supplier.s_suppkey", "lineitem.l_suppkey"},
+            {"lineitem.l_partkey", "partsupp.ps_partkey"},
+            {"lineitem.l_suppkey", "partsupp.ps_suppkey"},
+            {"lineitem.l_orderkey", "orders.o_orderkey"},
+            {"supplier.s_nationkey", "nation.n_nationkey"},
+            {"partsupp.ps_partkey", "part.p_partkey"},
+            {"supplier.s_suppkey", "partsupp.ps_suppkey"},
+        };
+        return equalities;
+    }
+
+    TString RelOf(const TString& column) {
+        return column.substr(0, column.find('.'));
+    }
+
+    Y_UNIT_TEST(TpchQ9HypergraphEdges) {
+        auto graph = MakeJoinHypergraph<TNodeSet64>(TpchQ9JoinTree());
+        Cout << graph.String() << Endl;
+
+        // Directed edge (left rel, right rel) -> its keys as "left.attr=right.attr", both directions of each equality group
+        using TEdgeKeys = std::map<std::pair<TString, TString>, std::set<TString>>;
+        TEdgeKeys expected;
+        auto expect = [&](const TString& lhs, const TString& rhs, const TVector<std::pair<TString, TString>>& keys) {
+            for (const auto& [l, r] : keys) {
+                expected[{lhs, rhs}].insert(lhs + "." + l + "=" + rhs + "." + r);
+                expected[{rhs, lhs}].insert(rhs + "." + r + "=" + lhs + "." + l);
+            }
+        };
+        expect("part", "lineitem", {{"p_partkey", "l_partkey"}});
+        expect("supplier", "lineitem", {{"s_suppkey", "l_suppkey"}});
+        expect("lineitem", "partsupp", {{"l_partkey", "ps_partkey"}, {"l_suppkey", "ps_suppkey"}});  // one edge, two keys
+        expect("lineitem", "orders", {{"l_orderkey", "o_orderkey"}});
+        expect("supplier", "nation", {{"s_nationkey", "n_nationkey"}});
+        expect("partsupp", "part", {{"ps_partkey", "p_partkey"}});      // transitive via lineitem.l_partkey
+        expect("supplier", "partsupp", {{"s_suppkey", "ps_suppkey"}});  // transitive via lineitem.l_suppkey
+
+        const auto& nodes = graph.GetNodes();
+        auto relOf = [&](const TNodeSet64& set) {
+            UNIT_ASSERT_VALUES_EQUAL(set.count(), 1u);
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (set[i]) {
+                    return nodes[i].RelationOptimizerNode->Labels().front();
+                }
+            }
+            Y_UNREACHABLE();
+        };
+
+        TEdgeKeys actual;
+        for (const auto& edge : graph.GetEdges()) {
+            UNIT_ASSERT_C(edge.JoinKind == EJoinKind::InnerJoin, "the part x supplier cross join must be eliminated");
+            const auto lhs = relOf(edge.Left), rhs = relOf(edge.Right);
+            auto& keys = actual[{lhs, rhs}];
+            UNIT_ASSERT_C(keys.empty(), "duplicate edge " << lhs << " -> " << rhs);
+            for (size_t i = 0; i < edge.LeftJoinKeys.size(); ++i) {
+                const auto& l = edge.LeftJoinKeys[i];
+                const auto& r = edge.RightJoinKeys[i];
+                keys.insert(l.RelName + "." + l.AttributeName + "=" + r.RelName + "." + r.AttributeName);
+            }
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(graph.GetEdges().size(), 14u);
+        UNIT_ASSERT_VALUES_EQUAL(actual.size(), 14u);
+        for (const auto& [rels, keys] : expected) {
+            const auto it = actual.find(rels);
+            UNIT_ASSERT_C(it != actual.end(), "missing edge " << rels.first << " -> " << rels.second);
+            UNIT_ASSERT_VALUES_EQUAL_C(JoinSeq(", ", it->second), JoinSeq(", ", keys), rels.first << " -> " << rels.second);
+        }
+    }
+
+    // The enumerator emits a csg-cmp pair with the first edge found between its sides, which can be
+    // part = lineitem or supplier = lineitem. The cost function must still receive every equality between
+    // the sides: without ps_partkey = l_partkey and ps_suppkey = l_suppkey the partsupp PK join is
+    // costed as many-to-many.
+    void CheckTpchQ9CostKeys(bool shuffleElimination) {
+        TJoinKeysRecorder ctx;
+        Enumerate(ctx, TpchQ9JoinTree(), {}, shuffleElimination);
+        UNIT_ASSERT(!ctx.Calls.empty());
+
+        size_t lineitemPartsuppSplits = 0;
+        size_t partsuppKeySplits = 0;  // lineitem/partsupp splits where partsupp holds the key of its side
+        bool sawEdgeWithoutPartsuppKeys = false;  // the found edge alone would lack the partsupp keys
+        for (const auto& call : ctx.Calls) {
+            TStringBuilder sides;
+            sides << "{" << JoinSeq(",", call.Left) << "} x {" << JoinSeq(",", call.Right) << "}";
+            // The PK test of a side reads the columns of the relation its key belongs to: each of them with an
+            // equality across must reach the cost keys
+            for (const auto& [a, b] : TpchQ9Equalities()) {
+                for (const auto& [column, other] : {std::make_pair(a, b), std::make_pair(b, a)}) {
+                    if (call.Left.contains(RelOf(column)) && call.Right.contains(RelOf(other)) && RelOf(column) == call.LeftKeyRelation) {
+                        UNIT_ASSERT_C(call.LeftColumns.contains(column), sides << ": cost keys lack the key relation column " << column);
+                    }
+                    if (call.Right.contains(RelOf(column)) && call.Left.contains(RelOf(other)) && RelOf(column) == call.RightKeyRelation) {
+                        UNIT_ASSERT_C(call.RightColumns.contains(column), sides << ": cost keys lack the key relation column " << column);
+                    }
+                }
+            }
+            const bool split = (call.Left.contains("lineitem") && call.Right.contains("partsupp"))
+                || (call.Left.contains("partsupp") && call.Right.contains("lineitem"));
+            if (split) {
+                ++lineitemPartsuppSplits;
+                if (call.LeftKeyRelation == "partsupp" || call.RightKeyRelation == "partsupp") {
+                    ++partsuppKeySplits;
+                    const auto& psColumns = call.LeftKeyRelation == "partsupp" ? call.LeftColumns : call.RightColumns;
+                    UNIT_ASSERT_C(psColumns.contains("partsupp.ps_partkey") && psColumns.contains("partsupp.ps_suppkey"),
+                        sides << ": the partsupp PK is not in the cost keys");
+                }
+                if ((call.Left.contains("part") && call.Left.contains("partsupp")) || (call.Right.contains("part") && call.Right.contains("partsupp"))
+                    || (call.Left.contains("supplier") && call.Left.contains("partsupp")) || (call.Right.contains("supplier") && call.Right.contains("partsupp"))) {
+                    sawEdgeWithoutPartsuppKeys = true;
+                }
+            }
+        }
+        Cout << "costed joins: " << ctx.Calls.size() << ", lineitem/partsupp on opposite sides: " << lineitemPartsuppSplits << Endl;
+        UNIT_ASSERT_C(lineitemPartsuppSplits > 0, "no join with lineitem and partsupp on opposite sides was costed");
+        UNIT_ASSERT_C(partsuppKeySplits > 0, "no lineitem/partsupp split with the partsupp key was costed");
+        UNIT_ASSERT_C(sawEdgeWithoutPartsuppKeys, "the case where part or supplier shares a side with partsupp was not exercised");
+    }
+
+    Y_UNIT_TEST(TpchQ9CostKeysCarryEveryPredicate) {
+        CheckTpchQ9CostKeys(/*shuffleElimination=*/false);
+    }
+
+    Y_UNIT_TEST(TpchQ9CostKeysCarryEveryPredicateShuffleElimination) {
+        CheckTpchQ9CostKeys(/*shuffleElimination=*/true);
+    }
+
+    // a, b, c, d keyed and joined on k form a clique after the transitive closure. A split adds to the found edge one
+    // condition for the key column of each side's key relation, if the found edge does not have it, and no transitive
+    // repeat: e.g. {a,b} x {c,d} with keys of a and d, found edge b.k = c.k, gets a.k = c.k and b.k = d.k.
+    Y_UNIT_TEST(CostKeysCoverTheKeyColumnsOnce) {
+        auto rel = [](const TString& name) { return TpchQ9Rel(name, 1000, {"k"}); };
+        auto tree = Join(Join(Join(rel("a"), rel("b"), "a.k=b.k"), rel("c"), "b.k=c.k"), rel("d"), "c.k=d.k");
+        for (const bool shuffleElimination : {false, true}) {
+            TJoinKeysRecorder ctx;
+            Enumerate(ctx, tree, {}, shuffleElimination);
+            UNIT_ASSERT(!ctx.Calls.empty());
+            for (const auto& call : ctx.Calls) {
+                TStringBuilder sides;
+                sides << "{" << JoinSeq(",", call.Left) << "} x {" << JoinSeq(",", call.Right) << "}";
+                UNIT_ASSERT_C(!call.LeftKeyRelation.empty() && !call.RightKeyRelation.empty(), sides << ": every input has a key");
+                UNIT_ASSERT_C(call.LeftColumns.contains(call.LeftKeyRelation + ".k"), sides << ": the left key column has no cost key");
+                UNIT_ASSERT_C(call.RightColumns.contains(call.RightKeyRelation + ".k"), sides << ": the right key column has no cost key");
+                UNIT_ASSERT_C(call.KeyCount <= 3, sides << ": " << call.KeyCount << " keys");
+            }
+        }
+    }
+
+    // The key of a join output is the key of one of its inputs, named by bare columns. a keeps its key id through
+    // a.b_id = b.b_id (b_id is the key of b). At {a,b} x {c} the conditions are a.x = c.x and b.id = c.y: b.id
+    // is not the key of a, so the join is many-many, not a PK join.
+    Y_UNIT_TEST(PKJoinNeedsTheKeyOfItsRelation) {
+        // c is keyed by (x, y, z): b.id = c.y reaches the cost keys as a key column of c, z keeps c from being the PK side
+        auto tree = Join(Join(TpchQ9Rel("a", 1000, {"id"}), TpchQ9Rel("b", 1000, {"b_id"}), "a.b_id=b.b_id"),
+            TpchQ9Rel("c", 1000, {"x", "y", "z"}), "a.x=c.x,b.id=c.y");
+        TJoinKeysRecorder ctx;
+        Enumerate(ctx, tree, {}, /*shuffleElimination=*/false);
+        const std::set<TString> ab = {"a", "b"};
+        const std::set<TString> c = {"c"};
+        size_t checked = 0;
+        for (const auto& call : ctx.Calls) {
+            if ((call.Left == ab && call.Right == c) || (call.Left == c && call.Right == ab)) {
+                UNIT_ASSERT_C(call.Keys.contains({"b.id", "c.y"}), "the split misses b.id = c.y");
+                UNIT_ASSERT_C(call.Type == EStatisticsType::ManyManyJoin, "{a,b} x {c} costed as a PK join");
+                ++checked;
+            }
+        }
+        UNIT_ASSERT_C(checked > 0, "no {a,b} x {c} split was costed");
+    }
+
+    // 13 aliases keyed and chained on three columns become a clique with three conditions per edge. Reports the time
+    // of the search, the extra keys must not dominate it.
+    Y_UNIT_TEST(DenseCompositeKeyCliqueLatency) {
+        #if defined(_asan_enabled_) || defined(_msan_enabled_)
+            const size_t size = 6;
+        #else
+            const size_t size = 13;
+        #endif
+        auto rel = [](size_t i) { return TpchQ9Rel("t" + ToString(i), 1000 * (i + 1), {"a", "b", "c"}); };
+        std::shared_ptr<IBaseOptimizerNode> tree = rel(0);
+        for (size_t i = 1; i < size; ++i) {
+            const TString l = "t" + ToString(i - 1), r = "t" + ToString(i);
+            tree = Join(tree, rel(i), l + ".a=" + r + ".a," + l + ".b=" + r + ".b," + l + ".c=" + r + ".c");
+        }
+        const auto start = std::chrono::steady_clock::now();
+        Enumerate(tree);
+        const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+        Cerr << "DenseCompositeKeyCliqueLatency: " << size << " relations, " << elapsed.count() << " ms" << Endl;
+    }
+
 }

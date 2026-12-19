@@ -35,6 +35,7 @@ struct TEvTabletCounters {
         EvTabletLabeledCountersResponse,
         EvRemoveDatabase,
         EvTabletSetTableInfo,
+        EvTabletLabeledCountersForgetTablet,
         EvEnd
     };
 
@@ -100,6 +101,17 @@ struct TEvTabletCounters {
             , TabletType(tabletType)
             , LabeledCounters(labeledCounters)
             , InFlightCounter(inFlightCounter)
+        {}
+    };
+
+    struct TEvTabletLabeledCountersForgetTablet
+        : public TEventLocal<TEvTabletLabeledCountersForgetTablet, EvTabletLabeledCountersForgetTablet> {
+        const ui64 TabletID;
+        const NKikimrTabletBase::TTabletTypes::EType TabletType;
+
+        TEvTabletLabeledCountersForgetTablet(ui64 tabletID, NKikimrTabletBase::TTabletTypes::EType tabletType)
+            : TabletID(tabletID)
+            , TabletType(tabletType)
         {}
     };
 

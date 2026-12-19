@@ -455,6 +455,7 @@ message TFeatureFlags {
     optional bool ReportPhantomsOnlyVDisksAsReady = 380 [default = false];
     optional bool EnableSourceTopicMutateRestricted = 376 [default = false];
     optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
+    optional bool EnableMLPConsumerInFlightMutateDisabled = 378 [default = false];
     optional bool EnableAsyncReplicationTableOwnership = 389 [default = false, (RequireRestart) = true];
     optional bool EnableCsDefaultValues = 390 [default = false];
     optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
@@ -485,4 +486,8 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+    // Check cluster/account write policy through cluster tracker during federated write-session init.
+    optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
 }

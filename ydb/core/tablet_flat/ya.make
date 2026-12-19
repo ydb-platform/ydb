@@ -1,7 +1,7 @@
 LIBRARY()
 
 SRCS(
-    cache_accounting.cpp
+    cache/cache_accounting.cpp
     defs.cpp
     defs.h
     flat_backup.cpp
@@ -105,6 +105,20 @@ SRCS(
     tablet_flat_executed.h
     tablet_flat_executed.cpp
 )
+
+IF (OS_LINUX OR OS_FREEBSD)
+    SRCS(
+        cache/cache_mapping_memfd.cpp
+    )
+ELSEIF (OS_WINDOWS)
+    SRCS(
+        cache/cache_mapping_win.cpp
+    )
+ELSE()
+    SRCS(
+        cache/cache_mapping_reserved.cpp
+    )
+ENDIF()
 
 GENERATE_ENUM_SERIALIZATION(flat_comp_gen.h)
 GENERATE_ENUM_SERIALIZATION(flat_executor_compaction_logic.h)

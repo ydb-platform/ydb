@@ -2,6 +2,7 @@
 #include "private_events.h"
 #include "replication.h"
 #include "schema_poller.h"
+#include "schema_sync.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
 #include "util.h"
@@ -561,10 +562,17 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         auto& topic = Result->Objects[req->ObjectIdx];
         const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
         const bool newTopic = !known && !Request.LegacyTopics.contains(topic.SrcPath);
-        if (req->ExpectedStream && !AnyOf(description.GetConsumers(), [&](const auto& consumer) {
-            return consumer.GetConsumerName() == req->ExpectedStream;
-        })) {
-            NoteMissingStream(*req, "consumer");
+        if (req->ExpectedStream) {
+            TVector<TString> consumers;
+            for (const auto& consumer : description.GetConsumers()) {
+                consumers.emplace_back(consumer.GetConsumerName());
+            }
+            const auto marked = description.GetAttributes().find("_ydb_replication_consumer");
+            if (!IsTopicConsumerListed(consumers, marked != description.GetAttributes().end() ? TString(marked->second) : TString(),
+                req->ExpectedStream))
+            {
+                NoteMissingStream(*req, "consumer");
+            }
         }
         auto error = CheckTopic(Request.RowConsistency, description);
         const auto& partitions = description.GetPartitions();

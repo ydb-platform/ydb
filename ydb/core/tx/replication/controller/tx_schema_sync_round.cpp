@@ -402,7 +402,8 @@ private:
         }
         // Creation TxIds can repeat across clusters: every replicated object must match in kind and TxId.
         for (const auto& [_, object] : state.Objects) {
-            if (object.State != ESchemaObjectState::Active || !object.TargetId) {
+            // No identity: a legacy target adopted from an earlier incarnation, which the next walk replaces.
+            if (object.State != ESchemaObjectState::Active || !object.TargetId || !object.SrcIdentity) {
                 continue;
             }
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);

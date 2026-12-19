@@ -2736,7 +2736,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
 
         unrelatedTasks.Stop().Unblock();
         test.Env.TestWaitNotification(test.Runtime, unrelatedTxId);
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv", SameDestination ? "backup" : "unrelated"), Restart && SameDestination ? "1,\"replacement\"\n" : "1,\"before\"\n");
+        const char* backupPrefix = SameDestination ? "backup" : "unrelated";
+        const char* expectedData = Restart && SameDestination ? "1,\"replacement\"\n" : "1,\"before\"\n";
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv", backupPrefix), expectedData);
         UNIT_ASSERT(cancellations.empty());
         test.Forget(exportId);
     }

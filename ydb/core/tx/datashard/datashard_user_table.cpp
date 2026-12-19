@@ -139,6 +139,9 @@ bool TUserTable::FinishUnownedColumnBuilding() {
 }
 
 bool TUserTable::FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
+    if (!buildIndexId) {
+        return false;
+    }
     return FinishColumnBuilding(EColumnBuildSelection::OwnersColumn, columnId, buildIndexId, outcome);
 }
 
@@ -151,7 +154,8 @@ bool TUserTable::FinishColumnBuilding(
     bool metadataChanged = false;
     bool columnPublishedForCdc = false;
     for (auto& columnDescription : *schema.MutableColumns()) {
-        if (selection == EColumnBuildSelection::ColumnsWithoutBuildOwner && columnDescription.GetBuildIndexId()) {
+        if (selection == EColumnBuildSelection::ColumnsWithoutBuildOwner
+            && (columnDescription.GetBuildIndexId() || Columns.at(columnDescription.GetId()).IsStoredGenerated)) {
             continue;
         }
         if (selection == EColumnBuildSelection::OwnersColumn

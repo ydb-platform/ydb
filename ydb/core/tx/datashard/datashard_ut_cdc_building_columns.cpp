@@ -4,6 +4,7 @@
 
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -269,6 +270,13 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         unrelated->SetTypeId(NScheme::NTypeIds::Uint32);
         unrelated->SetIsBuildInProgress(true);
         unrelated->SetBuildIndexId(200);
+        auto* generated = description.AddColumns();
+        generated->SetId(16);
+        generated->SetName("unowned_generated");
+        generated->SetTypeId(NScheme::NTypeIds::Uint32);
+        generated->SetIsBuildInProgress(true);
+        generated->MutableDefaultFromExpression()->SetStored(true);
+        generated->MutableDefaultFromExpression()->SetExprText("42u");
         const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
         table->GetSchema(description); // Construction normalizes partition configuration defaults.
         const auto outcome = Cancel ? TUserTable::EColumnBuildOutcome::Cancel : TUserTable::EColumnBuildOutcome::Apply;
@@ -296,6 +304,10 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
             UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(10).BuildIndexId, 0u);
             UNIT_ASSERT(current->Columns.at(14).IsBuildInProgress);
             UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(14).BuildIndexId, 200u);
+            UNIT_ASSERT(!current->FinishOwnedColumnBuilding(16, 0, TUserTable::EColumnBuildOutcome::Apply));
+            UNIT_ASSERT(current->Columns.at(16).IsStoredGenerated);
+            UNIT_ASSERT(current->Columns.at(16).IsBuildInProgress);
+            UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(16).BuildIndexId, 0u);
             UNIT_ASSERT(!current->FinishOwnedColumnBuilding(10, 100, outcome));
             auto expected = ExpectedSchemaChange();
             auto& columns = expected["tableChanges"][0]["table"]["columns"];

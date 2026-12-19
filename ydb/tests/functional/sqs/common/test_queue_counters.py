@@ -139,6 +139,27 @@ class TestSqsGettingCounters(KikimrSqsTestBase):
 
         self._wait_for_sqs_counters(assert_action_counters)
 
+    def test_receive_message_working_duration_excludes_long_poll(self):
+        queue_url = self._create_queue_and_assert(self.queue_name, False, True)
+
+        # Empty queue: the request waits the whole WaitTimeSeconds
+        self._sqs_api.receive_message(queue_url, wait_timeout=2, max_number_of_messages=1)
+
+        def count_longer_than_1s(counter):
+            hist = counter['hist']
+            return hist.get('inf', 0) + sum(n for bound, n in zip(hist['bounds'], hist['buckets']) if bound > 1000)
+
+        def assert_working_duration_excludes_wait(sqs_counters):
+            duration = self._get_counter(sqs_counters, {'queue': self.queue_name, 'sensor': 'ReceiveMessage_Duration'})
+            assert duration is not None
+            assert count_longer_than_1s(duration) == 1
+
+            working_duration = self._get_counter(sqs_counters, {'queue': self.queue_name, 'sensor': 'ReceiveMessage_WorkingDuration'})
+            if working_duration is not None:
+                assert count_longer_than_1s(working_duration) == 0
+
+        self._wait_for_sqs_counters(assert_working_duration_excludes_wait)
+
     def test_receive_message_immediate_duration_counter(self):
         if self._is_topic_migration_stage():
             pytest.skip('ReceiveMessageImmediate_Duration is not exported on topic path yet')

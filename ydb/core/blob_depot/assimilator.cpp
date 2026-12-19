@@ -99,6 +99,7 @@ namespace NKikimr::NBlobDepot {
                 Barrier.Step(), nullptr, nullptr, TInstant::Max(), false, TWriteSource::BlobDepotGC, /*hard=*/ true
             );
             ev->Decommission = true;
+            ev->DecommissionTabletId = Self->TabletID();
             TActivationContext::Send(ParentId, std::move(ev), 0, PerGenerationCounter);
         }
     };

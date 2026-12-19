@@ -562,6 +562,14 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvCollectGarbage::TPtr &ev) {
+        // Cleanup may arrive through a restart after the group has been restored. Piles receive a generation
+        // fence from the bridge proxy, which owns the decommit state and the depot binding.
+        if (const auto& msg = *ev->Get(); msg.Decommission && (!msg.ForceGroupGeneration || !msg.DecommissionTabletId ||
+                (!Info->GetBridgeProxyGroupId() && (Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                    msg.DecommissionTabletId != Info->BlobDepotId)))) {
+            ErrorDescription = "obsolete decommission cleanup";
+            return HandleError(ev);
+        }
         EnsureMonitoring(ev->Get()->IsMonitored);
 
         if (!ev->Get()->IsMultiCollectAllowed || ev->Get()->PerGenerationCounterStepSize() == 1) {

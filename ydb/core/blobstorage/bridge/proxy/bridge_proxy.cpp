@@ -1718,6 +1718,15 @@ namespace NKikimr {
                     return;
                 }
             }
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvCollectGarbage>) {
+                // Piles do not know which depot owns the cleanup. Check before assigning their generations.
+                if (const auto& msg = *ev->Get(); msg.Decommission &&
+                        (Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                            msg.DecommissionTabletId != Info->BlobDepotId)) {
+                    ReplyWithError(*ev, "obsolete decommission cleanup");
+                    return;
+                }
+            }
             MarkReceived(*ev->Get());
             if (routingBudget == TDuration::Zero()) {
                 ReplyWithError(*ev, "bridge request timed out", /*routingTimeout=*/ true);

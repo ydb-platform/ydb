@@ -239,7 +239,8 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     bool ResendToGroupService(TPtr& ev) {
         // Public requests can have reached us before node warden installed the agent. Its private requests
         // are addressed directly to the proxy, including unpinned reads during forward decommission.
-        const bool publicRequest = IsBlobDepotProxy && ev->Recipient.IsService();
+        // PUT restarts arrive as a bunch with no recipient on the individual requests.
+        const bool publicRequest = IsBlobDepotProxy && (!ev->Recipient || ev->Recipient.IsService());
         if ((!InlinePileBridgeProxyId && !publicRequest) || ev->Get()->ForceGroupGeneration) {
             return false;
         }
@@ -515,6 +516,13 @@ public:
     void HandleWork(TPtr& ev) {
         if (ResendToGroupService(ev)) {
             return;
+        }
+        if constexpr (requires { ev->Get()->WriteSource; }) {
+            if (const auto& msg = *ev->Get(); msg.WriteSource == TWriteSource::BlobDepotRestore &&
+                    (!msg.ForceGroupGeneration || Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING)) {
+                ErrorDescription = "restore requires a pinned recommissioning group";
+                return HandleError(ev);
+            }
         }
         HandleNormal(ev);
     }

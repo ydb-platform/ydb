@@ -57,6 +57,7 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::HandleStorageProxy(TAutoPtr<IEventHandle> ev) {
         bool doForward = false;
+        bool restore = false;
         const ui32 type = ev->GetTypeRewrite();
         TMonotonic received = TActivationContext::Monotonic();
 
@@ -73,9 +74,31 @@ namespace NKikimr::NBlobDepot {
                 Y_ABORT_UNLESS(!doForward || !ev->Get<TEvBlobStorage::TEvRange>()->MustRestoreFirst);
                 break;
 
-            case TEvBlobStorage::EvCollectGarbage:
-                doForward = ev->Get<TEvBlobStorage::TEvCollectGarbage>()->Decommission;
+            case TEvBlobStorage::EvPut:
+                restore = ev->Get<TEvBlobStorage::TEvPut>()->WriteSource == TWriteSource::BlobDepotRestore;
                 break;
+
+            case TEvBlobStorage::EvBlock:
+                restore = ev->Get<TEvBlobStorage::TEvBlock>()->WriteSource == TWriteSource::BlobDepotRestore;
+                break;
+
+            case TEvBlobStorage::EvCollectGarbage: {
+                auto& msg = *ev->Get<TEvBlobStorage::TEvCollectGarbage>();
+                restore = msg.WriteSource == TWriteSource::BlobDepotRestore;
+                if (msg.Decommission) {
+                    if (!GroupInfo || GroupInfo->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                            msg.DecommissionTabletId != TabletId) {
+                        return CreateQuery<0>(std::unique_ptr<IEventHandle>(ev.Release()), received)
+                            ->EndWithError(NKikimrProto::ERROR, "obsolete decommission cleanup");
+                    }
+                    // Bridge proxies assign their own generation fence to each pile.
+                    if (!GroupInfo->IsBridged() && !msg.ForceGroupGeneration) {
+                        msg.ForceGroupGeneration = GroupInfo->GroupGeneration;
+                    }
+                    doForward = true;
+                }
+                break;
+            }
         }
 
         // A decommission overlay forwards fenced requests to its physical group.
@@ -83,6 +106,9 @@ namespace NKikimr::NBlobDepot {
         if (const auto *common = dynamic_cast<const TEvBlobStorage::TEvRequestCommon*>(ev->GetBase());
                 ProxyId && common && common->ForceGroupGeneration) {
             doForward = true;
+        } else if (restore) {
+            return CreateQuery<0>(std::unique_ptr<IEventHandle>(ev.Release()), received)
+                ->EndWithError(NKikimrProto::ERROR, "restore requires a physical group generation");
         }
 
         if (type == TEvBlobStorage::EvAssimilate && ProxyId) {

@@ -884,7 +884,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
-                TString streamPath = {}, bool enableOmitBackupAttribute = false)
+                TString streamPath = {}, bool enableOmitBackupAttribute = false, bool retryOnSchemeError = false)
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -924,6 +924,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 .ConsumerAvailabilityPeriod = availability,
                 .ConsumerImportant = important,
                 .EnableOmitBackupAttribute = enableOmitBackupAttribute,
+                .RetryOnSchemeError = retryOnSchemeError,
             }));
             Runtime.EnableScheduleForActor(Creator);
         }
@@ -974,6 +975,19 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }
     };
+
+    Y_UNIT_TEST(BackingTableSchemeErrorEventuallyFails) {
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, false, true);
+        for (ui32 attempt = 0; attempt < 7; ++attempt) {
+            setup.Allow();
+            const auto request = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(setup.Proxy);
+            setup.Reply<TEvYdbProxy::TEvAlterTableResponse>(request->Cookie, NYdb::EStatus::SCHEME_ERROR);
+        }
+        const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(
+            setup.Parent, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+    }
 
     Y_UNIT_TEST(ExplicitStreamPathUsedForIndexTable) {
         const TString streamPath = "/Root/ResolvedStream";

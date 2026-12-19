@@ -35,11 +35,12 @@ struct TReplicationSettings {
     bool PrefixAndCovering = false;
     bool Attach = false;
     bool LegacyTargets = false;
+    bool ForceBeforeBackingStream = false;
 };
 
 void RunReplication(const TReplicationSettings& settings) {
     const auto& [kind, global, addBeforeChangefeed, jsonDocument, finish, customKey,
-        prefixAndCovering, attach, legacyTargets] = settings;
+        prefixAndCovering, attach, legacyTargets, forceBeforeBackingStream] = settings;
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
@@ -184,6 +185,15 @@ void RunReplication(const TReplicationSettings& settings) {
         }
     }
     TAutoPtr<IEventHandle> heldDescribe;
+    size_t blockedBackingRequests = 0;
+    auto streamObserver = runtime.AddObserver<TEvYdbProxy::TEvAlterTableRequest>(
+        [&](TEvYdbProxy::TEvAlterTableRequest::TPtr& ev) {
+            const auto& [path, settings] = ev->Get()->GetArgs();
+            if (forceBeforeBackingStream && path == "/Root/source/idx/indexImplTable" && !settings.AddChangefeeds_.empty()) {
+                ++blockedBackingRequests;
+                ev.Reset();
+            }
+        });
     auto discoveryObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableResponse>(
         [&](TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
             if (!addBeforeChangefeed || heldDescribe
@@ -212,6 +222,34 @@ void RunReplication(const TReplicationSettings& settings) {
         execute(TStringBuilder() << "ALTER TABLE `/Root/source` ADD " << index << ";");
         discoveryObserver.Remove();
         runtime.Send(heldDescribe.Release());
+    }
+    if (forceBeforeBackingStream) {
+        const auto controllerId = env.GetDescription("/Root/replication").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+        const auto pathId = env.GetPathId("/Root/replication");
+        runtime.WaitFor("backing table stream creation", [&] { return blockedBackingRequests != 0; }, TDuration::Seconds(60));
+        const auto beforeReboot = blockedBackingRequests;
+        RebootTablet(runtime, controllerId, env.GetSender());
+        runtime.WaitFor("restarted backing table stream creation",
+            [&] { return blockedBackingRequests > beforeReboot; }, TDuration::Seconds(60));
+
+        execute("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE='DONE', FAILOVER_MODE='FORCE');");
+        runtime.WaitFor("forced completion", [&] {
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            pathId.ToProto(request->Record.MutablePathId());
+            const auto result = env.Send<TEvController::TEvDescribeReplicationResult>(controllerId, std::move(request));
+            const auto& state = result->Get()->Record.GetState();
+            UNIT_ASSERT_C(!state.HasError(), result->Get()->Record.DebugString());
+            return state.HasDone();
+        }, TDuration::Seconds(60));
+        const auto backing = env.GetDescription("/Root/replica/idx/indexImplTable").GetPathDescription();
+        UNIT_ASSERT(backing.HasTable());
+        UNIT_ASSERT_VALUES_EQUAL(backing.GetTable().GetReplicationConfig().GetMode(),
+            NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        execute("UPSERT INTO `/Root/replica` (key,value) VALUES (9,'zebra'u);");
+        waitQuery("SELECT key FROM `/Root/replica` VIEW idx WHERE FulltextMatch(value,'zebra') ORDER BY key;", keyResult(9));
+        execute("DROP ASYNC REPLICATION `/Root/replication`;");
+        return;
     }
     if (attach) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(90);
@@ -435,6 +473,10 @@ Y_UNIT_TEST_SUITE(FulltextReplication) {
     Y_UNIT_TEST(IndexAddedAfterDiscoveryBeforeStream) {
         RunReplication({.Kind = "fulltext_relevance", .Global = true, .AddBeforeChangefeed = true});
         RunReplication({.Kind = "json", .AddBeforeChangefeed = true});
+    }
+
+    Y_UNIT_TEST(ForceDoneBeforeReconciledBackingStream) {
+        RunReplication({.Kind = "fulltext_plain", .AddBeforeChangefeed = true, .ForceBeforeBackingStream = true});
     }
 
     Y_UNIT_TEST(CustomPrimaryKey) {

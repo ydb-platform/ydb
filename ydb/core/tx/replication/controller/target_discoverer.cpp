@@ -22,6 +22,8 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
+#include <util/generic/ylimits.h>
 #include <util/string/join.h>
 
 #include <utility>
@@ -88,6 +90,8 @@ TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& d
 }
 
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
+    static constexpr ui64 ReportStatusWakeup = Max<ui64>();
+
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
         Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(Paths.at(idx).first, {}), 0, idx);
@@ -188,21 +192,46 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    void ReportStatus(ui32 idx, const TString& issue) {
+    void ReportStatus(ui32 idx, TString issue) {
         if (issue.empty()) {
-            PendingSourceIssues.erase(idx);
+            if (!PendingSourceIssues.erase(idx)) {
+                return;
+            }
         } else {
-            PendingSourceIssues[idx] = issue;
+            TruncatedIssue(issue);
+            auto& current = PendingSourceIssues[idx];
+            if (current == issue) {
+                return;
+            }
+            current = std::move(issue);
         }
-        TVector<TString> issues;
-        for (const auto& [_, pending] : PendingSourceIssues) {
-            issues.push_back(pending);
+
+        if (!std::exchange(StatusReportScheduled, true)) {
+            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(ReportStatusWakeup));
         }
-        Sort(issues);
-        const auto combined = JoinSeq("; ", issues);
-        if (combined != LastStatus) {
-            LastStatus = combined;
-            Send(Parent, new TEvPrivate::TEvSourceStatus(ReplicationId, std::nullopt, combined));
+    }
+
+    void SendStatus() {
+        StatusReportScheduled = false;
+        const auto count = PendingSourceIssues.size();
+        TStringBuilder summary;
+        if (count > 1) {
+            summary << count << " source tables waiting for discovery. ";
+        }
+        size_t samples = 0;
+        for (const auto& [_, issue] : PendingSourceIssues) {
+            if (samples++ == 3) {
+                break;
+            }
+            if (samples > 1) {
+                summary << "; ";
+            }
+            summary << issue;
+        }
+        TString status = summary;
+        if (TruncatedIssue(status) != LastStatus) {
+            LastStatus = std::move(status);
+            Send(Parent, new TEvPrivate::TEvSourceStatus(ReplicationId, std::nullopt, LastStatus));
         }
     }
 
@@ -489,6 +518,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == ReportStatusWakeup) {
+            return SendStatus();
+        }
         if (const ui64 tag = ev->Get()->Tag) {
             const ui32 idx = tag - 1;
             if (Pending.contains(idx)) {
@@ -592,7 +624,8 @@ private:
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry> Failed;
 
     TBackoff Backoff;
-    THashMap<ui32, TString> PendingSourceIssues;
+    TMap<ui32, TString> PendingSourceIssues;
+    bool StatusReportScheduled = false;
     TString LastStatus;
 
 }; // TTargetDiscoverer

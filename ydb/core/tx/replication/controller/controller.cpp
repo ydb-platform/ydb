@@ -441,7 +441,9 @@ void TController::Handle(TEvPrivate::TEvSourceStatus::TPtr& ev, const TActorCont
         return;
     }
     const auto state = target->GetDstState();
-    if (state == TReplication::EDstState::Creating || state == TReplication::EDstState::Alter) {
+    if ((state == TReplication::EDstState::Creating || state == TReplication::EDstState::Alter)
+        && target->GetStreamState() != TReplication::EStreamState::Error)
+    {
         // A restarted creator reports its current wait again; completion clears it.
         target->SetIssue(ev->Get()->Issue);
     }

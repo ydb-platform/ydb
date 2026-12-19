@@ -432,6 +432,27 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         cache.Publish(MakeResult("c", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.EraseByUid("c"));
         UNIT_ASSERT(!cache.LookupByQuery(MakeQueryId("SELECT 2"), false));
+
+        // Invalidation erases only the publication its token names: a plan's token never erases a graph,
+        // a graph's token never erases a plan.
+        const auto graphToken = cache.LookupByUid("a", false).GetPreCboEntry()->Info;
+        UNIT_ASSERT(!cache.EraseIfCurrent("a", recompiled));
+        cache.Publish(recompiled, {.OnMiss = ECacheMissPolicy::Skip});
+        UNIT_ASSERT(!cache.EraseIfCurrent("a", graphToken));
+        UNIT_ASSERT(cache.EraseIfCurrent("a", recompiled));
+        UNIT_ASSERT(!cache.LookupByUid("a", false));
+
+        // An uncacheable result keeps only its query: a source record without a graph, which takes no
+        // graph budget and leads both lookups to a compilation from text.
+        const auto bytes = cache.Bytes();
+        cache.Publish(MakeResult("d", "SELECT 3", 50), {.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert,
+            .QueryOnly = true});
+        const auto queryOnly = cache.LookupByUid("d", false);
+        UNIT_ASSERT(queryOnly.GetPreCboEntry() && !queryOnly.GetPreCboEntry()->PreCboGraph);
+        UNIT_ASSERT(!queryOnly.GetPlan());
+        UNIT_ASSERT(cache.LookupByQuery(MakeQueryId("SELECT 3"), false).MatchesSource(queryOnly.GetPreCboEntry()->Info));
+        UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), bytes);
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "d").GetAccessCount(), 1);
     }
 
     // Lookup serves sessions (plans only) and the compile service, and counts the accesses.
@@ -521,7 +542,8 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         const auto replaced = LastTouched(*cache, "s");
         clock.Clock->Advance(TDuration::Seconds(6));
         cache->CountSourceAccesses("s", first.Info, {.Count = 1, .RefreshTtl = true});
-        TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .ExpectedSource = first.Info};
+        // Bound to a source that is gone, a publication writes nothing, not even where a miss would insert.
+        TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedSource = first.Info};
         UNIT_ASSERT(!cache->Publish(plan, staleWrite).Record);
         const auto current = *cache->LookupByUid("s", false).GetPreCboEntry();
         cache->CountSourceAccesses("s", current.Info, {.Count = 1, .RefreshTtl = false});

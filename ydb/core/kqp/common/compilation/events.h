@@ -146,8 +146,6 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     }
 
     TKqpCompileResult::TConstPtr CompileResult;
-    // Serialized pre-CBO operator IR sent from the compile actor to the compile service.
-    std::optional<TString> PreCboSnapshot;
     TKqpStatsCompile Stats;
     // A joined PREPARE can receive metadata loaded before its request arrived.
     bool CheckTableVersions = false;

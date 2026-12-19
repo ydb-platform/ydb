@@ -544,9 +544,11 @@ private:
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
-        responseEv->PreCboSnapshot = std::move(preCboSnapshot);
-
         responseEv->CacheOutput = std::move(cacheOutput);
+        if (preCboSnapshot) {
+            // A graph this compilation built wins over the one the optimizer resumed from.
+            responseEv->CacheOutput.PreCboGraph = std::make_shared<TPreCboGraph>(std::move(*preCboSnapshot));
+        }
         responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;

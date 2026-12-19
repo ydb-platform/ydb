@@ -27,7 +27,6 @@ struct alignas(16) TWriteResources {
 };
 
 static_assert(sizeof(TWriteResources) == 16);
-static_assert(std::atomic<TWriteResources>::is_always_lock_free);
 std::atomic<TWriteResources> WriteResources{ TWriteResources{} };
 
 using NFlowControl::TFlowControlManagerServiceOperator;

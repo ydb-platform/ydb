@@ -10,6 +10,9 @@
 #include <ydb/core/kqp/compute_actor/kqp_pure_compute_actor.h>
 #include <ydb/core/fq/libs/checkpointing/events/events.h>
 
+#include <atomic>
+#include <limits>
+
 using namespace NActors;
 
 namespace NKikimr::NKqp {
@@ -26,18 +29,6 @@ using namespace NYql;
 namespace {
 
 const ui64 MaxTaskSize = 48_MB;
-
-template <class TCollection>
-std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext, const TCollection& tasks) {
-    for (const auto& task : tasks) {
-        if (ui32 size = task.ByteSize(); size > MaxTaskSize) {
-            LOG_E("Abort execution. Task #" << task.GetId() << " size is too big: " << size << " > " << MaxTaskSize);
-            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
-                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << MaxTaskSize << ")");
-        }
-    }
-    return nullptr;
-}
 
 std::unique_ptr<IEventHandle> MakeActorStartFailureError(const TActorId& executerId, const TString& reason) {
     auto ev = std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::OVERLOADED, reason);
@@ -76,6 +67,60 @@ bool LimitCPU(TIntrusivePtr<TUserRequestContext> ctx) {
     return ctx->PoolId && ctx->PoolConfig.has_value() && ctx->PoolConfig->TotalCpuLimitPercentPerNode > 0;
 }
 
+} // anonymous namespace
+
+// Same default the interconnect session uses. A test may lower it.
+std::atomic<ui64> MaxSerializedStartRequestSize{NActors::EventMaxByteSize};
+
+void SetMaxSerializedStartRequestSizeForTest(ui64 size) {
+    MaxSerializedStartRequestSize.store(size, std::memory_order_relaxed);
+}
+
+ui64 GetMaxSerializedStartRequestSize() {
+    return MaxSerializedStartRequestSize.load(std::memory_order_relaxed);
+}
+
+ui64 MeasureStartRequest(TEvKqpNode::TEvStartKqpTasksRequest& request) {
+    if (request.HasRememberedSerializedSize()) {
+        return request.CalculateSerializedSize();
+    }
+    // ByteSize() narrows ByteSizeLong() to int and DCHECK-fails above INT_MAX.
+    // A sum of tasks that each fit into 48 MiB can still exceed 2 GiB, so the
+    // narrowed value is not a safe interconnect check.
+    const ui64 size = request.Record.ByteSizeLong();
+    if (size > 0 && size <= static_cast<ui64>(std::numeric_limits<ui32>::max())) {
+        request.RememberSerializedSize(static_cast<ui32>(size));
+    }
+    return size;
+}
+
+TStartRequestSizeCheck CheckStartRequestSize(TEvKqpNode::TEvStartKqpTasksRequest& request,
+    bool enforceInterconnectLimit, ui64 maxTaskSize, ui64 maxSerializedSize)
+{
+    TStartRequestSizeCheck result;
+    // One ByteSizeLong of the finished request. It fills each task's protobuf
+    // cached size, so the per-task limit below does not walk the task bodies again.
+    // A size that fits in ui32 is remembered for the interconnect send.
+    result.SerializedSize = MeasureStartRequest(request);
+
+    for (const auto& task : request.Record.GetTasks()) {
+        const ui32 size = static_cast<ui32>(task.GetCachedSize());
+        if (size > result.LargestTaskSize) {
+            result.LargestTaskSize = size;
+            result.LargestTaskId = task.GetId();
+        }
+        if (size > maxTaskSize) {
+            result.TaskLimitExceeded = true;
+            result.OffendingTaskSize = size;
+            result.OffendingTaskId = task.GetId();
+            return result;
+        }
+    }
+
+    if (enforceInterconnectLimit && result.SerializedSize > maxSerializedSize) {
+        result.InterconnectLimitExceeded = true;
+    }
+    return result;
 }
 
 bool TKqpPlanner::UseMockEmptyPlanner = false;
@@ -145,13 +190,99 @@ void TKqpPlanner::LogMemoryStatistics(const TLogFunc& logFunc) {
     logFunc(TStringBuilder() << "Total tasks: " << ResourceEstimations.size() << ", total memory: " << totalMemory);
 }
 
-bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown) {
+TMaybe<ui32> SelectKqpStartRequestNode(ui32 retryNumber, ui32 maxRetryNumber, ui32 requestedNodeId,
+    const TVector<ui32>& snapshotNodeIds, const THashSet<ui32>& trackedNodes)
+{
+    if (retryNumber == maxRetryNumber + 1) {
+        return Nothing();
+    }
+    // MaxRetryNumber == 0 makes the first call take the exhausted-retry branch
+    // and deliver the request to some other node from the snapshot.
+    if (retryNumber == maxRetryNumber) {
+        for (ui32 nodeId : snapshotNodeIds) {
+            if (!trackedNodes.contains(nodeId)) {
+                return nodeId;
+            }
+        }
+        return Nothing();
+    }
+    return requestedNodeId;
+}
+
+TMaybe<ui32> TKqpPlanner::NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId,
+    const THashSet<ui32>& trackedNodes) const
+{
+    TVector<ui32> snapshotNodeIds;
+    snapshotNodeIds.reserve(ResourcesSnapshot.size());
+    for (const auto& node : ResourcesSnapshot) {
+        snapshotNodeIds.push_back(node.GetNodeId());
+    }
+    return SelectKqpStartRequestNode(requestData.RetryNumber, ExecuterRetriesConfig.GetMaxRetryNumber(),
+        requestedNodeId, snapshotNodeIds, trackedNodes);
+}
+
+void TKqpPlanner::NoteStartRequestUndelivered(ui64 requestId) {
+    if (requestId < Requests.size()) {
+        Requests[requestId].Submitted = false;
+    }
+}
+
+bool TKqpPlanner::RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request) {
+    if (nodeId == ExecuterId.NodeId()) {
+        return false;
+    }
+    const ui64 limit = GetMaxSerializedStartRequestSize();
+    const auto check = CheckStartRequestSize(request, true, std::numeric_limits<ui64>::max(), limit);
+    if (check.SerializedSize <= limit) {
+        return false;
+    }
+    StartRequestLimitError = TStringBuilder() << "Start request for node " << nodeId
+        << " exceeds the interconnect size limit (" << check.SerializedSize << " > " << limit << ")";
+    LOG_E("Abort execution. " << StartRequestLimitError
+        << ", tasks: " << request.Record.TasksSize()
+        << ", largest task " << check.LargestTaskId
+        << " size " << check.LargestTaskSize);
+    return true;
+}
+
+void TKqpPlanner::ReleaseTasksNeverSent() {
+    THashSet<ui64> sentTaskIds;
+    for (const auto& request : Requests) {
+        if (!request.Submitted) {
+            continue;
+        }
+        for (ui64 taskId : request.TaskIds) {
+            sentTaskIds.insert(taskId);
+        }
+    }
+    if (sentTaskIds.empty()) {
+        PendingComputeTasks.clear();
+        return;
+    }
+
+    THashSet<ui64> stillPending;
+    for (ui64 taskId : PendingComputeTasks) {
+        if (sentTaskIds.contains(taskId)) {
+            stillPending.insert(taskId);
+        }
+    }
+    PendingComputeTasks.swap(stillPending);
+}
+
+std::unique_ptr<IEventHandle> TKqpPlanner::MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit) {
+    auto abort = std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
+        TStringBuilder() << "Start request for node " << nodeId
+            << " exceeds the interconnect size limit (" << serializedSize << " > " << limit << ")");
+    return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, abort.release());
+}
+
+TKqpPlanner::EStartKqpTasksSendStatus TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown) {
     YQL_ENSURE(requestId < Requests.size());
 
     auto& requestData = Requests[requestId];
 
     if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() + 1) {
-        return false;
+        return EStartKqpTasksSendStatus::NotSent;
     }
 
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> ev;
@@ -166,42 +297,48 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         YQL_ENSURE(requestData.NodeId != target.NodeId());
         LOG_D("Try to retry after NODE_SHUTTING_DOWN, run tasks locally, requestId: " << requestId);
         requestData.NodeId = target.NodeId();
+        requestData.Submitted = true;
         TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
             CalcSendMessageFlagsForNode(target.NodeId()), requestId, nullptr, ExecuterSpan.GetTraceId()));
-        return true;
+        return EStartKqpTasksSendStatus::Sent;
     }
 
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber()) {
+    const bool retriesExhausted = requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber();
+    if (retriesExhausted) {
         LOG_E("Retry failed by retries limit, requestId: " << requestId);
-        TMaybe<ui32> targetNode;
-        for (size_t i = 0; i < ResourcesSnapshot.size(); ++i) {
-            if (!TrackingNodes.contains(ResourcesSnapshot[i].GetNodeId())) {
-                targetNode = ResourcesSnapshot[i].GetNodeId();
-                break;
-            }
-        }
-        if (targetNode) {
-            LOG_D("Try to retry to another node, nodeId: " << *targetNode << ", requestId: " << requestId);
-            auto anotherTarget = MakeKqpNodeServiceID(*targetNode);
-            requestData.NodeId = *targetNode;
-            TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(anotherTarget, ExecuterId, ev.release(),
-                CalcSendMessageFlagsForNode(*targetNode), requestId,  nullptr, ExecuterSpan.GetTraceId()));
-            requestData.RetryNumber++;
-            return true;
-        }
-        LOG_E("Retry failed because all nodes are busy, requestId: " << requestId);
-        return false;
     }
 
-    if (requestData.RetryNumber >= 1) {
+    const auto nodeId = NextSendNodeId(requestData, target.NodeId(), TrackingNodes);
+    if (!nodeId) {
+        if (retriesExhausted) {
+            LOG_E("Retry failed because all nodes are busy, requestId: " << requestId);
+        }
+        return EStartKqpTasksSendStatus::NotSent;
+    }
+
+    TActorId sendTarget = target;
+    ui32 flags = requestData.Flag;
+    if (retriesExhausted) {
+        LOG_D("Try to retry to another node, nodeId: " << *nodeId << ", requestId: " << requestId);
+        requestData.NodeId = *nodeId;
+        sendTarget = MakeKqpNodeServiceID(*nodeId);
+    } else if (requestData.RetryNumber >= 1) {
         LOG_D("Try to retry by ActorUnknown reason, nodeId: " << target.NodeId() << ", requestId: " << requestId);
     }
 
-    requestData.RetryNumber++;
+    if (RejectRemoteOversize(*nodeId, *ev)) {
+        return EStartKqpTasksSendStatus::TooLarge;
+    }
 
-    TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
-        requestData.Flag, requestId,  nullptr, ExecuterSpan.GetTraceId()));
-    return true;
+    if (retriesExhausted) {
+        flags = CalcSendMessageFlagsForNode(*nodeId);
+    }
+    requestData.RetryNumber++;
+    requestData.Submitted = true;
+
+    TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(sendTarget, ExecuterId, ev.release(),
+        flags, requestId, nullptr, ExecuterSpan.GetTraceId()));
+    return EStartKqpTasksSendStatus::Sent;
 }
 
 std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeRequest(const TRequestData& requestData) {
@@ -290,16 +427,51 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
     return result;
 }
 
-void TKqpPlanner::Submit() {
+std::unique_ptr<IEventHandle> TKqpPlanner::Submit() {
+    // Reserve each chosen node before the next request is checked. The send
+    // loop marks the same nodes through CalcSendMessageFlagsForNode, so both
+    // passes see the same fallback when MaxRetryNumber is 0.
+    THashSet<ui32> reservedNodes = TrackingNodes;
+    for (size_t reqId = 0; reqId < Requests.size(); ++reqId) {
+        auto& requestData = Requests[reqId];
+        const auto nodeId = NextSendNodeId(requestData, static_cast<ui32>(requestData.NodeId), reservedNodes);
+        if (!nodeId) {
+            continue;
+        }
+        reservedNodes.insert(*nodeId);
+        if (*nodeId == ExecuterId.NodeId() || !requestData.SerializedRequest) {
+            continue;
+        }
+        const ui64 limit = GetMaxSerializedStartRequestSize();
+        const auto check = CheckStartRequestSize(*requestData.SerializedRequest, true,
+            std::numeric_limits<ui64>::max(), limit);
+        if (check.SerializedSize > limit) {
+            LOG_E("Abort execution. Start request for node " << *nodeId
+                << " serialized size " << check.SerializedSize
+                << " exceeds interconnect limit " << limit
+                << ", tasks: " << requestData.SerializedRequest->Record.TasksSize()
+                << ", largest task " << check.LargestTaskId
+                << " size " << check.LargestTaskSize);
+            StartRequestLimitError = TStringBuilder() << "Start request for node " << *nodeId
+                << " exceeds the interconnect size limit (" << check.SerializedSize << " > " << limit << ")";
+            return MakeInterconnectLimitAbort(*nodeId, check.SerializedSize, limit);
+        }
+    }
+
     for (size_t reqId = 0; reqId < Requests.size(); ++reqId) {
         ui64 nodeId = Requests[reqId].NodeId;
         auto target = MakeKqpNodeServiceID(nodeId);
-        SendStartKqpTasksRequest(reqId, target);
+        if (SendStartKqpTasksRequest(reqId, target) == EStartKqpTasksSendStatus::TooLarge) {
+            auto abort = std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
+                StartRequestLimitError);
+            return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, abort.release());
+        }
     }
 
     if (ExecuterSpan) {
         ExecuterSpan.Attribute("requestsCnt", static_cast<long>(Requests.size()));
     }
+    return nullptr;
 }
 
 ui32 TKqpPlanner::GetCurrentRetryDelay(ui32 requestId) {
@@ -649,9 +821,18 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             SortUnique(tasks);
             auto& request = Requests.emplace_back(std::move(tasks), CalcSendMessageFlagsForNode(nodeId), nodeId);
             request.SerializedRequest = SerializeRequest(request);
-            auto ev = CheckTaskSize(TxId, UserRequestContext, request.SerializedRequest->Record.GetTasks());
-            if (ev != nullptr) {
-                return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.release());
+            // Measure once here. Submit applies the interconnect limit to the node
+            // that will actually receive the request, which can differ from nodeId
+            // when retries are already exhausted.
+            const auto check = CheckStartRequestSize(*request.SerializedRequest, false, MaxTaskSize,
+                GetMaxSerializedStartRequestSize());
+            if (check.TaskLimitExceeded) {
+                LOG_E("Abort execution. Task #" << check.OffendingTaskId << " size is too big: "
+                    << check.OffendingTaskSize << " > " << MaxTaskSize);
+                auto abort = std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
+                    TStringBuilder() << "Datashard program size limit exceeded ("
+                        << check.OffendingTaskSize << " > " << MaxTaskSize << ")");
+                return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, abort.release());
             }
         }
     }

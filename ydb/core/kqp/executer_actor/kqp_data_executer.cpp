@@ -2345,7 +2345,19 @@ private:
         OnEmptyResult();
 
         StartCheckpointCoordinator();
-        ExecuteTasks();
+        if (!ExecuteTasks()) {
+            // The abort is already queued. CheckExecutionComplete would treat a
+            // plan with no pending tasks as SUCCESS and leave that abort unhandled.
+            // Actors that already started still need a state that accepts their events.
+            if (Planner && !Planner->GetPendingComputeActors().empty()) {
+                if (ImmediateTx) {
+                    Become(&TKqpDataExecuter::ExecuteState);
+                } else {
+                    Become(&TKqpDataExecuter::PrepareState);
+                }
+            }
+            return;
+        }
 
         if (CheckExecutionComplete()) {
             return;
@@ -2701,7 +2713,7 @@ private:
         }
     }
 
-    void ExecuteTasks() {
+    bool ExecuteTasks() {
         auto lockTxId = Request.AcquireLocksTxId;
         if (lockTxId.Defined() && *lockTxId == 0) {
             lockTxId = TxId;
@@ -2717,8 +2729,9 @@ private:
         TasksGraph.GetMeta().MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
 
         bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
-        if (!isSubmitSuccessful)
-            return;
+        if (!isSubmitSuccessful) {
+            return false;
+        }
 
         // then start data tasks with known actor ids of compute tasks
         for (auto& [shardId, shardTx] : DatashardTxs) {
@@ -2765,6 +2778,7 @@ private:
                 Planner->CollectTaskChannelsUpdates(task, updates);
         }
         Planner->PropagateChannelsUpdates(updates);
+        return true;
     }
 
     void ExecuteTopicTabletTransactions(TTopicTabletTxs& topicTxs) {
@@ -2827,6 +2841,9 @@ private:
 
     void Shutdown() override {
         if (Planner) {
+            // Unsent tasks never report completion. Drop them after the error
+            // status is chosen, so a rejected plan does not wait out the timeout.
+            Planner->ReleaseTasksNeverSent();
             if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
                 KQP_STLOG_I(KQPDATA, "Shutdown immediately - nothing to wait",
                     (trace_id, TraceId()));

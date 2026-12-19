@@ -946,6 +946,7 @@ protected:
                             (NodeId, ev->Sender.NodeId()),
                             (RequestId, ev->Cookie),
                             (trace_id, TraceId()));
+                        Planner->NoteStartRequestUndelivered(ev->Cookie);
                         this->Schedule(TDuration::MilliSeconds(Planner->GetCurrentRetryDelay(ev->Cookie)), new typename TEvPrivate::TEvRetry(ev->Cookie, ev->Sender));
                         return;
                     }
@@ -972,8 +973,21 @@ protected:
     }
 
     void HandleRetry(typename TEvPrivate::TEvRetry::TPtr& ev) {
-        if (Planner && Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target)) {
-            return;
+        if (!Planner) {
+            InvalidateNode(Target.NodeId());
+            return InternalError(TStringBuilder()
+                << "TEvKqpNode::TEvStartKqpTasksRequest lost: ActorUnknown");
+        }
+        switch (Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target)) {
+            case TKqpPlanner::EStartKqpTasksSendStatus::Sent:
+                return;
+            case TKqpPlanner::EStartKqpTasksSendStatus::TooLarge:
+                ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
+                    YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                        Planner->GetStartRequestLimitError()));
+                return;
+            case TKqpPlanner::EStartKqpTasksSendStatus::NotSent:
+                break;
         }
         InvalidateNode(Target.NodeId());
         return InternalError(TStringBuilder()
@@ -1057,7 +1071,8 @@ protected:
                     auto localNode = MakeKqpNodeServiceID(SelfId().NodeId());
 
                     // changes requests nodeId when redirect tasks on local node: used to check on disconnected
-                    if (!Planner->SendStartKqpTasksRequest(requestId, localNode, true)) {
+                    if (Planner->SendStartKqpTasksRequest(requestId, localNode, true)
+                        != TKqpPlanner::EStartKqpTasksSendStatus::Sent) {
                         ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE,
                             MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE,
                                 "Compute node is unavailable"));
@@ -1221,7 +1236,10 @@ protected:
             }
         }
 
-        Planner->Submit();
+        if (auto submitError = Planner->Submit()) {
+            TlsActivationContext->Send(submitError.release());
+            return false;
+        }
         return true;
     }
 

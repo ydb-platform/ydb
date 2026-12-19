@@ -28,6 +28,9 @@ class TKqpPlanner {
         ui64 NodeId;
         ui32 RetryNumber = 0;
         ui32 CurrentDelay = 0;
+        // Set only after the event is handed to the mailbox. A rejected request
+        // stays false, so shutdown can drop its tasks without waiting for them.
+        bool Submitted = false;
         std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializedRequest;
 
         explicit TRequestData(TVector<ui64>&& taskIds, ui64 flag, ui64 nodeId)
@@ -72,8 +75,14 @@ public:
         const bool EnableWatermarks;
     };
 
+    enum class EStartKqpTasksSendStatus {
+        Sent,
+        NotSent,
+        TooLarge,
+    };
+
     TKqpPlanner(TKqpPlanner::TArgs&& args);
-    bool SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown = false);
+    EStartKqpTasksSendStatus SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown = false);
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
@@ -81,7 +90,19 @@ public:
     void TaskNotStarted(ui64 taskId);
     TProgressStat::TEntry CalculateConsumptionUpdate();
     void ShiftConsumption();
-    void Submit();
+    // Returns an abort event when a request that would leave this node does not
+    // fit into the interconnect limit. Requests already handed to the mailbox
+    // stay tracked; the rest stay pending until ReleaseTasksNeverSent().
+    std::unique_ptr<IEventHandle> Submit();
+    // Drops tasks whose start request was never sent. Tasks of a sent request
+    // and already started actors stay, so shutdown still waits for them.
+    void ReleaseTasksNeverSent();
+    // ActorUnknown means this send never reached the node service. The tasks
+    // are not running, so shutdown must not wait for them unless a retry is sent.
+    void NoteStartRequestUndelivered(ui64 requestId);
+    const TString& GetStartRequestLimitError() const {
+        return StartRequestLimitError;
+    }
     ui32 GetCurrentRetryDelay(ui32 requestId);
     void Unsubscribe();
 
@@ -104,6 +125,10 @@ private:
 
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
+    TMaybe<ui32> NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId,
+        const THashSet<ui32>& trackedNodes) const;
+    bool RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request);
+    std::unique_ptr<IEventHandle> MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit);
 
     void LogMemoryStatistics(const TLogFunc& logFunc);
     void PrepareCheckpoints();
@@ -135,6 +160,7 @@ private:
 
     THashMap<TActorId, TProgressStat> PendingComputeActors; // Running compute actors (pure and DS)
     THashSet<ui64> PendingComputeTasks; // Not started yet, waiting resources
+    TString StartRequestLimitError;
 
     const TIntrusivePtr<TUserRequestContext>& UserRequestContext;
     const std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;
@@ -159,5 +185,34 @@ public:
 };
 
 std::unique_ptr<TKqpPlanner> CreateKqpPlanner(TKqpPlanner::TArgs args);
+
+// Result of one pass over an already built TEvStartKqpTasksRequest.
+// SerializedSize is the event size interconnect will send. Task sizes are the
+// protobuf cached sizes filled by that same pass.
+struct TStartRequestSizeCheck {
+    bool TaskLimitExceeded = false;
+    bool InterconnectLimitExceeded = false;
+    ui64 SerializedSize = 0;
+    ui32 LargestTaskSize = 0;
+    ui64 LargestTaskId = 0;
+    ui32 OffendingTaskSize = 0;
+    ui64 OffendingTaskId = 0;
+};
+
+// Measures request once. When enforceInterconnectLimit is false, an oversized
+// aggregate is not reported: delivery to the local node does not go through
+// the interconnect serializer.
+TStartRequestSizeCheck CheckStartRequestSize(TEvKqpNode::TEvStartKqpTasksRequest& request,
+    bool enforceInterconnectLimit, ui64 maxTaskSize, ui64 maxSerializedSize);
+
+// Node that will receive this send. When retries are exhausted, the first
+// snapshot node absent from trackedNodes is chosen. Callers that check several
+// requests must insert each chosen node before selecting the next one.
+TMaybe<ui32> SelectKqpStartRequestNode(ui32 retryNumber, ui32 maxRetryNumber, ui32 requestedNodeId,
+    const TVector<ui32>& snapshotNodeIds, const THashSet<ui32>& trackedNodes);
+
+// Unittests only. The production limit is NActors::EventMaxByteSize.
+void SetMaxSerializedStartRequestSizeForTest(ui64 size);
+ui64 GetMaxSerializedStartRequestSize();
 
 } // namespace NKikimr::NKqp

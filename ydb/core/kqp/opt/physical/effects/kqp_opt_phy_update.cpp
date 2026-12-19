@@ -146,6 +146,10 @@ TExprBase KqpBuildUpdateStages(TExprBase node, TExprContext& ctx) {
     }
     auto update = node.Cast<TKqlUpdateRows>();
 
+    // TEMP product compile failure for Query Replay GenA. Do not merge.
+    YQL_ENSURE(false, "KqpBuildUpdateStages: failed to build update effect for table "
+        << update.Table().Path().Value());
+
     return Build<TKqlUpsertRows>(ctx, update.Pos())
         .Table(update.Table())
         .Input(update.Input())

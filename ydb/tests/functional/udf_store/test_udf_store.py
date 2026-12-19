@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 import hashlib
+import http.server
 import json
 import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 import zipfile
 
@@ -388,6 +390,132 @@ def test_using_native_unsafe_udf():
             result_value,
         )
 
+    finally:
+        cluster.remove_database(database)
+        cluster.unregister_and_stop_slots(db_nodes)
+        cluster.stop()
+
+
+@pytest.fixture
+def native_http_response(monkeypatch):
+    payload = b"hello from loopback\x00with binary data"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setenv("YDB_TEST_NATIVE_HTTP_PORT", str(server.server_port))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield payload
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("native_host_imports", [None, False, True], ids=["default", "disabled", "enabled"])
+def test_using_wasm_native_host(native_http_response, native_host_imports):
+    database = "/Root/test"
+    native_dir = yatest.common.output_path("native_hosts")
+    cluster = _make_cluster(
+        enable_udf_store=True,
+        enable_native_udf=True,
+        native_udf_dir=native_dir,
+        enable_wasm_udf=True,
+        enable_wasm_native_host_imports=native_host_imports,
+        kv_storage_media="hdd",
+    )
+    db_nodes = _create_database(cluster, database)
+    try:
+        node = db_nodes[0]
+        config = ydb.DriverConfig(endpoint=f"{node.host}:{node.port}", database=database)
+        endpoint = f"grpc://{node.host}:{node.port}"
+        assert _wait_for_condition(
+            lambda: _table_exists(config, database, UDF_TABLE_MODULE_CHUNKS_PATH)
+            and _kv_volume_exists(endpoint, database),
+            description="UDF Store tables and KV volume",
+        )
+
+        def upload_provider(name, manifest=None):
+            base = f"ydb/tests/functional/udf_store/examples/{name}"
+            return _run_upload_udf(
+                endpoint,
+                database,
+                yatest.common.binary_path(f"{base}/lib{name}_host.so"),
+                manifest_path=manifest or yatest.common.source_path(f"{base}/manifest.json"),
+            )
+
+        def upload_guest(name):
+            base = f"ydb/tests/functional/udf_store/data/wasm/{name}"
+            return _run_upload_udf(
+                endpoint,
+                database,
+                yatest.common.source_path(f"{base}.wat"),
+                udf_type="WASM",
+                manifest_path=yatest.common.source_path(f"{base}_manifest.json"),
+            )
+
+        def wait_result(query, expected):
+            def ready():
+                try:
+                    row = _run_query(config, query)[0].rows[0]
+                    return row["value"] == expected
+                except ydb.Error as exc:
+                    logger.info("Query pending: %s", exc)
+                    return False
+
+            assert _wait_for_condition(ready, timeout_seconds=120, description=f"{query} => {expected}")
+
+        upload_provider("native_math")
+        # A later ordinary module exercises the same metadata refresh path.
+        # It must work regardless of the native import setting.
+        upload_guest("local_udf")
+        wait_result("SELECT LocalUdf::udf_add(1, 2) AS value;", 3)
+        if not native_host_imports:
+            with pytest.raises(RuntimeError, match="WASM native host imports are disabled"):
+                upload_guest("with_native_host")
+            assert not os.path.exists(native_dir) or not os.listdir(native_dir)
+            return
+
+        query = "SELECT WithNativeHost::udf_add(20l, 10l) AS value;"
+        upload_guest("with_native_host")
+        wait_result(query, 30)
+        first_files = set(os.listdir(native_dir))
+        assert first_files
+
+        upload_provider("native_http")
+        upload_guest("with_native_http")
+        wait_result('SELECT WithNativeHttp::http_get("mock://ok") AS value;', b"hello-from-native-http")
+        wait_result('SELECT WithNativeHttp::http_get("http://localhost/") AS value;', native_http_response)
+
+        # Keep the same binary and guest. Only the provider manifest changes.
+        replacement = _write_manifest(
+            "native_math",
+            module_kind="native",
+            host_exports=[dict(name="host_add", symbol="native_sub", params=["i64", "i64"], results=["i64"])],
+        )
+        upload_provider("native_math", replacement)
+        wait_result(query, 10)
+        assert _wait_for_condition(
+            lambda: first_files.isdisjoint(os.listdir(native_dir)), description="retired native files removed"
+        )
+        _run_delete_udf(endpoint, database, "native_math", udf_type="NATIVE_UNSAFE")
+
+        def missing_provider():
+            try:
+                _run_query(config, query)
+            except ydb.Error as exc:
+                return "requires native host module" in str(exc) and "native_math" in str(exc)
+            return False
+
+        assert _wait_for_condition(missing_provider, description="native_math removed")
+        upload_provider("native_math")
+        wait_result(query, 30)
     finally:
         cluster.remove_database(database)
         cluster.unregister_and_stop_slots(db_nodes)
@@ -920,6 +1048,12 @@ def test_ydb_udf_rpc_validation_and_pagination():
                 upload([header(value)], StatusIds.BAD_REQUEST)
             for module_type in ("module", "library"):
                 upload([header(manifest(module_type=module_type, module_kind="native"))], StatusIds.PRECONDITION_FAILED)
+            native_guest = manifest(
+                module_type="module",
+                required_native_modules=["native_math"],
+                functions=[dict(name="f", result_type="Int64")],
+            )
+            upload([header(native_guest)], StatusIds.PRECONDITION_FAILED)
             data = udf.UploadModuleChunk(data=body)
             for messages in [
                 [],
@@ -1805,6 +1939,7 @@ def _make_cluster(
     enable_wasm_udf: bool = False,
     database_admin=None,
     kv_storage_media=None,
+    enable_wasm_native_host_imports=None,
 ):
     # Dynamic-node bootstrap uses unauthenticated infrastructure RPCs. Keep
     # token enforcement at its default; the explicit administrator SID list
@@ -1839,6 +1974,8 @@ def _make_cluster(
             udf_store_config["unsafe_native_udf_dir"] = native_udf_dir
         if enable_wasm_udf:
             udf_store_config["enable_wasm_udf"] = True
+        if enable_wasm_native_host_imports is not None:
+            udf_store_config["enable_wasm_native_host_imports"] = enable_wasm_native_host_imports
         configurator.yaml_config["udf_store_config"] = udf_store_config
     cluster = KiKiMR(configurator=configurator)
     cluster.start()

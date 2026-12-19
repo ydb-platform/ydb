@@ -16,6 +16,7 @@
 #include <library/cpp/yt/misc/tls.h>
 #include <library/cpp/yt/string/format.h>
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
 #include <util/system/event.h>
@@ -393,7 +394,8 @@ public:
         InstantiateModule(wavmModule, linkResult, name);
     }
 
-    void AddPrecompiledModule(const TModuleBytecode& bytecode, TStringBuf name = "") override {
+    void AddPrecompiledModule(
+        const TModuleBytecode& bytecode, TStringBuf name = "", std::span<const TNativeHostModulePtr> nativeModules = {}) override {
         if (!bytecode.ObjectCode) {
             THROW_ERROR_EXCEPTION("Precompiled module object code is required");
         }
@@ -437,7 +439,7 @@ public:
         } else {
             wavmModule = Runtime::loadPrecompiledModule(irModule, objectCode);
         }
-        auto linkResult = LinkModule(wavmModule->ir);
+        auto linkResult = LinkModule(wavmModule->ir, nativeModules);
         InstantiateModule(wavmModule, linkResult, name);
     }
 
@@ -712,7 +714,7 @@ public:
     }
 
     // This function is only declared here, because TLinker has not yet been defined.
-    Runtime::LinkResult LinkModule(const IR::Module& irModule);
+    Runtime::LinkResult LinkModule(const IR::Module& irModule, std::span<const TNativeHostModulePtr> nativeModules = {});
 
 private:
     friend class TLinker;
@@ -732,6 +734,38 @@ private:
     Runtime::GCPointer<Runtime::Instance> IntrinsicsInstance_;
     Runtime::GCPointer<Runtime::Instance> RuntimeLibraryInstance_;
     TCompactVector<Runtime::GCPointer<Runtime::Instance>, 5> Instances_;
+
+    // Never put these in Instances_: ordinary exports, GOT and the fallback
+    // resolver must not see a different guest's native imports.
+    struct TNativeInstance {
+        TNativeHostModulePtr Module;
+        Uptr Id;
+    };
+
+    THashMap<TString, TNativeInstance> NativeInstances_;
+
+    Runtime::Instance* GetNativeInstance(const TNativeHostModulePtr& module) {
+        if (auto* existing = NativeInstances_.FindPtr(module->Name)) {
+            THROW_ERROR_EXCEPTION_IF(existing->Module != module, "Conflicting native host generations for %v", module->Name);
+            return *Compartment_->instances.get(existing->Id);
+        }
+
+        Intrinsics::Module intrinsics;
+        TVector<std::unique_ptr<Intrinsics::Function>> functions;
+        THashSet<TString> names;
+        for (const auto& fn : module->Exports) {
+            // Duplicate names cause a fatal error in WAVM, before linking.
+            THROW_ERROR_EXCEPTION_IF(!fn.Address || fn.Name.empty() || fn.Name.find('\0') != TString::npos || !names.insert(fn.Name).second,
+                "Invalid native host export %v.%v", module->Name, fn.Name);
+            const auto signature = GetTypeId(true, fn.Result, TRange(fn.Params));
+            functions.push_back(std::make_unique<Intrinsics::Function>(
+                &intrinsics, fn.Name.c_str(), fn.Address, IR::FunctionType(IR::FunctionType::Encoding{ std::bit_cast<Uptr>(signature) })));
+        }
+        auto* instance = Intrinsics::instantiateModule(Compartment_, { &intrinsics }, std::string(module->Name));
+        THROW_ERROR_EXCEPTION_IF(!instance, "Failed to instantiate native host module %v", module->Name);
+        NativeInstances_.emplace(module->Name, TNativeInstance{ module, instance->id });
+        return instance;
+    }
 
     TCompactVector<Runtime::ModuleRef, TypicalModuleCount> Modules_;
 
@@ -757,13 +791,24 @@ private:
 
 class TLinker: public Runtime::Resolver {
 public:
-    TLinker(TWebAssemblyCompartment* compartment, const IR::Module* incomingModule)
+    TLinker(TWebAssemblyCompartment* compartment, const IR::Module* incomingModule, std::span<const TNativeHostModulePtr> nativeModules)
         : Compartment_(compartment)
         , IncomingModule_(incomingModule)
     {
+        for (const auto& module : nativeModules) {
+            THROW_ERROR_EXCEPTION_IF(!module || module->Name.empty(), "Invalid native host module");
+            NativeImports_.emplace(std::string(module->Name), compartment->GetNativeInstance(module));
+        }
     }
 
     bool resolve(const std::string& moduleName, const std::string& objectName, IR::ExternType type, Runtime::Object*& outObject) override {
+        if (const auto* instance = NativeImports_.FindPtr(moduleName)) {
+            // A missing or mistyped native symbol must not fall through to
+            // an unrelated WASM export with the same name.
+            outObject = Runtime::getInstanceExport(*instance, objectName);
+            return outObject && Runtime::isA(outObject, type);
+        }
+
         if (auto result = ResolveMemoryLayoutGlobals(moduleName, objectName, type); result.has_value()) {
             outObject = *result;
             return true;
@@ -818,6 +863,7 @@ public:
     }
 
 private:
+    THashMap<std::string, Runtime::Instance*> NativeImports_;
     TWebAssemblyCompartment* const Compartment_;
     const IR::Module* const IncomingModule_;
 
@@ -1099,7 +1145,7 @@ void EnsureFunctionDebugNamesFromExports(IR::Module& irModule)
     }
 }
 
-Runtime::LinkResult TWebAssemblyCompartment::LinkModule(const IR::Module& irModule)
+Runtime::LinkResult TWebAssemblyCompartment::LinkModule(const IR::Module& irModule, std::span<const TNativeHostModulePtr> nativeModules)
 {
     Uptr requiredSize = MemoryLayoutData_.TableBases.back();
     for (const auto& tableImport : irModule.tables.imports) {
@@ -1117,7 +1163,7 @@ Runtime::LinkResult TWebAssemblyCompartment::LinkModule(const IR::Module& irModu
     }
     EnsureGlobalOffsetTableCapacity(GetGlobalOffsetTable(), requiredSize);
 
-    auto linker = TLinker(this, &irModule);
+    auto linker = TLinker(this, &irModule, nativeModules);
     // Invalidate slots before resolving imports: this incoming module may both
     // overwrite an old slot and import the function that used to occupy it.
     // Fallback allocations are above the active segments reserved above.
@@ -1344,8 +1390,11 @@ void TWebAssemblyCompartment::Clone(const TWebAssemblyCompartment& source, TWebA
 
     // Without a runtime library, user modules start at index 1 (index 0 is intrinsics).
     const int startIndex = source.RuntimeLibraryInstance_ ? 2 : 1;
-    for (int index = startIndex; index < std::ssize(destination->Compartment_->instances); ++index) {
-        destination->Instances_.push_back(*destination->Compartment_->instances.get(index));
+    destination->NativeInstances_ = source.NativeInstances_;
+    for (const auto& instance : source.Instances_) {
+        if (instance->id >= static_cast<Uptr>(startIndex)) {
+            destination->Instances_.push_back(*destination->Compartment_->instances.get(instance->id));
+        }
     }
 
     destination->MemoryLayoutData_.LinearMemory = *destination->Compartment_->memories.get(0);

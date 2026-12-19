@@ -320,6 +320,20 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(key.GetKind()), static_cast<int>(NKikimrUdfStore::ARTIFACT_KIND_MODULE));
     }
 
+    Y_UNIT_TEST(DisabledNativeImportsSkipPreviouslyStoredConsumers) {
+        TDinodeEnv env;
+        env.InitializeService();
+        env.SendSnapshot({
+            { .Name = "WithHost", .Uid = "u1", .Manifest = R"({
+                "module_name":"WithHost","module_type":"module","module_kind":"wasm",
+                "required_native_modules":["native_math"],"functions":[{"name":"f","result_type":"Int64"}]})" },
+            { .Name = "Plain", .Uid = "u2" },
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(env.NeedArtifacts().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.NeedArtifacts().front().GetKey().GetName(), "Plain");
+    }
+
     Y_UNIT_TEST(GapIsReportedOncePerUid) {
         TDinodeEnv env;
         env.InitializeService();

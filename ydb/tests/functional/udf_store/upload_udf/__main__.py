@@ -182,11 +182,11 @@ def _upsert_module_row(
         "DECLARE $version AS Uint64; "
         "DECLARE $chunk_count AS Uint64; "
     )
-    if module_type in ("WASM", "LIBRARY"):
-        params["$manifest"] = _json(manifest)
-        decls += "DECLARE $manifest AS Json; "
-        columns += ", manifest"
-        values += ", $manifest"
+    # Clear any previous host manifest when replacing with a plain YQL UDF.
+    params["$manifest"] = _json(manifest or "{}")
+    decls += "DECLARE $manifest AS Json; "
+    columns += ", manifest"
+    values += ", $manifest"
     query = ("{decls}" "UPSERT INTO `{table}` ({columns}) " "VALUES ({values});").format(
         decls=decls, table=full_table, columns=columns, values=values
     )
@@ -373,6 +373,18 @@ def _do_upload(args) -> str:
         if args.library_name and args.library_name != udf_name:
             raise RuntimeError("--library-name must match manifest module_name")
 
+    elif args.manifest:
+        with open(args.manifest, "r", encoding="utf-8") as manifest_file:
+            manifest_text = manifest_file.read().strip()
+        udf_name = _module_name_from_manifest(manifest_text)
+        manifest = json.loads(manifest_text)
+        if (
+            manifest.get("module_type") != "library"
+            or manifest.get("module_kind") != "native"
+            or not manifest.get("host_exports")
+        ):
+            raise RuntimeError("expected a native library manifest with host_exports")
+
     md5, size = _compute_md5(args.udf_file)
     body = _read_file(args.udf_file)
     print(
@@ -427,6 +439,7 @@ def _do_upload(args) -> str:
                 name=udf_name,
                 size=size,
                 module_type="NATIVE_UNSAFE",
+                manifest=manifest_text,
                 chunk_count=0,
                 version=args.version,
             )

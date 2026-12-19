@@ -2,11 +2,34 @@
 
 #include "bytecode.h"
 #include "public.h"
+#include "type_builder.h"
 
 #include <util/datetime/base.h>
 #include <util/generic/noncopyable.h>
+#include <util/generic/vector.h>
+
+#include <memory>
+#include <span>
+
+class TDynamicLibrary;
 
 namespace NYdb::NWasm {
+
+struct TNativeHostFunction {
+    TString Name;
+    void* Address = nullptr;
+    TVector<EWebAssemblyValueType> Params;
+    EWebAssemblyValueType Result = EWebAssemblyValueType::Void;
+};
+
+// An immutable generation. The WAVM thunks call into Library directly.
+struct TNativeHostModule {
+    TString Name;
+    std::shared_ptr<TDynamicLibrary> Library;
+    TVector<TNativeHostFunction> Exports;
+};
+
+using TNativeHostModulePtr = std::shared_ptr<const TNativeHostModule>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -19,7 +42,10 @@ struct IWebAssemblyCompartment: public TNonCopyable {
     virtual void AddModule(TStringBuf wast, TStringBuf name = "") = 0;
 
     //! Adds precompiled module. ObjectCode must be present.
-    virtual void AddPrecompiledModule(const TModuleBytecode& bytecode, TStringBuf name = "") = 0;
+    //! Native imports are scoped to this module. The compartment and its clones
+    //! retain each provider until all linked code has been destroyed.
+    virtual void AddPrecompiledModule(
+        const TModuleBytecode& bytecode, TStringBuf name = "", std::span<const TNativeHostModulePtr> nativeModules = {}) = 0;
 
     //! Adds sdk.
     virtual void AddSdk(const TModuleBytecode& bytecode) = 0;

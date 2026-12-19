@@ -927,7 +927,10 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     const bool validColumn = starting
         ? column && column->IsStoredGenerated && column->IsBuildInProgress
             && (!column->BuildIndexId || column->BuildIndexId == buildId)
-        : (column ? column->MatchesActiveBuild(buildId) : !finalize.GetOutcome().HasApplyColumn());
+        : (column ? column->MatchesActiveBuild(buildId)
+            : !finalize.GetOutcome().HasApplyColumn() && table && !AnyOf(table->Columns, [&](const auto& entry) {
+                return entry.second.MatchesActiveBuild(buildId);
+            }));
     if (validShape && table && columnId && buildId && validColumn
             && version && version == table->GetTableSchemaVersion() + 1) {
         return true;

@@ -97,6 +97,9 @@ public:
     // Drops tasks whose start request was never sent. Tasks of a sent request
     // and already started actors stay, so shutdown still waits for them.
     void ReleaseTasksNeverSent();
+    // ActorUnknown means this send never reached the node service. The tasks
+    // are not running, so shutdown must not wait for them unless a retry is sent.
+    void NoteStartRequestUndelivered(ui64 requestId);
     const TString& GetStartRequestLimitError() const {
         return StartRequestLimitError;
     }
@@ -125,9 +128,6 @@ private:
     TMaybe<ui32> NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId,
         const THashSet<ui32>& trackedNodes) const;
     bool RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request);
-    // ActorUnknown means this send never reached the node service. The tasks
-    // are not running, so shutdown must not wait for them unless a retry is sent.
-    void NoteStartRequestUndelivered(ui64 requestId);
     std::unique_ptr<IEventHandle> MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit);
 
     void LogMemoryStatistics(const TLogFunc& logFunc);

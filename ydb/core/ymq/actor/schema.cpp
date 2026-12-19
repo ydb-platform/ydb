@@ -563,7 +563,8 @@ private:
         RLOG_SQS_TRACE("HandleDescribeSchemeResult for quoter: " << ev->Get()->GetRecord());
         const auto& pathDescription = ev->Get()->GetRecord().GetPathDescription();
         if (ev->Get()->GetRecord().GetStatus() != NKikimrScheme::StatusSuccess || !pathDescription.GetKesus().GetKesusTabletId()) {
-            RLOG_SQS_ERROR("Describe scheme failed: " << ev->Get()->GetRecord());
+            RLOG_SQS_ERROR("Describe scheme",
+                {"failed", ev->Get()->GetRecord()});
             SendErrorAndDie("Describe scheme failed.");
             return;
         }

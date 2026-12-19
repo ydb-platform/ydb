@@ -384,6 +384,28 @@ public:
             return result;
         }
 
+        if (finalizeMainTable.GetBuildColumnId()) {
+            const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(finalizeMainTable.GetBuildIndexId()));
+            const auto* column = context.SS->Tables.at(tablePathId)->Columns.FindPtr(finalizeMainTable.GetBuildColumnId());
+            const bool apply = finalizeMainTable.HasOutcome() && finalizeMainTable.GetOutcome().HasApplyColumn();
+            const bool cancel = !finalizeMainTable.HasOutcome();
+            if (!Transaction.GetInternal() || !build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
+                || (*build)->ApplyTxId != OperationId.GetTxId() || (*build)->ApplyTxDone
+                || (*build)->ApplyTxStatus == NKikimrScheme::StatusAccepted
+                || (*build)->TablePathId != tablePathId || !(*build)->LockTxId
+                || Transaction.GetLockGuard().GetOwnerTxId() != ui64((*build)->LockTxId)
+                || finalizeMainTable.GetBuildColumnId() != (*build)->BuildColumns.front().ColumnId
+                || !(apply && (*build)->State == TIndexBuildInfo::EState::Applying
+                    || cancel && ((*build)->State == TIndexBuildInfo::EState::Cancellation_Applying
+                        || (*build)->State == TIndexBuildInfo::EState::Rejection_Applying))
+                || (apply && (!column || column->IsDropped() || !column->IsBuildInProgress))
+                || (cancel && column && !column->IsDropped() && !column->IsBuildInProgress))
+            {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "Generated-column finalization target changed or published");
+                return result;
+            }
+        }
+
         const TTxId snapshotTxId = TTxId(finalizeMainTable.GetSnapshotTxId());
         if (!finalizeMainTable.GetBuildColumnId() && !context.SS->HasTableSnapshot(tablePathId, snapshotTxId)) {
             errStr = TStringBuilder()

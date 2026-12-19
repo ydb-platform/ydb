@@ -51,7 +51,9 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
         auto& initiate = *outTx.MutableInitiateBuildIndexMainTable();
         initiate.SetTableName(tablePath.LeafName());
         if (generated) {
-            Y_ENSURE(op.GetBuildIndexId() && columns[0].GetColumnId());
+            if (!op.GetBuildIndexId() || !columns[0].GetColumnId()) {
+                return CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Generated-column build identity is missing");
+            }
             initiate.SetBuildIndexId(op.GetBuildIndexId());
             initiate.SetBuildColumnId(columns[0].GetColumnId());
         }

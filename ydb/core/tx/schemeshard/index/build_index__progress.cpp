@@ -5927,6 +5927,12 @@ public:
         {
             Y_ENSURE(txId == buildInfo.InitiateTxId);
 
+            if (buildInfo.IsBuildGeneratedColumn()
+                && buildInfo.InitiateTxStatus == NKikimrScheme::StatusAccepted)
+            {
+                // Admission persisted acceptance with the original operation.
+                break;
+            }
             buildInfo.InitiateTxStatus = record.GetStatus();
             Self->PersistBuildIndexInitiateTx(db, buildInfo);
 

@@ -2,7 +2,9 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 
+#include <ydb/services/workload_manager/actors/resource_pool_guard.h>
 #include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
+#include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway.h>
 #include <ydb/services/workload_manager/gateway_internal.h>
 #include <ydb/services/workload_manager/ut/common/query_classifier_ut_common.h>
@@ -52,6 +54,18 @@ struct TGatewayFixture: public NUnitTest::TBaseFixture {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(WorkloadManagerGateway) {
+    Y_UNIT_TEST_F(TrackPoolRoutesToLocalGuard, TGatewayFixture) {
+        Runtime.RegisterService(MakeResourcePoolGuardId(Runtime.GetNodeId(0)), StateActorEdge);
+        Runtime.RunCall([&] {
+            Gateway->TrackPool(TEST_DB, "pool");
+            return true;
+        });
+        auto event = Runtime.GrabEdgeEvent<TEvTrackPool>(StateActorEdge, TDuration::Seconds(1));
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->DatabaseId, TEST_DB);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->PoolId, "pool");
+    }
+
     // No snapshot published yet: TryCreateQueryClassifier returns nullptr.
     Y_UNIT_TEST_F(TestTryCreateQueryClassifierNullBeforeSnapshot, TGatewayFixture) {
         UNIT_ASSERT(!TryCreateQueryClassifier(TEST_DB));

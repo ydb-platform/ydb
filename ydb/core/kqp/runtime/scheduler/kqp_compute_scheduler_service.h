@@ -120,13 +120,15 @@ struct TEvRemoveDatabase : public TEventLocal<TEvRemoveDatabase, TEvents::EvRemo
 };
 
 struct TEvAddPool : public TEventLocal<TEvAddPool, TEvents::EvAddPool> {
-    TEvAddPool(const TString& databaseId, const TString& poolId) : DatabaseId(databaseId), PoolId(poolId) {}
+    TEvAddPool(const TString& databaseId, const TString& poolId, bool stopRemoving = false)
+        : DatabaseId(databaseId), PoolId(poolId), StopRemoving(stopRemoving) {}
     TEvAddPool(const TString& databaseId, const TString& poolId, const NResourcePool::TPoolSettings& params) : DatabaseId(databaseId), PoolId(poolId), Params(params) {}
 
     TString DatabaseId;
     TString PoolId;
     NResourcePool::TPoolSettings Params;
     double Weight = 1.;
+    const bool StopRemoving = false;
 };
 
 struct TEvRemovePool : public TEventLocal<TEvRemovePool, TEvents::EvRemovePool> {

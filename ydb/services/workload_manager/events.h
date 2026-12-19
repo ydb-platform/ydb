@@ -28,6 +28,7 @@ struct TWorkloadManagerEvents {
         EvFetchDatabaseResponse,
         EvWmStateChanged,
         EvEnsurePoolSubscribed,
+        EvTrackPool,
     };
 };
 
@@ -63,6 +64,17 @@ struct TEvSubscribeOnPoolChanges: public NActors::TEventLocal<TEvSubscribeOnPool
 
 struct TEvEnsurePoolSubscribed: public NActors::TEventLocal<TEvEnsurePoolSubscribed, TWorkloadManagerEvents::EvEnsurePoolSubscribed> {
     TEvEnsurePoolSubscribed(const TString& databaseId, const TString& poolId)
+        : DatabaseId(databaseId)
+        , PoolId(poolId)
+    {
+    }
+
+    const TString DatabaseId;
+    const TString PoolId;
+};
+
+struct TEvTrackPool: public NActors::TEventLocal<TEvTrackPool, TWorkloadManagerEvents::EvTrackPool> {
+    TEvTrackPool(const TString& databaseId, const TString& poolId)
         : DatabaseId(databaseId)
         , PoolId(poolId)
     {
@@ -188,12 +200,13 @@ struct TEvUpdatePoolInfo: public NActors::TEventLocal<TEvUpdatePoolInfo, TWorklo
 
 struct TEvFetchDatabaseResponse: public NActors::TEventLocal<TEvFetchDatabaseResponse, TWorkloadManagerEvents::EvFetchDatabaseResponse> {
     TEvFetchDatabaseResponse(Ydb::StatusIds::StatusCode status, const TString& database, const TString& databaseId, bool serverless,
-        TPathId pathId, NYql::TIssues issues)
+        TPathId pathId, NYql::TIssues issues, ui64 schemeShardId = 0)
         : Status(status)
         , Database(database)
         , DatabaseId(databaseId)
         , Serverless(serverless)
         , PathId(pathId)
+        , SchemeShardId(schemeShardId)
         , Issues(std::move(issues))
     {
     }
@@ -203,6 +216,7 @@ struct TEvFetchDatabaseResponse: public NActors::TEventLocal<TEvFetchDatabaseRes
     const TString DatabaseId;
     const bool Serverless;
     const TPathId PathId;
+    const ui64 SchemeShardId;
     const NYql::TIssues Issues;
 };
 

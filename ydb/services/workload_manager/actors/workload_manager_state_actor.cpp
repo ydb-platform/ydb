@@ -1,3 +1,4 @@
+#include "resource_pool_guard.h"
 #include "workload_manager_state_actor.h"
 
 #include <ydb/core/base/appdata.h>
@@ -41,6 +42,14 @@ bool IsResourcePoolsOnServerlessEnabled(
 
 bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) const {
     return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
+}
+
+void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, const TString& poolId) {
+    if (databaseId && poolId) {
+        const auto sender = NActors::TActivationContext::AsActorContext().SelfID;
+        NActors::TActivationContext::Send(
+            new NActors::IEventHandle(MakeResourcePoolGuardId(sender.NodeId()), sender, new TEvTrackPool(databaseId, poolId)));
+    }
 }
 
 NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {

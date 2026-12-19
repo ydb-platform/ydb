@@ -190,6 +190,7 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
     }
 
     TVector<TPathId> streams;
+    TIncrBackupQuota quota;
     for (const auto& item : bc->Description.GetExplicitEntryList().GetEntries()) {
         const auto tablePath = TPath::Resolve(item.GetPath(), context.SS);
         {
@@ -230,7 +231,7 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
         ib.SetDstPath(JoinPath({tx.GetBackupIncrementalBackupCollection().GetName(), tx.GetBackupIncrementalBackupCollection().GetTargetDir(), relativeItemPath}));
 
         TPathId stream;
-        if (!CreateAlterContinuousBackup(opId, modifyScheme, context, result, stream)) {
+        if (!CreateAlterContinuousBackup(opId, modifyScheme, context, result, stream, quota)) {
             return result;
         }
         streams.push_back(stream);
@@ -297,13 +298,17 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
                     ib.SetDstPath(dstPath);
 
                     TPathId stream;
-                    if (!CreateAlterContinuousBackup(opId, modifyScheme, context, result, stream)) {
+                    if (!CreateAlterContinuousBackup(opId, modifyScheme, context, result, stream, quota)) {
                         return result;
                     }
                     streams.push_back(stream);
                 }
             }
         }
+    }
+
+    if (!CheckIncrBackupQuota(opId, bcPath, quota, result)) {
+        return result;
     }
 
     CreateLongIncrementalBackupOp(opId, bcPath, result, streams);

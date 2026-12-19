@@ -775,6 +775,11 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         ui32 SuccessShardCount;
         THashMap<TShardIdx, TTxState::TShardStatus> ShardStatuses;
         ui64 DataTotalSize;
+        TString TableDigest;
+
+        NYql::NDigest::TState GetMergedTableDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     struct TAlterTableInfo : TSimpleRefCount<TAlterTableInfo> {
@@ -3642,6 +3647,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TMaybe<TString> CancelRequestedBy;
 
+    bool EnableBackupTableChecksum = false;
     bool EnableChecksums = false;
     bool EnablePermissions = false;
     bool IncludeIndexData = false;
@@ -3687,6 +3693,12 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool IsWorking() const {
         return State == EState::Transferring;
+    }
+
+    bool ShouldComputeTableChecksum(ui32 itemIdx) const {
+        return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
+            && (Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+                || Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTableIndex);
     }
 
     bool IsDropping() const {
@@ -3761,6 +3773,13 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
             CreateConsumers,
         };
 
+        struct TMaterializedIndex {
+            NBackup::TIndexMetadata Index;
+            Ydb::Table::CreateTableRequest Scheme;
+            NBackup::TMetadata Metadata;
+            TString ChecksumIssue;
+        };
+
         TString DstPathName;
         TPathId DstPathId;
         TString SrcPrefix;
@@ -3773,7 +3792,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TMaybe<NKikimrSchemeOp::TModifyScheme> PreparedCreationQuery;
         TMaybeFail<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
         NBackup::TMetadata Metadata;
-        TVector<std::pair<NBackup::TIndexMetadata, Ydb::Table::CreateTableRequest>> MaterializedIndexes;
+        TVector<TMaterializedIndex> MaterializedIndexes;
         NKikimrSchemeOp::TImportTableChangefeeds Changefeeds;
         TMaybe<NKikimrSchemeOp::TTableReplicationConfig> ReplicationConfig;
 
@@ -3826,6 +3845,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
 
+    bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
     TString Issue;
     TVector<TItem> Items;
@@ -3908,6 +3928,15 @@ public:
         return Visit([](const auto& settings) {
             return settings.skip_checksum_validation();
         });
+    }
+
+    bool ShouldValidateTableChecksum() const {
+        return EnableBackupTableChecksum && !GetSkipChecksumValidation();
+    }
+
+    bool ShouldValidateFileChecksum(const NBackup::TMetadata& metadata) const {
+        return !GetSkipChecksumValidation()
+            && (!metadata.HasVersion() || metadata.GetVersion() > 0);
     }
 
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {

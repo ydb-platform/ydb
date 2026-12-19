@@ -1,6 +1,6 @@
 - `--description STRING`: Текстовое описание операции, сохраняемое в истории операций.
 - `--retries NUM`: Количество повторных попыток загрузки, которые будет предпринимать сервер. Значение по умолчанию: `10`.
-- `--skip-checksum-validation`: Пропустить этап валидации [контрольных сумм](../file-structure.md#checksums) загружаемых объектов.
+- `--skip-checksum-validation` отключает проверку контрольных сумм {% if feature_flags.enable_backup_table_checksum == true %}[таблиц](../file-structure.md#backup-table-checksums) и {% endif %}[файлов](../file-structure.md#file-checksums) отдельных объектов. При импорте по общему префиксу YDB проверяет контрольные суммы файлов [`SchemaMapping/mapping.json`](../file-structure.md#schema-mapping) и `SchemaMapping/metadata.json`, если в корневом `metadata.json` указано `"checksum": "sha256"`.
 - `--index-population-mode STRING`: Режим наполнения индексов при импорте. Допустимые значения:
 
     - `build` — построить индексы с нуля (значение по умолчанию);

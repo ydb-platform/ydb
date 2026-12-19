@@ -918,7 +918,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         return true;
     }
 
-    typedef std::tuple<TPathId, TTxId, ui64, ui32, ui32, ui64, ui64, ui8> TCompletedBackupRestoreRec;
+    typedef std::tuple<TPathId, TTxId, ui64, ui32, ui32, ui64, ui64, ui8, TString>
+        TCompletedBackupRestoreRec;
     typedef TDeque<TCompletedBackupRestoreRec> TCompletedBackupRestoreRows;
 
     template <typename SchemaTable, typename TRowSet>
@@ -930,7 +931,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             rowSet.template GetValue<typename SchemaTable::TotalShardCount>(),
             rowSet.template GetValue<typename SchemaTable::StartTime>(),
             rowSet.template GetValue<typename SchemaTable::DataTotalSize>(),
-            rowSet.template GetValueOrDefault<typename SchemaTable::Kind>(0)
+            rowSet.template GetValueOrDefault<typename SchemaTable::Kind>(0),
+            rowSet.template GetValueOrDefault<typename SchemaTable::TableDigest>()
         );
     }
 
@@ -970,7 +972,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         return true;
     }
 
-    typedef std::tuple<TTxId, TShardIdx, bool, TString, ui64, ui64> TShardBackupStatusRec;
+    typedef std::tuple<TTxId, TShardIdx, bool, TString, ui64, ui64, TString> TShardBackupStatusRec;
     typedef TDeque<TShardBackupStatusRec> TShardBackupStatusRows;
 
     template <typename SchemaTable, typename TRowSet>
@@ -979,7 +981,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             rowSet.template GetValue<typename SchemaTable::TxId>(),
             shardIdx, false,
             rowSet.template GetValue<typename SchemaTable::Explain>(),
-            0, 0
+            0, 0, TString()
         );
     }
 
@@ -1033,8 +1035,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 auto error = rowSet.template GetValue<Schema::TxShardStatus::Error>();
                 auto bytes = rowSet.template GetValue<Schema::TxShardStatus::BytesProcessed>();
                 auto rows = rowSet.template GetValue<Schema::TxShardStatus::RowsProcessed>();
+                auto digest =
+                    rowSet.template GetValueOrDefault<Schema::TxShardStatus::DataDigest>();
 
-                statuses.emplace_back(txId, shardIdx, success, error, bytes, rows);
+                statuses.emplace_back(txId, shardIdx, success, std::move(error), bytes, rows, std::move(digest));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -4074,8 +4078,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         auto error = std::get<3>(rec);
                         auto bytes = std::get<4>(rec);
                         auto rows = std::get<5>(rec);
+                        auto digest = std::get<6>(rec);
 
-                        txState.ShardStatuses[shardIdx] = TTxState::TShardStatus(success, error, bytes, rows);
+                        txState.ShardStatuses[shardIdx] = TTxState::TShardStatus(
+                            success, std::move(error), bytes, rows, std::move(digest));
                     }
                 } else if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
                     if (!extraData.empty()) {
@@ -4732,7 +4738,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             THashMap<TTxId, TShardBackupStatusRows> statusesByTxId;
             for (auto& rec: backupStatuses) {
                 TTxId txId = std::get<0>(rec);
-                statusesByTxId[txId].push_back(rec);
+                statusesByTxId[txId].push_back(std::move(rec));
             }
 
             TCompletedBackupRestoreRows history;
@@ -4757,6 +4763,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 auto startTime = std::get<5>(rec);
                 auto dataSize = std::get<6>(rec);
                 auto kind = static_cast<TTableInfo::TBackupRestoreResult::EKind>(std::get<7>(rec));
+                auto tableDigest = std::move(std::get<8>(rec));
 
                 TTableInfo::TBackupRestoreResult info;
                 info.CompletionDateTime = completeTime;
@@ -4764,6 +4771,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 info.SuccessShardCount = successShardsCount;
                 info.StartDateTime = startTime;
                 info.DataTotalSize = dataSize;
+                info.TableDigest = std::move(tableDigest);
 
                 if (!Self->Tables.FindPtr(pathId) && !Self->ColumnTables.contains(pathId)) {
                     LOG_DEBUG_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
@@ -4781,8 +4789,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         auto error = std::get<3>(recByTxId);
                         auto bytes = std::get<4>(recByTxId);
                         auto rows = std::get<5>(recByTxId);
+                        auto digest = std::get<6>(recByTxId);
 
-                        info.ShardStatuses[shardIdx] = TTxState::TShardStatus(success, error, bytes, rows);
+                        info.ShardStatuses[shardIdx] = TTxState::TShardStatus(
+                            success, std::move(error), bytes, rows, std::move(digest));
                     }
                 }
 
@@ -5124,6 +5134,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         exportInfo->CancelRequestedBy = rowset.GetValue<Schema::Exports::CancelRequestedBy>();
                     }
                     exportInfo->EnableChecksums = rowset.GetValueOrDefault<Schema::Exports::EnableChecksums>(false);
+                    exportInfo->EnableBackupTableChecksum =
+                        rowset.GetValueOrDefault<Schema::Exports::EnableTableChecksum>(false);
                     exportInfo->EnablePermissions = rowset.GetValueOrDefault<Schema::Exports::EnablePermissions>(false);
                     exportInfo->IncludeIndexData = rowset.GetValueOrDefault<Schema::Exports::IncludeIndexData>(false);
 
@@ -5210,6 +5222,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                     TString settings = rowset.GetValue<Schema::Imports::Settings>();
                     TImportInfo::TPtr importInfo = new TImportInfo(id, uid, kind, settings, domainPathId, peerName);
+                    importInfo->EnableBackupTableChecksum =
+                        rowset.GetValueOrDefault<Schema::Imports::EnableTableChecksum>(false);
 
                     if (rowset.HaveValue<Schema::Imports::UserSID>()) {
                         importInfo->UserSID = rowset.GetValue<Schema::Imports::UserSID>();

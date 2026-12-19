@@ -41,7 +41,6 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 [AS SELECT ...]
 ```
 
-
 {% if oss == true and backend_name == "YDB" %}
 
 The order of table definition elements inside the parentheses is not fixed. For example, a column group can be declared before or after the columns that belong to it.

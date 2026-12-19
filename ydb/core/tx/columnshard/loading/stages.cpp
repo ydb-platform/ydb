@@ -2,6 +2,7 @@
 
 #include <ydb/core/protos/tx_columnshard.pb.h>
 #include <ydb/core/tx/columnshard/bg_tasks/manager/manager.h>
+#include <ydb/core/tx/columnshard/blobs_action/blob_manager_db.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/tracing/startup_probes.h>
@@ -268,16 +269,27 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
         return false;
     }
 
+    THashSet<NTiers::TExternalStorageId> usedTiers;
     while (!rowset.EndOfSet()) {
         NKikimrTxColumnShard::TTableVersionInfo versionInfo;
         YDB_LOG_VERIFY(versionInfo.ParseFromString(rowset.GetValue<Schema::TableVersionInfo::InfoProto>()));
         if (versionInfo.GetTtlSettings().HasEnabled()) {
             NOlap::TTiering tiering;
             tiering.DeserializeFromProto(versionInfo.GetTtlSettings().GetEnabled()).Validate();
-            Self->Tiers->ActivateTiers(tiering.GetUsedTiers(), false);
+            const auto versionTiers = tiering.GetUsedTiers();
+            usedTiers.insert(versionTiers.begin(), versionTiers.end());
         }
 
         if (!rowset.Next()) {
+            return false;
+        }
+    }
+    Self->Tiers->ActivateTiers(usedTiers, false);
+
+    // Tier operators discovered here were unavailable during the storage initialization stage.
+    NOlap::TBlobManagerDb blobsDb(txc.DB);
+    for (const auto& tierId : usedTiers) {
+        if (!Self->StoragesManager->GetOperator(tierId.ToString())->Load(blobsDb)) {
             return false;
         }
     }
@@ -286,7 +298,10 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
 
 bool TTiersManagerInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     NIceDb::TNiceDb db(txc.DB);
-    return Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme());
+    return (int)Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDelete>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDeleteWT>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsDraft>(db, txc.DB.GetScheme());
 }
 
 }   // namespace NKikimr::NColumnShard::NLoading

@@ -1,8 +1,10 @@
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/sequenceshard/public/events.h>
 
 using namespace NKikimr::NSchemeShard;
 using namespace NKikimr;
@@ -35,7 +37,103 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
     return nullptr;
 }
 
+NKikimrSchemeOp::TSequenceDescription ReadSequenceDescription(
+        TTestActorRuntime& runtime, const TString& table, ui64 pathId)
+{
+    const auto selected = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
+        (
+            (let key '('('PathId (Uint64 '%lu))))
+            (let select '('Description))
+            (return (AsList
+                (SetResult 'Result (SelectRow '%s key select))
+            ))
+        )
+    )", pathId, table.c_str()));
+    const auto& row = selected.GetValue().GetStruct(0).GetOptional();
+    UNIT_ASSERT_C(row.HasOptional(), TStringBuilder() << "missing row in " << table);
+    const auto& value = row.GetOptional().GetStruct(0);
+    UNIT_ASSERT(value.HasOptional());
+
+    NKikimrSchemeOp::TSequenceDescription description;
+    UNIT_ASSERT(description.ParseFromString(value.GetOptional().GetBytes()));
+    return description;
+}
+
+NKikimrScheme::TEvDescribeSchemeResult DescribePathAs(
+        TTestActorRuntime& runtime,
+        const TString& path,
+        const NACLib::TUserToken& userToken,
+        const NKikimrSchemeOp::TDescribeOptions& options = {})
+{
+    const auto sender = runtime.AllocateEdgeActor();
+    auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+    request->Record.SetUserToken(userToken.SerializeAsString());
+    request->Record.MutableDescribePath()->SetPath(path);
+    request->Record.MutableDescribePath()->MutableOptions()->CopyFrom(options);
+    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+
+    auto response = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDescribeSchemeResult>(sender);
+    return response->Get()->GetRecord();
+}
+
+NKikimrScheme::TEvDescribeSchemeResult DescribePathWithLiveSequenceState(
+        TTestActorRuntime& runtime,
+        const TString& path,
+        const NKikimrSchemeOp::TDescribeOptions& options)
+{
+    const auto sender = runtime.AllocateEdgeActor();
+    auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(path);
+    request->Record.MutableOptions()->CopyFrom(options);
+    request->Record.SetUseLiveSequenceState(true);
+    ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.Release());
+
+    auto response = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDescribeSchemeResult>(sender);
+    return response->Get()->GetRecord();
+}
+
 } // anonymous namespace
+
+    Y_UNIT_TEST(DescribeForwardsOnlyAccessIdentity) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+
+        const TString originalToken = "original-token-sentinel";
+        const TString sanitizedToken = "sanitized-token-sentinel";
+        const TString user = "root@builtin";
+        const TString group = "group@builtin";
+        NACLib::TUserToken userToken(originalToken, user, {group});
+        userToken.SetSanitizedToken(sanitizedToken);
+        userToken.SetSubjectType(NACLibProto::SUBJECT_TYPE_SERVICE);
+
+        TBlockEvents<TEvSchemeShard::TEvDescribeScheme> requests(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetPath() == "/MyRoot";
+        });
+
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+        request->Record.SetUserToken(userToken.SerializeAsString());
+        request->Record.MutableDescribePath()->SetPath("/MyRoot");
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.WaitFor("describe request", [&] { return !requests.empty(); });
+
+        const auto& record = requests.front()->Get()->Record;
+        UNIT_ASSERT(record.GetUseLiveSequenceState());
+        UNIT_ASSERT(!record.GetUserToken().Contains(originalToken));
+        UNIT_ASSERT(!record.GetUserToken().Contains(sanitizedToken));
+
+        const NACLib::TUserToken accessIdentity(record.GetUserToken());
+        UNIT_ASSERT_VALUES_EQUAL(accessIdentity.GetUserSID(), user);
+        UNIT_ASSERT_VALUES_EQUAL(accessIdentity.GetOriginalUserToken(), "");
+        UNIT_ASSERT_VALUES_EQUAL(accessIdentity.GetSanitizedToken(), "");
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<int>(accessIdentity.GetSubjectType()),
+            static_cast<int>(NACLibProto::SUBJECT_TYPE_UNSPECIFIED));
+        UNIT_ASSERT_VALUES_EQUAL(accessIdentity.GetGroupSIDs().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(accessIdentity.GetGroupSIDs().front(), group);
+
+        requests.Stop().Unblock();
+        runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDescribeSchemeResult>(sender);
+    }
 
     Y_UNIT_TEST(CreateSequence) {
         TTestBasicRuntime runtime;
@@ -922,6 +1020,366 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
         env.TestWaitNotification(runtime, txId);
 
         DoNextVal(runtime, "/MyRoot/seq", Ydb::StatusIds::SCHEME_ERROR);
+    }
+
+    Y_UNIT_TEST(AlterSequencePersistsOnlyCurrentRestartIntent) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "seq"
+            SetVal {
+                NextValue: 100
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 pathId = DescribePath(runtime, "/MyRoot/seq").GetPathId();
+
+        TBlockEvents<NSequenceShard::TEvSequenceShard::TEvUpdateSequence> updates(runtime);
+        AsyncAlterSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "seq"
+            Increment: 5
+        )");
+        runtime.WaitFor("sequence update blocked", [&] { return !updates.empty(); });
+
+        const auto description = ReadSequenceDescription(runtime, "SequencesAlters", pathId);
+        UNIT_ASSERT(!description.HasSetVal());
+
+        updates.Unblock();
+        env.TestWaitNotification(runtime, txId);
+
+        const auto stable = ReadSequenceDescription(runtime, "Sequences", pathId);
+        UNIT_ASSERT(stable.HasSetVal());
+        UNIT_ASSERT_VALUES_EQUAL(stable.GetSetVal().GetNextValue(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(stable.GetSetVal().GetNextUsed(), false);
+    }
+
+    Y_UNIT_TEST(AlterSequenceKeepsAppliedRestartCheckpoint) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "seq"
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 pathId = DescribePath(runtime, "/MyRoot/seq").GetPathId();
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "seq"
+            Restart: true
+            SetVal {
+                NextValue: 100
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto description = ReadSequenceDescription(runtime, "Sequences", pathId);
+        UNIT_ASSERT(!description.HasRestart());
+        UNIT_ASSERT(description.HasSetVal());
+        UNIT_ASSERT_VALUES_EQUAL(description.GetSetVal().GetNextValue(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(description.GetSetVal().GetNextUsed(), false);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 100);
+    }
+
+    Y_UNIT_TEST(DescribeTableReturnsLiveSequenceValue) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "external"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "seq1" }
+                Columns { Name: "value1" Type: "Uint64" }
+                Columns { Name: "value2" Type: "Uint64" DefaultFromSequence: "seq2" }
+                KeyColumnNames: ["id"]
+            }
+            SequenceDescription {
+                Name: "seq1"
+                Cache: 0
+            }
+            SequenceDescription {
+                Name: "seq2"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        {
+            NKikimrSchemeOp::TDescribeOptions options;
+            options.SetReturnSetVal(true);
+            const auto describe = DescribePathWithLiveSequenceState(
+                runtime, "/MyRoot/Table", options);
+            UNIT_ASSERT_VALUES_EQUAL(describe.GetStatus(), NKikimrScheme::StatusSuccess);
+
+            bool found = false;
+            for (const auto& sequence : describe.GetPathDescription().GetTable().GetSequences()) {
+                if (sequence.GetName() == "seq1") {
+                    UNIT_ASSERT(sequence.HasSetVal());
+                    UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextValue(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextUsed(), false);
+                    found = true;
+                }
+            }
+            UNIT_ASSERT(found);
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value1" DefaultFromSequence: "/MyRoot/Table/seq1" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value2" DefaultFromSequence: "/MyRoot/external" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot/Table", R"(
+            Name: "seq1"
+            Restart: true
+            SetVal {
+                NextValue: 100
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot/Table", R"(
+            Name: "seq2"
+            Restart: true
+            SetVal {
+                NextValue: 200
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "external"
+            Restart: true
+            SetVal {
+                NextValue: 300
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSetVal(true);
+        const auto describe = DescribePathWithLiveSequenceState(
+            runtime, "/MyRoot/Table", options);
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetStatus(), NKikimrScheme::StatusSuccess);
+
+        const auto& sequences = describe.GetPathDescription().GetTable().GetSequences();
+        UNIT_ASSERT_VALUES_EQUAL(sequences.size(), 4);
+
+        ui32 seq1Count = 0;
+        ui32 seq2Count = 0;
+        ui32 externalCount = 0;
+        for (const auto& sequence : sequences) {
+            UNIT_ASSERT(sequence.HasSetVal());
+            UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextUsed(), false);
+            if (sequence.GetName() == "seq1" || sequence.GetName() == "/MyRoot/Table/seq1") {
+                UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextValue(), 100);
+                ++seq1Count;
+            } else if (sequence.GetName() == "seq2") {
+                UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextValue(), 200);
+                ++seq2Count;
+            } else if (sequence.GetName() == "/MyRoot/external") {
+                UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextValue(), 300);
+                ++externalCount;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(seq1Count, 2);
+        UNIT_ASSERT_VALUES_EQUAL(seq2Count, 1);
+        UNIT_ASSERT_VALUES_EQUAL(externalCount, 1);
+    }
+
+    Y_UNIT_TEST(DescribeTableReadsSequenceInSubDomain) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "seq" }
+                KeyColumnNames: ["id"]
+            }
+            SequenceDescription {
+                Name: "seq"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot/Tenant/Table", R"(
+            Name: "seq"
+            Restart: true
+            SetVal {
+                NextValue: 100
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSetVal(true);
+        const auto describe = DescribePathWithLiveSequenceState(
+            runtime, "/MyRoot/Tenant/Table", options);
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetStatus(), NKikimrScheme::StatusSuccess);
+
+        const auto& sequence = describe.GetPathDescription().GetTable().GetSequences(0);
+        UNIT_ASSERT(sequence.HasSetVal());
+        UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextValue(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextUsed(), false);
+    }
+
+    Y_UNIT_TEST(DescribeTableWithoutLiveCapabilityUsesStoredValue) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "seq" }
+                KeyColumnNames: ["id"]
+            }
+            SequenceDescription {
+                Name: "seq"
+                Cache: 1
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot/Table", R"(
+            Name: "seq"
+            Restart: true
+            SetVal {
+                NextValue: 100
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const ui64 pathId = DescribePath(runtime, "/MyRoot/Table/seq").GetPathId();
+        const auto stored = ReadSequenceDescription(runtime, "Sequences", pathId);
+        UNIT_ASSERT(stored.HasSetVal());
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/Table/seq"), 100);
+
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSetVal(true);
+        const auto describe = DescribePath(runtime, "/MyRoot/Table", options);
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetStatus(), NKikimrScheme::StatusSuccess);
+
+        const auto& sequence = describe.GetPathDescription().GetTable().GetSequences(0);
+        UNIT_ASSERT(sequence.HasSetVal());
+        UNIT_ASSERT_VALUES_EQUAL(
+            sequence.GetSetVal().GetNextValue(), stored.GetSetVal().GetNextValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            sequence.GetSetVal().GetNextUsed(), stored.GetSetVal().GetNextUsed());
+
+        const auto live = DescribePathWithLiveSequenceState(runtime, "/MyRoot/Table", options);
+        const auto& liveSequence = live.GetPathDescription().GetTable().GetSequences(0);
+        UNIT_ASSERT_VALUES_EQUAL(liveSequence.GetSetVal().GetNextValue(), 101);
+        UNIT_ASSERT_VALUES_EQUAL(liveSequence.GetSetVal().GetNextUsed(), false);
+    }
+
+    Y_UNIT_TEST(DescribeTableChecksSequenceAccessForLiveValue) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "seq" }
+                KeyColumnNames: ["id"]
+            }
+            SequenceDescription {
+                Name: "seq"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString user = "reader@builtin";
+        NACLib::TDiffACL acl;
+        acl.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, user);
+        AsyncModifyACL(runtime, ++txId, "/MyRoot", "Table", acl.SerializeAsString(), "");
+        env.TestWaitNotification(runtime, txId);
+
+        const NACLib::TUserToken userToken(user, {});
+        UNIT_ASSERT_VALUES_EQUAL(
+            DescribePathAs(runtime, "/MyRoot/Table", userToken).GetStatus(),
+            NKikimrScheme::StatusSuccess);
+
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSetVal(true);
+        UNIT_ASSERT_VALUES_EQUAL(
+            DescribePathAs(runtime, "/MyRoot/Table", userToken, options).GetStatus(),
+            NKikimrScheme::StatusAccessDenied);
+    }
+
+    Y_UNIT_TEST(DescribeTableRejectsMixedSequenceState) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "seq" }
+                KeyColumnNames: ["id"]
+            }
+            SequenceDescription {
+                Name: "seq"
+                MaxValue: 100
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<NSequenceShard::TEvSequenceShard::TEvGetSequence> getSequence(runtime);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto* request = new TEvSchemeShard::TEvDescribeScheme("/MyRoot/Table");
+        request->Record.MutableOptions()->SetReturnSetVal(true);
+        request->Record.SetUseLiveSequenceState(true);
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request);
+        runtime.WaitFor("sequence read blocked", [&] { return !getSequence.empty(); });
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot/Table", R"(
+            Name: "seq"
+            MaxValue: 1000
+            Restart: true
+            SetVal {
+                NextValue: 500
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        getSequence.Stop().Unblock();
+        auto response = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvDescribeSchemeResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->GetRecord().GetStatus(), NKikimrScheme::StatusNotAvailable);
+
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSetVal(true);
+        const auto describe = DescribePathWithLiveSequenceState(
+            runtime, "/MyRoot/Table", options);
+        UNIT_ASSERT_VALUES_EQUAL(describe.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& sequence = describe.GetPathDescription().GetTable().GetSequences(0);
+        UNIT_ASSERT_VALUES_EQUAL(sequence.GetMaxValue(), 1000);
+        UNIT_ASSERT_VALUES_EQUAL(sequence.GetSetVal().GetNextValue(), 500);
     }
 
     // A serial column sequence is created with the column's type bounds as an explicit MAXVALUE but

@@ -10987,6 +10987,97 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
+    Y_UNIT_TEST(AlterSequencePreservesPosition) {
+        TKikimrSettings runnerSettings;
+        runnerSettings.WithSampleTables = false;
+        TKikimrRunner kikimr(runnerSettings);
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+
+        const TString tablePath = "/Root/TableTest";
+        const TString sequencePath = tablePath + "/_serial_column_Value";
+
+        {
+            const auto query = TStringBuilder() << R"(
+                --!syntax_v1
+                CREATE TABLE `)" << tablePath << R"(` (
+                    Key Int64,
+                    Value Serial,
+                    PRIMARY KEY (Key)
+                );
+            )";
+
+            const auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        const auto alterSequence = [&](TStringBuf action) {
+            const auto query = TStringBuilder() << R"(
+                --!syntax_v1
+                ALTER SEQUENCE `)" << sequencePath << "` " << action << ";";
+
+            const auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        const auto insertRow = [&](i64 key) {
+            const auto query = TStringBuilder() << R"(
+                --!syntax_v1
+                INSERT INTO `)" << tablePath << "` (Key) VALUES (" << key << ");";
+
+            const auto result = tableSession.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        alterSequence("RESTART WITH 100");
+        {
+            const auto describe = tableSession.DescribeTable(
+                tablePath,
+                TDescribeTableSettings().WithSetVal(true).RequestType("dump")
+            ).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
+
+            bool found = false;
+            for (const auto& column : describe.GetTableDescription().GetTableColumns()) {
+                if (column.Name != "Value") {
+                    continue;
+                }
+
+                UNIT_ASSERT(column.SequenceDescription.has_value());
+                UNIT_ASSERT(column.SequenceDescription->SetVal.has_value());
+                UNIT_ASSERT_VALUES_EQUAL(column.SequenceDescription->SetVal->NextValue, 100);
+                UNIT_ASSERT_VALUES_EQUAL(column.SequenceDescription->SetVal->NextUsed, false);
+                found = true;
+                break;
+            }
+            UNIT_ASSERT(found);
+        }
+        insertRow(1);
+
+        alterSequence("START WITH 200");
+        insertRow(2);
+
+        alterSequence("INCREMENT BY 5");
+        insertRow(3);
+        insertRow(4);
+
+        alterSequence("RESTART");
+        insertRow(5);
+
+        const auto query = TStringBuilder() << R"(
+            --!syntax_v1
+            SELECT * FROM `)" << tablePath << R"(` ORDER BY Key;
+        )";
+
+        const auto result = tableSession.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        UNIT_ASSERT_C(!result.GetResultSets().empty(), "results are empty");
+        CompareYson(R"(
+            [[[1];100];[[2];101];[[3];102];[[4];107];[[5];200]]
+        )", FormatResultSetYson(result.GetResultSet(0)));
+    }
+
     Y_UNIT_TEST(Int8Int16) {
         TKikimrRunner kikimr;
 

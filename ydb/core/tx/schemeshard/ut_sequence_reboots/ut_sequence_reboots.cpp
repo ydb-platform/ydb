@@ -267,6 +267,72 @@ Y_UNIT_TEST_SUITE(TSequenceReboots) {
         });
     }
 
+    Y_UNIT_TEST_WITH_REBOOTS(AlterSequenceRestartIntent) {
+        t.CreateDefaultDirectory = false;
+
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+            TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
+
+            {
+                TInactiveZone inactive(activeZone);
+
+                TestCreateSequence(runtime, ++t.TxId, "/MyRoot", R"(
+                    Name: "seq"
+                )");
+                t.TestEnv->TestWaitNotification(runtime, t.TxId);
+            }
+
+            TestAlterSequence(runtime, ++t.TxId, "/MyRoot", R"(
+                Name: "seq"
+                Restart: true
+                SetVal {
+                    NextValue: 100
+                }
+            )");
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 100);
+            }
+
+            TestAlterSequence(runtime, ++t.TxId, "/MyRoot", R"(
+                Name: "seq"
+                StartValue: 200
+            )");
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 101);
+            }
+
+            TestAlterSequence(runtime, ++t.TxId, "/MyRoot", R"(
+                Name: "seq"
+                Increment: 5
+            )");
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 102);
+                UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 107);
+            }
+
+            TestAlterSequence(runtime, ++t.TxId, "/MyRoot", R"(
+                Name: "seq"
+                Restart: true
+            )");
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 200);
+            }
+        });
+    }
+
     // Issue #33764: ConsistentCopyTables + DropTable with sequences and reboots
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(ConsistentCopyThenDropTableWithSequenceAndReboots, 8, 1, false) {
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {

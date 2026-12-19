@@ -164,6 +164,7 @@ namespace NSequenceProxy {
         struct TGetSequenceInFlight {
             TString Database;
             TPathId PathId;
+            TList<TGetSequenceRequestInfo> Requests;
         };
 
         struct TAdvanceInFlight {
@@ -203,7 +204,8 @@ namespace NSequenceProxy {
         void Reply(const TAdvanceRequestInfo& request, const TPathId& pathId, i64 nextValue, bool nextUsed);
         ui64 StartResolve(const TString& database, const std::variant<TString, TPathId>& path, bool syncVersion);
         ui64 StartAllocate(ui64 tabletId, const TString& database, const TPathId& pathId, ui64 cache);
-        ui64 StartGetSequence(ui64 tabletId, const TString& database, const TPathId& pathId);
+        ui64 StartGetSequence(ui64 tabletId, const TString& database, const TPathId& pathId,
+            TList<TGetSequenceRequestInfo>&& requests);
         void StartAdvance(ui64 tabletId, const TString& database, const TPathId& pathId, const TAdvanceRequestInfo& request);
         void MaybeStartResolve(const TString& database, const TString& path, TSequenceByName& info);
         void DoNextVal(TNextValRequestInfo&& request, const TString& database, const TString& path);

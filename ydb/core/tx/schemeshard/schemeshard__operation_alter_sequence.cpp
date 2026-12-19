@@ -178,6 +178,10 @@ public:
 
         NIceDb::TNiceDb db(context.GetDB());
 
+        alterData->Description.ClearRestart();
+        if (!alterData->Description.HasSetVal() && sequenceInfo->Description.HasSetVal()) {
+            alterData->Description.MutableSetVal()->CopyFrom(sequenceInfo->Description.GetSetVal());
+        }
         context.SS->Sequences.Set(pathId, alterData);
         context.SS->PersistSequenceAlterRemove(db, pathId);
         context.SS->PersistSequence(db, pathId, *alterData);
@@ -277,7 +281,11 @@ std::optional<NKikimrSchemeOp::TSequenceDescription> GetAlterSequenceDescription
         }
     }
 
-    if (alter.HasRestart() && alter.GetRestart()) {
+    const bool restart = alter.HasRestart() && alter.GetRestart();
+    result.ClearRestart();
+    result.ClearSetVal();
+
+    if (restart) {
         i64 nextValue = startValue;
         if (alter.HasSetVal()) {
             nextValue = alter.GetSetVal().GetNextValue();

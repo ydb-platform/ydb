@@ -376,6 +376,7 @@ namespace NSequenceProxy {
         Y_ABORT_UNLESS(it != GetSequenceInFlight.end());
         auto database = it->second.Database;
         auto pathId = it->second.PathId;
+        auto requests = std::move(it->second.Requests);
         GetSequenceInFlight.erase(it);
 
         auto& info = Databases[database].SequenceByPathId[pathId];
@@ -385,14 +386,14 @@ namespace NSequenceProxy {
         auto* msg = ev->Get();
 
         if (msg->Status == Ydb::StatusIds::SUCCESS) {
-            while (!info.PendingGetSequence.empty()) {
-                Reply(info.PendingGetSequence.front(), *msg);
-                info.PendingGetSequence.pop_front();
+            while (!requests.empty()) {
+                Reply(requests.front(), *msg);
+                requests.pop_front();
             }
         } else {
-            while (!info.PendingGetSequence.empty()) {
-                Reply(info.PendingGetSequence.front(), msg->Status, msg->Issues);
-                info.PendingGetSequence.pop_front();
+            while (!requests.empty()) {
+                Reply(requests.front(), msg->Status, msg->Issues);
+                requests.pop_front();
             }
         }
 
@@ -416,7 +417,9 @@ namespace NSequenceProxy {
         }
 
         if (!info.PendingGetSequence.empty() && !info.GetSequenceInProgress) {
-            StartGetSequence(info.LastKnownTabletId, database, pathId);
+            TList<TGetSequenceRequestInfo> requests;
+            requests.swap(info.PendingGetSequence);
+            StartGetSequence(info.LastKnownTabletId, database, pathId, std::move(requests));
             info.GetSequenceInProgress = true;
         }
     }

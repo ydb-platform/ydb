@@ -1570,7 +1570,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, keepers) == 1; }));
 
         std::vector<NKikimrBlobStorage::TEvNodeWardenDynamicConfigPush> olderPushes, pushes;
-        SubscribeDynamicNode(runtime, keepers.front(), 5, NStorage::BridgeFeatureLevelPileList, olderPushes);
+        SubscribeDynamicNode(runtime, keepers.front(), 5, NStorage::BridgeFeatureLevelLocalLeases, olderPushes);
         SubscribeDynamicNode(runtime, keepers.front(), 6, NStorage::BridgeFeatureLevel, pushes);
 
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
@@ -2893,8 +2893,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_VALUES_EQUAL(registry.GetPiles(0).GetName(), "pile0");
         UNIT_ASSERT_EQUAL(TBridgePileId::FromProto(&registry, &NKikimrBridge::TPileRegistry::GetImplicitPileId),
             TBridgePileId::FromPileIndex(0));
-        // nodes of older versions, which don't handle inline piles, neither get the config nor connect
-        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelHotStandby));
+        // Full conversion requires nodes to support the BSC conversion preflight.
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config),
+            ui32(NStorage::BridgeFeatureLevelConversionPreflight));
 
         // static group becomes an inline pile with bumped generation
         const auto& ss = config.GetBlobStorageConfig().GetServiceSet();
@@ -2984,7 +2985,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         const auto& details = config.GetClusterStateDetails();
         UNIT_ASSERT(!details.GetBscConversionPending());
         UNIT_ASSERT(details.GetNonUniformStorageEnabled());
-        UNIT_ASSERT_GE(NStorage::GetRequiredBridgeFeatureLevel(config), NStorage::BridgeFeatureLevelNonUniformStorage);
+        // Skipping storage pools preserves the feature level required for inline piles.
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config),
+            ui32(NStorage::BridgeFeatureLevelHotStandby));
         const auto& group = config.GetBlobStorageConfig().GetServiceSet().GetGroups(0);
         UNIT_ASSERT_VALUES_EQUAL(group.GetBridgeProxyGroupId(), group.GetGroupID());
         UNIT_ASSERT_EQUAL(group.GetBridgeGroupState().GetPile(0).GetStage(), NKikimrBridge::TGroupState::SYNCED);

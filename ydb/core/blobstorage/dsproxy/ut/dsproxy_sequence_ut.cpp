@@ -903,6 +903,28 @@ Y_UNIT_TEST(TestGivenMirror3DCGetWithFirstSlowDisk) {
     TEvBlobStorage::TEvVGet::TPtr vget = testState.GrabEventPtr<TEvBlobStorage::TEvVGet>();
 }
 
+Y_UNIT_TEST(TestMirror3DCGetReplyFromNewerGeneration) {
+    TBlobStorageGroupType type = {TErasureType::ErasureMirror3dc};
+    TTestBasicRuntime runtime(1, false);
+    Setup(runtime, type);
+    TTestState testState(runtime, DSProxyEnv.Info);
+
+    const TLogoBlobID blobId(72075186224047637, 1, 2194, 1, 142, 12288);
+    TEvBlobStorage::TEvGet::TPtr ev = testState.CreateGetRequest({blobId}, false);
+    TActorId getActorId = runtime.Register(DSProxyEnv.CreateGetRequestActor(ev, NKikimrBlobStorage::TabletLog).release());
+    runtime.EnableScheduleForActor(getActorId);
+
+    TEvBlobStorage::TEvVGet::TPtr vget = testState.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+    auto result = testState.CreateEventResultPtr(vget, NKikimrProto::DEADLINE);
+    TVDiskID vDiskId = VDiskIDFromVDiskID(result->Get()->Record.GetVDiskID());
+    ++vDiskId.GroupGeneration;
+    result->Get()->Record.SetVDiskID(vDiskId.ConvertToVDiskID());
+    runtime.Send(result.Release());
+
+    auto getResult = testState.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
+    UNIT_ASSERT_VALUES_EQUAL(getResult->Get()->Status, NKikimrProto::DEADLINE);
+}
+
 Y_UNIT_TEST(TestGivenBlock42GetThenVGetResponseParts2523Nodata4ThenGetOk) {
     TTestBasicRuntime runtime(1, false);
     TBlobStorageGroupType type = {TErasureType::Erasure4Plus2Block};

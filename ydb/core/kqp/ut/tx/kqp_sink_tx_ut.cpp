@@ -23,6 +23,7 @@
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
@@ -2208,6 +2209,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         Move,
         Split,
         Merge,
+        SplitAfterNonFatalAbort,
+        MergeAfterNonFatalAbort,
+        ReplayBrokenLocksAfterSplit,
         CoordinatorRestart,
         DelayedCoordinatorRestart,
     };
@@ -2222,7 +2226,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         const bool coordinatorRestart = scenario == ECommitRetryCase::CoordinatorRestart
             || scenario == ECommitRetryCase::DelayedCoordinatorRestart;
         const bool partialPrepare = scenario == ECommitRetryCase::PartialPrepare;
-        const bool replayFirstAttempt = enabled && !coordinatorRestart && !partialPrepare;
+        const bool nonFatalAbort = scenario == ECommitRetryCase::SplitAfterNonFatalAbort
+            || scenario == ECommitRetryCase::MergeAfterNonFatalAbort;
+        const bool replayBrokenLocks = scenario == ECommitRetryCase::ReplayBrokenLocksAfterSplit;
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
         if (scenario == ECommitRetryCase::Move) {
             settings.SetNodeCount(2);
@@ -2313,7 +2319,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             UNIT_ASSERT_UNEQUAL(write.GetLocks().GetLocks(0).GetLockId(), commitId);
             UNIT_ASSERT(IsIn(write.GetLocks().GetSendingShards(), fwd.TabletId));
             UNIT_ASSERT(IsIn(write.GetLocks().GetReceivingShards(), fwd.TabletId));
-            if (scenario == ECommitRetryCase::FatalAbort && fwd.TabletId == first) {
+            if ((scenario == ECommitRetryCase::FatalAbort || replayBrokenLocks) && fwd.TabletId == first) {
                 // Make lock validation fail on one shard so it persists STATUS_LOCKS_BROKEN.
                 auto* lock = write.MutableLocks()->MutableLocks(0);
                 lock->SetCounter(lock->GetCounter() + 1);
@@ -2326,7 +2332,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 attempts.push_back({write.GetTxId(), ev->Cookie, {}});
             }
             UNIT_ASSERT_VALUES_EQUAL(write.GetMayHaveCommittedBefore(),
-                attempts.size() > 1 && !partialPrepare && scenario != ECommitRetryCase::CoordinatorRestart);
+                attempts.size() > 1 && !partialPrepare && !nonFatalAbort && scenario != ECommitRetryCase::CoordinatorRestart);
             UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, attempts.back().Cookie);
             if (attempts.size() > 1) {
                 if (const auto* previous = attempts[attempts.size() - 2].Subscriptions.FindPtr(fwd.TabletId)) {
@@ -2357,6 +2363,113 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             return;
         }
 
+        if (nonFatalAbort || replayBrokenLocks) {
+            // Let both shards finish T1, but keep KQP from retrying until the new partitioning is visible.
+            TBlockEvents<TResult> replies(runtime, [&](const auto& ev) {
+                return buffer && ev->GetRecipientRewrite() == buffer && ev->Cookie == attempts.front().Cookie
+                    && ev->Get()->GetStatus() != TStatus::STATUS_PREPARED;
+            });
+            TBlockEvents<TEvPipeCache::TEvDeliveryProblem> disconnects(runtime, [&](const auto& ev) {
+                return buffer && ev->GetRecipientRewrite() == buffer;
+            });
+            TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime, [&](const auto& ev) {
+                const auto& plan = ev->Get()->Record;
+                return nonFatalAbort && !attempts.empty() && IsIn(shards, plan.GetTabletID())
+                    && AnyOf(plan.GetTransactions(), [&](const auto& item) { return item.GetTxId() == attempts.front().TxId; });
+            });
+            auto commit = kikimr.RunInThreadPool([&] { return tx->Commit().ExtractValueSync(); });
+            if (nonFatalAbort) {
+                // Deliver NO_DATA before the local vote. The shard propagates the non-fatal abort to its peer.
+                runtime.WaitFor("T1 plan", [&] { return !plans.empty(); });
+                auto vote = std::make_unique<TEvTxProcessing::TEvReadSet>(plans.front()->Get()->Record.GetStep(),
+                    attempts.front().TxId, shards.back(), first, shards.back());
+                vote->Record.SetFlags(NKikimrTx::TEvReadSet::FLAG_NO_DATA | NKikimrTx::TEvReadSet::FLAG_NO_ACK);
+                runtime.Send(new IEventHandle(ResolveTablet(runtime, first), edge, vote.release()), 0, /* viaActorSystem */ false);
+                plans.Stop().Unblock();
+            }
+            runtime.WaitFor("both T1 aborts", [&] { return replies.size() == shards.size(); });
+            UNIT_ASSERT_UNEQUAL(replies.front()->Get()->Record.GetOrigin(), replies.back()->Get()->Record.GetOrigin());
+            for (const auto& reply : replies) {
+                const auto& record = reply->Get()->Record;
+                const auto expected = nonFatalAbort ? TStatus::STATUS_ABORTED_NOT_FATAL
+                    : record.GetOrigin() == first ? TStatus::STATUS_LOCKS_BROKEN : TStatus::STATUS_ABORTED;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), expected);
+            }
+
+            SetSplitMergePartCountLimit(&runtime, -1);
+            if (scenario == ECommitRetryCase::MergeAfterNonFatalAbort) {
+                WaitTxNotification(server, edge, AsyncMergeTable(server, edge, path, shards));
+            } else {
+                WaitTxNotification(server, edge, AsyncSplitTable(server, edge, path, first, 10u));
+            }
+            const auto current = GetTableShards(&server, edge, path);
+            UNIT_ASSERT_VALUES_EQUAL(current.size(), scenario == ECommitRetryCase::MergeAfterNonFatalAbort ? 1u : 3u);
+            UNIT_ASSERT(!IsIn(current, first));
+            auto readRows = [&] {
+                auto result = kikimr.RunCall([&] {
+                    return client.ExecuteQuery("SELECT Key, Value FROM Items ORDER BY Key",
+                        TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx()).ExtractValueSync();
+                });
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return FormatResultSetYson(result.GetResultSet(0));
+            };
+            CompareYson("[]", readRows());
+            disconnects.Stop();
+
+            THashSet<TActorId> replayingShards;
+            NKqpProto::TKqpTaskExtraStats extra;
+            auto stats = runtime.AddObserver<TEvKqpBuffer::TEvError>([&](auto& ev) {
+                if (ev->Sender == buffer) {
+                    UNIT_ASSERT(ev->Get()->Stats && ev->Get()->Stats->GetExtra().UnpackTo(&extra));
+                }
+            });
+            // KQP keeps the first fatal error. Let both children replay the original
+            // LOCKS_BROKEN before delivering the peer's less specific abort.
+            TBlockEvents<TResult> peer(runtime, [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (!replayBrokenLocks || ev->GetRecipientRewrite() != buffer || record.GetStatus() == TStatus::STATUS_PREPARED) {
+                    return false;
+                }
+                if (record.GetStatus() == TStatus::STATUS_LOCKS_BROKEN) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, attempts.at(1).Cookie);
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), attempts.front().TxId);
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetOrigin(), first);
+                    UNIT_ASSERT(replayingShards.insert(ev->Sender).second);
+                }
+                return record.GetOrigin() == shards.back();
+            });
+            if (nonFatalAbort) {
+                replies.Stop().Unblock();
+            } else {
+                // Lose both fatal replies. The original shard is gone, the other one has completed T1.
+                for (ui64 shard : shards) {
+                    runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
+                        new TEvPipeCache::TEvDeliveryProblem(shard, /* connected */ shard != first,
+                            /* notDelivered */ shard == first, /* isDeleted */ shard == first),
+                        0, attempts.front().Subscriptions.at(shard)), 0, true);
+                }
+                runtime.WaitFor("both children replayed LOCKS_BROKEN", [&] { return replayingShards.size() == 2; });
+                peer.Stop().Unblock();
+            }
+            const auto outcome = runtime.WaitFuture(commit, TDuration::Seconds(60));
+            UNIT_ASSERT_VALUES_EQUAL_C(outcome.GetStatus(), nonFatalAbort ? EStatus::SUCCESS : EStatus::ABORTED,
+                outcome.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(attempts.back().Subscriptions.size(), current.size());
+            for (ui64 shard : current) {
+                UNIT_ASSERT(attempts.back().Subscriptions.contains(shard));
+                UNIT_ASSERT(cleanup.contains(shard));
+            }
+            if (replayBrokenLocks) {
+                UNIT_ASSERT_C(HasIssue(outcome.GetIssues(), NYql::TIssuesIds::KIKIMR_LOCKS_INVALIDATED,
+                    [&](const auto& issue) { return issue.GetMessage().contains(path); }), outcome.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL(extra.GetLockStats().GetBrokenAsVictim(), 1);
+            }
+            CompareYson(nonFatalAbort ? "[[1u;10u];[3000000000u;20u]]" : "[]", readRows());
+            return;
+        }
+
+        const bool replayFirstAttempt = enabled && !coordinatorRestart && !partialPrepare;
         // Hold proposals until the test has checked the PREPARE or simulated a coordinator failure.
         TBlockEvents<TEvPipeCache::TEvForward> proposals(runtime, [&](const auto& ev) {
             return ev->Sender == buffer && ev->Get()->Ev->Type() == TEvTxProxy::TEvProposeTransaction::EventType
@@ -2616,6 +2729,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     Y_UNIT_TEST(CommitRetryMove) { CheckDistributedCommitRetry(ECommitRetryCase::Move); }
     Y_UNIT_TEST(CommitRetrySplit) { CheckDistributedCommitRetry(ECommitRetryCase::Split); }
     Y_UNIT_TEST(CommitRetryMerge) { CheckDistributedCommitRetry(ECommitRetryCase::Merge); }
+    Y_UNIT_TEST(CommitRetrySplitAfterNonFatalAbort) { CheckDistributedCommitRetry(ECommitRetryCase::SplitAfterNonFatalAbort); }
+    Y_UNIT_TEST(CommitRetryMergeAfterNonFatalAbort) { CheckDistributedCommitRetry(ECommitRetryCase::MergeAfterNonFatalAbort); }
+    Y_UNIT_TEST(CommitRetryReplaysBrokenLocksAfterSplit) { CheckDistributedCommitRetry(ECommitRetryCase::ReplayBrokenLocksAfterSplit); }
     Y_UNIT_TEST(CommitRetryCoordinatorRestart) { CheckDistributedCommitRetry(ECommitRetryCase::CoordinatorRestart); }
     Y_UNIT_TEST(CommitRetryDelayedCoordinatorRestart) { CheckDistributedCommitRetry(ECommitRetryCase::DelayedCoordinatorRestart); }
 

@@ -557,6 +557,7 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
     index_path = "value_index/indexImplTable"
     index_checksum = table_checksum(pool, f"{paths['indexed']}/{index_path}")
     index_mode = ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_IMPORT
+    auto_mode = ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_AUTO
 
     with grpc.insecure_channel(ydb_endpoint) as channel:
         backup = BackupStorage(storage, tmp_path, channel, ydb_root)
@@ -609,13 +610,14 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
             backup.s3.delete_object(Bucket=backup.bucket, Key=f"{index_prefix}/{metadata_file}")
         else:
             (backup.directory / index_prefix / metadata_file).unlink()
-        backup.restore(
-            f"{ydb_root}/missing_index_metadata",
-            prefix="indexed",
-            index_population_mode=index_mode,
-            expected=CANCELLED,
-            issue=f"{index_prefix}/{metadata_file}",
-        )
+        for mode, suffix in ((index_mode, ""), (auto_mode, "_auto")):
+            backup.restore(
+                f"{ydb_root}/missing_index_metadata{suffix}",
+                prefix="indexed",
+                index_population_mode=mode,
+                expected=CANCELLED,
+                issue=f"{index_prefix}/{metadata_file}",
+            )
 
         scheme_file = "scheme.pb"
         scheme = text_format.Parse(
@@ -628,7 +630,7 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
         backup.restore(
             rebuilt,
             prefix="indexed",
-            index_population_mode=ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_AUTO,
+            index_population_mode=auto_mode,
         )
         assert table_rows(pool, rebuilt) == expected["indexed"]
         assert table_checksum(pool, f"{rebuilt}/{index_path}") == index_checksum

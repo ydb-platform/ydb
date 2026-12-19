@@ -10117,6 +10117,94 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         MaterializedIndex(Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO, EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST_FLAG(MaterializedIndexAutoFailsOnStorageError, Retryable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        const auto table = GenerateTestData(R"(
+            columns {
+              name: "key"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            columns {
+              name: "value"
+              type { optional_type { item { type_id: UTF8 } } }
+            }
+            primary_key: "key"
+            indexes {
+              name: "by_value"
+              index_columns: "value"
+              global_index {}
+            }
+        )");
+        const TString indexMetadata = R"({"version": 1, "table_checksum_enabled": true})";
+        const auto incompatibleIndex = GenerateTestData(R"(
+            columns {
+              name: "incompatible"
+              type { type_id: UTF8 }
+            }
+            primary_key: "incompatible"
+        )", {{"a", 1}}, "", indexMetadata);
+
+        using namespace NWrappers::NExternalStorage;
+        const TString failedKeySuffix = TStringBuilder()
+            << "/by_value/indexImplTable/"
+            << (Retryable ? NBackup::TableChecksumFileName : "metadata.json");
+        const char* cause = Retryable ? "injected S3 retry failure" : "injected S3 access denied";
+        ui32 failures = 0;
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != EvHeadObjectResponse) {
+                return TTestActorRuntime::EEventAction::PROCESS;
+            }
+            const auto* response = ev->Get<TEvHeadObjectResponse>();
+            if (!response->Key || !response->Key->EndsWith(failedKeySuffix)) {
+                return TTestActorRuntime::EEventAction::PROCESS;
+            }
+
+            ++failures;
+            if (Retryable) {
+                runtime.EnableScheduleForActor(ev->Recipient);
+            }
+            Aws::Client::AWSError<Aws::S3::S3Errors> error(
+                Retryable ? Aws::S3::S3Errors::NO_SUCH_KEY : Aws::S3::S3Errors::ACCESS_DENIED,
+                Retryable ? "NoSuchKey" : "AccessDenied", cause, Retryable);
+            error.SetResponseCode(
+                Retryable ? Aws::Http::HttpResponseCode::NOT_FOUND
+                          : Aws::Http::HttpResponseCode::FORBIDDEN);
+            ev.Reset(new IEventHandle(
+                ev->Recipient, ev->Sender,
+                new TEvHeadObjectResponse(
+                    response->Key, TEvHeadObjectResponse::TOutcome(std::move(error))),
+                ev->Flags, ev->Cookie));
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto backup = ConvertTestData({
+            {"/a", table},
+            {"/a/by_value/indexImplTable", incompatibleIndex},
+        });
+        if (Retryable) {
+            backup.emplace("/a" + failedKeySuffix, "{}");
+        }
+        const auto id = Run(runtime, env, std::move(backup), R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              number_of_retries: 1
+              index_population_mode: INDEX_POPULATION_MODE_AUTO
+              items {
+                source_prefix: "a"
+                destination_path: "/MyRoot/Table"
+              }
+            }
+        )", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(failures, Retryable ? 2 : 1);
+        const auto result = TestGetImport(runtime, id, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()), cause);
+    }
+
     Y_UNIT_TEST_FLAG(MaterializedIndexOldMetadata, EnableDataShardDirectPartImport) {
         MaterializedIndex(Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT, EnableDataShardDirectPartImport, R"({"version": 0})");
     }

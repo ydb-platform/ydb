@@ -1349,11 +1349,11 @@ namespace NKikimr {
             }
 
             void FillExtraStats(NDqProto::TDqTaskStats* stats, bool last, const NYql::NDq::TDqMeteringStats*) override {
-                if (!last) {
-                    return;
-                }
                 if (CollectCpuTime) {
                     stats->SetCpuTimeUs(stats->GetCpuTimeUs() + static_cast<ui64>(CpuTimeUs));
+                }
+                if (!last) {
+                    return;
                 }
                 // Report rows/bytes actually read from each index impl table (level,
                 // posting) and the main table, as accumulated from the inner read actors.

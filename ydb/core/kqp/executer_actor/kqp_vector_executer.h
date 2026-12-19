@@ -7,6 +7,8 @@
 
 namespace NKikimr::NKqp {
 
+struct TCurrentQueryResources;
+
 // A single local coordinator replaces the DQ stages of a checked vector
 // transaction. The owning data executer keeps authorization, snapshot selection,
 // cancellation, reply limits and session lifecycle. No tablet addresses are cached.
@@ -22,6 +24,7 @@ public:
     TMaybe<TString> Start(const TActorId& parent, NYql::NDq::IDqAsyncIoFactory& factory,
         const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId);
     bool Poll(NYql::NDq::TDqSerializedBatch& result);
+    void FillCurrentStats(TCurrentQueryResources& stats) const;
     void FinishStats(TQueryExecutionStats& stats);
 
 private:

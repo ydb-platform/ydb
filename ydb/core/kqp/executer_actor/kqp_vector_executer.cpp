@@ -4,6 +4,7 @@
 #include <ydb/core/base/appdata.h>
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -80,10 +81,11 @@ std::unique_ptr<TKqpVectorExecution> TKqpVectorExecution::Prepare(
         || settings.GetIndexSettings().vector_dimension() > 4096 || settings.OutputColumnsSize() > 16) {
         return nullptr;
     }
-    // This coordinator emits one bounded result part. Preserve tighter client
-    // chunk limits through the general executor's normal flow control.
+    // Let DQ stream the result when it may exceed one chunk.
     const ui64 resultBound = 1024 + ui64(settings.GetTopK()) * plan->ProjectionSize() * 64;
-    if (request.OutputChunkMaxSize && request.OutputChunkMaxSize < resultBound) {
+    const ui64 chunkLimit = request.OutputChunkMaxSize ? request.OutputChunkMaxSize
+        : NYql::NDq::GetDqExecutionSettings().FlowControl.MaxOutputChunkSize;
+    if (resultBound > chunkLimit) {
         return nullptr;
     }
     const ui64 maxTargetBytes = ui64(settings.GetIndexSettings().vector_dimension()) * sizeof(float) + 1;
@@ -267,6 +269,13 @@ bool TKqpVectorExecution::Poll(NYql::NDq::TDqSerializedBatch& result) {
         NMiniKQL::EValuePackerVersion::V0, NYql::DefaultDatumValidationMode);
     result = serializer.Serialize(projected, ResultType);
     return true;
+}
+
+void TKqpVectorExecution::FillCurrentStats(TCurrentQueryResources& stats) const {
+    NYql::NDqProto::TDqTaskStats sourceStats;
+    Input->FillExtraStats(&sourceStats, false, nullptr);
+    stats.CpuTimeUs += static_cast<ui64>(CpuTimeUs) + sourceStats.GetCpuTimeUs();
+    stats.ComputeMemoryBytes += Alloc->Alloc->GetLimit();
 }
 
 void TKqpVectorExecution::FinishStats(TQueryExecutionStats& stats) {

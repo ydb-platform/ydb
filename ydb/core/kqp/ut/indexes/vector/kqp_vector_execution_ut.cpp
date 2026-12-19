@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
@@ -15,6 +16,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         scoreTransport.SetName("_KqpEnableHnswScoreTransport");
         scoreTransport.SetValue("true");
         settings.SetKqpSettings({scoreTransport});
+        settings.FeatureFlags.SetEnableKqpRuntimeStats(true);
         // The level cache retains 10 MiB reservations under its own transaction.
         // Exclude it when asserting that per-query allocations return to zero.
         settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(0);
@@ -188,6 +190,25 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
         UNIT_ASSERT_C(chunked.IsSuccess(), chunked.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), chunkedBefore);
 
+        {
+            // At LIMIT 1024, 32 projected aliases exceed the default chunk bound.
+            TStringBuilder projection;
+            for (ui32 i = 0; i < 32; ++i) {
+                projection << (i ? ", " : "") << "UNWRAP(CAST(id AS String)) AS id" << i;
+            }
+            const auto beforeWide = started->Val();
+            const auto wide = query(true, 1, 1024, projection, "", true, NYdb::NQuery::EStatsMode::None, 4_MB);
+            UNIT_ASSERT_C(wide.IsSuccess(), wide.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeWide + 1);
+            const auto beforeDefault = fallback->Val();
+            const auto defaultChunked = query(true, 1, 1024, projection);
+            UNIT_ASSERT_C(defaultChunked.IsSuccess(), defaultChunked.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(fallback->Val(), beforeDefault + 1);
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeWide + 1);
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(defaultChunked.GetResultSet(0)),
+                NYdb::FormatResultSetYson(wide.GetResultSet(0)));
+        }
+
         const TVector<ui64> concurrentKeys{1, 2, 0, Max<ui64>()};
         TVector<TString> expectedConcurrent;
         for (ui64 key : concurrentKeys) {
@@ -215,6 +236,41 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(concurrent[i].GetResultSet(0)), expectedConcurrent[i]);
         }
         UNIT_ASSERT_VALUES_EQUAL(started->Val(), concurrentBefore + concurrentKeys.size());
+
+        {
+            const auto statsSession = kikimr.RunCall([&] { return client.GetSession().ExtractValueSync(); });
+            UNIT_ASSERT_C(statsSession.IsSuccess(), statsSession.GetIssues().ToString());
+            auto querySession = statsSession.GetSession();
+            NActors::TBlockEvents<TEvDataShard::TEvRead> blocked(*runtime, [](const auto& ev) {
+                return ev->Get()->Record.HasVectorTopK();
+            });
+            const auto beforeStats = started->Val();
+            auto pending = kikimr.RunInThreadPool([&] {
+                auto params = NYdb::TParamsBuilder().AddParam("$key").Uint64(1).Build()
+                    .AddParam("$limit").Uint64(3).Build().Build();
+                return querySession.ExecuteQuery(sql(true, "UNWRAP(CAST(id AS String)) AS id", ""),
+                    NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StaleRO()).CommitTx(), params,
+                    NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Minutes(5))).ExtractValueSync();
+            });
+            runtime->WaitFor("blocked vector read", [&] { return !blocked.empty(); }, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeStats + 1);
+
+            TVector<TCurrentExecStatsReport> reports;
+            const auto observeStats = runtime->AddObserver<TEvKqpExecuter::TEvCurrentExecutionStats>([&](auto& ev) {
+                reports.push_back(ev->Get()->Report);
+            });
+            runtime->WaitFor("periodic vector resource stats", [&] { return reports.size() >= 2; },
+                CurrentQueryStatsReportInterval * 2 + TDuration::Seconds(1));
+            UNIT_ASSERT(!pending.HasValue());
+            UNIT_ASSERT(reports[0].Stats.CpuTimeUs > 0);
+            UNIT_ASSERT(reports[0].Stats.ComputeMemoryBytes > 0);
+            UNIT_ASSERT(reports[1].Stats.ComputeMemoryBytes > 0);
+            UNIT_ASSERT_VALUES_EQUAL(reports[1].SequenceNo, reports[0].SequenceNo + 1);
+
+            blocked.Stop().Unblock();
+            const auto result = runtime->WaitFuture(pending);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
 
         // Hold only the posting read so cancellation happens after the native
         // coordinator starts. A following request must still work after late I/O.

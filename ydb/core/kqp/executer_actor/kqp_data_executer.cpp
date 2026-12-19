@@ -1033,6 +1033,7 @@ private:
         }
         Counters->Counters->VectorSpecializedStarted->Inc();
         Become(&TKqpDataExecuter::VectorExecuteState);
+        ScheduleVectorStats();
         PollVectorExecution();
     }
 
@@ -1041,6 +1042,7 @@ private:
             switch (ev->GetTypeRewrite()) {
                 hFunc(IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived, HandleVectorInput);
                 hFunc(IDqComputeActorAsyncInput::TEvAsyncInputError, HandleVectorError);
+                hFunc(TEvents::TEvWakeup, HandleVectorStats);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 IgnoreFunc(TEvKqpExecuter::TEvStreamDataAck);
                 default:
@@ -1060,6 +1062,19 @@ private:
 
     void HandleVectorError(IDqComputeActorAsyncInput::TEvAsyncInputError::TPtr& ev) {
         RuntimeError(NYql::NDq::DqStatusToYdbStatus(ev->Get()->FatalCode), ev->Get()->Issues);
+    }
+
+    void ScheduleVectorStats() {
+        if (StatsReportingSettings.CollectCurrentQueryStats) {
+            Schedule(GetUserRequestContext()->CurrentQueryStatsInterval, new TEvents::TEvWakeup());
+        }
+    }
+
+    void HandleVectorStats(TEvents::TEvWakeup::TPtr&) {
+        auto report = Stats->TakeCurrentStats();
+        VectorExecution->FillCurrentStats(report.Stats);
+        Send(Target, new TEvKqpExecuter::TEvCurrentExecutionStats(std::move(report)));
+        ScheduleVectorStats();
     }
 
     void PollVectorExecution() {

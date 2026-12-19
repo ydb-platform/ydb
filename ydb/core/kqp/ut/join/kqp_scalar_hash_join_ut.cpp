@@ -91,6 +91,7 @@ void CheckPlan(TQueryClient& client, const TString& query, bool expectScalarHash
     const TString plan(*result.GetStats()->GetPlan());
     if (expectScalarHashJoin) {
         UNIT_ASSERT_C(ast.Contains("ScalarHashJoin"), ast);
+        UNIT_ASSERT_C(ast.Contains("DqCnBroadcast"), ast);
         UNIT_ASSERT_C(plan.Contains("Join (ScalarHash)"), plan);
     } else {
         UNIT_ASSERT_C(!ast.Contains("ScalarHashJoin"), ast);

@@ -304,10 +304,14 @@ def test_partial_setup_cleanup_continues_after_drop_failure():
         if "QUERY" in sql:
             raise RuntimeError("drop failed")
 
-    workload.pool = SimpleNamespace(execute_with_retries=drop)
+    workload.workload = SimpleNamespace(execute_drop=drop)
     with pytest.raises(RuntimeError, match="drop failed"):
         workload.close()
-    assert dropped == ["DROP STREAMING QUERY `query`;", "DROP TOPIC `topic`;", "DROP TABLE `table`;"]
+    assert dropped == [
+        "DROP STREAMING QUERY IF EXISTS `query`;",
+        "DROP TOPIC IF EXISTS `topic`;",
+        "DROP TABLE IF EXISTS `table`;",
+    ]
 
 
 @pytest.mark.parametrize("restart", [False, True])

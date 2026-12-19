@@ -179,8 +179,11 @@ class StreamLookupWorkload:
             self.create_table(scenario)
         for scenario in SCENARIOS:
             condition = "i.key = r.grp" if scenario.multi_match else "i.tenant = r.tenant AND i.key = r.id"
+            path = f"{self.prefix}/slj_{scenario.name}"
+            if self.workload.cleanup_prefix:
+                self.created["STREAMING QUERY"].append(path)
             self.pool.execute_with_retries(f"""
-                CREATE STREAMING QUERY `{self.prefix}/slj_{scenario.name}` AS DO BEGIN
+                CREATE STREAMING QUERY `{path}` AS DO BEGIN
                     $input = SELECT * FROM `{self.input_topic}` WITH (
                         FORMAT='json_each_row',
                         SCHEMA (seq Uint64 NOT NULL, batch Uint64 NOT NULL,
@@ -195,7 +198,8 @@ class StreamLookupWorkload:
                     SELECT Unwrap(Yson::SerializeJson(Yson::From(TableRow()))) FROM $joined;
                 END DO;
             """)
-            self.created["STREAMING QUERY"].append(f"{self.prefix}/slj_{scenario.name}")
+            if not self.workload.cleanup_prefix:
+                self.created["STREAMING QUERY"].append(path)
         self.reader = self.driver.topic_client.reader(self.output_topic, self.consumer)
         for i in range(self.workload.partitions_count):
             self.writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
@@ -535,14 +539,14 @@ class StreamLookupWorkload:
         handles = [*self.writers, *([self.reader] if self.reader is not None else [])]
         for handle in handles:
             try:
-                handle.close(flush=False, timeout=10)
+                handle.close(flush=False, timeout=self.workload.cleanup_timeout(2))
             except Exception as error:
                 logger.exception("SLJ handle cleanup failed")
                 errors.append(error)
         for kind, paths in self.created.items():
             for path in reversed(paths):
                 try:
-                    self.pool.execute_with_retries(f"DROP {kind} `{path}`;")
+                    self.workload.execute_drop(f"DROP {kind} IF EXISTS `{path}`;")
                 except Exception as error:
                     logger.exception("SLJ cleanup failed for %s %s", kind, path)
                     errors.append(error)

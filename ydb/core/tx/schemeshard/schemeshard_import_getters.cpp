@@ -151,21 +151,42 @@ protected:
             return true;
         }
 
+<<<<<<< HEAD
         LOG_E("Error at '" << marker << "'"
             << ": self# " << this->SelfId()
             << ", error# " << result);
         MaybeRetry(result.GetError());
+=======
+        YDB_LOG_ERROR("Error at '" << marker << "'",
+            {"self", this->SelfId()},
+            {"key", CurrentRequestKey},
+            {"error", result},
+        );
+        MaybeRetry(result.GetError(), IsNoSuchKeyError(result));
+>>>>>>> 3e19a964fcc (KIKIMR-27634 Preserve read failures during index import)
 
         return false;
     }
 
-    void MaybeRetry(const Aws::S3::S3Error& error) {
+    void MaybeRetry(const Aws::S3::S3Error& error, bool missingKey) {
         const auto shouldRetry = NWrappers::ShouldRetry(error);
         if (Attempt < Retries && shouldRetry) {
             Delay = Min(Delay * ++Attempt, MaxDelay);
             this->Schedule(Delay, new TEvents::TEvWakeup());
         } else {
+<<<<<<< HEAD
             Reply(shouldRetry ? Ydb::StatusIds::EXTERNAL_ERROR : Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << StoragePrefix << " error: " << error);
+=======
+            const TString message = TStringBuilder()
+                << CurrentRequestKey << ": " << StoragePrefix << " error: " << error;
+            if (missingKey && !shouldRetry) {
+                ReplyInvalidBackup(message);
+            } else {
+                Reply(
+                    shouldRetry ? Ydb::StatusIds::EXTERNAL_ERROR : Ydb::StatusIds::BAD_REQUEST,
+                    message);
+            }
+>>>>>>> 3e19a964fcc (KIKIMR-27634 Preserve read failures during index import)
         }
     }
 
@@ -227,6 +248,10 @@ protected:
 
     virtual void Reply(Ydb::StatusIds::StatusCode statusCode = Ydb::StatusIds::SUCCESS, const TString& error = TString()) = 0;
 
+    virtual void ReplyInvalidBackup(const TString& error) {
+        Reply(Ydb::StatusIds::BAD_REQUEST, error);
+    }
+
     void HandleChecksum(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
         const auto& result = ev->Get()->Result;
 
@@ -255,9 +280,11 @@ protected:
 
         TString expectedChecksum = msg.Body.substr(0, msg.Body.find(' '));
         if (expectedChecksum != CurrentObjectChecksum) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Checksum mismatch for " << CurrentObjectKey
-                << " expected# " << expectedChecksum
-                << ", got# " << CurrentObjectChecksum);
+            return ReplyInvalidBackup(
+                TStringBuilder()
+                    << "Checksum mismatch for " << CurrentObjectKey
+                    << " expected# " << expectedChecksum
+                    << ", got# " << CurrentObjectChecksum);
         }
 
         ChecksumValidatedCallback();
@@ -651,19 +678,21 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             metadata = NBackup::TMetadata::Deserialize(content);
         } catch (const std::exception& e) {
 <<<<<<< HEAD
+<<<<<<< HEAD
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed to parse metadata: " << e.what());
 =======
             return Reply(Ydb::StatusIds::BAD_REQUEST,
+=======
+            return ReplyInvalidBackup(
+>>>>>>> 3e19a964fcc (KIKIMR-27634 Preserve read failures during index import)
                 TStringBuilder() << key << ": failed to parse metadata: " << e.what());
 >>>>>>> 946a930ba04 (KIKIMR-27634 Add table checksums for materialized indexes)
         }
 
         const auto& checksumParseError = metadata.GetTableChecksumParseError();
         if (ImportInfo->ShouldValidateTableChecksum() && checksumParseError) {
-            return Reply(
-                Ydb::StatusIds::BAD_REQUEST,
-                TStringBuilder()
-                    << key << ": failed to parse metadata: " << checksumParseError);
+            return ReplyInvalidBackup(
+                TStringBuilder() << key << ": failed to parse metadata: " << checksumParseError);
         }
 
         if (!DownloadingIndexMetadataIdx) {
@@ -783,20 +812,20 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         constexpr i64 MaxTableChecksumSize = 1024;
 
         const auto& result = ev->Get()->Result;
-        if (IsNoSuchKeyError(result)) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, TableChecksumKey + ": missing table checksum file");
+        if (IsNoSuchKeyError(result)
+            && (!DownloadingIndexMetadataIdx || !NWrappers::ShouldRetry(result.GetError())))
+        {
+            return ReplyInvalidBackup(TableChecksumKey + ": missing table checksum file");
         }
         if (!CheckResult(result, "HeadObject")) {
             return;
         }
         const auto size = result.GetResult().GetContentLength();
         if (size <= 0) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, TableChecksumKey + ": empty table checksum file");
+            return ReplyInvalidBackup(TableChecksumKey + ": empty table checksum file");
         }
         if (size > MaxTableChecksumSize) {
-            return Reply(
-                Ydb::StatusIds::BAD_REQUEST,
-                TableChecksumKey + ": table checksum file is too large");
+            return ReplyInvalidBackup(TableChecksumKey + ": table checksum file is too large");
         }
         TableChecksumSize = size;
         DownloadTableChecksum();
@@ -817,7 +846,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         try {
             metadata.SetTableChecksum(NBackup::ParseTableChecksumFile(content));
         } catch (const std::exception& e) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << TableChecksumKey << ": " << e.what());
+            return ReplyInvalidBackup(TStringBuilder() << TableChecksumKey << ": " << e.what());
         }
         auto nextStep = [this] {
             if (DownloadingIndexMetadataIdx) {
@@ -1200,14 +1229,18 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             << ", success# " << success
             << ", error# " << error);
 
-        if (!success && DownloadingIndexMetadataIdx) {
+        Send(ReplyTo, new TEvPrivate::TEvImportSchemeReady(ImportInfo->Id, ItemIdx, success, error));
+        PassAway();
+    }
+
+    void ReplyInvalidBackup(const TString& error) override {
+        if (DownloadingIndexMetadataIdx) {
             auto& indexes = ImportInfo->Items.at(ItemIdx).MaterializedIndexes;
             indexes.at(*DownloadingIndexMetadataIdx).ChecksumIssue = error;
             return ContinueAfterIndexMetadata();
         }
 
-        Send(ReplyTo, new TEvPrivate::TEvImportSchemeReady(ImportInfo->Id, ItemIdx, success, error));
-        PassAway();
+        Reply(Ydb::StatusIds::BAD_REQUEST, error);
     }
 
     void ListChangefeeds() {

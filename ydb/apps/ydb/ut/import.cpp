@@ -528,6 +528,11 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/source/create_external_data_source.sql.sha256");
         PutS3Object("/" + TEST_BUCKET + "/source/prefix/skip_source/create_external_data_source.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/old_scheme.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/old_create_view.sql");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_coordination_node.pb");
+        PutS3Object("/" + TEST_BUCKET + "/source/prefix/nested/old_create_external_data_source.sql");
 
         const TString s3Endpoint = GetS3Endpoint();
 

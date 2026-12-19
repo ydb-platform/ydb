@@ -138,25 +138,16 @@ public:
     {
         Y_ENSURE(room < PageCollections.size());
 
-        auto total = PageCollections[room]->PageCollection->Total();
-
-        TVector<TPageId> pages(total);
-        for (size_t i : xrange(total)) {
-            pages[i] = i;
+        const auto& collection = PageCollections[room];
+        const auto total = collection->PageCollection->Total();
+        TVector<TPageId> pages(::Reserve(total));
+        for (TPageId pageId : xrange(total)) {
+            if (collection->GetPageType(pageId) != EPage::Globs) {
+                pages.push_back(pageId);
+            }
         }
 
         return pages;
-    }
-
-    static TVector<TIntrusivePtr<TPageCollection>> Construct(TVector<TPageCollectionComponents> components)
-    {
-        TVector<TIntrusivePtr<TPageCollection>> pageCollections;
-
-        for (auto &one: components) {
-            pageCollections.emplace_back(new TPageCollection(std::move(one.PageCollection)));
-        }
-
-        return pageCollections;
     }
 
     static TArrayRef<const TIntrusivePtr<TPageCollection>> Storages(const TPartView &partView)

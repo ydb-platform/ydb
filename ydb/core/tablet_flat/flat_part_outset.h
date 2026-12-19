@@ -9,10 +9,7 @@ namespace NTable {
     struct TPageCollectionComponents {
         // fully identified by this LargeGlobId
         NPageCollection::TLargeGlobId LargeGlobId;
-        // loaded meta page
-        TIntrusiveConstPtr<NPageCollection::TPageCollection> PageCollection;
-
-        void ParsePageCollection(TSharedData meta);
+        TSharedData RawMeta;
     };
 
     struct TPartComponents {
@@ -27,6 +24,7 @@ namespace NTable {
         TString Legacy;
         // Opaque app. defined bundle overlay
         TString Opaque;
+        TVector<TString> Deltas;
         // Optional underlying part epoch
         TEpoch Epoch;
 

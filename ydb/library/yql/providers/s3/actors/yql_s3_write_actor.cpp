@@ -32,16 +32,7 @@
 #include <library/cpp/string_utils/quote/quote.h>
 #include <library/cpp/xml/document/xml-document.h>
 
-#define LOG_E(name, stream) \
-    LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_W(name, stream) \
-    LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_I(name, stream) \
-    LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_D(name, stream) \
-    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_T(name, stream) \
-    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -169,8 +160,13 @@ public:
 
     void Bootstrap(const TActorId& parentId) {
         ParentId = parentId;
-        LOG_D("TS3FileWriteActor",
-            "Bootstrap by " << ParentId << " for Key: [" << Key << "], Url: [" << Url << "], request id: [" << RequestId << "]");
+        YDB_LOG_DEBUG("TS3FileWriteActor Bootstrap by for Key: Url: request id",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"parentId", ParentId},
+            {"key", Key},
+            {"url", Url},
+            {"requestId", RequestId});
         try {
             BeginPartsUpload(Credentials.GetAuthInfo());
         } catch (...) {
@@ -207,10 +203,18 @@ public:
     void PassAway() override {
         if (InFlight || !Parts->Empty()) {
             SafeAbortMultipartUpload();
-            LOG_W("TS3FileWriteActor", "PassAway: but NOT finished, InFlight: " << InFlight << ", Parts: " << Parts->Size() << ", Sealed: "
-                                                                                << Parts->IsSealed() << ", request id: [" << RequestId << "]");
+            YDB_LOG_WARN("TS3FileWriteActor PassAway: but NOT finished, request id",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"inFlight", InFlight},
+                {"parts", Parts->Size()},
+                {"sealed", Parts->IsSealed()},
+                {"requestId", RequestId});
         } else {
-            LOG_D("TS3FileWriteActor", "PassAway: request id: [" << RequestId << "]");
+            YDB_LOG_DEBUG("TS3FileWriteActor PassAway: request id",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"requestId", RequestId});
         }
         TActorBootstrapped<TS3FileWriteActor>::PassAway();
     }
@@ -376,12 +380,16 @@ private:
     static void OnMultipartUploadAbort(
         TActorSystem* actorSystem, TActorId selfId, const TTxId& TxId, const TString& requestId, IHTTPGateway::TResult&& result) {
         if (!result.Issues) {
-            LOG_DEBUG_S(*actorSystem, NKikimrServices::KQP_COMPUTE,
-                "TS3FileWriteActor: " << selfId << ", TxId: " << TxId << ". " << "Multipart upload aborted, request id: [" << requestId << "]");
+            YDB_LOG_DEBUG_CTX(*actorSystem, "Multipart upload aborted, request id",
+                {"TS3FileWriteActor", selfId},
+                {"txId", TxId},
+                {"requestId", requestId});
         } else {
-            LOG_WARN_S(*actorSystem, NKikimrServices::KQP_COMPUTE,
-                "TS3FileWriteActor: " << selfId << ", TxId: " << TxId << ". " << "Failed to abort multipart upload, request id: [" << requestId
-                                      << "], issues: " << result.Issues.ToString());
+            YDB_LOG_WARN_CTX(*actorSystem, "Failed to abort multipart upload, request id",
+                {"TS3FileWriteActor", selfId},
+                {"txId", TxId},
+                {"requestId", requestId},
+                {"issues", result.Issues});
         }
     }
 
@@ -470,7 +478,10 @@ private:
         try {
             AbortMultipartUpload(Credentials.GetAuthInfo());
         } catch (...) {
-            LOG_W("TS3FileWriteActor", "Failed to abort multipart upload, error: " << CurrentExceptionMessage());
+            YDB_LOG_WARN("TS3FileWriteActor Failed to abort multipart upload",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"error", CurrentExceptionMessage()});
         }
     }
 
@@ -574,7 +585,9 @@ public:
     static constexpr char ActorName[] = "S3_WRITE_ACTOR";
 
     void Bootstrap() {
-        LOG_D("TS3WriteActor", "Bootstrap");
+        YDB_LOG_DEBUG("TS3WriteActor Bootstrap",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         Become(&TS3WriteActorBase::StateFunc);
     }
 
@@ -683,14 +696,19 @@ private:
     void Handle(TEvPrivate::TEvUploadError::TPtr& result) {
         auto status = result->Get()->Status;
         auto issues = std::move(result->Get()->Issues);
-        LOG_W("TS3WriteActor",
-            "TEvUploadError, status: " << NDqProto::StatusIds::StatusCode_Name(status) << ", issues: " << issues.ToOneLineString());
+        YDB_LOG_WARN("TS3WriteActor TEvUploadError",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"status", NDqProto::StatusIds::StatusCode_Name(status)},
+            {"issues", issues.ToOneLineString()});
         OnFatalError(std::move(issues), status);
     }
 
     void FinishIfNeeded() const {
         if (FileWriteActors.empty() && Finished) {
-            LOG_D("TS3WriteActor", "Finished, notify owner");
+            YDB_LOG_DEBUG("TS3WriteActor Finished, notify owner",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             Callbacks->OnAsyncOutputFinished(OutputIndex);
         }
     }
@@ -724,7 +742,9 @@ private:
             return;
         }
         if (GetFreeSpace() > 0) {
-            LOG_D("TS3WriteActor", "Has free space, notify owner");
+            YDB_LOG_DEBUG("TS3WriteActor Has free space, notify owner",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             Callbacks->ResumeExecution();
             return;
         }
@@ -775,9 +795,14 @@ private:
         FileWritesInProgress.clear();
 
         if (fileWriterCount) {
-            LOG_W("TS3WriteActor", "PassAway: " << " with " << fileWriterCount << " NOT finished FileWriter(s)");
+            YDB_LOG_WARN("TS3WriteActor PassAway: with NOT finished FileWriter(s)",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"fileWriterCount", fileWriterCount});
         } else {
-            LOG_D("TS3WriteActor", "PassAway");
+            YDB_LOG_DEBUG("TS3WriteActor PassAway",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
         }
 
         TBase::PassAway();

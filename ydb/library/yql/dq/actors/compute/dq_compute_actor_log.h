@@ -5,20 +5,36 @@
 #   error log macro definition clash
 #endif
 
-#define CA_LOG_T(s) \
-    LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG_D(s) \
-    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG_I(s) \
-    LOG_INFO_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG_W(s) \
-    LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG_N(s) \
-    LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG_E(s) \
-    LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG_C(s) \
-    LOG_CRIT_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
-#define CA_LOG(prio, s) \
-    LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, this->LogPrefix << s)
+#define CA_LOG_T(s)                                         \
+    YDB_LOG_TRACE_COMP(NKikimrServices::KQP_COMPUTE, "",    \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG_D(s)                                         \
+    YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_COMPUTE, "",    \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG_I(s)                                         \
+    YDB_LOG_INFO_COMP(NKikimrServices::KQP_COMPUTE, "",     \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG_W(s)                                         \
+    YDB_LOG_WARN_COMP(NKikimrServices::KQP_COMPUTE, "",     \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG_N(s)                                         \
+    YDB_LOG_NOTICE_COMP(NKikimrServices::KQP_COMPUTE, "",   \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG_E(s)                                         \
+    YDB_LOG_ERROR_COMP(NKikimrServices::KQP_COMPUTE, "",    \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG_C(s)                                         \
+    YDB_LOG_CRIT_COMP(NKikimrServices::KQP_COMPUTE, "",     \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
+#define CA_LOG(prio, s)                                     \
+    YDB_LOG_COMP(prio, NKikimrServices::KQP_COMPUTE, "",    \
+        {"logPrefix", this->LogPrefix},                     \
+        {"s", TStringBuilder() << s})
 

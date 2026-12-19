@@ -5,20 +5,7 @@
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/dq/common/rope_over_buffer.h>
 
-
-#define LOG_D(s) \
-    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s)
-#define LOG_I(s) \
-    LOG_INFO_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s)
-#define LOG_N(s) \
-    LOG_NOTICE_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s)
-#define LOG_E(s) \
-    LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s)
-#define LOG_C(s) \
-    LOG_CRIT_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s)
-#define LOG_T(s) \
-    LOG_TRACE_S(*NActors::TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ", task: " << TaskId << ". " << s)
-
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -118,19 +105,26 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvChannelData::TPtr& ev)
         channelData.Proto.MutableData()->SetRows(channelData.Proto.GetData().GetChunks());
     }
 
-    LOG_T("Received input for channelId: " << channelId
-        << ", seqNo: " << record.GetSeqNo()
-        << ", size: " << channelData.Proto.GetData().GetRaw().size()
-        << ", chunks: " << channelData.Proto.GetData().GetChunks()
-        << ", watermark: " << channelData.Proto.HasWatermark()
-        << ", checkpoint: " << channelData.Proto.HasCheckpoint()
-        << ", finished: " << channelData.Proto.GetFinished()
-        << ", from: " << ev->Sender
-        << ", expected seqNo: " << (inputChannel.LastRecvSeqNo + 1));
+    YDB_LOG_TRACE("Received input",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", channelId},
+        {"#_,_seqNo", record.GetSeqNo()},
+        {"size", channelData.Proto.GetData().GetRaw().size()},
+        {"chunks", channelData.Proto.GetData().GetChunks()},
+        {"watermark", channelData.Proto.HasWatermark()},
+        {"checkpoint", channelData.Proto.HasCheckpoint()},
+        {"finished", channelData.Proto.GetFinished()},
+        {"from", ev->Sender},
+        {"expectedSeqNo", (inputChannel.LastRecvSeqNo + 1)});
 
     if (record.GetSeqNo() != inputChannel.LastRecvSeqNo + 1) {
-        LOG_E("Unexpected input channelId: " << channelId << " seqNo: " << record.GetSeqNo()
-            << ", expected: " << (inputChannel.LastRecvSeqNo + 1));
+        YDB_LOG_ERROR("Unexpected input",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId},
+            {"seqNo", record.GetSeqNo()},
+            {"expected", (inputChannel.LastRecvSeqNo + 1)});
         return;
     }
 
@@ -150,17 +144,27 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvChannelData::TPtr& ev)
     }
 
     if (inputChannel.RetryState && !inputChannel.InFlight.empty()) {
-        LOG_D("Received all retried messages for input channelId: " << channelId);
+        YDB_LOG_DEBUG("Received all retried messages for input",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId});
         inputChannel.RetryState.reset();
     }
 
     if (inputChannel.RetryState) {
-        LOG_D("Waiting for input channelId: " << channelId
-            << " messages: " << InFlightMessagesStr(inputChannel.InFlight));
+        YDB_LOG_DEBUG("Waiting for input",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId},
+            {"messages", InFlightMessagesStr(inputChannel.InFlight)});
     }
 
     if (channelData.Proto.GetFinished()) {
-        LOG_D("Finish input channelId: " << channelId << ", from: " << *inputChannel.Peer);
+        YDB_LOG_DEBUG("Finish input",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId},
+            {"from", *inputChannel.Peer});
         inputChannel.Finished = true;
     }
 
@@ -172,11 +176,14 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvChannelDataAck::TPtr& 
 
     TOutputChannelState& outputChannel = OutCh(record.GetChannelId());
 
-    LOG_T("Received channel data ack for channelId: " << record.GetChannelId()
-        << ", seqNo: " << record.GetSeqNo()
-        << ", lastSentSeqNo: " << outputChannel.LastSentSeqNo
-        << ", freeSpace: " << record.GetFreeSpace()
-        << ", early finish: " << record.GetFinish());
+    YDB_LOG_TRACE("Received channel data ack for early",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", record.GetChannelId()},
+        {"seqNo", record.GetSeqNo()},
+        {"lastSentSeqNo", outputChannel.LastSentSeqNo},
+        {"freeSpace", record.GetFreeSpace()},
+        {"finish", record.GetFinish()});
 
     YQL_ENSURE(record.GetSeqNo() <= outputChannel.LastSentSeqNo);
 
@@ -202,39 +209,60 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvChannelDataAck::TPtr& 
 
     outputChannel.PeerState.ActualizeFreeSpace(record.GetFreeSpace());
 
-    LOG_T("PeerState, peerState:(" << outputChannel.PeerState.DebugString() << ")"
-        << ", sentSeqNo: " << outputChannel.LastSentSeqNo
-        << ", ackSeqNo: " << record.GetSeqNo());
+    YDB_LOG_TRACE("PeerState, peerState:(",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"#_outputChannel.PeerState.DebugString", outputChannel.PeerState.DebugString()},
+        {"sentSeqNo", outputChannel.LastSentSeqNo},
+        {"ackSeqNo", record.GetSeqNo()});
 
     if (outputChannel.RetryState && outputChannel.InFlight.empty()) {
-        LOG_D("Received all retried messages for output channelId: " << record.GetChannelId());
+        YDB_LOG_DEBUG("Received all retried messages for output",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", record.GetChannelId()});
         outputChannel.RetryState.reset();
     }
 
     if (outputChannel.RetryState) {
-        LOG_D("Waiting for output channelId: " << record.GetChannelId()
-            << " messages: " << InFlightMessagesStr(outputChannel.InFlight));
+        YDB_LOG_DEBUG("Waiting for output",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", record.GetChannelId()},
+            {"messages", InFlightMessagesStr(outputChannel.InFlight)});
         return;
     }
 
-    LOG_T("Resume compute actor");
+    YDB_LOG_TRACE("Resume compute actor",
+        {"txId", TxId},
+        {"task", TaskId});
     Cbs->ResumeExecution(EResumeSource::ChannelsHandleWork);
 }
 
 void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelData::TPtr& ev) {
     auto* msg = ev->Get();
-    LOG_T("Resend channel data events for output channelId: " << msg->ChannelId
-        << ", seqNo: [" << msg->FromSeqNo << ".." << msg->ToSeqNo << ']');
+    YDB_LOG_TRACE("Resend channel data events for output seqNo",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", msg->ChannelId},
+        {"#_msg->FromSeqNo", msg->FromSeqNo},
+        {"#_msg->ToSeqNo", msg->ToSeqNo});
 
     TOutputChannelState& outputChannel = OutCh(msg->ChannelId);
 
     if (!outputChannel.RetryState) {
-        LOG_D("Output channelId: " << msg->ChannelId << " does not have retry state");
+        YDB_LOG_DEBUG("Output does not have retry state",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", msg->ChannelId});
         return;
     }
 
     if (!outputChannel.RetryState->RetryScheduled) {
-        LOG_E("Output channelId: " << msg->ChannelId << " does not have scheduled retry event");
+        YDB_LOG_ERROR("Output does not have scheduled retry event",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", msg->ChannelId});
         return;
     }
 
@@ -246,7 +274,11 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelData::TPtr
         ui64 seqNo = inFlight.first;
 
         if (seqNo < msg->FromSeqNo || seqNo > msg->ToSeqNo) {
-            LOG_E("Output channelId: " << msg->ChannelId << " has unexpected inflight message seqNo: " << seqNo);
+            YDB_LOG_ERROR("Output has unexpected inflight message",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"channelId", msg->ChannelId},
+                {"seqNo", seqNo});
         }
 
         auto retryEv = MakeHolder<TEvDqCompute::TEvChannelData>();
@@ -262,11 +294,14 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelData::TPtr
         data->SetChannelId(msg->ChannelId);
         data->SetFinished(inFlight.second.Finished);
 
-        LOG_D("Resending data chunk, channelId: " << msg->ChannelId
-            << ", peer: " << *outputChannel.Peer
-            << ", data size: " << inFlight.second.Data.PayloadSize()
-            << ", seqNo: " << seqNo
-            << ", finished: " << inFlight.second.Finished);
+        YDB_LOG_DEBUG("Resending data chunk, data",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", msg->ChannelId},
+            {"peer", *outputChannel.Peer},
+            {"size", inFlight.second.Data.PayloadSize()},
+            {"seqNo", seqNo},
+            {"finished", inFlight.second.Finished});
 
         ui32 flags = CalcMessageFlags(*outputChannel.Peer);
         Send(*outputChannel.Peer, retryEv.Release(), flags, /* cookie */ msg->ChannelId);
@@ -276,18 +311,28 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelData::TPtr
 
 void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelDataAck::TPtr& ev) {
     auto* msg = ev->Get();
-    LOG_D("Resend channel data ack events for input channelId: " << msg->ChannelId
-        << ", seqNo: [" << msg->FromSeqNo << ".." << msg->ToSeqNo << ']');
+    YDB_LOG_DEBUG("Resend channel data ack events for input seqNo",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", msg->ChannelId},
+        {"#_msg->FromSeqNo", msg->FromSeqNo},
+        {"#_msg->ToSeqNo", msg->ToSeqNo});
 
     TInputChannelState& inputChannel = InCh(msg->ChannelId);
 
     if (!inputChannel.RetryState) {
-        LOG_E("Input channelId: " << msg->ChannelId << " does not have retry state");
+        YDB_LOG_ERROR("Input does not have retry state",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", msg->ChannelId});
         return;
     }
 
     if (!inputChannel.RetryState->RetryScheduled) {
-        LOG_E("Input channelId: " << msg->ChannelId << " does not have scheduled retry event");
+        YDB_LOG_ERROR("Input does not have scheduled retry event",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", msg->ChannelId});
         return;
     }
 
@@ -296,7 +341,11 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelDataAck::T
     for (auto& inFlight : inputChannel.InFlight) {
         ui64 seqNo = inFlight.first;
         if (seqNo < msg->FromSeqNo || seqNo > msg->ToSeqNo) {
-            LOG_E("Input channelId: " << msg->ChannelId << " has unexpected inflight message seqNo: " << seqNo);
+            YDB_LOG_ERROR("Input has unexpected inflight message",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"channelId", msg->ChannelId},
+                {"seqNo", seqNo});
         }
 
         if (Y_UNLIKELY(inputChannel.Stats)) {
@@ -308,10 +357,13 @@ void TDqComputeActorChannels::HandleWork(TEvDqCompute::TEvRetryChannelDataAck::T
         retryEv->Record.SetChannelId(msg->ChannelId);
         retryEv->Record.SetFreeSpace(Cbs->GetInputChannelFreeSpace(msg->ChannelId));
 
-        LOG_D("Resending data chunk ack, channelId: " << msg->ChannelId
-            << ", peer: " << *inputChannel.Peer
-            << ", seqNo: " << seqNo
-            << ", freeSpace: " << retryEv->Record.GetFreeSpace());
+        YDB_LOG_DEBUG("Resending data chunk ack",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", msg->ChannelId},
+            {"peer", *inputChannel.Peer},
+            {"seqNo", seqNo},
+            {"freeSpace", retryEv->Record.GetFreeSpace()});
 
         ui32 flags = CalcMessageFlags(*inputChannel.Peer);
         Send(*inputChannel.Peer, retryEv.Release(), flags, /* cookie */ msg->ChannelId);
@@ -331,7 +383,12 @@ void TDqComputeActorChannels::HandleWork(TEvents::TEvUndelivered::TPtr& ev) {
     }
 
     if (sourceType == TEvDq::TEvAbortExecution::EventType) {
-        LOG_N("Ignoring undelivered event: " << sourceType << ", cookie: " << ev->Cookie << ", reason: " << reason);
+        YDB_LOG_NOTICE("Ignoring undelivered",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"event", sourceType},
+            {"cookie", ev->Cookie},
+            {"reason", reason});
         return;
     }
 
@@ -339,13 +396,19 @@ void TDqComputeActorChannels::HandleWork(TEvents::TEvUndelivered::TPtr& ev) {
         << ", cookie: " << ev->Cookie
         << ", reason: " << reason;
 
-    LOG_E(message);
+    YDB_LOG_ERROR("",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"message", message});
     return InternalError(message);
 }
 
 void TDqComputeActorChannels::HandleWork(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
     ui32 nodeId = ev->Get()->NodeId;
-    LOG_E("Handle node disconnect: " << nodeId);
+    YDB_LOG_ERROR("Handle node",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"disconnect", nodeId});
 
     if (TrackingNodes.erase(nodeId) == 0) {
         return;
@@ -364,8 +427,11 @@ void TDqComputeActorChannels::HandleWork(TEvInterconnect::TEvNodeDisconnected::T
 
         inputChannel.second.PollRequest.reset();
 
-        LOG_E("Disconnected node for input channelId: " << inputChannel.first
-            << ", retry inflight events: " << InFlightMessagesStr(inputChannel.second.InFlight));
+        YDB_LOG_ERROR("Disconnected node for input retry inflight",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", inputChannel.first},
+            {"events", InFlightMessagesStr(inputChannel.second.InFlight)});
 
         if (!inputChannel.second.InFlight.empty()) {
             bool success = ScheduleRetryForChannel<TInputChannelState, TEvDqCompute::TEvRetryChannelDataAck>(
@@ -381,8 +447,11 @@ void TDqComputeActorChannels::HandleWork(TEvInterconnect::TEvNodeDisconnected::T
             continue;
         }
 
-        LOG_E("Disconnected node for output channelId: " << outputChannel.first
-            << ", retry inflight events: " << InFlightMessagesStr(outputChannel.second.InFlight));
+        YDB_LOG_ERROR("Disconnected node for output retry inflight",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", outputChannel.first},
+            {"events", InFlightMessagesStr(outputChannel.second.InFlight)});
 
         if (!outputChannel.second.InFlight.empty()) {
             bool success = ScheduleRetryForChannel<TOutputChannelState, TEvDqCompute::TEvRetryChannelData>(
@@ -398,13 +467,20 @@ void TDqComputeActorChannels::HandleUndeliveredEvChannelData(ui64 channelId, NAc
     TOutputChannelState& outputChannel = OutCh(channelId);
 
     if (outputChannel.Finished && outputChannel.EarlyFinish && !SupportCheckpoints) {
-        LOG_I("Ignore undelivered TEvChannelData event due to early finish, channelId: " << channelId);
+        YDB_LOG_INFO("Ignore undelivered TEvChannelData event due to early finish",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId});
         outputChannel.InFlight.clear();
         Cbs->ResumeExecution(EResumeSource::ChannelsHandleUndeliveredData);
         return;
     }
 
-    LOG_N("Handle undelivered event: TEvChannelData, channelId: " << channelId << ", reason: " << reason);
+    YDB_LOG_NOTICE("Handle undelivered event: TEvChannelData",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", channelId},
+        {"reason", reason});
 
     if (reason == TEvents::TEvUndelivered::ReasonActorUnknown) {
         return RuntimeError("Output channel actor is unavailable");
@@ -428,14 +504,21 @@ void TDqComputeActorChannels::HandleUndeliveredEvChannelDataAck(ui64 channelId, 
     inputChannel.PollRequest.reset();
 
     if (inputChannel.Finished && !SupportCheckpoints) {
-        LOG_I("Handle undelivered event: TEvChannelDataAck, channelId: " << channelId << ", reason: " << reason
-            << ". Ignore, channel is finished.");
+        YDB_LOG_INFO("Handle undelivered event: TEvChannelDataAck, Ignore, channel is finished",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId},
+            {"reason", reason});
         inputChannel.InFlight.clear();
         Cbs->ResumeExecution(EResumeSource::ChannelsHandleUndeliveredAck);
         return;
     }
 
-    LOG_N("Handle undelivered event: TEvChannelDataAck, channelId: " << channelId << ", reason: " << reason);
+    YDB_LOG_NOTICE("Handle undelivered event: TEvChannelDataAck",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", channelId},
+        {"reason", reason});
 
     if (reason == TEvents::TEvUndelivered::ReasonActorUnknown) {
         return RuntimeError("Input channel actor is unavailable");
@@ -462,7 +545,10 @@ bool TDqComputeActorChannels::ScheduleRetryForChannel(TChannelState& channel, TI
 
     auto retryAt = channel.RetryState->CalcNextRetry(now);
     if (!retryAt) {
-        LOG_E("Delivery interval exceeded for channelId: " << channel.ChannelId);
+        YDB_LOG_ERROR("Delivery interval exceeded",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channel.ChannelId});
         RuntimeError("channel delivery interval exceeded");
         return false;
     }
@@ -472,8 +558,12 @@ bool TDqComputeActorChannels::ScheduleRetryForChannel(TChannelState& channel, TI
     if (!channel.RetryState->RetryScheduled) {
         channel.RetryState->RetryScheduled = true;
         auto retryAfter = *retryAt - now;
-        LOG_D("Retry #" << channel.RetryState->AttemptNo << " scheduled on " << retryAt
-            << ", deadline: " << channel.RetryState->Deadline);
+        YDB_LOG_DEBUG("Retry scheduled",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"#_channel.RetryState->AttemptNo", channel.RetryState->AttemptNo},
+            {"retryAt", retryAt},
+            {"deadline", channel.RetryState->Deadline});
         Schedule(retryAfter, new TRetryEvent(channel.ChannelId, channel.InFlight.begin()->first,
             channel.InFlight.rbegin()->first));
     }
@@ -485,18 +575,26 @@ STATEFN(TDqComputeActorChannels::DeadState) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvents::TEvPoison, HandlePoison);
         default: {
-            LOG_E("Skip unexpected event " << ev->GetTypeRewrite() << " at DeadState");
+            YDB_LOG_ERROR("Skip unexpected event at DeadState",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"#_ev->GetTypeRewrite", ev->GetTypeRewrite()});
         }
     }
 }
 
 void TDqComputeActorChannels::HandlePoison(TEvents::TEvPoison::TPtr&) {
-    LOG_D("pass away");
+    YDB_LOG_DEBUG("pass away",
+        {"txId", TxId},
+        {"task", TaskId});
     PassAway();
 }
 
 void TDqComputeActorChannels::RuntimeError(const TString& message) {
-    LOG_E(message);
+    YDB_LOG_ERROR("",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"message", message});
 
     auto ev = TEvDq::TEvAbortExecution::Unavailable(message);
     Send(Owner, ev.Release());
@@ -505,7 +603,10 @@ void TDqComputeActorChannels::RuntimeError(const TString& message) {
 }
 
 void TDqComputeActorChannels::InternalError(const TString& message) {
-    LOG_C(message);
+    YDB_LOG_CRIT("",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"message", message});
 
     auto ev = TEvDq::TEvAbortExecution::InternalError(message);
     Send(Owner, ev.Release());
@@ -556,14 +657,17 @@ void TDqComputeActorChannels::SendChannelData(TChannelDataOOB&& channelData, con
     const ui32 dataChunks = channelData.ChunkCount();
     const bool finished = channelData.Proto.GetFinished();
 
-    LOG_T("SendChannelData, channelId: " << channelData.Proto.GetChannelId()
-        << ", peer: " << *outputChannel.Peer
-        << ", chunks: " << dataChunks
-        << ", bytes: " << dataBytes
-        << ", watermark: " << channelData.Proto.HasWatermark()
-        << ", checkpoint: " << channelData.Proto.HasCheckpoint()
-        << ", seqNo: " << seqNo
-        << ", finished: " << finished);
+    YDB_LOG_TRACE("SendChannelData",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", channelData.Proto.GetChannelId()},
+        {"peer", *outputChannel.Peer},
+        {"chunks", dataChunks},
+        {"bytes", dataBytes},
+        {"watermark", channelData.Proto.HasWatermark()},
+        {"checkpoint", channelData.Proto.HasCheckpoint()},
+        {"seqNo", seqNo},
+        {"finished", finished});
 
     auto dataEv = MakeHolder<TEvDqCompute::TEvChannelData>();
     dataEv->Record.SetSeqNo(seqNo);
@@ -600,9 +704,15 @@ bool TDqComputeActorChannels::PollChannel(ui64 channelId, i64 freeSpace) {
     if (!inputChannel.Peer || (inputChannel.Finished && !SupportCheckpoints) || inputChannel.RetryState ||
         inputChannel.LastRecvSeqNo == 0 || freeSpace <= 0)
     {
-        LOG_T("no poll, channelId: " << channelId << ", hasPeer: " << inputChannel.Peer.has_value()
-            << ", finished: " << inputChannel.Finished << ", retry: " << inputChannel.RetryState.has_value()
-            << ", lastSeqNo: " << inputChannel.LastRecvSeqNo << ", freeSpace: " << freeSpace);
+        YDB_LOG_TRACE("no poll",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId},
+            {"hasPeer", inputChannel.Peer.has_value()},
+            {"finished", inputChannel.Finished},
+            {"retry", inputChannel.RetryState.has_value()},
+            {"lastSeqNo", inputChannel.LastRecvSeqNo},
+            {"freeSpace", freeSpace});
         return false;
     }
 
@@ -610,33 +720,47 @@ bool TDqComputeActorChannels::PollChannel(ui64 channelId, i64 freeSpace) {
         if (inputChannel.PollRequest->SeqNo == inputChannel.LastRecvSeqNo &&
             inputChannel.PollRequest->FreeSpace == freeSpace)
         {
-            LOG_T("no poll, channelId: " << channelId << ", has poll request"
-                << " with same seqNo: " << inputChannel.PollRequest->SeqNo
-                << " and freeSpace: " << inputChannel.PollRequest->FreeSpace);
+            YDB_LOG_TRACE("no poll, has poll request with same and",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"channelId", channelId},
+                {"seqNo", inputChannel.PollRequest->SeqNo},
+                {"freeSpace", inputChannel.PollRequest->FreeSpace});
             return false;
         }
     } else {
         if (!inputChannel.InFlight.empty()) {
             i64 lastFreeSpace = inputChannel.InFlight.rbegin()->second.FreeSpace;
             if (lastFreeSpace >= freeSpace) {
-                LOG_T("no poll, channelId: " << channelId
-                    << ", has inflight messages: " << InFlightMessagesStr(inputChannel.InFlight)
-                    << ", last with freeSpace: " << lastFreeSpace
-                    << ", current freeSpace: " << freeSpace);
+                YDB_LOG_TRACE("no poll, has inflight last",
+                    {"txId", TxId},
+                    {"task", TaskId},
+                    {"channelId", channelId},
+                    {"messages", InFlightMessagesStr(inputChannel.InFlight)},
+                    {"withFreeSpace", lastFreeSpace},
+                    {"currentFreeSpace", freeSpace});
                 return false;
             } else {
-                LOG_T("do poll, channelId: " << channelId << ", last freeSpace: " << lastFreeSpace
-                    << ", current freeSpace: " << freeSpace << ", seqNo: " << inputChannel.LastRecvSeqNo);
+                YDB_LOG_TRACE("do poll",
+                    {"txId", TxId},
+                    {"task", TaskId},
+                    {"channelId", channelId},
+                    {"lastFreeSpace", lastFreeSpace},
+                    {"currentFreeSpace", freeSpace},
+                    {"seqNo", inputChannel.LastRecvSeqNo});
             }
         }
     }
 
     inputChannel.PollRequest.emplace(inputChannel.LastRecvSeqNo, freeSpace);
 
-    LOG_T("Poll input channelId: " << channelId
-        << ", from: " << *inputChannel.Peer
-        << ", seqNo: " << inputChannel.LastRecvSeqNo
-        << ", freeSpace: " << freeSpace);
+    YDB_LOG_TRACE("Poll input",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", channelId},
+        {"from", *inputChannel.Peer},
+        {"seqNo", inputChannel.LastRecvSeqNo},
+        {"freeSpace", freeSpace});
 
     if (Y_UNLIKELY(inputChannel.Stats)) {
         inputChannel.Stats->PollRequests++;
@@ -653,25 +777,40 @@ bool TDqComputeActorChannels::CheckInFlight(const TString& prefix) const {
     for (auto& inputChannel: InputChannelsMap) {
         if (!inputChannel.second.InFlight.empty()) {
             if (inputChannel.second.Finished) {
-                LOG_D(prefix << ", don't wait for ack delivery in input channelId: "
-                    << inputChannel.first << ", seqNo: " << InFlightMessagesStr(inputChannel.second.InFlight));
+                YDB_LOG_DEBUG("don't wait for ack delivery in input",
+                    {"txId", TxId},
+                    {"task", TaskId},
+                    {"prefix", prefix},
+                    {"channelId", inputChannel.first},
+                    {"seqNo", InFlightMessagesStr(inputChannel.second.InFlight)});
                 continue;
             }
-            LOG_D(prefix << ", waiting for ack delivery in input channelId: "
-                << inputChannel.first << ", seqNo: " << InFlightMessagesStr(inputChannel.second.InFlight));
+            YDB_LOG_DEBUG("waiting for ack delivery in input",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"prefix", prefix},
+                {"channelId", inputChannel.first},
+                {"seqNo", InFlightMessagesStr(inputChannel.second.InFlight)});
             return false;
         }
     }
 
     for (auto& outputChannel : OutputChannelsMap) {
         if (!outputChannel.second.InFlight.empty()) {
-            LOG_D(prefix << ", waiting for chunk delivery in output channelId: "
-                << outputChannel.first << ", seqNo: " << InFlightMessagesStr(outputChannel.second.InFlight));
+            YDB_LOG_DEBUG("waiting for chunk delivery in output",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"prefix", prefix},
+                {"channelId", outputChannel.first},
+                {"seqNo", InFlightMessagesStr(outputChannel.second.InFlight)});
             return false;
         }
     }
 
-    LOG_D(prefix);
+    YDB_LOG_DEBUG("",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"prefix", prefix});
     return true;
 }
 
@@ -683,7 +822,10 @@ bool TDqComputeActorChannels::FinishInputChannels() {
         auto& inputChannel = pair.second;
 
         if (!inputChannel.Peer) {
-            LOG_D("Can not finish input channelId: " << channelId << " prematurely, peer not set yet");
+            YDB_LOG_DEBUG("Can not finish input prematurely, peer not set yet",
+                {"txId", TxId},
+                {"task", TaskId},
+                {"channelId", channelId});
             result = false;
             continue;
         }
@@ -692,7 +834,10 @@ bool TDqComputeActorChannels::FinishInputChannels() {
             continue;
         }
 
-        LOG_D("Finish input channelId: " << channelId << " prematurely");
+        YDB_LOG_DEBUG("Finish input prematurely",
+            {"txId", TxId},
+            {"task", TaskId},
+            {"channelId", channelId});
 
         inputChannel.Finished = true;
 
@@ -729,13 +874,15 @@ void TDqComputeActorChannels::SendChannelDataAck(i64 channelId, i64 freeSpace) {
 }
 
 void TDqComputeActorChannels::SendChannelDataAck(TInputChannelState& inputChannel, i64 freeSpace) {
-    LOG_T("Sending channel data ack to"
-        << " channelId: " << inputChannel.ChannelId
-        << ", peer: " << *inputChannel.Peer
-        << ", from: " << Owner
-        << ", freeSpace: " << freeSpace
-        << ", seqNo: " << inputChannel.LastRecvSeqNo
-        << ", finished: " << inputChannel.Finished);
+    YDB_LOG_TRACE("Sending channel data ack",
+        {"txId", TxId},
+        {"task", TaskId},
+        {"channelId", inputChannel.ChannelId},
+        {"peer", *inputChannel.Peer},
+        {"from", Owner},
+        {"freeSpace", freeSpace},
+        {"seqNo", inputChannel.LastRecvSeqNo},
+        {"finished", inputChannel.Finished});
 
     inputChannel.InFlight[inputChannel.LastRecvSeqNo] = TInputChannelState::TInFlightMessage(
             freeSpace

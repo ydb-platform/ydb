@@ -397,6 +397,47 @@ namespace NKikimr {
     };
 
 Y_UNIT_TEST_SUITE(TTabletPipeTest) {
+    void CheckPreserializedPushRetainsPayloadCharge(bool serializeToRope) {
+        for (const bool dataInPayload : {false, true}) {
+            struct TOwner : TThrRefBase {
+                explicit TOwner(bool& destroyed) : Destroyed(destroyed) {}
+                ~TOwner() override { Destroyed = true; }
+                bool& Destroyed;
+            };
+            bool destroyed = false;
+            const auto buffer = MakeIntrusive<TEventSerializedData>(TString(16 * 1024, 'p'), TEventSerializationInfo{});
+            TRope wire;
+            {
+                auto push = MakeHolder<NTabletPipe::TPushWithPayloadOwner>(ui64{1}, ui32{2}, TActorId(), buffer, ui64{0},
+                    dataInPayload, MakeIntrusive<TOwner>(destroyed));
+                if (serializeToRope) {
+                    auto serialized = push->SerializeToRope(GetDefaultRcBufAllocator());
+                    UNIT_ASSERT(serialized);
+                    wire = std::move(*serialized);
+                } else {
+                    IEventHandle handle(TActorId(), TActorId(), push.Release());
+                    handle.Preserialize(dataInPayload);
+                    UNIT_ASSERT(!handle.HasEvent());
+                    wire = handle.ReleaseChainBuffer()->GetRope();
+                }
+            }
+            UNIT_ASSERT(!destroyed);
+            auto copy = wire;
+            wire = {};
+            UNIT_ASSERT(!destroyed);
+            copy = {};
+            UNIT_ASSERT(destroyed);
+        }
+    }
+
+    Y_UNIT_TEST(PreserializedPushRetainsPayloadCharge) {
+        CheckPreserializedPushRetainsPayloadCharge(false);
+    }
+
+    Y_UNIT_TEST(SerializedRopeRetainsPayloadCharge) {
+        CheckPreserializedPushRetainsPayloadCharge(true);
+    }
+
     Y_UNIT_TEST(TestOpen) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);

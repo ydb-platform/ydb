@@ -16,6 +16,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -576,8 +577,8 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
         return false;
     }
 
-    if (isAlter && stored) {
-        errStr = "Adding STORED GENERATED columns is not supported";
+    if (isAlter && stored && !col.GetIsBuildInProgress()) {
+        errStr = "Adding a STORED GENERATED column requires a column build operation";
         return false;
     }
 
@@ -629,6 +630,11 @@ bool ValidateGeneratedColumnDependencies(
             }
             if (dependencyColumn->IsGenerated()) {
                 errStr = TStringBuilder() << "Generated column " << columnName << " references another generated column: " << dependency;
+                return false;
+            }
+            if (column.GetDefaultFromExpression().GetStored()
+                && !ValidateStoredGeneratedSerialDependency(*dependencyColumn, columnName, errStr))
+            {
                 return false;
             }
             if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {
@@ -1506,9 +1512,7 @@ TVector<ui32> TTableInfo::FillDescriptionCache(const TString& name, TPathId path
             colDescr->SetSetNotNullInProgress(column.SetNotNullInProgress);
             colDescr->SetIsBuildInProgress(column.IsBuildInProgress);
             colDescr->SetFamily(column.Family);
-            if (column.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                colDescr->SetDefaultFromSequence(column.DefaultValue);
-            }
+            FillDataShardColumnDefault(column, *colDescr);
         }
         for (auto ci : keyColumnIds) {
             TableDescription.AddKeyColumnIds(ci);

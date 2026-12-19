@@ -36,5 +36,6 @@ SRCS(
 END()
 
 RECURSE_FOR_TESTS(
+    restore_path
     ut
 )

@@ -5,12 +5,6 @@
 #include "vdisk_mock.h"
 #include "events.h"
 
-namespace NKikimr {
-namespace NPDisk {
-extern const ui64 YdbDefaultPDiskSequence = 0x7e5700007e570000;
-}
-}
-
 enum class EState {
     INITIAL,
     CONNECTED,
@@ -179,12 +173,22 @@ public:
             }
         }
 
-        UpdateDriveStatus();
+        UpdateDriveStatus(&ss);
     }
 
-    void UpdateDriveStatus() {
+    void UpdateDriveStatus(const NKikimrBlobStorage::TNodeWardenServiceSet* services = nullptr) {
         if (Connected) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+            // Disks added after registration need their first operational report.
+            if (services) {
+                for (const auto& disk : services->GetPDisks()) {
+                    if (disk.GetEntityStatus() != NKikimrBlobStorage::DESTROY) {
+                        auto* metrics = ev->Record.AddPDisksMetrics();
+                        metrics->SetPDiskId(disk.GetPDiskID());
+                        metrics->SetState(NKikimrBlobStorage::TPDiskState::Normal);
+                    }
+                }
+            }
             TInstant nextStatusChange = TInstant::Max();
             const TInstant now = TActivationContext::Now();
             for (auto& [id, vdisk] : VDisks) {
@@ -211,6 +215,8 @@ public:
         cFunc(EvUpdateDriveStatus, UpdateDriveStatus);
         cFunc(TEvents::TSystem::Wakeup, Connect);
         hFunc(TEvNodeWardenQueryStorageConfig, Handle);
+        // The controller unsubscribes on shutdown, but this mock keeps no storage config subscribers.
+        IgnoreFunc(TEvents::TEvUnsubscribe);
         IgnoreFunc(NStorage::TEvNodeWardenUpdateCache);
         IgnoreFunc(NStorage::TEvNodeWardenQueryCache);
         IgnoreFunc(NStorage::TEvNodeWardenUnsubscribeFromCache);

@@ -14,6 +14,7 @@ namespace NKikimr::NBsController {
             const NKikimrBlobStorage::TConfigRequest Cmd;
             const bool SelfHeal;
             const bool GroupLayoutSanitizer;
+            const bool TargetLocationMigration;
             std::optional<THostRecordMap> EnforceHostRecords;
             THolder<TEvBlobStorage::TEvControllerConfigResponse> Ev;
             NKikimrBlobStorage::TConfigResponse *Response;
@@ -25,13 +26,15 @@ namespace NKikimr::NBsController {
 
         public:
             TTxConfigCmd(const NKikimrBlobStorage::TConfigRequest &cmd, const TActorId &notifyId, ui64 cookie,
-                    bool selfHeal, bool groupLayoutSanitizer, std::optional<THostRecordMap> enforceHostRecords, TBlobStorageController *controller)
+                    bool selfHeal, bool groupLayoutSanitizer, std::optional<THostRecordMap> enforceHostRecords,
+                    TBlobStorageController* controller, bool targetLocationMigration = false)
                 : TTransactionBase(controller)
                 , NotifyId(notifyId)
                 , Cookie(cookie)
                 , Cmd(cmd)
                 , SelfHeal(selfHeal)
                 , GroupLayoutSanitizer(groupLayoutSanitizer)
+                , TargetLocationMigration(targetLocationMigration)
                 , EnforceHostRecords(std::move(enforceHostRecords))
                 , Ev(new TEvBlobStorage::TEvControllerConfigResponse())
                 , Response(Ev->Record.MutableResponse())
@@ -251,13 +254,15 @@ namespace NKikimr::NBsController {
                 }
                 State.emplace(*Self, hostRecords, TActivationContext::Now(), TActivationContext::Monotonic(),
                     storageConfig ? &storageConfig.value() : nullptr);
+                State->TargetLocationMigration = TargetLocationMigration;
                 State->CheckConsistency();
 
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Generic command",
                     {"marker", "BSCA02"},
                     {"uniqueId", State->UniqueId},
                     {"request", RedactConfigRequest(Cmd)},
-                    {"selfHeal", SelfHeal});
+                    {"selfHeal", SelfHeal},
+                    {"targetLocationMigration", TargetLocationMigration});
 
                 for (const auto& step : Cmd.GetCommand()) {
                     WrapCommand([&] {
@@ -530,7 +535,8 @@ namespace NKikimr::NBsController {
             YDB_LOG_DEBUG_COMP(BS_CONTROLLER, "Execute TEvControllerConfigRequest",
                 {"marker", "BSCTXCC01"},
                 {"request", RedactConfigRequest(request)});
-            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, ev->Get()->SelfHeal, ev->Get()->GroupLayoutSanitizer, ev->Get()->EnforceHostRecords, this));
+            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, ev->Get()->SelfHeal, ev->Get()->GroupLayoutSanitizer,
+                ev->Get()->EnforceHostRecords, this, ev->Get()->TargetLocationMigration));
         }
 
 } // NKikimr::NBsController

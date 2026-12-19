@@ -13,7 +13,7 @@ def add_options(p):
 
 
 def process_vslot(vslot, node_mon_map, blob_id):
-    page = 'node/{vslot.VSlotId.NodeId}/vdisk/json/getblob'
+    page = f'node/{vslot.VSlotId.NodeId}/vdisk/json/getblob'
     params = {
         'node_id': vslot.VSlotId.NodeId,
         'pdisk_id': vslot.VSlotId.PDiskId,

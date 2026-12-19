@@ -764,8 +764,8 @@ namespace NKikimr {
                     }
                 };
 
-                if (InlinePileBridgeProxyId) {
-                    // requests batched before the bridge proxy was put in front of us go to the actor in front of the
+                if (InlinePileBridgeProxyId || IsBlobDepotProxy) {
+                    // requests batched before the outer proxy was put in front of us go to the actor in front of the
                     // group, just like the ones handled by HandleWork
                     auto& queue = batchedPuts.Queue;
                     const auto newEnd = std::remove_if(queue.begin(), queue.end(), [&](auto& ev) {

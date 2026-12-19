@@ -383,6 +383,10 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr ev) {
             bool done = false;
+            if (const auto& id = ev->Get()->PhysicalProxyId) {
+                Y_ABORT_UNLESS(!ProxyId);
+                ProxyId = id;
+            }
             GroupInfo = ev->Get()->Info;
             if (const auto& info = GroupInfo) {
                 Y_ABORT_UNLESS(info->BlobDepotId);

@@ -237,12 +237,15 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     // node warden answers the request.
     template<typename TPtr>
     bool ResendToGroupService(TPtr& ev) {
-        if (!InlinePileBridgeProxyId || ev->Get()->ForceGroupGeneration) {
+        // Public requests can have reached us before node warden installed the agent. Its private requests
+        // are addressed directly to the proxy, including unpinned reads during forward decommission.
+        const bool publicRequest = IsBlobDepotProxy && ev->Recipient.IsService();
+        if ((!InlinePileBridgeProxyId && !publicRequest) || ev->Get()->ForceGroupGeneration) {
             return false;
         }
         const TActorId serviceId = MakeBlobStorageProxyID(GroupId);
         if (TActivationContext::ActorSystem()->LookupLocalService(serviceId) == SelfId()) {
-            Y_DEBUG_ABORT("DS proxy of the inline pile still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
+            Y_DEBUG_ABORT("Inner DS proxy still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
             return false; // it would come back to us
         }
         const TActorId sender = ev->Sender;

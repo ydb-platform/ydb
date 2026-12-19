@@ -26,6 +26,42 @@ namespace {
 
 Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
 
+    Y_UNIT_TEST(GetLogoBlobExactMetadataOmitsData) {
+        TTestEnv env(nullptr, false, 1);
+        const TString data = "x";
+        const TLogoBlobID part(1, 1, 1, 0, data.size(), 0, 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Put(part, data).GetStatus(), NKikimrProto::OK);
+
+        const TActorId edge = env.GetRuntime()->AllocateEdgeActor(1);
+        auto getBlob = [&](const TLogoBlobID& id, bool needData) {
+            auto request = std::make_unique<TEvGetLogoBlobRequest>();
+            if (needData) {
+                request->Record.set_need_data(true);
+            }
+            auto* range = request->Record.mutable_range();
+            auto* from = range->mutable_from();
+            const ui64* raw = id.GetRaw();
+            from->set_raw_x1(raw[0]);
+            from->set_raw_x2(raw[1]);
+            from->set_raw_x3(raw[2]);
+            range->mutable_to()->CopyFrom(*from);
+            env.GetRuntime()->Send(new IEventHandle(
+                env.GetVDiskServiceId(), edge, request.release()), 1);
+            auto response = env.GetRuntime()->WaitForEdgeActorEvent<TEvGetLogoBlobResponse>(edge);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(record.logoblobs_size(), 1, record.error_msg());
+            const auto& blob = record.logoblobs(0);
+            UNIT_ASSERT_VALUES_EQUAL(blob.status(), NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));
+            return blob;
+        };
+
+        const auto metadata = getBlob(part.FullID(), false);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.id(), part.FullID().ToString());
+        UNIT_ASSERT(!metadata.has_data_base64());
+        UNIT_ASSERT_VALUES_EQUAL(getBlob(part.FullID(), true).data_base64(), "eA==");
+        UNIT_ASSERT_VALUES_EQUAL(getBlob(part, false).data_base64(), "eA==");
+    }
+
     Y_UNIT_TEST(OnlyOneStreamingScanIsAdmitted) {
         // A one-byte response limit makes the first completed tablet flush a
         // nonterminal batch, leaving the scan alive while it waits for an ACK.

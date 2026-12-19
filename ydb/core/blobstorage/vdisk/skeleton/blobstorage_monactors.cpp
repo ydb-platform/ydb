@@ -486,6 +486,10 @@ namespace NKikimr {
                 if (params.To.Empty()) {
                     // exact query
                     IsRangeQuery = false;
+                    if constexpr (!IsHttpInfo) {
+                        // The index identifies whole blobs; a part ID needs a data query.
+                        IndexOnly = params.IndexOnly && params.From->PartId() == 0;
+                    }
                     if (IndexOnly) {
                         req = TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(SelfVDiskId, TInstant::Max(),
                                 NKikimrBlobStorage::EGetHandleClass::AsyncRead, flags, {}, {*params.From});

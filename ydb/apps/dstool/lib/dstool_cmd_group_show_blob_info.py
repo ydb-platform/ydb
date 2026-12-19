@@ -1,15 +1,31 @@
 import ydb.apps.dstool.lib.common as common
 import ydb.apps.dstool.lib.table as table
 import json
+import re
 import sys
 
 description = 'Get blob information from group'
+
+# TLogoBlobID::Parse reads tablet IDs as signed decimal; the other fields use their packed widths.
+BLOB_ID_FIELD_BITS = (63, 32, 32, 8, 24, 26, 4)
 
 
 def add_options(p):
     p.add_argument('--group-id', type=int, required=True, help='Group id')
     p.add_argument('--blob-id', type=str, required=True, help='Blob id, e.g. [72075186224037917:2020:4:2:72707:6337498:0]')
     table.TableOutput([]).add_options(p)
+
+
+def normalize_blob_id(blob_id):
+    value = blob_id.strip()
+    if value.startswith('[') and value.endswith(']'):
+        fields = [field.strip() for field in value[1:-1].split(':')]
+        if len(fields) == len(BLOB_ID_FIELD_BITS) and all(
+            re.fullmatch(r'\+?[0-9]+', field) and int(field) < 1 << bits
+            for field, bits in zip(fields, BLOB_ID_FIELD_BITS)
+        ):
+            return '[' + ':'.join(fields) + ']'
+    raise ValueError('Invalid blob id, expected [tablet:gen:step:channel:cookie:size:part]')
 
 
 def process_vslot(vslot, node_mon_map, blob_id):
@@ -38,6 +54,7 @@ def process_vslot(vslot, node_mon_map, blob_id):
 
 def do(args):
     try:
+        blob_id = normalize_blob_id(args.blob_id)
         columns = [
             'BlobId',
             'Status',
@@ -57,7 +74,7 @@ def do(args):
 
         rows = []
         for vslot in common.vslots_of_group(group, vslot_map):
-            res = process_vslot(vslot, node_mon_map, args.blob_id)
+            res = process_vslot(vslot, node_mon_map, blob_id)
             rows.extend(res)
 
         if rows:

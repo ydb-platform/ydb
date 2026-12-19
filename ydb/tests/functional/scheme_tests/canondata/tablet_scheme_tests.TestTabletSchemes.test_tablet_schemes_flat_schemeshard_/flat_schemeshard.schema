@@ -3385,6 +3385,11 @@
                 "ColumnId": 23,
                 "ColumnName": "EnableTableChecksum",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 24,
+                "ColumnName": "CopyTxId",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -3413,7 +3418,8 @@
                     20,
                     21,
                     22,
-                    23
+                    23,
+                    24
                 ],
                 "RoomID": 0,
                 "Codec": 0,

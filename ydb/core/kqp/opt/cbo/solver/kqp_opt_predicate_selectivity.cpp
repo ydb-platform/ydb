@@ -1,12 +1,18 @@
 #include "kqp_opt_predicate_selectivity.h"
 #include "kqp_opt_stat.h"
 
+#include <yql/essentials/core/histogram/eq_height_histogram_reader.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 
 #include <cstdio>
+
+#include <util/generic/algorithm.h>
+#include <util/string/cast.h>
+
+#include <limits>
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -464,6 +470,180 @@ TMaybe<double> EqualitySelectivityByDistinctCount(const TColumnStatistics& colum
     return 1.0 / *distinct;
 }
 
+// The conjuncts on one column, as a part of a tuple histogram key
+struct TKeyPartConstraint {
+    const TTreeNode* Child = nullptr;
+    TString ColumnType;
+    bool Nullable = false;
+    TVector<TPredicateRange> Ranges;
+    bool AllPoints = false;
+};
+
+bool IsPoint(const TPredicateRange& range) {
+    return range.LeftBound.Defined() && range.RightBound.Defined() && range.LeftBound.GetRef() == range.RightBound.GetRef()
+        && range.LeftInclusive && range.RightInclusive;
+}
+
+TMaybe<TString> GetLiteralTypeName(const TMaybe<TExprBase>& expr) {
+    if (!expr) {
+        return Nothing();
+    }
+    TExprBase literal = expr.GetRef();
+    if (auto just = literal.Maybe<TCoJust>()) {
+        literal = just.Cast().Input();
+    }
+    if (!literal.Maybe<TCoDataCtor>()) {
+        return Nothing();
+    }
+    return TString(literal.Ref().Content());
+}
+
+bool IsIntegerTypeName(const TString& type) {
+    static const THashSet<TString> integers = {"Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Int64", "Uint64"};
+    return integers.contains(type);
+}
+
+// The bound is a literal of the column's value domain: any integer for an integer column, the same type otherwise,
+// e.g. a Date literal against a Timestamp column counts days, not microseconds.
+bool IsBoundOfColumnType(const TMaybe<TExprBase>& expr, const TString& columnType) {
+    const auto literalType = GetLiteralTypeName(expr);
+    if (!literalType) {
+        return false;
+    }
+    return IsIntegerTypeName(columnType) ? IsIntegerTypeName(*literalType) : *literalType == columnType;
+}
+
+// A column member compared with literals: a Comparison leaf, a MergedRanges leaf, or an IN list, which normalizes to
+// an Or of one MergedRanges leaf.
+TMaybe<TKeyPartConstraint> GetKeyPartConstraint(const std::shared_ptr<TTreeNode>& child) {
+    const TTreeNode* leaf = child.get();
+    if (leaf->Operator == ELogicalOperator::Or && leaf->Children.size() == 1) {
+        leaf = leaf->Children.front().get();
+    }
+    if (leaf->Operator != ELogicalOperator::Leaf || !leaf->DistinctPreserved || leaf->ColumnType.empty()) {
+        return Nothing();
+    }
+
+    TKeyPartConstraint constraint{.Child = child.get(), .ColumnType = leaf->ColumnType};
+    const TTreeNode* attributeLeaf = leaf;
+    if (leaf->Kind == EPredicateKind::Comparison && (leaf->Range.LeftBound || leaf->Range.RightBound)) {
+        constraint.Ranges.push_back(leaf->Range);
+    } else if (leaf->Kind == EPredicateKind::MergedRanges && !leaf->Ranges.empty() && !leaf->MergedLeaves.empty()) {
+        constraint.Ranges = leaf->Ranges;
+        attributeLeaf = leaf->MergedLeaves.front().get();
+    } else {
+        return Nothing();
+    }
+
+    // The histogram key carries a presence byte for a nullable column, as its member type tells
+    const auto member = attributeLeaf->Left ? attributeLeaf->Left->Maybe<TCoMember>() : TMaybeNode<TCoMember>();
+    if (!member || !member.Cast().Ref().GetTypeAnn()) {
+        return Nothing();
+    }
+    constraint.Nullable = member.Cast().Ref().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Optional;
+
+    for (const auto& range : constraint.Ranges) {
+        if ((range.LeftBound && !IsBoundOfColumnType(range.Left, constraint.ColumnType))
+                || (range.RightBound && !IsBoundOfColumnType(range.Right, constraint.ColumnType))) {
+            return Nothing();
+        }
+    }
+    constraint.AllPoints = AllOf(constraint.Ranges, IsPoint);
+    return constraint;
+}
+
+// Big-endian with shifts, the bytes of NMiniKQL presort encoding (presort_impl.h) on any host
+template <typename TUnsigned>
+void AppendBigEndian(TString& out, TUnsigned value) {
+    for (int i = sizeof(TUnsigned) - 1; i >= 0; --i) {
+        out.push_back(static_cast<char>((value >> (8 * i)) & 0xFF));
+    }
+}
+
+template <typename TUnsigned>
+bool AppendUnsigned(TString& out, const TString& literal) {
+    ui64 value = 0;
+    if (!TryFromString<ui64>(literal, value) || value > std::numeric_limits<TUnsigned>::max()) {
+        return false;
+    }
+    AppendBigEndian<TUnsigned>(out, static_cast<TUnsigned>(value));
+    return true;
+}
+
+// The sign bit flipped, so that negative values order first. The addition is on the unsigned type, where overflow wraps.
+template <typename TSigned>
+bool AppendSigned(TString& out, const TString& literal) {
+    using TUnsigned = std::make_unsigned_t<TSigned>;
+    i64 value = 0;
+    if (!TryFromString<i64>(literal, value)
+            || value < std::numeric_limits<TSigned>::min() || value > std::numeric_limits<TSigned>::max()) {
+        return false;
+    }
+    AppendBigEndian<TUnsigned>(out, static_cast<TUnsigned>(static_cast<TSigned>(value)) + (TUnsigned(1) << (sizeof(TUnsigned) * 8 - 1)));
+    return true;
+}
+
+// The presort encoding of one ascending key column, as ANALYZE builds the histogram keys (presort_key_udf.h).
+// Only fixed-width types; false for others, whose estimate falls back to the single-column statistics.
+bool AppendKeyPart(TString& out, const TString& columnType, bool nullable, const TString& literal) {
+    using TAppend = bool (*)(TString&, const TString&);
+    static const THashMap<TString, TAppend> appenders = {
+        {"Int8", &AppendSigned<i8>}, {"Uint8", &AppendUnsigned<ui8>},
+        {"Int16", &AppendSigned<i16>}, {"Uint16", &AppendUnsigned<ui16>}, {"Date", &AppendUnsigned<ui16>},
+        {"Int32", &AppendSigned<i32>}, {"Date32", &AppendSigned<i32>},
+        {"Uint32", &AppendUnsigned<ui32>}, {"Datetime", &AppendUnsigned<ui32>},
+        {"Int64", &AppendSigned<i64>}, {"Interval", &AppendSigned<i64>}, {"Interval64", &AppendSigned<i64>},
+        {"Datetime64", &AppendSigned<i64>}, {"Timestamp64", &AppendSigned<i64>},
+        {"Uint64", &AppendUnsigned<ui64>}, {"Timestamp", &AppendUnsigned<ui64>},
+    };
+
+    const auto it = appenders.find(columnType);
+    if (it == appenders.end()) {
+        return false;
+    }
+    if (nullable) {
+        out.push_back('\x01');
+    }
+    return it->second(out, literal);
+}
+
+// The least key greater than every key with this prefix; none when the prefix is all 0xFF
+TMaybe<TString> PrefixSuccessor(TString key) {
+    while (!key.empty()) {
+        if (static_cast<ui8>(key.back()) != 0xFF) {
+            key.back() = static_cast<char>(static_cast<ui8>(key.back()) + 1);
+            return key;
+        }
+        key.pop_back();
+    }
+    return Nothing();
+}
+
+// The first bucket whose upper bound is not less than the key, or the bucket count
+size_t FindBucket(const NKikimr::TEqHeightHistogram& histogram, TStringBuf key) {
+    size_t lo = 0;
+    size_t hi = histogram.GetNumBuckets();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (histogram.GetBucket(mid).UpperBound < key) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Rows with keys in [left, right), right unbounded when none. A range within one bucket is not estimated: the histogram
+// does not interpolate inside a bucket, so it would count no rows or the whole bucket.
+TMaybe<ui64> EstimateKeyRange(const NKikimr::TEqHeightHistogram& histogram, const TString& left, const TMaybe<TString>& right) {
+    const size_t rightBucket = right ? FindBucket(histogram, *right) : histogram.GetNumBuckets();
+    if (FindBucket(histogram, left) == rightBucket) {
+        return Nothing();
+    }
+    return right ? histogram.EstimateRangeGreaterOrEqualLess(left, *right) : histogram.EstimateGreaterOrEqual(left);
+}
+
 // Sorted disjoint ranges (-inf, a) (a, b) ... (z, +inf) are the domain minus the points a..z, which is what
 // `col != a` and `col NOT IN (a, ..., z)` normalize to; summing the ranges would double the inequality default.
 TMaybe<TVector<TPredicateRange>> ExcludedPoints(const TVector<TPredicateRange>& ranges) {
@@ -816,6 +996,147 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
     return 1.0;
 }
 
+TMaybe<double> TPredicateSelectivityComputer::ComputeTupleSelectivity(const TTreeNode& andNode, THashSet<const TTreeNode*>& covered) {
+    if (!Stats || !Stats->ColumnStatistics || Stats->ColumnStatistics->MultiData.empty()) {
+        return Nothing();
+    }
+
+    // A column with conjuncts in two children is left to the product
+    THashMap<TString, TKeyPartConstraint> byColumn;
+    THashSet<TString> repeated;
+    for (const auto& child : andNode.Children) {
+        const TTreeNode* leaf = child->Operator == ELogicalOperator::Or && child->Children.size() == 1 ? child->Children.front().get() : child.get();
+        auto constraint = GetKeyPartConstraint(child);
+        if (!constraint) {
+            continue;
+        }
+        if (!byColumn.emplace(leaf->Attribute, std::move(*constraint)).second) {
+            repeated.insert(leaf->Attribute);
+        }
+    }
+
+    for (const auto& attribute : repeated) {
+        byColumn.erase(attribute);
+    }
+
+    if (byColumn.size() < 2) {
+        return Nothing();
+    }
+
+    auto findConstraint = [&byColumn](const TString& column) -> const TKeyPartConstraint* {
+        if (const auto it = byColumn.find(column); it != byColumn.end()) {
+            return &it->second;
+        }
+        for (const auto& [attribute, constraint] : byColumn) {
+            if (const auto dotPos = attribute.find('.'); dotPos != TString::npos && attribute.substr(dotPos + 1) == column) {
+                return &constraint;
+            }
+        }
+        return nullptr;
+    };
+
+    // The tuple whose longest prefix the conjuncts constrain: points on every column but the last, which may be a range
+    const NKikimr::TEqHeightHistogram* histogram = nullptr;
+    TVector<const TKeyPartConstraint*> prefix;
+    for (const auto& [_, tuple] : Stats->ColumnStatistics->MultiData) {
+        if (!tuple.EqHeightHistogram || tuple.EqHeightHistogram->GetNumBuckets() == 0 || tuple.EqHeightHistogram->GetTotalCount() == 0) {
+            continue;
+        }
+
+        TVector<const TKeyPartConstraint*> parts;
+        for (const auto& column : tuple.Columns) {
+            const auto* constraint = findConstraint(column);
+            if (!constraint) {
+                break;
+            }
+            parts.push_back(constraint);
+            if (!constraint->AllPoints) {
+                break;
+            }
+        }
+
+        if (parts.size() >= 2 && parts.size() > prefix.size()) {
+            histogram = tuple.EqHeightHistogram.get();
+            prefix = std::move(parts);
+        }
+    }
+
+    if (!histogram) {
+        return Nothing();
+    }
+
+    // Every combination of the points, then the last column's ranges: a key range per combination and range
+    constexpr size_t MaxKeyRanges = 64;
+    TVector<TString> keyPrefixes = {TString()};
+    for (size_t i = 0; i + 1 < prefix.size(); ++i) {
+        TVector<TString> extended;
+        for (const auto& keyPrefix : keyPrefixes) {
+            for (const auto& point : prefix[i]->Ranges) {
+                TString key = keyPrefix;
+                if (!AppendKeyPart(key, prefix[i]->ColumnType, prefix[i]->Nullable, point.LeftBound.GetRef())) {
+                    return Nothing();
+                }
+                extended.push_back(std::move(key));
+            }
+        }
+
+        keyPrefixes = std::move(extended);
+        if (keyPrefixes.size() > MaxKeyRanges) {
+            return Nothing();
+        }
+    }
+
+    const auto& last = *prefix.back();
+    if (keyPrefixes.size() * last.Ranges.size() > MaxKeyRanges) {
+        return Nothing();
+    }
+
+    ui64 rows = 0;
+    for (const auto& keyPrefix : keyPrefixes) {
+        for (const auto& range : last.Ranges) {
+            // [left, right) over the keys: an inclusive bound takes every key with the bound value as a prefix
+            TString left = keyPrefix;
+            if (range.LeftBound) {
+                if (!AppendKeyPart(left, last.ColumnType, last.Nullable, range.LeftBound.GetRef())) {
+                    return Nothing();
+                }
+
+                if (!range.LeftInclusive) {
+                    auto successor = PrefixSuccessor(left);
+                    if (!successor) {
+                        continue;
+                    }
+                    left = std::move(*successor);
+                }
+            }
+
+            TMaybe<TString> right;
+            if (range.RightBound) {
+                TString bound = keyPrefix;
+                if (!AppendKeyPart(bound, last.ColumnType, last.Nullable, range.RightBound.GetRef())) {
+                    return Nothing();
+                }
+                right = range.RightInclusive ? PrefixSuccessor(bound) : TMaybe<TString>(bound);
+            } else {
+                right = PrefixSuccessor(keyPrefix);
+            }
+
+            const auto estimate = EstimateKeyRange(*histogram, left, right);
+            if (!estimate) {
+                return Nothing();
+            }
+            rows += *estimate;
+        }
+    }
+
+    for (const auto* part : prefix) {
+        covered.insert(part->Child);
+    }
+
+    const double selectivity = std::min(1.0, static_cast<double>(rows) / static_cast<double>(histogram->GetTotalCount()));
+    return selectivity;
+}
+
 double TPredicateSelectivityComputer::ComputeSelectivity(const std::shared_ptr<TTreeNode>& node) {
     if (!node) { // it is empty tree, i.e. no selection predicates
         return 1.0;
@@ -826,9 +1147,13 @@ double TPredicateSelectivityComputer::ComputeSelectivity(const std::shared_ptr<T
     }
 
     if (node->Operator == ELogicalOperator::And) {
-        double resSelectivity = 1.0;
+        // Correlated conjuncts over a tuple histogram's leading columns are estimated together, the rest independently
+        THashSet<const TTreeNode*> covered;
+        double resSelectivity = ComputeTupleSelectivity(*node, covered).GetOrElse(1.0);
         for (const auto& child : node->Children) {
-            resSelectivity *= ComputeSelectivity(child);
+            if (!covered.contains(child.get())) {
+                resSelectivity *= ComputeSelectivity(child);
+            }
         }
         // cap at 1.0 to stop error propagation
         return std::min(1.0, resSelectivity);

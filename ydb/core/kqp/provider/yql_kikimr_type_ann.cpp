@@ -1052,7 +1052,13 @@ namespace {
             }
             if (columnMeta.DefaultExpression->IsGenerated() && columnMeta.DefaultExpression->Stored) {
                 for (const auto& ref : columnMeta.DefaultExpression->Dependencies) {
-                    if (meta.Columns.at(ref).IsDefaultFromSequence()) {
+                    const auto* dependency = meta.Columns.FindPtr(ref);
+                    if (!dependency) {
+                        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                            << "Generated column " << columnName << " references an unknown column: " << ref));
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                    if (dependency->IsDefaultFromSequence()) {
                         ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
                             << "STORED generated column '" << columnName << "' cannot depend on Serial column '" << ref << "'"));
                         return IGraphTransformer::TStatus::Error;
@@ -2630,12 +2636,19 @@ private:
             return TStatus::Error;
         }
 
+        TVector<const TItemExprType*> rowTypeItems;
+        rowTypeItems.reserve(table.Metadata->Columns.size());
+        for (const auto& [name, existingColumn] : table.Metadata->Columns) {
+            rowTypeItems.push_back(ctx.MakeType<TItemExprType>(name, GetColumnTypeFromMetadata(existingColumn, ctx)));
+        }
+        const auto* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
+
         auto metadata = *table.Metadata;
         metadata.Columns.emplace(column.Name, column);
         const TExprList columns(ctx.NewList(columnTuple.Pos(), {columnTuple.Ptr()}));
         TString program;
         const auto status = ValidateColumnExpressions(columns, node.Pos(), metadata, ctx, Types,
-            TString(node.DataSink().Cluster()), *SessionCtx, table.SchemeNode, &program);
+            TString(node.DataSink().Cluster()), *SessionCtx, rowType, &program);
         if (status != TStatus::Ok) {
             return status;
         }

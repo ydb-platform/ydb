@@ -599,6 +599,15 @@ namespace NKikimr::NBlobDepot {
 
         class TGroupAssimilator;
 
+        class TRecommissioner;
+        TActorId RecommissionerId;
+        ui64 RecommissionBytesCopied = 0;
+        ui64 RecommissionBytesInFlight = 0;
+        TString RecommissionError;
+        TString RecommissionPhase;
+        void StartRecommissioner();
+        void OnRecommissionCopyComplete() {}
+
         void StartGroupAssimilator();
         void OnUpdateDecommitState();
 

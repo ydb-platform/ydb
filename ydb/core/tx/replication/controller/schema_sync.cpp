@@ -9,6 +9,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/string/split.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -201,6 +202,18 @@ void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {
     db.Table<TControllerSchema::SchemaObjects>().Key(rid, objectId).Delete();
 }
 
+TMap<TString, TString> ParseRootIdentities(const TString& value) {
+    TMap<TString, TString> identities;
+    for (const auto& line : StringSplitter(value).Split('\n').SkipEmpty()) {
+        const TStringBuf token = line.Token();
+        const auto pos = token.rfind('=');
+        if (pos != TStringBuf::npos) {
+            identities.emplace(TString(token.substr(0, pos)), TString(token.substr(pos + 1)));
+        }
+    }
+    return identities;
+}
+
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state) {
     using Schema = TControllerSchema;
     auto row = db.Table<Schema::SchemaSync>().Key(rid);
@@ -211,6 +224,16 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
         NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId),
         NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedCount));
+    if (state.SourceDatabaseIdentity) {
+        row.Update(NIceDb::TUpdate<Schema::SchemaSync::SourceDatabaseIdentity>(state.SourceDatabaseIdentity));
+    }
+    if (state.SourceRootIdentities) {
+        TStringBuilder roots;
+        for (const auto& [path, identity] : state.SourceRootIdentities) {
+            roots << path << '=' << identity << '\n';
+        }
+        row.Update(NIceDb::TUpdate<Schema::SchemaSync::SourceRootIdentities>(roots));
+    }
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));
     } else {

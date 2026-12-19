@@ -315,6 +315,11 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " Absent [" << JoinSeq(", ", Absent) << "]"
         << " NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
         << " Walked: " << Walked
+        << " SourceDatabaseIdentity: " << SourceDatabaseIdentity
+        << " SourceMismatch: " << SourceMismatch
+        << " DisputedCreation: " << DisputedCreation
+        << " UndescribedFollowed: " << UndescribedFollowed
+        << " MissingStream: " << MissingStream
     << " }";
     return out;
 }

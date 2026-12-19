@@ -219,7 +219,7 @@ class TReplication::TImpl: public TLagProvider {
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
         if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
-            || VersionCoversScope != true || SchemaWalkAgain)
+            || VersionCoversScope != true || SchemaWalkAgain || SourceVerifiedRevision != CredentialsRevision)
         {
             return true;
         }
@@ -250,8 +250,16 @@ class TReplication::TImpl: public TLagProvider {
         if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
             return;
         }
+        bool verifyOnly = false;
         if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
-            return;
+            // A paused replication runs no walks, but a stream create still needs its source checked.
+            const bool createWaits = AnyOf(Targets, [](const auto& target) {
+                return target.second->GetStreamState() == EStreamState::Creating;
+            });
+            if (SourceVerifiedRevision == CredentialsRevision || !createWaits) {
+                return;
+            }
+            verifyOnly = true;
         }
 
         const auto monotonic = ctx.Monotonic();
@@ -270,10 +278,19 @@ class TReplication::TImpl: public TLagProvider {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
         THashSet<ui64> linked;
+        const bool adopting = SchemaSync.InitialRoundDone && !SchemaSync.SourceDatabaseIdentity
+            && SchemaSync.SourceRootIdentities.empty();
         for (const auto& [_, object] : SchemaSync.Objects) {
             linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+                auto& known = request.Known.back();
+                const auto* target = adopting && object.TargetId ? FindTarget(object.TargetId) : nullptr;
+                if (target && target->GetStreamState() == EStreamState::Ready) {
+                    // A topic's stream is its consumer: an adopted legacy one may predate the stream-named consumer.
+                    known.StreamName = target->GetKind() == ETargetKind::Topic
+                        ? target->GetStreamConsumerName() : target->GetStreamName();
+                }
             }
         }
         for (const auto& [tid, target] : Targets) {
@@ -291,10 +308,13 @@ class TReplication::TImpl: public TLagProvider {
         }
         request.Database = Database;
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        request.SourceDatabaseIdentity = SchemaSync.SourceDatabaseIdentity;
+        request.SourceRootIdentities = SchemaSync.SourceRootIdentities;
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
             TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
+        request.VerifyOnly = verifyOnly;
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
@@ -665,6 +685,7 @@ private:
     TSchemaSyncState SchemaSync;
     TActorId SchemaPoller;
     ui64 SchemaPollerRevision = 0;
+    std::optional<ui64> SourceVerifiedRevision;
     ui64 SchemaRoundId = 0;
     TMonotonic NextSchemaRound;
     bool SchemaRoundScheduled = false;
@@ -980,6 +1001,18 @@ void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
     Impl->SchemaPoller = {};
     const auto interval = Impl->SchemaPollInterval();
     Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));
+}
+
+void TReplication::SetSourceVerified() {
+    Impl->SourceVerifiedRevision = Impl->SchemaPollerRevision;
+}
+
+void TReplication::RevokeSourceVerified() {
+    Impl->SourceVerifiedRevision.reset();
+}
+
+bool TReplication::IsSourceVerified() const {
+    return Impl->SourceVerifiedRevision == Impl->CredentialsRevision;
 }
 
 void TReplication::RequestSchemaRound() {

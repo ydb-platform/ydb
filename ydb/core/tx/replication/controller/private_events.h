@@ -13,6 +13,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 
 #include <optional>
 #include <variant>
@@ -409,6 +410,7 @@ struct TEvPrivate {
             ui32 PartitionCount = 0; // topics only
             TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
             TString Issue; // a known topic that can no longer be followed, or why a new table waits
+            bool Undescribed = false; // Issue and PartitionCount were not checked this round
         };
 
         struct TGoneCheck {
@@ -427,10 +429,16 @@ struct TEvPrivate {
         std::optional<ui64> Version;
         bool Walked = true;
         bool RootNotDirectory = false;
+        bool SourceMismatch = false; // a failure that shows another source answers: verification is revoked
         // Whether the source database's version moves for every change in the walked scope.
         bool VersionCoversScope = false;
         THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
         THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
+        TString SourceDatabaseIdentity; // empty: unknown
+        TString DisputedCreation; // a followed topic whose listing and describe disagree on its creation
+        TString UndescribedFollowed; // a followed object no describe matched to its listed creation
+        TString MissingStream; // "<path> lacks changefeed|consumer <name>": a followed object without its stream
+        TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

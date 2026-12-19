@@ -53,10 +53,16 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
+        if (result.SourceMismatch) {
+            Replication->RevokeSourceVerified();
+        }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
         {
+            if (result.Success) {
+                Replication->SetSourceVerified();
+            }
             return true;
         }
 
@@ -83,6 +89,23 @@ public:
             return true;
         }
 
+        if (const auto conflict = AdoptionConflict(result, state)) {
+            YDB_LOG_ERROR_CTX(ctx, "Source identity not adopted", {"rid", rid}, {"conflict", conflict});
+            Replication->RevokeSourceVerified();
+            Replication->FinishSchemaRound(ctx.Monotonic(), false); // retry like a failed round
+            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
+            state.RoundIssue = conflict;
+            PersistSchemaSyncState(db, rid, state);
+            return true;
+        }
+        Replication->SetSourceVerified();
+
+        if (result.Walked) {
+            if (!state.SourceDatabaseIdentity) {
+                state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
+            }
+            state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
+        }
         if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
@@ -306,6 +329,53 @@ private:
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
     }
 
+    // A catalog filled before any identity was stored (an upgrade) adopts one only from a source holding its objects.
+    static TString AdoptionConflict(const TEvPrivate::TEvSchemaRoundResult& result, const TSchemaSyncState& state) {
+        if (!result.Walked || !state.InitialRoundDone || state.SourceDatabaseIdentity || !state.SourceRootIdentities.empty()
+            || (!result.SourceDatabaseIdentity && result.SourceRootIdentities.empty()))
+        {
+            return {};
+        }
+        if (result.DisputedCreation) {
+            // A TxId match is cluster-local: while the creation step is disputed it proves nothing.
+            return TStringBuilder() << "Source identity not adopted: listing and describe disagree on the creation of "
+                << result.DisputedCreation;
+        }
+        if (result.UndescribedFollowed) {
+            // Without a describe matching the listed creation step, the TxId match is cluster-local too.
+            return TStringBuilder() << "Source identity not adopted: " << result.UndescribedFollowed << " could not be described";
+        }
+        if (result.MissingStream) {
+            // The stream name is not cluster-local: an object without it is not the replicated one.
+            return TStringBuilder() << "Source identity not adopted: " << result.MissingStream;
+        }
+        THashMap<TString, const TSeenObject*> seenByPath;
+        for (const auto& seen : result.Objects) {
+            seenByPath[seen.SrcPath] = &seen;
+        }
+        // Creation TxIds can repeat across clusters: every replicated object must match in kind and TxId.
+        for (const auto& [_, object] : state.Objects) {
+            // No identity: a legacy target adopted from an earlier incarnation, which the next walk replaces.
+            if (object.State != ESchemaObjectState::Active || !object.TargetId || !object.SrcIdentity) {
+                continue;
+            }
+            const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
+            if (!seen) {
+                return TStringBuilder() << "Source identity not adopted: the replicated " << ObjectNoun(object) << ' '
+                    << object.SrcPath << " is not in the source";
+            }
+            if ((seen->Kind == TReplication::ETargetKind::Topic) != (object.Kind == TReplication::ETargetKind::Topic)) {
+                return TStringBuilder() << "Source identity not adopted: " << object.SrcPath << " is not a "
+                    << ObjectNoun(object) << " in the source";
+            }
+            if (seen->Identity != object.SrcIdentity) {
+                return TStringBuilder() << "Source identity not adopted: " << object.SrcPath
+                    << " is another " << ObjectNoun(object) << " than the replicated one";
+            }
+        }
+        return {};
+    }
+
     static TStringBuf ObjectNoun(const TSchemaObject& object) {
         return object.Kind == TReplication::ETargetKind::Topic ? "topic" : "table";
     }
@@ -512,7 +582,7 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
+                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished && !seen->Undescribed) {
                     // A table's issue only explains a deferred join.
                     UpdateTopicIssue(db, object, seen->Issue, ctx);
                     if (!seen->Issue) {

@@ -278,6 +278,13 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         return;
     }
 
+    const bool sourceUnverified = IsSchemaSync(replication->GetConfig()) && !replication->IsSourceVerified()
+        && replication->GetDesiredState() != TReplication::EState::Done;
+    if (GetStreamState() == EStreamState::Creating && sourceUnverified) {
+        // A queued or retrying create must not reach a source no round has checked on this connection.
+        Reset(StreamCreator);
+    }
+
     // Source setup can return before destination progress, including while the
     // replication is initially PAUSED. Refresh retained source actors first.
     if (replication->GetYdbProxy()) {
@@ -299,12 +306,14 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
             return;
         }
 
-        if (!StreamCreator && !replication->GetYdbProxy() && IsSchemaSync(replication->GetConfig())
+        if (!StreamCreator && (!replication->GetYdbProxy() || !replication->IsSourceVerified())
+            && IsSchemaSync(replication->GetConfig())
             && replication->GetDesiredState() == TReplication::EState::Done
             && replication->GetState() != TReplication::EState::Removing)
         {
+            // DONE runs no rounds, so a create no round has verified on this connection is cancelled.
             if (!CreateCanceller) {
-                YDB_LOG_WARN_CTX(ctx, "Source stream create cancelled: DONE has no source connection",
+                YDB_LOG_WARN_CTX(ctx, "Source stream create cancelled: DONE has no verified source connection",
                     {"rid", replication->GetId()},
                     {"tid", GetId()},
                     {"srcPath", GetSrcPath()},
@@ -313,7 +322,8 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
                 ctx.Send(ctx.SelfID, new TEvPrivate::TEvCreateStreamResult(
                     replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
             }
-        } else if (!StreamCreator) {
+        } else if (!StreamCreator && !sourceUnverified) {
+            // Schema sync creates source streams once a round has checked the source on this connection.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx));
         }
         return;

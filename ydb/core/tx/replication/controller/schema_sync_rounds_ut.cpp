@@ -6,6 +6,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/testlib/helpers.h>
@@ -14,6 +15,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
+
+#include <atomic>
 
 namespace NKikimr::NReplication::NController {
 
@@ -362,6 +365,251 @@ void StartCatalog(TSchemaSyncEnv& env, bool followTopics = false) {
     env.WaitRound();
     env.WaitRound();
 }
+TString TargetsByPath(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+    TMap<TString, ui64> ids;
+    for (const auto& target : desc.GetTargets()) {
+        ids[target.GetDstPath()] = target.GetId();
+    }
+    TStringBuilder out;
+    for (const auto& [path, id] : ids) {
+        out << path << '=' << id << ' ';
+    }
+    return out;
+}
+
+TString Escaped(const TString& value) {
+    TStringBuilder escaped;
+    for (const unsigned char c : value) {
+        escaped << Sprintf("\\x%02x", c);
+    }
+    return escaped;
+}
+
+// Points the controller's stored config at another endpoint, as a DNS flip would; takes effect after a reboot.
+void SetStoredEndpoint(TSchemaSyncEnv& env, const TString& endpoint) {
+    const auto rid = env.GetReplicationId();
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+    ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+    NKikimrReplication::TReplicationConfig config;
+    UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+    config.MutableSrcConnectionParams()->SetEndpoint(endpoint);
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+    ))", rid, Escaped(config.SerializeAsString()).c_str()));
+}
+
+TString StoredDatabaseIdentity(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('SourceDatabaseIdentity)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional();
+    return TString(row.GetStruct(0).GetOptional().GetText());
+}
+
+TString StoredRootIdentities(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('SourceRootIdentities)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional();
+    return TString(row.GetStruct(0).GetOptional().GetText());
+}
+
+void SetStoredDatabaseIdentity(TSchemaSyncEnv& env, const TString& identity) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('SourceDatabaseIdentity (Utf8 '"%s"))))))
+    ))", env.GetReplicationId(), identity.c_str()));
+}
+
+void ClearStoredRootIdentities(TSchemaSyncEnv& env) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('SourceRootIdentities (Utf8 '""))))))
+    ))", env.GetReplicationId()));
+}
+
+void SetStoredObjectKind(TSchemaSyncEnv& env, const TString& srcPath, TReplication::ETargetKind kind) {
+    const auto rid = env.GetReplicationId();
+    const auto rows = env.LocalQuery(Sprintf(R"((
+        (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
+        (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id 'SrcPath) '()))))
+    ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+    for (size_t i = 0; i < rows.ListSize(); ++i) {
+        const auto& row = rows.GetList(i); // members by name: Id, SrcPath
+        if (row.GetStruct(1).GetOptional().GetText() != srcPath) {
+            continue;
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaObjects key '('('Kind (Uint8 '%u))))))
+        ))", rid, row.GetStruct(0).GetOptional().GetUint64(), static_cast<ui32>(kind)));
+        return;
+    }
+    UNIT_FAIL("no schema object " << srcPath);
+}
+
+// Rounds before the reboot persist the identity they hold: reboot until the controller loads none.
+void RebootWithoutDatabaseIdentity(TSchemaSyncEnv& env, TStringBuf issue, bool roots = false) {
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        SetStoredDatabaseIdentity(env, "");
+        if (roots) {
+            ClearStoredRootIdentities(env); // as a catalog from before identities were stored
+        }
+        env.RebootController();
+        bool loaded = false;
+        env.WaitFor([&] {
+            loaded = !StoredDatabaseIdentity(env).empty() || (roots && !StoredRootIdentities(env).empty());
+            return loaded || env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue);
+        }, issue);
+        if (!loaded) {
+            return;
+        }
+    }
+    UNIT_FAIL("the controller kept loading a database identity");
+}
+
+const TString OwnRow = "INSERT INTO `/Root/src/t1` (key, value) VALUES (1, 'own');";
+const TString OwnRowYson = R"([[[1u];["own"]]])";
+
+// Failed rounds keep every object, target and destination table; the round issue says why.
+void AssertReplicaKept(TSchemaSyncEnv& env, const TString& ids, TStringBuf issue) {
+    env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+    for (int i = 0; i < 5; ++i) {
+        Sleep(TDuration::Seconds(1)); // failed rounds repeat every second
+        const auto desc = env.Describe();
+        UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 2, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
+        UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+}
+
+enum class EGate {
+    LaterStep, // DescribeTopic disagrees with the listing, as another database would
+    LaterStepOrDenied, // every other DescribeTopic fails with SCHEME_ERROR: each round's last retry is an error
+    Denied, // every DescribeTopic fails with SCHEME_ERROR
+};
+
+// Serves navigates of one path as the shared mode says.
+class TCreationStepGate: public TActor<TCreationStepGate> {
+public:
+    TCreationStepGate(const TActorId& schemeCache, const TString& path, std::shared_ptr<std::atomic<EGate>> mode)
+        : TActor(&TThis::StateWork)
+        , SchemeCache(schemeCache)
+        , Path(path)
+        , Mode(std::move(mode))
+    {
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySet, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            default:
+                TActivationContext::Forward(ev, SchemeCache);
+        }
+    }
+
+private:
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& ev) {
+        const auto& entries = ev->Get()->Request->ResultSet;
+        if (entries.size() != 1 || CanonizePath(JoinPath(entries.front().Path)) != Path) {
+            Send(ev->Forward(SchemeCache));
+            return;
+        }
+        const ui64 id = ++LastId;
+        Requesters.emplace(id, std::make_pair(ev->Sender, ev->Cookie));
+        Send(SchemeCache, ev->Release().Release(), 0, id);
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto it = Requesters.find(ev->Cookie);
+        UNIT_ASSERT(it != Requesters.end());
+        const auto [sender, cookie] = it->second;
+        Requesters.erase(it);
+        auto result = ev->Release();
+        const auto mode = Mode->load();
+        for (auto& entry : result->Request->ResultSet) {
+            const bool describe = entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpList;
+            if (describe && (mode == EGate::Denied || (mode == EGate::LaterStepOrDenied && ++Described % 2 == 0))) {
+                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied;
+            } else if (entry.Self) {
+                auto self = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TDirEntryInfo>(*entry.Self);
+                self->Info.SetCreateStep(self->Info.GetCreateStep() + 1);
+                entry.Self = self;
+            }
+        }
+        Send(sender, result.Release(), 0, cookie);
+    }
+
+    const TActorId SchemeCache;
+    const TString Path;
+    const std::shared_ptr<std::atomic<EGate>> Mode;
+    ui64 Described = 0;
+    ui64 LastId = 0;
+    THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
+};
+
+// Shifts the creation step in describes of one path through the tx proxy, as DescribeTable on another database would.
+class TDescribeStepGate: public TActor<TDescribeStepGate> {
+public:
+    TDescribeStepGate(const TActorId& txProxy, const TString& path)
+        : TActor(&TThis::StateWork)
+        , TxProxy(txProxy)
+        , Path(path)
+    {
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxUserProxy::TEvNavigate, Handle);
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            default:
+                TActivationContext::Forward(ev, TxProxy);
+        }
+    }
+
+private:
+    void Handle(TEvTxUserProxy::TEvNavigate::TPtr& ev) {
+        if (CanonizePath(ev->Get()->Record.GetDescribePath().GetPath()) != Path) {
+            Send(ev->Forward(TxProxy));
+            return;
+        }
+        const ui64 id = ++LastId;
+        Requesters.emplace(id, std::make_pair(ev->Sender, ev->Cookie));
+        Send(TxProxy, ev->Release().Release(), 0, id);
+    }
+
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto it = Requesters.find(ev->Cookie);
+        UNIT_ASSERT(it != Requesters.end());
+        const auto [sender, cookie] = it->second;
+        Requesters.erase(it);
+        auto* self = ev->Get()->MutableRecord()->MutablePathDescription()->MutableSelf();
+        if (self->GetCreateStep()) {
+            self->SetCreateStep(self->GetCreateStep() + 1);
+        }
+        Send(sender, ev->Release().Release(), 0, cookie);
+    }
+
+    const TActorId TxProxy;
+    const TString Path;
+    ui64 LastId = 0;
+    THashMap<ui64, std::pair<TActorId, ui64>> Requesters;
+};
+
+void AssertRecovered(TSchemaSyncEnv& env, const TString& ids) {
+    env.RebootController();
+    env.WaitFor([&] { return !env.WaitRound().GetSchemaSync().HasRoundIssue(); }, "a clean round");
+    const auto desc = env.Describe();
+    UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -545,6 +793,498 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
         AlterSourceEndpoint(env);
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
+    }
+
+    // YDBBUGS-1535: the endpoint reaches another cluster whose database holds the same paths.
+    Y_UNIT_TEST(ForeignSourceDatabaseKeepsReplica) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto identity = StoredDatabaseIdentity(env);
+        UNIT_ASSERT_C(identity, "source database identity not stored");
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // The destination cluster plays the foreign database: same paths, other rows.
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        AssertReplicaKept(env, ids, "Source database identity changed");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), identity);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
+    // A tenant database has no identity of its own: the scope root tells the foreign one apart.
+    Y_UNIT_TEST(ForeignSourceRootKeepsReplicaWithoutDatabaseIdentity) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto roots = StoredRootIdentities(env);
+        UNIT_ASSERT_STRING_CONTAINS(roots, "/Root/src=");
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        RebootWithoutDatabaseIdentity(env, "Source root identity changed: /Root/src");
+        AssertReplicaKept(env, ids, "Source root identity changed: /Root/src");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), roots);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
+    // A stream create resumed after a restart waits for a round that checked the source.
+    Y_UNIT_TEST(ResumedStreamCreateWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+        const auto ids = TargetsByPath(env.Describe());
+
+        env.Exec(env.Destination, CreateT1);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source database identity changed"); },
+            "identity mismatch");
+        Sleep(TDuration::Seconds(3));
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        env.RebootController();
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // A queued create must not run once a round shows another object tree at the scope root.
+    Y_UNIT_TEST(SourceMismatchStopsQueuedStreamCreate) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitFor([&] { return StoredRootIdentities(env).Contains("/Root/src="); }, "root identity stored");
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source root identity changed: /Root/src"); },
+            "root mismatch");
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(3));
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+    }
+
+    // A catalog without identities (an upgrade) must not adopt a source that conflicts with it.
+    Y_UNIT_TEST(UpgradedCatalogKeepsReplicaOnConflict) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto identity = StoredDatabaseIdentity(env);
+        UNIT_ASSERT(identity);
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        RebootWithoutDatabaseIdentity(env, "Source identity not adopted", true);
+        AssertReplicaKept(env, ids, "Source identity not adopted");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) == identity; }, "own identity adopted");
+    }
+
+    // PAUSED runs no walks; a create waiting for a source check gets a check-only round.
+    Y_UNIT_TEST(PauseWithPendingStreamCreateCompletes) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Describe().GetState().HasPaused();
+        }, "paused");
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+    }
+
+    // A check-only round under PAUSE verifies the stored scope root too, not only the database.
+    Y_UNIT_TEST(PauseAfterRootMismatchKeepsCreateBlocked) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitFor([&] { return StoredRootIdentities(env).Contains("/Root/src="); }, "root identity stored");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source root identity changed: /Root/src"); },
+            "root mismatch");
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "Source root identity changed: /Root/src");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+    }
+
+    // Creation TxIds can repeat across clusters: one matching object does not let an upgraded catalog adopt a source.
+    Y_UNIT_TEST(UpgradedCatalogNeedsEveryObjectToAdopt) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // Paused, nothing walks: the catalog loses its identities as one from before the upgrade.
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        // The source now holds t1 with the same TxId and no d/t2, as a foreign one with a colliding TxId would.
+        env.Exec(env.Source, "DROP TABLE `/Root/src/d/t2`;");
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        AssertReplicaKept(env, ids, "Source identity not adopted: the replicated table /Root/src/d/t2 is not in the source");
+        UNIT_ASSERT_GT(env.Counters()["SchemaSyncRoundFailures"], 0);
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+    }
+
+    // A cluster-local TxId match is not enough: the object at the path must be of the replicated kind.
+    Y_UNIT_TEST(UpgradedCatalogComparesObjectKind) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        // The catalog replicated a topic at t1; the source holds a table there with the same TxId.
+        SetStoredObjectKind(env, "/Root/src/t1", TReplication::ETargetKind::Topic);
+        env.RebootController();
+
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        AssertReplicaKept(env, ids, "Source identity not adopted: /Root/src/t1 is not a topic in the source");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+    }
+
+    // TxIds repeat across clusters: a followed topic whose creation step is disputed proves no source.
+    void CheckDisputedTopicCreation(EGate gate, bool thenDenied = false) {
+        const TString topic = "/Root/src/topic";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::TopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetSchemaSync().GetObjectCount() == 1 && !desc.GetSchemaSync().ObjectsSize();
+        }, "topic target");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        auto& runtime = env.Source.GetRuntime();
+        const auto schemeCache = runtime.GetLocalServiceId(MakeSchemeCacheID());
+        auto mode = std::make_shared<std::atomic<EGate>>(gate);
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TCreationStepGate(schemeCache, topic, mode)));
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+
+        const TString issue = "Source identity not adopted: listing and describe disagree on the creation of " + topic;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+
+        if (thenDenied) {
+            // A later poll starts without the dispute: errors alone still tie nothing to the listing.
+            mode->store(EGate::Denied);
+            const TString undescribed = "Source identity not adopted: " + topic + " could not be described";
+            env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(undescribed); }, undescribed);
+            for (int i = 0; i < 5; ++i) {
+                Sleep(TDuration::Seconds(1));
+                const auto desc = env.Describe();
+                UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), undescribed, desc.ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+                UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+            }
+        }
+
+        // Once listing and describe agree, the source is adopted and the target stays.
+        runtime.RegisterService(MakeSchemeCacheID(), schemeCache);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputedTopicCreation) {
+        CheckDisputedTopicCreation(EGate::LaterStep);
+    }
+
+    // A describe error on a later retry does not hide the dispute an earlier describe found.
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDisputeFollowedByDescribeErrors) {
+        CheckDisputedTopicCreation(EGate::LaterStepOrDenied);
+    }
+
+    // A dispute in one poll and only describe errors in the next: the upgraded catalog still adopts nothing.
+    Y_UNIT_TEST(UpgradedCatalogWaitsOutDescribeErrorsAfterDispute) {
+        CheckDisputedTopicCreation(EGate::LaterStep, true);
+    }
+
+    // Path, kind and TxId are cluster-local: the changefeed the controller made on the table is not.
+    Y_UNIT_TEST(UpgradedCatalogNeedsTheTableChangefeed) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+        const TString stream = env.Describe().GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        // The source now holds t1 with the same TxId and without the changefeed, as a foreign one would.
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` DROP CHANGEFEED `" << stream << "`;");
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: /Root/src/t1 lacks changefeed " + stream;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
+            << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // A refused adoption retries like a failed round, not after the full poll interval.
+    Y_UNIT_TEST(RefusedAdoptionRetriesSoon) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src", {}, {}, "root@builtin", 0, 600);
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        const auto ids = TargetsByPath(env.Describe());
+        const TString stream = env.Describe().GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` DROP CHANGEFEED `" << stream << "`;");
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: /Root/src/t1 lacks changefeed " + stream;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
+            << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted within the failure retry",
+            TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // B answers the listings, A only DescribeTable: A's changefeed does not vouch for B's table with the same TxId.
+    Y_UNIT_TEST(UpgradedCatalogChecksTheChangefeedOnTheListedTable) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        auto& runtime = env.Source.GetRuntime();
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TDescribeStepGate(txProxy, "/Root/src/t1")));
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: listing and describe disagree on the creation of /Root/src/t1";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.
+    Y_UNIT_TEST(PausedLegacyCatalogWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        RebootWithoutDatabaseIdentity(env, "No stored source identity to verify", true);
+
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "No stored source identity to verify");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+
+        // RESUME walks: the source holds every replicated object, so its identity is adopted and the create runs.
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+    }
+
+    // YDBBUGS-1536: rounds that cannot describe the root keep the targets.
+    Y_UNIT_TEST(UndescribableRootKeepsTargets) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // A database without /Root/src, and no identity to tell it apart.
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        RebootWithoutDatabaseIdentity(env, "Cannot describe root /Root/src");
+        AssertReplicaKept(env, ids, "Cannot describe root /Root/src");
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
     }
 
     // The stored config of a controller that fell back but did not tell SchemeShard.
@@ -1107,6 +1847,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
         UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
+    }
+
+    // An adopted legacy topic may read through a consumer older than its stream name: that consumer proves the source.
+    Y_UNIT_TEST(UpgradedCatalogFindsAdoptedTopicConsumer) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        auto desc = env.Describe();
+        const auto legacy = TargetIds(desc);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+        const TString stream = desc.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "ALTER TOPIC `/Root/src/topic` ADD CONSUMER replicationConsumer;");
+        env.Exec(env.Source, TStringBuilder() << "ALTER TOPIC `/Root/src/topic` DROP CONSUMER `" << stream << "`;");
+        const auto rid = env.GetReplicationId();
+        const auto tid = *legacy.begin();
+        env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (let s '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))
+                (UpdateRow 'SrcStreams s '('('ConsumerName (Utf8 '"replicationConsumer"))))))
+        ))", rid, rid, tid, static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EState::Ready)));
+        StartCatalog(env, true);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 1 && StoredDatabaseIdentity(env); },
+            "adopted with an identity");
+
+        // The catalog of a controller from before identities: the first identity needs the replicated topic's consumer.
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return StoredDatabaseIdentity(env) || desc.GetSchemaSync().GetRoundIssue().Contains("not adopted");
+        }, "identity adopted or refused");
+        UNIT_ASSERT_C(!desc.GetSchemaSync().GetRoundIssue().Contains("not adopted"), desc.ShortDebugString());
+        desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // still adopted
     }
 }
 

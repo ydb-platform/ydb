@@ -38,6 +38,8 @@
 
 #include <ydb/library/actors/interconnect/interconnect_impl.h>
 
+#include <library/cpp/digest/md5/md5.h>
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/malloc/api/malloc.h>
 #include <library/cpp/protobuf/json/proto2json.h>
@@ -11776,6 +11778,74 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
+    Y_UNIT_TEST(TestMonUpdateResourcesValidation) {
+        TMonDiagnosticsTest test;
+        const ui64 tabletId = test.Tablets.front();
+        TVector<NKikimrHive::TTabletMetrics> updates;
+        auto capture = test.Runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            for (const auto& metrics : ev->Get()->Record.GetTabletMetrics()) {
+                if (metrics.GetTabletID() == tabletId) {
+                    updates.push_back(metrics);
+                }
+            }
+            // Acknowledge the captured UI payload without applying synthetic resource values.
+            test.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvLocal::TEvTabletMetricsAck));
+            ev.Reset();
+        });
+        auto send = [&](const TString& params) {
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=UpdateResources&tablet=" << tabletId << params, HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+        };
+        auto invalid = [&](const TString& params) {
+            const size_t count = updates.size();
+            send(params);
+            const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(test.Sender);
+            const auto& http = response->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 400 Bad Request\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json");
+            NJson::TJsonValue result;
+            UNIT_ASSERT(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &result));
+            UNIT_ASSERT(result.Has("error"));
+            UNIT_ASSERT_VALUES_EQUAL(updates.size(), count);
+        };
+        for (TStringBuf name : {"cpu", "kv", "memory", "network"}) {
+            for (TStringBuf value : {"", "64MiB", "-1", "%2B1", "1.5", "%201", "18446744073709551616"}) {
+                invalid(TStringBuilder() << "&" << name << "=" << value);
+            }
+        }
+        invalid("&cpu=123&kv=456&memory=789&network=bad");
+        invalid("&kv=bad&memory=123");
+
+        auto valid = [&](const TString& params) {
+            const size_t count = updates.size();
+            send(params);
+            const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Json, "{}");
+            UNIT_ASSERT_VALUES_EQUAL(updates.size(), count + 1);
+            UNIT_ASSERT_VALUES_EQUAL(updates.back().GetTabletID(), tabletId);
+            return updates.back().GetResourceUsage();
+        };
+        const auto absent = valid("");
+        UNIT_ASSERT(!absent.HasCPU() && !absent.HasMemory() && !absent.HasNetwork());
+        const auto zero = valid("&cpu=0&memory=0&network=0");
+        UNIT_ASSERT(zero.HasCPU() && zero.HasMemory() && zero.HasNetwork());
+        UNIT_ASSERT_VALUES_EQUAL(zero.GetCPU(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(zero.GetMemory(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(zero.GetNetwork(), 0);
+        const auto legacy = valid("&kv=42");
+        UNIT_ASSERT(legacy.HasMemory() && !legacy.HasCPU() && !legacy.HasNetwork());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.GetMemory(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=0").GetMemory(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=42&memory=0").GetMemory(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(valid("&kv=42&memory=17").GetMemory(), 17);
+        const auto maximum = valid("&cpu=18446744073709551615&kv=18446744073709551615&network=18446744073709551615");
+        UNIT_ASSERT_VALUES_EQUAL(maximum.GetCPU(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(maximum.GetMemory(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(maximum.GetNetwork(), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(valid("&memory=18446744073709551615").GetMemory(), Max<ui64>());
+    }
+
     Y_UNIT_TEST(TestMonDiagnosticsCurrentWeightAndIdOrder) {
         TMonDiagnosticsTest test;
         test.Runtime.RunCall([&] {
@@ -11877,6 +11947,133 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const auto node = test.Json(TStringBuilder() << "page=NodeInfo&format=json&node=" << test.Runtime.GetNodeId(0));
         check(node["Tablets"]["Dummy"]["Tablets"]);
     }
+
+    enum class EMonWaitEnd {
+        Stop,
+        Poison,
+        Shutdown,
+        Result,
+    };
+
+    template <class TResult>
+    void CheckMonWaitInterruption(const TString& page, EMonWaitEnd end) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        // InitMigration requires a non-root Hive. An unconfigured Hive returns an error result.
+        const ui64 hiveTablet = MakeDefaultHiveID() + (page == "InitMigration" ? 1 : 0);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto client = runtime.AllocateEdgeActor();
+        const auto admin = runtime.AllocateEdgeActor();
+        ui64 tablet = 0;
+        if (page == "MoveTablet" || page == "StopTablet" || page == "ResumeTablet") {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(MakeTabletID(false, 1), 0,
+                TTabletTypes::Dummy, BINDED_CHANNELS);
+            tablet = SendCreateTestTablet(runtime, hiveTablet, MakeTabletID(false, 1), std::move(request), 0, true);
+            MakeSureTabletIsUp(runtime, tablet, 0);
+        }
+        TBlockEvents<TResult> result(runtime);
+        // Keep responses blocked: edge events may be observed again while the runtime waits.
+        TBlockEvents<NMon::TEvRemoteJsonInfoRes> jsonResponses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == client;
+        });
+        TBlockEvents<NMon::TEvRemoteBinaryInfoRes> httpResponses(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == client;
+        });
+        runtime.SendToPipe(hiveTablet, client, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=" << page << "&wait=1&tablet=" << tablet
+                << "&node=" << runtime.GetNodeId(0), HTTP_METHOD_POST), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("command result held before reaching monitoring waiter", [&] { return !result.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
+        const auto waiter = result.front()->GetRecipientRewrite();
+        UNIT_ASSERT(runtime.FindActor(waiter));
+        NJson::TJsonValue expected;
+        if constexpr (std::is_same_v<TResult, TEvHive::TEvDrainNodeResult>) {
+            expected["status"] = NKikimrProto::EReplyStatus_Name(result.front()->Get()->Record.GetStatus());
+            expected["movements"] = result.front()->Get()->Record.GetMovements();
+        } else if constexpr (std::is_same_v<TResult, NHive::TEvPrivate::TEvRestartComplete>) {
+            expected["status"] = result.front()->Get()->Status;
+            expected["requestedNodeId"] = runtime.GetNodeId(0);
+            expected["completed"] = result.front()->Get()->ConfirmedNodeId != 0;
+            expected["actualNodeId"] = NJson::TJsonValue();
+            if (result.front()->Get()->ConfirmedNodeId) {
+                expected["actualNodeId"] = result.front()->Get()->ConfirmedNodeId;
+            }
+        } else {
+            TString serialized;
+            if constexpr (std::is_same_v<TResult, TEvHive::TEvStopTabletResult>
+                || std::is_same_v<TResult, TEvHive::TEvResumeTabletResult>)
+            {
+                serialized = TStringBuilder() << result.front()->Get()->Record.AsJSON();
+            } else {
+                NProtobufJson::TProto2JsonConfig config;
+                config.SetEnumMode(NProtobufJson::TProto2JsonConfig::EnumName);
+                NProtobufJson::Proto2Json(result.front()->Get()->Record, serialized, config);
+            }
+            UNIT_ASSERT(NJson::ReadJsonTree(serialized, &expected));
+        }
+        if (end == EMonWaitEnd::Result) {
+            result.Unblock();
+        } else if (end == EMonWaitEnd::Poison) {
+            runtime.Send(new IEventHandle(waiter, admin, new TEvents::TEvPoisonPill()), 0, true);
+        } else if (end == EMonWaitEnd::Shutdown) {
+            // Result sender is Hive; its poison handler invokes THive::Cleanup.
+            runtime.Send(new IEventHandle(result.front()->Sender, admin, new TEvents::TEvPoisonPill()), 0, true);
+        } else {
+            runtime.SendToPipe(hiveTablet, admin, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=Subactors&stop=" << waiter.LocalId(), HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+            runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(admin);
+        }
+        NJson::TJsonValue json;
+        if (end == EMonWaitEnd::Result) {
+            runtime.WaitFor("normal monitoring response", [&] { return !jsonResponses.empty(); });
+            const auto& response = jsonResponses.front()->Get()->Json;
+            UNIT_ASSERT(NJson::ReadJsonTree(response, &json));
+            UNIT_ASSERT_C(json == expected, response);
+            // A stop after completion must not send another response.
+            runtime.SendToPipe(hiveTablet, admin, new NMon::TEvRemoteHttpInfo(
+                TStringBuilder() << "/app?page=Subactors&stop=" << waiter.LocalId(), HTTP_METHOD_POST),
+                0, GetPipeConfigWithRetries());
+            runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(admin);
+        } else {
+            runtime.WaitFor("interrupted monitoring response", [&] { return !httpResponses.empty(); });
+            const auto& http = httpResponses.front()->Get()->Blob;
+            UNIT_ASSERT_STRING_CONTAINS(http, "HTTP/1.1 503 Service Unavailable\r\n");
+            UNIT_ASSERT_STRING_CONTAINS(http, "Content-Type: application/json\r\n");
+            UNIT_ASSERT(NJson::ReadJsonTree(http.substr(http.find("\r\n\r\n") + 4), &json));
+            UNIT_ASSERT_VALUES_EQUAL(json["status"].GetStringSafe(), "ERROR");
+            UNIT_ASSERT_VALUES_EQUAL(json["error"].GetStringSafe(),
+                "Waiting for command result was interrupted. The command may still be running.");
+            // Deliver the original result after interruption. The waiter must already be gone.
+            UNIT_ASSERT(!runtime.FindActor(waiter));
+            bool lateResult = false;
+            auto lateObserver = runtime.AddObserver<TResult>([&](const auto& ev) {
+                if (ev->GetRecipientRewrite() == waiter) {
+                    lateResult = true;
+                }
+            });
+            result.Stop().Unblock();
+            runtime.WaitFor("late command result delivered", [&] { return lateResult; });
+        }
+        UNIT_ASSERT(!runtime.FindActor(waiter));
+        UNIT_ASSERT_VALUES_EQUAL(jsonResponses.size() + httpResponses.size(), 1);
+    }
+
+#define MON_WAIT_TEST(name, result) \
+    Y_UNIT_TEST(TestMonWait##name) { \
+        for (auto end : {EMonWaitEnd::Stop, EMonWaitEnd::Poison, EMonWaitEnd::Shutdown, EMonWaitEnd::Result}) { \
+            CheckMonWaitInterruption<result>(#name, end); \
+        } \
+    }
+
+    MON_WAIT_TEST(DrainNode, TEvHive::TEvDrainNodeResult)
+    MON_WAIT_TEST(InitMigration, TEvHive::TEvInitMigrationReply)
+    MON_WAIT_TEST(QueryMigration, TEvHive::TEvQueryMigrationReply)
+    MON_WAIT_TEST(MoveTablet, NHive::TEvPrivate::TEvRestartComplete)
+    MON_WAIT_TEST(StopTablet, TEvHive::TEvStopTabletResult)
+    MON_WAIT_TEST(ResumeTablet, TEvHive::TEvResumeTabletResult)
+#undef MON_WAIT_TEST
 
     Y_UNIT_TEST(TestMonResumeTabletTxType) {
         TTestBasicRuntime runtime(1, false);
@@ -13766,6 +13963,257 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Update({{"resetAllowedMetrics", "1"}}); // resetting an inherited state is also JSON
     }
 
+    struct TMonOperationsLogTest : TMonSettingsTest {
+        ui64 Target = Tablet;
+
+        template <typename TResponse = NMon::TEvRemoteBinaryInfoRes>
+        TString Request(const TString& query, HTTP_METHOD method = HTTP_METHOD_POST, TString user = "operator@builtin", TString body = {}) {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetPath("/app");
+            request.SetMethod(method);
+            if (body) {
+                request.SetPostContent(body);
+            }
+            request.SetUserToken(NACLib::TUserToken(user, {}).SerializeAsString());
+            for (const auto& [key, value] : TCgiParameters(query)) {
+                auto* param = request.AddQueryParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            const auto sender = Runtime.AllocateEdgeActor();
+            Runtime.SendToPipe(Target, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+            const auto response = Runtime.GrabEdgeEventRethrow<TResponse>(sender);
+            if constexpr (std::is_same_v<TResponse, NMon::TEvRemoteBinaryInfoRes>) {
+                return response->Get()->Blob;
+            } else if constexpr (std::is_same_v<TResponse, NMon::TEvRemoteJsonInfoRes>) {
+                return response->Get()->Json;
+            } else {
+                return response->Get()->Html;
+            }
+        }
+
+        TString ReadLog() {
+            return Request<NMon::TEvRemoteHttpInfoRes>("page=OperationsLog", HTTP_METHOD_GET);
+        }
+
+        TVector<NJson::TJsonValue> Operations() {
+            const TString html = ReadLog();
+            TVector<NJson::TJsonValue> result;
+            size_t pos = 0;
+            while ((pos = html.find("<td>{", pos)) != TString::npos) {
+                pos += 4;
+                const size_t end = html.find("</td>", pos);
+                UNIT_ASSERT(end != TString::npos);
+                NJson::TJsonValue operation;
+                UNIT_ASSERT(NJson::ReadJsonTree(DecodeHtmlPcdata(html.substr(pos, end - pos)), &operation));
+                result.push_back(std::move(operation));
+                pos = end;
+            }
+            return result;
+        }
+
+        ui64 CreateTablet(ui64 index = 0) {
+            const ui64 owner = MakeTabletID(false, 1);
+            return SendCreateTestTablet(Runtime, Tablet, owner,
+                MakeHolder<TEvHive::TEvCreateTablet>(owner, index, TTabletTypes::Dummy, BINDED_CHANNELS), 0, true);
+        }
+    };
+
+    Y_UNIT_TEST(TestMonOperationsLogMoveTablet) {
+        TMonOperationsLogTest test;
+        const ui64 tablet = test.CreateTablet();
+        const TString query = TStringBuilder() << "page=MoveTablet&wait=0&tablet=" << tablet
+            << "&node=" << test.Runtime.GetNodeId(0);
+        const TString before = test.ReadLog();
+        UNIT_ASSERT_STRING_CONTAINS(test.Request(query, HTTP_METHOD_GET), "400 Bad Request");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=MoveTablet&tablet=1&node=1"), "Tablet not found");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request(TStringBuilder() << "page=MoveTablet&tablet=" << tablet << "&node=4294967295"), "Node not found");
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), before);
+        NJson::TJsonValue response;
+        UNIT_ASSERT(NJson::ReadJsonTree(test.Request<NMon::TEvRemoteJsonInfoRes>(query), &response));
+        UNIT_ASSERT(response["accepted"].GetBooleanSafe());
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(response["requestedNodeId"].GetUIntegerSafe(), test.Runtime.GetNodeId(0));
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Command"].GetString(), "MoveTablet");
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Tablet"].GetUInteger(), tablet);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["FromNode"].GetUInteger(), test.Runtime.GetNodeId(0));
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["RequestedNode"].GetUInteger(), test.Runtime.GetNodeId(0));
+        const TString accepted = test.ReadLog();
+        UNIT_ASSERT_STRING_CONTAINS(accepted, "<td>operator@builtin</td>");
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), accepted);
+        test.Request<NMon::TEvRemoteJsonInfoRes>(query, HTTP_METHOD_POST, "second@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(test.Operations().size(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(test.ReadLog(), "<td>second@builtin</td>");
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogCommands) {
+        TMonOperationsLogTest test;
+        const TString node = ToString(test.Runtime.GetNodeId(0));
+        UNIT_ASSERT(test.Operations().empty());
+        for (const TString& query : {
+                "page=KickNode&node=4294967295",
+                "page=DrainNode&node=4294967295&wait=0",
+                "page=Rebalance&inflight=0",
+                "page=StorageRebalance&inflight=0",
+                "page=InitMigration&wait=0",
+        }) {
+            UNIT_ASSERT_STRING_CONTAINS(test.Request(query), "400 Bad Request");
+        }
+        test.Request<NMon::TEvRemoteHttpInfoRes>("page=Subactors&stop=1");
+        test.Request<NMon::TEvRemoteHttpInfoRes>("page=ShrinkPool", HTTP_METHOD_GET);
+        UNIT_ASSERT(test.Operations().empty());
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=KickNode&node=" + node), "200 Ok");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=Rebalance&movements=0&inflight=1"), "STARTED");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=StorageRebalance&reassigns=0&inflight=1&pool=test-pool"), "STARTED");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=RebalanceFromScratch&tenantName=/dc-1"), "ACCEPTED");
+        test.Request("page=DrainNode&node=" + node + "&wait=0");
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Command"].GetString(), "DrainNode");
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Node"].GetUInteger(), test.Runtime.GetNodeId(0));
+        UNIT_ASSERT_VALUES_EQUAL(operations[1]["Command"].GetString(), "RebalanceFromScratch");
+        UNIT_ASSERT_VALUES_EQUAL(operations[1]["TenantName"].GetString(), "/dc-1");
+        UNIT_ASSERT_VALUES_EQUAL(operations[2]["Command"].GetString(), "StorageRebalance");
+        UNIT_ASSERT_VALUES_EQUAL(operations[2]["StoragePool"].GetString(), "test-pool");
+        UNIT_ASSERT_VALUES_EQUAL(operations[3]["Command"].GetString(), "Rebalance");
+        UNIT_ASSERT_VALUES_EQUAL(operations[3]["MaxMovements"].GetUInteger(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(operations[4]["Command"].GetString(), "KickNode");
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogResources) {
+        TMonOperationsLogTest test;
+        const ui64 tablet = test.CreateTablet();
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=UpdateResources&tablet=1&cpu=42"), "404 Not Found");
+        UNIT_ASSERT(test.Operations().empty());
+        const TString before = test.ReadLog();
+        for (const TString& metrics : {"cpu=-1", "cpu=42&memory=bad", "network=18446744073709551616"}) {
+            UNIT_ASSERT_STRING_CONTAINS(test.Request(TStringBuilder() << "page=UpdateResources&tablet=" << tablet
+                << "&" << metrics), "400 Bad Request");
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), before);
+        }
+        test.Request<NMon::TEvRemoteJsonInfoRes>(TStringBuilder() << "page=UpdateResources&tablet=" << tablet << "&cpu=42&memory=55");
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Command"].GetString(), "UpdateResources");
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Tablet"].GetUInteger(), tablet);
+        UNIT_ASSERT_STRING_CONTAINS(operations[0]["Metrics"].GetString(), "CPU: 42");
+        UNIT_ASSERT_STRING_CONTAINS(operations[0]["Metrics"].GetString(), "Memory: 55");
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogDestructiveRequests) {
+        TMonOperationsLogTest test;
+        test.Hive->UpdateConfig([](NKikimrConfig::THiveConfig& config) {
+            config.SetEnableDestroyOperations(true);
+        });
+        const ui64 tablet = test.CreateTablet();
+        const TString target = ToString(tablet);
+        const TString params = "&tablet=" + target + "&key=" + MD5::Data(target);
+        const TString invalid = "&tablet=999999999&key=" + MD5::Data("999999999");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=ResetTablet" + invalid), "tablet not found");
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=DeleteTablet" + invalid), "Tablet not found");
+        UNIT_ASSERT(test.Operations().empty());
+        for (const TString& command : {"ResetTablet", "DeleteTablet"}) {
+            test.Request<NMon::TEvRemoteJsonInfoRes>("page=" + command + params, HTTP_METHOD_POST, "");
+            const auto operations = test.Operations();
+            UNIT_ASSERT_VALUES_EQUAL(operations[0]["Command"].GetString(), command);
+            UNIT_ASSERT_VALUES_EQUAL(operations[0]["Tablet"].GetUInteger(), tablet);
+            UNIT_ASSERT_VALUES_EQUAL(operations[0]["Phase"].GetString(), "Requested");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(test.Operations().size(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(test.ReadLog(), "<td>anonymous</td>");
+        const ui64 second = test.CreateTablet(1);
+        const TString owner = ToString(MakeTabletID(false, 1));
+        test.Request<NMon::TEvRemoteJsonInfoRes>("page=DeleteTablet&owner=" + owner
+            + "&owner_idx=1&key=" + MD5::Data(owner + "1"));
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Tablet"].GetUInteger(), second);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["OwnerIdx"].GetUInteger(), 1);
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogStopSubactor) {
+        TMonOperationsLogTest test;
+        const ui64 tablet = test.CreateTablet();
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> restarts(test.Runtime);
+        test.Runtime.SendToPipe(test.Tablet, test.Runtime.AllocateEdgeActor(),
+            new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=MoveTablet&wait=1&tablet=" << tablet
+                << "&node=" << test.Runtime.GetNodeId(0), HTTP_METHOD_POST), 0, GetPipeConfigWithRetries());
+        const auto html = test.Request<NMon::TEvRemoteHttpInfoRes>("page=Subactors", HTTP_METHOD_GET);
+        const auto description = html.find("TMoveTabletWaitActor");
+        UNIT_ASSERT_C(description != TString::npos, html);
+        const auto idStart = html.rfind("<tr><td>", description) + TStringBuf("<tr><td>").size();
+        const auto idEnd = html.find("</td>", idStart);
+        const auto id = html.substr(idStart, idEnd - idStart);
+        const auto stop = "page=Subactors&stop=" + id;
+        test.Request<NMon::TEvRemoteHttpInfoRes>(stop, HTTP_METHOD_GET);
+        UNIT_ASSERT_VALUES_EQUAL(test.Operations().size(), 1);
+        test.Request<NMon::TEvRemoteHttpInfoRes>(stop);
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Command"].GetString(), "StopSubactor");
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Subactor"].GetUInteger(), FromString<ui64>(id));
+        UNIT_ASSERT_STRING_CONTAINS(operations[0]["Description"].GetString(), "TMoveTabletWaitActor");
+        const auto accepted = test.ReadLog();
+        test.Request<NMon::TEvRemoteHttpInfoRes>(stop);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), accepted);
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogMigration) {
+        TMonOperationsLogTest test;
+        test.Target = MakeTabletID(false, 123);
+        CreateTestBootstrapper(test.Runtime, CreateTestTabletInfo(test.Target, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(test.Runtime, test.Target, 0);
+        UNIT_ASSERT_STRING_CONTAINS(test.Request("page=InitMigration", HTTP_METHOD_POST, "operator@builtin", "[]"), "Invalid json");
+        UNIT_ASSERT(test.Operations().empty());
+        TBlockEvents<TEvHive::TEvSeizeTablets> seize(test.Runtime);
+        const TString filter = R"({"MigrationFilter":{"FilterDomain":{"SchemeShard":123,"PathId":1}}})";
+        UNIT_ASSERT_STRING_CONTAINS(test.Request<NMon::TEvRemoteJsonInfoRes>(
+            "page=InitMigration"), "OK");
+        const auto operations = test.Operations();
+        UNIT_ASSERT_VALUES_EQUAL(operations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Command"].GetString(), "InitMigration");
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["Request"].GetString(), "");
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["EffectiveDomain"]["SchemeShard"].GetUInteger(),
+            test.Hive->GetRootDomainKey().GetSchemeShard());
+        UNIT_ASSERT_VALUES_EQUAL(operations[0]["EffectiveDomain"]["PathId"].GetUInteger(),
+            test.Hive->GetRootDomainKey().GetPathId());
+        const TString accepted = test.ReadLog();
+        UNIT_ASSERT_STRING_CONTAINS(test.Request<NMon::TEvRemoteJsonInfoRes>(
+            "page=InitMigration", HTTP_METHOD_POST, "operator@builtin", filter), "ALREADY");
+        test.Request<NMon::TEvRemoteJsonInfoRes>("page=QueryMigration", HTTP_METHOD_GET);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadLog(), accepted);
+    }
+
+    Y_UNIT_TEST(TestMonOperationsLogBusyBalancer) {
+        TMonOperationsLogTest test;
+        const auto hive = GetHiveActor(test.Runtime, test.Tablet);
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        // Hold the balancer before Bootstrap so its running state remains stable.
+        TBlockEvents<TEvents::TEvBootstrap> bootstrap(test.Runtime,
+            [&](const TEvents::TEvBootstrap::TPtr& ev) { return ev->Sender == hive; });
+        auto request = [&](const TString& query) {
+            test.Runtime.Send(new IEventHandle(hive, sender,
+                new NMon::TEvRemoteHttpInfo("/app?" + query, HTTP_METHOD_POST)));
+            return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender)->Get()->Blob;
+        };
+        auto readLog = [&] {
+            test.Runtime.Send(new IEventHandle(hive, sender,
+                new NMon::TEvRemoteHttpInfo("/app?page=OperationsLog", HTTP_METHOD_GET)));
+            return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(sender)->Get()->Html;
+        };
+        UNIT_ASSERT_STRING_CONTAINS(request("page=Rebalance"), "STARTED");
+        const auto accepted = readLog();
+        UNIT_ASSERT_STRING_CONTAINS(accepted, "Rebalance");
+        UNIT_ASSERT_STRING_CONTAINS(request("page=Rebalance"), "409 Conflict");
+        UNIT_ASSERT_STRING_CONTAINS(request("page=StorageRebalance"), "409 Conflict");
+        UNIT_ASSERT_VALUES_EQUAL(readLog(), accepted);
+        bootstrap.Stop().Unblock();
+    }
+
     Y_UNIT_TEST(TestMonSettingsTabletLimits) {
         TMonSettingsTest test;
         for (const TString& type : {"23", "TxAllocator"}) {
@@ -15206,12 +15654,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     };
 
-    NActorsProto::TRemoteHttpInfo MakeMoveTabletRequest(ui64 tabletId, ui32 nodeId) {
+    NActorsProto::TRemoteHttpInfo MakeMoveTabletRequest(ui64 tabletId, ui32 nodeId, bool wait = false) {
         NActorsProto::TRemoteHttpInfo request;
         request.SetMethod(HTTP_METHOD_POST);
         request.SetPath("/app");
         const std::pair<TString, TString> params[] = {
-            {"page", "MoveTablet"}, {"tablet", ToString(tabletId)}, {"node", ToString(nodeId)}, {"wait", "0"},
+            {"page", "MoveTablet"},
+            {"tablet", ToString(tabletId)},
+            {"node", ToString(nodeId)},
+            {"wait", wait ? "1" : "0"},
         };
         for (const auto& [key, value] : params) {
             auto* param = request.AddQueryParams();
@@ -15223,6 +15674,122 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     void SetAllSynchronizedPiles(NKikimrConfig::THiveConfig& config) {
         config.SetBridgeTabletPlacement(NKikimrConfig::THiveConfig::ALL_SYNCHRONIZED_PILES);
+    }
+
+    NJson::TJsonValue ReadMoveResponse(TBridgeDrainTest& test, TActorId sender) {
+        const auto response = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+        NJson::TJsonValue result;
+        UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+        return result;
+    }
+
+    void SendMoveRequest(TBridgeDrainTest& test, ui64 tablet, ui32 node, TActorId sender, bool wait = true) {
+        test.Runtime.SendToPipe(test.HiveTablet, sender,
+            new NMon::TEvRemoteHttpInfo(MakeMoveTabletRequest(tablet, node, wait)), 0, GetPipeConfigWithRetries());
+    }
+
+    void TestMonMovePlacement(bool fallback) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const ui32 requestedNode = test.Runtime.GetNodeId(0);
+        if (fallback) {
+            test.SetDown(0, true);
+        }
+        SendMoveRequest(test, tablet, requestedNode, test.Sender);
+        const auto response = ReadMoveResponse(test, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "OK");
+        UNIT_ASSERT_VALUES_EQUAL(response["requestedNodeId"].GetUIntegerSafe(), requestedNode);
+        UNIT_ASSERT(response["completed"].GetBooleanSafe());
+        const ui32 actualNode = response["actualNodeId"].GetUIntegerSafe();
+        UNIT_ASSERT_VALUES_EQUAL(actualNode, test.Runtime.GetNodeId(fallback ? 1 : 0));
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletInfo(tablet).GetNodeID(), actualNode);
+
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender,
+            new NMon::TEvRemoteHttpInfo(TStringBuilder() << "/app?page=TabletInfo&format=html&tablet=" << tablet));
+        const auto html = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
+        UNIT_ASSERT_STRING_CONTAINS(html, "MoveRequested");
+        UNIT_ASSERT_C(!html.Contains(">Moved<"), html);
+        UNIT_ASSERT_STRING_CONTAINS(html, "Running");
+        UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << "node=" << actualNode);
+        UNIT_ASSERT_STRING_CONTAINS(html, TStringBuilder() << "requestedNode=" << requestedNode);
+    }
+
+    Y_UNIT_TEST(TestMonMoveRequestedDestination) {
+        TestMonMovePlacement(false);
+    }
+
+    Y_UNIT_TEST(TestMonMoveFallbackDestination) {
+        TestMonMovePlacement(true);
+    }
+
+    Y_UNIT_TEST(TestMonMoveAcceptedBeforePlacement) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const ui32 requestedNode = test.Runtime.GetNodeId(0);
+        TBlockEvents<TEvLocal::TEvTabletStatus> status(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTabletID() == tablet &&
+                ev->Get()->Record.GetStatus() == TEvLocal::TEvTabletStatus::StatusOk;
+        });
+        SendMoveRequest(test, tablet, requestedNode, test.Sender, false);
+        const auto response = ReadMoveResponse(test, test.Sender);
+        UNIT_ASSERT(response["accepted"].GetBooleanSafe());
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(response["requestedNodeId"].GetUIntegerSafe(), requestedNode);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !status.empty(); }), "restart did not reach target");
+        status.Stop().Unblock();
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tablet, 0); }), "move did not complete");
+    }
+
+    Y_UNIT_TEST(TestMonMoveDeletedBeforePlacement) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const auto waiter = test.Runtime.AllocateEdgeActor();
+        TBlockEvents<TEvLocal::TEvTabletStatus> status(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTabletID() == tablet &&
+                ev->Get()->Record.GetStatus() == TEvLocal::TEvTabletStatus::StatusOk;
+        });
+        SendMoveRequest(test, tablet, test.Runtime.GetNodeId(0), waiter);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !status.empty(); }), "restart did not reach target");
+        UNIT_ASSERT(SendDeleteTestTablet(test.Runtime, test.HiveTablet,
+            MakeHolder<TEvHive::TEvDeleteTablet>(test.OwnerTablet, 0, 0)));
+        const auto response = ReadMoveResponse(test, waiter);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "delete");
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+    }
+
+    Y_UNIT_TEST(TestMonMoveConfirmationSurvivesDeletion) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        const auto waiter = test.Runtime.AllocateEdgeActor();
+        const ui32 target = test.Runtime.GetNodeId(0);
+        TBlockEvents<NHive::TEvPrivate::TEvRestartComplete> complete(test.Runtime, [&](const auto& ev) {
+            return ev->Get()->TabletId.first == tablet;
+        });
+        SendMoveRequest(test, tablet, target, waiter);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return !complete.empty(); }), "restart did not complete");
+        UNIT_ASSERT_VALUES_EQUAL(complete.front()->Get()->ConfirmedNodeId, target);
+        UNIT_ASSERT(SendDeleteTestTablet(test.Runtime, test.HiveTablet,
+            MakeHolder<TEvHive::TEvDeleteTablet>(test.OwnerTablet, 0, 0)));
+        complete.Stop().Unblock();
+        const auto response = ReadMoveResponse(test, waiter);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "OK");
+        UNIT_ASSERT(response["completed"].GetBooleanSafe());
+        UNIT_ASSERT_VALUES_EQUAL(response["actualNodeId"].GetUIntegerSafe(), target);
+    }
+
+    Y_UNIT_TEST(TestMonMoveBootDelayIsUnconfirmed) {
+        TBridgeDrainTest test(2, SetAllSynchronizedPiles);
+        const ui64 tablet = test.CreateTabletInPile1();
+        test.SetDown(0, true);
+        test.SetDown(1, true);
+        SendMoveRequest(test, tablet, test.Runtime.GetNodeId(0), test.Sender);
+        const auto response = ReadMoveResponse(test, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(response["status"].GetStringSafe(), "boot delay");
+        UNIT_ASSERT(!response["completed"].GetBooleanSafe());
+        UNIT_ASSERT(response["actualNodeId"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(test.TabletInfo(tablet).GetNodeID(), 0);
     }
 
     Y_UNIT_TEST(TestBridgeAllSynchronizedPilesPlacement) {
@@ -15473,10 +16040,11 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return ev->GetRecipientRewrite() == test.HiveActor;
         });
 
-        // Hive queues the delivery failure. The monitoring transaction runs directly and queues its move first.
-        test.SendUndelivered(std::move(boot));
+        // Acceptance commits before dispatching the move. Deliver the stale boot failure
+        // after that acknowledgement so the move restart is queued first.
         test.SendMove(node);
         test.WaitForMove();
+        test.SendUndelivered(std::move(boot));
         test.WaitForTransactions();
 
         UNIT_ASSERT_VALUES_EQUAL(ui32(test.TabletInfo().GetVolatileState()), ui32(NKikimrHive::TABLET_VOLATILE_STATE_BOOTING));

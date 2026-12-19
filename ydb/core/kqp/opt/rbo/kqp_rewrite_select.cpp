@@ -1598,6 +1598,28 @@ TExprNode::TPtr BuildLimit(TExprNode::TPtr input, TExprNode::TPtr limit, TExprNo
     return limitBuilder.Done().Ptr();
 }
 
+bool HasSplitOrderByAndLimit(const TExprNode& from, const TExprNode& projection, const TExprContext& ctx) {
+    // ToTableExpression builds SELECT * at a single SQL position. In an
+    // explicit SELECT * the star has its own position. The source position
+    // is unreliable because identical limited inputs can be shared.
+    if (from.Child(1)->ChildrenSize() != 1 || projection.Pos(ctx) != projection.Head().Pos(ctx)) {
+        return false;
+    }
+
+    const auto& source = from.Child(1)->Head().Head();
+    if (!source.IsCallable("YqlSelect") || !GetSetting(source.Head(), "limit")) {
+        return false;
+    }
+
+    // FIXME: For a single SELECT, FinalizeOnly stores LIMIT/OFFSET on TYqlSelectNode,
+    // but ExtractLimit and ExtractOffset read them from TYqlSetItemNode. As a result,
+    // ToTableExpression moves only ORDER BY to the wrapper and we limit before sorting.
+    // Remove this guard once SQL translation moves all three clauses together.
+    const auto& items = GetSetting(source.Head(), "set_items")->Tail();
+    return items.ChildrenSize() == 1 && !GetSetting(items.Head().Tail(), "sort")
+        && !GetSetting(source.Head(), "sort");
+}
+
 bool HasRollup(const TVector<TVector<TVector<ui32>>>& groupingSetComponents) {
     bool hasRollup = false;
     for (const auto& component : groupingSetComponents) {
@@ -1889,6 +1911,8 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
     const auto& originalSetItems = GetSetting(input->Head(), "set_items")->Tail();
     auto setItems = GetSetting(node->Head(), "set_items")->TailPtr();
+    auto limit = GetSetting(node->Head(), "limit");
+    auto offset = GetSetting(node->Head(), "offset");
     TVector<TExprNode::TPtr> setItemsResults;
     for (ui32 i = 0; i < setItems->ChildrenSize(); ++i) {
         auto setItem = setItems->ChildPtr(i);
@@ -1948,6 +1972,23 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         subquery = translated.at(childExpr.Get());
                     } else {
                         subquery = RewriteSelect(childExpr, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated, false);
+                    }
+
+                    // The legacy frontend moves ORDER BY into its generated
+                    // INSERT wrapper, but leaves a single SELECT's LIMIT/OFFSET
+                    // on the source. Apply that limit after the wrapper's sort.
+                    // The into_values marker identifies this wrapper; do not
+                    // move limits across explicit SQL subquery boundaries.
+                    if (GetSetting(fromItem->Tail(), "into_values") && setItems->ChildrenSize() == 1
+                        && from->Child(1)->ChildrenSize() == 1 && GetSetting(setItem->Tail(), "sort")
+                        && !limit && !offset) {
+                        limit = GetSetting(childExpr->Head(), "limit");
+                        offset = GetSetting(childExpr->Head(), "offset");
+                        if (limit) {
+                            Y_ENSURE(TKqpOpLimit::Match(subquery.Get()), "Expected limit on INSERT source");
+                            // Keep the cached source intact for other consumers.
+                            subquery = TKqpOpLimit(subquery).Input().Ptr();
+                        }
                     }
 
                     // We need to rename all the IUs in the subquery to reflect the new alias
@@ -2295,7 +2336,13 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         auto result = GetSetting(setItem->Tail(), "result");
         Y_ENSURE(result || values, "New RBO expects either 'values' or 'result' at a set item");
 
+        const bool starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
         auto sort = GetSetting(setItem->Tail(), "sort");
+        if (starResult && sort && !limit && !offset && from && setItems->ChildrenSize() == 1) {
+            Y_ENSURE(!HasSplitOrderByAndLimit(*from, result->Child(1)->Head(), ctx),
+                     "New RBO cannot preserve ORDER BY before LIMIT in a named SELECT");
+        }
+
         // Different groups can project the same row. Including unselected grouping keys would keep duplicates.
         const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty();
         Y_ENSURE(!groupedDistinct || CanHashDistinctProjection(*originalSetItems.Child(i)),
@@ -2612,9 +2659,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     }
     auto columnOrder = Build<TCoAtomList>(ctx, node->Pos()).Add(columnAtomList).Done().Ptr();
 
-    auto limit = GetSetting(node->Head(), "limit");
     if (limit) {
-        auto offset = GetSetting(node->Head(), "offset");
         opResult = BuildLimit(opResult, limit, offset, ctx, node->Pos());
     }
 

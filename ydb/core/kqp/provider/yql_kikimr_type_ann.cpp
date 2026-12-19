@@ -953,7 +953,7 @@ namespace {
 
     IGraphTransformer::TStatus ValidateColumnExpressions(const TExprList& columns, TPositionHandle pos,
         TKikimrTableMetadata& meta, TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster,
-        TKikimrSessionContext& sessionCtx, const TStructExprType* existingRowType = nullptr, TString* generatedProgram = nullptr)
+        TKikimrSessionContext& sessionCtx)
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
@@ -979,9 +979,6 @@ namespace {
         // cannot reference columns, so it is typed against an empty struct instead
         TVector<const TItemExprType*> rowTypeItems;
         rowTypeItems.reserve(meta.Columns.size());
-        if (existingRowType) {
-            rowTypeItems.assign(existingRowType->GetItems().begin(), existingRowType->GetItems().end());
-        }
         for (auto item : columns) {
             auto columnTuple = item.Cast<TExprList>();
             auto name = columnTuple.Item(0).Cast<TCoAtom>().Value();
@@ -999,7 +996,7 @@ namespace {
 
         const TGeneratedColumnValidation schema{*rowType, generatedColumns, typeCtx,
             generatedColumns.empty() ? nullptr : sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry(),
-            sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility(), generatedProgram != nullptr};
+            sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility()};
         TStringBuf checkedDefaultPrefix;
         for (auto item : columns) {
             auto columnTuple = item.Cast<TExprList>();
@@ -1043,9 +1040,8 @@ namespace {
 
             const auto* declaredType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
             const auto& columnType = columnMeta.NotNull ? RemoveOptionality(*declaredType) : *declaredType;
-            TExprNode::TPtr lambda;
             if (auto status = ValidateColumnExpression(columnMeta, columnType, columnTuple.Pos(), cluster, sessionCtx, typeCtx,
-                ctx, &schema, generatedProgram ? &lambda : nullptr);
+                ctx, &schema);
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;
@@ -1063,33 +1059,6 @@ namespace {
                             << "STORED generated column '" << columnName << "' cannot depend on Serial column '" << ref << "'"));
                         return IGraphTransformer::TStatus::Error;
                     }
-                }
-            }
-            if (generatedProgram && lambda) {
-                TVector<const TItemExprType*> dependencyTypes;
-                dependencyTypes.reserve(columnMeta.DefaultExpression->Dependencies.size());
-                for (const auto& dependency : columnMeta.DefaultExpression->Dependencies) {
-                    const auto index = rowType->FindItem(dependency);
-                    YQL_ENSURE(index);
-                    dependencyTypes.push_back(rowType->GetItems()[*index]);
-                }
-
-                const auto* inputType = ctx.MakeType<TStructExprType>(dependencyTypes);
-                const bool disablePg = schema.DisablePgCompatibility;
-                if (auto status = CoerceColumnLambdaToColumnType(lambda, inputType, columnType, columnMeta, ctx, typeCtx, disablePg);
-                    status != IGraphTransformer::TStatus::Ok)
-                {
-                    return status;
-                }
-                if (!UpdateLambdaAllArgumentsTypes(lambda, {inputType}, ctx)
-                    || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePg))
-                {
-                    return IGraphTransformer::TStatus::Error;
-                }
-
-                *generatedProgram = CompileGeneratedRowProgram(lambda, ctx, typeCtx, sessionCtx);
-                if (generatedProgram->empty()) {
-                    return IGraphTransformer::TStatus::Error;
                 }
             }
         }
@@ -1193,7 +1162,10 @@ namespace {
             YQL_ENSURE(constraint.Value().IsValid());
 
             const TGeneratedColumnConstraint generated(constraint.Value().Cast().Ref());
-            YQL_ENSURE(generated.HasParsedExpression());
+            if (!generated.HasParsedExpression()) {
+                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), "Invalid generated column constraint"));
+                return false;
+            }
             columnMeta.DefaultExpression = TDefaultExpressionColumnInfo{};
             columnMeta.DefaultExpression->ExprText = TString(generated.Expression());
             columnMeta.DefaultExpression->Stored = generated.IsStored();
@@ -2625,7 +2597,7 @@ private:
     }
 
     TStatus ValidateAddGeneratedColumn(TKiAlterTable node, size_t columnCount, const TKikimrTableDescription& table,
-        const TExprList& columnTuple, const TKikimrColumnMetadata& column, TExprContext& ctx)
+        const TExprList& columnTuple, TKikimrColumnMetadata& column, TExprContext& ctx)
     {
         const auto pos = ctx.GetPosition(node.Pos());
         if (!SessionCtx->Config().FeatureFlags.GetEnableAddColumnGeneratedStored()) {
@@ -2649,25 +2621,34 @@ private:
             return TStatus::Error;
         }
 
-        TVector<const TItemExprType*> rowTypeItems;
-        rowTypeItems.reserve(table.Metadata->Columns.size());
-        for (const auto& [name, existingColumn] : table.Metadata->Columns) {
-            rowTypeItems.push_back(ctx.MakeType<TItemExprType>(name, GetColumnTypeFromMetadata(existingColumn, ctx)));
-        }
-        const auto* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
+        const auto schema = MakeAddedGeneratedColumnSchema(*table.Metadata, ctx);
+        return ValidateAddedGeneratedColumnExpression(*table.Metadata, columnTuple, column, schema, node.Pos(), ctx);
+    }
 
-        auto metadata = *table.Metadata;
-        metadata.Columns.emplace(column.Name, column);
-        const TExprList columns(ctx.NewList(columnTuple.Pos(), {columnTuple.Ptr()}));
-        TString program;
-        const auto status = ValidateColumnExpressions(columns, node.Pos(), metadata, ctx, Types,
-            TString(node.DataSink().Cluster()), *SessionCtx, rowType, &program);
-        if (status != TStatus::Ok) {
+    TStatus CompileGeneratedColumnBuild(TExprNode::TPtr lambda, const TGeneratedColumnValidation& schema,
+        const TTypeAnnotationNode& columnType, const TKikimrColumnMetadata& column, TExprContext& ctx, TString& program)
+    {
+        TVector<const TItemExprType*> dependencyTypes;
+        dependencyTypes.reserve(column.DefaultExpression->Dependencies.size());
+        for (const auto& dependency : column.DefaultExpression->Dependencies) {
+            const auto index = schema.RowType.FindItem(dependency);
+            YQL_ENSURE(index);
+            dependencyTypes.push_back(schema.RowType.GetItems()[*index]);
+        }
+
+        const auto* inputType = ctx.MakeType<TStructExprType>(dependencyTypes);
+        if (auto status = CoerceColumnLambdaToColumnType(lambda, inputType, columnType, column, ctx, Types, schema.DisablePgCompatibility);
+            status != TStatus::Ok)
+        {
             return status;
         }
-
-        const auto& dependencies = metadata.Columns.at(column.Name).DefaultExpression->Dependencies;
-        return AnnotateGeneratedColumnBuild(columnTuple, dependencies, program, ctx);
+        if (!UpdateLambdaAllArgumentsTypes(lambda, {inputType}, ctx)
+            || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, Types, schema.DisablePgCompatibility))
+        {
+            return TStatus::Error;
+        }
+        program = CompileGeneratedRowProgram(lambda, ctx, Types, *SessionCtx);
+        return program.empty() ? TStatus::Error : TStatus::Ok;
     }
 
     TStatus AnnotateGeneratedColumnBuild(const TExprList& columnTuple, const TVector<TString>& dependencies, TStringBuf program,
@@ -2679,26 +2660,16 @@ private:
                 continue;
             }
 
-            const auto value = constraint.Value().Cast().Ptr();
-            TExprNode::TListType dependencyNodes;
-            for (const auto& dependency : dependencies) {
-                dependencyNodes.push_back(ctx.NewAtom(value->Pos(), dependency));
-            }
-            const auto contextText = value->ChildPtr(0);
-            const auto expressionText = value->ChildPtr(1);
-            const auto storageMode = value->ChildPtr(2);
-            auto dependencyList = ctx.NewList(value->Pos(), std::move(dependencyNodes));
-
-            auto compiledProgram = ctx.NewAtom(value->Pos(), program);
-            auto annotatedValue = ctx.ChangeChildren(*value,
-                {contextText, expressionText, storageMode, std::move(dependencyList), std::move(compiledProgram)});
+            const TGeneratedColumnConstraint generated(constraint.Value().Cast().Ref());
+            auto annotatedValue = generated.WithDependenciesAndProgram(constraint.Pos(), dependencies, program, ctx);
             if (!InstantAnnotateTypes(annotatedValue, ctx, false, Types)) {
                 return TStatus::Error;
             }
             constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = std::move(annotatedValue);
             return TStatus::Ok;
         }
-        return TStatus::Ok;
+        ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Pos()), "Missing generated column constraint"));
+        return TStatus::Error;
     }
 
     virtual TStatus HandleAlterTable(TKiAlterTable node, TExprContext& ctx) override {
@@ -2722,7 +2693,7 @@ private:
         TExprNode::TListType addedColumnDefinitions;
         THashSet<TString> droppedColumns;
         THashSet<TString> changedColumns;
-        bool hasAddedGeneratedColumns = false;
+        bool hasAddedVirtualGeneratedColumns = false;
 
         // Statistics use the resulting schema in either ALTER action order.
         TVector<TCoNameValueTuple> validationOrder(actions.begin(), actions.end());
@@ -2811,7 +2782,7 @@ private:
                                 return status;
                             }
                         } else {
-                            hasAddedGeneratedColumns = true;
+                            hasAddedVirtualGeneratedColumns = true;
                             if (table->Metadata->IsOlap() || table->Metadata->StoreType == EStoreType::Column) {
                                 ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()),
                                     "Generated columns are not supported in column tables"));
@@ -3255,7 +3226,7 @@ private:
             }
         }
 
-        if (hasAddedGeneratedColumns) {
+        if (hasAddedVirtualGeneratedColumns) {
             if (auto status = ValidateAddedGeneratedColumnExpressions(
                     *table->Metadata, addedColumnDefinitions, addedColumns, droppedColumns, changedColumns, ctx); status != TStatus::Ok)
             {
@@ -3271,12 +3242,12 @@ private:
         return TStatus::Ok;
     }
 
-    TStatus ValidateAddedGeneratedColumnExpressions(const TKikimrTableMetadata& table, const TExprNode::TListType& addedColumns,
-        TMap<TString, TKikimrColumnMetadata>& columns, const THashSet<TString>& droppedColumns,
-        const THashSet<TString>& changedColumns, TExprContext& ctx)
-    {
-        const auto& config = SessionCtx->Config();
+    struct TAddedGeneratedColumnSchema {
+        const TStructExprType* RowType;
+        THashSet<TString> GeneratedColumns;
+    };
 
+    static TAddedGeneratedColumnSchema MakeAddedGeneratedColumnSchema(const TKikimrTableMetadata& table, TExprContext& ctx) {
         THashSet<TString> generatedColumns;
         TVector<const TItemExprType*> rowTypeItems;
         rowTypeItems.reserve(table.Columns.size());
@@ -3286,10 +3257,54 @@ private:
                 generatedColumns.insert(name);
             }
         }
-        const auto* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
-        const TGeneratedColumnValidation schema{*rowType, generatedColumns, Types,
-            SessionCtx->Query().QueryData->HolderFactory().GetFunctionRegistry(), config.FeatureFlags.GetDisablePgCompatibility()};
+        return {ctx.MakeType<TStructExprType>(rowTypeItems), std::move(generatedColumns)};
+    }
 
+    TStatus ValidateAddedGeneratedColumnExpression(const TKikimrTableMetadata& table, const TExprList& tuple,
+        TKikimrColumnMetadata& column, const TAddedGeneratedColumnSchema& schema, TPositionHandle dependencyErrorPos, TExprContext& ctx)
+    {
+        const auto& config = SessionCtx->Config();
+        const auto nameNode = tuple.Item(0).Cast<TCoAtom>();
+        if (!CheckGeneratedColumnSettings(column, config, nameNode.Pos(), ctx)) {
+            return TStatus::Error;
+        }
+        const bool forBackfill = column.DefaultExpression->Stored;
+        const TGeneratedColumnValidation validation{*schema.RowType, schema.GeneratedColumns, Types,
+            SessionCtx->Query().QueryData->HolderFactory().GetFunctionRegistry(),
+            config.FeatureFlags.GetDisablePgCompatibility(), forBackfill};
+        const auto* declaredType = tuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+        const auto& columnType = column.NotNull ? RemoveOptionality(*declaredType) : *declaredType;
+        TExprNode::TPtr lambda;
+        if (auto status = ValidateColumnExpression(column, columnType, tuple.Pos(), table.Cluster, *SessionCtx, Types, ctx,
+                &validation, forBackfill ? &lambda : nullptr); status != TStatus::Ok)
+        {
+            return status;
+        }
+        if (!forBackfill) {
+            return TStatus::Ok;
+        }
+
+        for (const auto& dependencyName : column.DefaultExpression->Dependencies) {
+            const auto* dependency = table.Columns.FindPtr(dependencyName);
+            YQL_ENSURE(dependency);
+            if (dependency->IsDefaultFromSequence()) {
+                ctx.AddError(TIssue(ctx.GetPosition(dependencyErrorPos), TStringBuilder()
+                    << "STORED generated column '" << column.Name << "' cannot depend on Serial column '" << dependencyName << "'"));
+                return TStatus::Error;
+            }
+        }
+        TString program;
+        if (auto status = CompileGeneratedColumnBuild(std::move(lambda), validation, columnType, column, ctx, program); status != TStatus::Ok) {
+            return status;
+        }
+        return AnnotateGeneratedColumnBuild(tuple, column.DefaultExpression->Dependencies, program, ctx);
+    }
+
+    TStatus ValidateAddedGeneratedColumnExpressions(const TKikimrTableMetadata& table, const TExprNode::TListType& addedColumns,
+        TMap<TString, TKikimrColumnMetadata>& columns, const THashSet<TString>& droppedColumns,
+        const THashSet<TString>& changedColumns, TExprContext& ctx)
+    {
+        const auto schema = MakeAddedGeneratedColumnSchema(table, ctx);
         for (const auto& item : addedColumns) {
             const TExprList tuple(item);
             const auto nameNode = tuple.Item(0).Cast<TCoAtom>();
@@ -3297,15 +3312,7 @@ private:
             if (!column.IsDefaultFromExpression() || !column.DefaultExpression->IsGenerated()) {
                 continue;
             }
-            if (!CheckGeneratedColumnSettings(column, config, nameNode.Pos(), ctx)) {
-                return TStatus::Error;
-            }
-
-            const auto* declaredType = tuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
-            const auto& columnType = column.NotNull ? RemoveOptionality(*declaredType) : *declaredType;
-            if (auto status = ValidateColumnExpression(column, columnType, tuple.Pos(), table.Cluster, *SessionCtx, Types, ctx, &schema);
-                status != TStatus::Ok)
-            {
+            if (auto status = ValidateAddedGeneratedColumnExpression(table, tuple, column, schema, tuple.Pos(), ctx); status != TStatus::Ok) {
                 return status;
             }
 

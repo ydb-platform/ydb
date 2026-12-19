@@ -8097,7 +8097,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_LE(demand, originalGrant);
 
         limit = demand;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, *limit)));
         runtime.WaitFor("HNSW rebuilt after a larger grant", [&] {
             const auto graph = fixture.Graph(0);
             return graph && graph->GetBaseVersion() > original->GetBaseVersion();
@@ -9188,7 +9188,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_GT(consumer->GetReport().Used, 0u);
 
         forceZeroLimit = true;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(NMemory::EMemoryConsumerKind::SharedCache, 0)));
         runtime.WaitFor("HNSW graph memory released after retirement", [&] {
             return !fixture.Graph(0) && consumer->GetReport().Used == 0;
         }, TDuration::Seconds(30));

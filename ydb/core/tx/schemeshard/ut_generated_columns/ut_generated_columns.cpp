@@ -7229,6 +7229,49 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
     }
 
+    Y_UNIT_TEST(DelayedGeneratedLockCannotOutliveRefusedBuild) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> locks(runtime, [](const auto& event) {
+            return event->Sender == event->Recipient &&
+                event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        ForwardStoredGeneratedBuildRequest(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("original lock", [&] { return !locks.empty(); }, TDuration::Seconds(30));
+        const auto lockId = locks.front()->Get()->Record.GetTxId();
+        TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        runtime.WaitFor("second lock", [&] { return locks.size() == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(locks.back()->Get()->Record.GetTxId(), lockId);
+
+        const auto foreignId = ++txId;
+        TestLock(runtime, foreignId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, foreignId);
+        locks.Unblock(1);
+        const auto refused = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(refused->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, GetBuildIndexRequest("/MyRoot", buildId));
+        const auto missing = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(missing->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        TestUnlock(runtime, ++txId, foreignId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> delayed(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == lockId;
+        });
+        locks.Stop().Unblock();
+        runtime.WaitFor("delayed lock result", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_UNEQUAL_C(delayed.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            delayed.front()->Get()->Record.DebugString());
+        delayed.Stop().Unblock();
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST(GeneratedLockSchemaGuardBindsTargetWithoutBuild) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

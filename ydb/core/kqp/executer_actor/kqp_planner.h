@@ -122,8 +122,12 @@ private:
 
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
-    TMaybe<ui32> NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId) const;
+    TMaybe<ui32> NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId,
+        const THashSet<ui32>& trackedNodes) const;
     bool RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request);
+    // ActorUnknown means this send never reached the node service. The tasks
+    // are not running, so shutdown must not wait for them unless a retry is sent.
+    void NoteStartRequestUndelivered(ui64 requestId);
     std::unique_ptr<IEventHandle> MakeInterconnectLimitAbort(ui32 nodeId, ui64 serializedSize, ui64 limit);
 
     void LogMemoryStatistics(const TLogFunc& logFunc);
@@ -200,6 +204,12 @@ struct TStartRequestSizeCheck {
 // the interconnect serializer.
 TStartRequestSizeCheck CheckStartRequestSize(TEvKqpNode::TEvStartKqpTasksRequest& request,
     bool enforceInterconnectLimit, ui64 maxTaskSize, ui64 maxSerializedSize);
+
+// Node that will receive this send. When retries are exhausted, the first
+// snapshot node absent from trackedNodes is chosen. Callers that check several
+// requests must insert each chosen node before selecting the next one.
+TMaybe<ui32> SelectKqpStartRequestNode(ui32 retryNumber, ui32 maxRetryNumber, ui32 requestedNodeId,
+    const TVector<ui32>& snapshotNodeIds, const THashSet<ui32>& trackedNodes);
 
 // Unittests only. The production limit is NActors::EventMaxByteSize.
 void SetMaxSerializedStartRequestSizeForTest(ui64 size);

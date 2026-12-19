@@ -11,7 +11,7 @@
 
 #include <util/generic/scope.h>
 
-#include <atomic>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
@@ -145,16 +145,18 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
     */
 
     Y_UNIT_TEST(OversizedRemoteStartRequestFailsScan) {
+        // Observers run only while the simulated runtime dispatches events.
         TKikimrSettings settings;
         settings.SetNodeCount(2);
+        settings.SetUseRealThreads(false);
         TKikimrRunner kikimr(settings);
 
-        auto tableClient = kikimr.GetTableClient();
-        auto sessionResult = tableClient.CreateSession().GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(sessionResult.GetStatus(), EStatus::SUCCESS, sessionResult.GetIssues().ToString());
-        auto session = sessionResult.GetSession();
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         const auto firstNodeId = runtime->GetFirstNodeId();
+        auto tableClient = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto created = kikimr.RunCall([&] { return tableClient.CreateSession().GetValueSync(); });
+        UNIT_ASSERT_VALUES_EQUAL_C(created.GetStatus(), EStatus::SUCCESS, created.GetIssues().ToString());
+        auto session = created.GetSession();
 
         {
             auto sender = runtime->AllocateEdgeActor();
@@ -171,7 +173,9 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
                 .WithShardNodesInfo(true);
             bool moved = false;
             for (int i = 0; i < 10 && !moved; ++i) {
-                auto described = session.DescribeTable("/Root/TwoShard", describeSettings).ExtractValueSync();
+                auto described = kikimr.RunCall([&] {
+                    return session.DescribeTable("/Root/TwoShard", describeSettings).ExtractValueSync();
+                });
                 UNIT_ASSERT_VALUES_EQUAL_C(described.GetStatus(), EStatus::SUCCESS, described.GetIssues().ToString());
                 const auto& stats = described.GetTableDescription().GetPartitionStats();
                 moved = !stats.empty();
@@ -181,7 +185,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
                     }
                 }
                 if (!moved) {
-                    Sleep(TDuration::Seconds(2));
+                    runtime->SimulateSleep(TDuration::Seconds(2));
                 }
             }
             UNIT_ASSERT_C(moved, "TwoShard partitions did not move to the second node");
@@ -193,12 +197,12 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         };
         SetMaxSerializedStartRequestSizeForTest(1);
 
-        std::atomic<int> remoteStarts{0};
+        int remoteStarts = 0;
         auto previousObserver = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvKqpNode::TEvStartKqpTasksRequest::EventType
                 && ev->Recipient.NodeId() != ev->Sender.NodeId())
             {
-                remoteStarts.fetch_add(1, std::memory_order_relaxed);
+                ++remoteStarts;
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -206,28 +210,38 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
             runtime->SetObserverFunc(previousObserver);
         };
 
-        {
-            TStreamExecScanQuerySettings scanSettings;
-            scanSettings.ClientTimeout(TDuration::Seconds(30));
-            auto it = tableClient.StreamExecuteScanQuery(R"(
-                SELECT * FROM `/Root/TwoShard`
-            )", scanSettings).GetValueSync();
-            StreamResultToYson(it, false, EStatus::PRECONDITION_FAILED, "interconnect size limit");
-            UNIT_ASSERT_VALUES_EQUAL(remoteStarts.load(), 0);
-        }
+        auto runScan = [&] {
+            return kikimr.RunCall([&] {
+                TStreamExecScanQuerySettings scanSettings;
+                scanSettings.ClientTimeout(TDuration::Seconds(30));
+                auto it = tableClient.StreamExecuteScanQuery(R"(
+                    SELECT * FROM `/Root/TwoShard`
+                )", scanSettings).GetValueSync();
+                if (!it.IsSuccess()) {
+                    return std::pair<EStatus, TString>(it.GetStatus(), it.GetIssues().ToString());
+                }
+                for (;;) {
+                    auto part = it.ReadNext().GetValueSync();
+                    if (!part.IsSuccess()) {
+                        if (part.EOS()) {
+                            return std::pair<EStatus, TString>(EStatus::SUCCESS, TString());
+                        }
+                        return std::pair<EStatus, TString>(part.GetStatus(), part.GetIssues().ToString());
+                    }
+                }
+            });
+        };
+
+        const auto failed = runScan();
+        UNIT_ASSERT_VALUES_EQUAL_C(failed.first, EStatus::PRECONDITION_FAILED, failed.second);
+        UNIT_ASSERT_C(failed.second.Contains("interconnect size limit"), failed.second);
+        UNIT_ASSERT_VALUES_EQUAL(remoteStarts, 0);
 
         SetMaxSerializedStartRequestSizeForTest(savedLimit);
-        runtime->SetObserverFunc(previousObserver);
-
-        {
-            TStreamExecScanQuerySettings scanSettings;
-            scanSettings.ClientTimeout(TDuration::Seconds(30));
-            auto it = tableClient.StreamExecuteScanQuery(R"(
-                SELECT * FROM `/Root/TwoShard`
-            )", scanSettings).GetValueSync();
-            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
-            StreamResultToYson(it);
-        }
+        remoteStarts = 0;
+        const auto succeeded = runScan();
+        UNIT_ASSERT_VALUES_EQUAL_C(succeeded.first, EStatus::SUCCESS, succeeded.second);
+        UNIT_ASSERT_C(remoteStarts > 0, "successful remote scan sent no start request");
     }
 }
 

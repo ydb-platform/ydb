@@ -3,8 +3,10 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/hash_set.h>
 #include <util/generic/size_literals.h>
 #include <util/generic/scope.h>
+#include <util/generic/vector.h>
 #include <util/generic/ylimits.h>
 
 namespace NKikimr::NKqp {
@@ -93,6 +95,40 @@ Y_UNIT_TEST_SUITE(KqpStartRequestSize) {
         UNIT_ASSERT(!check.InterconnectLimitExceeded);
         UNIT_ASSERT_VALUES_EQUAL(check.OffendingTaskId, 10u);
         UNIT_ASSERT(check.OffendingTaskSize > 100);
+    }
+
+    Y_UNIT_TEST(ExhaustedRetriesReserveEachFallbackNode) {
+        const THashSet<ui32> planned = {1, 2};
+        const TVector<ui32> remoteThenLocal = {3, 4};
+        THashSet<ui32> tracked = planned;
+
+        auto first = SelectKqpStartRequestNode(0, 0, 1, remoteThenLocal, tracked);
+        UNIT_ASSERT(first);
+        UNIT_ASSERT_VALUES_EQUAL(*first, 3u);
+        tracked.insert(*first);
+
+        auto second = SelectKqpStartRequestNode(0, 0, 2, remoteThenLocal, tracked);
+        UNIT_ASSERT(second);
+        UNIT_ASSERT_VALUES_EQUAL(*second, 4u);
+
+        const TVector<ui32> localThenRemote = {4, 3};
+        tracked = planned;
+        first = SelectKqpStartRequestNode(0, 0, 1, localThenRemote, tracked);
+        UNIT_ASSERT(first);
+        UNIT_ASSERT_VALUES_EQUAL(*first, 4u);
+        tracked.insert(*first);
+        second = SelectKqpStartRequestNode(0, 0, 2, localThenRemote, tracked);
+        UNIT_ASSERT(second);
+        UNIT_ASSERT_VALUES_EQUAL(*second, 3u);
+
+        // Without reserving the first fallback, both requests would pick node 3.
+        const auto unreserved = SelectKqpStartRequestNode(0, 0, 2, remoteThenLocal, planned);
+        UNIT_ASSERT(unreserved);
+        UNIT_ASSERT_VALUES_EQUAL(*unreserved, 3u);
+
+        const auto normal = SelectKqpStartRequestNode(0, 10, 2, remoteThenLocal, planned);
+        UNIT_ASSERT(normal);
+        UNIT_ASSERT_VALUES_EQUAL(*normal, 2u);
     }
 
     Y_UNIT_TEST(TestLimitRestoresToInterconnectMaximum) {

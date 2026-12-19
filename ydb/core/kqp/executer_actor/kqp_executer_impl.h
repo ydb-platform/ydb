@@ -946,6 +946,7 @@ protected:
                             (NodeId, ev->Sender.NodeId()),
                             (RequestId, ev->Cookie),
                             (trace_id, TraceId()));
+                        Planner->NoteStartRequestUndelivered(ev->Cookie);
                         this->Schedule(TDuration::MilliSeconds(Planner->GetCurrentRetryDelay(ev->Cookie)), new typename TEvPrivate::TEvRetry(ev->Cookie, ev->Sender));
                         return;
                     }

@@ -190,21 +190,41 @@ void TKqpPlanner::LogMemoryStatistics(const TLogFunc& logFunc) {
     logFunc(TStringBuilder() << "Total tasks: " << ResourceEstimations.size() << ", total memory: " << totalMemory);
 }
 
-TMaybe<ui32> TKqpPlanner::NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId) const {
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() + 1) {
+TMaybe<ui32> SelectKqpStartRequestNode(ui32 retryNumber, ui32 maxRetryNumber, ui32 requestedNodeId,
+    const TVector<ui32>& snapshotNodeIds, const THashSet<ui32>& trackedNodes)
+{
+    if (retryNumber == maxRetryNumber + 1) {
         return Nothing();
     }
     // MaxRetryNumber == 0 makes the first call take the exhausted-retry branch
     // and deliver the request to some other node from the snapshot.
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber()) {
-        for (const auto& node : ResourcesSnapshot) {
-            if (!TrackingNodes.contains(node.GetNodeId())) {
-                return node.GetNodeId();
+    if (retryNumber == maxRetryNumber) {
+        for (ui32 nodeId : snapshotNodeIds) {
+            if (!trackedNodes.contains(nodeId)) {
+                return nodeId;
             }
         }
         return Nothing();
     }
     return requestedNodeId;
+}
+
+TMaybe<ui32> TKqpPlanner::NextSendNodeId(const TRequestData& requestData, ui32 requestedNodeId,
+    const THashSet<ui32>& trackedNodes) const
+{
+    TVector<ui32> snapshotNodeIds;
+    snapshotNodeIds.reserve(ResourcesSnapshot.size());
+    for (const auto& node : ResourcesSnapshot) {
+        snapshotNodeIds.push_back(node.GetNodeId());
+    }
+    return SelectKqpStartRequestNode(requestData.RetryNumber, ExecuterRetriesConfig.GetMaxRetryNumber(),
+        requestedNodeId, snapshotNodeIds, trackedNodes);
+}
+
+void TKqpPlanner::NoteStartRequestUndelivered(ui64 requestId) {
+    if (requestId < Requests.size()) {
+        Requests[requestId].Submitted = false;
+    }
 }
 
 bool TKqpPlanner::RejectRemoteOversize(ui32 nodeId, TEvKqpNode::TEvStartKqpTasksRequest& request) {
@@ -283,45 +303,41 @@ TKqpPlanner::EStartKqpTasksSendStatus TKqpPlanner::SendStartKqpTasksRequest(ui32
         return EStartKqpTasksSendStatus::Sent;
     }
 
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber()) {
+    const bool retriesExhausted = requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber();
+    if (retriesExhausted) {
         LOG_E("Retry failed by retries limit, requestId: " << requestId);
-        TMaybe<ui32> targetNode;
-        for (size_t i = 0; i < ResourcesSnapshot.size(); ++i) {
-            if (!TrackingNodes.contains(ResourcesSnapshot[i].GetNodeId())) {
-                targetNode = ResourcesSnapshot[i].GetNodeId();
-                break;
-            }
+    }
+
+    const auto nodeId = NextSendNodeId(requestData, target.NodeId(), TrackingNodes);
+    if (!nodeId) {
+        if (retriesExhausted) {
+            LOG_E("Retry failed because all nodes are busy, requestId: " << requestId);
         }
-        if (targetNode) {
-            LOG_D("Try to retry to another node, nodeId: " << *targetNode << ", requestId: " << requestId);
-            auto anotherTarget = MakeKqpNodeServiceID(*targetNode);
-            requestData.NodeId = *targetNode;
-            if (RejectRemoteOversize(*targetNode, *ev)) {
-                return EStartKqpTasksSendStatus::TooLarge;
-            }
-            requestData.Submitted = true;
-            TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(anotherTarget, ExecuterId, ev.release(),
-                CalcSendMessageFlagsForNode(*targetNode), requestId,  nullptr, ExecuterSpan.GetTraceId()));
-            requestData.RetryNumber++;
-            return EStartKqpTasksSendStatus::Sent;
-        }
-        LOG_E("Retry failed because all nodes are busy, requestId: " << requestId);
         return EStartKqpTasksSendStatus::NotSent;
     }
 
-    if (requestData.RetryNumber >= 1) {
+    TActorId sendTarget = target;
+    ui32 flags = requestData.Flag;
+    if (retriesExhausted) {
+        LOG_D("Try to retry to another node, nodeId: " << *nodeId << ", requestId: " << requestId);
+        requestData.NodeId = *nodeId;
+        sendTarget = MakeKqpNodeServiceID(*nodeId);
+    } else if (requestData.RetryNumber >= 1) {
         LOG_D("Try to retry by ActorUnknown reason, nodeId: " << target.NodeId() << ", requestId: " << requestId);
     }
 
-    if (RejectRemoteOversize(target.NodeId(), *ev)) {
+    if (RejectRemoteOversize(*nodeId, *ev)) {
         return EStartKqpTasksSendStatus::TooLarge;
     }
 
+    if (retriesExhausted) {
+        flags = CalcSendMessageFlagsForNode(*nodeId);
+    }
     requestData.RetryNumber++;
     requestData.Submitted = true;
 
-    TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
-        requestData.Flag, requestId,  nullptr, ExecuterSpan.GetTraceId()));
+    TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(sendTarget, ExecuterId, ev.release(),
+        flags, requestId, nullptr, ExecuterSpan.GetTraceId()));
     return EStartKqpTasksSendStatus::Sent;
 }
 
@@ -412,10 +428,18 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
 }
 
 std::unique_ptr<IEventHandle> TKqpPlanner::Submit() {
+    // Reserve each chosen node before the next request is checked. The send
+    // loop marks the same nodes through CalcSendMessageFlagsForNode, so both
+    // passes see the same fallback when MaxRetryNumber is 0.
+    THashSet<ui32> reservedNodes = TrackingNodes;
     for (size_t reqId = 0; reqId < Requests.size(); ++reqId) {
         auto& requestData = Requests[reqId];
-        const auto nodeId = NextSendNodeId(requestData, static_cast<ui32>(requestData.NodeId));
-        if (!nodeId || *nodeId == ExecuterId.NodeId() || !requestData.SerializedRequest) {
+        const auto nodeId = NextSendNodeId(requestData, static_cast<ui32>(requestData.NodeId), reservedNodes);
+        if (!nodeId) {
+            continue;
+        }
+        reservedNodes.insert(*nodeId);
+        if (*nodeId == ExecuterId.NodeId() || !requestData.SerializedRequest) {
             continue;
         }
         const ui64 limit = GetMaxSerializedStartRequestSize();

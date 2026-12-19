@@ -3,6 +3,7 @@
 #include "rdma.h"
 
 #include <util/stream/output.h>
+#include <cerrno>
 #include <vector>
 
 // This file containt dummy implementation of rdma low lewel function for unsupported platforms
@@ -31,7 +32,13 @@ TRdmaCtx* TQueuePair::GetCtx() const noexcept { return nullptr; }
 
 ui32 TQueuePair::GetQpNum() const noexcept { return 0; }
 
-int TQueuePair::ToRtsState(const THandshakeData&) noexcept { return 0; }
+int TQueuePair::QueryEce(TEce&) const noexcept { return EOPNOTSUPP; }
+
+int TQueuePair::SetEce(const TEce&) noexcept { return EOPNOTSUPP; }
+
+int TQueuePair::ToInitState() noexcept { return 0; }
+
+int TQueuePair::InitToRtsState(const THandshakeData&) noexcept { return 0; }
 
 bool TQueuePair::IsRtsState(TQueuePair::TQpS) noexcept { return false; }
 

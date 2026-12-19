@@ -572,6 +572,20 @@ TEST_F(XdcRdmaTest, ShuffleRdmaFallsBackToPushDataWhenRdmaPartContainsMixedChunk
 }
 #endif
 
+TEST_P(XdcRdmaTransportTest, ConnectWithEceEnabled) {
+    const auto params = GetParam();
+    auto configure = [params](ui32, TInterconnectSettings& settings) {
+        settings.EnableRdmaEce = true;
+        settings.EnableRdmaSendReceive = params.EnableSendReceive;
+    };
+    TTestICCluster cluster(2, NActors::TChannelsConfig(), nullptr, nullptr, GetRdmaCqModeFlags(params),
+        TTestICCluster::TCheckerFactory(), TDuration::Seconds(30), TNode::DefaultInflight(), configure);
+    WaitForInterconnectConnection(cluster, 2, 1);
+    TString status;
+    UNIT_ASSERT_C(WaitForRdmaChecksumStatus(cluster, 2, 1, GetExpectedRdmaStatus(params), 20, status),
+        "last RDMA status: " << FormatLastRdmaStatus(status));
+}
+
 TEST_P(XdcRdmaTransportTest, SendRdma) {
     const auto params = GetParam();
     TTestICCluster cluster(2, NActors::TChannelsConfig(), nullptr, nullptr, GetRdmaCqModeFlags(params),

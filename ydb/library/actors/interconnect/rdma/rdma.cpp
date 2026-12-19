@@ -1,4 +1,5 @@
 #include "rdma_impl.h"
+#include <ibdrv/verbs_loader.h>
 #include <util/stream/output.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
@@ -11,6 +12,8 @@
 
 #include <util/system/thread.h>
 #include <util/system/yield.h>
+
+#include <iterator>
 
 namespace NInterconnect::NRdma {
 
@@ -209,24 +212,44 @@ int TQueuePair::ToResetState() noexcept {
     return ibv_modify_qp(Qp, &qpAttr, IBV_QP_STATE);
 }
 
-int TQueuePair::ToRtsState(const THandshakeData& hd) noexcept {
-    // ibv_modify_qp() returns 0 on success, or the value of errno on
-    //  failure (which indicates the failure reason).
-    {   // modify QP to INIT
-        struct ibv_qp_attr qpAttr;
-        memset(&qpAttr, 0, sizeof(qpAttr));
+static bool HasEceVerbs() noexcept {
+    // Older libibverbs may lack either symbol. The ibdrv wrappers throw if one is missing.
+    static constexpr const char* symbols[] = {"ibv_query_ece", "ibv_set_ece"};
+    static const bool available = ibdrv_try_load_ibverbs(symbols, std::size(symbols), nullptr, 0) == 0;
+    return available;
+}
 
-        qpAttr.qp_state = IBV_QPS_INIT;
-        qpAttr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
-        qpAttr.pkey_index = 0;
-        qpAttr.port_num = Ctx->GetPortNum();
-
-        int err = ibv_modify_qp(Qp, &qpAttr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-        if (err) {
-            return err;
-        }
+int TQueuePair::QueryEce(TEce& ece) const noexcept {
+    if (!HasEceVerbs()) {
+        return EOPNOTSUPP;
     }
+    ibv_ece value{};
+    if (const int err = ibv_query_ece(Qp, &value)) {
+        return err;
+    }
+    ece = {value.vendor_id, value.options, value.comp_mask};
+    return 0;
+}
 
+int TQueuePair::SetEce(const TEce& ece) noexcept {
+    if (!HasEceVerbs()) {
+        return EOPNOTSUPP;
+    }
+    ibv_ece value{ece.VendorId, ece.Options, ece.CompMask};
+    return ibv_set_ece(Qp, &value);
+}
+
+int TQueuePair::ToInitState() noexcept {
+    ibv_qp_attr qpAttr{};
+    qpAttr.qp_state = IBV_QPS_INIT;
+    qpAttr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
+    qpAttr.pkey_index = 0;
+    qpAttr.port_num = Ctx->GetPortNum();
+
+    return ibv_modify_qp(Qp, &qpAttr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+}
+
+int TQueuePair::InitToRtsState(const THandshakeData& hd) noexcept {
     {   // modify QP to RTR
         struct ibv_qp_attr qpAttr;
         memset(&qpAttr, 0, sizeof(qpAttr));

@@ -1,5 +1,7 @@
 #include "schemeshard__operation.h"
 
+#include "index/index_build_info.h"
+
 #include "schemeshard__dispatch_op.h"
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_db_changes.h"
@@ -11,6 +13,7 @@
 #include "schemeshard_operation_factory.h"
 #include "schemeshard_operation_registry.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
 #include <ydb/core/tablet/tablet_exception.h>
@@ -545,6 +548,38 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         // all accumulated changes dropped or reverted.
         //
 
+        // Persist generated ALTER acceptance with the operation, before the redo limit check.
+        // Its Propose has validated the exact build descriptor and lock. A lost reply must
+        // never turn a committed hidden column into an apparently unaccepted ALTER.
+        TIndexBuildInfo* acceptedColumnBuild = nullptr;
+        if (Response->IsAccepted() && record.TransactionSize() == 1
+            && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable
+            && record.GetTransaction(0).GetInternal()
+            && record.GetTransaction(0).GetAlterTable().ColumnsSize() == 1
+            && record.GetTransaction(0).GetAlterTable().GetColumns(0).GetIsBuildInProgress()
+            && record.GetTransaction(0).GetAlterTable().GetColumns(0).HasDefaultFromExpression()
+            && record.GetTransaction(0).GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetStored()
+            && !record.GetTransaction(0).GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetWritable())
+        {
+            const auto* buildId = Self->TxIdToIndexBuilds.FindPtr(txId);
+            const auto* build = buildId ? Self->IndexBuilds.FindPtr(*buildId) : nullptr;
+            const auto* alter = Self->FindTx(TOperationId(txId, FirstSubTxId));
+            if (build && alter && alter->TxType == TTxState::TxAlterTable) {
+                auto& info = **build;
+                if (info.IsBuildGeneratedColumn() && !info.IsBroken
+                    && info.State == TIndexBuildInfo::EState::AlterMainTable
+                    && info.AlterMainTableTxId == txId && !info.AlterMainTableTxDone
+                    && info.TablePathId == alter->TargetPathId && info.LockTxId
+                    && record.GetTransaction(0).GetLockGuard().GetOwnerTxId() == ui64(info.LockTxId))
+                {
+                    NIceDb::TNiceDb db(txc.DB);
+                    db.Table<Schema::IndexBuild>().Key(info.Id).Update(
+                        NIceDb::TUpdate<Schema::IndexBuild::AlterMainTableTxStatus>(NKikimrScheme::StatusAccepted));
+                    acceptedColumnBuild = &info;
+                }
+            }
+        }
+
         // Actually build commit redo (dbChanges could be empty)
         dbChanges.Apply(Self, txc, ctx);
 
@@ -566,6 +601,10 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
                     );
                 }
             }
+        }
+
+        if (acceptedColumnBuild && Response->IsAccepted()) {
+            acceptedColumnBuild->AlterMainTableTxStatus = NKikimrScheme::StatusAccepted;
         }
 
         // Apply accumulated changes (changes could be empty)

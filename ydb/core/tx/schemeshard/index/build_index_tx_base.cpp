@@ -28,17 +28,26 @@ void TSchemeShard::TIndexBuilder::TTxBase::ApplyState(NTabletFlatExecutor::TTran
             {"prevState", buildInfo.State},
             {"nextState", state},
         );
+        NIceDb::TNiceDb db(txc.DB);
         if (state == TIndexBuildInfo::EState::Rejected ||
             state == TIndexBuildInfo::EState::Cancelled ||
             state == TIndexBuildInfo::EState::Done) {
             buildInfo.EndTime = TAppData::TimeProvider->Now();
+
+            for (ui32 i = 0; i < buildInfo.BuildColumns.size(); ++i) {
+                auto& program = buildInfo.BuildColumns[i].GeneratedProgram;
+                if (!program.empty()) {
+                    program = {};
+                    db.Table<Schema::BuildColumnOperationSettings>().Key(buildId, i).Update(
+                        NIceDb::TUpdate<Schema::BuildColumnOperationSettings::GeneratedProgram>(program));
+                }
+            }
         }
         if (buildInfo.State == TIndexBuildInfo::EState::Applying && state != buildInfo.State) {
             Self->ClearHnswProbeAlias(buildInfo);
         }
         buildInfo.State = state;
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->PersistBuildIndexState(db, buildInfo);
     }
 
@@ -334,7 +343,7 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
 
 void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuildSettings& settings, const TIndexBuildInfo& info) {
     TPath table = TPath::Init(info.TablePathId, Self);
-    settings.set_source_path(table.PathString());
+    settings.set_source_path(!table.IsResolved() && info.ExpectedTableSchemaVersion ? info.TargetName : table.PathString());
 
     if (info.IsBuildIndex()) {
         Ydb::Table::TableIndex& index = *settings.mutable_index();
@@ -379,6 +388,8 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
         default:
             Y_ENSURE(false, InvalidIndexType(info.IndexType));
         }
+    } else if (info.IsBuildGeneratedColumn()) {
+        info.SerializeToProto(Self, settings.mutable_column_build_operation());
     } else if (info.IsBuildColumns()) {
         for (const auto& column : info.BuildColumns) {
             auto* columnProto = settings.mutable_column_build_operation()->add_column();

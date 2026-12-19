@@ -433,6 +433,7 @@ namespace NMonitoring {
         void RemoveSubgroupChain(const std::vector<std::pair<TString, TString>>& chain);
 
         TIntrusivePtr<TDynamicCounters> GetSubgroup(const TString& name, const TString& value);
+        TIntrusivePtr<TDynamicCounters> GetExpiringSubgroup(const TString& name, const TString& value);
         TIntrusivePtr<TDynamicCounters> FindSubgroup(const TString& name) const;
         TIntrusivePtr<TDynamicCounters> FindSubgroup(const TString& name, const TString& value) const;
         bool RemoveSubgroup(const TString& name, const TString& value);
@@ -471,9 +472,14 @@ namespace NMonitoring {
 
         template <bool expiring, class TCounterType, class... TArgs>
         TCountablePtr GetNamedCounterImpl(const TString& name, const TString& value, TArgs&&... args);
+        template <bool expiring>
+        TIntrusivePtr<TDynamicCounters> GetSubgroupImpl(const TString& name, const TString& value);
 
         template <class TCounterType>
         TCountablePtr FindNamedCounterImpl(const TString& name, const TString& value) const;
     };
 
+    struct TExpiringCounters: public TDynamicCounters {
+        using TDynamicCounters::TDynamicCounters;
+    };
 }

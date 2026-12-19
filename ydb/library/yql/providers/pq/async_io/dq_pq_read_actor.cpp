@@ -220,6 +220,20 @@ std::pair<IDqComputeActorAsyncInput*, IActor*> CreateDqPqReadActor(NPq::NProto::
         totalPartitions += cluster.PartitionsCount;
     }
     auto credentials = credentialsFactory->Create(token, addBearerToToken);
+    auto subGroup = counters;
+    if (subGroup) {
+        subGroup = subGroup->GetSubgroup("source", "PqRead");
+        if (enableStreamingQueriesCounters) {
+            for (const auto& sensor : settings.GetTaskSensorLabel()) {
+                subGroup = subGroup->GetSubgroup(sensor.GetLabel(), sensor.GetValue());
+            }
+            subGroup = subGroup->GetExpiringSubgroup("tx_id", std::visit([](auto arg) {
+                return ToString(arg);
+            }, txId));
+        }
+    } else {
+        subGroup = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    }
     for (size_t i = 0; i < clusters.size(); ++i) {
         auto& cluster = common.Clusters[i];
         for (const auto& params : readTaskParamsMsg) {
@@ -248,8 +262,8 @@ std::pair<IDqComputeActorAsyncInput*, IActor*> CreateDqPqReadActor(NPq::NProto::
             return pqGateway->GetTopicClient(TString(path), driver, options);
         };
         auto control = std::make_shared<ICompositeTopicReadSessionControl::TPtr>();
-        cluster.CreateSession = [settings, infoAggregator, txId, taskId, inputIndex, totalPartitions, name = cluster.Name, counters,
-                                    enableStreamingQueriesCounters, control](const TActorContext& ctx, NFq::IMessageStreamClient& client,
+        cluster.CreateSession = [settings, infoAggregator, txId, taskId, inputIndex, totalPartitions, name = cluster.Name, subGroup, control](
+                                    const TActorContext& ctx, NFq::IMessageStreamClient& client,
                                     const NFq::TMessageStreamReadSessionSettings& read) {
             auto retryMaxTime = TDuration::Seconds(60);
             ui64 maxTimeEnvMs = 60000;
@@ -267,15 +281,7 @@ std::pair<IDqComputeActorAsyncInput*, IActor*> CreateDqPqReadActor(NPq::NProto::
                 return NThreading::MakeFuture(client.CreateReadSession(readSettings));
             }
             YQL_ENSURE(infoAggregator, "Missing DQ info aggregator for distributed read session");
-            auto taskCounters = counters ? counters->GetSubgroup("source", "PqRead") : MakeIntrusive<NMonitoring::TDynamicCounters>();
-            if (enableStreamingQueriesCounters) {
-                for (const auto& sensor : settings.GetTaskSensorLabel()) {
-                    taskCounters = taskCounters->GetSubgroup(sensor.GetLabel(), sensor.GetValue());
-                }
-                taskCounters = taskCounters->GetSubgroup("tx_id", std::visit([](auto arg) {
-                    return ToString(arg);
-                }, txId));
-            }
+            auto taskCounters = subGroup;
             if (!name.empty()) {
                 taskCounters = taskCounters->GetSubgroup("federated_pq_cluster", name);
             }

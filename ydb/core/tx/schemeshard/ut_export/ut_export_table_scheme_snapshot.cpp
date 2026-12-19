@@ -2743,6 +2743,61 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
+    Y_UNIT_TEST_QUAD(UnacceptedCompressedBackupDoesNotOwnExportAfterRestart, IsFs, CancelBeforeRestart) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+
+        const ui64 unrelatedTxId = ++test.TxId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(test.Runtime, [unrelatedTxId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTxId() != unrelatedTxId && record.TransactionSize() == 1 && record.GetTransaction(0).HasBackup();
+        });
+        const ui64 exportId = test.Export(R"(compression: "zstd")");
+        test.Runtime.WaitFor("export backup proposal", [&] { return !proposals.empty(); });
+
+        // Keep the copy and destination identical, but accept a plain backup with another transaction ID.
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(unrelatedTxId, TTestTxConfig::SchemeShard);
+        auto& transaction = *request->Record.AddTransaction();
+        transaction = proposals.front()->Get()->Record.GetTransaction(0);
+        transaction.MutableBackup()->ClearTableId();
+        transaction.MutableBackup()->ClearCompression();
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> unrelatedTasks(test.Runtime, [unrelatedTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == unrelatedTxId;
+        });
+        test.Env.ReliablePropose(test.Runtime, request.Release(), {NKikimrScheme::StatusAccepted});
+        test.Runtime.WaitFor("unrelated backup accepted", [&] { return !unrelatedTasks.empty(); });
+
+        TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
+        if (CancelBeforeRestart) {
+            TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
+            UNIT_ASSERT(cancellations.empty());
+        }
+        proposals.clear();
+        proposals.Stop();
+        test.Reboot();
+        test.Runtime.WaitFor("export cancelled or unrelated backup adopted", [&] {
+            return ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled
+                || ReadExportBackupTxIds(test, exportId).front() != 0;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0}));
+        UNIT_ASSERT(cancellations.empty());
+
+        if (!CancelBeforeRestart) {
+            TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
+        }
+        test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(cancellations.empty());
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv.zst"));
+        UNIT_ASSERT(!test.HasExportCompletionMarker());
+
+        unrelatedTasks.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, unrelatedTxId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
+        UNIT_ASSERT(cancellations.empty());
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_TWIN(ExportWithIndexDataPreservesLocalIndex, IsFs) {
         TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
         test.Runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);

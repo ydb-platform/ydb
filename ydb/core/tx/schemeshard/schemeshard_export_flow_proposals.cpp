@@ -335,6 +335,13 @@ void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx
     if (!tx || tx->TxType != TTxState::TxBackup || tx->TargetPathId != path->PathId || !backup) {
         return;
     }
+    // Encoded/checksum backups already saved their ID at acceptance on legacy SchemeShards.
+    if (exportInfo.ShouldComputeTableChecksum(itemIdx)
+        || backup->GetComputeTableChecksum() || backup->HasCompression() || backup->HasEncryptionSettings())
+    {
+        return;
+    }
+
     const auto route = ss->TxIdToExport.find(txId);
     if (route != ss->TxIdToExport.end()
         && (route->second.first != exportInfo.Id || route->second.second != itemIdx))
@@ -346,7 +353,9 @@ void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx
     switch (exportInfo.Kind) {
     case TExportInfo::EKind::S3: {
         Ydb::Export::ExportToS3Settings settings;
-        if (!backup->HasS3Settings() || !settings.ParseFromString(exportInfo.Settings)) {
+        if (!backup->HasS3Settings() || !settings.ParseFromString(exportInfo.Settings)
+            || !settings.compression().empty() || settings.has_encryption_settings())
+        {
             return;
         }
         const auto prefix = ComputeIndexItemPath(ss, item, itemIdx, exportInfo, settings);
@@ -362,7 +371,9 @@ void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx
     }
     case TExportInfo::EKind::FS: {
         Ydb::Export::ExportToFsSettings settings;
-        if (!backup->HasFSSettings() || !settings.ParseFromString(exportInfo.Settings)) {
+        if (!backup->HasFSSettings() || !settings.ParseFromString(exportInfo.Settings)
+            || !settings.compression().empty() || settings.has_encryption_settings())
+        {
             return;
         }
         const auto prefix = ComputeIndexItemPath(ss, item, itemIdx, exportInfo, settings);

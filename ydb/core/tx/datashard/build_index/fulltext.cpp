@@ -796,6 +796,7 @@ void TDataShard::Handle(TEvDataShard::TEvBuildFulltextIndexRequest::TPtr& ev, co
 void TDataShard::HandleSafe(TEvDataShard::TEvBuildFulltextIndexRequest::TPtr& ev, const TActorContext& ctx)
 {
     auto& request = ev->Get()->Record;
+    ApplyDefaultIndexBuildScanSettings(*request.MutableScanSettings(), false, AppData()->SchemeShardConfig);
     const ui64 id = request.GetId();
     auto rowVersion = request.HasSnapshotStep() || request.HasSnapshotTxId()
         ? TRowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId())

@@ -885,6 +885,8 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
 
 void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
+    ApplyDefaultIndexBuildScanSettings(
+        *request.MutableScanSettings(), request.GetColumnBuildSettings().columnSize() > 0, AppData()->SchemeShardConfig);
     const ui64 id = request.GetId();
     TRowVersion rowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
     TScanRecord::TSeqNo seqNo = {request.GetSeqNoGeneration(), request.GetSeqNoRound()};

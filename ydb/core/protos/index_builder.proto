@@ -31,8 +31,9 @@ message TColumnBuildSettings {
 }
 
 message TIndexBuildScanSettings {
-    optional uint32 MaxBatchRows = 1 [ default = 50000 ];
-    optional uint64 MaxBatchBytes = 2 [ default = 8388608 ];
+    // Defaults are resolved by SchemeShard from TSchemeShardConfig before the build is persisted.
+    optional uint32 MaxBatchRows = 1;
+    optional uint64 MaxBatchBytes = 2;
     optional uint32 MaxBatchRetries = 3 [ default = 50 ];
     optional uint64 MaxCheckpointBytes = 4 [ default = 104857600 ]; // 100 MB
     // Local and prefixed K-means replay cache. Defaults to MaxBatchBytes when absent.

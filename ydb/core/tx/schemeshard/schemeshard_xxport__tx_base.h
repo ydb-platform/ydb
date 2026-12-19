@@ -35,8 +35,6 @@ protected:
     }
 
     static bool IsPathTypeTransferrable(const TExportInfo::TItem& item);
-    TTxId GetActiveBackupTxId(const TExportInfo& exportInfo, ui32 itemIdx);
-    void RecoverActiveBackup(TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db);
 
     void CancelExportItemPublication(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
     void CancelExportItems(NIceDb::TNiceDb& db, TExportInfo& exportInfo);

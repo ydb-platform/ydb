@@ -318,23 +318,6 @@ TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExport
     return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
 }
 
-TTableInfo* FindExportBackupPublication(
-    TSchemeShard* ss,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
-    if (!exportInfo.ShouldComputeTableChecksum(itemIdx)
-        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId)
-    {
-        return nullptr;
-    }
-    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
-    if (!path.IsResolved()) {
-        return nullptr;
-    }
-    return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
-}
-
 NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx) {
     // Index impl-table items are appended after the user items, so their item
     // numbers continue the numbering of SchemaMapping items

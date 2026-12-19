@@ -49,8 +49,6 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
 );
 
 TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
-TTableInfo*
-FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,

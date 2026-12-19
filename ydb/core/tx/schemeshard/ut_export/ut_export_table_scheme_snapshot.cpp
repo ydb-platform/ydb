@@ -1,3 +1,4 @@
+#include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -494,6 +495,16 @@ TVector<ui64> ReadExportBackupTxIds(TExportEnv& test, ui64 exportId) {
     return txIds;
 }
 
+void ClearSavedExportBackupTxId(TExportEnv& test, ui64 exportId) {
+    LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
+        (
+            (let key '('('ExportId (Uint64 '%lu)) '('Index (Uint32 '0))))
+            (let value '('BackupTxId (Uint64 '0)))
+            (return (AsList (UpdateRow 'ExportItems key '(value))))
+        )
+    )", exportId));
+}
+
 enum class ESnapshotCapture {
     Enabled,
     Disabled,
@@ -635,12 +646,11 @@ struct TBackupReplies {
         Replies.Stop();
     }
 
-    void CheckRecoveredTxIds(ui64 exportId) {
+    void CheckSavedTxIds(ui64 exportId) {
         const auto ids = ReadExportBackupTxIds(Test, exportId);
-        UNIT_ASSERT_VALUES_EQUAL(ids.size(), 2);
-        UNIT_ASSERT_VALUES_UNEQUAL(ids[0], ids[1]);
-        UNIT_ASSERT(TxIds.contains(ids[0]));
-        UNIT_ASSERT(TxIds.contains(ids[1]));
+        const THashSet<ui64> saved(ids.begin(), ids.end());
+        UNIT_ASSERT_VALUES_EQUAL(ids.size(), TxIds.size());
+        UNIT_ASSERT(saved == TxIds);
     }
 };
 
@@ -749,16 +759,16 @@ void ManualCancelWithLostAcceptanceReplies(bool isFs, ui32 tableCount, EAcceptan
     }, TDuration::Minutes(5));
     backups.CheckAccepted();
     UNIT_ASSERT_VALUES_EQUAL(backups.TxIds.size(), tableCount);
-    UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), TVector<ui64>(tableCount, 0));
+    backups.CheckSavedTxIds(exportId);
 
     if (replies == EAcceptanceReplies::DeliverOne) {
         const ui64 acceptedTxId = backups.Replies.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> subscriptions(test.Runtime, [acceptedTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == acceptedTxId;
+        });
         backups.Replies.Unblock(1);
-        test.Runtime.WaitFor("one acceptance reply persisted", [&] {
-            return CountIf(ReadExportBackupTxIds(test, exportId), [acceptedTxId](ui64 txId) {
-                return txId == acceptedTxId;
-            }) == 1;
-        }, TDuration::Seconds(10));
+        test.Runtime.WaitFor("one acceptance reply processed", [&] { return !subscriptions.empty(); }, TDuration::Seconds(10));
+        subscriptions.Stop().Unblock();
     }
 
     TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
@@ -1258,9 +1268,7 @@ void ResumePendingBackupsAfterRestart(bool isFs, ERecoveryBackupMode mode) {
     UNIT_ASSERT(backups.TxIds.contains(acceptedTxId));
 
     TVector<ui64> expectedBackupIds(tableCount, 0);
-    if (mode != ERecoveryBackupMode::Plain) {
-        expectedBackupIds.front() = acceptedTxId;
-    }
+    expectedBackupIds.front() = acceptedTxId;
     UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), expectedBackupIds);
 
     // Lose the acceptance reply and the pending allocations during restart.
@@ -1272,8 +1280,6 @@ void ResumePendingBackupsAfterRestart(bool isFs, ERecoveryBackupMode mode) {
         return allocations.size() >= tableCount - 1 && !tasks.empty();
     });
     UNIT_ASSERT_VALUES_EQUAL(allocations.size(), tableCount - 1);
-
-    expectedBackupIds.front() = acceptedTxId;
     UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), expectedBackupIds);
 
     tasks.Stop().Unblock();
@@ -1851,14 +1857,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         });
         UNIT_ASSERT_VALUES_EQUAL(backups.TxIds.size(), 2);
         backups.CheckAccepted();
-        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, 0}));
+        backups.CheckSavedTxIds(exportId);
         if (BackupFinished) {
             upload.Requests.Stop().Unblock();
 
             for (const auto txId : backups.TxIds) {
                 test.Env.TestWaitNotification(test.Runtime, txId);
             }
-            UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, 0}));
+            backups.CheckSavedTxIds(exportId);
             UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
             UNIT_ASSERT(!test.HasExportCompletionMarker());
         }
@@ -1872,11 +1878,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
                 continue;
             }
 
-            test.Runtime.WaitFor("both backup transaction ids recovered", [&] {
-                const auto ids = ReadExportBackupTxIds(test, exportId);
-                return ids.size() == 2 && ids[0] && ids[1];
-            });
-            backups.CheckRecoveredTxIds(exportId);
+            backups.CheckSavedTxIds(exportId);
             UNIT_ASSERT(!test.HasExportCompletionMarker());
         }
 
@@ -1937,8 +1939,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         });
         UNIT_ASSERT_VALUES_EQUAL(backups.TxIds.size(), 2);
         if (LoseAcceptanceReplies) {
-            UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, 0}));
             backups.CheckAccepted();
+            backups.CheckSavedTxIds(exportId);
         }
 
         backups.DiscardReplies();
@@ -1957,7 +1959,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
                     UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
                 }
             }
-            backups.CheckRecoveredTxIds(exportId);
+            backups.CheckSavedTxIds(exportId);
 
             const auto result = test.GetExportEntry(exportId);
             UNIT_ASSERT_VALUES_EQUAL(result.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
@@ -2262,6 +2264,79 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
         UNIT_ASSERT(!test.HasFile("data_00.csv"));
 
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_QUAD(ExportDoesNotAdoptUnrelatedBackup, IsFs, Restart) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+
+        const ui64 unrelatedTxId = ++test.TxId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(test.Runtime, [unrelatedTxId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTxId() != unrelatedTxId && record.TransactionSize() == 1 && record.GetTransaction(0).HasBackup();
+        });
+        const ui64 exportId = test.Export(Restart ? "" : R"(compression: "zstd")");
+        test.Runtime.WaitFor("export backup proposal", [&] { return !proposals.empty(); });
+        const ui64 exportBackupTxId = proposals.front()->Get()->Record.GetTxId();
+        if (Restart) {
+            ReplaceExportCopy(test, exportId);
+        }
+
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(unrelatedTxId, TTestTxConfig::SchemeShard);
+        auto& transaction = *request->Record.AddTransaction();
+        transaction = proposals.front()->Get()->Record.GetTransaction(0);
+        auto& task = *transaction.MutableBackup();
+        task.ClearTableId();
+        task.ClearCompression();
+        if (IsFs) {
+            task.MutableFSSettings()->SetPath("unrelated");
+        } else {
+            task.MutableS3Settings()->SetObjectKeyPattern("unrelated");
+        }
+
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> unrelatedTasks(test.Runtime, [unrelatedTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == unrelatedTxId;
+        });
+        test.Env.ReliablePropose(test.Runtime, request.Release(), {NKikimrScheme::StatusAccepted});
+        test.Runtime.WaitFor("unrelated backup accepted", [&] { return !unrelatedTasks.empty(); });
+
+        TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
+        TMaybe<NKikimrScheme::EStatus> exportBackupStatus;
+        auto replies = test.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            if (ev->Get()->Record.GetTxId() == exportBackupTxId) {
+                exportBackupStatus = ev->Get()->Record.GetStatus();
+            }
+        });
+        if (Restart) {
+            proposals.clear();
+            proposals.Stop();
+            test.Reboot();
+        } else {
+            proposals.Stop().Unblock();
+        }
+
+        test.Runtime.WaitFor("export rejected or unrelated backup adopted", [&] {
+            return ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled
+                || ReadExportBackupTxIds(test, exportId).front() != 0;
+        }, TDuration::Seconds(10));
+        if (!Restart) {
+            UNIT_ASSERT_VALUES_EQUAL(exportBackupStatus, NKikimrScheme::StatusMultipleModifications);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0}));
+        UNIT_ASSERT(cancellations.empty());
+
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        if (Restart) {
+            UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Export table copy changed");
+        }
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasExportCompletionMarker());
+
+        unrelatedTasks.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, unrelatedTxId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv", "unrelated"), Restart ? "1,\"replacement\"\n" : "1,\"before\"\n");
+        UNIT_ASSERT(cancellations.empty());
         test.Forget(exportId);
     }
 
@@ -2584,7 +2659,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         backups.CheckAccepted();
         const ui64 firstTxId = backups.Replies.front()->Get()->Record.GetTxId();
         test.Env.TestWaitNotification(test.Runtime, firstTxId);
-        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0}));
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{firstTxId}));
         UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
 
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> replacement(test.Runtime, [](const auto& ev) {
@@ -2594,6 +2669,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
         TDelayedDataUpload upload(test);
         if (RestartAndRepropose) {
+            // Legacy SchemeShards persisted the ID of an ordinary backup only after receiving its reply.
+            ClearSavedExportBackupTxId(test, exportId);
             backups.DiscardReplies();
             test.Reboot();
             test.Runtime.WaitFor("replacement backup proposal", [&] {
@@ -2751,7 +2828,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         });
         backups.CheckAccepted();
         const ui64 siblingTxId = backups.Replies.front()->Get()->Record.GetTxId();
-        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, 0}));
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, siblingTxId}));
         firstBackup.clear();
         firstBackup.Stop();
         backups.DiscardReplies();

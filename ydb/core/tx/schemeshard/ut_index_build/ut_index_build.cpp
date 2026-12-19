@@ -12,6 +12,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/aclib/aclib.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -1301,6 +1302,138 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
     Y_UNIT_TEST(ShadowDataClearedAfterRebootUniq) {
         ShadowDataClearedAfterReboot(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique);
+    }
+
+    void CreateGlobalSyncRebuildTestTable(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+        auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        config->Record.MutableConfig()->MutableFeatureFlags()->SetEnableRebuildGlobalSyncIndexes(true);
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(config));
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index"
+              Type: EIndexTypeGlobal
+              KeyColumnNames: ["value"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "value1");
+    }
+
+    NKikimrIndexBuilder::TEvGetResponse RebuildGlobalSyncIndex(TTestBasicRuntime& runtime, TTestEnv& env, ui64 buildId) {
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        NKikimrIndexBuilder::TIndexBuildSettings settings;
+        settings.set_source_path("/MyRoot/Table");
+        settings.set_is_rebuild(true);
+        settings.mutable_index()->set_name("Index");
+        settings.mutable_index()->mutable_global_index();
+        ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(),
+            new TEvIndexBuilder::TEvCreateRequest(buildId, "/MyRoot", std::move(settings)));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
+        env.TestWaitNotification(runtime, buildId);
+        return TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+    }
+
+    NKikimrScheme::TEvDescribeSchemeResult DescribeGlobalSyncImplTable(TTestBasicRuntime& runtime) {
+        auto result = DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable", true);
+        TestDescribeResult(result, {NLs::PathExist, NLs::IsTable});
+        return result;
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncAfterUnfreeze) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        const auto setFreezeState = [&](NKikimrSchemeOp::EFreezeState state) {
+            auto* request = AlterTableRequest(++txId, "/MyRoot/Table/Index", R"(Name: "indexImplTable")");
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            request->Record.MutableTransaction(0)->MutableAlterTable()->MutablePartitionConfig()->SetFreezeState(state);
+            AsyncSend(runtime, schemeShard, request);
+            TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+            env.TestWaitNotification(runtime, txId);
+            const auto description = DescribeGlobalSyncImplTable(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().GetPartitionConfig().GetFreezeState(), state);
+        };
+
+        setFreezeState(NKikimrSchemeOp::EFreezeState::Freeze);
+        const auto rejected = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "cannot replace a frozen implementation table");
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+
+        setFreezeState(NKikimrSchemeOp::EFreezeState::Unfreeze);
+        const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+        UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncAtPathDepthLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TSchemeLimits limits;
+        limits.MaxDepth = 2;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+        UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+    }
+
+    Y_UNIT_TEST(RetryGlobalSyncRebuildCleanup) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+
+        const auto buildId = ++txId;
+        TString replacementName;
+        size_t cleanupAttempts = 0;
+        auto rejectMoveAndFirstDrop = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->Cookie != buildId || record.TransactionSize() != 1) {
+                return;
+            }
+
+            const auto& op = record.GetTransaction(0);
+            if (op.HasMoveIndex()) {
+                replacementName = op.GetMoveIndex().GetSrcPath();
+            } else if (!op.HasDropIndex() || op.GetDropIndex().GetIndexName() != replacementName || ++cleanupAttempts != 1) {
+                return;
+            }
+
+            auto* result = new TEvSchemeShard::TEvModifySchemeTransactionResult(
+                NKikimrScheme::StatusResourceExhausted, record.GetTxId(), schemeShard, "Injected rejection");
+            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result, 0, ev->Cookie));
+            ev.Reset();
+        });
+
+        const auto rejected = RebuildGlobalSyncIndex(runtime, env, buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(cleanupAttempts, 2);
+        TestForgetBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacementName), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IndexesCount(1)});
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
     }
 
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {

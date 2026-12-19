@@ -41,11 +41,12 @@ public:
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
         if (params.HasOutcome() && params.GetOutcome().HasApply()) {
-            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
+            const auto& apply = params.GetOutcome().GetApply();
+            const auto indexPathId = TPathId::FromProto(apply.GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
-                schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady;
+                schemaChanged = !apply.GetSuppressCdcSchemaChange() && it->second.State != NKikimrSchemeOp::EIndexStateReady;
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);

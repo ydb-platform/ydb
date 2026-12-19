@@ -339,6 +339,11 @@ private:
             record->MutableOptions()->SetReturnSetVal(true);
         }
 
+        const TString requestType = Request_->GetRequestType().GetOrElse("");
+        if (requestType == "dump" || requestType == "replication" || requestType == "replication-discovery") {
+            record->MutableOptions()->SetOmitIndexRebuildReplacements(true);
+        }
+
         record->MutableOptions()->SetShowPrivateTable(ShowPrivatePath(path));
 
         ctx.Send(MakeTxProxyID(), navigateRequest.release());

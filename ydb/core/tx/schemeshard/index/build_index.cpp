@@ -113,6 +113,15 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const
     }
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvRetryIndexBuildCleanup::TPtr& ev, const TActorContext& ctx) {
+    const auto buildId = ev->Get()->BuildId;
+    if (const auto* build = IndexBuilds.FindPtr(buildId); build && (*build)->State == TIndexBuildInfo::EState::Rejection_Applying
+        && (*build)->ApplyTxId == InvalidTxId)
+    {
+        Execute(CreateTxProgress(buildId), ctx);
+    }
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
 }

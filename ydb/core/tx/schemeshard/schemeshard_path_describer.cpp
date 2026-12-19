@@ -8,6 +8,7 @@
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <util/stream/format.h>
 
@@ -890,6 +891,9 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
 
         switch (childPath->PathType) {
         case NKikimrSchemeOp::EPathTypeTableIndex:
+            if (Params.GetOptions().GetOmitIndexRebuildReplacements() && Self->IsActiveIndexRebuildReplacement(*childPath)) {
+                break;
+            }
             Self->DescribeTableIndex(
                 childPathId, childName, returnConfig, returnIndexTableBoundaries, *entry->AddTableIndexes()
             );
@@ -1933,6 +1937,17 @@ void TSchemeShard::DescribeTable(
     entry->SetIsRestore(tableInfo.IsRestore);
 }
 
+bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
+    const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId);
+    if (!buildId) {
+        return false;
+    }
+
+    const auto* build = IndexBuilds.FindPtr(*buildId);
+    return build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId
+        && (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == indexPath.Name;
+}
+
 void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name,
     bool fillConfig, bool fillBoundaries, NKikimrSchemeOp::TIndexDescription& entry) const
 {
@@ -1967,6 +1982,13 @@ void TSchemeShard::DescribeTableIndex(const TPathId& pathId, const TString& name
     const auto* indexPathPtr = PathsById.FindPtr(pathId);
     Y_ABORT_UNLESS(indexPathPtr);
     const auto& indexPath = *indexPathPtr->Get();
+
+    if (indexInfo->Type == NKikimrSchemeOp::EIndexTypeGlobal && indexInfo->State == NKikimrSchemeOp::EIndexStateReady
+        && IsActiveIndexRebuildReplacement(indexPath))
+    {
+        // MoveIndex can publish the persisted Ready state under the original name.
+        entry.SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
+    }
 
     ui64 dataSize = 0;
     for (const auto& [name, id] : indexPath.GetChildren()) {

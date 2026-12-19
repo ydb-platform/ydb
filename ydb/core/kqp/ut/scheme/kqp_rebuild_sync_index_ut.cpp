@@ -1,0 +1,323 @@
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/persqueue/writer/writer.h>
+#include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
+
+namespace NKikimr::NKqp {
+
+using namespace NYdb;
+using namespace NYdb::NQuery;
+
+namespace {
+
+using NSchemeShard::TEvIndexBuilder;
+namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+using TEvModifySchemeTransaction = TEvSchemeShard::TEvModifySchemeTransaction;
+using TEvWriteRequest = NPQ::TEvPartitionWriter::TEvWriteRequest;
+using TRebuildFuture = NThreading::TFuture<TExecuteQueryResult>;
+
+constexpr char TablePath[] = "/Root/TestTable";
+constexpr char IndexTablePath[] = "/Root/TestTable/idx/indexImplTable";
+constexpr char RebuildIndex[] = "ALTER TABLE TestTable REBUILD INDEX idx;";
+constexpr char CreateIndexedTable[] = R"(
+    CREATE TABLE TestTable (Key Uint64, Tag Uint64, PRIMARY KEY (Key), INDEX idx GLOBAL SYNC ON (Tag));
+)";
+
+TKikimrSettings RebuildSettings() {
+    auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+    settings.FeatureFlags.SetEnableRebuildGlobalSyncIndexes(true);
+    return settings;
+}
+
+TKikimrSettings ConcurrentWritesSettings(bool streamWrite) {
+    auto settings = RebuildSettings();
+    auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+    tableService.SetEnableIndexStreamWrite(streamWrite);
+    tableService.SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    return settings;
+}
+
+TKikimrSettings ChangefeedSettings() {
+    NKikimrPQ::TPQConfig pqConfig;
+    pqConfig.SetEnabled(true);
+    pqConfig.SetEnableProtoSourceIdInfo(true);
+    pqConfig.SetTopicsAreFirstClassCitizen(true);
+    pqConfig.SetRequireCredentialsInNewProtocol(false);
+    pqConfig.AddClientServiceType()->SetName("data-streams");
+    return RebuildSettings().SetPQConfig(pqConfig);
+}
+
+class TRebuildFixture {
+public:
+    explicit TRebuildFixture(const TKikimrSettings& settings = RebuildSettings())
+        : Kikimr(settings)
+        , QueryClient(Kikimr.GetQueryClient())
+    {}
+
+    TTestActorRuntime& Runtime() {
+        return *Kikimr.GetTestServer().GetRuntime();
+    }
+
+    TExecuteQueryResult RunQuery(const TString& sql, const TExecuteQuerySettings& settings = NoRetryExecuteQuerySettings()) {
+        return Kikimr.RunCall([&] {
+            return QueryClient.ExecuteQuery(sql, TTxControl::NoTx(), settings).ExtractValueSync();
+        });
+    }
+
+    TExecuteQueryResult Execute(const TString& sql, const TExecuteQuerySettings& settings = NoRetryExecuteQuerySettings()) {
+        auto result = RunQuery(sql, settings);
+        UNIT_ASSERT_C(result.IsSuccess(), sql << "\n" << result.GetIssues().ToString());
+        return result;
+    }
+
+    void CheckRows(const TString& sql, const TString& expectedYson) {
+        const auto result = Execute(sql);
+        CompareYson(expectedYson, FormatResultSetYson(result.GetResultSet(0)));
+    }
+
+    TString ReadCreateQuery() {
+        const auto result = Execute("SHOW CREATE TABLE `/Root/TestTable`;");
+        TResultSetParser parser(result.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        const auto ddl = parser.ColumnParser("CreateQuery").GetOptionalUtf8();
+        UNIT_ASSERT(ddl);
+        return TString(*ddl);
+    }
+
+    void CheckSchemaWithoutRebuildIndex(const char* requestType) {
+        const auto result = Kikimr.RunCall([&] {
+            auto client = Kikimr.GetTableClient();
+            auto session = client.CreateSession().ExtractValueSync();
+            AssertSuccessResult(session);
+            return session.GetSession().DescribeTable(TablePath, NYdb::NTable::TDescribeTableSettings().RequestType(requestType)).ExtractValueSync();
+        });
+        AssertSuccessResult(result);
+
+        Ydb::Table::CreateTableRequest schema;
+        result.GetTableDescription().SerializeTo(schema);
+        UNIT_ASSERT_VALUES_EQUAL_C(schema.indexes_size(), 1, requestType);
+        UNIT_ASSERT_VALUES_EQUAL_C(schema.indexes(0).name(), "idx", requestType);
+    }
+
+    NKikimrScheme::TEvDescribeSchemeResult DescribeIndexTable() {
+        auto result = DescribeTable(&Kikimr.GetTestServer(), Runtime().AllocateEdgeActor(), IndexTablePath);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrScheme::StatusSuccess);
+        return result;
+    }
+
+    TString ReadIndexTableOwner() {
+        return DescribeIndexTable().GetPathDescription().GetSelf().GetOwner();
+    }
+
+    NYdb::TStatus ChangeTableOwner(const TString& owner) {
+        auto schemeClient = Kikimr.GetSchemeClient();
+        return Kikimr.RunCall([&] {
+            return schemeClient.ModifyPermissions(TablePath, NYdb::NScheme::TModifyPermissionsSettings().AddChangeOwner(owner)).ExtractValueSync();
+        });
+    }
+
+    TRebuildFuture StartRebuild() {
+        return Kikimr.RunInThreadPool([client = QueryClient]() mutable {
+            return client.ExecuteQuery(RebuildIndex, TTxControl::NoTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+    }
+
+private:
+    TKikimrRunner Kikimr;
+    TQueryClient QueryClient;
+};
+
+bool IsRebuildPublication(const TEvModifySchemeTransaction::TPtr& ev) {
+    const auto& record = ev->Get()->Record;
+    return record.TransactionSize() && record.GetTransaction(0).GetInternal() && record.GetTransaction(0).HasMoveIndex();
+}
+
+bool IsReplacementCreation(const TEvModifySchemeTransaction::TPtr& ev) {
+    const auto& record = ev->Get()->Record;
+    return record.TransactionSize() && record.GetTransaction(0).HasInitiateIndexBuild();
+}
+
+template <class TEv>
+void WaitForRebuildEvent(TTestActorRuntime& runtime, const TString& description, const TBlockEvents<TEv>& events, const TRebuildFuture& rebuild) {
+    runtime.WaitFor(description, [&] { return !events.empty() || rebuild.HasValue(); });
+    UNIT_ASSERT_C(!events.empty(), description << ": " << rebuild.GetValueSync().GetIssues().ToString());
+}
+
+void CheckRebuildAfterRestart(TTestActorRuntime& runtime, ui64 buildId, const TExecuteQueryResult& result) {
+    // The request may lose its pipe on reboot while the same build keeps running.
+    if (!result.IsSuccess()) {
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNAVAILABLE, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Connection to tablet was lost");
+    }
+
+    const auto subscriber = runtime.AllocateEdgeActor();
+    runtime.SendToPipe(Tests::SchemeRoot, subscriber, new TEvSchemeShard::TEvNotifyTxCompletion(buildId));
+    const auto done = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(subscriber, TDuration::Seconds(30));
+    UNIT_ASSERT(done);
+    UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetTxId(), buildId);
+
+    runtime.SendToPipe(Tests::SchemeRoot, subscriber, new TEvIndexBuilder::TEvGetRequest("/Root", buildId));
+    const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(subscriber, TDuration::Seconds(30));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+}
+
+bool HasSchemaChange(const TEvWriteRequest::TPtr& ev) {
+    const auto& commands = ev->Get()->Record.GetPartitionRequest().GetCmdWrite();
+    return AnyOf(commands, [](const auto& cmd) { return cmd.HasSchemaChange(); });
+}
+
+void CheckChangefeedSchema(const TEvWriteRequest& event, const TString& expectedColumn, const TString& expectedIndex) {
+    for (const auto& cmd : event.Record.GetPartitionRequest().GetCmdWrite()) {
+        if (!cmd.HasSchemaChange()) {
+            continue;
+        }
+
+        NKikimrPQClient::TDataChunk chunk;
+        UNIT_ASSERT(chunk.ParseFromString(cmd.GetSchemaChange().GetData()));
+        NJson::TJsonValue schema;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(chunk.GetData(), &schema), chunk.GetData());
+
+        const auto& table = schema["tableChanges"].GetArraySafe().at(0)["table"];
+        UNIT_ASSERT_C(table["columns"].Has(expectedColumn), chunk.GetData());
+        const auto& indexes = table["indexes"].GetMapSafe();
+        UNIT_ASSERT_VALUES_EQUAL_C(indexes.size(), 1, chunk.GetData());
+        UNIT_ASSERT_C(indexes.contains(expectedIndex), chunk.GetData());
+    }
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
+    Y_UNIT_TEST_TWIN(RebuildWithConcurrentWrites, StreamWrite) {
+        TRebuildFixture test(ConcurrentWritesSettings(StreamWrite));
+        auto& runtime = test.Runtime();
+
+        test.Execute(R"(
+            CREATE TABLE TestTable (
+                Key Uint64 NOT NULL,
+                Tag Uint64 NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Key),
+                INDEX idx GLOBAL SYNC ON (Tag) COVER (Value)
+            );
+        )");
+        test.Execute(R"(
+            UPSERT INTO TestTable (Key, Tag, Value) VALUES
+                (1u, 10u, "old"), (2u, 10u, "delete"), (3u, 10u, "cover"), (4u, 20u, "keep");
+        )");
+
+        const auto originalId = test.DescribeIndexTable().GetPathId();
+        const auto originalDdl = test.ReadCreateQuery();
+        UNIT_ASSERT_STRING_CONTAINS(originalDdl, "INDEX `idx` GLOBAL SYNC");
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
+        TBlockEvents<TEvModifySchemeTransaction> publish(runtime, IsRebuildPublication);
+        Y_DEFER {
+            backfill.Stop().Unblock();
+            publish.Stop().Unblock();
+        };
+
+        auto rebuild = test.StartRebuild();
+        WaitForRebuildEvent(runtime, "rebuild snapshot scan", backfill, rebuild);
+        const auto buildId = backfill.front()->Get()->Record.GetId();
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
+        test.CheckSchemaWithoutRebuildIndex("dump");
+        test.CheckSchemaWithoutRebuildIndex("replication");
+        test.CheckSchemaWithoutRebuildIndex("replication-discovery");
+
+        test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
+        test.Execute("DELETE FROM TestTable WHERE Key = 2u;");
+        test.Execute(R"(UPDATE TestTable SET Value = "covered" WHERE Key = 3u;)");
+        test.Execute(R"(INSERT INTO TestTable (Key, Tag, Value) VALUES (5u, 10u, "inserted");)");
+        backfill.Stop().Unblock();
+
+        WaitForRebuildEvent(runtime, "rebuild publication", publish, rebuild);
+        if (!StreamWrite) {
+            publish.clear();
+            RestartSchemeShardAndSyncCache(runtime, TablePath);
+            runtime.WaitFor("replayed rebuild publication", [&] { return !publish.empty(); });
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(test.DescribeIndexTable().GetPathId(), originalId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
+        test.CheckSchemaWithoutRebuildIndex("dump");
+        test.CheckSchemaWithoutRebuildIndex("replication");
+        test.CheckSchemaWithoutRebuildIndex("replication-discovery");
+        test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;)",
+            R"([[3u;"covered"];[5u;"inserted"]])");
+
+        const auto& move = publish.front()->Get()->Record.GetTransaction(0).GetMoveIndex();
+        const auto privateView = test.RunQuery(TStringBuilder() << "SELECT Key FROM TestTable VIEW `" << move.GetSrcPath() << "` WHERE Tag = 10u;");
+        UNIT_ASSERT_C(!privateView.IsSuccess(), "The replacement index is readable before publication");
+        UNIT_ASSERT_STRING_CONTAINS(privateView.GetIssues().ToString(), "is not ready to use");
+
+        test.Execute(R"(UPDATE TestTable SET Tag = 30u, Value = "late" WHERE Key = 5u;)");
+        publish.Stop().Unblock();
+
+        const auto result = runtime.WaitFuture(rebuild);
+        if (StreamWrite) {
+            AssertSuccessResult(result);
+        } else {
+            CheckRebuildAfterRestart(runtime, buildId, result);
+        }
+
+        UNIT_ASSERT_UNEQUAL(test.DescribeIndexTable().GetPathId(), originalId);
+        test.CheckRows(TStringBuilder() << "SELECT COALESCE(Tag, 0ul), COALESCE(Key, 0ul), COALESCE(Value, \"\") FROM `"
+            << IndexTablePath << "` ORDER BY Tag, Key;", R"([[10u;3u;"covered"];[20u;1u;"moved"];[20u;4u;"keep"];[30u;5u;"late"]])");
+        test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 30u;)", R"([[5u;"late"]])");
+    }
+
+    Y_UNIT_TEST(SerializesOwnerChangeWithRebuild) {
+        TRebuildFixture test;
+        auto& runtime = test.Runtime();
+        test.Execute(CreateIndexedTable, TExecuteQuerySettings());
+
+        const auto originalOwner = test.ReadIndexTableOwner();
+        const TString newOwner = "new-owner@builtin";
+
+        TBlockEvents<TEvModifySchemeTransaction> create(runtime, IsReplacementCreation);
+        Y_DEFER { create.Stop().Unblock(); };
+
+        auto rebuild = test.StartRebuild();
+        WaitForRebuildEvent(runtime, "replacement creation", create, rebuild);
+        const auto blocked = test.ChangeTableOwner(newOwner);
+        UNIT_ASSERT_C(!blocked.IsSuccess(), "ChangeOwner ran between the rebuild lock and replacement creation");
+        UNIT_ASSERT_STRING_CONTAINS(blocked.GetIssues().ToString(), "Cannot change table owner during a GLOBAL SYNC index rebuild");
+
+        create.Stop().Unblock();
+        AssertSuccessResult(runtime.WaitFuture(rebuild));
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadIndexTableOwner(), originalOwner);
+
+        AssertSuccessResult(test.ChangeTableOwner(newOwner));
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadIndexTableOwner(), newOwner);
+    }
+
+    Y_UNIT_TEST(RebuildKeepsChangefeedSchema) {
+        TRebuildFixture test(ChangefeedSettings());
+        auto& runtime = test.Runtime();
+        test.Execute(CreateIndexedTable);
+        test.Execute(R"(
+            ALTER TABLE TestTable ADD CHANGEFEED feed WITH (MODE = 'KEYS_ONLY', FORMAT = 'JSON', SCHEMA_CHANGES = TRUE);
+        )");
+
+        TBlockEvents<TEvWriteRequest> schemaChange(runtime, HasSchemaChange);
+        Y_DEFER { schemaChange.Stop().Unblock(); };
+
+        test.Execute(RebuildIndex);
+        test.Execute("ALTER TABLE TestTable ADD COLUMN marker Uint64;");
+        runtime.WaitFor("schema change after rebuild", [&] { return !schemaChange.empty(); });
+
+        // The first schema event must be for the column addition.
+        CheckChangefeedSchema(*schemaChange.front()->Get(), "marker", "idx");
+    }
+}
+
+} // namespace NKikimr::NKqp

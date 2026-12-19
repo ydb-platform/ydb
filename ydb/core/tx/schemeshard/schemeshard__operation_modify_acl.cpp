@@ -2,6 +2,7 @@
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/auth.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -61,6 +62,18 @@ public:
         if (!context.SS->CheckApplyIf(Transaction, errStr, path->PathType)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
+        }
+
+        if (owner && path->IsTable()) {
+            const auto* lockTxId = context.SS->LockedPaths.FindPtr(path->PathId);
+            const auto* buildId = lockTxId ? context.SS->TxIdToIndexBuilds.FindPtr(*lockTxId) : nullptr;
+            const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+
+            if (build && (*build)->IsGlobalSyncRebuild() && (*build)->TablePathId == path->PathId && (*build)->LockTxId == *lockTxId) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications,
+                    "Cannot change table owner during a GLOBAL SYNC index rebuild");
+                return result;
+            }
         }
 
         bool isAdmin = (context.UserToken && IsAdministrator(AppData(), context.UserToken.Get()));

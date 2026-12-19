@@ -49,8 +49,14 @@ public:
                 << "Index build with uid '" << uid << "' already exists");
         }
 
-        if (settings.is_rebuild() && !Self->EnableRebuildIndex) {
-            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
+        if (settings.is_rebuild()) {
+            const bool isGlobalSync = settings.index().has_global_index();
+            if (isGlobalSync && !Self->EnableRebuildGlobalSyncIndexes) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "GLOBAL SYNC index rebuild is disabled (EnableRebuildGlobalSyncIndexes)");
+            }
+            if (!isGlobalSync && !Self->EnableRebuildIndex) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
+            }
         }
 
         const auto domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
@@ -197,7 +203,7 @@ public:
             }
 
             TString explain;
-            if (!Prepare(*buildInfo, settings, tableInfo, explain)) {
+            if (!Prepare(*buildInfo, settings, tableInfo, indexPath, explain)) {
                 return makeReply(explain);
             }
 
@@ -444,9 +450,10 @@ private:
     }
 
     bool Prepare(TIndexBuildInfo& buildInfo, const NKikimrIndexBuilder::TIndexBuildSettings& settings,
-                 TTableInfo::TPtr tableInfo, TString& explain) {
+                 TTableInfo::TPtr tableInfo, const TPath& indexPath, TString& explain) {
         Y_ASSERT(settings.has_index());
         const auto& index = settings.index();
+        const auto* existingIndex = buildInfo.IsRebuild ? Self->Indexes.at(indexPath.Base()->PathId).Get() : nullptr;
 
         switch (index.type_case()) {
         case Ydb::Table::TableIndex::TypeCase::TYPE_NOT_SET:
@@ -455,6 +462,17 @@ private:
         case Ydb::Table::TableIndex::TypeCase::kGlobalIndex:
             buildInfo.BuildKind = TIndexBuildInfo::EBuildKind::BuildSecondaryIndex;
             buildInfo.IndexType = NKikimrSchemeOp::EIndexType::EIndexTypeGlobal;
+            if (buildInfo.IsRebuild) {
+                if (existingIndex->Type != buildInfo.IndexType) {
+                    explain = "REBUILD INDEX cannot change index type";
+                    return false;
+                }
+
+                if (!index.index_columns().empty() || !index.data_columns().empty() || index.global_index().has_settings() || index.has_parallel()) {
+                    explain = "REBUILD INDEX does not support column or settings overrides for GLOBAL SYNC indexes";
+                    return false;
+                }
+            }
             break;
         case Ydb::Table::TableIndex::TypeCase::kGlobalAsyncIndex:
             buildInfo.BuildKind = TIndexBuildInfo::EBuildKind::BuildSecondaryIndex;
@@ -490,9 +508,6 @@ private:
 
             if (buildInfo.IsRebuild) {
                 // For rebuild: start from existing index settings, then merge user overrides
-                const auto& indexPath = TPath::Resolve(settings.source_path(), Self).Child(index.name());
-                Y_ENSURE(indexPath.IsResolved());
-                auto existingIndex = Self->Indexes.at(indexPath.Base()->PathId);
                 if (existingIndex->Type != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
                         && existingIndex->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
                     explain = "REBUILD INDEX is only supported for vector indexes";
@@ -648,8 +663,6 @@ private:
             // Index columns and data columns are inherited independently: providing one must
             // not silently drop the other (e.g. specifying index_columns without data_columns
             // must preserve the existing data columns).
-            const auto& indexPath = TPath::Resolve(settings.source_path(), Self).Child(index.name());
-            auto existingIndex = Self->Indexes.at(indexPath.Base()->PathId);
             if (index.index_columns().empty()) {
                 buildInfo.IndexColumns.assign(existingIndex->IndexKeys.begin(), existingIndex->IndexKeys.end());
             }

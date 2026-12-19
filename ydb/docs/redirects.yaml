@@ -529,6 +529,8 @@ common:
     to: /devops/backup-and-recovery/index.md
 
 ru:
+  - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
+    to: /concepts/streaming-query/streaming-query
   - from: /postgresql/index.md
     to: /postgresql/intro.md
   - from: /db/terraform.md
@@ -569,6 +571,8 @@ ru:
     to: /integrations/sql-translation/sql-dialect-converter.md
 
 en:
+  - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
+    to: /concepts/streaming-query/streaming-query
   - from: /reference/ydb-sdk/recipes/debug-jaeger.md
     to: /recipes/ydb-sdk/debug-jaeger.md
   - from: /reference/ydb-sdk/recipes/debug-logs.md

@@ -4,7 +4,6 @@
 
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
-#include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
@@ -125,37 +124,18 @@ class TJsonSerializer: public TBaseSerializer {
 
 protected:
     struct TRawJsonNodes {
-        struct TJsonCell {
-            TCell Source;
-            const TString* SharedText = nullptr;
-
-            void Write(NJson::TJsonWriter& writer) const {
-                if (SharedText) {
-                    writer.UnsafeWrite(*SharedText);
-                } else {
-                    NFormats::TJsonNumberTokens::WriteDocument(writer, Source.AsBuf());
-                }
+        void Add(const TCell& cell, const NJson::TJsonValue& node) {
+            auto [it, inserted] = TextBySource.try_emplace(cell.AsBuf());
+            if (inserted) {
+                auto text = NFormats::CompactRawJsonString(cell.AsBuf());
+                Y_ENSURE(text, "Invalid Json column in change record");
+                it->second = std::move(*text);
             }
-        };
-
-        void Add(ui32 tag, const TCell& cell, NJson::TJsonValue& node) {
-            auto& current = ByNode[&node];
-            current.Source = cell;
-            auto& previous = ByColumn[tag];
-            if (previous && previous->Source.AsBuf() == cell.AsBuf()) {
-                if (!previous->SharedText) {
-                    node = NFormats::CompactJsonPreservingNumbers(cell.AsBuf());
-                    previous->SharedText = &node.GetString();
-                }
-                current.SharedText = previous->SharedText;
-            }
-            previous = &current;
+            TextByNode[&node] = &it->second;
         }
 
-        // The record owns non-inline cell bytes. Map nodes stay in place until
-        // the record is written, including the node owning a shared compact string.
-        THashMap<const NJson::TJsonValue*, TJsonCell> ByNode;
-        THashMap<ui32, TJsonCell*> ByColumn;
+        THashMap<TString, TString> TextBySource;
+        THashMap<const NJson::TJsonValue*, const TString*> TextByNode;
     };
 
     static NJson::TJsonValue StringToJson(TStringBuf in) {
@@ -322,7 +302,7 @@ protected:
 
             const auto& column = it->second;
             if (rawJson && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
-                rawJson->Add(tag, cell, value[column.Name]);
+                rawJson->Add(cell, value[column.Name]);
                 continue;
             }
 
@@ -353,8 +333,8 @@ protected:
     }
 
     static void WriteJson(NJson::TJsonWriter& writer, const NJson::TJsonValue& value, const TRawJsonNodes& rawJson) {
-        if (const auto* cell = rawJson.ByNode.FindPtr(&value)) {
-            cell->Write(writer);
+        if (const auto* text = rawJson.TextByNode.FindPtr(&value)) {
+            writer.UnsafeWrite(**text);
         } else if (value.IsMap()) {
             writer.OpenMap();
             for (const auto& [key, item] : value.GetMap()) {

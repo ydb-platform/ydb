@@ -282,7 +282,10 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         body.MutableKey()->AddTags(1);
         body.MutableKey()->SetData(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
         body.MutableUpsert();
-        const TString large = R"({ "n": 0, "n": 1.00000000000000025 })";
+        const TString large = R"({
+            "n": 0,
+            "n": 1.00000000000000025
+        })";
         const auto image = [&](auto* image, TStringBuf small, bool reverse) {
             const TCell largeCell(large.data(), large.size());
             const TCell smallCell(small.data(), small.size());
@@ -301,11 +304,12 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         NKikimrPQClient::TDataChunk chunk;
         UNIT_ASSERT(chunk.ParseFromString(command.GetData()));
         const TStringBuf data = chunk.GetData();
+        UNIT_ASSERT(!data.Contains('\n'));
         const size_t before = data.find(Debezium ? R"("before":{)" : R"("oldImage":{)");
         const size_t after = data.find(Debezium ? R"("after":{)" : R"("newImage":{)");
         UNIT_ASSERT(before != TStringBuf::npos && after != TStringBuf::npos);
         const auto check = [](TStringBuf image, TStringBuf small) {
-            UNIT_ASSERT_STRING_CONTAINS(image, R"("large":{"n":1.00000000000000025})");
+            UNIT_ASSERT_STRING_CONTAINS(image, R"("large":{"n":0,"n":1.00000000000000025})");
             const auto offset = image.find(small);
             UNIT_ASSERT(offset != TStringBuf::npos);
             const auto delimiter = image.at(offset + small.size());
@@ -593,7 +597,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
-    Y_UNIT_TEST(DataChangeJsonNumberTokens) {
+    Y_UNIT_TEST(DataChangeJsonValues) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint64);
         schema->ValueColumns["value"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
@@ -620,7 +624,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 const auto& cell = values.GetCells()[i];
                 switch (updates.GetTags(i)) {
                 case 2:
-                    UNIT_ASSERT_VALUES_EQUAL(cell.AsBuf(), R"({"x":[-0,1.00000000000000025,1e+002,"1e+002"]})");
+                    UNIT_ASSERT_VALUES_EQUAL(cell.AsBuf(), R"({ "x": 0, "x": [ -0, 1.00000000000000025, 1e+002, "1e+002" ] })");
                     break;
                 case 3:
                     UNIT_ASSERT_VALUES_EQUAL(cell.AsValue<ui64>(), Max<ui64>());
@@ -633,6 +637,37 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(JsonValueBoundaries) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint64);
+        schema->ValueColumns["value"] = {2, NScheme::TTypeInfo(NScheme::NTypeIds::Json)};
+
+        for (const TStringBuf json : {R"("a\"b\n\u0041")", "true", "null", R"([{},null,{"indexes":{"a":1,"a":2}}])"}) {
+            auto record = TChangeRecordBuilder()
+                .WithSchema(schema)
+                .WithBody(TStringBuilder() << R"({"key":[1],"update":{"value" )" << ":\n\t" << json << " \r\n}}")
+                .Build();
+            TString error;
+            UNIT_ASSERT_C(record->IsValidJson(error), error);
+            TMemoryPool pool(256);
+            NKikimrTxDataShard::TEvApplyReplicationChanges::TChange change;
+            record->Serialize(change, pool);
+            const TSerializedCellVec values(change.GetUpsert().GetData());
+            UNIT_ASSERT_VALUES_EQUAL(values.GetCells().size(), 1);
+            const auto& cell = values.GetCells()[0];
+            if (json == "null") {
+                UNIT_ASSERT(cell.IsNull());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(cell.AsBuf(), json);
+            }
+        }
+
+        auto invalid = TChangeRecordBuilder().WithSchema(schema)
+            .WithBody(R"({"key":[1],"update":{"value":[1,]}})").Build();
+        TString error;
+        UNIT_ASSERT(!invalid->IsValidJson(error));
     }
 
     Y_UNIT_TEST(DataChangeIntegerTypes) {

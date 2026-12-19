@@ -1486,7 +1486,9 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
                 for (const TStringBuf table : {"Reference", "Building"}) {
                     if (operation == EDmlOperation::Insert) {
                         // Duplicate INSERT fails. Deleting first exercises a new row incarnation.
-                        execute(MakeDmlQuery(operation, table, keys.Existing, phase, payload), false);
+                        const auto duplicate = execute(MakeDmlQuery(operation, table, keys.Existing, phase, payload), false);
+                        UNIT_ASSERT_VALUES_EQUAL_C(duplicate.GetStatus(), EStatus::PRECONDITION_FAILED,
+                            duplicate.GetIssues().ToString());
                         execute(MakeDmlQuery(EDmlOperation::DeleteWhere, table, keys.Existing, phase, payload));
                     }
                     execute(MakeDmlQuery(operation, table, keys.All, phase, payload));
@@ -1504,12 +1506,15 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
         scans.Stop();
     }
 
-    const auto checkBatch = [&](const auto& record, const auto& original, int batch) {
+    const auto checkBatch = [&](const auto& record, int batch) {
         UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), rowsPerScanBatch);
         UNIT_ASSERT_VALUES_EQUAL(ReadInt32Key(record.GetRows(0).GetKeyColumns()), batch * BatchKeyStride + 1);
         UNIT_ASSERT_VALUES_EQUAL(ReadInt32Key(record.GetRows(record.RowsSize() - 1).GetKeyColumns()), batch * BatchKeyStride + RowsPerBatch);
         UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetBuildIndexId(), buildId);
         UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetColumnId(), buildColumnId);
+    };
+    const auto checkRetry = [&](const auto& record, const auto& original, int batch) {
+        checkBatch(record, batch);
         UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().SerializeAsString(), original.GetRowScheme().SerializeAsString());
         if (failure != EGeneratedBuildFailure::RestartScan) {
             for (size_t row = 0; row < record.RowsSize(); ++row) {
@@ -1579,7 +1584,6 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
         }, TDuration::Seconds(30));
     };
 
-    ui32 forcedRetries = 0;
     for (int batch = 0; batch < ScanBatches; ++batch) {
         runtime.WaitFor("next backfill batch", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
         const auto original = uploads.front()->Get()->Record;
@@ -1588,7 +1592,7 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
             UNIT_ASSERT(buildColumnId);
         }
 
-        checkBatch(original, original, batch);
+        checkBatch(original, batch);
         if (failure == EGeneratedBuildFailure::RestartScan) {
             restartScan(batch);
             // Inspect attempted values to catch resumes that use an old read version.
@@ -1599,7 +1603,7 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
             const auto expected = execute(referenceQuery).GetResultSet(0);
             for (const auto& upload : uploads) {
                 const auto& record = upload->Get()->Record;
-                checkBatch(record, original, batch);
+                checkRetry(record, original, batch);
                 CheckUploadValues(record, expected);
             }
         } else if (failure != EGeneratedBuildFailure::None) {
@@ -1608,11 +1612,8 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
         }
 
         writePhase(batch);
-        if (failure != EGeneratedBuildFailure::None) {
-            ++forcedRetries;
-        }
         for (const auto& upload : uploads) {
-            checkBatch(upload->Get()->Record, original, batch);
+            checkRetry(upload->Get()->Record, original, batch);
         }
         // Let this batch retry if DML passed its uploader deadline.
         allowedBatch = batch;
@@ -1620,7 +1621,6 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
         runtime.WaitFor("committed backfill batch", [&] { return acknowledgedKeys.size() == size_t(batch + 1); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(acknowledgedKeys.back(), batch * BatchKeyStride + RowsPerBatch);
     }
-    UNIT_ASSERT_VALUES_EQUAL(forcedRetries, failure == EGeneratedBuildFailure::None ? 0u : ui32(ScanBatches));
     if (failure == EGeneratedBuildFailure::RejectUpload || failure == EGeneratedBuildFailure::LoseUploadAck) {
         UNIT_ASSERT_VALUES_EQUAL(failedUploads, ui32(ScanBatches));
     }
@@ -2472,6 +2472,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         }) {
             fixture.Rejects(std::string("ALTER TABLE TestTable ") + changes + ";", "cannot be combined");
         }
+        fixture.Rejects("ALTER TABLE TestTable ADD COLUMN g Int32 GENERATED ALWAYS AS (g + 1) STORED;", "can not reference itself");
         fixture.Rejects("ALTER TABLE TestTable ADD COLUMN g Int32 GENERATED ALWAYS AS (missing + 1) STORED;", "unknown column");
         fixture.Exec("ALTER TABLE TestTable ADD COLUMN g Int32 GENERATED ALWAYS AS (a + 1) STORED;");
         fixture.Rejects("ALTER TABLE TestTable ADD COLUMN h Int32 GENERATED ALWAYS AS (g + 1) STORED;", "references another generated column");
@@ -2672,6 +2673,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             );
         )", "STORED generated column 'g' cannot depend on Serial column 'd'");
 
+        fixture.Rejects("ALTER TABLE TestTable ADD COLUMN s Int32 NOT NULL GENERATED ALWAYS AS(d * 10) STORED;",
+            "STORED generated column 's' cannot depend on Serial column 'd'");
         fixture.Exec("UPSERT INTO TestTable (k) VALUES (1);");
         fixture.Check("SELECT d, g FROM TestTable;", "[[1;10]]");
     }

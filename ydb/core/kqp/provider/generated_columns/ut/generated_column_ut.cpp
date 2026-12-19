@@ -1,6 +1,7 @@
 #include <ydb/core/kqp/provider/generated_columns/column_expression_impl.h>
 #include <ydb/core/kqp/provider/generated_columns/default_column.h>
 #include <ydb/core/kqp/provider/generated_columns/generated_column.h>
+#include <ydb/core/kqp/provider/generated_columns/generated_column_constraint.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/builder.h>
@@ -27,6 +28,56 @@ struct TFixture : NUnitTest::TBaseFixture {
 };
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(GeneratedColumnConstraint) {
+    Y_UNIT_TEST(AnnotatedConstraintsKeepOrderedAndEmptyDependencies) {
+        TExprContext ctx;
+        const TPositionHandle pos;
+        const auto parsed = ctx.NewList(pos, {ctx.NewAtom(pos, ""), ctx.NewAtom(pos, "a + b"), ctx.NewAtom(pos, "stored")});
+        const TGeneratedColumnConstraint generated(*parsed);
+        UNIT_ASSERT(generated.HasParsedExpression());
+        UNIT_ASSERT(!generated.HasDependencies());
+        UNIT_ASSERT(!generated.HasProgram());
+        for (const auto& names : {TVector<TString>{}, TVector<TString>{"b", "a"}}) {
+            const auto annotated = generated.WithDependenciesAndProgram(pos, names, "compiled program", ctx);
+            const TGeneratedColumnConstraint stored(*annotated);
+            UNIT_ASSERT(stored.HasDependencies());
+            UNIT_ASSERT(stored.HasProgram());
+            UNIT_ASSERT_VALUES_EQUAL(stored.Program(), "compiled program");
+            UNIT_ASSERT_VALUES_EQUAL(stored.Expression(), "a + b");
+            TVector<TString> actual;
+            for (const auto& dependency : stored.Dependencies()) {
+                actual.emplace_back(dependency->Content());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(actual, names);
+            const auto repeated = stored.WithDependenciesAndProgram(pos, names, stored.Program(), ctx);
+            const TExprNode* firstTree = annotated.Get();
+            const TExprNode* repeatedTree = repeated.Get();
+            UNIT_ASSERT(CompareExprTrees(firstTree, repeatedTree));
+            const auto virtualValue = generated.WithDependencies(pos, names, ctx);
+            UNIT_ASSERT(TGeneratedColumnConstraint(*virtualValue).HasDependencies());
+            UNIT_ASSERT(!TGeneratedColumnConstraint(*virtualValue).HasProgram());
+        }
+    }
+
+    Y_UNIT_TEST(MalformedDependenciesAndProgramsAreRejected) {
+        TExprContext ctx;
+        const TPositionHandle pos;
+        const auto parsed = ctx.NewList(pos, {ctx.NewAtom(pos, ""), ctx.NewAtom(pos, "1"), ctx.NewAtom(pos, "stored")});
+        auto children = parsed->ChildrenList();
+        children.push_back(ctx.NewAtom(pos, "not a dependency list"));
+        const auto malformedDependencies = ctx.NewList(pos, TExprNode::TListType(children));
+        UNIT_ASSERT(!TGeneratedColumnConstraint(*malformedDependencies).HasDependencies());
+        children.back() = ctx.NewList(pos, {});
+        children.push_back(ctx.NewList(pos, {}));
+        const auto malformedProgram = ctx.NewList(pos, TExprNode::TListType(children));
+        UNIT_ASSERT(TGeneratedColumnConstraint(*malformedProgram).HasDependencies());
+        UNIT_ASSERT(!TGeneratedColumnConstraint(*malformedProgram).HasProgram());
+        children.back() = ctx.NewAtom(pos, "");
+        const auto missingProgram = ctx.NewList(pos, TExprNode::TListType(children));
+        UNIT_ASSERT(!TGeneratedColumnConstraint(*missingProgram).HasProgram());
+    }
+}
 
 Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
     Y_UNIT_TEST_F(ValidatesDefinitionsIndependentlyAndReturnsDependenciesInColumnOrder, TFixture) {

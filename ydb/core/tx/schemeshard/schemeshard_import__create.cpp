@@ -2123,7 +2123,8 @@ private:
             for (const auto& index : item.MaterializedIndexes) {
                 if (index.ChecksumIssue) {
                     return CancelAndPersist(
-                        db, importInfo, msg.ItemIdx, index.ChecksumIssue, "invalid index backup");
+                        db, importInfo, msg.ItemIdx, index.ChecksumIssue,
+                        "cannot read index backup");
                 }
             }
 >>>>>>> d750b478b86 (KIKIMR-27634 Address materialized index checksum review)

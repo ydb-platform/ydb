@@ -1328,6 +1328,7 @@ struct Schema : NIceDb::Schema {
         struct IncludeIndexData : Column<21, NScheme::NTypeIds::Bool> {};
         struct CancelRequestedBy : Column<22, NScheme::NTypeIds::Utf8> {};
         struct EnableTableChecksum : Column<23, NScheme::NTypeIds::Bool> {};
+        struct CopyTxId : Column<24, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
 
         struct ExportMetadata : Column<19, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TExportMetadata; };
 
@@ -1355,7 +1356,8 @@ struct Schema : NIceDb::Schema {
             SanitizedToken,
             IncludeIndexData,
             CancelRequestedBy,
-            EnableTableChecksum
+            EnableTableChecksum,
+            CopyTxId
         >;
     };
 
@@ -2804,6 +2806,21 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
     };
 
+    struct TableSchemeSnapshots : Table<143> {
+        struct OwnerPathId : Column<1, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
+        struct LocalPathId : Column<2, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
+        struct TableDescription : Column<3, NScheme::NTypeIds::String> {};
+        struct ChangefeedUnderlyingTopics : Column<4, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<OwnerPathId, LocalPathId>;
+        using TColumns = TableColumns<
+            OwnerPathId,
+            LocalPathId,
+            TableDescription,
+            ChangefeedUnderlyingTopics
+        >;
+    };
+
     using TTables = SchemaTables<
         DatabaseFreezes,
         Paths,
@@ -2944,7 +2961,8 @@ struct Schema : NIceDb::Schema {
         FullBackupItems,
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
-        TestShardSet
+        TestShardSet,
+        TableSchemeSnapshots
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

@@ -5,6 +5,22 @@
 namespace NKikimr::NDataShard {
 
 Y_UNIT_TEST_SUITE(ExportCommonTest) {
+    Y_UNIT_TEST(RejectsMissingSequenceDescription) {
+        NKikimrSchemeOp::TPathDescription path;
+        auto* table = path.MutableTable();
+        auto* column = table->AddColumns();
+        column->SetId(1);
+        column->SetName("key");
+        column->SetType("Uint64");
+        column->SetDefaultFromSequence("missing");
+        table->AddKeyColumnIds(1);
+        table->AddKeyColumnNames("key");
+        const TMap<ui32, TUserTable::TUserColumn> columns{{1,
+            TUserTable::TUserColumn(NScheme::TTypeInfo(NScheme::NTypeIds::Uint64), {}, "key", true)}};
+
+        UNIT_ASSERT(!GenYdbScheme(columns, path));
+    }
+
     Y_UNIT_TEST(RejectsUnrepresentableTieringSettings) {
         NKikimrSchemeOp::TPathDescription path;
         auto* table = path.MutableTable();

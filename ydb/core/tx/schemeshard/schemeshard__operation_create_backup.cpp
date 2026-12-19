@@ -1,6 +1,7 @@
 #include "schemeshard__operation_backup_restore_common.h"
 #include "schemeshard_billing_helpers.h"
 #include "schemeshard_export_flow_proposals.h"
+#include "schemeshard_table_scheme_snapshot.h"
 
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/library/table_digest/aggregate.h>
@@ -120,10 +121,7 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
     }
     const auto [exportId, itemIdx] = route->second;
     auto info = ss->Exports.Value(exportId, nullptr);
-    if (!info
-        || (info->Kind != TExportInfo::EKind::S3 && info->Kind != TExportInfo::EKind::FS)
-        || itemIdx >= info->Items.size())
-    {
+    if (!info || itemIdx >= info->Items.size()) {
         return Nothing();
     }
     return std::pair(std::move(info), itemIdx);
@@ -131,7 +129,8 @@ TMaybe<std::pair<TExportInfo::TPtr, ui32>> FindExportBackupItem(
 
 bool MatchesExportBackupKind(const TExportInfo& info, const NKikimrSchemeOp::TBackupTask& backup) {
     return (info.Kind == TExportInfo::EKind::S3 && backup.HasS3Settings())
-        || (info.Kind == TExportInfo::EKind::FS && backup.HasFSSettings());
+        || (info.Kind == TExportInfo::EKind::FS && backup.HasFSSettings())
+        || (info.Kind == TExportInfo::EKind::YT && backup.HasYTSettings());
 }
 
 bool PrepareExportBackup(
@@ -139,6 +138,10 @@ bool PrepareExportBackup(
     NKikimrSchemeOp::TBackupTask& backup,
     TOperationContext& context)
 {
+    if (backup.HasYTSettings()) {
+        return true;
+    }
+
     const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
     if (!exportItem) {
         return true;
@@ -386,66 +389,36 @@ struct TBackup {
         context.SS->PersistCompletedBackup(db, opId.GetTxId(), txState, backupInfo);
     }
 
-    static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        const TPath path = TPath::Init(pathId, context.SS);
-        if (path->IsColumnTable()) {
-            return PersistColumnTableTask(pathId, tx, context);
-        } else {
-            return PersistTableTask(pathId, tx, context);
-        }
+    static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TProposeContext& context) {
+        auto& settings = GetTableBackupSettings(context.SS, pathId);
+        context.MemChanges.GrabBackupSettings(pathId, settings);
+        settings = tx.GetBackup();
+        context.DbChanges.PersistBackupSettings(pathId);
+
+        PersistExportBackupTxId(pathId, tx, context);
     }
 
-    static void PersistColumnTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
-        auto table = context.SS->ColumnTables.at(pathId);
-
-        table.GetPtr()->BackupSettings = tx.GetBackup();
-
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistBackupSettings(db, pathId, tx.GetBackup());
-        if (tx.GetBackup().HasS3Settings()) {
-            PersistExportBackupTxId(pathId, tx, context, db);
-        }
-    }
-
-    static void PersistTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        Y_ABORT_UNLESS(context.SS->Tables.contains(pathId));
-        TTableInfo::TPtr table = context.SS->Tables.at(pathId);
-
-        table->BackupSettings = tx.GetBackup();
-
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistBackupSettings(db, pathId, table->BackupSettings);
-        PersistExportBackupTxId(pathId, tx, context, db);
-    }
-
-    static void PersistExportBackupTxId(
-        const TPathId& pathId,
-        const TTxTransaction& tx,
-        TOperationContext& context,
-        NIceDb::TNiceDb& db)
-    {
-        const auto& backup = tx.GetBackup();
-        if (!tx.GetInternal()
-            || (!backup.GetComputeTableChecksum()
-                && !backup.HasCompression()
-                && !backup.HasEncryptionSettings()))
-        {
+    static void PersistExportBackupTxId(const TPathId& pathId, const TTxTransaction& tx, TProposeContext& context) {
+        if (!tx.GetInternal()) {
             return;
         }
-        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
+
         const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
         const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
-        if (!exportItem || !MatchesExportBackupKind(*exportItem->first, backup)) {
+        if (!exportItem || !MatchesExportBackupKind(*exportItem->first, tx.GetBackup())) {
             return;
         }
+
         const auto& [info, itemIdx] = *exportItem;
         auto& item = info->Items.at(itemIdx);
-        if (item.WaitTxId != InvalidTxId) {
+        if (item.ProposedBackupTxId != backupTxId || item.WaitTxId != InvalidTxId) {
             return;
         }
+
+        // Save ownership with the backup task so recovery does not have to infer it from the table's active transaction.
+        context.MemChanges.GrabExportItemWaitTxId(info->Id, itemIdx, item.WaitTxId);
         item.WaitTxId = backupTxId;
-        context.SS->PersistExportItemState(db, *info, itemIdx);
+        context.DbChanges.PersistExportItemState(info->Id, itemIdx);
     }
 
     static void PersistDone(const TPathId& pathId, TOperationContext& context) {

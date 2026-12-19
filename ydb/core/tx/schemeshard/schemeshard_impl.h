@@ -848,10 +848,10 @@ public:
     void DoShardsDeletion(const THashSet<TShardIdx>& shardIdx, const TActorContext& ctx);
     void DoDeleteSystemShards(const THashSet<TShardIdx>& shards, const TActorContext& ctx);
 
-    void SetPartitioning(TPathId pathId, const std::vector<TShardIdx>& partitioning);
-    void SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo);
-    void SetPartitioning(TPathId pathId, TColumnTableInfo::TPtr tableInfo);
-    void SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning);
+    void SetPartitioning(TPathId pathId, const std::vector<TShardIdx>& partitioning, TSideEffects& onComplete);
+    void SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo, TSideEffects& onComplete);
+    void SetPartitioning(TPathId pathId, TColumnTableInfo::TPtr tableInfo, TSideEffects& onComplete);
+    void SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning, TSideEffects& onComplete);
     // MoveTable: same physical shards, new path — preserves Stats, enqueues compaction.
     void MovePartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning);
     // CopyTable: all-new shard IDs — calls OnShardRemoved for old shards, rebuilds Stats.
@@ -986,6 +986,8 @@ public:
     void PersistShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx, const TChannelsBindings& bindedChannels);
     void PersistUnknownShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx);
     void PersistTxShardStatus(NIceDb::TNiceDb& db, TOperationId opId, TShardIdx shardIdx, const TTxState::TShardStatus& status);
+    void PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings);
+    void RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId);
     void PersistBackupSettings(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings);
     void PersistBackupDone(NIceDb::TNiceDb& db, TPathId pathId);
     void PersistCompletedBackupRestore(NIceDb::TNiceDb& db, TTxId txId, const TTxState& txState, const TTableInfo::TBackupRestoreResult& info, TTableInfo::TBackupRestoreResult::EKind kind);

@@ -1,6 +1,9 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_info_types.h"
+#include "schemeshard_table_scheme_snapshot.h"
+
+#include <ydb/core/base/table_index.h>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -27,6 +30,7 @@ static NKikimrSchemeOp::TModifyScheme CopyAnyTableTask(NKikimr::NSchemeShard::TP
 
     auto scheme = TransactionTemplate(dst.Parent().PathString(), src->IsTable() ? NKikimrSchemeOp::EOperationType::ESchemeOpCreateTable : NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
     scheme.SetFailOnExist(true);
+    scheme.SetCaptureTableSchemeSnapshot(descr.GetCaptureTableSchemeSnapshot());
 
     if (src->IsTable()) {
         auto operation = scheme.MutableCreateTable();
@@ -198,6 +202,15 @@ bool CreateConsistentCopyTables(
         const auto& dstStr = descr.GetDstPath();
 
         TPath srcPath = TPath::Resolve(srcStr, context.SS);
+        if (descr.HasExpectedSourcePathId() && srcPath.IsResolved()) {
+            const auto expectedPathId = TPathId::FromProto(descr.GetExpectedSourcePathId());
+            if (srcPath.Base()->PathId != expectedPathId) {
+                const TString error = TStringBuilder() << "Cannot copy " << srcStr << ": source table path changed from "
+                    << expectedPathId << " to " << srcPath.Base()->PathId;
+                result = {CreateReject(nextId, NKikimrScheme::EStatus::StatusPreconditionFailed, error)};
+                return false;
+            }
+        }
 
         {
             TPath::TChecker checks = srcPath.Check();
@@ -337,7 +350,10 @@ bool CreateConsistentCopyTables(
 
             Y_ABORT_UNLESS(srcIndexPath.Base()->PathId == pathId);
             TTableIndexInfo::TPtr indexInfo = context.SS->Indexes.at(pathId);
-            if (indexInfo->State != NKikimrSchemeOp::EIndexState::EIndexStateReady) {
+            const bool indexReady = descr.GetCaptureTableSchemeSnapshot()
+                ? IsIndexReadyForExport(context.SS, srcPath.Base()->PathId, pathId, name)
+                : indexInfo->State == NKikimrSchemeOp::EIndexState::EIndexStateReady;
+            if (!indexReady) {
                 YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping a non-ready index",
                     {"name", name},
                     {"state", indexInfo->State},
@@ -370,7 +386,7 @@ bool CreateConsistentCopyTables(
 
             for (const auto& [srcImplTableName, srcImplTablePathId] : srcIndexPath.Base()->GetChildren()) {
                 TPath srcImplTable = srcIndexPath.Child(srcImplTableName);
-                if (srcImplTable.IsDeleted()) {
+                if (srcImplTable.IsDeleted() || (descr.GetCaptureTableSchemeSnapshot() && NTableIndex::IsBuildImplTable(srcImplTableName))) {
                     YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Skipping deleted index impl child",
                         {"name", srcImplTableName},
                     );
@@ -388,6 +404,7 @@ bool CreateConsistentCopyTables(
 
                 indexDescr.SetOmitFollowers(descr.GetOmitFollowers());
                 indexDescr.SetIsBackup(descr.GetIsBackup());
+                indexDescr.SetCaptureTableSchemeSnapshot(descr.GetCaptureTableSchemeSnapshot());
                 indexDescr.SetAllowUnderSameOperation(descr.GetAllowUnderSameOperation());
 
                 if (descr.HasTargetPathTargetState()) {

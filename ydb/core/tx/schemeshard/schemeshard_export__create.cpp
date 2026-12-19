@@ -1,6 +1,7 @@
 #include "schemeshard_audit_log.h"
 #include "schemeshard_export.h"
 #include "schemeshard_export_flow_proposals.h"
+#include "schemeshard_table_scheme_snapshot.h"
 #include "schemeshard_export_helpers.h"
 #include "schemeshard_export_uploaders.h"
 #include "schemeshard_impl.h"
@@ -41,12 +42,6 @@ ui32 PopFront(TDeque<ui32>& pendingItems) {
     const ui32 itemIdx = pendingItems.front();
     pendingItems.pop_front();
     return itemIdx;
-}
-
-bool IsPathTypeTransferrable(const NKikimr::NSchemeShard::TExportInfo::TItem& item) {
-    return item.SourcePathType == NKikimrSchemeOp::EPathTypeTable
-        || item.SourcePathType == NKikimrSchemeOp::EPathTypeTableIndex
-        || item.SourcePathType == NKikimrSchemeOp::EPathTypeColumnTable;
 }
 
 bool IsPathTypeSchemeObject(const NKikimr::NSchemeShard::TExportInfo::TItem& item) {
@@ -488,7 +483,9 @@ private:
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
                         continue;
                     }
-                    if (NBackup::RequiresIndexRebuild(Self->Indexes.at(childPathId)->Type)) {
+
+                    const auto indexType = Self->Indexes.at(childPathId)->Type;
+                    if (!IsIndexReadyForExport(Self, path.Base()->PathId, childPathId, childName) || NBackup::RequiresIndexRebuild(indexType)) {
                         continue;
                     }
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
@@ -594,7 +591,8 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
         } else if (CompletedTxId) {
             OnNotifyResult(txc, ctx);
         } else {
-            Resume(txc, ctx);
+            Y_ABORT_UNLESS(Self->Exports.contains(Id));
+            Resume(Self->Exports.at(Id), txc, ctx);
         }
 
         return true;
@@ -635,6 +633,7 @@ private:
         }
 
         item.SubState = ESubState::Proposed;
+        item.ProposedBackupTxId = txId;
 
         YDB_LOG_INFO("TExport::TTxProgress: Backup propose",
             {"info", exportInfo.ToString()},
@@ -659,21 +658,6 @@ private:
         default:
             Y_ABORT("Unknown export kind");
         }
-    }
-
-    bool RequiresSavedBackupTxId(TExportInfo& exportInfo, ui32 itemIdx) {
-        if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
-            return true;
-        }
-        return DispatchByExportKind([&]<typename TSettings>() {
-            if constexpr (requires(const TSettings& settings) { settings.has_encryption_settings(); }) {
-                TSettings settings;
-                return !settings.ParseFromString(exportInfo.Settings)
-                    || !settings.compression().empty()
-                    || settings.has_encryption_settings();
-            }
-            return false;
-        }, exportInfo);
     }
 
     bool FillExportMetadata(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
@@ -882,29 +866,6 @@ private:
         Y_UNUSED(exportInfo);
         Y_UNUSED(ctx);
         return false;
-    }
-
-    bool CancelTransferring(TExportInfo& exportInfo, ui32 itemIdx) {
-        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
-        const auto& item = exportInfo.Items.at(itemIdx);
-
-        if (item.WaitTxId == InvalidTxId) {
-            if (item.SubState == ESubState::Proposed) {
-                exportInfo.State = EState::Cancellation;
-            }
-
-            return false;
-        }
-
-        exportInfo.State = EState::Cancellation;
-
-        YDB_LOG_INFO("TExport::TTxProgress: cancel backup's tx",
-            {"info", exportInfo.ToString()},
-            {"item", item.ToString(itemIdx)},
-        );
-
-        Send(Self->SelfId(), CancelPropose(exportInfo, item.WaitTxId), 0, exportInfo.Id);
-        return true;
     }
 
     void DropTable(const TExportInfo& exportInfo, ui32 itemIdx, TTxId txId) {
@@ -1195,27 +1156,14 @@ private:
         return InvalidTxId;
     }
 
-    TTxId GetActiveBackupTxId(const TExportInfo& exportInfo, ui32 itemIdx) {
-        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
-        const auto& item = exportInfo.Items.at(itemIdx);
-
-        Y_ABORT_UNLESS(item.State == EState::Transferring);
-
-        const auto itemPathId = ItemPathId(Self, exportInfo, itemIdx);
-        if (!itemPathId) {
-            return InvalidTxId;
+    void RecordTransferFailure(TExportInfo& exportInfo, ui32 itemIdx, TString error, NIceDb::TNiceDb& db) {
+        auto& item = exportInfo.Items.at(itemIdx);
+        // A backup may have been accepted even though its acceptance reply was lost.
+        if (item.WaitTxId == InvalidTxId) {
+            item.State = EState::Cancelled;
         }
-
-        if (!Self->PathsById.contains(itemPathId)) {
-            return InvalidTxId;
-        }
-
-        auto path = Self->PathsById.at(itemPathId);
-        if (path->PathState != NKikimrSchemeOp::EPathStateBackup) {
-            return InvalidTxId;
-        }
-
-        return path->LastTxId;
+        item.Issue = std::move(error);
+        Self->PersistExportItemState(db, exportInfo, itemIdx);
     }
 
     void Cancel(TExportInfo& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
@@ -1231,25 +1179,7 @@ private:
             {"item", item.ToString(itemIdx)},
         );
 
-        exportInfo.State = EState::Cancelled;
-
-        if (auto metadataUploader = std::exchange(exportInfo.ExportMetadataUploader, {})) {
-            Send(metadataUploader, new TEvents::TEvPoisonPill());
-            Self->RunningExportSchemeUploaders.erase(metadataUploader);
-        }
-
-        for (ui32 i : xrange(exportInfo.Items.size())) {
-            CancelExportItemPublication(db, exportInfo, i);
-            if (i == itemIdx) {
-                continue;
-            }
-
-            if (exportInfo.Items.at(i).State != EState::Transferring) {
-                continue;
-            }
-
-            CancelTransferring(exportInfo, i);
-        }
+        CancelExportItems(db, exportInfo);
 
         if (exportInfo.State == EState::Cancelled) {
             exportInfo.EndTime = TAppData::TimeProvider->Now();
@@ -1263,9 +1193,10 @@ private:
     }
 
     void CancelAndPersistExport(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
+        const bool auditEnd = !exportInfo->IsDropping(); // Explicit Forget follows an already finished export.
         Cancel(*exportInfo, itemIdx, marker, db);
         PersistExportStateAndNotify(exportInfo, db);
-        if (exportInfo->IsFinished()) {
+        if (auditEnd && exportInfo->IsFinished()) {
             AuditLogExportEnd(*exportInfo, Self);
         }
     }
@@ -1340,15 +1271,80 @@ private:
         return output;
     }
 
-    void Resume(TTransactionContext& txc, const TActorContext& ctx) {
-        Y_ABORT_UNLESS(Self->Exports.contains(Id));
-        TExportInfo::TPtr exportInfo = Self->Exports.at(Id);
+    void ResumeTransferring(TExportInfo& exportInfo, NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        const bool allItemsDone = AllOf(exportInfo.Items, &TExportInfo::TItem::IsDone);
+        if (exportInfo.Kind == TExportInfo::EKind::S3 && allItemsDone) {
+            UploadCompletion(exportInfo, Max<ui32>(), db, ctx);
+            return;
+        }
 
-        YDB_LOG_DEBUG("TExport::TTxProgress: Resume",
-            {"id", Id},
-        );
+        TVector<ui32> schemeItems;
+        TDeque<ui32> pendingTables;
+        for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
+            const auto& item = exportInfo.Items.at(itemIdx);
+            if (item.State == EState::Done || item.State == EState::Cancelled) {
+                continue;
+            }
 
+            RecoverActiveBackup(Self, exportInfo, itemIdx, db);
+            if (item.WaitTxId != InvalidTxId) {
+                SubscribeTx(exportInfo, itemIdx);
+            } else if (IsPathTypeTransferrable(item) && item.State <= EState::Transferring) {
+                pendingTables.emplace_back(itemIdx);
+            } else {
+                schemeItems.push_back(itemIdx);
+            }
+        }
+
+        UploadSchemes(exportInfo, schemeItems, ctx);
+        exportInfo.PendingItems = std::move(pendingTables);
+        for (ui32 itemIdx : exportInfo.PendingItems) {
+            AllocateTxId(exportInfo, itemIdx);
+        }
+    }
+
+    void ResumeCancellation(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
+        CancelExportItems(db, *exportInfo);
+        if (exportInfo->State == EState::Cancelled) {
+            return EndExport(exportInfo, EState::Cancelled, db);
+        }
+
+        PersistExportStateAndNotify(exportInfo, db);
+    }
+
+    void ResumeDropping(TExportInfo& exportInfo) {
+        if (exportInfo.AllItemsAreDropped()) {
+            if (exportInfo.WaitTxId == InvalidTxId) {
+                AllocateTxId(exportInfo);
+            } else {
+                SubscribeTx(exportInfo);
+            }
+            return;
+        }
+
+        for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
+            const auto& item = exportInfo.Items.at(itemIdx);
+            if (!IsPathTypeTransferrable(item) || item.State != EState::Dropping) {
+                continue;
+            }
+
+            if (item.WaitTxId == InvalidTxId) {
+                exportInfo.PendingDropItems.push_back(itemIdx);
+                AllocateTxId(exportInfo, itemIdx);
+            } else {
+                SubscribeTx(exportInfo, itemIdx);
+            }
+        }
+    }
+
+    void Resume(TExportInfo::TPtr exportInfo, TTransactionContext& txc, const TActorContext& ctx) {
+        YDB_LOG_DEBUG("TExport::TTxProgress: Resume", {"id", exportInfo->Id});
         NIceDb::TNiceDb db(txc.DB);
+
+        if (exportInfo->RecoveryError && exportInfo->IsWorking()) {
+            exportInfo->Issue = exportInfo->RecoveryError;
+            exportInfo->State = EState::Cancellation;
+        }
 
         switch (exportInfo->State) {
         case EState::CreateExportDir:
@@ -1364,94 +1360,17 @@ private:
             Y_ABORT_UNLESS(UploadExportMetadata(*exportInfo, ctx));
             break;
 
-        case EState::Transferring: {
-            const bool allItemsDone = AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone);
-            if (exportInfo->Kind == TExportInfo::EKind::S3 && allItemsDone) {
-                UploadCompletion(*exportInfo, Max<ui32>(), db, ctx);
-                break;
-            }
-            TVector<ui32> schemeItems;
-            TDeque<ui32> pendingTables;
-            for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
-                const auto& item = exportInfo->Items.at(itemIdx);
-
-                if (item.State == EState::Done || item.State == EState::Cancelled) {
-                    continue;
-                }
-
-                if (item.WaitTxId == InvalidTxId) {
-                    if (IsPathTypeTransferrable(item) && item.State <= EState::Transferring) {
-                        pendingTables.emplace_back(itemIdx);
-                    } else {
-                        schemeItems.push_back(itemIdx);
-                    }
-                } else {
-                    SubscribeTx(*exportInfo, itemIdx);
-                }
-            }
-            UploadSchemes(*exportInfo, schemeItems, ctx);
-            exportInfo->PendingItems = std::move(pendingTables);
-            for (ui32 itemIdx : exportInfo->PendingItems) {
-                AllocateTxId(*exportInfo, itemIdx);
-            }
+        case EState::Transferring:
+            ResumeTransferring(*exportInfo, db, ctx);
             break;
-        }
 
         case EState::Cancellation:
-            exportInfo->State = EState::Cancelled;
-            // will be switched back to Cancellation if there is any active backup tx
-            for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
-                auto& item = exportInfo->Items.at(itemIdx);
-
-                if (item.State != EState::Transferring) {
-                    continue;
-                }
-
-                if (!CancelTransferring(*exportInfo, itemIdx)) {
-                    const TTxId txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-
-                    if (txId == InvalidTxId) {
-                        item.State = EState::Cancelled;
-                    } else {
-                        item.WaitTxId = txId;
-                        CancelTransferring(*exportInfo, itemIdx);
-                    }
-
-                    Self->PersistExportItemState(db, *exportInfo, itemIdx);
-                }
-            }
-
-            if (exportInfo->State == EState::Cancelled) {
-                exportInfo->EndTime = TAppData::TimeProvider->Now();
-            }
-
-            PersistExportStateAndNotify(exportInfo, db);
+            ResumeCancellation(exportInfo, db);
             break;
 
         case EState::AutoDropping:
         case EState::Dropping:
-            if (!exportInfo->AllItemsAreDropped()) {
-                for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
-                    const auto& item = exportInfo->Items.at(itemIdx);
-
-                    if (!IsPathTypeTransferrable(item) || item.State != EState::Dropping) {
-                        continue;
-                    }
-
-                    if (item.WaitTxId == InvalidTxId) {
-                        exportInfo->PendingDropItems.push_back(itemIdx);
-                        AllocateTxId(*exportInfo, itemIdx);
-                    } else {
-                        SubscribeTx(*exportInfo, itemIdx);
-                    }
-                }
-            } else {
-                if (exportInfo->WaitTxId == InvalidTxId) {
-                    AllocateTxId(*exportInfo);
-                } else {
-                    SubscribeTx(*exportInfo);
-                }
-            }
+            ResumeDropping(*exportInfo);
             break;
 
         default:
@@ -1460,11 +1379,14 @@ private:
     }
 
     void EndExport(TExportInfo::TPtr exportInfo, EState finalState, NIceDb::TNiceDb& db) {
+        const bool auditEnd = !exportInfo->IsDropping();
         exportInfo->State = finalState;
         exportInfo->EndTime = TAppData::TimeProvider->Now();
 
         PersistExportStateAndNotify(exportInfo, db);
-        AuditLogExportEnd(*exportInfo, Self);
+        if (auditEnd) {
+            AuditLogExportEnd(*exportInfo, Self);
+        }
     }
 
     void OnAllocateResult(TTransactionContext& txc) {
@@ -1506,10 +1428,7 @@ private:
                 TString error;
                 if (!TransferData(*exportInfo, itemIdx, txId, error)) {
                     NIceDb::TNiceDb db(txc.DB);
-                    auto& item = exportInfo->Items.at(itemIdx);
-                    item.State = EState::Cancelled;
-                    item.Issue = std::move(error);
-                    Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                    RecordTransferFailure(*exportInfo, itemIdx, std::move(error), db);
                     CancelAndPersistExport(exportInfo, itemIdx, "cannot prepare backup proposal", db);
                     return;
                 }
@@ -1539,6 +1458,36 @@ private:
 
         Y_ABORT_UNLESS(!Self->TxIdToExport.contains(txId));
         Self->TxIdToExport[txId] = {exportInfo->Id, itemIdx};
+    }
+
+    void OnBackupProposalResultDuringCancellation(
+        const TExportInfo::TPtr& exportInfo,
+        ui32 itemIdx,
+        const NKikimrScheme::TEvModifySchemeTransactionResult& record,
+        NIceDb::TNiceDb& db)
+    {
+        auto& item = exportInfo->Items.at(itemIdx);
+        const TTxId txId(record.GetTxId());
+        if (item.State != EState::Transferring || (item.WaitTxId != InvalidTxId && item.WaitTxId != txId)) {
+            Self->TxIdToExport.erase(txId);
+            return;
+        }
+
+        if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
+            if (item.WaitTxId != txId) {
+                item.WaitTxId = txId;
+                Self->PersistExportItemState(db, *exportInfo, itemIdx);
+            }
+            SendCancelBackup(*exportInfo, itemIdx);
+            return;
+        }
+
+        Self->TxIdToExport.erase(txId);
+        item.Issue = record.GetReason();
+        MarkExportItemCancelled(db, *exportInfo, itemIdx);
+        if (!HasPendingExportCancellation(*exportInfo)) {
+            EndExport(exportInfo, EState::Cancelled, db);
+        }
     }
 
     void OnModifyResult(TTransactionContext& txc, const TActorContext& ctx) {
@@ -1572,7 +1521,18 @@ private:
         }
 
         TExportInfo::TPtr exportInfo = Self->Exports.at(id);
+        if (exportInfo->IsFinished()) {
+            Self->TxIdToExport.erase(txId);
+            return;
+        }
+        if (itemIdx < exportInfo->Items.size() && exportInfo->Items[itemIdx].ProposedBackupTxId == txId) {
+            exportInfo->Items[itemIdx].ProposedBackupTxId = InvalidTxId;
+        }
+
         NIceDb::TNiceDb db(txc.DB);
+        if (exportInfo->IsCancelling() && itemIdx < exportInfo->Items.size()) {
+            return OnBackupProposalResultDuringCancellation(exportInfo, itemIdx, record, db);
+        }
 
         if (record.GetStatus() != NKikimrScheme::StatusAccepted) {
             Self->TxIdToExport.erase(txId);
@@ -1591,17 +1551,6 @@ private:
                         txId = TTxId(record.GetPathCreateTxId());
                     } else {
                         txId = GetActiveCopyingTxId(*exportInfo);
-                    }
-                }
-                break;
-
-            case EState::Transferring:
-                if (isMultipleMods) {
-                    txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-                    if (RequiresSavedBackupTxId(*exportInfo, itemIdx)
-                        && txId != exportInfo->Items.at(itemIdx).WaitTxId)
-                    {
-                        txId = InvalidTxId;
                     }
                 }
                 break;
@@ -1641,18 +1590,13 @@ private:
 
             if (txId == InvalidTxId) {
                 if (itemIdx < exportInfo->Items.size()) {
-                    auto& item = exportInfo->Items.at(itemIdx);
-
-                    item.State = EState::Cancelled;
-                    item.Issue = record.GetReason();
-                    Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                    RecordTransferFailure(*exportInfo, itemIdx, record.GetReason(), db);
 
                     if (!exportInfo->IsInProgress()) {
                         return;
                     }
 
-                    Cancel(*exportInfo, itemIdx, "unhappy propose", db);
-                    Self->EraseEncryptionKey(db, *exportInfo);
+                    return CancelAndPersistExport(exportInfo, itemIdx, "unhappy propose", db);
                 } else {
                     if (!exportInfo->IsInProgress()) {
                         return;
@@ -1687,13 +1631,8 @@ private:
                     }
 
                     exportInfo->Issue = record.GetReason();
-                    exportInfo->State = EState::Cancelled;
-                    exportInfo->EndTime = TAppData::TimeProvider->Now();
-                    Self->EraseEncryptionKey(db, *exportInfo);
+                    return EndExport(exportInfo, EState::Cancelled, db);
                 }
-
-                Self->PersistExportState(db, *exportInfo);
-                return SendNotificationsIfFinished(exportInfo);
             }
 
             Self->TxIdToExport[txId] = {exportInfo->Id, itemIdx};
@@ -1713,11 +1652,21 @@ private:
             Self->PersistExportState(db, *exportInfo);
             break;
 
-        case EState::Transferring:
+        case EState::Transferring: {
             Y_ABORT_UNLESS(itemIdx < exportInfo->Items.size());
-            exportInfo->Items.at(itemIdx).WaitTxId = txId;
+            auto& item = exportInfo->Items.at(itemIdx);
+            if (item.WaitTxId == txId) {
+                break;
+            }
+            if (item.WaitTxId != InvalidTxId) {
+                Self->TxIdToExport.erase(txId);
+                return;
+            }
+
+            item.WaitTxId = txId;
             Self->PersistExportItemState(db, *exportInfo, itemIdx);
             break;
+        }
 
         case EState::AutoDropping:
         case EState::Dropping:
@@ -1730,15 +1679,6 @@ private:
                 Self->PersistExportState(db, *exportInfo);
             }
             break;
-
-        case EState::Cancellation:
-            if (itemIdx < exportInfo->Items.size()) {
-                exportInfo->Items.at(itemIdx).WaitTxId = txId;
-                Self->PersistExportItemState(db, *exportInfo, itemIdx);
-
-                CancelTransferring(*exportInfo, itemIdx);
-            }
-            return;
 
         default:
             return; // no need to wait notification
@@ -1978,7 +1918,18 @@ private:
             }
 
             exportInfo->State = EState::Transferring;
+            exportInfo->CopyTxId = txId;
             exportInfo->WaitTxId = InvalidTxId;
+
+            if (exportInfo->RecoveryError.empty()) {
+                exportInfo->RecoveryError = CheckMaterializedIndexCopies(Self, *exportInfo);
+            }
+            if (exportInfo->RecoveryError) {
+                // Let an in-flight consistent copy finish before cancelling its export.
+                Resume(exportInfo, txc, ctx);
+                return;
+            }
+
             TVector<ui32> schemeItems;
             TDeque<ui32> tables;
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {

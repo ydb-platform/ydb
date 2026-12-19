@@ -49,12 +49,13 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
 );
 
 TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
-TTableInfo*
-FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db);
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,
     NKikimrSchemeOp::TBackupTask& task);
+TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& exportInfo);
+
 TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 
 // IV of a separate index impl-table export item

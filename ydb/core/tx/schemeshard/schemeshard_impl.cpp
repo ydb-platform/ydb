@@ -1,4 +1,5 @@
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 #include "index/index_build_info.h"
 #include "schemeshard_generated_column_utils.h"
 #include "schemeshard__local_index_migration.h"
@@ -4595,6 +4596,35 @@ NKikimrSchemeOp::TChangefeedUnderlyingTopics ConvertChangefeedUnderlyingTopics(
     return result;
 }
 
+NKikimrSchemeOp::TBackupTask* FindTableBackupSettings(TSchemeShard* ss, const TPathId& pathId) {
+    if (const auto* table = ss->Tables.FindPtr(pathId)) {
+        return &(*table)->BackupSettings;
+    }
+    if (ss->ColumnTables.contains(pathId)) {
+        return &ss->ColumnTables.GetVerified(pathId).GetPtr()->BackupSettings;
+    }
+    return nullptr;
+}
+
+NKikimrSchemeOp::TBackupTask& GetTableBackupSettings(TSchemeShard* ss, const TPathId& pathId) {
+    auto* settings = FindTableBackupSettings(ss, pathId);
+    Y_VERIFY_S(settings, "Cannot find backup settings for table " << pathId);
+    return *settings;
+}
+
+void TSchemeShard::PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings) {
+    Y_ABORT_UNLESS(settings.HasTable());
+
+    const auto topics = ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics());
+    db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::TableSchemeSnapshots::TableDescription>(settings.GetTable().SerializeAsString()),
+        NIceDb::TUpdate<Schema::TableSchemeSnapshots::ChangefeedUnderlyingTopics>(topics.SerializeAsString()));
+}
+
+void TSchemeShard::RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {
+    db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+}
+
 static TString SerializeIfPresent(bool present, const google::protobuf::Message& message) {
     return present ? message.SerializeAsString() : TString();
 }
@@ -5002,6 +5032,7 @@ void TSchemeShard::PersistColumnTableRemove(NIceDb::TNiceDb& db, TPathId pathId,
         db.Table<Schema::BackupSettings>().Key(pathId.LocalPathId).Delete();
     }
     db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+    RemoveTableSchemeSnapshot(db, pathId);
 
     db.Table<Schema::RestoreTasks>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 
@@ -5277,6 +5308,7 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         db.Table<Schema::BackupSettings>().Key(pathId.LocalPathId).Delete();
     }
     db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+    RemoveTableSchemeSnapshot(db, pathId);
 
     db.Table<Schema::RestoreTasks>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 
@@ -8882,7 +8914,7 @@ bool TSchemeShard::FillUniformPartitioning(TVector<TString>& rangeEnds, ui32 key
     return true;
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>& partitioning) {
+void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>& partitioning, TSideEffects& onComplete) {
     TVector<std::pair<ui64, ui64>> shardIndices;
     shardIndices.reserve(partitioning.size());
     for (auto& shardIdx : partitioning) {
@@ -8892,18 +8924,18 @@ void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>&
     auto path = TPath::Init(pathId, this);
     auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    onComplete.Send(SysPartitionStatsCollector, ev.Release());
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo) {
-    SetPartitioning(pathId, storeInfo->GetColumnShards());
+void TSchemeShard::SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo, TSideEffects& onComplete) {
+    SetPartitioning(pathId, storeInfo->GetColumnShards(), onComplete);
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, TColumnTableInfo::TPtr tableInfo) {
-    SetPartitioning(pathId, tableInfo->BuildOwnedColumnShardsVerified());
+void TSchemeShard::SetPartitioning(TPathId pathId, TColumnTableInfo::TPtr tableInfo, TSideEffects& onComplete) {
+    SetPartitioning(pathId, tableInfo->BuildOwnedColumnShardsVerified(), onComplete);
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning) {
+void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning, TSideEffects& onComplete) {
     TVector<std::pair<ui64, ui64>> shardIndices;
     shardIndices.reserve(newPartitioning.size());
     for (auto& info : newPartitioning) {
@@ -8915,7 +8947,7 @@ void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, T
     auto path = TPath::Init(pathId, this);
     auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    onComplete.Send(SysPartitionStatsCollector, ev.Release());
 
     tableInfo->SetPartitioning(std::move(newPartitioning));
 

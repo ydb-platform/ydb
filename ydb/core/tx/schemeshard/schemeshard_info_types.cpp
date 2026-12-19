@@ -3878,6 +3878,7 @@ TString TExportInfo::TItem::ToString(ui32 idx) const {
         << " SourcePathType: " << SourcePathType
         << " State: " << State
         << " SubState: " << SubState
+        << " ProposedBackupTxId: " << ProposedBackupTxId
         << " WaitTxId: " << WaitTxId
         << " Issue: '" << Issue << "'"
     << " }";

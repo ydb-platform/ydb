@@ -154,6 +154,129 @@ Y_UNIT_TEST_SUITE(TTransportChaosInjectorTest)
             response.GetResult(2).GetResult().GetStatus() == TReplyStatus::OK);
     }
 
+    Y_UNIT_TEST(ShouldDeliverDirectWriteAndLoseItsReply)
+    {
+        auto underlying = std::make_shared<TStorageTransportMock>();
+        auto injector = CreateTransportChaosInjector(underlying);
+        injector->LoseWriteRepliesFromNode(42);
+        UNIT_ASSERT(injector->AreWriteRepliesLost(42));
+        UNIT_ASSERT(!injector->IsNodeDisabled(42));
+
+        const TBlockChecksums checksums = {7};
+        const auto result = injector->WriteToPBuffer(
+            MakeConnection(42),
+            {},
+            1,
+            NKikimr::NDDisk::TWriteInstruction(0),
+            {},
+            checksums,
+            nullptr);
+
+        // The underlying transport got the write, the caller got an error.
+        UNIT_ASSERT_VALUES_EQUAL(checksums, underlying->LastWriteChecksums);
+        AssertUndelivered(result.GetValueSync());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverIndirectWriteAndLoseCoordinatorReply)
+    {
+        auto underlying = std::make_shared<TStorageTransportMock>();
+        auto injector = CreateTransportChaosInjector(underlying);
+        injector->LoseWriteRepliesFromNode(42);
+
+        const TVector<TDDiskId> persistentBufferIds = {
+            MakePersistentBufferId(42),
+            MakePersistentBufferId(43),
+            MakePersistentBufferId(44),
+        };
+
+        ui32 callbackCount = 0;
+        IStorageTransport::TEvWriteToManyPersistentBuffersResult response;
+        injector->WriteToManyPBuffers(
+            MakeConnection(42),
+            {},
+            1,
+            NKikimr::NDDisk::TWriteInstruction(0),
+            persistentBufferIds,
+            TDuration::Seconds(1),
+            {},
+            /*checksums=*/{},
+            nullptr,
+            [&callbackCount, &response](const auto& result, auto)
+            {
+                ++callbackCount;
+                response = result;
+            });
+
+        // The coordinator got the request for every PBuffer. The caller sees
+        // the coordinator as undelivered and the other disks as failed through
+        // it.
+        UNIT_ASSERT_VALUES_EQUAL(1, callbackCount);
+        UNIT_ASSERT_VALUES_EQUAL(
+            persistentBufferIds.size(),
+            underlying->LastWriteToManyPBuffersDiskIds.size());
+        UNIT_ASSERT_VALUES_EQUAL(3, response.ResultSize());
+        AssertUndelivered(response.GetResult(0).GetResult());
+        for (size_t i = 1; i < response.ResultSize(); ++i) {
+            const auto& result = response.GetResult(i).GetResult();
+            UNIT_ASSERT(result.GetStatus() == TReplyStatus::ERROR);
+            UNIT_ASSERT_STRINGS_EQUAL(
+                CoordinatorFailedErrorMessage,
+                result.GetErrorReason());
+        }
+    }
+
+    Y_UNIT_TEST(ShouldLoseRepliesFromTargetNodesOfIndirectWrite)
+    {
+        auto underlying = std::make_shared<TStorageTransportMock>();
+        auto injector = CreateTransportChaosInjector(underlying);
+        injector->LoseWriteRepliesFromNode(43);
+
+        const TVector<TDDiskId> persistentBufferIds = {
+            MakePersistentBufferId(42),
+            MakePersistentBufferId(43),
+            MakePersistentBufferId(44),
+        };
+
+        IStorageTransport::TEvWriteToManyPersistentBuffersResult response;
+        injector->WriteToManyPBuffers(
+            MakeConnection(42),
+            {},
+            1,
+            NKikimr::NDDisk::TWriteInstruction(0),
+            persistentBufferIds,
+            TDuration::Seconds(1),
+            {},
+            /*checksums=*/{},
+            nullptr,
+            [&response](const auto& result, auto) { response = result; });
+
+        UNIT_ASSERT_VALUES_EQUAL(3, response.ResultSize());
+        UNIT_ASSERT(
+            response.GetResult(0).GetResult().GetStatus() == TReplyStatus::OK);
+        AssertUndelivered(response.GetResult(1).GetResult());
+        UNIT_ASSERT(
+            response.GetResult(2).GetResult().GetStatus() == TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(ShouldKeepOneChaosModePerNode)
+    {
+        auto injector = CreateTransportChaosInjector(
+            std::make_shared<TStorageTransportMock>());
+
+        injector->LoseWriteRepliesFromNode(42);
+        injector->DisableNode(42);
+        UNIT_ASSERT(injector->IsNodeDisabled(42));
+        UNIT_ASSERT(!injector->AreWriteRepliesLost(42));
+
+        injector->LoseWriteRepliesFromNode(42);
+        UNIT_ASSERT(!injector->IsNodeDisabled(42));
+        UNIT_ASSERT(injector->AreWriteRepliesLost(42));
+
+        injector->EnableNode(42);
+        UNIT_ASSERT(!injector->IsNodeDisabled(42));
+        UNIT_ASSERT(!injector->AreWriteRepliesLost(42));
+    }
+
     Y_UNIT_TEST(ShouldListAndClearArmedFaultRules)
     {
         auto injector = CreateTransportChaosInjector(

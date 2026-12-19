@@ -25,8 +25,9 @@ NThreading::TFuture<T> MakeUndeliveredFuture()
     return NThreading::MakeFuture(std::move(result));
 }
 
-// Replaces received replies from nodes that were disabled when the request
-// was sent, without suppressing the underlying request.
+// Replaces received replies from nodes that were disabled or lost write
+// replies when the request was sent, without suppressing the underlying
+// request.
 void InjectUndeliveryErrors(
     const TSet<ui32>& disabledNodeIds,
     IStorageTransport::TEvWriteToManyPersistentBuffersResult* result)
@@ -56,33 +57,30 @@ TTransportChaosInjector::TTransportChaosInjector(
 
 void TTransportChaosInjector::DisableNode(ui32 nodeId)
 {
-    const auto current = DisabledNodes.AtomicLoad();
-    if (current->NodeIds.contains(nodeId)) {
-        return;
-    }
-
-    auto next = MakeIntrusive<TDisabledNodes>();
-    next->NodeIds = current->NodeIds;
-    next->NodeIds.insert(nodeId);
-    DisabledNodes.AtomicStore(next);
+    RemoveNode(NodesWithLostWriteReplies, nodeId);
+    AddNode(DisabledNodes, nodeId);
 }
 
 void TTransportChaosInjector::EnableNode(ui32 nodeId)
 {
-    const auto current = DisabledNodes.AtomicLoad();
-    if (!current->NodeIds.contains(nodeId)) {
-        return;
-    }
-
-    auto next = MakeIntrusive<TDisabledNodes>();
-    next->NodeIds = current->NodeIds;
-    next->NodeIds.erase(nodeId);
-    DisabledNodes.AtomicStore(next);
+    RemoveNode(DisabledNodes, nodeId);
+    RemoveNode(NodesWithLostWriteReplies, nodeId);
 }
 
 bool TTransportChaosInjector::IsNodeDisabled(ui32 nodeId) const
 {
     return DisabledNodes.AtomicLoad()->NodeIds.contains(nodeId);
+}
+
+void TTransportChaosInjector::LoseWriteRepliesFromNode(ui32 nodeId)
+{
+    RemoveNode(DisabledNodes, nodeId);
+    AddNode(NodesWithLostWriteReplies, nodeId);
+}
+
+bool TTransportChaosInjector::AreWriteRepliesLost(ui32 nodeId) const
+{
+    return NodesWithLostWriteReplies.AtomicLoad()->NodeIds.contains(nodeId);
 }
 
 void TTransportChaosInjector::ArmFaultRule(TFaultRule rule)
@@ -168,7 +166,8 @@ TTransportChaosInjector::WriteToPBuffer(
     if (IsNodeDisabled(connection.DDiskId.NodeId)) {
         return MakeUndeliveredFuture<TEvWritePersistentBufferResult>();
     }
-    return UnderlyingTransport->WriteToPBuffer(
+
+    auto future = UnderlyingTransport->WriteToPBuffer(
         connection,
         selector,
         lsn,
@@ -176,6 +175,18 @@ TTransportChaosInjector::WriteToPBuffer(
         data,
         checksums,
         span);
+    if (!AreWriteRepliesLost(connection.DDiskId.NodeId)) {
+        return future;
+    }
+
+    // The write is delivered, its reply is not.
+    return future.Apply(
+        [](const NThreading::TFuture<TEvWritePersistentBufferResult>&)
+        {
+            TEvWritePersistentBufferResult result;
+            SetErrorStatus(TReplyStatus::ERROR, UndeliveryErrorMessage, result);
+            return result;
+        });
 }
 
 void TTransportChaosInjector::WriteToManyPBuffers(
@@ -202,22 +213,40 @@ void TTransportChaosInjector::WriteToManyPBuffers(
         return;
     }
 
-    TSet<ui32> disabledNodes;
+    TSet<ui32> silentNodes;
     for (const auto& ddiskId: persistentBufferIds) {
-        if (IsNodeDisabled(ddiskId.GetNodeId())) {
-            disabledNodes.insert(ddiskId.GetNodeId());
+        const ui32 nodeId = ddiskId.GetNodeId();
+        if (IsNodeDisabled(nodeId) || AreWriteRepliesLost(nodeId)) {
+            silentNodes.insert(nodeId);
         }
     }
 
-    if (disabledNodes) {
+    if (AreWriteRepliesLost(connection.DDiskId.NodeId)) {
+        // The coordinator gets the request and writes to every PBuffer, but
+        // its reply is lost.
         auto underlyingCallback = std::move(callback);
-        callback = [disabledNodes = std::move(disabledNodes),
+        callback = [persistentBufferIds,
+                    underlyingCallback = std::move(underlyingCallback)]   //
+            (const TEvWriteToManyPersistentBuffersResult& result,
+             std::shared_ptr<NWilson::TSpan> span) mutable
+        {
+            Y_UNUSED(result);
+            const auto response = MakeFailedIndirectWriteResult(
+                TReplyStatus::ERROR,
+                UndeliveryErrorMessage,
+                persistentBufferIds[0],
+                {persistentBufferIds.begin(), persistentBufferIds.end()});
+            underlyingCallback(response->Record, std::move(span));
+        };
+    } else if (silentNodes) {
+        auto underlyingCallback = std::move(callback);
+        callback = [silentNodes = std::move(silentNodes),
                     underlyingCallback = std::move(underlyingCallback)]   //
             (const TEvWriteToManyPersistentBuffersResult& result,
              std::shared_ptr<NWilson::TSpan> span) mutable
         {
             auto resultWithChaos = result;
-            InjectUndeliveryErrors(disabledNodes, &resultWithChaos);
+            InjectUndeliveryErrors(silentNodes, &resultWithChaos);
             underlyingCallback(resultWithChaos, std::move(span));
         };
     }
@@ -320,6 +349,32 @@ TTransportChaosInjector::DeleteTabletChunks(const THostConnection& connection)
         return MakeUndeliveredFuture<TEvDeleteTabletChunksResult>();
     }
     return UnderlyingTransport->DeleteTabletChunks(connection);
+}
+
+void TTransportChaosInjector::AddNode(THotSwap<TNodeSet>& nodes, ui32 nodeId)
+{
+    const auto current = nodes.AtomicLoad();
+    if (current->NodeIds.contains(nodeId)) {
+        return;
+    }
+
+    auto next = MakeIntrusive<TNodeSet>();
+    next->NodeIds = current->NodeIds;
+    next->NodeIds.insert(nodeId);
+    nodes.AtomicStore(next);
+}
+
+void TTransportChaosInjector::RemoveNode(THotSwap<TNodeSet>& nodes, ui32 nodeId)
+{
+    const auto current = nodes.AtomicLoad();
+    if (!current->NodeIds.contains(nodeId)) {
+        return;
+    }
+
+    auto next = MakeIntrusive<TNodeSet>();
+    next->NodeIds = current->NodeIds;
+    next->NodeIds.erase(nodeId);
+    nodes.AtomicStore(next);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

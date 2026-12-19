@@ -8,6 +8,7 @@ import threading
 from dataclasses import dataclass, field
 
 import pytest
+import requests
 
 from ydb.tests.functional.nbs.lib.common import DEFAULT_DISK_BLOCKS_COUNT, NbsTestBase
 from ydb.tests.functional.nbs.lib.helpers import execute_dstool_grpc
@@ -449,6 +450,22 @@ class NbsCase(NbsTestBase):
                 return True
 
         self.wait_until(_down, timeout_seconds=timeout_seconds, description='IO down')
+
+    def set_chaos_mode(self, tablet_id, node_id, action):
+        """Switch how the tablet's transport treats one storage node.
+
+        ``action`` is ``disable`` (requests are not sent), ``enable`` or
+        ``lose_write_replies`` (PBuffer writes are sent, their replies are lost).
+        """
+        # The tablet reads the URL parameters, the monitoring proxy routes the
+        # POST by the same parameters in the body.
+        params = {'TabletID': tablet_id, 'page': 'chaos', 'action': action, 'node': node_id, 'dbg': 'all'}
+        response = requests.post(
+            '{}/tablets/app'.format(self.mon_base_url()), params=params, data=params, timeout=5
+        )
+        assert response.status_code == 200, 'chaos {} for node {}: HTTP {}'.format(
+            action, node_id, response.status_code
+        )
 
     def tablet_generation(self, tablet_id):
         """Generation from the standard tablet mon page, or None if it is down.

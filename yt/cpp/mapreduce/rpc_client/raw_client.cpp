@@ -1714,6 +1714,10 @@ std::unique_ptr<IOutputStreamWithResponse> TRpcRawClient::WriteTableFragment(
 
     req->set_signed_cookie(NYson::TYsonString(NodeToYsonString(cookie.Underlying(), NYson::EYsonFormat::Text)).ToString());
 
+    if (!Config_->TableWriter.Empty()) {
+        req->set_config(NodeToYsonString(Config_->TableWriter, NYson::EYsonFormat::Binary));
+    }
+
     if (format) {
         req->set_format(NYson::TYsonString(NodeToYsonString(format->Config, NYson::EYsonFormat::Text)).ToString());
     }

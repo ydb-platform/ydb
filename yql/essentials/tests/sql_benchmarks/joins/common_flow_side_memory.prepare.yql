@@ -1,0 +1,5 @@
+SELECT
+    AsList(AsTuple(Just(index), 0U), AsTuple(Just(index + 1L), 0U)) AS items
+FROM
+    Input
+;

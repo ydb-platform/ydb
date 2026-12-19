@@ -19,10 +19,12 @@ struct TStarProjection {
 };
 
 struct TInputColumn {
-    const TInput* Source;
+    TString SourceAlias;
+    TInput::EInputPriority Priority;
     TString LogicalName;
     const TTypeAnnotationNode* Type;
     const TUsingColumn* UsingGroup;
+    TExprNode::TPtr GroupExpression = {};
 };
 
 struct TProjectionInputs {
@@ -43,6 +45,7 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     const TExprNode& result,
     const TInputs& inputs,
     const TUsingColumns& usingColumns,
-    TExprContext& ctx);
+    TExprContext& ctx,
+    const TExprNode* groups = nullptr);
 
 } // namespace NYql::NTypeAnnImpl

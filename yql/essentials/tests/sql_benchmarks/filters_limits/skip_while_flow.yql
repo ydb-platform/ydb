@@ -1,0 +1,5 @@
+SELECT
+    YQL::Collect(YQL::Discard(YQL::SkipWhile(YQL::ToFlow(values), ($item) -> ($item < 0L)))) AS value
+FROM
+    Input
+;

@@ -51,7 +51,6 @@ PEERDIR(
     ydb/public/api/client/yc_private/ydb/v1
     ydb/public/sdk/cpp/src/client/datastreams
     ydb/public/sdk/cpp/src/client/draft
-    ydb/public/sdk/cpp/src/client/persqueue_public
     ydb/public/sdk/cpp/src/client/scheme
     ydb/public/sdk/cpp/src/client/table
     ydb/public/sdk/cpp/src/client/topic

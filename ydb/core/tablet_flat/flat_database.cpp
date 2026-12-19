@@ -481,7 +481,7 @@ void TDatabase::Begin(TTxStamp stamp, IPages& env)
     Y_ENSURE(!Redo, "Transaction already in progress");
     Y_ENSURE(!Env);
     Annex = new TAnnex(*DatabaseImpl->Scheme, DatabaseImpl->Stats.NormalizedFreeSpaceShareByChannel);
-    Redo = new NRedo::TWriter;
+    Redo = new NRedo::TWriter(NRedo::TWriter::EMode::TransactionBody);
     DatabaseImpl->BeginTransaction();
     Change = MakeHolder<TChange>(stamp, DatabaseImpl->Serial());
     Env = &env;

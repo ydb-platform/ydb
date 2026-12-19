@@ -3,7 +3,7 @@ UNITTEST_FOR(ydb/core/tx/tiering)
 NO_CHECK_IMPORTS()
 
 DATA(arcadia/ydb/core/tx/tiering/ut/s3/docker-compose.yml)
-ENV(COMPOSE_PROJECT_NAME=s3)
+ENV(COMPOSE_PROJECT_NAME=tierings3)
 ENV(TZ="UTC+13")
 
 IF (AUTOCHECK)

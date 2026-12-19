@@ -1768,7 +1768,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const auto created = client.ExecuteQuery(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL, a Int32,
-                g Uint64 NOT NULL GENERATED ALWAYS AS (RandomNumber(a)) STORED,
+                g Uint64 NOT NULL GENERATED ALWAYS AS (42ul) STORED,
                 PRIMARY KEY(k)
             );
         )", TTxControl::NoTx()).GetValueSync();

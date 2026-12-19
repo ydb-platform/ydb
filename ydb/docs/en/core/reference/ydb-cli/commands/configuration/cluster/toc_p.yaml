@@ -5,3 +5,5 @@ items:
     href: fetch.md
   - name: Replace dynamic configuration
     href: replace.md
+  - name: Configuration versions on nodes
+    href: version.md

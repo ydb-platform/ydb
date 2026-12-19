@@ -47,7 +47,7 @@
     sudo systemctl stop ydbd
     ```
 
-5. Форматировать устройство
+5. Форматировать устройство командой [`ydbd admin blobstorage disk obliterate`](../../reference/ydbd.md#admin):
 
     ```bash
     sudo ydbd admin blobstorage disk obliterate <путь до партлейбла устройства>

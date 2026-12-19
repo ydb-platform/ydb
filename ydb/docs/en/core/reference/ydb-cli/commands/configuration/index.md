@@ -9,7 +9,7 @@ General command syntax:
 ```
 
 * `global options` — [Global parameters](../global-options.md).
-* `scope` — Configuration scope (`cluster`, `node`).
+* `scope` specifies the configuration scope (`cluster`, `database`, or `node`).
 * `subcommands` — Subcommands for managing configuration.
 
 View the command description:
@@ -33,7 +33,12 @@ Available subcommands:
 * [fetch](cluster/fetch.md) - Fetches the current dynamic cluster configuration.
 * [generate](cluster/generate.md) - Generates dynamic configuration based on the static configuration on the cluster.
 * [replace](cluster/replace.md) - Replaces the dynamic configuration.
-* version - Show configuration version on nodes (V1/V2).
+* [resolve](../../configs.md) - Resolves the configuration using labels.
+* [version](cluster/version.md) - Shows the configuration version on nodes (V1/V2).
+
+### Database Configuration {#database}
+
+Use [admin database config](database.md) to fetch or replace a database's YAML configuration.
 
 ### Node Configuration {#node}
 

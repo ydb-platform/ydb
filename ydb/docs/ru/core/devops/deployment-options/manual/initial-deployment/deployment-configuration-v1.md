@@ -688,7 +688,7 @@ sudo -u ydb test -r /opt/ydb/certs/web.pem
      export LD_LIBRARY_PATH=/opt/ydb/lib
      ```
 
-  4. Запустите статический узел:
+  4. Запустите статический узел командой [`ydbd server`](../../../../reference/ydbd.md#server):
 
      ```bash
      /opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --yaml-config /opt/ydb/cfg/config.yaml --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --mon-cert /opt/ydb/certs/web.pem --node static
@@ -762,7 +762,7 @@ sudo -u ydb test -r /opt/ydb/certs/web.pem
 /opt/ydb/bin/ydb --ca-file ~/CA/certs/ca.crt -e grpcs://`hostname -f`:2135 -d /Root --user root --no-password auth get-token -f > auth_token
 ```
 
-Инициализируйте кластер, используя полученный токен
+Инициализируйте кластер командой [`ydbd admin blobstorage config init`](../../../../reference/ydbd.md#admin), используя полученный токен:
 
 ```bash
 export LD_LIBRARY_PATH=/opt/ydb/lib
@@ -779,7 +779,7 @@ echo $?
 
 Для выполнения административной команды создания базы данных потребуется файл `ca.crt` из каталога `~/CA/certs/` (см. раздел [{#T}](#tls-copy-cert)).
 
-При создании базы данных устанавливается первоначальное количество используемых групп хранения, определяющее доступную пропускную способность ввода-вывода и максимальную емкость хранения. Количество групп хранения может быть при необходимости увеличено после создания базы данных.
+При создании базы данных командой [`ydbd admin database`](../../../../reference/ydbd.md#admin) устанавливается первоначальное количество используемых групп хранения, определяющее доступную пропускную способность ввода-вывода и максимальную емкость хранения. Количество групп хранения может быть при необходимости увеличено после создания базы данных.
 
 На одном из серверов хранения в составе кластера выполните команды:
 

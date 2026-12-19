@@ -355,3 +355,13 @@ Txs     Txs/Sec Retries Errors  p50(ms) p95(ms) p99(ms) pMax(ms)
 * `p99(ms)`: 99th percentile of request latency, in ms.
 * `pMax(ms)`: 100th percentile of request latency, in ms.
 * `Timestamp`: Timestamp of the end of the time window.
+
+## Dropping the tables {#clean}
+
+The command removes the objects at `stock`, `orders`, and `orderLines` in the root of the selected database without asking for confirmation. If any of these paths is a directory, the command recursively removes it and its contents. It skips missing paths.
+
+```bash
+{{ ydb-cli }} workload stock clean [--dry-run]
+```
+
+Use `--dry-run` to print the paths without deleting anything.

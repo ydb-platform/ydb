@@ -2746,6 +2746,10 @@ void TKikimrRunner::KikimrStop(bool graceful) {
         ActorSystem->Stop();
     }
 
+    if (LogSettings) {
+        LogSettings->StopSinks();
+    }
+
     // Actors may reply to in-flight requests until the actor system stops;
     // grpc threads must stop before ActorSystem->Cleanup() destroys mailboxes they send to.
     if (GRpcServersManager) {

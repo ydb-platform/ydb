@@ -235,6 +235,10 @@ void TBaseOtelLogSink::ScheduleFlush(bool immediate, bool acquireStopLock) {
         std::lock_guard lock(FlushAlarmLock);
 
         if (!IsAlive()) {
+            if (FlushAlarm != nullptr) {
+                FlushAlarm->Cancel();
+                FlushAlarm.reset();
+            }
             FlushScheduleState = TFlushScheduleState::NotScheduled;
             return;
         }
@@ -416,6 +420,11 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
 }
 
 void TBaseOtelLogSink::Flush(bool acquireStopLock) {
+    if (!IsAlive()) {
+        AutoFlushByTimeStarted.store(false, std::memory_order_release);
+        return;
+    }
+
     {
         std::lock_guard lock(ActiveRequestsMutex);
         if (ActiveRequests.size() >= Settings.MaxActiveRequests) {
@@ -429,11 +438,11 @@ void TBaseOtelLogSink::Flush(bool acquireStopLock) {
     {
         TGuard<TAdaptiveLock> lock(MessagesLock);
         batch = std::move(Messages);
-    }
 
-    if (batch.empty()) {
-        AutoFlushByTimeStarted.store(false, std::memory_order_release);
-        return;
+        if (batch.empty()) {
+            AutoFlushByTimeStarted.store(false, std::memory_order_release);
+            return;
+        }
     }
 
     size_t offset = 0;

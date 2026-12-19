@@ -873,6 +873,87 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         }
     }
 
+    struct TRecommissionFixture {
+        static constexpr ui64 Tablet = 100500;
+        using D = NKikimrBlobStorage::TGroupDecommitStatus;
+        TBlobDepotTestEnvironment Test;
+        TEnvironmentSetup& Env = *Test.Env;
+        const ui32 Group = Test.RegularGroups.front();
+        TBSState State;
+        std::vector<TBlobInfo> Blobs;
+
+        NKikimrBlobStorage::TBaseConfig::TGroup Describe() {
+            const auto config = Env.FetchBaseConfig();
+            for (const auto& group : config.GetGroup()) {
+                if (group.GetGroupId() == Group) {
+                    return group;
+                }
+            }
+            UNIT_FAIL("group disappeared");
+            return {};
+        }
+
+        template<typename TPredicate>
+        void WaitFor(TPredicate predicate) {
+            for (ui32 i = 0; i < 180; ++i) {
+                if (predicate(Describe())) {
+                    return;
+                }
+                Env.Sim(TDuration::Seconds(1));
+            }
+            UNIT_FAIL(Describe().ShortDebugString());
+        }
+
+        void Decommit() {
+            State[Tablet];
+            Blobs.emplace_back(Test.DataGen(100), Tablet, 1);
+            VerifiedPut(Env, 1, Group, Blobs.front(), State);
+            SetupSchemeCacheStub(Env, {DecommitBlobDepotPool});
+            DecommitGroup(Test, Group);
+            WaitFor([](const auto& group) {
+                return group.GetVirtualGroupInfo().GetDecommitStatus() == D::DONE && !group.VSlotIdSize();
+            });
+        }
+
+        void WriteThroughDepot() {
+            Blobs.emplace_back(Test.DataGen(1024), Tablet, 2, 2);
+            VerifiedPut(Env, 1, Group, Blobs.back(), State);
+            VerifiedCollectGarbage(Env, 1, Group, Tablet, 2, 1, 0, true, 1, 1,
+                new TVector<TLogoBlobID>{Blobs.front().Id}, nullptr, false, false, Blobs, State);
+            VerifiedBlock(Env, 1, Group, Tablet, 1, State);
+            CheckReads();
+        }
+
+        void CheckReads() {
+            for (ui32 node : {1u, 2u}) {
+                VerifiedGet(Env, node, Group, Blobs, false, false, std::nullopt, State);
+            }
+        }
+    };
+
+    Y_UNIT_TEST(RecommissionLostForwardReply) {
+        bool hold = true;
+        ui32 replies = 0;
+        TRecommissionFixture f;
+        f.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerGroupDecommittedResponse) {
+                ++replies;
+                if (hold) {
+                    ev->Get<TEvBlobStorage::TEvControllerGroupDecommittedResponse>()->Record.SetStatus(NKikimrProto::ERROR);
+                }
+            }
+            return true;
+        };
+        f.Decommit();
+        f.WaitFor([&](const auto&) { return replies != 0; });
+        f.WriteThroughDepot();
+        const auto failed = replies;
+        hold = false;
+        f.WaitFor([&](const auto&) { return replies > failed; });
+        f.Env.Runtime->FilterFunction = {};
+        f.CheckReads();
+    }
+
     Y_UNIT_TEST(DecommitTxTypeCounters) {
         TActorId assimilator; // read by the filter below, so it must outlive tenv
         TBlobDepotTestEnvironment tenv;

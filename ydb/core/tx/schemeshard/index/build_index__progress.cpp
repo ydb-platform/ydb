@@ -5881,6 +5881,7 @@ public:
                 break;
             }
             if (shouldRetry()) {
+                Self->TxIdToIndexBuilds.erase(txId);
                 buildInfo.AlterMainTableTxId = InvalidTxId;
                 buildInfo.AlterMainTableTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.AlterMainTableTxDone = false;

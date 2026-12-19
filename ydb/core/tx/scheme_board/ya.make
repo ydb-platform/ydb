@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    library/cpp/blockcodecs/codecs/lz4
     ydb/library/actors/core
     ydb/core/base
     ydb/core/mon

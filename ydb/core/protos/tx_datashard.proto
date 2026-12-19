@@ -463,6 +463,8 @@ message TKqpVectorSearchSettings {
     optional uint32 HnswEfSearch = 31 [default = 15];
     optional double HnswAdaptiveProbeRatio = 32 [default = 0];
     optional uint32 HnswAdaptiveOneProbeEfSearch = 33 [default = 0];
+    optional uint32 ScoreColumnIndex = 36;
+    optional TKqpTransaction.TColumnMeta EmbeddingColumn = 37;
 }
 
 message TKqpTaskInfo {
@@ -2955,6 +2957,12 @@ message TEvReadResult {
     optional uint64 ThrottleDelayMs = 17;
 
     optional TReadSamplingStats SamplingStats = 18;
+
+    // Canonical lower-is-better distances parallel to the rows in this result.
+    repeated double VectorScores = 19 [packed = true];
+    // With VectorTopK.ReturnCosineSimilarity, also return cosine similarity
+    // evaluated at SQL Float precision.
+    repeated float VectorCosineSimilarities = 21 [packed = true];
 
     // Data for the possibly partial result
     oneof ReadResult {

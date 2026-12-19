@@ -1197,11 +1197,9 @@ void TKqpTasksGraph::BuildVectorResolveChannels(const TStageInfo& stageInfo, ui3
         inputStageInfo, outputIndex, enableSpilling, logFunc);
 }
 
-void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32 inputIndex, const TStageInfo& inputStageInfo, ui32 outputIndex,
-    const NKqpProto::TKqpPhyCnVectorSearch& vectorSearch, bool enableSpilling, const TChannelLogFunc& logFunc)
+NKikimrTxDataShard::TKqpVectorSearchSettings* TKqpTasksGraph::CreateVectorSearchSettings(
+    const TStageInfo& stageInfo, const NKqpProto::TKqpPhyCnVectorSearch& vectorSearch)
 {
-    YQL_ENSURE(stageInfo.Tasks.size() == inputStageInfo.Tasks.size());
-
     auto* settings = GetMeta().Allocate<NKikimrTxDataShard::TKqpVectorSearchSettings>();
 
     *settings->MutableIndexSettings() = vectorSearch.GetIndexSettings();
@@ -1277,14 +1275,28 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
         fillColumnMeta(settings->AddMainTableKeyColumns(), keyColumn, mainTableInfo->Columns.at(keyColumn));
     }
     for (const auto& column : vectorSearch.GetColumns()) {
-        fillColumnMeta(settings->AddOutputColumns(), column, mainTableInfo->Columns.at(column));
+        if (vectorSearch.HasScoreColumnName() && column == vectorSearch.GetScoreColumnName()) {
+            settings->SetScoreColumnIndex(settings->OutputColumnsSize());
+            auto* meta = settings->AddOutputColumns();
+            meta->SetName(column);
+            meta->SetType(NScheme::NTypeIds::Float);
+        } else {
+            fillColumnMeta(settings->AddOutputColumns(), column, mainTableInfo->Columns.at(column));
+        }
+    }
+
+    if (vectorSearch.HasScoreColumnName()) {
+        fillColumnMeta(settings->MutableEmbeddingColumn(), vectorSearch.GetEmbeddingColumnName(),
+            mainTableInfo->Columns.at(vectorSearch.GetEmbeddingColumnName()));
+        settings->SetPostingEmbeddingColumnId(postingTableInfo->Columns.at(vectorSearch.GetEmbeddingColumnName()).Id);
     }
 
     // Covered index: if the posting table holds every output column, the actor
     // can build results straight from the posting scan and skip the main read.
     bool postingCovers = true;
     for (const auto& column : vectorSearch.GetColumns()) {
-        if (!postingTableInfo->Columns.contains(column)) {
+        if ((!vectorSearch.HasScoreColumnName() || column != vectorSearch.GetScoreColumnName())
+                && !postingTableInfo->Columns.contains(column)) {
             postingCovers = false;
             break;
         }
@@ -1292,7 +1304,8 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
     if (postingCovers) {
         settings->SetPostingCovers(true);
         for (const auto& column : vectorSearch.GetColumns()) {
-            settings->AddPostingOutputColumnIds(postingTableInfo->Columns.at(column).Id);
+            settings->AddPostingOutputColumnIds(vectorSearch.HasScoreColumnName() && column == vectorSearch.GetScoreColumnName()
+                ? 0 : postingTableInfo->Columns.at(column).Id);
         }
     } else {
         // Partially-covered index: the output is not fully in the posting table
@@ -1306,6 +1319,16 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
             settings->SetPostingEmbeddingColumnId(it->second.Id);
         }
     }
+
+    return settings;
+}
+
+void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32 inputIndex, const TStageInfo& inputStageInfo, ui32 outputIndex,
+    const NKqpProto::TKqpPhyCnVectorSearch& vectorSearch, bool enableSpilling, const TChannelLogFunc& logFunc)
+{
+    YQL_ENSURE(stageInfo.Tasks.size() == inputStageInfo.Tasks.size());
+
+    auto* settings = CreateVectorSearchSettings(stageInfo, vectorSearch);
 
     TTransform vectorSearchTransform;
     vectorSearchTransform.Type = "VectorSearchInputTransformer";

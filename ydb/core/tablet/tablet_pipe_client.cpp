@@ -22,6 +22,56 @@ namespace NKikimr {
 
 namespace NTabletPipe {
 
+    namespace {
+        class TPipeChunkWithPayloadOwner final : public IContiguousChunk {
+        public:
+            TPipeChunkWithPayloadOwner(TRcBuf buffer, TIntrusivePtr<TThrRefBase> payloadOwner)
+                : PayloadOwner(std::move(payloadOwner))
+                , Buffer(std::move(buffer))
+            {}
+
+            TContiguousSpan GetData() const override { return Buffer.GetContiguousSpan(); }
+            TMutableContiguousSpan UnsafeGetDataMut() override { return {Buffer.UnsafeGetDataMut(), Buffer.GetSize()}; }
+            bool IsPrivate() const override { return IContiguousChunk::IsPrivate() && Buffer.IsPrivate(); }
+            size_t GetOccupiedMemorySize() const override { return Buffer.GetOccupiedMemorySize(); }
+            TPtr Clone() override { return MakeIntrusive<TPipeChunkWithPayloadOwner>(TRcBuf::Copy(GetData()), PayloadOwner); }
+
+        private:
+            const TIntrusivePtr<TThrRefBase> PayloadOwner;
+            TRcBuf Buffer;
+        };
+
+        TRope RetainPayloadOwner(const TRope& serialized, const TIntrusivePtr<TThrRefBase>& owner) {
+            TRope retained;
+            for (auto it = serialized.Begin(); it.Valid(); it.AdvanceToNextContiguousBlock()) {
+                TRcBuf chunk(TRcBuf::Piece, it.ContiguousData(), it.ContiguousSize(), it.GetChunk());
+                retained.Insert(retained.End(), TRope(MakeIntrusive<TPipeChunkWithPayloadOwner>(std::move(chunk), owner)));
+            }
+            return retained;
+        }
+    }
+
+    bool TPushWithPayloadOwner::SerializeToArcadiaStream(NActors::TChunkSerializer* serializer) const {
+        if (!dynamic_cast<NActors::TAllocChunkSerializer*>(serializer)) {
+            return TEvPush::SerializeToArcadiaStream(serializer);
+        }
+
+        NActors::TAllocChunkSerializer buffer;
+        if (!TEvPush::SerializeToArcadiaStream(&buffer)) {
+            return false;
+        }
+        // Interconnect can destroy TEvPush immediately after preserializing it.
+        const auto retained = RetainPayloadOwner(buffer.Release({})->GetRope(), PayloadOwner);
+        return serializer->WriteRope(&retained);
+    }
+
+    std::optional<TRope> TPushWithPayloadOwner::SerializeToRope(IRcBufAllocator* allocator) const {
+        if (auto serialized = TEvPush::SerializeToRope(allocator)) {
+            return RetainPayloadOwner(*serialized, PayloadOwner);
+        }
+        return std::nullopt;
+    }
+
     class TClient : public TActorBootstrapped<TClient> {
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -815,8 +865,18 @@ namespace NTabletPipe {
                     Buffer = serializer.Release(Event->CreateSerializationInfo(false));
                 }
 
-                auto msg = MakeHolder<TEvTabletPipe::TEvPush>(tabletId, Type, Sender, Buffer, cookie,
-                    Buffer->GetSerializationInfo(), supportsDataInPayload);
+                THolder<TEvTabletPipe::TEvPush> msg;
+                if (const auto* owner = dynamic_cast<const TEventPayloadOwner*>(Event.Get()); owner && owner->PayloadOwner) {
+                    auto payloadOwner = owner->PayloadOwner;
+                    // The reserved request protobuf can be discarded once its inner buffer exists.
+                    Event.Destroy();
+                    msg = MakeHolder<TPushWithPayloadOwner>(tabletId, Type, Sender, Buffer, cookie,
+                        supportsDataInPayload, std::move(payloadOwner));
+                    Buffer.Reset();
+                } else {
+                    msg = MakeHolder<TEvTabletPipe::TEvPush>(tabletId, Type, Sender, Buffer, cookie,
+                        Buffer->GetSerializationInfo(), supportsDataInPayload);
+                }
 
                 if (SeqNo) {
                     msg->SetSeqNo(SeqNo);

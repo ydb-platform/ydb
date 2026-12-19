@@ -6,9 +6,8 @@
 
 namespace NKikimr::NColumnShard {
 
-TMediatorTimeCatchUp::TMediatorTimeCatchUp(const THashSet<ui64>& coordinators, ui64 lastPlannedStep)
+TMediatorTimeCatchUp::TMediatorTimeCatchUp(const THashSet<ui64>& coordinators)
     : Coordinators(coordinators)
-    , LastPlannedStep(lastPlannedStep)
 {
     if (Coordinators.empty()) {
         TargetStep = 0;
@@ -20,9 +19,7 @@ void TMediatorTimeCatchUp::OnNextReadStep(const ui64 coordinatorId, const ui64 n
     if (!HasReplied.insert(coordinatorId).second) {
         return;
     }
-    // A NoTx write could have committed one step beyond the last step observed by the previous generation.
-    const ui64 target = std::max(LastPlannedStep, nextReadStep) + 1;
-    TargetStep = TargetStep ? std::min(*TargetStep, target) : target;
+    TargetStep = TargetStep ? std::min(*TargetStep, nextReadStep) : nextReadStep;
 }
 
 TMediatorTimeCatchUp::TCheckResult TMediatorTimeCatchUp::Check(ui64 mediatorStep) const {

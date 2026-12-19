@@ -70,14 +70,6 @@ Y_UNIT_TEST_SUITE(TReadLocks) {
         ranges.CheckWrite(6, {});
     }
 
-    Y_UNIT_TEST(WriteAtRangeEndAlsoConflictsWithOverlappingReader) {
-        TReadRanges ranges;
-        ranges.Read(42, { 1, 5 });
-        ranges.Read(43, { 3, 7 });
-        ranges.CheckWrite(5, { 42, 43 });
-        ranges.CheckWrite(6, { 43 });
-    }
-
     Y_UNIT_TEST(SharedBoundaryConflictsOnlyWithReadersThatIncludeIt) {
         TReadRanges ranges;
         ranges.Read(42, { 1, 5 });

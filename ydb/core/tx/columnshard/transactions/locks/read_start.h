@@ -12,9 +12,8 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<arrow::Schema>, Schema);
     YDB_READONLY_DEF(std::shared_ptr<TPKRangesFilter>, Filter);
 
-    virtual bool DoCheckInteraction(const ui64 /*selfLockId*/, TInteractionsContext& /*context*/, TTxConflicts& /*conflicts*/,
-        TTxConflicts& /*notifications*/) const override {
-        return true;
+    TTxConflicts GetConflicts(ui64, const TInteractionsContext&) const override {
+        return {};
     }
 
     virtual std::shared_ptr<ITxEvent> DoBuildEvent() override;

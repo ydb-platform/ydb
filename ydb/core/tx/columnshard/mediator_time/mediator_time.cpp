@@ -12,14 +12,13 @@ void TMediatorTime::Register(const NKikimrSubDomains::TProcessingParams& process
     State = EState::WaitingForReadiness;
 }
 
-void TMediatorTime::RegisterAndStartCatchUp(
-    const NKikimrSubDomains::TProcessingParams& processingParams, ui64 lastPlannedStep, const NActors::TActorContext& ctx) {
+void TMediatorTime::RegisterAndStartCatchUp(const NKikimrSubDomains::TProcessingParams& processingParams, const NActors::TActorContext& ctx) {
     Register(processingParams, ctx);
     const THashSet<ui64> coordinators(processingParams.GetCoordinators().begin(), processingParams.GetCoordinators().end());
     for (const ui64 coordinatorId : coordinators) {
         ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvSubscribeReadStep(coordinatorId));
     }
-    CatchUp.emplace(coordinators, lastPlannedStep);
+    CatchUp = TMediatorTimeCatchUp(coordinators);
     YDB_LOG_INFO("",
         {"event", "mediator_time_catch_up_started"},
         {"coordinators", coordinators.size()});

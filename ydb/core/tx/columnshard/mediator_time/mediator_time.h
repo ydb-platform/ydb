@@ -43,8 +43,7 @@ public:
     }
 
     void Register(const NKikimrSubDomains::TProcessingParams& processingParams, const NActors::TActorContext& ctx);
-    void RegisterAndStartCatchUp(
-        const NKikimrSubDomains::TProcessingParams& processingParams, ui64 lastPlannedStep, const NActors::TActorContext& ctx);
+    void RegisterAndStartCatchUp(const NKikimrSubDomains::TProcessingParams& processingParams, const NActors::TActorContext& ctx);
     void Unregister(const NActors::TActorContext& ctx);
 
     bool Ready() const override {

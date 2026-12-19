@@ -51,6 +51,15 @@ public:
         return *Controller->GetTheOnlyShard();
     }
 
+    void RestartAndWaitForMediator() {
+        const ui64 step = Tablet().GetSnapshotOrdering().GetMaxObservedStep() + 10;
+        RebootTablet(Runtime, TTestTxConfig::TxTablet0, Sender);
+        AdvanceMediatorTime(Runtime, Sender, step);
+        Runtime.WaitFor("mediator caught up", [&] {
+            return Tablet().GetSnapshotOrdering().GetMaxObservedStep() >= step;
+        }, Timeout);
+    }
+
     auto BlockCommitCompletion() {
         return TBlockEvents<TEvTablet::TEvCommitResult>(Runtime, [this](const auto& ev) {
             if (ev->Get()->TabletID != TTestTxConfig::TxTablet0) {
@@ -509,6 +518,41 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.ExpectNoTxReply(shard.Sender);
     }
 
+    Y_UNIT_TEST(RestartIgnoresUncommittedNoTxSnapshot) {
+        TTestShard shard;
+        const auto step = shard.QueueNoTxWriteBehindSchemaChange();
+        shard.RestartAndWaitForMediator();
+
+        const auto& tablet = shard.Tablet();
+        UNIT_ASSERT_VALUES_EQUAL(
+            tablet.GetSnapshotOrdering().GetSnapshotForInternalModification(tablet.GetProgressTxController()), NOlap::TSnapshot(step, TxId));
+    }
+
+    Y_UNIT_TEST(RestartKeepsCompactionAfterCommittedNoTxWrite) {
+        TTestShard shard;
+        const auto step = shard.StartDistributedCommit();
+        shard.SubmitNoTxWrite(1, NEvWrite::EModificationType::Upsert);
+        shard.ExpectNoTxReply(shard.Sender);
+        shard.RestartAndWaitForMediator();
+
+        const auto& tablet = shard.Tablet();
+        UNIT_ASSERT_VALUES_EQUAL(
+            tablet.GetSnapshotOrdering().GetSnapshotForInternalModification(tablet.GetProgressTxController()), NOlap::TSnapshot(step, TxId + 2));
+    }
+
+    Y_UNIT_TEST(QueuedNoTxCommitSurvivesRestart) {
+        TTestShard shard;
+        const auto step = shard.QueueNoTxWriteBehindSchemaChange();
+        const auto queued = shard.Tablet().GetProgressTxController().GetLastPendingNoTxSnapshot().value();
+        shard.FinishDistributedCommit(step);
+        shard.ExpectNoTxReply(shard.Sender);
+        shard.RestartAndWaitForMediator();
+
+        auto restored = shard.Tablet().GetSnapshotOrdering();
+        UNIT_ASSERT(!restored.AdvanceNoTxCommitSnapshot(queued));
+        UNIT_ASSERT(restored.AdvanceNoTxCommitSnapshot({ queued.GetPlanStep(), queued.GetTxId() + 1 }));
+    }
+
     Y_UNIT_TEST(NoTxCommitSurvivesRestartBeforeReply) {
         TTestShard shard;
         const ui64 step = shard.PrepareFutureNoTxCommit();
@@ -746,6 +790,31 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.FinishDistributedCommit(step);
         shard.ExpectNoTxReply(shard.Sender);
         UNIT_ASSERT(operations.GetLockVerified(lockId).IsBroken());
+    }
+
+    Y_UNIT_TEST(ReadLockBreaksWhenScanReportsConflictAfterNoTxCommit) {
+        TTestShard shard;
+        const auto step = shard.QueueNoTxWriteBehindSchemaChange();
+        constexpr ui64 readerLockId = 123;
+        TBlockEvents<TEvPrivate::TEvReadFinished> readFinished(shard.Runtime, [](const auto& ev) {
+            return ev->Get()->TxId == readerLockId;
+        });
+
+        const auto readAt = NOlap::TSnapshot::MaxForPlanStep(step.Val() - 1);
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadKeyUnderLock(1, readerLockId, readAt), 0);
+        shard.Runtime.WaitFor("scan finished, conflict report held", [&] {
+            return !readFinished.empty();
+        }, Timeout);
+
+        shard.FinishDistributedCommit(step);
+        shard.ExpectNoTxReply(shard.Sender);
+        auto& operations = shard.Tablet().GetOperationsManager();
+        UNIT_ASSERT(!operations.GetLockVerified(readerLockId).IsBroken());
+
+        readFinished.Stop().Unblock();
+        shard.Runtime.WaitFor("late conflict report broke the read lock", [&] {
+            return operations.GetLockVerified(readerLockId).IsBroken();
+        }, Timeout);
     }
 
     Y_UNIT_TEST(ScanWaitsForNoTxCommitCompletion) {

@@ -2,6 +2,7 @@
 
 #include <ydb/core/tx/columnshard/blob_cache.h>
 #include <ydb/core/tx/columnshard/blobs_action/common/statistics.h>
+#include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/tracing/write_orbit.h>
@@ -12,6 +13,17 @@
 #include <utility>
 
 namespace NKikimr::NColumnShard {
+
+namespace {
+
+void RecordNoTxCommit(TSnapshotOrdering& ordering, const NOlap::TSnapshot& snapshot, NTabletFlatExecutor::TTransactionContext& txc) {
+    if (ordering.AdvanceNoTxCommitSnapshot(snapshot)) {
+        NIceDb::TNiceDb db(txc.DB);
+        Schema::SaveMaxCommittedNoTxSnapshot(db, snapshot);
+    }
+}
+
+}   // namespace
 
 TTxBlobsWritingFinished::TTxBlobsWritingFinished(
     TColumnShard* self, const std::shared_ptr<NOlap::IBlobsWritingAction>& blobWriteCompletion, TInsertedPortions&& portionsToInsert)
@@ -145,7 +157,7 @@ bool TWriteBase::RecordWriteForReadLocks(const TWriteResult& result, const TWrit
     }
     auto event = std::make_shared<NOlap::NTxInteractions::TEvWriteWriter>(
         pathId, result.GetPKBatchVerified(), Self->GetIndexOptional()->GetVersionedIndex().GetPrimaryKey());
-    Self->OperationsManager->AddEventForLock(*Self, op.GetLockId(), event);
+    Self->OperationsManager->AddEventForLock(op.GetLockId(), event);
     return true;
 }
 
@@ -175,7 +187,8 @@ void TWriteBase::FinishWrites() {
 }
 
 void TWriteWithLock::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) {
-    YDB_LOG_VERIFY(Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), Self->GetMinSnapshotForNewReads()));
+    YDB_LOG_ENSURE(Self->TablesManager.IsTableAvailableAt(PortionsToInsert.GetPathId(), Self->GetMinSnapshotForNewReads()),
+        {"pathId", PortionsToInsert.GetPathId()});
     const auto& first = PortionsToInsert.GetWriteResults().front();
     const auto operationId = first.GetWriteMeta().GetWriteId();
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
@@ -228,7 +241,7 @@ void TNoTxWrite::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const 
             portion.Finalize(Self, txc);
             granule.CommitImmediateOnExecute(txc, CommitSnapshot, portion.GetPortionInfo());
         }
-        Self->SnapshotOrdering.OnNoTxWriteCommitted(CommitSnapshot);
+        RecordNoTxCommit(Self->SnapshotOrdering, CommitSnapshot, txc);
     }
 
     for (const auto& result : PortionsToInsert.GetWriteResults()) {
@@ -335,7 +348,7 @@ void TQueuedNoTxWrite::Execute(TColumnShard& shard, const NOlap::TSnapshot& snap
         return;
     }
     operations.CommitTransactionOnExecute(shard, /*txId=*/0, lockId, txc, snapshot);
-    shard.SnapshotOrdering.OnNoTxWriteCommitted(snapshot);
+    RecordNoTxCommit(shard.SnapshotOrdering, snapshot, txc);
     TransactionTime = TInstant::Now() - start;
 }
 

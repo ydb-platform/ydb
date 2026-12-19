@@ -68,11 +68,7 @@ void TSnapshotOrdering::OnScanAdmitted(const NOlap::TSnapshot& snapshot) {
 }
 
 void TSnapshotOrdering::OnMediatorTimeReady() {
-    const auto endOfStep = NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
-    MaxAdmittedScanSnapshot = endOfStep;
-    // Catch-up covers even NoTx writes committed one step ahead before restart.
-    MaxCommittedNoTxSnapshot = endOfStep;
-    MaxInternalCommitSnapshot = NextValidSnapshot(endOfStep);
+    MaxAdmittedScanSnapshot = NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const {
@@ -119,14 +115,12 @@ NOlap::TSnapshot TSnapshotOrdering::GetNoTxSnapshotWithPendingTxs(const IPlanned
     return candidate;
 }
 
-void TSnapshotOrdering::OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot) {
-    MaxCommittedNoTxSnapshot = std::max(MaxCommittedNoTxSnapshot, snapshot);
-}
-
-NOlap::TSnapshot TSnapshotOrdering::AssignSnapshotForInternalModification(const IPlannedTxs& plannedTxs) {
-    const auto snapshot = GetSnapshotForInternalModification(plannedTxs);
-    MaxInternalCommitSnapshot = std::max(MaxInternalCommitSnapshot, snapshot);
-    return snapshot;
+bool TSnapshotOrdering::AdvanceNoTxCommitSnapshot(const NOlap::TSnapshot& snapshot) {
+    if (snapshot <= MaxCommittedNoTxSnapshot) {
+        return false;
+    }
+    MaxCommittedNoTxSnapshot = snapshot;
+    return true;
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const {
@@ -141,6 +135,14 @@ NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForInternalModification(const IPl
     const ui64 mediatorStep = MediatorTime.GetStepVerified();
     const auto candidate = mediatorStep > lowerBound.GetPlanStep() ? NOlap::TSnapshot(mediatorStep, 1) : NextValidSnapshot(lowerBound);
     return std::max(candidate, MaxInternalCommitSnapshot);
+}
+
+bool TSnapshotOrdering::AdvanceInternalCommitSnapshot(const NOlap::TSnapshot& snapshot) {
+    if (snapshot <= MaxInternalCommitSnapshot) {
+        return false;
+    }
+    MaxInternalCommitSnapshot = snapshot;
+    return true;
 }
 
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForWriteAbort(const IPlannedTxs& plannedTxs) const {

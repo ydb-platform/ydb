@@ -744,9 +744,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
         shard.RebootWithBlockedCoordinator(coordinatorReplies);
         const ui64 step = shard.Snapshot.GetPlanStep() + 1000000;
-        TBlockEvents<TEvMediatorTimecast::TEvWaitPlanStep> waits(shard.Runtime, [step](const auto& ev) {
-            return ev->Get()->PlanStep == step;
-        });
+        TBlockEvents<TEvMediatorTimecast::TEvWaitPlanStep> waits(shard.Runtime);
         TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::MaxForPlanStep(step));
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.AddRange(MakeTestRange({ 100, 200 }, true, true, shard.Table.Pk));
@@ -758,6 +756,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         shard.Runtime.WaitFor("scan plan step request", [&] {
             return !waits.empty();
         }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(waits.front()->Get()->PlanStep, step);
     }
 
     Y_UNIT_TEST(WriteWaitsForMediatorTime) {

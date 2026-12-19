@@ -51,9 +51,9 @@ public:
     NOlap::TSnapshot GetReadSnapshotForSnapshotlessWrite(
         const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const;
     NOlap::TSnapshot GetSnapshotForNoTxWrite(const IPlannedTxs& plannedTxs) const;
-    void OnNoTxWriteCommitted(const NOlap::TSnapshot& snapshot);
-    NOlap::TSnapshot AssignSnapshotForInternalModification(const IPlannedTxs& plannedTxs);
+    bool AdvanceNoTxCommitSnapshot(const NOlap::TSnapshot& snapshot);
     NOlap::TSnapshot GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const;
+    bool AdvanceInternalCommitSnapshot(const NOlap::TSnapshot& snapshot);
     NOlap::TSnapshot GetSnapshotForWriteAbort(const IPlannedTxs& plannedTxs) const;
 
     void OnScanAdmitted(const NOlap::TSnapshot& snapshot);

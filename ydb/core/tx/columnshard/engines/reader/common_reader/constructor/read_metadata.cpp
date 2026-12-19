@@ -149,7 +149,7 @@ void TReadMetadata::DoOnReadFinished(NColumnShard::TColumnShard& owner) const {
     if (!conflicts.IsEmpty()) {
         auto writer = std::make_shared<NOlap::NTxInteractions::TEvReadFinishedWriter>(
             TableMetadataAccessor->GetPathIdVerified().InternalPathId, conflicts);
-        owner.GetOperationsManager().AddEventForLock(owner, lock, writer);
+        owner.GetOperationsManager().AddEventForLock(lock, writer);
     }
 }
 

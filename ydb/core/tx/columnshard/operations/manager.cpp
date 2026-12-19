@@ -455,19 +455,10 @@ TConclusion<EOperationBehaviour> TOperationsManager::GetBehaviour(const NEvents:
 TOperationsManager::TOperationsManager() {
 }
 
-void TOperationsManager::AddEventForTx(
-    TColumnShard& owner, const ui64 txId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer) {
-    return AddEventForLock(owner, GetLockForTxVerified(txId), writer);
-}
-
-void TOperationsManager::AddEventForLock(
-    TColumnShard& /*owner*/, const ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer) {
+void TOperationsManager::AddEventForLock(ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer) {
     YDB_LOG_VERIFY(writer);
-    NOlap::NTxInteractions::TTxConflicts txNotifications;
-    NOlap::NTxInteractions::TTxConflicts txConflicts;
     auto& txLock = GetLockVerified(lockId);
-    writer->CheckInteraction(lockId, InteractionsContext, txConflicts, txNotifications);
-    for (auto& [commitLockId, breakLockIds] : txConflicts) {
+    for (const auto& [commitLockId, breakLockIds] : writer->GetConflicts(lockId, InteractionsContext)) {
         // if commitLockId not found, it means the conflicting tx is already committed or aborted
         if (GetLockOptional(commitLockId)) {
             GetLockVerified(commitLockId).AddBreakOnCommit(breakLockIds);
@@ -476,9 +467,6 @@ void TOperationsManager::AddEventForLock(
         if (txLock.IsCommitted(commitLockId)) {
             txLock.SetBroken();
         }
-    }
-    for (auto& [commitLockId, lockIdsToNotify] : txNotifications) {
-        GetLockVerified(commitLockId).AddNotifyOnCommit(lockIdsToNotify);
     }
     if (auto txEvent = writer->BuildEvent()) {
         NOlap::NTxInteractions::TTxEventContainer container(lockId, txEvent);

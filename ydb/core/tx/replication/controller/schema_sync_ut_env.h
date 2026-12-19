@@ -348,6 +348,11 @@ public:
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
     }
 
+    // Another replication into /Root/dst, without schema sync.
+    void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
+        CreateReplication(false, srcRoot, Source.GetEndpoint(), "root@builtin", name, ++NextTxId);
+    }
+
     // Schema barrier replies to workers wait at the service while held.
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
@@ -488,16 +493,16 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token) {
+    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token,
+            const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
-        const ui64 txId = 281474976715000;
         auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
         auto& tx = *request->Record.AddTransaction();
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
-        desc.SetName("replication");
+        desc.SetName(name);
         *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
 
         auto& runtime = Destination.GetRuntime();

@@ -1282,8 +1282,8 @@ public:
  *        needs more data (return -1).
  *   3. When all streams agree on the same doc_id, emit a match.
  *
- * Done() is true as soon as ANY stream is fully exhausted, since AND requires
- * all streams.
+ * Unscored compact searches stop at the first exhausted stream. Scoring
+ * requires reading all postings to compute document frequencies.
  *
  * The "ready" concept: a stream is "ready" when it has buffered data to read.
  * Streams without data are implicitly waiting for the next TEvReadResult.
@@ -1299,10 +1299,13 @@ class TAndOptimizedMergeAlgorithm : public IMergeAlgorithm<TDocId> {
     using TBase::WithFrequencies;
 
     std::deque<ui32> ReadyStreams;
+    const bool StopOnFirstEof;
 
 public:
-    TAndOptimizedMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams, bool withFrequencies, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+    TAndOptimizedMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
+        bool withFrequencies, bool compact, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
         : TBase(std::move(streams), std::numeric_limits<ui64>::max(), withFrequencies, keyColumnTypes)
+        , StopOnFirstEof(compact && !withFrequencies)
     {
     }
 
@@ -1334,7 +1337,7 @@ public:
     }
 
     bool Done() const override {
-        return FinishedTokens == TokenCount;
+        return StopOnFirstEof ? FinishedTokens > 0 : FinishedTokens == TokenCount;
     }
 
     // Move all currently matched streams past their current entry.
@@ -1356,6 +1359,9 @@ public:
     }
 
     void ConsumeRest() {
+        if (StopOnFirstEof) {
+            return;
+        }
         for(ui32 tokenIndex : ReadyStreams) {
             MatchedTokens.push_back(tokenIndex);
         }
@@ -1420,7 +1426,7 @@ public:
             YQL_ENSURE(MatchedTokens.back() < Streams.size(), "Matched token index out of bounds");
             TDocId candidate = Streams[MatchedTokens.back()]->GetLeastDocId();
 
-            while (!ReadyStreams.empty()) {
+            while (!ReadyStreams.empty() && !Done()) {
                 int compareSign = JumpToBest(candidate);
                 if (compareSign < 0) {
                     break;
@@ -2663,12 +2669,24 @@ private:
                 YQL_ENSURE(MatchedItemsCount <= static_cast<ui64>(Limit));
                 maxMatches = std::min<ui64>(maxMatches, Limit - MatchedItemsCount);
             }
-            if (maxMatches == 0) {
-                return;
+        }
+        auto matches = maxMatches ? MergeAlgo->FindMatches(maxMatches) : std::vector<TDocInfoPtr>{};
+        const bool done = MergeAlgo->Done();
+        if (done && !MainTableReader->GetWithRelevance()) {
+            // An exhausted intersection can leave other posting reads waiting for an ACK.
+            const auto& reads = ReadsState.GetReads();
+            for (auto it = reads.begin(); it != reads.end();) {
+                const auto& [readId, info] = *it++;
+                if (info.ReadKind == EReadKind_Word) {
+                    CancelRead(readId, info.ShardId);
+                    ReadsState.RemoveRead(readId);
+                }
             }
         }
-        auto matches = MergeAlgo->FindMatches(maxMatches);
-        const bool needsMore = matches.size() < maxMatches;
+        if (!maxMatches) {
+            return;
+        }
+        const bool needsMore = matches.size() < maxMatches && !done;
         MatchedItemsCount += matches.size();
         // An empty batch can finalize relevance scoring after the last posting read.
         FetchDocumentDetails(matches);
@@ -2914,6 +2932,7 @@ private:
             MergeAlgo = std::make_unique<TAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams),
                 MainTableReader->GetWithRelevance(),
+                IndexTableReader->GetIsCompact(),
                 MainTableReader->GetKeyColumnTypes()
             );
         } else {

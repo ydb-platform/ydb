@@ -22,22 +22,22 @@ namespace NYql::NDq {
     do { if (ActorSystem) { YDB_LOG_TRACE_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
                                 {"txId", TxId}, \
                                 {"task", TaskId}, \
-                                {"s", s}); } } while (0)
+                                {"s", TStringBuilder() << s}); } } while (0)
 #define CAMQ_LOG_D(s) \
     do { if (ActorSystem) { YDB_LOG_DEBUG_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
                                 {"txId", TxId}, \
                                 {"task", TaskId}, \
-                                {"s", s}); } } while (0)
+                                {"s", TStringBuilder() << s}); } } while (0)
 #define CAMQ_LOG_I(s) \
     do { if (ActorSystem) { YDB_LOG_INFO_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
                                 {"txId", TxId}, \
                                 {"task", TaskId}, \
-                                {"s", s}); } } while (0)
+                                {"s", TStringBuilder() << s}); } } while (0)
 #define CAMQ_LOG_W(s) \
     do { if (ActorSystem) { YDB_LOG_WARN_CTX_COMP(*ActorSystem, NKikimrServices::KQP_COMPUTE, "", \
                                 {"txId", TxId}, \
                                 {"task", TaskId}, \
-                                {"s", s}); } } while (0)
+                                {"s", TStringBuilder() << s}); } } while (0)
 
     class THardMemoryLimitException : public NKikimr::TMemoryLimitExceededException {
     };

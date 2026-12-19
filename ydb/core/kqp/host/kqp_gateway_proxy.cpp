@@ -2665,7 +2665,7 @@ public:
     {
         YQL_ENSURE(SessionCtx->Query().PreparingQuery);
 
-        const auto ops = GetAlterOperationKinds(&req);
+        const auto ops = GetColumnTableAlterOperationKinds(&req);
         if (ops.size() != 1) {
             IKqpGateway::TGenericResult errResult;
             errResult.AddIssue(NYql::TIssue("Unqualified alter column table request."));

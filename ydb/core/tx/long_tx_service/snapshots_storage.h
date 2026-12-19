@@ -109,8 +109,10 @@ class TRemoteSnapshotsStorage : public TThrRefBase {
 
 public:
     void Init(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& nodeIdToCollectionTime);
-    void UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime);
+    // Returns whether the update is fresh enough to advance the snapshot border.
+    bool UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime);
     void UpdateBorder(const TRowVersion& border);
+    void MarkNotReady();
     void Clear();
 
     class TView : public TInputRangeAdaptor<TView> {

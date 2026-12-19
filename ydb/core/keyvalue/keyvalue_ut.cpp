@@ -1241,6 +1241,22 @@ Y_UNIT_TEST(TestBasicWriteReadOverrun) {
     });
 }
 
+Y_UNIT_TEST(TestBasicWriteReadOverrunLimitBeyondValue) {
+    TTestContext tc;
+    RunTestWithReboots(tc.TabletIds, [&]() {
+        return tc.InitialEventsFilter.Prepare();
+    }, [&](const TString &dispatchName, std::function<void(TTestActorRuntime&)> setup, bool &activeZone) {
+        TFinalizer finalizer(tc);
+        tc.Prepare(dispatchName, setup, activeZone);
+        ExecuteWrite(tc, {{"k", "0123456789"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        // For key "k" the metadata estimation is 33 bytes, so a limit of 133 bytes leaves room
+        // for 100 bytes of data while the stored value is only 10 bytes long. The tablet must
+        // clamp the read to the value end instead of walking past the blob chain (which used
+        // to abort in TIndexRecord::GetReadItems); the whole value is returned with OVERRUN.
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "k", "0123456789", 0, 0, 0, 133);
+    });
+}
+
 Y_UNIT_TEST(TestWriteReadDeleteWithRestartsThenResponseOk) {
     TTestContext tc;
     RunTestWithReboots(tc.TabletIds, [&]() {

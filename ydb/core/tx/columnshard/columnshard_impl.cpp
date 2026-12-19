@@ -146,7 +146,7 @@ void TColumnShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActor
 
 void TColumnShard::RescheduleWaitingReads() {
     if (const std::optional<ui64> step = ScanGate.ReleaseReadableSnapshot(SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
-        WaitPlanStep(*step);
+        WaitForScanPlanStep(*step);
     }
 }
 

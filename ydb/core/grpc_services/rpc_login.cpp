@@ -70,11 +70,11 @@ public:
         case NKikimrIssues::TIssuesIds::ACCESS_DENIED:
             return ReplyErrorAndPassAway(Ydb::StatusIds::UNAUTHORIZED, issue.GetMessage(), TString(reason));
         case NKikimrIssues::TIssuesIds::UNEXPECTED:
-            return ReplyErrorAndPassAway(Ydb::StatusIds::INTERNAL_ERROR, issue.GetMessage());
+            return ReplyErrorAndPassAway(Ydb::StatusIds::INTERNAL_ERROR, issue.GetMessage(), TString(reason));
         case NKikimrIssues::TIssuesIds::DATABASE_NOT_EXIST:
             return ReplyErrorAndPassAway(Ydb::StatusIds::SCHEME_ERROR, "No database found");
         case NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE:
-            return ReplyErrorAndPassAway(Ydb::StatusIds::UNAVAILABLE, "SchemeShard is unreachable");
+            return ReplyErrorAndPassAway(Ydb::StatusIds::UNAVAILABLE, "SchemeShard is unreachable", issue.GetMessage());
         case NKikimrIssues::TIssuesIds::DEFAULT_ERROR:
             return ReplyErrorAndPassAway(Ydb::StatusIds::INTERNAL_ERROR, issue.GetMessage());
         case NKikimrIssues::TIssuesIds::YDB_AUTH_UNAVAILABLE:
@@ -88,7 +88,7 @@ public:
 
     void HandleResult(TEvSasl::TEvSaslPlainLoginResponse::TPtr& ev) {
         const auto& loginResult = *ev->Get();
-        ProcessLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken,
+        ProcessLoginResult(loginResult.Issue, loginResult.Reason, loginResult.Token, loginResult.SanitizedToken,
             loginResult.IsAdmin);
     }
 

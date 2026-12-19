@@ -50,6 +50,7 @@ protected:
     virtual void SendError(NKikimrIssues::TIssuesIds::EIssueCode issueCode, const std::string& message,
         NLogin::NSasl::EScramServerError scramErrorCode = NLogin::NSasl::EScramServerError::OtherError,
         const std::string& reason = "") const = 0;
+    void FailOnHashError(const TActorContext &ctx, const std::string& reason);
     void CleanupAndDie(const TActorContext &ctx);
 
 private:

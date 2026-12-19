@@ -1,9 +1,14 @@
+#include <ydb/core/security/login_page.h>
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/security/ut_common.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
+#include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/http/http_proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 
@@ -165,6 +170,44 @@ Y_UNIT_TEST_SUITE(WebLoginService) {
 }
 
 Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
+
+    Y_UNIT_TEST_TWIN(LoginKeepsInternalDetailsInAudit, LookupError) {
+        std::vector<std::string> lines;
+        TTestBasicRuntime runtime(1, false);
+        runtime.AuditLogBackends = CreateTestAuditLogBackends(lines);
+        TAppPrepare app;
+        app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
+        runtime.Initialize(app.Unwrap());
+        const auto cache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeSchemeCacheID(), cache);
+        const auto client = runtime.AllocateEdgeActor();
+        runtime.Send(runtime.Register(CreateWebLoginService()), client,
+            new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(MakeLoginRequest("alice", "password")));
+
+        auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(cache);
+        auto request = std::move(navigate->Get()->Request);
+        auto& entry = request->ResultSet.at(0);
+        if (LookupError) {
+            entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
+            request->ErrorCount = 1;
+        } else {
+            // Older SchemeShards publish users without hash parameters.
+            entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+            entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(TPathId(1, 1), TPathId(1, 1));
+            entry.DomainInfo->Users.try_emplace("alice");
+        }
+        runtime.Send(navigate->Sender, cache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+
+        const auto response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(client);
+        UNIT_ASSERT_STRINGS_EQUAL(response->Get()->Response->Status, "403");
+        UNIT_ASSERT_STRINGS_EQUAL(response->Get()->Response->Body, LookupError
+            ? R"({"error":"SchemeShard is unreachable"})" : R"({"error":"INTERNAL_ERROR"})");
+        runtime.WaitFor("LOGIN audit record", [&] { return !lines.empty(); }, TDuration::Seconds(5));
+        const auto line = FindAuditLine(lines, "component=grpc-login");
+        UNIT_ASSERT_STRING_CONTAINS(line, LookupError
+            ? "reason=SchemeShard is unreachable: Database lookup is temporarily unavailable"
+            : "reason=Authentication failed: user has no allowed hashes");
+    }
 
     void AuditLogLoginTest(TTestEnv& env, bool isUserAdmin) {
         const auto& lines = env.GetAuditLogLines();

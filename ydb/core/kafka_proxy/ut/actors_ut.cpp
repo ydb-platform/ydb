@@ -3,16 +3,22 @@
 
 #include <ydb/core/testlib/test_pq_client.h>
 #include <ydb/core/testlib/actor_helpers.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
+#include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/grpc_services/grpc_endpoint.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/kafka_proxy/kafka_messages.h>
+#include <ydb/core/kafka_proxy/kafka_events.h>
 #include <ydb/core/kafka_proxy/actors/actors.h>
 #include <ydb/core/kafka_proxy/actors/kafka_describe_configs_actor.h>
 #include <ydb/core/kafka_proxy/actors/kafka_fetch_actor.h>
 #include <ydb/core/kafka_proxy/actors/kafka_metadata_actor.h>
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/login/sasl/plain.h>
 #include <ydb/library/testlib/helpers.h>
 
 
@@ -581,6 +587,55 @@ namespace NKafka::NTests {
             Cerr << "Response: " << ev->Response.DebugString() << Endl;
             UNIT_ASSERT(ev->Status == EKafkaErrors::NONE_ERROR);
             UNIT_ASSERT_VALUES_EQUAL(ev->Response.partitioning_settings().min_active_partitions(), 1);
+        }
+    }
+
+    Y_UNIT_TEST_SUITE(KafkaLoginAudit) {
+        Y_UNIT_TEST_TWIN(BrokenHashDetailsAreNotSentToClient, Scram) {
+            std::vector<std::string> lines;
+            TTestBasicRuntime runtime(1, false);
+            runtime.AuditLogBackends = Tests::CreateTestAuditLogBackends(lines);
+            TAppPrepare app;
+            app.AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
+            runtime.Initialize(app.Unwrap());
+            runtime.GetAppData().TenantName = "/Root";
+            const auto cache = runtime.AllocateEdgeActor();
+            runtime.RegisterService(MakeSchemeCacheID(), cache);
+
+            NKikimrConfig::TKafkaProxyConfig config;
+            auto context = std::make_shared<TContext>(config);
+            context->ConnectionId = runtime.AllocateEdgeActor();
+            context->AuthenticationStep = EAuthSteps::WAIT_AUTH;
+            context->SaslMechanism = Scram ? "SCRAM-SHA-256" : "PLAIN";
+            const auto actor = runtime.Register(CreateKafkaSaslAuthActor(context,
+                std::make_shared<TSockAddrInet>("127.0.0.1", 1234), {}));
+            const std::string message = Scram
+                ? "n,,n=alice,r=clientNonce" : NLogin::NSasl::BuildSaslPlainAuthMsg("alice@/Root", "password");
+            auto auth = std::make_shared<TSaslAuthenticateRequestData>();
+            auth->AuthBytes = TKafkaRawBytes(message.data(), message.size());
+            runtime.Send(actor, context->ConnectionId, new TEvKafka::TEvAuthRequest(1, {nullptr, auth}),
+                0, /*viaActorSystem=*/true);
+
+            // Kafka resolves the database first, then SASL requests the user's hash parameters.
+            for (const bool sync : {false, true}) {
+                auto navigate = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(cache);
+                auto request = std::move(navigate->Get()->Request);
+                auto& entry = request->ResultSet.at(0);
+                UNIT_ASSERT_VALUES_EQUAL(entry.SyncVersion, sync);
+                entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+                entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(TPathId(1, 1), TPathId(1, 1));
+                entry.DomainInfo->Users["alice"][NLoginProto::EHashType::ScramSha256] = "4096:";
+                runtime.Send(navigate->Sender, cache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+            }
+
+            const auto result = runtime.GrabEdgeEvent<TEvKafka::TEvAuthResult>(context->ConnectionId);
+            const auto& response = result->Get()->ClientResponse;
+            UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, EKafkaErrors::SASL_AUTHENTICATION_FAILED);
+            const auto data = std::static_pointer_cast<TSaslAuthenticateResponseData>(response->Response);
+            UNIT_ASSERT_VALUES_EQUAL(data->ErrorMessage.value(), "Authentication failure. INTERNAL_ERROR");
+            runtime.WaitFor("LOGIN audit record", [&] { return !lines.empty(); }, TDuration::Seconds(5));
+            const auto line = Tests::FindAuditLine(lines, "component=kafka-login");
+            UNIT_ASSERT_STRING_CONTAINS(line, "reason=Authentication failed: user has broken Scram hash");
         }
     }
 

@@ -132,6 +132,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
     case NKikimrIssues::TIssuesIds::UNEXPECTED: {
         status = Ydb::StatusIds::INTERNAL_ERROR;
         errorMessage = issue.GetMessage();
+        errorDetails = reason;
         break;
     }
     case NKikimrIssues::TIssuesIds::DATABASE_NOT_EXIST: {
@@ -142,6 +143,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
     case NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE: {
         status = Ydb::StatusIds::UNAVAILABLE;
         errorMessage = "SchemeShard is unreachable";
+        errorDetails = issue.GetMessage();
         break;
     }
     case NKikimrIssues::TIssuesIds::DEFAULT_ERROR: {
@@ -182,7 +184,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(const NYql::TIssue& issue, const std
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslPlainLoginResponse::TPtr& ev, const NActors::TActorContext& ctx) {
     auto& loginResult = *ev->Get();
-    HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
+    HandleLoginResult(loginResult.Issue, loginResult.Reason, loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslPlainLdapLoginResponse::TPtr& ev, const NActors::TActorContext& ctx) {
@@ -196,7 +198,7 @@ void TKafkaSaslAuthActor::HandleLoginResult(TEvSasl::TEvSaslScramFinalServerResp
     ClientAuthData.UserName = std::move(loginResult.AuthcId);
     ScramAuthActor = TActorId();
 
-    HandleLoginResult(loginResult.Issue, "", loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
+    HandleLoginResult(loginResult.Issue, loginResult.Reason, loginResult.Token, loginResult.SanitizedToken, loginResult.IsAdmin, ctx);
 }
 
 void TKafkaSaslAuthActor::Handle(NKikimr::TEvTicketParser::TEvAuthorizeTicketResult::TPtr& ev, const NActors::TActorContext& ctx) {

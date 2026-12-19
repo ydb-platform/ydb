@@ -2002,6 +2002,32 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             FormatResultSetYson(execute("SELECT k,a,g FROM Building ORDER BY k;").GetResultSet(0)));
     }
 
+    Y_UNIT_TEST(AlterAddRejectsSystemColumnBeforeBuild) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto client = kikimr.GetQueryClient();
+        ExecuteOnRuntime(kikimr, client, "CREATE TABLE Building(k Int32 NOT NULL, PRIMARY KEY(k));");
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        size_t builds = 0;
+        auto observeBuilds = runtime.AddObserver<NSchemeShard::TEvIndexBuilder::TEvCreateRequest>([&](const auto&) { ++builds; });
+        const auto result = ExecuteOnRuntime(kikimr, client, R"(
+            PRAGMA kikimr.EnableSystemColumns = "true";
+            ALTER TABLE Building ADD COLUMN g Uint64 GENERATED ALWAYS AS (_yql_partition_id) STORED;
+        )", false);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "references an unknown column: _yql_partition_id");
+        UNIT_ASSERT_VALUES_EQUAL(builds, 0u);
+    }
+
+    Y_UNIT_TEST(AlterAddUsesTableColumnWithSystemColumnsEnabled) {
+        TTestFixture fixture("CREATE TABLE TestTable(k Int32 NOT NULL, a Int32, PRIMARY KEY(k));",
+            "UPSERT INTO TestTable(k,a) VALUES(1,10);");
+        fixture.Exec(R"(
+            PRAGMA kikimr.EnableSystemColumns = "true";
+            ALTER TABLE TestTable ADD COLUMN g Int32 GENERATED ALWAYS AS (a + 1) STORED;
+        )");
+        fixture.Check("SELECT k,g FROM TestTable;", "[[1;[11]]]");
+    }
+
     Y_UNIT_TEST(AlterAddRejectsCurrentActorIdBeforeBuild) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();

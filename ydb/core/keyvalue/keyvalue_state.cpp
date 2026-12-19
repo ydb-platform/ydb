@@ -2466,11 +2466,12 @@ bool PrepareOneRead(const TString &key, TIndexRecord &indexRecord, ui64 offset, 
         {
             return true;
         }
-        if (cmdLimitBytes) {
-            size = std::min(intermediate->TotalSizeLimit, cmdLimitBytes) - intermediate->TotalSize - metaDataSize;
-        } else {
-            size = intermediate->TotalSizeLimit - intermediate->TotalSize - metaDataSize;
-        }
+        const ui64 sizeLimit = cmdLimitBytes
+            ? std::min(intermediate->TotalSizeLimit, cmdLimitBytes)
+            : intermediate->TotalSizeLimit;
+        // recSize reserves ErrorMessageSizeEstimation bytes even for a short read, so the space left may exceed the
+        // requested size
+        size = std::min(size, sizeLimit - intermediate->TotalSize - metaDataSize);
         isOverRun = true;
     }
 

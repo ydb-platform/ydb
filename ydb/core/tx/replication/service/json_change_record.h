@@ -29,6 +29,11 @@ public:
     ui64 GetTxId() const override;
     EKind GetKind() const override;
 
+    bool IsChecksumControl() const {
+        return JsonBody.GetMap().size() == 1
+            && (JsonBody["checksum_checkpoint"].IsMap() || JsonBody["checksum_result"].IsMap());
+    }
+
     void Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TChange& record, TMemoryPool& pool) const;
 
     TConstArrayRef<TCell> GetKey(TMemoryPool& pool) const;

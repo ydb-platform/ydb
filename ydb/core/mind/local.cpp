@@ -4,6 +4,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/hive.h>
+#include <ydb/core/base/pool_cpu_limit.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
@@ -1200,7 +1201,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
                     coresUsed = info.GetCoresUsed();
                 } else {
                     for (const auto& poolInfo : info.poolstats()) {
-                        coresUsed += poolInfo.usage() * poolInfo.limit();
+                        coresUsed += poolInfo.usage() * GetPoolCpuLimitMicroCores(poolInfo) / MicroCoresPerCore;
                     }
                 }
                 CpuUsage = coresUsed / availableCores;
@@ -1208,7 +1209,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
 
             if (static_cast<ui32>(info.PoolStatsSize()) > AppData()->UserPoolId) {
                 const auto& poolStats(info.GetPoolStats(AppData()->UserPoolId));
-                UserPoolLimit = poolStats.limit() * 1'000'000; // microseconds
+                UserPoolLimit = GetPoolCpuLimitMicroCores(poolStats);
                 UserPoolUsage = poolStats.usage() * UserPoolLimit; // microseconds
             }
 

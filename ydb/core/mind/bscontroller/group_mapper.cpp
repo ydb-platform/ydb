@@ -815,14 +815,9 @@ namespace NKikimr::NBsController {
                     auto& diskCandidatesInRealm = DiskCandidates[pRealmIdx];
                     for (auto jt = diskCandidatesInRealm.begin(); jt != diskCandidatesInRealm.end(); ++jt) {
                         auto domain = jt->second;
-                        // sort disks in domain by DiskIsBetter metric
-                        // DiskIsBetter() is not suitable for std::sort, better ordering required
-                        // std::sort(domain.begin(), domain.end(), [this](const TPDiskInfo* left, const TPDiskInfo* right) {
-                        //     return this->DiskIsBetter(*left, *right);
-                        // });
-
-                        for (ui32 i = 0; i < domain.size(); ++i) {
-                            if (DiskIsBetter(*domain[0], *domain[i])) {
+                        // Keep the preferred disk first. DiskIsBetter is not a strict ordering.
+                        for (ui32 i = 1; i < domain.size(); ++i) {
+                            if (DiskIsBetter(*domain[i], *domain[0])) {
                                 std::swap(domain[0], domain[i]);
                             }
                         }

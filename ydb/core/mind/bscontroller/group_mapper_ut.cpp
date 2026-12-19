@@ -856,7 +856,7 @@ Y_UNIT_TEST_SUITE(TGroupMapperTest) {
     Y_UNIT_TEST(LayoutRepairReservesWeightedSlotsOnlyOnSuccess) {
         const auto geometry = TTestContext::CreateGroupGeometry(TBlobStorageGroupType::ErasureNone, 1, 2, 1);
         TGroupMapper mapper(geometry);
-        for (ui32 nodeId = 1; nodeId <= 3; ++nodeId) {
+        for (ui32 nodeId = 1; nodeId <= 4; ++nodeId) {
             const bool occupied = nodeId <= 2;
             UNIT_ASSERT(mapper.RegisterPDisk({
                 .PDiskId = TPDiskId(nodeId, 1),
@@ -864,7 +864,7 @@ Y_UNIT_TEST_SUITE(TGroupMapperTest) {
                 .Usable = true,
                 .NumActiveSlots = occupied ? 2u : 0u,
                 .NumActiveUnits = occupied ? 2u : 0u,
-                .ExpectedSlotCount = occupied ? 2u : 1u,
+                .ExpectedSlotCount = nodeId == 4 ? 1u : 2u,
                 .SlotSizeInUnits = occupied ? 1u : 2u,
                 .Groups = occupied ? TStackVec<ui32, 16>{1} : TStackVec<ui32, 16>{},
                 .Operational = true,
@@ -875,7 +875,7 @@ Y_UNIT_TEST_SUITE(TGroupMapperTest) {
         const TVDiskIdShort replaced(0, 0, 0);
         TString error;
         UNIT_ASSERT(!mapper.TargetMisplacedVDisk(TGroupId::FromValue(1), group, replaced,
-                                                 {TPDiskId(3, 1)}, 2, 0, true, {}, error));
+                                                 {TPDiskId(3, 1), TPDiskId(4, 1)}, 2, 0, true, {}, error));
         UNIT_ASSERT_EQUAL(group, original);
         const auto target = mapper.TargetMisplacedVDisk(TGroupId::FromValue(1), group, replaced, {}, 2, 0, true, {}, error);
         UNIT_ASSERT_C(target.has_value(), error);

@@ -1,6 +1,11 @@
+#include <ydb/library/testlib/helpers.h>
+
+#include <ydb/library/yql/dq/opt/dq_opt_join.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 
+#include <yql/essentials/ast/yql_ast.h>
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -41,6 +46,63 @@ const TTypeAnnotationNode::TListType& AnnotateLeftJoin(TExprContext& ctx, TStrin
 } // namespace
 
 Y_UNIT_TEST_SUITE(DqHashJoinInterface) {
+    Y_UNIT_TEST_TWIN(BlockJoinCastsKeepTableLabels, ShuffleElimination) {
+        using namespace NNodes;
+
+        // Both inputs have two labels. The first predicate widens b.k, the second widens c.k.
+        auto ast = ParseAst(R"(
+            (
+                (let lhs (AsStruct '('a.k (Int64 '1)) '('b.k (Int32 '2))))
+                (let rhs (AsStruct '('c.k (Int32 '1)) '('d.k (Int64 '2))))
+                (let l (DqStage '() (lambda '() (ToFlow (AsList lhs))) '()))
+                (let r (DqStage '() (lambda '() (ToFlow (AsList rhs))) '()))
+                (return (DqJoin (DqCnUnionAll (TDqOutput l '0)) (DqCnUnionAll (TDqOutput r '0))
+                    '('a 'b) '('c 'd) 'Inner '('('b 'k 'd 'k) '('a 'k 'c 'k))
+                    '('b.k 'a.k) '('d.k 'c.k) 'GraceJoin
+                    '('('b 'k) '('a 'k)) '('('d 'k) '('c 'k))))
+            )
+        )");
+        UNIT_ASSERT_C(ast.IsOk(), ast.Issues.ToString());
+        TExprContext ctx;
+        TExprNode::TPtr join;
+        UNIT_ASSERT_C(CompileExpr(*ast.Root, join, ctx, nullptr, nullptr), ctx.IssueManager.GetIssues().ToString());
+
+        TTypeAnnotationContext types;
+        auto core = CreateExtCallableTypeAnnotationTransformer(types);
+        auto dq = CreateDqTypeAnnotationTransformer();
+        auto callable = CreateFunctorTransformer([&](const TExprNode::TPtr& node, TExprNode::TPtr& output, TExprContext& ctx) {
+            return dq->CanParse(*node) ? dq->Transform(node, output, ctx) : core->Transform(node, output, ctx);
+        });
+        auto annotator = CreateTypeAnnotationTransformer(TAutoPtr<IGraphTransformer>(callable.Release()), types);
+        auto annotate = [&](TExprNode::TPtr& node) {
+            UNIT_ASSERT_C(InstantTransform(*annotator, node, ctx) == IGraphTransformer::TStatus::Ok,
+                ctx.IssueManager.GetIssues().ToString());
+        };
+        struct : IOptimizationContext {
+            void RemapNode(const TExprNode&, const TExprNode::TPtr&) override {}
+        } optCtx;
+        auto build = [&](const TDqJoin& node) {
+            return DqBuildHashJoin(node, EHashJoinMode::Grace, ctx, optCtx, types,
+                ShuffleElimination, /*shuffleEliminationWithMap=*/true, /*useBlockHashJoin=*/true);
+        };
+
+        annotate(join);
+        auto rewritten = build(TDqJoin(join)).Ptr();
+        annotate(rewritten);
+        UNIT_ASSERT(IsSameAnnotation(*join->GetTypeAnn(), *rewritten->GetTypeAnn()));
+
+        auto physical = build(TCoExtractMembers(rewritten).Input().Cast<TDqJoin>()).Ptr();
+        annotate(physical);
+        const auto stage = TDqCnUnionAll(physical).Output().Stage();
+        UNIT_ASSERT(stage.Program().Body().Maybe<TDqPhyBlockHashJoin>());
+        const auto left = stage.Inputs().Item(0).Cast<TDqCnHashShuffle>().KeyColumns();
+        const auto right = stage.Inputs().Item(1).Cast<TDqCnHashShuffle>().KeyColumns();
+        UNIT_ASSERT_VALUES_EQUAL(left.Item(0).Value(), "b._yql_dq_key_left_0");
+        UNIT_ASSERT_VALUES_EQUAL(left.Item(1).Value(), "a.k");
+        UNIT_ASSERT_VALUES_EQUAL(right.Item(0).Value(), "d.k");
+        UNIT_ASSERT_VALUES_EQUAL(right.Item(1).Value(), "c._yql_dq_key_right_1");
+    }
+
     Y_UNIT_TEST(SettingsEntriesRequireValues) {
         for (const bool block : {false, true}) {
             for (const bool withValue : {false, true}) {

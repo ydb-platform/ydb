@@ -564,11 +564,13 @@ TStatus ConstraintDqJoin(const TExprNode::TPtr& input, TExprContext& ctx) {
             const auto rightLabel = keyTuple.RightLabel().Value();
 
             leftJoinKeys.emplace_back(
-                join.LeftLabel().Maybe<TCoAtom>() || keyTuple.LeftColumn().Value().starts_with("_yql_dq_key_left_") ?
+                join.LeftLabel().Maybe<TCoAtom>() ||
+                (join.LeftLabel().Maybe<TCoVoid>() && keyTuple.LeftColumn().Value().starts_with("_yql_dq_key_left_")) ?
                     keyTuple.LeftColumn().Value() : fullColumnName(leftLabel, keyTuple.LeftColumn().Value()));
 
             rightJoinKeys.emplace_back(
-                join.RightLabel().Maybe<TCoAtom>() || keyTuple.RightColumn().Value().starts_with("_yql_dq_key_right_") ?
+                join.RightLabel().Maybe<TCoAtom>() ||
+                (join.RightLabel().Maybe<TCoVoid>() && keyTuple.RightColumn().Value().starts_with("_yql_dq_key_right_")) ?
                     keyTuple.RightColumn().Value() : fullColumnName(rightLabel, keyTuple.RightColumn().Value()));
         }
 

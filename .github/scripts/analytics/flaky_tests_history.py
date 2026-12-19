@@ -23,6 +23,32 @@ def _dedupe_history_rows(rows):
 BASE_DATE = datetime.date(1970, 1, 1)
 DEFAULT_DAYS_BACK = 30  # cold start when branch has no flaky_tests_window history
 MAX_RESUME_GAP_DAYS = 180  # safety cap on incremental resume if collection was paused a long time
+# Runs outside this list never enter the daily summary or fast-unmute counts.
+HISTORY_JOB_NAMES = (
+    'Nightly-run',
+    'Regression-run',
+    'Regression-run_Large',
+    'Regression-run_Small_and_Medium',
+    'Regression-run_compatibility',
+    'Regression-whitelist-run',
+    'Postcommit_relwithdebinfo',
+    'Postcommit_asan',
+)
+
+
+def _sql_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def history_runs_where_sql(build_type, branch):
+    """Job, branch and pull filter shared by the daily summary and fast-unmute."""
+    jobs = ', '.join(_sql_quote(name) for name in HISTORY_JOB_NAMES)
+    return (
+        f"job_name in ({jobs})"
+        f" and build_type = {_sql_quote(build_type)}"
+        f" and branch = {_sql_quote(branch)}"
+        " and (pull IS NULL OR NOT String::Contains(pull, 'manual'))"
+    )
 
 
 def parse_arguments():
@@ -90,11 +116,12 @@ def determine_start_date(ydb_wrapper, test_runs_table, flaky_tests_table, build_
     
     Logic:
     1. If start_date_override is provided, use it (must be <= end_date)
-    2. If history exists, continue from max(date_window) (incremental; no cold-start cap),
-       but never look back further than MAX_RESUME_GAP_DAYS even if collection was
-       paused for a long time — avoids re-creating the unbounded-backfill problem this
-       cold-start rework was meant to fix, at the cost of leaving an un-backfilled gap
-       in the rare case collection was dormant that long.
+    2. If history exists, continue from max(date_window) (incremental; no cold-start cap).
+       If that day is already today, also reopen yesterday: a job still running past
+       midnight uploads those runs only when it finishes. Never look back further than
+       MAX_RESUME_GAP_DAYS even if collection was paused for a long time — avoids
+       re-creating the unbounded-backfill problem this cold-start rework was meant to
+       fix, at the cost of leaving an un-backfilled gap if collection was dormant that long.
     3. If no history, check test_runs_table for min_run_date, capped at DEFAULT_DAYS_BACK
     4. Default cold start to DEFAULT_DAYS_BACK ago from end_date
     """
@@ -115,6 +142,10 @@ def determine_start_date(ydb_wrapper, test_runs_table, flaky_tests_table, build_
         # Incremental resume: continue from the last stored day (do not apply cold-start
         # lookback), capped so a long-dormant branch cannot trigger an unbounded backfill.
         start_date = min(max_date_window, end_date)
+        # A job still running after midnight uploads yesterday only when it finishes.
+        # Once today is stored, resume would skip that day and drop those runs.
+        if start_date >= end_date:
+            start_date = end_date - datetime.timedelta(days=1)
         if start_date < max_resume_start_date:
             print(
                 f'⚠️  Last recorded date_window ({start_date}) is more than {MAX_RESUME_GAP_DAYS} days '
@@ -190,19 +221,7 @@ def build_history_query(date, test_runs_table, testowners_table, build_type, bra
                     where
                         run_timestamp >= Date('{date}')
                         and run_timestamp < Date('{date}') + Interval("P1D")
-                        and job_name in (
-                            'Nightly-run',
-                            'Regression-run',
-                            'Regression-run_Large',
-                            'Regression-run_Small_and_Medium',
-                            'Regression-run_compatibility',
-                            'Regression-whitelist-run',
-                            'Postcommit_relwithdebinfo', 
-                            'Postcommit_asan'
-                        ) 
-                        and build_type = '{build_type}'
-                        and branch = '{branch}'
-                        and (pull IS NULL OR NOT String::Contains(pull, 'manual'))
+                        and {history_runs_where_sql(build_type, branch)}
                     order by full_name,run_timestamp desc
                 ) as hist
                 ON test_and_date.full_name=hist.full_name

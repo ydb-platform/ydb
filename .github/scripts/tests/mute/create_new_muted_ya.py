@@ -41,6 +41,7 @@ from mute.naming import mute_file_line_to_tests_monitor_full_name
 from mute.mute_utils import dedicated_relative
 from mute.llm_debug_comment import post_llm_debug_comment
 from mute.fast_unmute_pipeline import enter_fast_unmute_grace_for_unmuted_tests
+from flaky_tests_history import history_runs_where_sql
 from ydb_wrapper import YDBWrapper
 from github_issue_utils import DEFAULT_BUILD_TYPE, canonical_team_slug, make_profile_id
 
@@ -417,6 +418,86 @@ def load_manual_unmute_full_names(ydb_wrapper, branch, build_type):
         logging.warning('Failed to load fast_unmute_active: %s — manual fast-unmute disabled', exc)
         return set()
     return {row['full_name'] for row in rows if row.get('full_name')}
+
+
+_LIVE_STATUS_FIELD = {
+    'passed': 'pass_count',
+    'failure': 'fail_count',
+    'mute': 'mute_count',
+    'skipped': 'skip_count',
+}
+
+
+def fast_unmute_is_stable(pass_count, fail_count, mute_count, min_runs):
+    runs = pass_count + fail_count + mute_count
+    return runs >= min_runs and (fail_count + mute_count) == 0
+
+
+# tests_monitor.py marks a ya chunk on full_name. "chunk" inside a test name is not one.
+_IS_TEST_CHUNK_RE = re.compile(r']? chunk|sole chunk|chunk chunk|chunk\+chunk')
+
+
+def rows_from_status_counts(full_names, status_rows):
+    """One monitor-shaped row per fast-unmute name. Missing names stay at zero."""
+    by_name = {}
+    for full_name in full_names:
+        suite_folder, _, test_name = full_name.rpartition('/')
+        by_name[full_name] = {
+            'full_name': full_name,
+            'suite_folder': suite_folder,
+            'test_name': test_name,
+            'pass_count': 0,
+            'fail_count': 0,
+            'mute_count': 0,
+            'skip_count': 0,
+            'is_test_chunk': int(bool(_IS_TEST_CHUNK_RE.search(full_name))),
+        }
+    for row in status_rows:
+        full_name = row.get('full_name')
+        if not full_name and row.get('suite_folder') and row.get('test_name'):
+            full_name = row['suite_folder'] + '/' + row['test_name']
+        bucket = by_name.get(full_name)
+        if bucket is None:
+            continue
+        field = _LIVE_STATUS_FIELD.get(row.get('status'))
+        if field is None:
+            continue
+        bucket[field] += int(row.get('n') or 0)
+    return list(by_name.values())
+
+
+def load_manual_unmute_live_counts(ydb_wrapper, branch, build_type, full_names, window_days):
+    """Count fast-unmute runs from test_runs at decision time, not from the daily summary."""
+    names = sorted(full_names)
+    if not names:
+        return []
+    try:
+        table_path = ydb_wrapper.get_table_path('test_results')
+    except KeyError:
+        logging.warning('test_results not registered — skip fast-unmute this run')
+        return None
+
+    lookback_days = max(int(window_days) - 1, 0)
+    quoted_names = ', '.join("'" + name.replace("'", "''") + "'" for name in names)
+    query = f"""
+    SELECT
+        suite_folder,
+        test_name,
+        status,
+        COUNT(*) AS n
+    FROM `{table_path}`
+    WHERE run_timestamp >= CurrentUtcDate() - {lookback_days} * Interval("P1D")
+        AND run_timestamp < CurrentUtcDate() + Interval("P1D")
+        AND {history_runs_where_sql(build_type, branch)}
+        AND suite_folder || '/' || test_name IN ({quoted_names})
+    GROUP BY suite_folder, test_name, status
+    """
+    try:
+        status_rows = ydb_wrapper.execute_scan_query(query, query_name='manual_unmute_live_counts')
+    except Exception as exc:
+        logging.warning('Failed to load live fast-unmute counts: %s — skip this run', exc)
+        return None
+    return rows_from_status_counts(names, status_rows)
 
 
 def is_chunk_test(test):
@@ -996,7 +1077,7 @@ def apply_and_add_mutes(
                     )
                     manual_zero_rows.append(test)
                     continue
-                stable_ok = total_runs_pf_m >= manual_unmute_min_runs and total_fails == 0
+                stable_ok = fast_unmute_is_stable(p, f, m, manual_unmute_min_runs)
                 logging.info(
                     'FAST_UNMUTE_CHECK: %s - runs(p+f+m):%s, fails:%s, min_runs:%s, window_days=%s, '
                     'path:fast-unmute, result:%s',
@@ -1724,10 +1805,17 @@ def mute_worker(args):
         if manual_unmute_window_days and manual_unmute_min_runs:
             manual_unmute_full_names = load_manual_unmute_full_names(ydb_wrapper, args.branch, build_type)
             if manual_unmute_full_names:
-                aggregated_for_manual_unmute = aggregate_test_data(all_data, manual_unmute_window_days)
+                aggregated_for_manual_unmute = load_manual_unmute_live_counts(
+                    ydb_wrapper,
+                    args.branch,
+                    build_type,
+                    manual_unmute_full_names,
+                    manual_unmute_window_days,
+                )
                 logging.info(
                     f"Manual fast-unmute: window={manual_unmute_window_days}d, min_runs={manual_unmute_min_runs}, "
-                    f"tests={len(manual_unmute_full_names)}"
+                    f"tests={len(manual_unmute_full_names)}, live_rows="
+                    f"{0 if not aggregated_for_manual_unmute else len(aggregated_for_manual_unmute)}"
                 )
 
         logging.info(f"Aggregated data: mute={len(aggregated_for_mute)}, unmute={len(aggregated_for_unmute)}, delete={len(aggregated_for_delete)}")

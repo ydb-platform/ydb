@@ -26,6 +26,20 @@ using namespace NYdb::NQuery;
 using namespace fmt::literals;
 
 Y_UNIT_TEST_SUITE(KqpQueryService) {
+    Y_UNIT_TEST(UnsupportedModuleDDL) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+        for (const auto* sql : {
+                 "CREATE MODULE `/Root/geo` WITH (TYPE = 'wasm') FROM `/Root/packages`;",
+                 "CREATE MODULE `/Root/geo` WITH (TYPE = 'wasm') FROM storage.`geo/v3/geo.tar`;",
+                 "DROP MODULE `/Root/geo`;"}) {
+            const auto result = db.ExecuteQuery(sql, TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_UNSUPPORTED), result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Unsupported object type");
+        }
+    }
+
     Y_UNIT_TEST(SessionFromPoolError) {
         auto kikimr = DefaultKikimrRunner();
         auto settings = NYdb::NQuery::TClientSettings().Database("WrongDB");

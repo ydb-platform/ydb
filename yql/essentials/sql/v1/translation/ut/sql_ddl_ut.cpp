@@ -2,7 +2,79 @@
 
 #include <yql/essentials/sql/v1/translation/sql.h>
 
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
+
 using namespace NSQLTranslationV1;
+
+Y_UNIT_TEST_SUITE(ModuleDDL) {
+Y_UNIT_TEST(CreateFromExternalDataSource) {
+    const auto res = SqlToYql(R"sql(
+        USE plato;
+        PRAGMA TablePathPrefix = "/Root/app";
+        CREATE MODULE `/Root/app/udfs/geo` WITH (TYPE = "wasm")
+        FROM `module_storage`.`geo/v3/geo.tar`;
+    )sql", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, "createObject");
+    UNIT_ASSERT_STRING_CONTAINS(program, "MODULE");
+    UNIT_ASSERT_STRING_CONTAINS(program, "/Root/app/udfs/geo");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"type" '"wasm")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"data_source" '"/Root/app/module_storage")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"object_key" '"geo/v3/geo.tar")#");
+    UNIT_ASSERT(!program.Contains("source_table"));
+}
+
+Y_UNIT_TEST(CreateFromTable) {
+    const auto res = SqlToYqlWithAnsiLexer(R"sql(
+        USE plato;
+        PRAGMA TablePathPrefix = '/Root/app';
+        CREATE MODULE geo WITH (TYPE = 'wasm') FROM `geo.package`;
+    )sql", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, "createObject");
+    UNIT_ASSERT_STRING_CONTAINS(program, "/Root/app/geo");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"source_table" '"/Root/app/geo.package")#");
+    UNIT_ASSERT(!program.Contains("data_source"));
+    UNIT_ASSERT(!program.Contains("object_key"));
+}
+
+Y_UNIT_TEST(Drop) {
+    const auto res = SqlToYql("USE plato; DROP MODULE `/Root/app/udfs/geo`;", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, "dropObject");
+    UNIT_ASSERT_STRING_CONTAINS(program, "MODULE");
+    UNIT_ASSERT_STRING_CONTAINS(program, "/Root/app/udfs/geo");
+    UNIT_ASSERT(!program.Contains("features"));
+}
+
+Y_UNIT_TEST(InvalidCreate) {
+    for (const auto* query : {
+             "CREATE MODULE m FROM packages",
+             "CREATE MODULE m WITH (TYPE = 'wasm')",
+             "CREATE MODULE m WITH (TYPE = 'wasm') FROM (SELECT * FROM packages)",
+             "CREATE MODULE m WITH (TYPE = 'wasm') FROM storage.folder.file"}) {
+        const auto res = SqlToYql(TString("USE plato; ") + query, 10, TString(NYql::KikimrProviderName));
+        UNIT_ASSERT_C(!res.IsOk(), query);
+    }
+    const auto res = SqlToYql("USE plato; CREATE MODULE m WITH (TYPE = 'lua') FROM t;", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Unsupported module type");
+}
+
+Y_UNIT_TEST(ModuleRemainsAnIdentifier) {
+    const auto res = SqlToYql("USE plato; SELECT module AS module FROM module;");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+}
+
+Y_UNIT_TEST(RequiresYdbProvider) {
+    const auto res = SqlToYql("USE plato; CREATE MODULE m WITH (TYPE = 'wasm') FROM t;");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "supported only for YDB");
+}
+} // Y_UNIT_TEST_SUITE(ModuleDDL)
 
 Y_UNIT_TEST_SUITE(Symlink) {
 Y_UNIT_TEST(CreateSymlinkDoesntWorkOnOldLangVersion) {

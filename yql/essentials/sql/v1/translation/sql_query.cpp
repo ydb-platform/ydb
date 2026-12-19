@@ -3,6 +3,7 @@
 #include "sql_checksum.h"
 #include "sql_ddl_backup.h"
 #include "sql_ddl_identity.h"
+#include "sql_ddl_module.h"
 #include "sql_ddl_resource_pool.h"
 #include "sql_ddl_session.h"
 #include "sql_ddl_streaming_query.h"
@@ -1834,6 +1835,22 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
                 return false;
             }
 
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore75: {
+            auto node = TModuleTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core75().GetRule_create_module_stmt1());
+            if (!node) {
+                return false;
+            }
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore76: {
+            auto node = TModuleTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core76().GetRule_drop_module_stmt1());
+            if (!node) {
+                return false;
+            }
             AddStatementToBlocks(blocks, node);
             break;
         }

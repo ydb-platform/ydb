@@ -1,0 +1,13 @@
+{
+  "target_branch": "nbs2-26-4-1",
+  "paths": [
+    "ydb/core/nbs/",
+    "ydb/core/blobstorage/ddisk/",
+    "ydb/core/grpc_services/rpc_nbs*",
+    "ydb/apps/dstool/lib/dstool_cmd_nbs_*",
+    "ydb/tests/functional/nbs/",
+    "ydb/core/protos/blobstorage_ddisk.proto",
+    "ydb/public/api/protos/draft/ydb_nbs.proto",
+    "ydb/core/load_test/nbs2_load_actor.cpp"
+  ]
+}

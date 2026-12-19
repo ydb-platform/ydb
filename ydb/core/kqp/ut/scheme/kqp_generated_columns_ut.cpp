@@ -2092,6 +2092,51 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             FormatResultSetYson(execute("SELECT k,a,g FROM Building ORDER BY k;").GetResultSet(0)));
     }
 
+    Y_UNIT_TEST_TWIN(AlterAddRejectsAnsiLexerBeforeBuild, TableApi) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto client = kikimr.GetQueryClient();
+        const auto exec = [&](const TString& query) { return ExecuteOnRuntime(kikimr, client, query); };
+        const auto scheme = [&](const TString& query) -> TStatus {
+            if constexpr (TableApi) {
+                return kikimr.RunCall([&] {
+                    return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession().ExecuteSchemeQuery(query).GetValueSync();
+                });
+            } else {
+                return kikimr.RunCall([&] { return client.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync(); });
+            }
+        };
+        exec("CREATE TABLE Target(k Int32 NOT NULL, payload String NOT NULL, PRIMARY KEY(k));");
+        exec("UPSERT INTO Target(k,payload) VALUES(1,'HELLO'),(2,'THERE');");
+        CompareYson(R"([["HELLO"];["THERE"]])",
+            FormatResultSetYson(exec("--!ansi_lexer\nSELECT \"payload\" FROM Target ORDER BY k;").GetResultSet(0)));
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        size_t builds = 0;
+        auto observeBuilds = runtime.AddObserver<NSchemeShard::TEvIndexBuilder::TEvCreateRequest>([&](const auto&) { ++builds; });
+        for (const TString& expression : {TString("\"payload\""), TString("String::AsciiToLower(\"payload\")")}) {
+            const auto result = scheme(TStringBuilder() << "--!ansi_lexer\nALTER TABLE Target ADD COLUMN g String NOT NULL GENERATED ALWAYS AS ("
+                << expression << ") STORED;");
+            UNIT_ASSERT_C(!result.IsSuccess(), "ANSI quoted column was accepted with a different stored expression");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "ANSI lexer is not supported in ADD GENERATED STORED expressions");
+            UNIT_ASSERT_VALUES_EQUAL(builds, 0u);
+            CompareYson(R"([[1;"HELLO"];[2;"THERE"]])",
+                FormatResultSetYson(exec("SELECT * FROM Target ORDER BY k;").GetResultSet(0)));
+        }
+
+        const auto added = scheme("ALTER TABLE Target ADD COLUMN g String NOT NULL GENERATED ALWAYS AS (String::AsciiToLower(`payload`)) STORED;");
+        UNIT_ASSERT_C(added.IsSuccess(), added.GetIssues().ToString());
+        UNIT_ASSERT(builds > 0);
+        CompareYson(R"([[1;"HELLO";"hello"];[2;"THERE";"there"]])",
+            FormatResultSetYson(exec("SELECT k,payload,g FROM Target ORDER BY k;").GetResultSet(0)));
+        exec("UPSERT INTO Target(k,payload) VALUES(3,'LATER');");
+        exec("UPDATE Target SET payload='CHANGED' WHERE k=1;");
+        CompareYson(R"([[1;"CHANGED";"changed"];[2;"THERE";"there"];[3;"LATER";"later"]])",
+            FormatResultSetYson(exec("SELECT k,payload,g FROM Target ORDER BY k;").GetResultSet(0)));
+        const auto dropped = scheme("ALTER TABLE Target DROP COLUMN payload;");
+        UNIT_ASSERT_C(!dropped.IsSuccess(), "A generated expression dependency was dropped");
+        UNIT_ASSERT_STRING_CONTAINS(dropped.GetIssues().ToString(), "used by generated column");
+    }
+
     Y_UNIT_TEST(AlterAddRejectsSystemColumnBeforeBuild) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();

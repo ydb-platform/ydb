@@ -2620,6 +2620,11 @@ private:
             ctx.AddError(TIssue(pos, "PostgreSQL types are not supported for STORED GENERATED columns"));
             return TStatus::Error;
         }
+        // Persisted expressions are parsed again without the enclosing lexer settings.
+        if (SessionCtx->Query().TranslationSettings.AnsiLexer) {
+            ctx.AddError(TIssue(pos, "ANSI lexer is not supported in ADD GENERATED STORED expressions"));
+            return TStatus::Error;
+        }
 
         const auto schema = MakeAddedGeneratedColumnSchema(*table.Metadata, ctx);
         return ValidateAddedGeneratedColumnExpression(*table.Metadata, columnTuple, column, schema, node.Pos(), ctx);

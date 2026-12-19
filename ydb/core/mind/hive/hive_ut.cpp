@@ -11983,6 +11983,108 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         MakeSureTabletIsUp(runtime, tabletId, 0);
     }
 
+    Y_UNIT_TEST(TestTabletAvailabilityValidation) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const TActorId sender = runtime.AllocateEdgeActor();
+        NHive::TTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new NHive::TTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        runtime.WaitFor("node registration", [&] {
+            auto* node = hive->FindNode(runtime.GetNodeId(0));
+            return node && node->TabletAvailability.contains(TTabletTypes::Dummy);
+        });
+
+        auto update = [&](const TVector<std::pair<TString, TString>>& params, bool postParams = false) {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetMethod(HTTP_METHOD_POST);
+            request.SetPath("/app");
+            auto* page = request.AddQueryParams();
+            page->SetKey("page");
+            page->SetValue("TabletAvailability");
+            auto* node = request.AddQueryParams();
+            node->SetKey("node");
+            node->SetValue(ToString(runtime.GetNodeId(0)));
+            for (const auto& [key, value] : params) {
+                auto* param = postParams ? request.AddPostParams() : request.AddQueryParams();
+                param->SetKey(key);
+                param->SetValue(value);
+            }
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(request)), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+            NJson::TJsonValue result;
+            UNIT_ASSERT(NJson::ReadJsonTree(response->Get()->Json, &result));
+            return result["status"].GetString();
+        };
+        const TString dummy = ToString(static_cast<ui32>(TTabletTypes::Dummy));
+        UNIT_ASSERT_VALUES_EQUAL(update({
+            {"changetype", dummy},
+            {"maxcount", "7"}}), "ok");
+        const auto restrictions = hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions;
+        const TVector<TString> invalidTypes = {
+            "9",
+            "19",
+            "34",
+            "52",
+            "0",
+            "255",
+            "-1",
+            "4294967295",
+            "4294967296",
+            "",
+            "Dummy",
+            "8x",
+        };
+        for (bool postParams : {false, true}) {
+            auto reject = [&](const TVector<std::pair<TString, TString>>& params) {
+                UNIT_ASSERT_VALUES_EQUAL(update(params, postParams), "error");
+                UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
+                UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount, 7);
+            };
+            for (const auto& type : invalidTypes) {
+                reject({
+                    {"changetype", type},
+                    {"maxcount", "0"}});
+                reject({{"resettype", type}});
+                // A malformed half must not apply the other, valid half.
+                reject({
+                    {"changetype", type},
+                    {"maxcount", "0"},
+                    {"resettype", dummy}});
+                reject({
+                    {"changetype", dummy},
+                    {"maxcount", "0"},
+                    {"resettype", type}});
+            }
+            for (const TString& count : TVector<TString>{"", "-1", "bad", "18446744073709551616"}) {
+                reject({
+                    {"changetype", dummy},
+                    {"maxcount", count},
+                    {"resettype", dummy}});
+            }
+            reject({{"changetype", dummy}});
+            reject({
+                {"maxcount", "0"},
+                {"resettype", dummy}});
+        }
+        RebootTablet(runtime, hiveTablet, sender);
+        UNIT_ASSERT(hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions == restrictions);
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}, true), "ok");
+        UNIT_ASSERT(!hive->Node(runtime.GetNodeId(0)).TabletAvailabilityRestrictions.contains(TTabletTypes::Dummy));
+        UNIT_ASSERT_VALUES_EQUAL(update({
+            {"changetype", dummy},
+            {"maxcount", "0"}}, true), "ok");
+        UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount, 0);
+        UNIT_ASSERT_VALUES_EQUAL(update({{"resettype", dummy}}), "ok");
+        UNIT_ASSERT_VALUES_EQUAL(hive->Node(runtime.GetNodeId(0)).TabletAvailability.at(TTabletTypes::Dummy).EffectiveMaxCount,
+            NHive::TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE);
+    }
+
     Y_UNIT_TEST(TestTabletAvailabilityExplicitAllowSurvivesNodeRestart) {
         // Dummy is banned by default, then explicitly allowed on the node via the UI.
         // The explicit allow must survive the node re-registering in hive.

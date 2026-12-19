@@ -186,7 +186,7 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, std::optional<
         request->RetryAlarm.ResetAtomic();
     }
 
-    if (retryBackoffOverride) {
+    if (retryBackoffOverride && retryBackoffOverride->MilliSeconds() > 0) {
         const i64 serverMs = static_cast<i64>(retryBackoffOverride->MilliSeconds());
         const i64 capMs = static_cast<i64>(Settings.LastRetryBackoff.MilliSeconds());
         i64 delayMs = serverMs;

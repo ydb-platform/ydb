@@ -46,19 +46,18 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         TxId = ev->Get()->TxId;
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         if (Kind == TReplication::ETargetKind::Topic) {
-            DescribeTopic(false);
+            DescribeTopic();
         } else {
             AlterDst();
         }
     }
 
-    void DescribeTopic(bool checkOwnership) {
-        CheckingTopicOwnership = checkOwnership;
-        auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPathId);
-        if (checkOwnership) {
-            describe->Record.MutableOptions()->SetReturnSoleTopicReplication(true);
-        }
+    void SendTopicDescribe(THolder<TEvSchemeShard::TEvDescribeScheme> describe) {
         Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId), 0, ++DescribeCookie);
+    }
+
+    void DescribeTopic() {
+        SendTopicDescribe(MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPathId));
         Become(&TThis::StateDescribeTopic);
     }
 
@@ -71,6 +70,31 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
     }
 
     void HandleTopic(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        HandleTopicDescription(ev, false);
+    }
+
+    void DescribeSoleTopicReplication() {
+        // A foreign marker can survive DROP or belong to a paused replication.
+        // SchemeShard can distinguish them by checking the live destination mappings.
+        auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPathId);
+        describe->Record.MutableOptions()->SetReturnSoleTopicReplication(true);
+        SendTopicDescribe(std::move(describe));
+        Become(&TThis::StateDescribeSoleTopicReplication);
+    }
+
+    STATEFN(StateDescribeSoleTopicReplication) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleTopicWithSoleReplication);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleTopicWithSoleReplication(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        HandleTopicDescription(ev, true);
+    }
+
+    void HandleTopicDescription(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev, bool soleReplicationRequested) {
         if (ev->Cookie != DescribeCookie) {
             return;
         }
@@ -99,12 +123,10 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
         if (!owned) {
             if (startMirror) {
-                if (detached && !owner.empty() && !CheckingTopicOwnership) {
-                    return DescribeTopic(true);
+                if (detached && !owner.empty() && !soleReplicationRequested) {
+                    return DescribeSoleTopicReplication();
                 }
 
-                // Older non-cascade drops left a consumer behind. A paused owner has the
-                // same config, but still has its own destination mapping in SchemeShard.
                 const bool soleTarget = desc.HasSoleTopicReplication()
                     && TPathId::FromProto(desc.GetSoleTopicReplication()) == ReplicationPathId;
                 if (!detached || (!owner.empty() && !soleTarget)) {
@@ -466,7 +488,6 @@ private:
     ui64 TxId = 0;
     bool WaitingForCompletion = false;
     ui64 DescribeCookie = 0;
-    bool CheckingTopicOwnership = false;
     TActorId PipeCache;
     TString AlterError;
     ui32 ExhaustedRetries = 0;

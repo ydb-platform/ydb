@@ -126,7 +126,7 @@ bool CheckIndexMaterializationCompatible(
     }
 
     const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
-    for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+    for (const auto& [metadata, scheme, tableMetadata, checksumIssue] : item.MaterializedIndexes) {
         if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
             continue;
         }
@@ -295,7 +295,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                     materializedIndexes.insert(childPath.substr(start, end == TString::npos ? end : end - start));
                 }
             } else {
-                for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+                for (const auto& [metadata, scheme, tableMetadata, checksumIssue] :
+                     item.MaterializedIndexes)
+                {
                     auto pos = metadata.ImplTablePrefix.find('/');
                     materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
                 }
@@ -548,12 +550,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
         metadata = &importInfo.Items[item.ParentIdx].Metadata;
     }
 
-    if (!metadata->HasVersion() || metadata->GetVersion() > 0) {
-        task.SetValidateChecksums(!importInfo.GetSkipChecksumValidation());
+    if (importInfo.ShouldValidateFileChecksum(*metadata)) {
+        task.SetValidateChecksums(true);
     }
 
-    if (item.ParentIdx == Max<ui32>() && importInfo.ShouldValidateTableChecksum()) {
-        if (const auto& checksum = metadata->GetTableChecksum(); checksum && !checksum->Error) {
+    if (importInfo.ShouldValidateTableChecksum()) {
+        if (const auto& checksum = item.Metadata.GetTableChecksum(); checksum && !checksum->Error) {
             task.SetTableChecksumAlgorithm(checksum->Algorithm);
         }
     }

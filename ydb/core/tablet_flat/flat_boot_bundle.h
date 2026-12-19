@@ -40,13 +40,16 @@ namespace NBoot {
             Components.resize(LargeGlobIds.size());
 
             for (auto slot: xrange(LargeGlobIds.size())) {
-                if (auto *cached = Back->PageCollections.FindPtr(LargeGlobIds[slot].Lead)) {
-                    // Use existing cached collection as prebuilt
-                    Prebuilt[slot] = *cached;
-                } else {
-                    Prebuilt[slot] = nullptr;
-                    LeftMetas += Spawn<TLoadBlobs>(LargeGlobIds[slot], slot);
+                const auto& id = LargeGlobIds[slot];
+                if (auto* cached = Back->PageCollections.FindPtr(id.Lead)) {
+                    const auto* descriptor = dynamic_cast<const NPageCollection::TPageCollection*>(
+                        (*cached)->PageCollection.Get());
+                    if (descriptor && descriptor->LargeGlobId == id) {
+                        Prebuilt[slot] = *cached;
+                        continue;
+                    }
                 }
+                LeftMetas += Spawn<TLoadBlobs>(id, slot);
             }
 
             TryLoad();
@@ -59,7 +62,7 @@ namespace NBoot {
             LeftReads -= 1;
 
             if (msg.Status == NKikimrProto::OK) {
-                Loader->Save(std::move(msg.Pages));
+                Loader->Save(msg);
 
                 TryFinalize();
 
@@ -104,7 +107,7 @@ namespace NBoot {
                 };
 
                 // Pass pre-built collections — StageParseMeta fills null slots from components
-                Loader = new NTable::TLoader(std::move(parts), std::move(Prebuilt));
+                Loader = new NTable::TLoader(std::move(parts), std::move(Prebuilt), true);
 
                 TryFinalize();
             }

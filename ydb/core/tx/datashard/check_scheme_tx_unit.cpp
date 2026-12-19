@@ -257,8 +257,20 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::Executed;
     }
 
-    if (schemaOp && !existingOp->GetStep() && activeTx->GetSchemeTxType() == schemaOp->Type
-            && (tx.HasInitiateBuildIndex() || tx.HasFinalizeBuildIndex())) {
+    if (schemaOp && activeTx->GetSchemeTxType() != schemaOp->Type) {
+        BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
+            TStringBuilder()
+                << "Existing transaction "
+                << activeTx->GetTxId()
+                << " has a mismatching schema transaction type "
+                << ui32(schemaOp->Type)
+                << " expected "
+                << ui32(activeTx->GetSchemeTxType()));
+        op->Abort(EExecutionUnitKind::FinishPropose);
+        return EExecutionStatus::ExecutedNoMoreRestarts;
+    }
+
+    if (schemaOp && !existingOp->GetStep() && (tx.HasInitiateBuildIndex() || tx.HasFinalizeBuildIndex())) {
         // Check the persisted body before advancing the sequence number or replacing it.
         switch (CheckPreparedBuildRetry(op->GetTxId(), tx, txc)) {
             case EBuildRetry::Proceed:
@@ -282,19 +294,6 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
     }
 
     if (schemaOp) {
-        if (activeTx->GetSchemeTxType() != schemaOp->Type) {
-            BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
-                TStringBuilder()
-                    << "Existing transaction "
-                    << activeTx->GetTxId()
-                    << " has a mismatching schema transaction type "
-                    << ui32(schemaOp->Type)
-                    << " expected "
-                    << ui32(activeTx->GetSchemeTxType()));
-            op->Abort(EExecutionUnitKind::FinishPropose);
-            return EExecutionStatus::ExecutedNoMoreRestarts;
-        }
-
         // Store the most recent tx body
         if (Y_LIKELY(!existingOp->GetStep())) {
             if (!CheckTablePolicies(activeTx, txc.DB.GetScheme())) {

@@ -326,24 +326,49 @@ private:
     }
 
     void SetIteratorReadsRetrySettings(const NKikimrConfig::TTableServiceConfig::TIteratorReadsRetrySettings& settings) {
+        // Absent fields keep the TIteratorReadBackoffSettings defaults: several proto fields have no [default], so an
+        // unconditional Get*() would zero them (MaxShardResolves = 0 fails every shard resolve).
         auto ptr = MakeIntrusive<NKikimr::NKqp::TIteratorReadBackoffSettings>();
-        ptr->StartRetryDelay = TDuration::MilliSeconds(settings.GetStartDelayMs());
-        ptr->MaxShardAttempts = settings.GetMaxShardRetries();
-        ptr->MaxShardResolves = settings.GetMaxShardResolves();
-        ptr->UncertaintyRatio = settings.GetUnsertaintyRatio();
-        ptr->Multiplier = settings.GetMultiplier();
+
+        if (settings.HasStartDelayMs()) {
+            ptr->StartRetryDelay = TDuration::MilliSeconds(settings.GetStartDelayMs());
+        }
+        if (settings.HasMaxShardRetries()) {
+            ptr->MaxShardAttempts = settings.GetMaxShardRetries();
+        }
+        if (settings.HasMaxShardResolves()) {
+            ptr->MaxShardResolves = settings.GetMaxShardResolves();
+        }
+        if (settings.HasUnsertaintyRatio()) {
+            ptr->UncertaintyRatio = settings.GetUnsertaintyRatio();
+        }
+        if (settings.HasMultiplier()) {
+            ptr->Multiplier = settings.GetMultiplier();
+        }
         if (settings.GetMaxTotalRetries()) {
             ptr->MaxTotalRetries = settings.GetMaxTotalRetries();
         }
         if (settings.GetIteratorResponseTimeoutMs()) {
             ptr->ReadResponseTimeout = TDuration::MilliSeconds(settings.GetIteratorResponseTimeoutMs());
         }
-        ptr->MaxRetryDelay = TDuration::MilliSeconds(settings.GetMaxDelayMs());
-        ptr->MaxRowsProcessingStreamLookup = settings.GetMaxRowsProcessingStreamLookup();
-        ptr->MaxTotalBytesQuotaStreamLookup = settings.GetMaxTotalBytesQuotaStreamLookup();
-        ptr->MaxInFlightReadsStreamLookup = settings.GetMaxInFlightReadsStreamLookup();
-        ptr->MaxBytesPerFetchStreamLookup = settings.GetMaxBytesPerFetchStreamLookup();
-        ptr->MaxInFlightLocksStreamLookup = settings.GetMaxInFlightLocksStreamLookup();
+        if (settings.HasMaxDelayMs()) {
+            ptr->MaxRetryDelay = TDuration::MilliSeconds(settings.GetMaxDelayMs());
+        }
+        if (settings.HasMaxRowsProcessingStreamLookup()) {
+            ptr->MaxRowsProcessingStreamLookup = settings.GetMaxRowsProcessingStreamLookup();
+        }
+        if (settings.HasMaxTotalBytesQuotaStreamLookup()) {
+            ptr->MaxTotalBytesQuotaStreamLookup = settings.GetMaxTotalBytesQuotaStreamLookup();
+        }
+        if (settings.HasMaxInFlightReadsStreamLookup()) {
+            ptr->MaxInFlightReadsStreamLookup = settings.GetMaxInFlightReadsStreamLookup();
+        }
+        if (settings.HasMaxBytesPerFetchStreamLookup()) {
+            ptr->MaxBytesPerFetchStreamLookup = settings.GetMaxBytesPerFetchStreamLookup();
+        }
+        if (settings.HasMaxInFlightLocksStreamLookup()) {
+            ptr->MaxInFlightLocksStreamLookup = settings.GetMaxInFlightLocksStreamLookup();
+        }
         SetReadIteratorBackoffSettings(ptr);
     }
 

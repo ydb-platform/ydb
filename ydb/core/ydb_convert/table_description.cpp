@@ -18,6 +18,7 @@
 #include <ydb/core/formats/arrow/switch/switch_type.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/follower_group.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/sys_view_types.pb.h>

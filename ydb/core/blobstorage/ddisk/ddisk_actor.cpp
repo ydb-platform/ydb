@@ -556,6 +556,8 @@ namespace {
             IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvReadResult, Handle)
+            hFunc(TEvInterconnect::TEvNodeConnected, Handle)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
 
             hFunc(NPDisk::TEvYardInitResult, Handle)
             hFunc(NPDisk::TEvReadLogResult, Handle)

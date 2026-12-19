@@ -750,10 +750,16 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
     Props.Metadata->SourceStatsColumns.IntersectWith(outputs);
 
+    // Unmatched rows from different tasks can all have NULLs in the opposite
+    // side's keys. Neither side alone partitions a full or exclusion join.
+    if (JoinKind == "Full" || JoinKind == "Exclusion") {
+        return;
+    }
+
     // A distribution can only be described by a side present in every output row.
     const bool rightSided = JoinKind.StartsWith("Right");
     if (joinAlgo == EJoinAlgoType::MapJoin) {
-        if (!rightSided && JoinKind != "Full" && JoinKind != "Exclusion") {
+        if (!rightSided) {
             Props.Metadata->ShuffledByColumns = GetLeftInput()->Props.Metadata->ShuffledByColumns;
         }
         return;
@@ -762,9 +768,6 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         return;
     }
 
-    if (JoinKind == "Full" || JoinKind == "Exclusion") {
-        return;
-    }
     auto& distribution = Props.Metadata->ShuffledByColumns;
     distribution = GetInputShuffle(rightSided ? 1 : 0);
     if (distribution.Items().empty()) {

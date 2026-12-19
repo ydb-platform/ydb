@@ -1753,6 +1753,55 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         CompareYson("[[1;[10];[11]]]", FormatResultSetYson(exec("SELECT k,a,g FROM Target;").GetResultSet(0)));
     }
 
+    Y_UNIT_TEST(AlterReturningHidesGeneratedColumnUntilPublication) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto client = kikimr.GetQueryClient();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto exec = [&](const TString& query, bool success = true) {
+            return ExecuteOnRuntime(kikimr, client, query, success);
+        };
+        exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));");
+        exec("UPSERT INTO Target(k,a) VALUES(1,10),(3,30),(4,40);");
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> backfill(runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        auto altered = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery("ALTER TABLE Target ADD COLUMN g Int32 GENERATED ALWAYS AS(a+1) STORED;",
+                TTxControl::NoTx()).GetValueSync();
+        });
+        runtime.WaitFor("generated upload held", [&] { return !backfill.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(exec("SELECT * FROM Target;").GetResultSet(0).ColumnsCount(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(exec("UPDATE Target SET a=20 WHERE k=1 RETURNING *;").GetResultSet(0).ColumnsCount(), 2u);
+        struct TReturningCase {
+            TString Query;
+            i32 ExpectedValue;
+        };
+        const TReturningCase queries[] = {
+            {"UPDATE Target SET a=30 WHERE k=1 RETURNING g;", 31},
+            {"UPSERT INTO Target(k,a) VALUES(2,20) RETURNING g;", 21},
+            {"REPLACE INTO Target(k,a) VALUES(3,31) RETURNING g;", 32},
+            {"INSERT INTO Target(k,a) VALUES(5,50) RETURNING g;", 51},
+            {"UPDATE Target ON (k,a) VALUES(4,41) RETURNING g;", 42},
+            {"DELETE FROM Target WHERE k=3 RETURNING g;", 32},
+            {"DELETE FROM Target ON (k) VALUES(4) RETURNING g;", 42},
+        };
+        for (const auto& query : queries) {
+            const auto result = exec(query.Query, false);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Column 'g' is not yet available");
+            CompareYson("[[1;[20]];[3;[30]];[4;[40]]]",
+                FormatResultSetYson(exec("SELECT k,a FROM Target ORDER BY k;").GetResultSet(0)));
+        }
+        backfill.Stop().Unblock();
+        const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
+        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
+        for (const auto& query : queries) {
+            const auto result = exec(query.Query);
+            CompareYson(TStringBuilder() << "[[[" << query.ExpectedValue << "]]]", FormatResultSetYson(result.GetResultSet(0)));
+        }
+        CompareYson("[[1;[30];[31]];[2;[20];[21]];[5;[50];[51]]]",
+            FormatResultSetYson(exec("SELECT k,a,g FROM Target ORDER BY k;").GetResultSet(0)));
+    }
+
     Y_UNIT_TEST_TWIN(ImportDataRequiresStoredGeneratedColumns, AddGeneratedByAlter) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
         auto client = kikimr.GetQueryClient();

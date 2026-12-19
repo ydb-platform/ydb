@@ -1573,6 +1573,19 @@ private:
     TMaybe<TStatus> DoHandleReturningList(TKiReturningList node, TExprContext& ctx) {
         if (auto maybeWrite = node.Update().Maybe<KiCallable>()) {
             auto write = maybeWrite.Cast();
+            const auto* table = SessionCtx->Tables().EnsureTableExists(
+                TString(write.DataSink().Cluster()), TString(write.Table().Value()), write.Pos(), ctx);
+            if (!table) {
+                return TStatus::Error;
+            }
+            for (const auto& requested : write.ReturningColumns()) {
+                const auto* column = table->Metadata->Columns.FindPtr(requested.Value());
+                if (column && column->IsBuildInProgress) {
+                    ctx.AddError(TIssue(ctx.GetPosition(requested.Pos()), TStringBuilder()
+                        << "Column '" << requested.Value() << "' is not yet available"));
+                    return TStatus::Error;
+                }
+            }
 
             bool sysColumnsEnabled = SessionCtx->Config().SystemColumnsEnabled();
             auto selectType = GetReadTableRowType(

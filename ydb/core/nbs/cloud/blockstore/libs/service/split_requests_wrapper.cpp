@@ -29,8 +29,22 @@ bool NeedToSplitRequest(const TRequestHeaders& headers)
     return needToSplit;
 }
 
+NProto::TError MakeFailedToAcquireSgListError()
+{
+    return MakeError(E_CANCELLED, "failed to acquire sglist");
+}
+
+void FillChecksums(const TSgList& sgList, TWriteBlocksLocalRequest* request)
+{
+    request->Checksums = CalculateBlockChecksums(sgList);
+}
+
+// With EChecksumMode::Enabled, each write sub-request gets the checksums of
+// its own sub-range.
 template <typename TRequest>
-TVector<std::shared_ptr<TRequest>> SplitRequest(const TRequest& request)
+TVector<std::shared_ptr<TRequest>> SplitRequest(
+    const TRequest& request,
+    EChecksumMode checksumMode)
 {
     const ui64 stripeSize = request.Headers.VolumeConfig->BlocksPerStripe;
     const ui32 blockSize = request.Headers.VolumeConfig->BlockSize;
@@ -52,6 +66,11 @@ TVector<std::shared_ptr<TRequest>> SplitRequest(const TRequest& request)
             sgList,
             (subRange.Start - request.Headers.Range.Start) * blockSize,
             subRange.Size() * blockSize);
+        if constexpr (TRequestTraits<TRequest>::IsWriteRequest()) {
+            if (checksumMode == EChecksumMode::Enabled) {
+                FillChecksums(subSgList, subRequest.get());
+            }
+        }
         subRequest->Sglist =
             request.Sglist.CreateDepender(std::move(subSgList));
         result.push_back(std::move(subRequest));
@@ -62,8 +81,11 @@ TVector<std::shared_ptr<TRequest>> SplitRequest(const TRequest& request)
 
 template <>
 TVector<std::shared_ptr<TZeroBlocksLocalRequest>> SplitRequest(
-    const TZeroBlocksLocalRequest& request)
+    const TZeroBlocksLocalRequest& request,
+    EChecksumMode checksumMode)
 {
+    Y_UNUSED(checksumMode);
+
     const ui64 stripeSize = request.Headers.VolumeConfig->BlocksPerStripe;
 
     TVector<std::shared_ptr<TZeroBlocksLocalRequest>> result;
@@ -92,9 +114,11 @@ private:
     size_t SubResponseReceived = 0;
 
 public:
-    explicit TSplittedRequest(std::shared_ptr<TRequest> request)
+    TSplittedRequest(
+        std::shared_ptr<TRequest> request,
+        EChecksumMode checksumMode)
         : Request(std::move(request))
-        , SubRequests(SplitRequest(*Request))
+        , SubRequests(SplitRequest(*Request, checksumMode))
     {}
 
     TFuture<TResponse> RunSubRequests(
@@ -102,8 +126,8 @@ public:
         IStorage* storage)
     {
         if (SubRequests.empty()) {
-            return MakeFuture(TResponse{
-                .Error = MakeError(E_CANCELLED, "failed to acquire sglist")});
+            return MakeFuture(
+                TResponse{.Error = MakeFailedToAcquireSgListError()});
         }
 
         // Acquire the future before subscribing to sub-request callbacks.
@@ -172,9 +196,12 @@ class TSplitRequestsStorageWrapper final
 {
 private:
     const IStoragePtr Storage;
+    const EChecksumMode ChecksumMode;
 
 public:
-    explicit TSplitRequestsStorageWrapper(IStoragePtr storage);
+    TSplitRequestsStorageWrapper(
+        IStoragePtr storage,
+        EChecksumMode checksumMode);
     ~TSplitRequestsStorageWrapper() override;
 
     // implements IStorage
@@ -203,8 +230,11 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TSplitRequestsStorageWrapper::TSplitRequestsStorageWrapper(IStoragePtr storage)
+TSplitRequestsStorageWrapper::TSplitRequestsStorageWrapper(
+    IStoragePtr storage,
+    EChecksumMode checksumMode)
     : Storage(std::move(storage))
+    , ChecksumMode(checksumMode)
 {}
 
 TSplitRequestsStorageWrapper::~TSplitRequestsStorageWrapper() = default;
@@ -224,6 +254,8 @@ TSplitRequestsStorageWrapper::WriteBlocksLocal(
     TCallContextPtr callContext,
     std::shared_ptr<TWriteBlocksLocalRequest> request)
 {
+    Y_DEBUG_ABORT_UNLESS(request->Checksums.empty());
+
     return ExecuteRequest<TWriteBlocksLocalResponse>(
         std::move(callContext),
         std::move(request));
@@ -252,11 +284,23 @@ NThreading::TFuture<TResponse> TSplitRequestsStorageWrapper::ExecuteRequest(
     if (NeedToSplitRequest(request->Headers)) {
         auto splittedRequest =
             std::make_shared<TSplittedRequest<TRequest, TResponse>>(
-                std::move(request));
+                std::move(request),
+                ChecksumMode);
 
         return splittedRequest->RunSubRequests(
             std::move(callContext),
             Storage.get());
+    }
+
+    if constexpr (TRequestTraits<TRequest>::IsWriteRequest()) {
+        if (ChecksumMode == EChecksumMode::Enabled) {
+            auto guard = request->Sglist.Acquire();
+            if (!guard) {
+                return MakeFuture(
+                    TResponse{.Error = MakeFailedToAcquireSgListError()});
+            }
+            FillChecksums(guard.Get(), request.get());
+        }
     }
 
     return TStorageAdapter::Execute(
@@ -269,9 +313,13 @@ NThreading::TFuture<TResponse> TSplitRequestsStorageWrapper::ExecuteRequest(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IStoragePtr CreateSplitRequestsStorageWrapper(IStoragePtr storage)
+IStoragePtr CreateSplitRequestsStorageWrapper(
+    IStoragePtr storage,
+    EChecksumMode checksumMode)
 {
-    return std::make_shared<TSplitRequestsStorageWrapper>(std::move(storage));
+    return std::make_shared<TSplitRequestsStorageWrapper>(
+        std::move(storage),
+        checksumMode);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

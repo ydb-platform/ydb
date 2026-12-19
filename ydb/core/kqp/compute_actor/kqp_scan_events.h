@@ -99,6 +99,7 @@ struct TEvScanExchange {
         }
     };
 
+    // Zero space confirms registration without authorizing a scan.
     class TEvAckData: public NActors::TEventLocal<TEvAckData, EvAckData> {
     private:
         YDB_READONLY(ui32, FreeSpace, 0)

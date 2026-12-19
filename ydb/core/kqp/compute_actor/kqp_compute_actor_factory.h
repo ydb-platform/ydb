@@ -27,8 +27,11 @@ private:
 public:
     NWilson::TTraceId TraceId;
 
-    explicit TMetaScan(const NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta& meta)
+    const bool CreateSuspended;
+
+    TMetaScan(const NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta& meta, bool createSuspended)
         : Meta(meta)
+        , CreateSuspended(createSuspended)
     {
     }
 };
@@ -56,14 +59,15 @@ public:
     TMetaScan& MergeMetaReads(const NYql::NDqProto::TDqTask& task, const NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta& meta) {
         YQL_ENSURE(meta.ReadsSize(), "unexpected merge with no reads");
         if (!task.HasMetaId()) {
-            MetaInfo.emplace_back(TMetaScan(meta));
+            MetaInfo.emplace_back(meta, task.GetCreateSuspended());
             return MetaInfo.back();
         } else {
             auto it = MetaWithIds.find(task.GetMetaId());
             if (it == MetaWithIds.end()) {
-                MetaInfo.emplace_back(TMetaScan(meta));
+                MetaInfo.emplace_back(meta, task.GetCreateSuspended());
                 return *MetaWithIds.emplace(task.GetMetaId(), &MetaInfo.back()).first->second;
             } else {
+                YQL_ENSURE(it->second->CreateSuspended == task.GetCreateSuspended());
                 return *it->second;
             }
         }

@@ -123,6 +123,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
+    REGISTER_SETTING(*this, EnablePartialQueryExecution);
     REGISTER_SETTING(*this, DqChannelVersion);
 
     REGISTER_SETTING(*this, DisableBlockExecution);

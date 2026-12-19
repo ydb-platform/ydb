@@ -1250,16 +1250,10 @@ Y_UNIT_TEST(TestBasicWriteReadOverrunLimitBeyondRequest) {
         tc.Prepare(dispatchName, setup, activeZone);
         ExecuteWrite(tc, {{"key", "value"}, {"empty", ""}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
         // the limit covers the read result metadata and the requested data, but not the error message reservation
-        const ui64 metaDataSize = 1 + 5 // Key id, length
-                    + 1 + 5 // Value id, length
-                    + 1 + 8 // Offset id, value
-                    + 1 + 8 // Size id, value
-                    + 1 + 1 // Status id, value
-                    ;
-        const ui64 limitBytes = 3 + metaDataSize + 10;
+        constexpr ui64 limitBytes = 64;
         ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "value", 0, 0, 0, limitBytes);
         ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "key", "va", 0, 2, 0, limitBytes);
-        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "empty", "", 0, 0, 0, 5 + metaDataSize + 10);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_OVERRUN>(tc, "empty", "", 0, 0, 0, limitBytes);
         ExecuteRead(tc, "key", "value", 0, 0, 0);
     });
 }

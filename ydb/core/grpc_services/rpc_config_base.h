@@ -115,17 +115,18 @@ void CopyFromConfigResponse(const NKikimrBlobStorage::TConfigResponse &from, Ydb
 template <typename TDerived>
 class TBaseBSConfigRequest {
 protected:
-    void OnBootstrap() {
+    bool OnBootstrap() {
         auto self = static_cast<TDerived*>(this);
         Ydb::StatusIds::StatusCode status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
         NYql::TIssues issues;
         if (!self->ValidateRequest(status, issues)) {
             self->Reply(status, issues, self->ActorContext());
-            return;
+            return false;
         }
         if (const auto& userToken = self->Request_->GetSerializedToken()) {
             UserToken = new NACLib::TUserToken(userToken);
         }
+        return true;
     }
 
     bool CheckAccess(const TString& path, TIntrusivePtr<TSecurityObject> securityObject, ui32 access) {
@@ -163,7 +164,9 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         TBase::Bootstrap(ctx);
         auto *self = Self();
-        self->OnBootstrap();
+        if (!self->OnBootstrap()) {
+            return;
+        }
         self->Become(&TBSConfigRequestGrpc::StateFunc);
         // ask Node Warden for configuration to see whether we are using distconf
         self->Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvNodeWardenQueryStorageConfig(false));
@@ -215,6 +218,10 @@ protected:
             self->Reply(Ydb::StatusIds::INTERNAL_ERROR, record.GetErrorReason(), NKikimrIssues::TIssuesIds::DEFAULT_ERROR,
                 self->ActorContext());
         } else {
+            if (record.GetFetchStorageConfig().HasStorageYAML()) {
+                return self->Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Dedicated storage configuration is no longer supported.",
+                    NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+            }
             TResultRecord result;
             self->FillDistconfResult(record, result);
             self->ReplyWithResult(Ydb::StatusIds::SUCCESS, result, self->ActorContext());
@@ -305,6 +312,10 @@ protected:
                     NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
                 return;
             }
+            if (record.HasStorageYaml()) {
+                return self->Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Dedicated storage configuration is no longer supported.",
+                    NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+            }
             if (record.HasClusterYaml()) {
                 auto conf = ev->Get()->Record.GetClusterYaml();
                 auto metadata = NYamlConfig::GetMainMetadata(conf);
@@ -314,20 +325,6 @@ protected:
                     identity.set_version(*metadata.Version);
                     identity.set_cluster(*metadata.Cluster);
                     identity.mutable_main();
-                    config.set_config(conf);
-                } else {
-                    // impossible
-                }
-            }
-            if (record.HasStorageYaml()) {
-                auto conf = ev->Get()->Record.GetStorageYaml();
-                auto metadata = NYamlConfig::GetStorageMetadata(conf);
-                if (metadata.Version && metadata.Cluster) {
-                    auto& config = *result.add_config();
-                    auto& identity = *config.mutable_identity();
-                    identity.set_version(*metadata.Version);
-                    identity.set_cluster(*metadata.Cluster);
-                    identity.mutable_storage();
                     config.set_config(conf);
                 } else {
                     // impossible

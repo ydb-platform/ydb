@@ -17,6 +17,21 @@ namespace {
 using namespace NYql::NNodes;
 using namespace NKikimr;
 
+// The rows under a point prefix are taken from the predicate only when statistics estimate every leaf: IS NULL,
+// parameters and the like get fixed guesses (IS NULL is 1.0), which would overrule the lookup cost's distinct counts
+bool IsEstimatedByStatistics(const TTreeNode& node) {
+    if (node.Operator == ELogicalOperator::Leaf) {
+        return node.Kind == EPredicateKind::Comparison || node.Kind == EPredicateKind::MergedRanges;
+    }
+    return std::all_of(node.Children.begin(), node.Children.end(),
+                       [](const auto& child) { return child && IsEstimatedByStatistics(*child); });
+}
+
+std::shared_ptr<TTreeNode> PointPrefixPredicate(const TKeyRangeMatch& match, size_t len) {
+    auto predicate = PointPrefixConsumed(match, len);
+    return predicate && IsEstimatedByStatistics(*predicate) ? predicate : nullptr;
+}
+
 bool IsValidForRange(const NYql::TExprNode::TPtr& node) {
     TExprBase expr(node);
     if (auto sqlin = expr.Maybe<TCoSqlIn>()) {
@@ -766,18 +781,20 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     // Point lookups are only applicable to row storage tables.
     const bool allPointPrefixes = kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
     TVector<TOpRead::TPointPrefix> pointPrefixes;
+    // The conjuncts each point prefix enforces, by prefix, when the read is chosen by cost
+    TVector<std::shared_ptr<TTreeNode>> pointPrefixPredicates;
 
     // Rule-based, the points are extracted right away. Cost-based, the prefix is predicted on the normalized predicate
     // and the lookup join which takes it builds its points, so the extractor runs only for the chosen candidate.
-    auto addPointPrefix = [&](const TKikimrTableMetadata& tableMeta, size_t pointPrefixLen, TMaybe<size_t> expectedMaxPoints,
-                              const TVector<TString>& exposedKeyColumns) {
+    auto addPointPrefix = [&](const TKikimrTableMetadata& tableMeta, const TKeyRangeMatch& match, const TVector<TString>& exposedKeyColumns) {
         if (read->GetTableStorageType() != NYql::EStorageType::RowStorage) {
             return;
         }
         auto prefix = costBasedSelection
-            ? MakePointPrefix(pointPrefixLen, expectedMaxPoints, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings)
-            : ExtractPointPrefix(pointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings, rboCtx);
+            ? MakePointPrefix(match.PointPrefixLen, match.PointRanges, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings)
+            : ExtractPointPrefix(match.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings, rboCtx);
         if (prefix) {
+            pointPrefixPredicates.push_back(PointPrefixPredicate(match, match.PointPrefixLen));
             pointPrefixes.push_back(std::move(*prefix));
         }
     };
@@ -807,7 +824,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         }
 
         if (allPointPrefixes) {
-            addPointPrefix(*forcedIndexMeta, indexMatch.PointPrefixLen, indexMatch.PointRanges, indexKeyColumns);
+            addPointPrefix(*forcedIndexMeta, indexMatch, indexKeyColumns);
         }
 
         auto score = ScoreKeyOrder(indexMatch, indexKeyColumns.size(), sortColumns, indexKeyColumns, covering);
@@ -826,7 +843,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         std::optional<IPredicateRangeExtractor::TBuildResult> mainBuilt;
         auto mainMatch = matchKey(mainKeyColumns, mainBuilt);
         if (allPointPrefixes) {
-            addPointPrefix(mainMeta, mainMatch.PointPrefixLen, mainMatch.PointRanges, mainKeyColumns);
+            addPointPrefix(mainMeta, mainMatch, mainKeyColumns);
         }
 
         auto mainScore = ScoreKeyOrder(mainMatch, mainKeyColumns.size(), sortColumns, mainKeyColumns, true);
@@ -866,7 +883,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             // A lookup join fetches the rows it finds in a non-covering index from the main table and applies
             // the whole predicate to them, so the index needs neither to cover the read nor the predicate.
             if (allPointPrefixes) {
-                addPointPrefix(*indexMeta, indexMatch.PointPrefixLen, indexMatch.PointRanges, indexKeyColumns);
+                addPointPrefix(*indexMeta, indexMatch, indexKeyColumns);
             }
 
             if (indexMatch.UsedPrefixLen == 0) {
@@ -900,6 +917,15 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     const bool costBased = costBasedSelection && candidates.size() > 1
         && EstimateCandidateCosts(candidates, *read, normalizedPredicate, mainMeta.RecordsCount, rboCtx, props);
     const auto order = OrderCandidates(candidates, costBased);
+
+    // A lookup join fetches the rows under a point prefix, estimated as the access paths are
+    if (costBasedSelection) {
+        const auto selectivities = EstimatePredicateSelectivities(pointPrefixPredicates, *read, mainMeta.RecordsCount, rboCtx, props);
+        for (size_t i = 0; i < pointPrefixes.size(); ++i) {
+            pointPrefixes[i].Selectivity = selectivities[i];
+        }
+    }
+
     LogCandidates(candidates, order, costBased);
 
     size_t winnerIdx = 0;
@@ -1096,6 +1122,11 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     if (!allPointPrefixes && read->GetTableStorageType() == NYql::EStorageType::RowStorage) {
         if (auto prefix = ExtractPointPrefix(chosen.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, chosenKeyColumns,
                                              chosenIndexMeta ? *chosenIndexMeta : mainMeta, settings, rboCtx)) {
+            if (costBasedSelection) {
+                const auto selectivities = EstimatePredicateSelectivities({PointPrefixPredicate(winner.Match, chosen.PointPrefixLen)},
+                                                                          *read, mainMeta.RecordsCount, rboCtx, props);
+                prefix->Selectivity = selectivities.front();
+            }
             pointPrefixes.push_back(std::move(*prefix));
         }
     }

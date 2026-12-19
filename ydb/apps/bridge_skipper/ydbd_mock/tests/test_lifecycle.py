@@ -240,12 +240,23 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         method = "/Ydb.Bridge.V1.BridgeService/GetClusterState"
         await self.control(cluster, "/failpoints", {"label": label, "method": method, "stage": "after_snapshot"})
         pending = asyncio.ensure_future(self.state(cluster))
-        await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
-        req = bridge.UpdateClusterStateRequest()
-        req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
-        await cluster.bridge(label).UpdateClusterState(req)
-        await self.control(cluster, "/failpoints", {
-            "label": label, "method": method, "stage": "after_snapshot", "action": "release"})
+        try:
+            await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+            req = bridge.UpdateClusterStateRequest()
+            req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
+            response = await cluster.bridge(label).UpdateClusterState(req)
+            self.assertEqual(response.operation.status, model.SUCCESS, response.operation.issues)
+
+            # The server can finish before gRPC delivers the response to the client.
+            events = cluster.inst("pile1").events
+            hit, = [event for event in events.query(kind="failpoint.hit")
+                    if event["node"] == label and event["method"] == method and event["stage"] == "after_snapshot"]
+            completed = [event["rpc_id"] for event in events.query(kind="rpc.end")]
+            self.assertNotIn(hit["rpc_id"], completed, "GetClusterState finished before release")
+            self.assertFalse(pending.done(), "GetClusterState returned before release")
+        finally:
+            await self.control(cluster, "/failpoints", {
+                "label": label, "method": method, "stage": "after_snapshot", "action": "release"})
         self.assertEqual((await pending).generation, 1)
         await self.control(cluster, "/response-override", {
             "label": label, "method": "GetClusterState", "result": {"generation": "9007199254740993"}})

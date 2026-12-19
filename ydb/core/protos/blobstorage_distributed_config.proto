@@ -114,6 +114,7 @@ message TEvNodeConfigScatter {
         TStorageConfig Config = 1;
         bool Commit = 2;
         TConfigBallot Ballot = 3;
+        bool SupportsDataCenterQuorum = 4;
     }
 
     message TDemandRetroTrace {
@@ -144,6 +145,7 @@ message TEvNodeConfigGather {
         message TNode {
             repeated TNodeIdentifier NodeIds = 1; // nodes with the same config
             TStorageConfig BaseConfig = 2; // config from config.yaml
+            bool SupportsDataCenterQuorum = 3;
         }
         message TDiskIdentifier {
             TNodeIdentifier NodeId = 1;
@@ -193,6 +195,7 @@ message TEvNodeConfigGather {
                 uint64 RemainingUs = 3;
             }
             repeated TPileLeaseHorizon PileLeaseHorizons = 7;
+            bool SupportsDataCenterQuorum = 8;
         }
         repeated TStatus Status = 1;
         TConfigBallot Ballot = 2;
@@ -381,6 +384,13 @@ message TEvNodeConfigInvokeOnRoot {
         optional uint64 ExpectedGeneration = 3;
     }
 
+    message TChangeDataCenterState {
+        // Fence the failed DC externally before exclusion. Keep excluded DCs from making
+        // independent changes until they rejoin. Send a 2-to-1 change to the surviving DC.
+        string Name = 1;
+        optional bool Failed = 2;
+    }
+
     message TNotifyBridgeSyncFinished {
         uint64 Generation = 1; // generation matching ClusterState's one
         uint32 BridgePileId = 2; // which bridge pile is marked synchronized
@@ -489,7 +499,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryPileConnectivity QueryPileConnectivity = 31;
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
-        TDataCenterStates ApplyDataCenterStates = 34;
+        TChangeDataCenterState ChangeDataCenterState = 34;
     }
 }
 
@@ -574,7 +584,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TValidateTargetedProposition ValidateTargetedProposition = 14;
         TPileConnectivity PileConnectivity = 15;
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
-        TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
+        TDataCenterStates CommittedDataCenterStates = 17; // Confirmed by Distconf. BSC reconciles asynchronously.
     }
 }
 

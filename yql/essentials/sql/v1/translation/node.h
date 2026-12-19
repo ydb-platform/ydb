@@ -185,6 +185,7 @@ public:
     virtual const TString* GetLiteral(const TString& type) const;
     virtual const TString* GetColumnName() const;
     virtual bool IsPlainColumn() const;
+    virtual bool CanBeType() const;
     virtual bool IsTableRow() const;
     virtual void AssumeColumn();
     virtual const TString* GetSourceName() const;
@@ -331,6 +332,7 @@ protected:
     const TString* GetLiteral(const TString& type) const override;
     const TString* GetColumnName() const override;
     bool IsPlainColumn() const override;
+    bool CanBeType() const override;
     bool IsTableRow() const override;
     void AssumeColumn() override;
     const TString* GetSourceName() const override;
@@ -949,7 +951,7 @@ public:
     bool IsReliable() const;
     bool IsUseSourceAsColumn() const;
     bool IsUseSource() const;
-    bool CanBeType() const;
+    bool CanBeType() const override;
 
 private:
     bool DoInit(TContext& ctx, ISource* src) override;

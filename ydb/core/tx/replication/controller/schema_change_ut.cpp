@@ -2396,10 +2396,11 @@ Y_UNIT_TEST_SUITE(TargetDiscoveryResults) {
         {}
 
         void Wait(ui32 count) {
+            // Discovery uses SDK callbacks that progress in wall time. Let the
+            // test runner bound the wait instead of a simulated-time deadline.
             Env.GetRuntime().WaitFor(
                 "target discoverer reply",
-                [&] { return Pending.size() >= count; },
-                TDuration::Seconds(30));
+                [&] { return Pending.size() >= count; });
         }
 
         auto Deliver(const TReplicationTestInfo& info, ui32 index, bool success = true, bool empty = false) {
@@ -2486,7 +2487,8 @@ Y_UNIT_TEST_SUITE(TargetDiscoveryResults) {
         gate.Deliver(info, 1);
         gate.Deliver(info, 1, false);
         AssertTargetCount(env, info, 1);
-        runtime.WaitFor("source stream setup", [&] { return gate.ReadyStreams.size() == 1; }, TDuration::Seconds(60));
+        // Stream creation also waits for SDK callbacks outside simulated time.
+        runtime.WaitFor("source stream setup", [&] { return gate.ReadyStreams.size() == 1; });
         AssertPersistedCounts(env, info, 1);
         UNIT_ASSERT(ReadStreamSchemaChanges(env, info.ControllerId, TWorkerId(1, 1, 0)).has_value());
 

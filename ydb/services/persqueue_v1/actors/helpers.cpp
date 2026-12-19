@@ -1,5 +1,6 @@
 #include "helpers.h"
 
+#include <library/cpp/json/writer/json.h>
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 
 namespace NKikimr::NGRpcProxy::V1 {
@@ -64,6 +65,19 @@ TString DropUserAgentSuffix(const TString& userAgent) {
         beforeParen.Chop(1);
     }
     return TString(beforeParen);
+}
+
+TString FormatReadSessionTopics(const THashMap<TString, TTopicHolder::TPtr>& topics) {
+    NJsonWriter::TBuf topicsJson(NJsonWriter::HEM_RELAXED);
+    topicsJson.BeginList();
+    for (const auto& [_, topic] : topics) {
+        const auto& converter = *topic->FullConverter;
+        topicsJson.BeginObject();
+        topicsJson.WriteKey("topicPath").WriteString(converter.GetPrimaryPath());
+        topicsJson.WriteKey("accountName").WriteString(converter.GetAccount());
+        topicsJson.EndObject();
+    }
+    return topicsJson.EndList().Str();
 }
 
 }

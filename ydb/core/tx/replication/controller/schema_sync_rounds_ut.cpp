@@ -168,6 +168,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             const auto desc = env.Describe();
             return !desc.HasSchemaSync() && desc.TargetsSize() == 1;
         }, "fallback to the plain mode");
+        UNIT_ASSERT_VALUES_EQUAL(env.Counters()["SchemaSyncRoundFailures"], 0);
 
         env.RebootController();
         const auto desc = env.Describe();

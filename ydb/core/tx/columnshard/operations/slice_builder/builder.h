@@ -19,6 +19,7 @@ private:
 
 protected:
     virtual void DoExecute(const std::shared_ptr<ITask>& taskPtr) override;
+    virtual void DoOnCannotExecute(const TString& reason) override;
 
 public:
     virtual TString GetTaskClassIdentifier() const override {

@@ -4697,14 +4697,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Generation, Max<ui32>());
         UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Lsn, Max<ui64>());
         UNIT_ASSERT_VALUES_EQUAL(count->Val(), 2);
+        ctx.Runtime.SetWallClockOffset(TDuration::Seconds(1));
         const auto closeTime = ctx.Runtime.GetClock();
         ctx.SendPDiskResponse(disk, *close, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(ctx, disk.PBServiceId,
             new NDDisk::TEvListPersistentBuffer(creds)), TReplyStatus::OUTDATED);
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
             new NDDisk::TEvRegisterPersistentBuffer(creds, GetRegistrationToken(ctx, disk.PBServiceId, creds))), TReplyStatus::INCORRECT_REQUEST);
+        ctx.Runtime.SetWallClockOffset(TDuration::Zero());
         auto removal = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
-        UNIT_ASSERT(ctx.Runtime.GetClock() - closeTime >= TDuration::MilliSeconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock() - closeTime, TDuration::MilliSeconds(200));
         const auto removedData = removal->Get()->Data.ConvertToString();
         const auto* removed = reinterpret_cast<const NDDisk::TPersistentBufferBarriers*>(removedData.data());
         UNIT_ASSERT_VALUES_EQUAL(removed->Barriers[0].TabletId, 0);
@@ -12644,6 +12646,57 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto readResult = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
             ctx, disk2.PBServiceId, new NDDisk::TEvReadPersistentBuffer(creds2, selector, lsn, 1, {true}));
         AssertStatus(readResult, TReplyStatus::MISSING_RECORD);
+    }
+
+    Y_UNIT_TEST(PersistentBufferRestoreRemovalGraceUsesMonotonicTime) {
+        constexpr ui32 PDiskId = 89;
+        constexpr ui32 SlotId = 1;
+        constexpr ui64 TabletId = 89;
+        std::vector<ui32> chunkIds;
+        std::unordered_map<ui32, TString> chunkData;
+        ui64 persistentBufferUniqueId = 0;
+        {
+            TTestContext ctx;
+            const auto disk = ctx.CreateDDisk(PDiskId, SlotId);
+            const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1);
+            chunkData = std::move(ctx.RegistrationImages.at(disk.PBServiceId));
+            for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
+                chunkIds.push_back(disk.FirstChunkId + i);
+            }
+
+            SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvUnregisterPersistentBuffer(creds));
+            auto close = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+            const auto record = close->Get()->Data.ConvertToString();
+            const auto* closed = reinterpret_cast<const NDDisk::TPersistentBufferBarriers*>(record.data());
+            UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].TabletId, TabletId);
+            UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Generation, Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(closed->Barriers[0].Lsn, Max<ui64>());
+            persistentBufferUniqueId = closed->Header.PersistentBufferUniqueId;
+            auto& chunk = chunkData.try_emplace(close->Get()->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
+            const auto offset = close->Get()->Offset;
+            UNIT_ASSERT(offset + record.size() <= chunk.size());
+            memcpy(chunk.Detach() + offset, record.data(), record.size());
+            ctx.SendPDiskResponse(disk, *close, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        }
+
+        TTestContext ctx;
+        ctx.Runtime.SetWallClockOffset(TDuration::Seconds(1));
+        const auto disk = CreateDDiskWithRestoredChunkData(ctx, PDiskId, SlotId,
+            chunkIds, persistentBufferUniqueId, chunkData);
+        const auto creds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
+            new NDDisk::TEvRegisterPersistentBuffer(creds, GetRegistrationToken(ctx, disk.PBServiceId, creds))),
+            TReplyStatus::INCORRECT_REQUEST);
+        const auto restoreTime = ctx.Runtime.GetClock();
+        ctx.Runtime.SetWallClockOffset(TDuration::Zero());
+
+        auto removal = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        const auto grace = TDuration::MilliSeconds(2 * NDDisk::TPersistentBufferFormat{}.RegistrationTimeoutMilliseconds);
+        UNIT_ASSERT_VALUES_EQUAL(ctx.Runtime.GetClock() - restoreTime, grace);
+        const auto record = removal->Get()->Data.ConvertToString();
+        const auto* removed = reinterpret_cast<const NDDisk::TPersistentBufferBarriers*>(record.data());
+        UNIT_ASSERT_VALUES_EQUAL(removed->Barriers[0].TabletId, 0);
+        ctx.SendPDiskResponse(disk, *removal, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
     }
 
     Y_UNIT_TEST(PersistentBufferRestoreSkipsZeroingEraseMarkerWithoutError) {

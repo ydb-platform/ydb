@@ -40,7 +40,7 @@ public:
             EncodeGFTables_.data());
     }
 
-    virtual std::vector<TBlobType> Encode(const std::vector<TBlobType>& blocks) const override {
+    virtual std::vector<TBlobType> Encode(TConstArrayRef<TBlobType> blocks) const override {
         return ISAErasureEncode<DataPartCount, ParityPartCount, TCodecTraits, TBlobType, TMutableBlobType>(EncodeGFTables_, blocks);
     }
 

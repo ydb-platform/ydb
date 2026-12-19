@@ -209,7 +209,9 @@ public:
                 Y_UNUSED(id);
                 columnHints.push_back(name);
             }
-        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body)) {
+        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body); set && query.OrderBy.empty()) {
+            // Legacy wraps a name-based set with an outer ORDER BY in SELECT *,
+            // so YqlSelectWriteOptions omits its presentation hints as well.
             columnHints = NamedSetColumnHints(*set);
         }
         auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));

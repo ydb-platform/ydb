@@ -239,6 +239,7 @@ public:
 
         if (TargetFailed) {
             Self->StopIndexedTableWorkers({WorkerId.ReplicationId(), WorkerId.TargetId()});
+            Self->UpdateSchemaSyncCounters(WorkerId.ReplicationId());
         }
 
         if (RemoveStoppedWorker) {

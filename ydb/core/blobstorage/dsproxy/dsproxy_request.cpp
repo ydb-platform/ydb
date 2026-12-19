@@ -100,8 +100,43 @@ namespace NKikimr {
         }
     }
 
+    static bool IsValidReplicationGet(const TEvBlobStorage::TEvGet& get, const TBlobStorageGroupInfo& info) {
+        if (!get.ForceGroupGeneration || *get.ReplicationTarget >= info.GetTotalVDisksNum()
+                || get.GetHandleClass != NKikimrBlobStorage::AsyncRead || get.MustRestoreFirst || get.IsIndexOnly
+                || get.PhantomCheck || get.IsInternal || get.Decommission || get.VerifyKeepFlags || get.TabletId
+                || get.AcquireBlockedGeneration || get.ReaderTabletData || get.ForceBlockTabletData) {
+            return false;
+        }
+        const auto target = info.GetVDiskId(*get.ReplicationTarget);
+        ui64 replyBytes = 0;
+        for (ui32 i = 0; i < get.QuerySize; ++i) {
+            const auto& query = get.Queries[i];
+            const auto& id = query.Id;
+            if (query.Shift || query.Size || !id || !id.BlobSize() || !id.PartId()
+                    || id.PartId() > info.Type.TotalPartCount() || !TErasureType::IsCrcModeValid(id.CrcMode())) {
+                return false;
+            }
+            const ui32 size = info.Type.PartSize(id);
+            replyBytes += size;
+            if (!size || replyBytes > MaxProtobufSize) {
+                return false;
+            }
+            const ui32 idx = info.GetIdxInSubgroup(target, id.Hash());
+            if (idx >= info.Type.BlobSubgroupSize() || !info.Type.PartFits(id.PartId(), idx)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvGet::TPtr &ev) {
-        if (IsLimitedKeyless && !ev->Get()->PhantomCheck) {
+        const bool replication = ev->Get()->ReplicationTarget.has_value();
+        if (replication && !IsValidReplicationGet(*ev->Get(), *Info)) {
+            ErrorDescription = "invalid replication part request";
+            HandleError(ev);
+            return;
+        }
+        if (IsLimitedKeyless && !ev->Get()->PhantomCheck && !replication) {
             ErrorDescription = "Created as LIMITED without keys. It happens when tenant keys are missing on the node.";
             HandleError(ev);
             return;
@@ -146,14 +181,25 @@ namespace NKikimr {
             resultSize.Init();
             for (ui32 queryIdx = 0; queryIdx < querySize; ++queryIdx) {
                 const TEvBlobStorage::TEvGet::TQuery &query = queries[queryIdx];
-                if (lastBlobId == query.Id && queryIdx != 0) {
+                if (!replication && query.Id.PartId()) {
+                    ErrorDescription = "GET requires a full blob ID";
+                    HandleError(ev);
+                    return;
+                }
+                if (lastBlobId.IsSameBlob(query.Id) && queryIdx != 0) {
                     continue;
                 }
                 lastBlobId = query.Id;
                 resultSize.AddAllPartsOfLogoBlob(Info->Type, query.Id);
                 differentBlobCount++;
             }
-            bool isSmall = !resultSize.IsOverflow() && querySize <= 10000;
+            const bool isSmall = !resultSize.IsOverflow() && querySize <= 10000;
+            // Keep all parts of a replication batch in one blackboard.
+            if (replication && !isSmall) {
+                ErrorDescription = "replication part request exceeds single GET limits";
+                HandleError(ev);
+                return;
+            }
 
             TMaybe<TGroupStat::EKind> kind;
             switch (ev->Get()->GetHandleClass) {

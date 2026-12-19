@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/opt/kqp_column_statistics_requester.h>
 #include <ydb/core/kqp/opt/kqp_constant_folding_transformer.h>
+#include <ydb/core/kqp/opt/kqp_generic_plan.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/kqp_opt_hash_func_propagate_transformer.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
@@ -352,6 +353,7 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
+        TGenericPlanner::CheckOptimizerInput(*OptimizeCtx, TypesCtx);
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
 
         YQL_ENSURE(cluster == Cluster);
@@ -475,9 +477,12 @@ private:
                 .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery")
                 .Build(false));
 
-            auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                .AddServiceTransformers()
-                .Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs")
+            TTransformationPipeline buildTxs(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()));
+            buildTxs.AddServiceTransformers().Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs");
+            if (sessionCtx->Tables().HasTableSlots()) {
+                buildTxs.Add(CreateKqpBindTableSlotsTransformer(sessionCtx), "BindTableSlots");
+            }
+            auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(buildTxs
                 .AddTypeAnnotationTransformer()
                 .AddPostTypeAnnotation(/* forSubgraph */ true)
                 .Add(
@@ -616,22 +621,28 @@ private:
                 funcRegistry,
                 Config)), "Compile physical query");
 
-            NewRBOTransformer = CreateCompositeGraphTransformer(
-                {
-                    TTransformStage{newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR},
-                    LogStage("NewRBOPhysicalOptimize"),
-                    // TTransformStage{ newRBOPhysicalBuildTxsTransformer, "NewRBOPhysicalBuildTxs", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalBuildTxs"),
-                    // TTransformStage{ newRBOPhysicalBuildQueryTransformer, "NewRBOPhysicalBuildQuery", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalBuildQuery"),
-                    TTransformStage{CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR},
-                    // TTransformStage{ newRBOPhysicalPeepholeTransformer, "NewRBOPhysicalPeephole", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalPeephole"),
-                    TTransformStage{newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
-                    TTransformStage{newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR}, // TODO(sk): only on stats mode or
-                    // if explain-only
-                },
-                false);
+            TVector<TTransformStage> stages;
+            stages.reserve(6);
+            stages.emplace_back(newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR);
+            stages.push_back(LogStage("NewRBOPhysicalOptimize"));
+            // stages.emplace_back(newRBOPhysicalBuildTxsTransformer, "NewRBOPhysicalBuildTxs", TIssuesIds::DEFAULT_ERROR);
+            // stages.push_back(LogStage("NewRBOPhysicalBuildTxs"));
+            // stages.emplace_back(newRBOPhysicalBuildQueryTransformer, "NewRBOPhysicalBuildQuery", TIssuesIds::DEFAULT_ERROR);
+            // stages.push_back(LogStage("NewRBOPhysicalBuildQuery"));
+            if (sessionCtx->Tables().HasTableSlots()) {
+                // Replacing table paths invalidates type annotations.
+                auto bindSlots = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                    .Add(CreateKqpBindTableSlotsTransformer(sessionCtx), "BindTableSlots")
+                    .AddTypeAnnotationTransformer()
+                    .Build(false);
+                stages.emplace_back(bindSlots, "NewRBOBindTableSlots", TIssuesIds::DEFAULT_ERROR);
+            }
+            stages.emplace_back(CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR);
+            // stages.emplace_back(newRBOPhysicalPeepholeTransformer, "NewRBOPhysicalPeephole", TIssuesIds::DEFAULT_ERROR);
+            // stages.push_back(LogStage("NewRBOPhysicalPeephole"));
+            stages.emplace_back(newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR);
+            stages.emplace_back(newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR); // TODO(sk): only on stats mode or if explain-only
+            NewRBOTransformer = CreateCompositeGraphTransformer(stages, false);
         }
     }
 

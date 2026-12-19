@@ -345,6 +345,10 @@ TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TCoNameValu
     TExprContext& ctx);
 TVector<NKqpProto::TKqpTableOp> TableOperationsToProto(const NNodes::TKiOperationList& operations, TExprContext& ctx);
 
+// Adds the operation and the infos of its table to the query. A bound table is named by its physical path.
+void AddQueryTableAccess(NKqpProto::TKqpTableOp op, const TString& cluster, TKikimrTablesData& tables,
+    NKqpProto::TKqpPhyQuery& query);
+
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op,
     NProtoBuf::RepeatedPtrField<NKqpProto::TKqpTableInfo>& infos);
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op,

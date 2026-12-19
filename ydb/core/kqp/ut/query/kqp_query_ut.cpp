@@ -1,12 +1,17 @@
 #include <fmt/format.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
+#include <ydb/core/base/path.h>
 
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -14,6 +19,8 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <util/string/subst.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/iterator/functools.h>
@@ -47,6 +54,14 @@ static auto ExecuteQueryAndCheckResultSets(NYdb::NQuery::TQueryClient& db, const
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSets().size(), expectedResultSetsCount,
         prefix << "Expected " << expectedResultSetsCount << " result sets, got " << result.GetResultSets().size());
     return result;
+}
+
+static THashSet<TString> GetExplainTablePaths(const NJson::TJsonValue& plan) {
+    THashSet<TString> paths;
+    for (const auto& table : plan["tables"].GetArraySafe()) {
+        paths.insert(CanonizePath(table["name"].GetStringSafe()));
+    }
+    return paths;
 }
 
 Y_UNIT_TEST_SUITE(KqpQuery) {
@@ -446,6 +461,787 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
 
         stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
         UNIT_ASSERT_VALUES_EQUAL(stats.compilation().from_cache(), true);
+    }
+
+    Y_UNIT_TEST(GenericPlanTableStatsTolerance) {
+        const TGenericPlanTableStats reference{100, 200};
+        UNIT_ASSERT(reference.Fits({50, 400}));
+        UNIT_ASSERT(reference.Fits({200, 100}));
+        UNIT_ASSERT(!reference.Fits({49, 200}));
+        UNIT_ASSERT(!reference.Fits({100, 401}));
+        // A plan built without statistics fits any sizes.
+        UNIT_ASSERT(TGenericPlanTableStats::Compatible({{1, 1}}, {}));
+        UNIT_ASSERT(TGenericPlanTableStats::Compatible({{100, 200}}, {reference}));
+        UNIT_ASSERT(!TGenericPlanTableStats::Compatible({{49, 200}}, {reference}));
+        const TGenericPlanTableStats empty{0, 0};
+        UNIT_ASSERT(empty.Fits({0, 0}));
+        UNIT_ASSERT(!empty.Fits({1, 0}));
+        const TGenericPlanTableStats largest{Max<ui64>(), 0};
+        UNIT_ASSERT(largest.Fits({Max<ui64>() / 2 + 1, 0}));
+        UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlanJoinWithTableStatistics, NewRbo) {
+        NStat::TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+            settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+            auto& tableService = *settings.AppConfig->MutableTableServiceConfig();
+            tableService.SetEnableNewRBO(NewRbo);
+            DisableRowTableDmlFallbacks(tableService);
+        });
+        auto& runtime = *env.GetServer().GetRuntime();
+        const auto database = NStat::CreateDatabase(env, "Database");
+        TDriver driver(TDriverConfig().SetEndpoint(env.GetEndpoint()).SetDatabase(database).SetDiscoveryMode(EDiscoveryMode::Off));
+        auto queryClient = NQuery::TQueryClient(driver);
+        const TString prefix = database + "/_temp/stat_";
+        const auto dir = env.RunInThreadPool([&] {
+            return NYdb::NScheme::TSchemeClient(driver).MakeDirectory(database + "/_temp").GetValueSync();
+        });
+        UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
+        for (ui32 table = 1; table <= 4; ++table) {
+            const TString path = prefix + ToString(table);
+            const ui32 rows = table <= 2 ? 4 : 64;
+            NStat::ExecuteYqlScript(env, "CREATE TABLE `" + path + "` (id Uint64 NOT NULL, PRIMARY KEY (id))");
+            TValueBuilder values;
+            values.BeginList();
+            for (ui32 i = 0; i < rows; ++i) {
+                values.AddListItem().BeginStruct().AddMember("id").Uint64(i).EndStruct();
+            }
+            values.EndList();
+            const auto write = env.RunInThreadPool([&] {
+                return TTableClient(driver).BulkUpsert(path, values.Build()).GetValueSync();
+            });
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+            NStat::WaitForRowCount(runtime, 1, NStat::ResolvePathId(runtime, path), rows, 60);
+        }
+
+        std::shared_ptr<const TGenericPlan> captured;
+        auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            if (const auto& plan = ev->Get()->CapturedGenericPlan) {
+                captured = plan;
+            }
+        });
+        const auto sessionResult = env.RunInThreadPool([&] { return queryClient.GetSession().GetValueSync(); });
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        auto hits = [&] {
+            ui64 total = 0;
+            for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+                const auto group = runtime.GetAppData(node).Counters->FindSubgroup("counters", "ydb");
+                UNIT_ASSERT(group);
+                if (const auto counter = group->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits")) {
+                    total += counter->Val();
+                }
+            }
+            return total;
+        };
+        const auto secondTable = NStat::ResolvePathId(runtime, prefix + "2");
+        enum class EPlan { Captured, Reused, Uncached };
+        for (ui32 level : {3, 4}) {
+            auto join = [&](ui32 table, ui32 expectedRows, EPlan expected) {
+                const bool reuse = expected == EPlan::Reused;
+                // The self-join names one bound table twice; the binding is absolute.
+                const TString sql = TStringBuilder() << BindTables({prefix + ToString(table)})
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = \"" << level << "\"; SELECT a.id FROM " << BoundTable(0)
+                    << " AS a INNER JOIN " << BoundTable(0) << " AS b ON a.id = b.id";
+                captured.reset();
+                const auto before = hits();
+                const auto result = env.RunInThreadPool([&] {
+                    return session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                        NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+                });
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                UNIT_ASSERT(result.GetStats());
+                const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
+                UNIT_ASSERT(stats.has_compilation());
+                UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), reuse, sql);
+                auto rows = result.GetResultSetParser(0);
+                THashSet<ui64> ids;
+                while (rows.TryNextRow()) {
+                    const auto id = rows.ColumnParser(0).GetUint64();
+                    UNIT_ASSERT(id < expectedRows && ids.insert(id).second);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(ids.size(), expectedRows);
+                UNIT_ASSERT_VALUES_EQUAL_C(hits() - before, reuse ? 1 : 0, sql);
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(captured), expected == EPlan::Captured, sql);
+                if (captured) {
+                    UNIT_ASSERT_VALUES_EQUAL(captured->Sizes.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(captured->Sizes.front().Rows, expectedRows);
+                }
+            };
+            join(1, 4, EPlan::Captured);
+            const auto smallPlan = captured;
+            {
+                // A failed statistics response can still carry the same row count and byte size.
+                auto failStats = runtime.AddObserver<NStat::TEvStatistics::TEvGetStatisticsResult>([&](auto& ev) {
+                    for (auto& stat : ev->Get()->StatResponses) {
+                        if (stat.Req.PathId == secondTable && stat.Simple.RowCount == 4) {
+                            stat.Success = false;
+                        }
+                    }
+                });
+                join(2, 4, EPlan::Uncached);
+            }
+            join(2, 4, EPlan::Reused);
+            join(3, 64, EPlan::Captured);
+            // Same cache key: the new estimate is what forces another compilation.
+            UNIT_ASSERT(smallPlan->Key == captured->Key);
+            join(4, 64, EPlan::Reused);
+        }
+        const auto closed = env.RunInThreadPool([&] { return queryClient.DeleteSession(session.GetId()).GetValueSync(); });
+        UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());
+    }
+
+    // Tables named tmp_* play the pool tables; the PRAGMA binds them to `__ydb_bind/<n>` in the order
+    // of first use. Tables with other names stay fixed. Nothing in KQP depends on the tmp_ spelling.
+    Y_UNIT_TEST_TWIN(QueryCacheWithBoundTables, NewRbo) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
+        TKikimrSettings settings(config);
+        settings.SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TKikimrRunner kikimr(settings);
+        auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        const auto tx = NQuery::TTxControl::BeginTx().CommitTx();
+
+        const auto directory = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+        auto ddl = [&](const TString& sql) {
+            const auto result = schema.ExecuteSchemeQuery(sql).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        constexpr const char* poolC = "tmp_7631c1c1-10fc-49f6-8842-5c0d26c37323";
+        constexpr const char* poolD = "tmp_171ad1ee-cd70-4c57-b446-093626061a74";
+        for (const auto* name : {"tmp_1", "tmp_2", poolC, poolD, "regular_a", "other_b"}) {
+            ddl(TStringBuilder()
+                << "CREATE TABLE `/Root/_temp/" << name
+                << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        }
+
+        auto write = [&](const TString& sql) {
+            auto result = session.ExecuteQuery(sql, tx).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        write(R"(
+            UPSERT INTO `/Root/_temp/regular_a` (id, v) VALUES (1ul, 11ul);
+            UPSERT INTO `/Root/_temp/other_b` (id, v) VALUES (1ul, 22ul);
+            UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 11ul);
+            UPSERT INTO `/Root/_temp/tmp_2` (id, v) VALUES (1ul, 22ul);
+            UPSERT INTO `/Root/_temp/tmp_7631c1c1-10fc-49f6-8842-5c0d26c37323` (id, v) VALUES (1ul, 33ul);
+            UPSERT INTO `/Root/_temp/tmp_171ad1ee-cd70-4c57-b446-093626061a74` (id, v) VALUES (1ul, 44ul);
+        )");
+
+        const auto ydbCounters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
+        UNIT_ASSERT(ydbCounters);
+        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        UNIT_ASSERT(hits);
+        enum class EHit { Miss, Exact, GenericPlan };
+        auto checkQuery = [&](const TString& query, std::optional<EHit> hit, const char* expected,
+                std::initializer_list<const char*> tables = {}, std::optional<ui64> value = {}) {
+            TParamsBuilder params;
+            if (value) {
+                params.AddParam("$const_0").Uint64(*value).Build();
+            }
+            const auto before = hits->Val();
+            auto result = session.ExecuteQuery(query, tx, params.Build(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            UNIT_ASSERT(result.GetStats());
+            const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
+            UNIT_ASSERT(stats.has_compilation());
+            if (tables.size()) {
+                THashSet<TString> accessed;
+                for (const auto& phase : stats.query_phases()) {
+                    for (const auto& table : phase.table_access()) {
+                        accessed.insert(CanonizePath(table.name()));
+                    }
+                }
+                THashSet<TString> expectedPaths;
+                for (const auto* name : tables) {
+                    expectedPaths.insert(TString("/Root/_temp/") + name);
+                }
+                UNIT_ASSERT_VALUES_EQUAL_C(accessed, expectedPaths, query);
+            }
+            if (hit) {
+                UNIT_ASSERT_VALUES_EQUAL_C(stats.compilation().from_cache(), *hit != EHit::Miss, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, *hit == EHit::GenericPlan ? 1 : 0, query);
+            }
+        };
+
+        // A query text: tmp_ tables become bound names in order of first use, the rest are spelled as paths.
+        struct TText {
+            TVector<TString> Bound;
+            TString Ref(const char* table) {
+                if (!TStringBuf(table).StartsWith("tmp_")) {
+                    return TStringBuilder() << "`_temp/" << table << "`";
+                }
+                const size_t slot = Bound.size();
+                Bound.push_back(TStringBuilder() << "/Root/_temp/" << table);
+                return BoundTable(slot);
+            }
+            TString Header() const {
+                return BindTables(Bound);
+            }
+        };
+        const TString prelude = R"(PRAGMA TablePathPrefix = "//Root/"; PRAGMA config.flags("DecimalCommonTypeConversionMode", "with_common_type_fixup"); PRAGMA ydb.EnableNewRBOPhysicalStagePeephole = "false";)";
+        auto checkJoin = [&](const char* left, const char* right, std::optional<EHit> hit, const char* expected,
+                TStringBuf extra = {}, std::optional<ui64> value = {}) {
+            TText text;
+            const TString l = text.Ref(left), r = text.Ref(right);
+            const TString query = TStringBuilder() << text.Header() << prelude
+                << (value ? "\nDECLARE $const_0 AS Uint64;" : "")
+                << "\nSELECT `t1`.`v` AS `lv`, `t2`.`v` AS `rv` FROM "
+                << l << " AS `t1` INNER JOIN " << r << " AS `t2` ON ((`t1`.`id` = `t2`.`id`))" << extra;
+            if (extra.empty()) {
+                checkQuery(query, hit, expected, {left, right}, value);
+            } else {
+                checkQuery(query, hit, expected, {}, value);
+            }
+        };
+        // `before` goes after the bindings pragma and in front of the statement.
+        auto single = [&](const char* table, TStringBuf before = {}) -> TString {
+            TText text;
+            const TString ref = text.Ref(table);
+            return TStringBuilder() << text.Header() << before << prelude << "\nSELECT t.v FROM " << ref << " AS t";
+        };
+        checkQuery(single("regular_a"), EHit::Miss, "[[11u]]", {"regular_a"});
+        checkQuery(single("regular_a"), EHit::Exact, "[[11u]]", {"regular_a"});
+        checkQuery(single("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
+        // Moving the SELECT gives it a new source position. Other bound tables
+        // can reuse either layout, including the one with a large leading comment.
+        const TString padding = TStringBuilder() << "/*" << TString(70 * 1024, 'x') << "*/ ";
+        checkQuery(single(poolD, padding), EHit::Miss, "[[44u]]", {poolD});
+        checkQuery(single("tmp_2", padding), EHit::GenericPlan, "[[22u]]", {"tmp_2"});
+        checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
+        checkQuery(single(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
+        // A string literal can coincide with the physical path of a subsequent binding.
+        auto withLiteral = [&](const char* table) -> TString {
+            TText text;
+            const TString ref = text.Ref(table);
+            return text.Header() + prelude + " SELECT v, '/Root/_temp/tmp_2' AS tag FROM " + ref;
+        };
+        checkQuery(withLiteral("tmp_1"), EHit::Miss, R"([[11u;"/Root/_temp/tmp_2"]])", {"tmp_1"});
+        checkQuery(withLiteral("tmp_2"), EHit::GenericPlan, R"([[22u;"/Root/_temp/tmp_2"]])", {"tmp_2"});
+        // A whole executable can have multiple results reading the same bound table.
+        auto twoResults = [&](const char* table, bool hit, const char* expected) {
+            TText text;
+            const TString ref = text.Ref(table);
+            const TString sql = text.Header() + prelude + " SELECT v FROM " + ref + "; SELECT v FROM " + ref + " WHERE id = 1ul";
+            const auto before = hits->Val();
+            const auto result = session.ExecuteQuery(sql, tx).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
+            for (const auto& rows : result.GetResultSets()) {
+                CompareYsonUnordered(expected, FormatResultSetYson(rows), sql);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, hit ? 1 : 0, sql);
+        };
+        twoResults("tmp_1", false, "[[11u]]");
+        twoResults(poolC, true, "[[33u]]");
+
+        ddl("CREATE TABLE `/Root/_temp/tmp_301` (v Uint64 NOT NULL, id Uint64 NOT NULL, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/_temp/tmp_301` (id, v) VALUES (1ul, 301ul)");
+        twoResults("tmp_301", false, "[[301u]]");
+
+        // The bound name serves as the implicit alias of its source.
+        auto qualified = [&](const char* table) -> TString {
+            TText text;
+            const TString ref = text.Ref(table);
+            return TStringBuilder() << text.Header() << prelude << " SELECT " << ref << ".v AS value FROM " << ref;
+        };
+        checkQuery(qualified("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
+        checkQuery(qualified(poolC), EHit::GenericPlan, "[[33u]]", {poolC});
+        // The parser finds the leading pragma, so any spelling of it shares the plan.
+        auto otherSpelling = single("tmp_2");
+        SubstGlobal(otherSpelling, "PRAGMA ydb.TableBindings = ", "pragma YDB.table_bindings=");
+        checkQuery(otherSpelling, EHit::GenericPlan, "[[22u]]", {"tmp_2"});
+        auto otherPragma = single("tmp_2");
+        SubstGlobal(otherPragma, "Peephole = \"false\"", "Peephole = \"true\"");
+        checkQuery(otherPragma, EHit::Miss, "[[22u]]", {"tmp_2"});
+        {
+            // EXPLAIN after a generic plan hit must still have estimates for the current table.
+            const auto explained = session.ExecuteQuery(single(poolC), NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+            UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetPlan());
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(*explained.GetStats()->GetPlan(), &plan, true);
+            bool estimated = false;
+            for (const auto& operators : FindPlanNodes(plan["Plan"], "Operators")) {
+                for (const auto& op : operators.GetArraySafe()) {
+                    double rows = 0;
+                    if (op["E-Rows"].IsDouble() || (op["E-Rows"].IsString() && TryFromString(op["E-Rows"].GetStringSafe(), rows))) {
+                        estimated = true;
+                    }
+                }
+            }
+            UNIT_ASSERT_C(estimated, plan);
+            const THashSet<TString> expectedPaths{TString("/Root/_temp/") + poolC};
+            UNIT_ASSERT_VALUES_EQUAL_C(GetExplainTablePaths(plan), expectedPaths, plan);
+        }
+        auto leftJoin = [&](const char* left, const char* right) -> TString {
+            TText text;
+            const TString l = text.Ref(left), r = text.Ref(right);
+            return TStringBuilder() << text.Header() << prelude << " SELECT l.v, COALESCE(r.v, 0ul) AS rv FROM " << l
+                << " AS l LEFT JOIN " << r << " AS r ON l.v = r.v";
+        };
+        checkQuery(leftJoin("tmp_1", "tmp_2"), EHit::Miss, "[[11u;0u]]");
+        checkQuery(leftJoin(poolC, poolD), EHit::GenericPlan, "[[33u;0u]]");
+        auto three = [&](const char* a, const char* b, const char* c) -> TString {
+            TText text;
+            const TString ra = text.Ref(a), rb = text.Ref(b), rc = text.Ref(c);
+            return TStringBuilder() << text.Header() << prelude << " SELECT a.v AS av, b.v AS bv, c.v AS cv FROM " << ra
+                << " AS a JOIN " << rb << " AS b ON a.id = b.id JOIN " << rc << " AS c ON b.id = c.id";
+        };
+        checkQuery(three("tmp_1", "tmp_2", poolC), EHit::Miss, "[[11u;22u;33u]]", {"tmp_1", "tmp_2", poolC});
+        checkQuery(three(poolC, poolD, "tmp_1"), EHit::GenericPlan, "[[33u;44u;11u]]", {poolC, poolD, "tmp_1"});
+
+        // Fixed tables keep their identity in the generic plan; a bound table next to them is still a slot.
+        checkJoin("regular_a", "other_b", EHit::Miss, "[[11u;22u]]");
+        checkJoin("regular_a", "other_b", EHit::Exact, "[[11u;22u]]");
+        checkJoin("tmp_1", "other_b", EHit::Miss, "[[11u;22u]]");
+        checkJoin(poolC, "other_b", EHit::GenericPlan, "[[33u;22u]]");
+        checkJoin(poolC, "regular_a", EHit::Miss, "[[33u;11u]]");
+        ddl("DROP TABLE `/Root/_temp/other_b`");
+        ddl("CREATE TABLE `/Root/_temp/other_b` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/_temp/other_b` (id, v) VALUES (1ul, 99ul)");
+        checkJoin(poolD, "other_b", EHit::Miss, "[[44u;99u]]");
+        checkJoin("tmp_2", "other_b", EHit::GenericPlan, "[[22u;99u]]");
+        checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]");
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]");
+        checkJoin(poolD, poolC, EHit::GenericPlan, "[[44u;33u]]");
+        // Use one slot per reference. The same text with two aliases of one table
+        // must bypass the cached plan for two distinct physical tables.
+        checkJoin("tmp_1", "tmp_1", EHit::Miss, "[[11u;11u]]");
+        constexpr TStringBuf filter = " WHERE t1.v = $const_0";
+        checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", filter, 11);
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]", filter, 33);
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[]", filter, 11);
+        constexpr TStringBuf secondKey = " AND t1.v = t2.v";
+        checkJoin("tmp_1", "tmp_2", EHit::Miss, "[]", secondKey);
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[]", secondKey);
+        // The plan key is the text after the bindings pragma: a different comment is a different text.
+        checkJoin("tmp_2", "tmp_1", EHit::Miss, "[[22u;11u]]", " /* read _temp/tmp_99 */");
+        checkJoin("tmp_1", "tmp_2", EHit::GenericPlan, "[[11u;22u]]", " /* read _temp/tmp_99 */");
+        checkJoin("tmp_1", "tmp_2", EHit::Miss, "[[11u;22u]]", " WHERE t1.v = 11ul");
+        checkJoin(poolC, poolD, EHit::Miss, "[[33u;44u]]", " WHERE t1.v = 33ul");
+
+        // A missing optional parameter is materialized as NULL on a cold compile and on both kinds of hits.
+        auto optionalParam = [&](const char* table) -> TString {
+            TText text;
+            const TString ref = text.Ref(table);
+            return TStringBuilder() << text.Header() << prelude << "\nDECLARE $opt AS Uint64?; SELECT t.v FROM " << ref
+                << " AS t WHERE t.v = ($opt ?? 11ul)";
+        };
+        checkQuery(optionalParam("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
+        checkQuery(optionalParam(poolC), EHit::GenericPlan, "[]");
+        checkQuery(optionalParam(poolC), EHit::GenericPlan, "[]");
+        {
+            // Full diagnostics compile privately, even after a generic hit on the same text.
+            checkQuery(optionalParam(poolD), EHit::GenericPlan, "[]");
+            const auto full = session.ExecuteQuery(optionalParam(poolD), tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(full.IsSuccess(), full.GetIssues().ToString());
+            const auto& fullStats = TProtoAccessor::GetProto(*full.GetStats());
+            UNIT_ASSERT(!fullStats.compilation().from_cache());
+            checkQuery(optionalParam(poolD), EHit::GenericPlan, "[]");
+            // The JSON escapes slashes: look for the table name and for the execution statistics.
+            UNIT_ASSERT_C(TString(fullStats.query_plan()).Contains(poolD), fullStats.query_plan());
+            UNIT_ASSERT_C(TString(fullStats.query_plan()).Contains("\"Stats\""), fullStats.query_plan());
+        }
+        {
+            // An unsupported binding has no reusable plan and cannot populate the exact cache.
+            TText text;
+            const TString ref = text.Ref("tmp_1");
+            TString query = TStringBuilder() << text.Header() << prelude << " SELECT a.v FROM " << ref
+                << " AS a JOIN `_temp/other_b` AS b ON a.id = b.id";
+            SubstGlobal(query, "/Root/_temp/tmp_1", "/Root/_temp/other_b");
+            checkQuery(query, EHit::Miss, "[[99u]]", {"other_b"});
+            checkQuery(query, EHit::Miss, "[[99u]]", {"other_b"});
+        }
+
+        ddl(R"(CREATE TABLE `/Root/_temp/register` (
+            id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL ON (v)))");
+        write("UPSERT INTO `/Root/_temp/register` (id, v) VALUES (101ul, 11ul), (202ul, 22ul), (303ul, 33ul), (404ul, 44ul)");
+        auto registerJoin = [&](const char* pool) -> TString {
+            TText text;
+            const TString ref = text.Ref(pool);
+            return TStringBuilder() << text.Header() << prelude << " SELECT r.id FROM " << ref
+                << " AS p JOIN `_temp/register` VIEW by_v AS r ON p.v = r.v";
+        };
+        constexpr auto registerIndex = "register/by_v/indexImplTable";
+        checkQuery(registerJoin("tmp_1"), EHit::Miss, "[[101u]]", {"tmp_1", registerIndex});
+        checkQuery(registerJoin(poolC), EHit::GenericPlan, "[[303u]]", {poolC, registerIndex});
+        ddl("ALTER TABLE `/Root/_temp/register` DROP INDEX by_v");
+        ddl("ALTER TABLE `/Root/_temp/register` ADD INDEX by_v GLOBAL ON (v)");
+        checkQuery(registerJoin(poolD), EHit::Miss, "[[404u]]", {poolD, registerIndex});
+        checkQuery(registerJoin("tmp_2"), EHit::GenericPlan, "[[202u]]", {"tmp_2", registerIndex});
+
+        for (auto* name : {"tmp_101", "tmp_102"}) {
+            ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << name
+                << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL UNIQUE ON (v))");
+        }
+        write("UPSERT INTO `/Root/_temp/tmp_101` (id, v) VALUES (1ul, 30ul)");
+        write("UPSERT INTO `/Root/_temp/tmp_102` (id, v) VALUES (2ul, 40ul)");
+        auto readIndex = [&](const char* pool) -> TString {
+            TText text;
+            const TString ref = text.Ref(pool);
+            return TStringBuilder() << text.Header() << prelude << " SELECT id, v FROM " << ref << " VIEW by_v ORDER BY v";
+        };
+        checkQuery(readIndex("tmp_101"), EHit::Miss, "[[1u;30u]]", {"tmp_101/by_v/indexImplTable"});
+        checkQuery(readIndex("tmp_102"), EHit::GenericPlan, "[[2u;40u]]", {"tmp_102/by_v/indexImplTable"});
+
+        // The same insert succeeds in the first table but violates the second table's unique index.
+        auto insertUnique = [&](const char* pool) -> TString {
+            TText text;
+            const TString ref = text.Ref(pool);
+            return TStringBuilder() << text.Header() << prelude << " INSERT INTO " << ref << " (id, v) VALUES (3ul, 40ul)";
+        };
+        write(insertUnique("tmp_101"));
+        const auto beforeConflict = hits->Val();
+        const auto conflict = session.ExecuteQuery(insertUnique("tmp_102"), tx).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), EStatus::PRECONDITION_FAILED, conflict.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeConflict, 1);
+        checkQuery(readIndex("tmp_101"), EHit::GenericPlan, "[[1u;30u];[3u;40u]]", {"tmp_101/by_v/indexImplTable"});
+        checkQuery(readIndex("tmp_102"), EHit::GenericPlan, "[[2u;40u]]", {"tmp_102/by_v/indexImplTable"});
+
+        // Dropping an intermediate column changes the column ID without changing the visible schema.
+        ddl("CREATE TABLE `/Root/_temp/tmp_8` (id Uint64 NOT NULL, spare Uint64, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        ddl("ALTER TABLE `/Root/_temp/tmp_8` DROP COLUMN spare");
+        write("UPSERT INTO `/Root/_temp/tmp_8` (id, v) VALUES (1ul, 70ul)");
+        checkJoin("tmp_1", "tmp_8", EHit::Miss, "[[11u;70u]]");
+
+        // Both tmp_6 and tmp_7 use v as their primary key, allowing two rows per join key.
+        const TString createPool7 = "CREATE TABLE `/Root/_temp/tmp_7` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))";
+        ddl("CREATE TABLE `/Root/_temp/tmp_6` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (v))");
+        ddl(createPool7);
+        write(R"(
+            UPSERT INTO `/Root/_temp/tmp_6` (id, v) VALUES (1ul, 71ul), (1ul, 72ul);
+            UPSERT INTO `/Root/_temp/tmp_7` (id, v) VALUES (1ul, 81ul), (1ul, 82ul);
+        )");
+        checkJoin("tmp_1", "tmp_6", EHit::Miss, "[[11u;71u];[11u;72u]]");
+        checkJoin(poolC, "tmp_7", EHit::GenericPlan, "[[33u;81u];[33u;82u]]");
+        checkJoin("tmp_6", "tmp_1", EHit::Miss, "[[71u;11u];[72u;11u]]");
+
+        // Both primary-key variants remain available under different schema keys.
+        checkJoin("tmp_2", poolD, EHit::GenericPlan, "[[22u;44u]]");
+        // Recreate tmp_7 with the same schema and path, but new data and a new PathId.
+        ddl("DROP TABLE `/Root/_temp/tmp_7`");
+        ddl(createPool7);
+        write("UPSERT INTO `/Root/_temp/tmp_7` (id, v) VALUES (1ul, 91ul), (1ul, 92ul)");
+        checkJoin("tmp_7", poolD, EHit::GenericPlan, "[[91u;44u];[92u;44u]]");
+        // Repeat a previously cached query after DDL and check the new rows.
+        checkJoin(poolC, "tmp_7", std::nullopt, "[[33u;91u];[33u;92u]]");
+
+        ddl("CREATE TABLE `/Root/_temp/tmp_5` (id Uint64 NOT NULL, v Uint64 NOT NULL, extra Bool, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/_temp/tmp_5` (id, v) VALUES (1ul, 77ul)");
+        checkJoin("tmp_1", "tmp_5", EHit::Miss, "[[11u;77u]]");
+        checkJoin(poolC, poolD, EHit::GenericPlan, "[[33u;44u]]");
+
+        auto checkWrite = [&](TStringBuf sql, const char* table, bool hit) {
+            TText text;
+            TString statement(sql);
+            SubstGlobal(statement, "$table", text.Ref(table));
+            const auto before = hits->Val();
+            write(text.Header() + prelude + " " + statement);
+            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, hit ? 1 : 0, statement);
+        };
+        for (TStringBuf sql : {TStringBuf("INSERT INTO $table (id, v) VALUES (9ul, 12ul)"),
+                               TStringBuf("UPSERT INTO $table (id, v) VALUES (9ul, 23ul)"),
+                               TStringBuf("UPDATE $table SET v = v + 1ul WHERE id = 9ul"),
+                               TStringBuf("DELETE FROM $table WHERE id = 9ul")}) {
+            checkWrite(sql, "tmp_1", false);
+            checkWrite(sql, poolC, true);
+            const TString expected = sql.StartsWith("INSERT") ? "[[12u]]" : sql.StartsWith("UPSERT") ? "[[23u]]"
+                : sql.StartsWith("UPDATE") ? "[[24u]]" : "[]";
+            for (const char* table : {"tmp_1", poolC}) {
+                checkQuery(single(table) + " WHERE t.id = 9ul", std::nullopt, expected.c_str());
+            }
+        }
+
+        // The base schemas match. Only the key column of the last index differs.
+        for (const auto& [table, indexKey] : {std::pair{"tmp_103", "v"}, {"tmp_104", "v"}, {"tmp_105", "g"}}) {
+            ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << table
+                << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, g Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL ON ("
+                << indexKey << "))");
+        }
+        write(R"(
+            UPSERT INTO `/Root/_temp/tmp_103` (id, v, g) VALUES (1ul, 5ul, 1ul);
+            UPSERT INTO `/Root/_temp/tmp_104` (id, v, g) VALUES (1ul, 15ul, 1ul);
+            UPSERT INTO `/Root/_temp/tmp_105` (id, v, g) VALUES (1ul, 25ul, 1ul);
+        )");
+        checkQuery(single("tmp_103"), EHit::Miss, "[[5u]]");
+        checkQuery(single("tmp_104"), EHit::GenericPlan, "[[15u]]");
+        checkQuery(single("tmp_105"), EHit::Miss, "[[25u]]");
+
+        constexpr TStringBuf updateIndex = "UPDATE $table SET v = v + 10ul WHERE id = 1ul";
+        checkWrite(updateIndex, "tmp_103", false);
+        checkWrite(updateIndex, "tmp_104", true);
+        checkWrite(updateIndex, "tmp_105", false);
+        // Read both base rows and both physical indexes after rebinding the UPDATE.
+        checkQuery(single("tmp_103") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[15u]]", {"tmp_103"});
+        checkQuery(single("tmp_104") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[25u]]", {"tmp_104"});
+        checkQuery(readIndex("tmp_103"), std::nullopt, "[[1u;15u]]", {"tmp_103/by_v/indexImplTable"});
+        checkQuery(readIndex("tmp_104"), std::nullopt, "[[1u;25u]]", {"tmp_104/by_v/indexImplTable"});
+        checkQuery(single("tmp_105") + " WHERE t.id = 1ul AND t.g = 1ul", std::nullopt, "[[35u]]", {"tmp_105"});
+
+        ddl("CREATE TABLE `/Root/_temp/copy` (v Uint64 NOT NULL, PRIMARY KEY (v))");
+        const auto beforeWrite = hits->Val();
+        write(BindTables({"/Root/_temp/tmp_1"}) + "UPSERT INTO `/Root/_temp/copy` SELECT v FROM " + BoundTable(0));
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), beforeWrite);
+        write(BindTables({TString("/Root/_temp/") + poolC}) + "UPSERT INTO `/Root/_temp/copy` SELECT v FROM " + BoundTable(0));
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val() - beforeWrite, 1);
+        checkQuery("SELECT v FROM `/Root/_temp/copy` ORDER BY v", EHit::Miss, "[[11u];[33u]]");
+        // Reuse the same pair of physical tables after updating the rows.
+        write(R"(
+            UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 55ul);
+            UPSERT INTO `/Root/_temp/tmp_2` (id, v) VALUES (1ul, 66ul);
+        )");
+        checkJoin("tmp_1", "tmp_2", EHit::GenericPlan, "[[55u;66u]]");
+
+        // The bindings pragma must come first; elsewhere it still binds the names but no plan is shared.
+        {
+            const TString late = TStringBuilder() << prelude << "\n" << BindTables({"/Root/_temp/tmp_2"}) << "SELECT t.v FROM " << BoundTable(0) << " AS t";
+            const auto before = hits->Val();
+            const auto result = session.ExecuteQuery(late, tx).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYsonUnordered("[[66u]]", FormatResultSetYson(result.GetResultSet(0)), late);
+            UNIT_ASSERT_VALUES_EQUAL(hits->Val(), before);
+        }
+        {
+            // Rebinding the write to the fixed table adds a dependency absent from the cached plan.
+            const auto updateAndRead = [&](const char* table) -> TString {
+                return BindTables({TString("/Root/_temp/") + table}) + prelude
+                    + " UPSERT INTO " + BoundTable(0) + " (id, v) VALUES (1ul, 20ul);"
+                      " SELECT v FROM `/Root/_temp/regular_a` WHERE id = 1ul";
+            };
+            checkQuery(updateAndRead("tmp_1"), EHit::Miss, "[[11u]]");
+            checkQuery(updateAndRead("regular_a"), EHit::Miss, "[[20u]]");
+            checkQuery(updateAndRead("tmp_2"), EHit::GenericPlan, "[[20u]]");
+        }
+        // Malformed bindings and unbound logical names are errors, never silent reads of another table.
+        for (const TString& bad : {TString("PRAGMA ydb.TableBindings = '[1]';\nSELECT 1"),
+                                   BindTables({"/Root/_temp/tmp_1"}) + "SELECT t.v FROM " + BoundTable(5) + " AS t",
+                                   BindTables({"/Root/_temp/tmp_1"}) + BindTables({"/Root/_temp/tmp_2"}) + "SELECT t.v FROM " + BoundTable(0) + " AS t",
+                                   BindTables({"/Root/_temp/tmp_1"}) + "CREATE TABLE " + BoundTable(0) + " (id Uint64 NOT NULL, PRIMARY KEY (id))",
+                                   BindTables({"/Root/_temp/tmp_1"}) + "DROP TABLE " + BoundTable(0)}) {
+            const auto result = session.ExecuteQuery(bad, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), bad);
+        }
+        UNIT_ASSERT(kikimr.GetSchemeClient().DescribePath("/Root/_temp/tmp_1").GetValueSync().IsSuccess());
+        UNIT_ASSERT(!kikimr.GetSchemeClient().DescribePath("/Root/__ydb_bind/0").GetValueSync().IsSuccess());
+    }
+
+    Y_UNIT_TEST_QUAD(GenericPlanUsesOneCacheEntry, NewRbo, CompileCacheV2) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
+        config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
+        TKikimrSettings settings(config);
+        settings.SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(settings);
+        auto scheme = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto tx = NQuery::TTxControl::BeginTx().CommitTx();
+        const auto directory = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+        for (const auto* name : {"tmp_1", "tmp_2", "tmp_3"}) {
+            const auto create = scheme.ExecuteSchemeQuery(TStringBuilder() << "CREATE TABLE `/Root/_temp/"
+                << name << "` (id Uint64 NOT NULL, PRIMARY KEY (id))").GetValueSync();
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        }
+        const auto ydbCounters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
+        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        UNIT_ASSERT(hits);
+        auto select = [&](TStringBuf name, ui64 expectedHits) {
+            const auto before = hits->Val();
+            const TString sql = TStringBuilder() << BindTables({TString("/Root/_temp/") + name}) << "SELECT id FROM " << BoundTable(0);
+            const auto result = session.ExecuteQuery(sql, tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache(), expectedHits > 0);
+            UNIT_ASSERT_VALUES_EQUAL(hits->Val() - before, expectedHits);
+        };
+        auto plain = [&](bool hit) {
+            const auto result = session.ExecuteQuery("SELECT id FROM `/Root/_temp/tmp_2`", tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
+        };
+        // One exact query and one generic plan fit in two slots, regardless of binding count.
+        plain(false);
+        select("tmp_1", 0);
+        select("tmp_1", 1);
+        select("tmp_2", 1);
+        select("tmp_2", 1);
+        select("tmp_3", 1);
+        plain(true);
+
+        // A prepared handle still owns an executable plan addressed by UID.
+        auto prepared = scheme.PrepareDataQuery(BindTables({"/Root/_temp/tmp_1"}) + "SELECT id FROM " + BoundTable(0)).GetValueSync();
+        UNIT_ASSERT_C(prepared.IsSuccess(), prepared.GetIssues().ToString());
+        auto handle = prepared.GetQuery();
+        const auto executed = handle.Execute(TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(executed.IsSuccess(), executed.GetIssues().ToString());
+        // A logical name outside the bindings never resolves to a table.
+        const auto invalid = session.ExecuteQuery(BindTables({"/Root/_temp/tmp_1"}) + "SELECT " + BoundTable(1) + ".id FROM " + BoundTable(0), tx).GetValueSync();
+        UNIT_ASSERT(!invalid.IsSuccess());
+    }
+
+    // Queries over bound tables compile as written. The results, the accessed tables, EXPLAIN and
+    // error messages must still speak about the physical tables.
+    Y_UNIT_TEST_TWIN(BoundTableCompilation, NewRbo) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
+        TKikimrSettings settings(config);
+        settings.SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TKikimrRunner kikimr(settings);
+        auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto tx = NQuery::TTxControl::BeginTx().CommitTx();
+
+        const auto directory = kikimr.GetSchemeClient().MakeDirectory("/Root/_temp").GetValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+        auto ddl = [&](const TString& sql) {
+            const auto result = schema.ExecuteSchemeQuery(sql).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        constexpr const char* poolC = "tmp_7631c1c1-10fc-49f6-8842-5c0d26c37323";
+        for (const auto* name : {"tmp_1", "tmp_2", poolC}) {
+            ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << name
+                << "` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        }
+        ddl("CREATE TABLE `/Root/_temp/tmp_101` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id), INDEX by_v GLOBAL UNIQUE ON (v))");
+
+        auto write = [&](const TString& sql) {
+            const auto result = session.ExecuteQuery(sql, tx).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        write(R"(
+            UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 11ul);
+            UPSERT INTO `/Root/_temp/tmp_2` (id, v) VALUES (1ul, 22ul);
+            UPSERT INTO `/Root/_temp/tmp_7631c1c1-10fc-49f6-8842-5c0d26c37323` (id, v) VALUES (1ul, 33ul);
+            UPSERT INTO `/Root/_temp/tmp_101` (id, v) VALUES (1ul, 30ul);
+        )");
+
+        const TString prelude = R"(PRAGMA TablePathPrefix = "//Root/"; PRAGMA ydb.EnableNewRBOPhysicalStagePeephole = "false"; )";
+        // `bound` lists the physical tables of the bindings, in the order of the logical names.
+        auto text = [&](std::initializer_list<const char*> bound, const TString& sql) -> TString {
+            TVector<TString> paths;
+            for (const auto* name : bound) {
+                paths.push_back(TString("/Root/_temp/") + name);
+            }
+            return BindTables(paths) + prelude + sql;
+        };
+        auto check = [&](const TString& query, const char* expected, std::initializer_list<const char*> tables) {
+            const auto result = session.ExecuteQuery(query, tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            THashSet<TString> accessed;
+            for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+                for (const auto& table : phase.table_access()) {
+                    accessed.insert(CanonizePath(table.name()));
+                }
+            }
+            THashSet<TString> expectedPaths;
+            for (const auto* name : tables) {
+                expectedPaths.insert(TString("/Root/_temp/") + name);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(accessed, expectedPaths, query);
+        };
+        const TString b0 = BoundTable(0), b1 = BoundTable(1);
+        // A single logical name can also appear on both sides of a self-join.
+        check(text({"tmp_1"}, "SELECT a.v AS av, b.v AS bv FROM " + b0 + " AS a JOIN " + b0 + " AS b ON a.id = b.id"),
+            "[[11u;11u]]", {"tmp_1"});
+        // An index of a bound table is maintained by writes.
+        write(text({"tmp_101"}, "UPDATE " + b0 + " SET v = 31ul WHERE id = 1ul"));
+        check(text({"tmp_101"}, "INSERT INTO " + b0 + " (id, v) VALUES (2ul, 32ul); "
+            "SELECT v FROM `/Root/_temp/tmp_101` VIEW by_v WHERE v = 32ul"), "[[32u]]", {"tmp_101", "tmp_101/by_v/indexImplTable"});
+        check(text({"tmp_101"}, "SELECT id, v FROM " + b0 + " VIEW by_v ORDER BY v"), "[[1u;31u];[2u;32u]]", {"tmp_101/by_v/indexImplTable"});
+        const auto conflict = session.ExecuteQuery(text({"tmp_101"}, "INSERT INTO " + b0 + " (id, v) VALUES (3ul, 31ul)"), tx).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(conflict.GetStatus(), EStatus::PRECONDITION_FAILED, conflict.GetIssues().ToString());
+        write(text({"tmp_101"}, "DELETE FROM " + b0 + " WHERE id = 2ul"));
+        // Reads must observe earlier writes through any name of the same physical table.
+        check(text({"tmp_1"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 12ul); SELECT v FROM `/Root/_temp/tmp_1`"),
+            "[[12u]]", {"tmp_1"});
+        check(text({"tmp_1", "tmp_1"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 13ul); SELECT v FROM " + b1),
+            "[[13u]]", {"tmp_1"});
+        check(text({"tmp_1"}, "UPSERT INTO `/Root/_temp/tmp_1` (id, v) VALUES (1ul, 12ul); SELECT v FROM " + b0),
+            "[[12u]]", {"tmp_1"});
+        check(text({"tmp_1"}, "SELECT t.v FROM " + b0 + " AS t"), "[[12u]]", {"tmp_1"});
+        check(text({"tmp_101"}, "SELECT id FROM " + b0), "[[1u]]", {"tmp_101"});
+        // Both the literal and the explicit output alias belong to the user.
+        const auto literal = session.ExecuteQuery(text({"tmp_2"},
+            "SELECT '__ydb_bind/0' AS `tag=__ydb_bind/0` FROM " + b0 + " AS t"), tx).GetValueSync();
+        UNIT_ASSERT_C(literal.IsSuccess(), literal.GetIssues().ToString());
+        const auto result = literal.GetResultSet(0);
+        CompareYsonUnordered(R"([["__ydb_bind/0"]])", FormatResultSetYson(result));
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumnsMeta().at(0).Name, "tag=__ydb_bind/0");
+        // Columns qualified by implicit aliases are named after the physical tables.
+        const auto counters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
+        const auto hits = counters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        UNIT_ASSERT(hits);
+        auto checkQualified = [&](const char* right, const char* expected, ui64 expectedHits) {
+            const auto sql = text({"tmp_1", right}, TStringBuilder() << "SELECT " << b0 << ".v, " << b1
+                << ".v FROM " << b0 << " JOIN " << b1 << " ON " << b0 << ".id = " << b1 << ".id");
+            const auto before = hits->Val();
+            const auto joined = session.ExecuteQuery(sql, tx).GetValueSync();
+            UNIT_ASSERT_C(joined.IsSuccess(), joined.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(hits->Val() - before, expectedHits, sql);
+            const auto rows = joined.GetResultSet(0);
+            CompareYsonUnordered(expected, FormatResultSetYson(rows), sql);
+            const auto& columns = rows.GetColumnsMeta();
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(columns[0].Name, "/Root/_temp/tmp_1.v");
+            UNIT_ASSERT_VALUES_EQUAL(columns[1].Name, TString("/Root/_temp/") + right + ".v");
+        };
+        checkQualified("tmp_2", "[[12u;22u]]", 0);
+        checkQualified(poolC, "[[12u;33u]]", 1);
+        // DDL through the query service works on physical names; a logical name is rejected.
+        auto scheme = [&](const TString& sql) {
+            const auto result = session.ExecuteQuery(prelude + sql, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE `_temp/tmp_9` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        write(text({"tmp_9"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 99ul)"));
+        check(text({"tmp_9"}, "SELECT t.v FROM " + b0 + " AS t"), "[[99u]]", {"tmp_9"});
+        const auto dropBound = session.ExecuteQuery(text({"tmp_9"}, "DROP TABLE " + b0), NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(!dropBound.IsSuccess() && TString(dropBound.GetIssues().ToString()).Contains("bound table name"), dropBound.GetIssues().ToString());
+        UNIT_ASSERT(kikimr.GetSchemeClient().DescribePath("/Root/_temp/tmp_9").GetValueSync().IsSuccess());
+        scheme("DROP TABLE `_temp/tmp_9`");
+        UNIT_ASSERT(!kikimr.GetSchemeClient().DescribePath("/Root/_temp/tmp_9").GetValueSync().IsSuccess());
+        // Parameters still bind by name.
+        TParamsBuilder params;
+        params.AddParam("$v").Uint64(22).Build();
+        const auto filtered = session.ExecuteQuery(text({"tmp_2"}, "DECLARE $v AS Uint64; SELECT id FROM " + b0 + " WHERE v = $v"),
+            tx, params.Build()).GetValueSync();
+        UNIT_ASSERT_C(filtered.IsSuccess(), filtered.GetIssues().ToString());
+        CompareYsonUnordered("[[1u]]", FormatResultSetYson(filtered.GetResultSet(0)));
+
+        // EXPLAIN names the physical tables and never a logical one.
+        const auto explained = session.ExecuteQuery(text({"tmp_1", "tmp_2"}, "SELECT a.v FROM " + b0 + " AS a JOIN " + b1 + " AS b ON a.id = b.id"),
+            NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetPlan());
+        const TString plan = *explained.GetStats()->GetPlan();
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(plan, &json, true);
+        const THashSet<TString> expectedPaths{"/Root/_temp/tmp_1", "/Root/_temp/tmp_2"};
+        UNIT_ASSERT_VALUES_EQUAL_C(GetExplainTablePaths(json), expectedPaths, plan);
+        UNIT_ASSERT_C(plan.find("__ydb_bind") == std::string::npos, plan);
+
+        // A binding to a missing table fails on the physical path.
+        const auto missing = session.ExecuteQuery(text({"tmp_404"}, "SELECT v FROM " + b0), tx).GetValueSync();
+        UNIT_ASSERT(!missing.IsSuccess());
+        UNIT_ASSERT_C(TString(missing.GetIssues().ToString()).Contains("tmp_404"), missing.GetIssues().ToString());
     }
 
     Y_UNIT_TEST_TWIN(QueryCacheTtl, CompileCacheV2) {

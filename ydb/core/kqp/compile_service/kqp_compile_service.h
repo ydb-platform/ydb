@@ -2,16 +2,19 @@
 
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
-
-#include <variant>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <library/cpp/threading/future/future.h>
+
 #include <util/generic/function_ref.h>
+#include <util/generic/variant.h>
 #include <util/system/spinlock.h>
 
 #include <optional>
+#include <utility>
 
 namespace NKikimr {
 namespace NPathAliasing {
@@ -193,6 +196,31 @@ private:
     THashMap<TString, ui32> Index_;
 };
 
+// A compilation owns its reservation until it publishes a plan or leaves without one.
+class TGenericPlanBuild {
+public:
+    TGenericPlanBuild() = default;
+    TGenericPlanBuild(const TGenericPlanBuild&) = delete;
+    TGenericPlanBuild& operator=(const TGenericPlanBuild&) = delete;
+
+    ~TGenericPlanBuild() {
+        Finish({});
+    }
+
+    void Finish(TGenericPlanPtr plan) {
+        if (auto notify = std::exchange(OnFinish, {})) {
+            notify(std::move(plan));
+        }
+    }
+
+private:
+    friend class TGenericPlanBuildRegistry;
+    std::function<void(TGenericPlanPtr)> OnFinish;
+};
+
+// Only UID entries participate in text lookup, replay and the compile cache view.
+using TQueryCacheKey = std::variant<TString, TGenericPlanKey>;
+
 // Node-wide cache of compiled queries, shared by the session actors, the compile service and the
 // KQP proxy. Thread-safe. Two implementations live behind this interface, selected once at node
 // start by the EnableCompileCacheV2 feature flag: TKqpQueryCacheV1 below and the one built on
@@ -210,6 +238,11 @@ public:
     virtual bool CountsAccesses() const { return false; }
 
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
+
+    // A compatible plan or a future of the current build. An empty future elects the caller to build.
+    virtual TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) = 0;
+    virtual bool PublishGenericPlan(const TGenericPlanPtr& plan) = 0; // true on capacity eviction
+    virtual void EraseIfCurrent(const TGenericPlan& candidate) = 0;
 
     virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
@@ -243,6 +276,29 @@ public:
     virtual void Clear() = 0;
 };
 
+// A miss and a reservation must be atomic with respect to publication. Each cache
+// owns its registry and uses the same lock for both storage and in-flight builds.
+class TGenericPlanBuildRegistry {
+public:
+    TGenericPlanBuildRegistry(TKqpQueryCache& owner, TAdaptiveLock& lock)
+        : Owner(owner)
+        , Lock(lock)
+    {}
+
+    TGenericPlanFuture JoinOrStartLocked(const TGenericPlanKey& key,
+        const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build);
+
+private:
+    TKqpQueryCache& Owner;
+    TAdaptiveLock& Lock;
+    struct TPending {
+        TVector<TGenericPlanTableStats> Sizes;
+        NThreading::TPromise<TGenericPlanPtr> Result;
+    };
+    // Config generation belongs to the key. Clear retires resident plans, owners finish their own waiters.
+    THashMap<TGenericPlanKey, TVector<std::shared_ptr<TPending>>> Pending;
+};
+
 // Cache is shared between query sessions, compile service and kqp proxy.
 // Currently we don't use RW lock, because of cache promotions during lookup:
 // in benchmark both versions (RW spinlock and adaptive W spinlock) show same
@@ -254,6 +310,10 @@ public:
         , Ttl(ttl) {}
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;
+
+    TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) override;
+    bool PublishGenericPlan(const TGenericPlanPtr& plan) override;
+    void EraseIfCurrent(const TGenericPlan& candidate) override;
 
     // Idempotent; no-op once the window is closed.
     void MarkWarmupInsert(const TString& uid) override;
@@ -314,7 +374,6 @@ private:
     }
 
     void EraseQueryIndex(const TKqpCompileResult& compileResult);
-    bool InsertLocked(const TKqpCompileResult::TConstPtr& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
 
     void DecBytes(ui64 bytes) {
@@ -331,26 +390,29 @@ private:
 
 private:
     struct TCacheEntry {
-        TKqpCompileResult::TConstPtr CompileResult;
+        std::variant<TKqpCompileResult::TConstPtr, TGenericPlanPtr> Body;
         TInstant ExpiredAt;
         TString ReplayMessage = "";
         TInstant LastReplayTime = TInstant::Zero();
     };
 
-    using TList = TLRUList<TString, TCacheEntry>;
+    using TList = TLRUList<TQueryCacheKey, TCacheEntry>;
     using TItem = TList::TItem;
 
+    bool InsertLocked(const TQueryCacheKey& key, TCacheEntry entry);
+    void ForgetLocked(const TItem& unlinked);
     void ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult);
 
 private:
     TList List;
-    THashSet<TItem, TItem::THash> Index;
+    THashSet<TItem, TItem::THash, TItem::TEqualTo> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
     ui64 ByteSize = 0;
     TDuration Ttl;
 
     TQueryCacheView CacheView;
     TAdaptiveLock Lock;
+    TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
 
     // Guarded by Lock (except the two atomics below).
     THashSet<TString> WarmupPendingHitUids;
@@ -423,7 +485,8 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     bool collectFullDiagnostics = false,
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
-    bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {});
+    bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {},
+    std::shared_ptr<const TGenericPlanSettings> genericPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

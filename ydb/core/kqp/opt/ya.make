@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    kqp_generic_plan.cpp
     kqp_opt.cpp
     kqp_opt_build_phy_query.cpp
     kqp_opt_build_txs.cpp
@@ -33,6 +34,7 @@ PEERDIR(
     ydb/core/kqp/opt/rbo
     ydb/core/kqp/provider
     ydb/core/kqp/query_plan
+    ydb/core/kqp/sql
     ydb/core/kqp/tracing
     ydb/library/formats/arrow/protos
     ydb/library/json_index

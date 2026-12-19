@@ -1,5 +1,8 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/generic_plan.h>
+#include <ydb/core/kqp/common/simple/table_bindings.h>
+
 #include "yql_kikimr_gateway.h"
 
 #include <ydb/core/kqp/common/simple/temp_tables.h>
@@ -53,6 +56,7 @@ namespace NKqp {
 struct TUserRequestContext;
 class TQueryData;
 class TCompileTrace;
+class TGenericPlanner;
 
 } // namespace NKqp
 
@@ -157,6 +161,7 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
+    std::shared_ptr<NKikimr::NKqp::TGenericPlanner> GenericPlanner;
     bool PrepareOnly = false;
 
     /*
@@ -267,7 +272,7 @@ public:
     void AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable);
 
     const TKikimrTableDescription* GetMainTableIfTableIsImplTableOfIndex(const TStringBuf& cluster, const TStringBuf& id) {
-        auto it = IndexTableToMainTable.find(id);
+        auto it = IndexTableToMainTable.find(TableKey(cluster, id));
         if (it == IndexTableToMainTable.end()) {
             return nullptr;
         }
@@ -280,15 +285,55 @@ public:
 
     void Reset() {
         Tables.clear();
+        Bindings.reset();
+        BindingsDeclaredAt.Clear();
+        TableSlots.clear();
     }
 
     void SetTempTables(NKikimr::NKqp::TKqpTempTablesState::TConstPtr tempTablesState) {
         TempTablesState = std::move(tempTablesState);
     }
 
+    // Bound tables are compiled under their logical names (TTableBindings). The loader fetches the
+    // physical table and stores it under the logical name, BindTableSlots renames the metadata back
+    // before the physical build, and lookups by physical path keep finding the logical entries.
+    // The configuration transformer may visit the same pragma again; a second declaration is another position.
+    bool SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings, const TPosition& declaredAt) {
+        if (BindingsDeclaredAt && (BindingsDeclaredAt->first != declaredAt.Row || BindingsDeclaredAt->second != declaredAt.Column)) {
+            return false;
+        }
+        BindingsDeclaredAt = std::make_pair(declaredAt.Row, declaredAt.Column);
+        Bindings = std::move(bindings);
+        return true;
+    }
+    const NKikimr::NKqp::TTableBindings* GetBindings() const {
+        return Bindings.get();
+    }
+    bool HasTableSlots() const {
+        return !TableSlots.empty();
+    }
+    // True for a logical name or a path under it.
+    bool IsBoundPath(TStringBuf path) const {
+        return Bindings && Bindings->IsBound(path);
+    }
+    // Physical path of a logical name or of a table under it; any other path unchanged.
+    TString ResolveTableSlotPath(TStringBuf path) const;
+    TKikimrTableMetadataPtr RegisterTableSlot(const TString& cluster, const TString& slotPath, const TKikimrTableMetadata& loaded);
+    // Query block dependencies follow storage identity, even when two slots refer to the same table.
+    TString DependencyKey(const TString& cluster, const TString& table) const;
+    bool IsSlotTable(const TString& cluster, TStringBuf path) const;
+    void BindTableSlots();
+
 private:
+    TString TableKey(TStringBuf cluster, TStringBuf table) const;
+
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
+    NKikimr::NKqp::TTableBindings::TPtr Bindings;
+    TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
+    // Every logical name has its own entry in Tables. After binding, any alias of a physical
+    // table can supply its metadata. An explicit reference by physical path takes precedence.
+    THashMap<std::pair<TString, TString>, TVector<TString>> TableSlots;
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

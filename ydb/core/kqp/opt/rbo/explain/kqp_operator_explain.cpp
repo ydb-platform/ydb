@@ -5,6 +5,7 @@
 #include "kqp_read_ranges_explain.h"
 
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 
 #include <util/string/vector.h>
 
@@ -81,13 +82,7 @@ static std::optional<TString> GetUint64Literal(const TExprNode::TPtr& node) {
     return std::nullopt;
 }
 
-NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
-    auto res = IOperator::ToJson(explainFlags, registry, explain);
-
-    // Tables are usually named in a path-like fashion, like "/<path>/<name>".
-    // In such case we extract the name of a table from a path,
-    // fallback to the whole name otherwise.
-    auto path = TKqpTable(TableCallable).Path().StringValue();
+static void SetReadTable(NJson::TJsonValue& res, const TString& path) {
     res["Path"] = path;
     auto slash = path.rfind('/');
     res["Table"] = (slash == TString::npos) ? path : path.substr(slash + 1);
@@ -100,7 +95,37 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
             res["Index"] = path.substr(indexSlash + 1, slash - indexSlash - 1);
         }
     }
+}
 
+// Both views of an RBO plan are built before slots are bound. The cache keeps
+// that logical plan and each request binds only the table operands of its copy.
+void BindRboPlanTables(NJson::TJsonValue& plan, const TTableBindings& bindings) {
+    auto& node = plan.GetMapSafe();
+    if (auto* operators = node.FindPtr("Operators")) {
+        for (auto& op : operators->GetArraySafe()) {
+            auto& fields = op.GetMapSafe();
+            if (auto* path = fields.FindPtr("Path")) {
+                SetReadTable(op, bindings.Resolve(path->GetStringSafe()));
+            } else if (auto* table = fields.FindPtr("Table")) {
+                // A lookup stores the full path in Table.
+                *table = bindings.Resolve(table->GetStringSafe());
+            }
+        }
+    }
+    if (auto* plans = node.FindPtr("Plans")) {
+        for (auto& child : plans->GetArraySafe()) {
+            BindRboPlanTables(child, bindings);
+        }
+    }
+    if (auto* simplified = node.FindPtr("SimplifiedPlan")) {
+        BindRboPlanTables(*simplified, bindings);
+    }
+}
+
+NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
+    auto res = IOperator::ToJson(explainFlags, registry, explain);
+
+    SetReadTable(res, TKqpTable(TableCallable).Path().StringValue());
     res["Storage"] = StorageType == NYql::EStorageType::RowStorage ? "Row" : "Column";
     if (RequireSortedRead) {
         res["RequireSortedRead"] = true;

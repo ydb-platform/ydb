@@ -1,5 +1,6 @@
 #pragma once
 #include "result.h"
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
 
 #include <library/cpp/lwtrace/shuttle.h>
@@ -149,7 +150,10 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     // Serialized pre-CBO operator IR sent from the compile actor to the compile service.
     std::optional<TString> PreCboSnapshot;
     TKqpStatsCompile Stats;
-    // A joined PREPARE can receive metadata loaded before its request arrived.
+    std::shared_ptr<const TGenericPlan> CapturedGenericPlan;
+    // The query declared table bindings, so its plan names the tables of this request.
+    bool TableBindings = false;
+    // Exact cache hits and joined PREPAREs can have metadata older than the request.
     bool CheckTableVersions = false;
     TQueryCacheEntryToken PublishedEntry;
     TOptimizerCacheOutput CacheOutput; // compile actor to compile service only

@@ -281,7 +281,7 @@ private:
     }
 
 private:
-    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten = false) {
+    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten) {
         switch (key.GetKeyType()) {
             case TKikimrKey::Type::Database:
                 return TStatus::Ok;
@@ -403,7 +403,7 @@ public:
                         trace->Pop(dependency);
                     }
                 };
-                return Gateway->LoadTableMetadata(clusterName, tableName,
+                return Gateway->LoadTableMetadata(clusterName, SessionCtx->Tables().ResolveTableSlotPath(tableName),
                     IKikimrGateway::TLoadTableMetadataSettings()
                                 .WithTableStats(table.GetNeedsStats())
                                 .WithPrivateTables(IsInternalCall)
@@ -546,6 +546,9 @@ public:
                 } else {
                     tablePath = it.first.second;
                 }
+                if (SessionCtx->Tables().IsBoundPath(tablePath)) {
+                    res.Metadata = SessionCtx->Tables().RegisterTableSlot(cluster, tablePath, *res.Metadata);
+                }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
 
                 YQL_ENSURE(res.Metadata);
@@ -656,6 +659,23 @@ protected:
 
         if (!GetDispatcher()->Dispatch(cluster, name, normalizedValue, NCommon::ISettingDispatcher::EStage::STATIC, NCommon::GetErrorCallback(pos, ctx))) {
             return false;
+        }
+
+        // Pragma names arrive here normalized (lowercase, no underscores).
+        if (name == "tablebindings") {
+            if (!SessionCtx->Config().FeatureFlags.GetEnableFdwTempTableCache()) {
+                ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                    "Table bindings are disabled"));
+                return false;
+            }
+            // One declaration per request: a second one would silently replace the first.
+            if (const auto& bindings = SessionCtx->Config().TableBindings.Get()) {
+                if (!SessionCtx->Tables().SetBindings(std::make_shared<const NKikimr::NKqp::TTableBindings>(*bindings), ctx.GetPosition(pos))) {
+                    ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                        "Table bindings are declared twice"));
+                    return false;
+                }
+            }
         }
 
         // Pragma names arrive here normalized (lowercase, no underscores).

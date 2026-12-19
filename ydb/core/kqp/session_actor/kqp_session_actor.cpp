@@ -1061,7 +1061,8 @@ public:
             QueryState->CompileResult->IncUsage();
         }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()) {
+        // A generic plan hit has already loaded this request's table metadata.
+        if (ev->Get()->CheckTableVersions) {
             auto ev = QueryState->BuildNavigateKeySet();
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;

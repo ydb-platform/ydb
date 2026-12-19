@@ -1,12 +1,15 @@
 LIBRARY()
 
 SRCS(
+    kqp_anonymous_compute_actor.cpp
     kqp_compute_actor.cpp
     kqp_compute_actor_factory.cpp
     kqp_compute_actor_helpers.cpp
     kqp_compute_events.cpp
     kqp_compute_state.cpp
+    kqp_compute_task_queue.cpp
     kqp_pure_compute_actor.cpp
+    kqp_queued_compute_actor.cpp
     kqp_remote_embedder_stage.cpp
     kqp_scan_common.cpp
     kqp_scan_compute_actor.cpp
@@ -18,6 +21,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/threading/bounded_queue
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/kqp/common/events
@@ -50,3 +54,7 @@ GENERATE_ENUM_SERIALIZATION(kqp_compute_state.h)
 YQL_LAST_ABI_VERSION()
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

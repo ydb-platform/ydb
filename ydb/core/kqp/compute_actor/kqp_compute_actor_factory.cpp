@@ -1,7 +1,10 @@
 #include "kqp_compute_actor_factory.h"
 #include "kqp_compute_actor.h"
+#include "kqp_anonymous_compute_actor.h"
+#include "kqp_queued_compute_actor.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/node_service/kqp_node_state.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
@@ -9,6 +12,7 @@
 #include <ydb/core/kqp/tracing/kqp_task_rendering.h>
 
 #include <atomic>
+#include <mutex>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
@@ -36,6 +40,32 @@ class TKqpCaFactory : public IKqpNodeComputeActorFactory {
     std::atomic<ui64> MinMemFreeSize = 32_MB;
     std::atomic<ui64> ChannelChunkSizeLimit = 48_MB;
     std::atomic<bool> EnableOperatorMemoryQuota = false;
+
+    std::atomic<bool> EnableAnonymousComputeActors = false;
+    std::atomic<ui32> AnonymousComputeActorsCount = 0;
+    std::atomic<ui64> AnonymousComputeActorActivationBudgetUs = 2000;
+    std::mutex AnonymousComputeQueueMutex;
+    NComputeActor::TKqpComputeTaskQueuePtr AnonymousComputeQueue;
+
+    NComputeActor::TKqpComputeTaskQueuePtr GetAnonymousComputeQueue() {
+        std::lock_guard lock(AnonymousComputeQueueMutex);
+        if (!AnonymousComputeQueue) {
+            auto* actorSystem = TlsActivationContext->ActorSystem();
+            const ui32 poolId = AppData()->UserPoolId;
+            ui32 count = AnonymousComputeActorsCount.load();
+            if (!count) {
+                count = actorSystem->GetPoolThreadsCount(poolId).value_or(1);
+            }
+            count = std::max<ui32>(count, 1);
+            auto counters = GetServiceCounters(AppData()->Counters, "kqp");
+            AnonymousComputeQueue = NComputeActor::StartKqpAnonymousComputeActors(actorSystem, poolId, count,
+                TDuration::MicroSeconds(std::max<ui64>(AnonymousComputeActorActivationBudgetUs.load(), 1)), counters);
+            YDB_LOG_INFO("Started anonymous compute actors",
+                {"count", count},
+                {"pool", poolId});
+        }
+        return AnonymousComputeQueue;
+    }
 
 public:
     TKqpCaFactory(const NKikimrConfig::TTableServiceConfig::TResourceManager& config,
@@ -73,6 +103,9 @@ public:
         MinMemAllocSize.store(config.GetMinMemAllocSize());
         MinMemFreeSize.store(config.GetMinMemFreeSize());
         EnableOperatorMemoryQuota.store(config.GetEnableOperatorMemoryQuota());
+        EnableAnonymousComputeActors.store(config.GetEnableAnonymousComputeActors());
+        AnonymousComputeActorsCount.store(config.GetAnonymousComputeActorsCount());
+        AnonymousComputeActorActivationBudgetUs.store(config.GetAnonymousComputeActorActivationBudgetUs());
     }
 
     bool GetVerboseMemoryLimitException() override {
@@ -204,6 +237,21 @@ public:
             if (!args.SerializedGUCSettings.empty()) {
                 GUCSettings = std::make_shared<TGUCSettings>(args.SerializedGUCSettings);
             }
+            const bool queued = EnableAnonymousComputeActors.load()
+                && tableKind == ETableKind::Unknown
+                && !schedulableOptions.Query
+                && (!args.UseBatchPool || AppData()->BatchPoolId == AppData()->UserPoolId)
+                && IsKqpQueuedComputeTask(*args.Task);
+            if (queued) {
+                IActor* computeActor = NKqp::CreateKqpQueuedComputeActor(
+                    args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
+                    std::move(args.TraceId), std::move(args.Arena),
+                    FederatedQuerySetup, GUCSettings, GetAnonymousComputeQueue(),
+                    std::move(args.UserToken), args.Database);
+                return args.ShareMailbox ? TlsActivationContext->AsActorContext().RegisterWithSameMailbox(computeActor) :
+                    TlsActivationContext->AsActorContext().Register(computeActor);
+            }
+
             IActor* computeActor = NKqp::CreateKqpComputeActor(
                 args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
                 std::move(args.TraceId), std::move(args.Arena),

@@ -46,6 +46,7 @@ const TDuration DEFAULT_DISPATCH_TIMEOUT = NSan::PlainOrUnderSanitizer(
 namespace NActors {
     struct THeSingleSystemEnv { };
     class IHarmonizer;
+    struct TExecutorPoolState;
 
     struct TTestActorSetupCmd { // like TActorSetupCmd, but not owning the Actor
         TTestActorSetupCmd(IActor* actor, TMailboxType::EType mailboxType, ui32 poolId)
@@ -661,6 +662,7 @@ namespace NActors {
 
     public:
         void SimulateSleep(TDuration duration);
+        std::function<void(ui32, TExecutorPoolState&)> StubExecutorPoolState;
 
         template<class TCondition>
         inline void WaitFor(IOutputStream& log, const TString& description, const TCondition& condition, TDuration simTimeout = TDuration::Max()) {

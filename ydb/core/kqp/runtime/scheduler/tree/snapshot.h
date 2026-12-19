@@ -6,6 +6,8 @@
 
 namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
+    using TQueriesToResume = std::vector<std::pair<NDynamic::TQueryPtr, ui64>>;
+
     struct TTreeElement : public virtual TTreeElementBase<ETreeType::SNAPSHOT> {
         ui64 TotalLimit = Infinity();
         ui64 FairShare = 0;
@@ -25,18 +27,20 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         virtual void AccountSnapshotDuration(const TDuration& period);
         virtual void UpdateBottomUp(ui64 totalLimit);
-        void UpdateTopDown(ELeafFairShare fairShareMode);
+        void UpdateTopDown(ELeafFairShare fairShareMode, const TPool* previous, TQueriesToResume& queriesToResume);
     };
 
     class TQuery : public TTreeElement, public NHdrf::TQuery<ETreeType::SNAPSHOT>, public std::enable_shared_from_this<TQuery> {
     public:
         TQuery(const TQueryId& queryId, const NDynamic::TQueryPtr& query);
+        void Publish(TQueriesToResume& queriesToResume);
 
         std::weak_ptr<NDynamic::TQuery> Origin; // TODO: why public?
     };
 
     class TPool : public TTreeElement, public NHdrf::TPool<ETreeType::SNAPSHOT> {
     public:
+        double RoundingBalance = 0;
         TPool(const TPoolId& id, const std::optional<TPoolCounters>& counters, const TStaticAttributes& attrs = {});
 
         void AccountSnapshotDuration(const TDuration& period) override;

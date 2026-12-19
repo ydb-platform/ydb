@@ -387,4 +387,6 @@ message TFeatureFlags {
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableFulltextIndexTtl = 418 [default = false];
     optional bool DisableScriptExecutionApi = 426 [default = false];
+    // Follow the User executor's CPU capacity instead of the startup limit.
+    optional bool EnableComputeSchedulerCpuAutoscaling = 427 [default = false];
 }

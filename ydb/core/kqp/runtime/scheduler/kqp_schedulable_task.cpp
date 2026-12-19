@@ -23,8 +23,8 @@ void TSchedulableTask::RegisterForResume(const TActorId& actorId) {
     ActorId = actorId;
 }
 
-void TSchedulableTask::Resume() {
-    NActors::TActivationContext::Send(ActorId, GetResumeEvent());
+bool TSchedulableTask::TryResume() {
+    return NActors::TlsActivationContext && NActors::TActivationContext::Send(ActorId, GetResumeEvent());
 }
 
 bool TSchedulableTask::TryIncreaseUsage() {

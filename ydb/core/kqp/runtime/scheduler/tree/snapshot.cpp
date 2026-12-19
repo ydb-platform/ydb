@@ -42,7 +42,7 @@ void TTreeElement::UpdateBottomUp(ui64 totalLimit) {
     CpuGuarantee = Min<ui64>(GetCpuGuarantee(), CpuDemand);
 }
 
-void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode) {
+void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode, const TPool* previous, TQueriesToResume& queriesToResume) {
     if (IsRoot()) {
         FairShare = CpuDemand;
     }
@@ -59,23 +59,46 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode) {
 
     // Fair-share variant (when children are pools and databases)
     if (!IsLeaf()) {
-        ui64 totalWeightedDemand = 0;
-        std::vector<ui64> weightedDemand;
-
-        weightedDemand.resize(ChildrenSize());
-        ForEachChild<TTreeElement>([&](TTreeElement* child, size_t i) {
-            weightedDemand.at(i) = child->GetWeight() * child->CpuDemand;
-            totalWeightedDemand += weightedDemand.at(i);
+        double totalWeightedDemand = 0;
+        ForEachChild<TPool>([&](TPool* child, size_t) {
+            totalWeightedDemand += child->GetWeight() * child->CpuDemand;
         });
-        ForEachChild<TTreeElement>([&](TTreeElement* child, size_t i) {
-            if (totalWeightedDemand > 0) {
-                // TODO: distribute the resources lost cause of integer division.
-                child->FairShare = weightedDemand.at(i) * FairShare / totalWeightedDemand;
-            } else {
-                child->FairShare = 0;
+        auto previousChild = [&](const TPool* child) -> const TPool* {
+            return previous && !previous->IsLeaf()
+                ? static_cast<const TPool*>(previous->GetPool(std::get<TPoolId>(child->GetId())).get())
+                : nullptr;
+        };
+        ui64 left = FairShare;
+        std::vector<TPool*> candidates;
+        ForEachChild<TPool>([&](TPool* child, size_t) {
+            if (child->CpuDemand > 0 && totalWeightedDemand > 0) {
+                // Keep accrued credit even on ticks when the parent receives no CPU.
+                if (const auto* old = previousChild(child)) {
+                    child->RoundingBalance = old->RoundingBalance;
+                }
+                const double share = child->GetWeight() * child->CpuDemand / totalWeightedDemand * FairShare;
+                child->FairShare = Min<ui64>(share, left);
+                left -= child->FairShare;
+                if (share > child->FairShare && child->FairShare < child->CpuDemand) {
+                    child->RoundingBalance += share - child->FairShare;
+                    candidates.push_back(child);
+                }
             }
-
-            child->UpdateTopDown(fairShareMode);
+        });
+        // Spend leftover whole cores on the largest accumulated fractional entitlements.
+        std::stable_sort(candidates.begin(), candidates.end(), [](const TPool* a, const TPool* b) {
+            return a->RoundingBalance > b->RoundingBalance;
+        });
+        for (auto* child : candidates) {
+            if (!left) {
+                break;
+            }
+            ++child->FairShare;
+            child->RoundingBalance -= 1;
+            --left;
+        }
+        ForEachChild<TPool>([&](TPool* child, size_t) {
+            child->UpdateTopDown(fairShareMode, previousChild(child), queriesToResume);
         });
     }
     // All-equal variant (when children are queries)
@@ -86,9 +109,7 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode) {
                 query->FairShare = FairShare;
             }
 
-            if (auto originalQuery = query->Origin.lock()) {
-                originalQuery->SetSnapshot(query->shared_from_this());
-            }
+            query->Publish(queriesToResume);
         });
     }
     // FIFO variant (when children are queries)
@@ -118,9 +139,7 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode) {
             query->FairShare += Min(leftFairShare, demand);
             leftFairShare = leftFairShare <= demand ? 0 : leftFairShare - demand;
 
-            if (auto originalQuery = query->Origin.lock()) {
-                originalQuery->SetSnapshot(query->shared_from_this());
-            }
+            query->Publish(queriesToResume);
         });
     }
 }
@@ -128,6 +147,15 @@ void TTreeElement::UpdateTopDown(ELeafFairShare fairShareMode) {
 ///////////////////////////////////////////////////////////////////////////////
 // TQuery
 ///////////////////////////////////////////////////////////////////////////////
+
+void TQuery::Publish(TQueriesToResume& queriesToResume) {
+    if (auto origin = Origin.lock()) {
+        auto previous = origin->SetSnapshot(shared_from_this());
+        if (previous && previous->FairShare == 0 && FairShare > 0) {
+            queriesToResume.emplace_back(std::move(origin), FairShare);
+        }
+    }
+}
 
 TQuery::TQuery(const TQueryId& id, const NDynamic::TQueryPtr& query)
     : NHdrf::TTreeElementBase<ETreeType::SNAPSHOT>(id, *query)

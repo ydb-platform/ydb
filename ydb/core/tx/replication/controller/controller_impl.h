@@ -387,7 +387,9 @@ private:
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
+    bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
+    bool StopsGlobalCommits(const TReplication& replication) const;
     bool IsReadingWorker(const TWorkerId& id) const;
     void AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db);
     bool EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx);

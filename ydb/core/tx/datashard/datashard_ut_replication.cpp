@@ -1632,7 +1632,38 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             << "value = " << expectedValue << ", key = 1\nvalue = 33, key = 2");
     }
 
-    Y_UNIT_TEST(ShouldIndexWriteCommittedAfterReplicationStops) {
+    Y_UNIT_TEST(ShouldRejectCommitWhenTableIsWrittenAfterReplicationStops) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 22},
+        });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 33);");
+        WaitForContent(server, indexPath, "value = 33, key = 1");
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 123, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 33\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, indexPath), "value = 33, key = 1\n");
+    }
+
+    Y_UNIT_TEST(ShouldRejectCommitWhenShardRestartsAfterReplicationStops) {
         // given
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));
@@ -1648,15 +1679,17 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
         );
         ApplyChanges(server, shards.at(0), tableId, "source", {
-            TChange{.Offset = 0, .WriteTxId = 234, .Key = 1, .Value = 22},
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 22},
         });
         WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        RebootTablet(runtime, shards.at(0), sender);
 
         // when
-        CommitWrites(server, {"/Root/table-1"}, 234);
+        CommitWrites(server, {"/Root/table-1"}, 123, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError);
 
         // then
-        WaitForContent(server, "/Root/table-1/by_value/indexImplTable", "value = 22, key = 1");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1/by_value/indexImplTable"), "");
     }
 
     Y_UNIT_TEST(AsyncIndexNewSourceAfterPageFault) {

@@ -71,6 +71,17 @@ public:
                 NKikimrTxDataShard::TError::SCHEME_CHANGED);
         }
 
+        if (!tableInfo.IsReplicated()) {
+            return buildUnsuccessfulResult(
+                TStringBuilder()
+                    << "CommitWrites refers to table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " that is not replicated at shard "
+                    << DataShard.TabletID(),
+                NKikimrTxDataShard::TEvProposeTransactionResult::EXEC_ERROR,
+                NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
+        }
+
         if (!commitTx.HasWriteTxId() || commitTx.GetWriteTxId() == 0) {
             return buildUnsuccessfulResult("CommitWrites transaction must have a valid WriteTxId");
         }

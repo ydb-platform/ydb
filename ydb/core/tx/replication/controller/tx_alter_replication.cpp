@@ -396,7 +396,7 @@ public:
             Self->DeferredAlters.insert(Replication->GetId());
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::DeferredAlter>(true));
-            YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until schema barriers complete",
+            YDB_LOG_NOTICE_CTX(ctx, "Defer replication alter until pending work and any GLOBAL commit in flight complete",
                 {"rid", Replication->GetId()});
             // Restarted removals have nothing else to start their removers.
             if (BarrierWorkersToRestart.empty() && !RetriedRemovals) {

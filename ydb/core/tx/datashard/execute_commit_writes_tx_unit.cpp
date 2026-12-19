@@ -40,6 +40,18 @@ public:
         const auto& tableInfo = *DataShard.GetUserTables().at(tableId.GetTableId());
         const ui64 writeTxId = commitTx.GetWriteTxId();
 
+        if (!tableInfo.IsReplicated()) {
+            op->SetAbortedFlag();
+            BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::EXEC_ERROR)->AddError(
+                NKikimrTxDataShard::TError::WRONG_SHARD_STATE,
+                TStringBuilder()
+                    << "CommitWrites refers to table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " that is not replicated at shard "
+                    << DataShard.TabletID());
+            return EExecutionStatus::Executed;
+        }
+
         const TTableId fullTableId(tableId.GetOwnerId(), tableId.GetTableId());
 
         // FIXME: temporary break all locks, but we want to be smarter about which locks we break

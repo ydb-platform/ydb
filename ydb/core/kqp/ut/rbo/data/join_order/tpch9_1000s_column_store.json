@@ -19,6 +19,16 @@
                           "args":
                             [
                               {
+                                "op_name":"TableFullScan",
+                                "table":"lineitem"
+                              }
+                            ]
+                        },
+                        {
+                          "op_name":"HashShuffle",
+                          "args":
+                            [
+                              {
                                 "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
@@ -27,56 +37,52 @@
                                       "args":
                                         [
                                           {
-                                            "op_name":"TableFullScan",
-                                            "table":"lineitem"
+                                            "op_name":"InnerJoin (BlockHash)",
+                                            "args":
+                                              [
+                                                {
+                                                  "op_name":"HashShuffle",
+                                                  "args":
+                                                    [
+                                                      {
+                                                        "op_name":"TableFullScan",
+                                                        "table":"partsupp"
+                                                      }
+                                                    ]
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"part"
+                                                }
+                                              ]
                                           }
                                         ]
                                     },
                                     {
-                                      "op_name":"TableFullScan",
-                                      "table":"part"
+                                      "op_name":"InnerJoin (BlockHash)",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"supplier"
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"nation"
+                                          }
+                                        ]
                                     }
                                   ]
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"orders"
                         }
                       ]
                   }
                 ]
             },
             {
-              "op_name":"InnerJoin (BlockHash)",
-              "args":
-                [
-                  {
-                    "op_name":"HashShuffle",
-                    "args":
-                      [
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"partsupp"
-                        }
-                      ]
-                  },
-                  {
-                    "op_name":"InnerJoin (BlockHash)",
-                    "args":
-                      [
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"supplier"
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"nation"
-                        }
-                      ]
-                  }
-                ]
+              "op_name":"TableFullScan",
+              "table":"orders"
             }
           ]
       }

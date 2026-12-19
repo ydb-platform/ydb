@@ -11,23 +11,23 @@
               "args":
                 [
                   {
-                    "op_name":"LeftJoin (BlockHash)",
+                    "op_name":"InnerJoin (BlockHash)",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"InnerJoin (BlockHash)",
+                                "op_name":"HashShuffle",
                                 "args":
                                   [
                                     {
-                                      "op_name":"HashShuffle",
+                                      "op_name":"LeftJoin (BlockHash)",
                                       "args":
                                         [
                                           {
-                                            "op_name":"InnerJoin (BlockHash)",
+                                            "op_name":"HashShuffle",
                                             "args":
                                               [
                                                 {
@@ -53,26 +53,26 @@
                                                         "table":"date_dim"
                                                       }
                                                     ]
-                                                },
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"store"
                                                 }
                                               ]
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"store_returns"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"item"
                                     }
                                   ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"item"
                               }
                             ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"store_returns"
+                          "table":"store"
                         }
                       ]
                   }
@@ -83,23 +83,23 @@
               "args":
                 [
                   {
-                    "op_name":"LeftJoin (BlockHash)",
+                    "op_name":"InnerJoin (BlockHash)",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"InnerJoin (BlockHash)",
+                                "op_name":"HashShuffle",
                                 "args":
                                   [
                                     {
-                                      "op_name":"HashShuffle",
+                                      "op_name":"LeftJoin (BlockHash)",
                                       "args":
                                         [
                                           {
-                                            "op_name":"InnerJoin (BlockHash)",
+                                            "op_name":"HashShuffle",
                                             "args":
                                               [
                                                 {
@@ -125,26 +125,26 @@
                                                         "table":"date_dim"
                                                       }
                                                     ]
-                                                },
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"catalog_page"
                                                 }
                                               ]
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"catalog_returns"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"item"
                                     }
                                   ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"item"
                               }
                             ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"catalog_returns"
+                          "table":"catalog_page"
                         }
                       ]
                   }
@@ -159,7 +159,7 @@
                     "args":
                       [
                         {
-                          "op_name":"LeftJoin (BlockHash)",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
@@ -167,7 +167,7 @@
                                 "args":
                                   [
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"LeftJoin (BlockHash)",
                                       "args":
                                         [
                                           {
@@ -202,7 +202,7 @@
                                           },
                                           {
                                             "op_name":"TableFullScan",
-                                            "table":"item"
+                                            "table":"web_returns"
                                           }
                                         ]
                                     }
@@ -210,7 +210,7 @@
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"web_returns"
+                                "table":"item"
                               }
                             ]
                         },
@@ -237,23 +237,23 @@
                     "args":
                       [
                         {
-                          "op_name":"LeftJoin (BlockHash)",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"HashShuffle",
                                       "args":
                                         [
                                           {
-                                            "op_name":"HashShuffle",
+                                            "op_name":"LeftJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
+                                                  "op_name":"HashShuffle",
                                                   "args":
                                                     [
                                                       {
@@ -279,26 +279,26 @@
                                                               "table":"date_dim"
                                                             }
                                                           ]
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"store"
                                                       }
                                                     ]
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"store_returns"
                                                 }
                                               ]
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"item"
                                           }
                                         ]
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"item"
                                     }
                                   ]
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"store_returns"
+                                "table":"store"
                               }
                             ]
                         }
@@ -309,23 +309,23 @@
                     "args":
                       [
                         {
-                          "op_name":"LeftJoin (BlockHash)",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"HashShuffle",
                                       "args":
                                         [
                                           {
-                                            "op_name":"HashShuffle",
+                                            "op_name":"LeftJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
+                                                  "op_name":"HashShuffle",
                                                   "args":
                                                     [
                                                       {
@@ -351,26 +351,26 @@
                                                               "table":"date_dim"
                                                             }
                                                           ]
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"catalog_page"
                                                       }
                                                     ]
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"catalog_returns"
                                                 }
                                               ]
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"item"
                                           }
                                         ]
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"item"
                                     }
                                   ]
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_returns"
+                                "table":"catalog_page"
                               }
                             ]
                         }
@@ -385,7 +385,7 @@
                           "args":
                             [
                               {
-                                "op_name":"LeftJoin (BlockHash)",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
@@ -393,7 +393,7 @@
                                       "args":
                                         [
                                           {
-                                            "op_name":"InnerJoin (BlockHash)",
+                                            "op_name":"LeftJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
@@ -428,7 +428,7 @@
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"item"
+                                                  "table":"web_returns"
                                                 }
                                               ]
                                           }
@@ -436,7 +436,7 @@
                                     },
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"web_returns"
+                                      "table":"item"
                                     }
                                   ]
                               },
@@ -465,23 +465,23 @@
                     "args":
                       [
                         {
-                          "op_name":"LeftJoin (BlockHash)",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"HashShuffle",
                                       "args":
                                         [
                                           {
-                                            "op_name":"HashShuffle",
+                                            "op_name":"LeftJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
+                                                  "op_name":"HashShuffle",
                                                   "args":
                                                     [
                                                       {
@@ -507,26 +507,26 @@
                                                               "table":"date_dim"
                                                             }
                                                           ]
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"store"
                                                       }
                                                     ]
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"store_returns"
                                                 }
                                               ]
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"item"
                                           }
                                         ]
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"item"
                                     }
                                   ]
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"store_returns"
+                                "table":"store"
                               }
                             ]
                         }
@@ -537,23 +537,23 @@
                     "args":
                       [
                         {
-                          "op_name":"LeftJoin (BlockHash)",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
+                                      "op_name":"HashShuffle",
                                       "args":
                                         [
                                           {
-                                            "op_name":"HashShuffle",
+                                            "op_name":"LeftJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
+                                                  "op_name":"HashShuffle",
                                                   "args":
                                                     [
                                                       {
@@ -579,26 +579,26 @@
                                                               "table":"date_dim"
                                                             }
                                                           ]
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"catalog_page"
                                                       }
                                                     ]
+                                                },
+                                                {
+                                                  "op_name":"TableFullScan",
+                                                  "table":"catalog_returns"
                                                 }
                                               ]
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"item"
                                           }
                                         ]
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"item"
                                     }
                                   ]
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_returns"
+                                "table":"catalog_page"
                               }
                             ]
                         }
@@ -613,7 +613,7 @@
                           "args":
                             [
                               {
-                                "op_name":"LeftJoin (BlockHash)",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
@@ -621,7 +621,7 @@
                                       "args":
                                         [
                                           {
-                                            "op_name":"InnerJoin (BlockHash)",
+                                            "op_name":"LeftJoin (BlockHash)",
                                             "args":
                                               [
                                                 {
@@ -656,7 +656,7 @@
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"item"
+                                                  "table":"web_returns"
                                                 }
                                               ]
                                           }
@@ -664,7 +664,7 @@
                                     },
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"web_returns"
+                                      "table":"item"
                                     }
                                   ]
                               },

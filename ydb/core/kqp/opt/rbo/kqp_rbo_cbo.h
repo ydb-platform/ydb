@@ -58,7 +58,7 @@ struct TRBORelOptimizerNode : public TRelOptimizerNode {
 struct TRBOProviderContext : public TKqpProviderContext {
     TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage,
                         TExprContext& exprCtx, NYql::TTypeAnnotationContext* typeCtx = nullptr)
-        : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin)
+        : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin, kqpCtx.Config)
         , Lineage(lineage)
         , ExprCtx(exprCtx)
         , TypeCtx(typeCtx)

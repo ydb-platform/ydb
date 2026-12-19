@@ -29,108 +29,178 @@
                             ]
                         },
                         {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        }
+                      ]
+                  },
+                  {
+                    "op_name":"TableFullScan",
+                    "table":"item"
+                  }
+                ]
+            },
+            {
+              "op_name":"InnerJoin (BlockHash)",
+              "args":
+                [
+                  {
+                    "op_name":"TableFullScan",
+                    "table":"customer_demographics"
+                  },
+                  {
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"customer"
+                        },
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"customer_address"
+                        }
+                      ]
+                  }
+                ]
+            }
+          ]
+      },
+      {
+        "op_name":"HashShuffle",
+        "args":
+          [
+            {
+              "op_name":"InnerJoin (BlockHash)",
+              "args":
+                [
+                  {
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"InnerJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"catalog_sales"
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"date_dim"
+                                    }
+                                  ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_demographics"
+                              }
+                            ]
+                        },
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"item"
+                        }
+                      ]
+                  },
+                  {
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        },
+                        {
                           "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
                                 "op_name":"TableFullScan",
+                                "table":"customer"
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_address"
+                              }
+                            ]
+                        }
+                      ]
+                  }
+                ]
+            }
+          ]
+      },
+      {
+        "op_name":"HashShuffle",
+        "args":
+          [
+            {
+              "op_name":"InnerJoin (BlockHash)",
+              "args":
+                [
+                  {
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"InnerJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"catalog_sales"
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"date_dim"
+                                    }
+                                  ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
                                 "table":"customer_demographics"
-                              },
-                              {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer"
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_address"
-                                    }
-                                  ]
-                              }
-                            ]
-                        }
-                      ]
-                  },
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"customer_demographics"
-                  }
-                ]
-            },
-            {
-              "op_name":"TableFullScan",
-              "table":"item"
-            }
-          ]
-      },
-      {
-        "op_name":"HashShuffle",
-        "args":
-          [
-            {
-              "op_name":"InnerJoin (BlockHash)",
-              "args":
-                [
-                  {
-                    "op_name":"InnerJoin (BlockHash)",
-                    "args":
-                      [
-                        {
-                          "op_name":"InnerJoin (BlockHash)",
-                          "args":
-                            [
-                              {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"catalog_sales"
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"date_dim"
-                                    }
-                                  ]
-                              },
-                              {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_demographics"
-                                    },
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer_address"
-                                          }
-                                        ]
-                                    }
-                                  ]
                               }
                             ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"customer_demographics"
+                          "table":"item"
                         }
                       ]
                   },
                   {
-                    "op_name":"TableFullScan",
-                    "table":"item"
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        },
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer"
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_address"
+                              }
+                            ]
+                        }
+                      ]
                   }
                 ]
             }
@@ -167,40 +237,40 @@
                                   ]
                               },
                               {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_demographics"
-                                    },
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer_address"
-                                          }
-                                        ]
-                                    }
-                                  ]
+                                "op_name":"TableFullScan",
+                                "table":"customer_demographics"
                               }
                             ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"customer_demographics"
+                          "table":"item"
                         }
                       ]
                   },
                   {
-                    "op_name":"TableFullScan",
-                    "table":"item"
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        },
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer"
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_address"
+                              }
+                            ]
+                        }
+                      ]
                   }
                 ]
             }
@@ -237,110 +307,40 @@
                                   ]
                               },
                               {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_demographics"
-                                    },
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer_address"
-                                          }
-                                        ]
-                                    }
-                                  ]
+                                "op_name":"TableFullScan",
+                                "table":"customer_demographics"
                               }
                             ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"customer_demographics"
+                          "table":"item"
                         }
                       ]
                   },
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"item"
-                  }
-                ]
-            }
-          ]
-      },
-      {
-        "op_name":"HashShuffle",
-        "args":
-          [
-            {
-              "op_name":"InnerJoin (BlockHash)",
-              "args":
-                [
                   {
                     "op_name":"InnerJoin (BlockHash)",
                     "args":
                       [
                         {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        },
+                        {
                           "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"catalog_sales"
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"date_dim"
-                                    }
-                                  ]
+                                "op_name":"TableFullScan",
+                                "table":"customer"
                               },
                               {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_demographics"
-                                    },
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer_address"
-                                          }
-                                        ]
-                                    }
-                                  ]
+                                "op_name":"TableFullScan",
+                                "table":"customer_address"
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"customer_demographics"
                         }
                       ]
-                  },
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"item"
                   }
                 ]
             }

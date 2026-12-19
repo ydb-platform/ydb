@@ -33,34 +33,34 @@
                                   ]
                               },
                               {
-                                "op_name":"TableFullScan",
-                                "table":"item"
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"InnerJoin (BlockHash)",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"customer"
-                              },
-                              {
                                 "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"customer_address"
+                                      "table":"customer"
                                     },
                                     {
-                                      "op_name":"TableFullScan",
-                                      "table":"store"
+                                      "op_name":"InnerJoin (BlockHash)",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"customer_address"
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"store"
+                                          }
+                                        ]
                                     }
                                   ]
                               }
                             ]
+                        },
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"item"
                         }
                       ]
                   }
@@ -95,34 +95,34 @@
                             ]
                         },
                         {
-                          "op_name":"TableFullScan",
-                          "table":"item"
-                        }
-                      ]
-                  },
-                  {
-                    "op_name":"InnerJoin (BlockHash)",
-                    "args":
-                      [
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"customer"
-                        },
-                        {
                           "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
                                 "op_name":"TableFullScan",
-                                "table":"customer_address"
+                                "table":"customer"
                               },
                               {
-                                "op_name":"TableFullScan",
-                                "table":"store"
+                                "op_name":"InnerJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"customer_address"
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"store"
+                                    }
+                                  ]
                               }
                             ]
                         }
                       ]
+                  },
+                  {
+                    "op_name":"TableFullScan",
+                    "table":"item"
                   }
                 ]
             }

@@ -1,1 +1,1 @@
-В примере выше используется Apache Flink версии 1.20 и [flink datastream connector](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/connectors/datastream/kafka/) к Kafka.
+В примере выше используется Apache Flink версии 1.20 и [flink datastream connector](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/connectors/datastream/kafka/) к Kafka. Чтобы работать с топиками {{ ydb-short-name }} из Apache Flink без Kafka API, используйте [коннектор {{ ydb-short-name }} для Apache Flink](../../../integrations/query-engines/flink/connector/index.md).

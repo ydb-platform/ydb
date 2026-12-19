@@ -395,6 +395,53 @@ ui64 WaitForGeneratedRowsCheckpoint(TTestActorRuntime& runtime) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
+    Y_UNIT_TEST(FinishedGeneratedBuildForgetsAllStateAfterTableDropAndRestart) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto table = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto& self = table.GetPathDescription().GetSelf();
+        const TPathId id(self.GetSchemeshardId(), self.GetPathId());
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto buildId = ++txId;
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        env.TestWaitNotification(runtime, buildId);
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(30);
+        while (true) {
+            auto* ss = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, TTestTxConfig::SchemeShard)));
+            UNIT_ASSERT(ss);
+            if (!ss->PathsById.contains(id)) {
+                break;
+            }
+            UNIT_ASSERT(runtime.GetCurrentTime() < deadline);
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetSettings().source_path(), "/MyRoot/Table");
+        const auto& operation = build.GetIndexBuild().GetSettings().column_build_operation();
+        UNIT_ASSERT_VALUES_EQUAL(operation.column_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(operation.column(0).GetColumnName(), "g");
+        UNIT_ASSERT(operation.column(0).has_default_from_expression());
+        UNIT_ASSERT_VALUES_EQUAL(operation.column(0).default_from_expression().GetExprText(), "a + 1");
+        TestForgetBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        const auto columns = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "BuildColumnOperationSettings",
+            {"Id", "ColumnNo"}, {"Id", "ColumnName"});
+        const auto shards = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "IndexBuildShardStatus",
+            {"Id", "OwnerShardIdx", "LocalShardIdx"}, {"Id"});
+        UNIT_ASSERT_VALUES_EQUAL_C(NClient::TValue::Create(columns)["Result"]["List"].Size(), 0u,
+            columns.ShortDebugString() << shards.ShortDebugString() << build.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(NClient::TValue::Create(shards)["Result"]["List"].Size(), 0u);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, GetBuildIndexRequest("/MyRoot", buildId));
+        const auto missing = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(missing->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+    }
+
     Y_UNIT_TEST(StoredGeneratedBuildRequiresSchemaGuard) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

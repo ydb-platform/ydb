@@ -1390,7 +1390,8 @@ namespace NTable {
                     Y_TABLET_ERROR("Upper bits of ELargeObj ref now isn't used");
                 }
 
-                if (auto blob = Env->Locate(Part, ref, op)) {
+                const auto blob = row.LoadBlobPayloads() ? Env->Locate(Part, ref, op) : IPages::TResult{false, nullptr};
+                if (blob) {
                     const auto got = NPage::TLabelWrapper().Read(**blob);
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);

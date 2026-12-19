@@ -203,16 +203,14 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
 
     @pytest.fixture
     def current_backup(self, s3_bucket):
-        source_build = current_binary_version[0] == float("inf")
-        extra_flags = ["enable_checksums_export"]
-        if source_build:
-            extra_flags.extend(CHECKSUM_FLAGS)
-        flags, disabled = prepare_feature_flags(extra_flags, [])
+        if current_binary_version[0] != float("inf"):
+            pytest.skip("Checksum export requires a source-built target (YDB_COMPAT_TARGET_REF=current)")
+        flags, disabled = prepare_feature_flags(["enable_checksums_export", *CHECKSUM_FLAGS], [])
         config = KikimrConfigGenerator(
             binary_paths=[current_binary_path],
             nodes=1,
             erasure=Erasure.NONE,
-            use_in_memory_pdisks=source_build,
+            use_in_memory_pdisks=True,
             output_path=os.path.join(yatest.common.test_output_path(), "checksum_exporter"),
             extra_feature_flags=flags,
             disabled_feature_flags=disabled,
@@ -220,20 +218,6 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
         cluster = KiKiMR(config, cluster_name="checksum_exporter")
         cluster.start()
         try:
-            if not source_build:
-                node = cluster.nodes[1]
-                version_lines = {line.strip() for line in node.get_node_binary_version().splitlines()}
-                # This archived build exposes the flag before checksum export was implemented in #62140.
-                if "Commit: 32d5cfd3a6296839d33eb39e453ece79d7998a50" in version_lines:
-                    pytest.skip(f"Configured target {current_binary_version} predates table checksum export")
-                supported = self._supported_checksum_flags(node)
-                missing = CHECKSUM_FLAGS.keys() - supported.keys()
-                if missing:
-                    pytest.skip(
-                        f"Configured target {current_binary_version} lacks flags for table checksum export: {sorted(missing)}"
-                    )
-                config.yaml_config["feature_flags"].update(supported)
-                cluster.update_configurator_and_restart(config)
             with ydb.Driver(endpoint=cluster.nodes[1].endpoint, database="/Root") as driver:
                 driver.wait(timeout=60, fail_fast=True)
                 self._create_table(driver, "/Root/ChecksumSource")

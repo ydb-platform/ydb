@@ -1,5 +1,6 @@
 #include <ydb/core/nbs/cloud/blockstore/bootstrap/bootstrap.h>
 #include <ydb/core/nbs/cloud/blockstore/bootstrap/nbs_service.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_checksums.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/nbs_frontend/blockstore_facade.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
@@ -2827,6 +2828,63 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                 S_OK,
                 res->Get()->Record.GetError().GetCode(),
                 FormatError(res->Get()->Record.GetError()));
+        }
+
+        StopFastPathService(env, partition, edge);
+    }
+
+    Y_UNIT_TEST(ShouldAttachChecksumsToLoadActorWrites)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto& runtime = env.Runtime;
+
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        auto partition = CreatePartitionTablet(env);
+
+        const TActorId& edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+
+        auto loadActorAdapter =
+            GetLoadActorAdapterActorId(env, partition, edge);
+
+        TVector<TBlockChecksums> pbufferWriteChecksums;
+        runtime->FilterFunction =
+            [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev)
+        {
+            Y_UNUSED(nodeId);
+            if (ev->GetTypeRewrite() ==
+                NDDisk::TEvWritePersistentBuffer::EventType)
+            {
+                const auto& checksums =
+                    ev->Get<NDDisk::TEvWritePersistentBuffer>()
+                        ->Record.GetChecksums();
+                pbufferWriteChecksums.emplace_back(
+                    checksums.begin(),
+                    checksums.end());
+            }
+            return true;
+        };
+
+        const TString data = TString(4_KB, 'A') + TString(4_KB, 'B');
+        WriteBlock(env, loadActorAdapter, edge, 1, data);
+
+        const TBlockChecksums expectedChecksums = CalculateBlockChecksums(
+            TSgList{TBlockDataRef(data.data(), data.size())});
+        UNIT_ASSERT_VALUES_EQUAL(2u, expectedChecksums.size());
+
+        UNIT_ASSERT(!pbufferWriteChecksums.empty());
+        for (const auto& checksums: pbufferWriteChecksums) {
+            UNIT_ASSERT_VALUES_EQUAL(
+                expectedChecksums.size(),
+                checksums.size());
+            for (size_t i = 0; i < expectedChecksums.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(expectedChecksums[i], checksums[i]);
+            }
         }
 
         StopFastPathService(env, partition, edge);

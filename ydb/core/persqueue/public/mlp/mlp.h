@@ -1,5 +1,7 @@
 #pragma once
 
+#include "topic_identity.h"
+
 #include <ydb/core/persqueue/events/events.h>
 #include <ydb/core/persqueue/public/describer/describer.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
@@ -44,6 +46,7 @@ struct TEvWriteResponse : public NActors::TEventLocal<TEvWriteResponse, static_c
 
     NDescriber::EStatus DescribeStatus;
     ui64 BalancerTabletId = 0;
+    TTopicIdentity TopicIdentity;
 
     struct TMessage {
         size_t Index;
@@ -65,6 +68,7 @@ struct TEvReadResponse : public NActors::TEventLocal<TEvReadResponse, static_cas
     Ydb::StatusIds::StatusCode Status;
     TString ErrorDescription;
     ui64 BalancerTabletId = 0;
+    TTopicIdentity TopicIdentity;
 
     struct TMessage {
         TMessageId MessageId;

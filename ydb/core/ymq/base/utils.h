@@ -8,6 +8,7 @@ constexpr TStringBuf PRIVATE_REQUEST_PATH_PREFIX = "/private";
 
 namespace NKikimr::NPQ::NMLP {
     struct TMessageId;
+    class TTopicIdentity;
 } // namespace NKikimr::NPQ::NMLP
 
 namespace NKikimr::NSQS {
@@ -36,5 +37,5 @@ namespace NKikimr::NSQS {
         return GetRequestPathPart(path, 1, isPrivateRequest);
     }
 
-    TString ToMessageId(const NPQ::NMLP::TMessageId& messageId);
+    TString ToMessageId(const NPQ::NMLP::TMessageId& messageId, const NPQ::NMLP::TTopicIdentity& topicIdentity);
 } // namespace NKikimr::NSQS

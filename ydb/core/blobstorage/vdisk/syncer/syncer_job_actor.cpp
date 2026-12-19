@@ -353,6 +353,9 @@ namespace NKikimr {
                     end.Guid != Tail->Baseline.Guid || end.SyncedLsn < Tail->Staged.SyncedLsn || !validData) {
                 return Stop(TSyncStatusVal::ProtocolError, ctx);
             }
+            if (Task->HasCommittedBaseline()) {
+                Task->ReportGenerationSync(record, Task->GetCheckpoint());
+            }
             Tail->AtEnd = record.GetFinished() || record.GetStatus() == NKikimrProto::ALREADY;
             if (end != Tail->Staged) {
                 Tail->Reader = ETailReader::Appending;

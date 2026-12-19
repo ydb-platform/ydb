@@ -3,6 +3,9 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_osiris.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
+#include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
+#include <util/generic/scope.h>
 #include <util/system/condvar.h>
 #include <util/system/info.h>
 
@@ -349,6 +352,8 @@ void DoTest(TBlobStorageGroupType::EErasureSpecies erasure) {
 enum class EMirror3dcDisconnectionScenario {
     Circular,
     SwitchToRestoredRealm,
+    DelayedGenerationBoundary,
+    RestartBeforeGenerationBoundary,
 };
 
 void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario) {
@@ -425,10 +430,9 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
     };
     const TString data(4096, 'O');
     const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
-    std::function<void()> checkBlob = [&] {
-        ui32 clientNode = 0;
+    auto checkBlob = [&](ui32 clientNode = 0) {
         for (const auto& [node, realm] : nodeRealms) {
-            if (states.FailRealmStates[realm] == TDataCenterState::INCLUDED) {
+            if (!clientNode && states.FailRealmStates[realm] == TDataCenterState::INCLUDED) {
                 clientNode = node;
                 break;
             }
@@ -470,6 +474,94 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         }
         UNIT_ASSERT_C(replicated, "Realm must complete replication; realm# " << realm);
     };
+    if (scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary ||
+            scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary) {
+        TBlobStorageGroupInfo::TOrderNums subgroup;
+        originalInfo->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
+        TVDiskID source = originalInfo->GetVDiskId(subgroup[0]);
+        ui32 sourceNode = originalInfo->GetActorId(subgroup[0]).NodeId();
+        std::set<ui32> receivers{
+            originalInfo->GetActorId(subgroup[3]).NodeId(), originalInfo->GetActorId(subgroup[6]).NodeId()};
+        TMirror3dcGroupState next{NKikimrBlobStorage::TGroupState::DC_SOLO_INV1,
+            {TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED, TDataCenterState::EXCLUDED}};
+        next.FailRealmStates[source.FailRealm] = TDataCenterState::INCLUDED;
+        setStates(next);
+        waitForReplication(source.FailRealm);
+        source.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
+
+        // In SOLO_INV2_PENDING the two other disks in this realm each need the source for quorum.
+        std::map<ui32, std::unique_ptr<IEventHandle>> heldWrites;
+        std::set<ui32> osirisDone, replDone;
+        bool hold = true;
+        auto groupFilter = env.Runtime->FilterFunction;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& event) {
+            if (receivers.contains(node)) {
+                if (hold && event->GetTypeRewrite() == TEvLocalSyncData::EventType) {
+                    TEvLocalSyncData& write = *event->Get<TEvLocalSyncData>();
+                    if (write.VDiskID.SameExceptGeneration(source)) {
+                        bool found = false;
+                        auto logo = [&](const NSyncLog::TLogoBlobRec* rec) { found |= rec->LogoBlobID() == blobId; };
+                        auto ignore = [](const auto*) {};
+                        NSyncLog::TFragmentReader(write.Data).ForEach(logo, ignore, ignore, ignore);
+                        if (found) {
+                            UNIT_ASSERT_GT(write.VDiskID.GroupGeneration, source.GroupGeneration);
+                            UNIT_ASSERT(heldWrites.emplace(node, std::move(event)).second);
+                            return false;
+                        }
+                    }
+                } else if (event->GetTypeRewrite() == TEvBlobStorage::EvOsirisDone) {
+                    osirisDone.insert(node);
+                } else if (event->GetTypeRewrite() == TEvBlobStorage::EvReplDone && !event->Cookie) {
+                    replDone.insert(node);
+                }
+            }
+            return groupFilter(node, event);
+        };
+
+        TString encrypted = data;
+        char* buffer = encrypted.Detach();
+        Encrypt(buffer, buffer, 0, encrypted.size(), blobId, *originalInfo);
+        TActorId queue = env.CreateQueueActor(source, NKikimrBlobStorage::PutTabletLog, 0, sourceNode);
+        std::unique_ptr<TEvBlobStorage::TEvVPutResult> put =
+            env.SyncQuery<TEvBlobStorage::TEvVPutResult, TEvBlobStorage::TEvVPut>(queue, TLogoBlobID(blobId, 1),
+                TRope(encrypted), source, false, nullptr, env.Runtime->GetClock() + TDuration::Seconds(10),
+                NKikimrBlobStorage::TabletLog, false);
+        UNIT_ASSERT_VALUES_EQUAL(put->Record.GetStatus(), NKikimrProto::OK);
+        next.State = NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING;
+        setStates(next);
+        env.Sim(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(heldWrites.size(), 2);
+        UNIT_ASSERT_C(osirisDone.empty(), "Osiris ran before the old LogoBlob record was applied");
+        UNIT_ASSERT_C(replDone.empty(), "Replication finished before the old LogoBlob record was applied");
+
+        if (scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary) {
+            ui32 node = originalInfo->GetActorId(subgroup[3]).NodeId();
+            // The local write belonged to the old Skeleton. The restarted disk must fetch it again.
+            TActorId oldSkeleton = heldWrites.at(node)->GetRecipientRewrite();
+            env.StopNode(node);
+            heldWrites.erase(node);
+            env.StartNode(node);
+            env.Sim(TDuration::Seconds(30));
+            UNIT_ASSERT(heldWrites.contains(node));
+            UNIT_ASSERT(heldWrites.at(node)->GetRecipientRewrite() != oldSkeleton);
+            UNIT_ASSERT_C(!replDone.contains(node), "Restarted replication finished before the old record was applied");
+            UNIT_ASSERT_C(!osirisDone.contains(node), "Restarted Osiris ran before the old record was applied");
+        }
+
+        hold = false;
+        for (auto& [node, event] : heldWrites) {
+            env.Runtime->Send(std::move(event), node);
+        }
+        waitForReplication(source.FailRealm);
+        UNIT_ASSERT(osirisDone == receivers);
+        UNIT_ASSERT(replDone == receivers);
+        next.State = NKikimrBlobStorage::TGroupState::DC_SOLO_INV2;
+        setStates(next);
+        env.StopNode(sourceNode);
+        checkBlob(*receivers.begin());
+        return;
+    }
     if (scenario == EMirror3dcDisconnectionScenario::SwitchToRestoredRealm) {
         // I/I/X: explicitly seed exactly two copies in each available realm.
         setStates({NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}});
@@ -736,6 +828,54 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Runtime->FilterFunction = {};
     }
 
+    Y_UNIT_TEST(Mirror3dcIntactRestartWithLegacyPeers) {
+        TEnvironmentSetup env(TEnvironmentSetup::TSettings{
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        auto info = env.GetGroupInfo(env.GetGroups().front());
+        ui32 order = info->GetActorId(0).NodeId() == env.Settings.ControllerNodeId ? 1 : 0;
+        auto service = info->GetActorId(order);
+        auto node = service.NodeId();
+        auto replicated = [&] {
+            auto edge = env.Runtime->AllocateEdgeActor(node);
+            env.Runtime->Send(new IEventHandle(service, edge, new TEvBlobStorage::TEvVStatus(info->GetVDiskId(order))), node);
+            auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
+            auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            return record.GetReplicated() && record.GetDurabilityReplicated();
+        };
+        UNIT_ASSERT(replicated());
+        // The first upgraded VDisk only receives replies from peers without the new field.
+        ui32 legacyReplies = 0;
+        ui32 finished = 0;
+        ui32 osiris = 0;
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst == node) {
+                if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                    auto& record = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    legacyReplies += record.HasGenerationStartLsn();
+                    record.ClearGenerationStartLsn();
+                } else if (event->GetTypeRewrite() == TEvBlobStorage::EvReplDone && !event->Cookie) {
+                    ++finished;
+                } else if (event->GetTypeRewrite() == TEvBlobStorage::EvOsirisDone) {
+                    ++osiris;
+                }
+            }
+            return true;
+        };
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.StopNode(node);
+        env.StartNode(node);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_GT(legacyReplies, 0u);
+        UNIT_ASSERT_GT(osiris, 0u);
+        UNIT_ASSERT_GT(finished, 0u);
+        UNIT_ASSERT(replicated());
+    }
+
     Y_UNIT_TEST(Mirror3dcRepeatsRecoveryOnDurabilityChange) {
         using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
         TMirror3dcGroupState states;
@@ -744,6 +884,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         ui32 osirisDone = 0;
         ui32 replDone = 0;
         ui32 osirisWrites = 0;
+        bool withholdQuorum = false;
         bool holdOsirisDone = false;
         bool holdReplDone = false;
         std::vector<std::unique_ptr<IEventHandle>> heldOsirisDone;
@@ -766,6 +907,19 @@ Y_UNIT_TEST_SUITE(Osiris) {
                                 group.MutableRings(realm)->SetState(states.FailRealmStates[realm]);
                                 group.SetMirror3dcState(states.State);
                             }
+                        }
+                    }
+                    break;
+                }
+                case TEvBlobStorage::EvVSyncResult: {
+                    NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    TVDiskID peer = VDiskIDFromVDiskID(reply.GetVDiskID());
+                    if (withholdQuorum) {
+                        // One legacy peer must not waive the LSN check for the other peers.
+                        if (peer.FailRealm == 1 && peer.FailDomain == 0) {
+                            reply.ClearGenerationStartLsn();
+                        } else {
+                            reply.SetGenerationStartLsn(Max<ui64>());
                         }
                     }
                     break;
@@ -848,7 +1002,14 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Sim(TDuration::Seconds(30));
         osirisDone = replDone = osirisWrites = 0;
         states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING;
+        withholdQuorum = true;
         applyStates();
+        UNIT_ASSERT_VALUES_EQUAL(osirisDone, 0);
+        UNIT_ASSERT_VALUES_EQUAL(osirisWrites, 0);
+        UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
+        checkReplicationFlags(false);
+        withholdQuorum = false;
+        env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 6);
         UNIT_ASSERT_C(osirisWrites, "Raising D to 2+2 must resurrect additional copies");
@@ -901,6 +1062,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
         checkReplicationFlags(false);
         states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1;
+        withholdQuorum = true;
         applyStates();
         checkReplicationFlags(false);
         holdOsirisDone = false;
@@ -910,6 +1072,11 @@ Y_UNIT_TEST_SUITE(Osiris) {
             env.Runtime->Send(event.release(), node);
         }
         heldOsirisDone.clear();
+        env.Sim(TDuration::Seconds(30));
+        // Releasing the old completions does not authorize a snapshot for the new generation.
+        UNIT_ASSERT_VALUES_EQUAL(osirisDone, 12);
+        UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
+        withholdQuorum = false;
         env.Sim(TDuration::Seconds(30));
         // Held completions are observed by the filter twice, then the newer pass finishes.
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 18);
@@ -979,6 +1146,14 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT(failed);
         UNIT_ASSERT_C(synced, "Returning VDisk must complete full sync after an early failure");
         env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(Mirror3dcWaitsForOldRecordBeforeOsiris) {
+        DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::DelayedGenerationBoundary);
+    }
+
+    Y_UNIT_TEST(Mirror3dcWaitsForOldRecordAfterRestart) {
+        DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary);
     }
 
     Y_UNIT_TEST(Mirror3dcReadsFromRestoredRealmAfterSourceDisconnection) {

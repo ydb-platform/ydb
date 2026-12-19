@@ -245,6 +245,19 @@ namespace NKikimr {
 #endif
         }
 
+        void TSyncerJobTask::ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {
+            if (Current.ReportedGeneration != VDiskId.GroupGeneration
+                    && Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                    && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)
+                    && VDiskIDFromVDiskID(reply.GetVDiskID()) == VDiskId
+                    && SyncStateFromSyncState(reply.GetNewSyncState()).Guid == applied.Guid
+                    // Legacy peers do not advertise a SyncLog boundary during a rolling upgrade.
+                    && (!reply.HasGenerationStartLsn() || applied.SyncedLsn >= reply.GetGenerationStartLsn())) {
+                Current.ReportedGeneration = VDiskId.GroupGeneration;
+                TActivationContext::AsActorContext().Send(Ctx->SyncerCtx->SkeletonId, new TEvPeerSyncedForGeneration(VDiskId));
+            }
+        }
+
         void TSyncerJobTask::ConfirmTailCheckpoint(const TSyncState& checkpoint) {
             TailCheckpoint = checkpoint;
             SetSyncState(checkpoint);
@@ -288,6 +301,10 @@ namespace NKikimr {
                 return ReplyAndDie(TSyncStatusVal::Race);
             }
 
+            // The request cursor already landed locally. This reply may still have data to apply.
+            if (!IsFullRecoveryTask()) {
+                ReportGenerationSync(record, Current.SyncState);
+            }
             TSyncState newSyncState = SyncStateFromSyncState(record.GetNewSyncState());
             Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_DEBUG, BS_SYNCER,
                     VDISKP(Ctx->SyncerCtx->VCtx->VDiskLogPrefix,

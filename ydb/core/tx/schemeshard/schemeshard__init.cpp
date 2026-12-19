@@ -5464,7 +5464,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                                 && buildInfo->State == TIndexBuildInfo::EState::Locking
                                 && buildInfo->LockTxStatus == NKikimrScheme::StatusSuccess
                                 && !buildInfo->LockTxDone;
-                            if (!awaitingGuardedLock) {
+                            // Guarded generated builds retain their source name at registration.
+                            // Terminal records still need their settings and shards for Get and Forget.
+                            const bool finishedGuardedBuild = buildInfo->ExpectedTableSchemaVersion
+                                && buildInfo->IsFinished() && !buildInfo->TargetName.empty();
+                            if (!awaitingGuardedLock && !finishedGuardedBuild) {
                                 buildInfo->IsBroken = true;
                                 buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
                             }

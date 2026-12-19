@@ -283,6 +283,78 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
     }
 }
 
+// Record only acceptance proved by the admitted suboperation, not by a retry reply:
+// an in-flight tx id alone may return Accepted for a different transaction body.
+NKikimrScheme::EStatus* PersistGeneratedBuildAcceptance(
+    TSchemeShard& ss, TTxId txId, const TTxTransaction& tx, NIceDb::TNiceDb& db)
+{
+    const auto* buildId = ss.TxIdToIndexBuilds.FindPtr(txId);
+    const auto* build = buildId ? ss.IndexBuilds.FindPtr(*buildId) : nullptr;
+    const auto* accepted = ss.FindTx(TOperationId(txId, FirstSubTxId));
+    if (!tx.GetInternal() || !build || !accepted) {
+        return nullptr;
+    }
+
+    auto& info = **build;
+    if (!info.IsBuildGeneratedColumn() || info.IsBroken || info.TablePathId != accepted->TargetPathId
+        || !info.LockTxId || tx.GetLockGuard().GetOwnerTxId() != ui64(info.LockTxId))
+    {
+        return nullptr;
+    }
+
+    using EState = TIndexBuildInfo::EState;
+    switch (tx.GetOperationType()) {
+    case NKikimrSchemeOp::ESchemeOpAlterTable:
+        // The ALTER proposal validates the exact generated descriptor and lock.
+        if (info.State == EState::AlterMainTable && info.AlterMainTableTxId == txId
+            && !info.AlterMainTableTxDone && accepted->TxType == TTxState::TxAlterTable
+            && tx.GetAlterTable().ColumnsSize() == 1
+            && tx.GetAlterTable().GetColumns(0).GetIsBuildInProgress()
+            && tx.GetAlterTable().GetColumns(0).HasDefaultFromExpression()
+            && tx.GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetStored()
+            && !tx.GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetWritable())
+        {
+            db.Table<Schema::IndexBuild>().Key(info.Id).Update(
+                NIceDb::TUpdate<Schema::IndexBuild::AlterMainTableTxStatus>(NKikimrScheme::StatusAccepted));
+            return &info.AlterMainTableTxStatus;
+        }
+        break;
+    case NKikimrSchemeOp::ESchemeOpCreateColumnBuild:
+        if (info.State == EState::Initiating && info.InitiateTxId == txId && !info.InitiateTxDone
+            && accepted->TxType == TTxState::TxInitializeBuildIndex
+            && accepted->BuildIndexId == TTxId(ui64(info.Id))
+            && accepted->BuildColumnId && accepted->BuildColumnId == info.BuildColumns.front().ColumnId)
+        {
+            db.Table<Schema::IndexBuild>().Key(info.Id).Update(
+                NIceDb::TUpdate<Schema::IndexBuild::InitiateTxStatus>(NKikimrScheme::StatusAccepted));
+            return &info.InitiateTxStatus;
+        }
+        break;
+    case NKikimrSchemeOp::ESchemeOpApplyIndexBuild:
+    case NKikimrSchemeOp::ESchemeOpCancelIndexBuild: {
+        const bool apply = tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild;
+        const bool matchingPhase = apply ? info.State == EState::Applying
+            : info.State == EState::Cancellation_Applying || info.State == EState::Rejection_Applying;
+        const bool matchingOutcome = apply
+            ? accepted->BuildIndexOutcome && accepted->BuildIndexOutcome->HasApplyColumn()
+            : !accepted->BuildIndexOutcome;
+        if (matchingPhase && matchingOutcome && info.ApplyTxId == txId && !info.ApplyTxDone
+            && accepted->TxType == TTxState::TxFinalizeBuildIndex
+            && accepted->BuildIndexId == TTxId(ui64(info.Id))
+            && accepted->BuildColumnId && accepted->BuildColumnId == info.BuildColumns.front().ColumnId)
+        {
+            db.Table<Schema::IndexBuild>().Key(info.Id).Update(
+                NIceDb::TUpdate<Schema::IndexBuild::ApplyTxStatus>(NKikimrScheme::StatusAccepted));
+            return &info.ApplyTxStatus;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return nullptr;
+}
+
 } // anonymous namespace
 
 THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOperation(TEvSchemeShard::TEvModifySchemeTransaction& request, TProposeContext& context) {
@@ -548,36 +620,12 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         // all accumulated changes dropped or reverted.
         //
 
-        // Persist generated ALTER acceptance with the operation, before the redo limit check.
-        // Its Propose has validated the exact build descriptor and lock. A lost reply must
-        // never turn a committed hidden column into an apparently unaccepted ALTER.
-        TIndexBuildInfo* acceptedColumnBuild = nullptr;
-        if (Response->IsAccepted() && record.TransactionSize() == 1
-            && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable
-            && record.GetTransaction(0).GetInternal()
-            && record.GetTransaction(0).GetAlterTable().ColumnsSize() == 1
-            && record.GetTransaction(0).GetAlterTable().GetColumns(0).GetIsBuildInProgress()
-            && record.GetTransaction(0).GetAlterTable().GetColumns(0).HasDefaultFromExpression()
-            && record.GetTransaction(0).GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetStored()
-            && !record.GetTransaction(0).GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetWritable())
-        {
-            const auto* buildId = Self->TxIdToIndexBuilds.FindPtr(txId);
-            const auto* build = buildId ? Self->IndexBuilds.FindPtr(*buildId) : nullptr;
-            const auto* alter = Self->FindTx(TOperationId(txId, FirstSubTxId));
-            if (build && alter && alter->TxType == TTxState::TxAlterTable) {
-                auto& info = **build;
-                if (info.IsBuildGeneratedColumn() && !info.IsBroken
-                    && info.State == TIndexBuildInfo::EState::AlterMainTable
-                    && info.AlterMainTableTxId == txId && !info.AlterMainTableTxDone
-                    && info.TablePathId == alter->TargetPathId && info.LockTxId
-                    && record.GetTransaction(0).GetLockGuard().GetOwnerTxId() == ui64(info.LockTxId))
-                {
-                    NIceDb::TNiceDb db(txc.DB);
-                    db.Table<Schema::IndexBuild>().Key(info.Id).Update(
-                        NIceDb::TUpdate<Schema::IndexBuild::AlterMainTableTxStatus>(NKikimrScheme::StatusAccepted));
-                    acceptedColumnBuild = &info;
-                }
-            }
+        // A lost reply must not revoke a committed generated schema operation. The
+        // status write participates in the same rollback as proposal admission.
+        NKikimrScheme::EStatus* acceptedBuildStatus = nullptr;
+        if (Response->IsAccepted() && record.TransactionSize() == 1) {
+            NIceDb::TNiceDb db(txc.DB);
+            acceptedBuildStatus = PersistGeneratedBuildAcceptance(*Self, txId, record.GetTransaction(0), db);
         }
 
         // Actually build commit redo (dbChanges could be empty)
@@ -603,8 +651,8 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             }
         }
 
-        if (acceptedColumnBuild && Response->IsAccepted()) {
-            acceptedColumnBuild->AlterMainTableTxStatus = NKikimrScheme::StatusAccepted;
+        if (acceptedBuildStatus && Response->IsAccepted()) {
+            *acceptedBuildStatus = NKikimrScheme::StatusAccepted;
         }
 
         // Apply accumulated changes (changes could be empty)

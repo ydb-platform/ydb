@@ -1427,6 +1427,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotIsolation) {
     Y_UNIT_TEST(WriteDuplicateWithoutRowsEchoesLock) {
         TPortManager pm;
         NKikimrConfig::TAppConfig app;
+        app.MutableFeatureFlags()->SetEnableDataShardUncommittedWriteSeqNum(true);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)

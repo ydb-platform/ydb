@@ -10,6 +10,10 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/library/yql/dq/proto/dq_tasks.pb.h>
 
+#include <util/generic/hash.h>
+
+#include <map>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -129,6 +133,22 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
 
 std::unique_ptr<TKqpStreamLookupWorker> CreateLookupWorker(TLookupSettings&& settings,
     const NMiniKQL::TTypeEnvironment& typeEnv, const NMiniKQL::THolderFactory& holderFactory);
+
+// Cell index in a datashard read result. The request skips system columns, so their
+// slots in ReadColumns must not shift the indexes of the columns that follow.
+inline THashMap<TStringBuf, size_t> MakeStreamLookupReadColumnPositions(
+    const std::map<std::string, TSysTables::TTableColumnInfo>& readColumns)
+{
+    THashMap<TStringBuf, size_t> positions;
+    size_t position = 0;
+    for (const auto& [name, column] : readColumns) {
+        Y_UNUSED(column);
+        if (!IsSystemColumn(name)) {
+            positions.emplace(name, position++);
+        }
+    }
+    return positions;
+}
 
 } // namespace NKqp
 } // namespace NKikimr

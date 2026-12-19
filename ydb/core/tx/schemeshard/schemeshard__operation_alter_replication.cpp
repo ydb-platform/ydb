@@ -351,14 +351,18 @@ private:
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
 
-        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
+        const bool schemaSync = desc.GetConfig().GetSchemaSync().GetEnabled();
+        // The phase is unknown here, and an export id from the old source must never reach a new one.
+        const bool autoImport = desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT;
+        if ((schemaSync || autoImport) && newConf.HasSrcConnectionParams()) {
             const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
             const auto& newParams = newConf.GetSrcConnectionParams();
             if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
                 || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
             {
-                result.SetError(NKikimrScheme::StatusInvalidParameter,
-                    "Cannot change the source endpoint or database of a replication with schema sync");
+                result.SetError(NKikimrScheme::StatusInvalidParameter, schemaSync
+                    ? "Cannot change the source endpoint or database of a replication with schema sync"
+                    : "Cannot change the source endpoint or database of a replication with BOOTSTRAP = 'AUTO_IMPORT'");
                 return false;
             }
         }

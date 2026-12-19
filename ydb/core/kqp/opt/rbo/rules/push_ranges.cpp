@@ -1097,12 +1097,13 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
         if (winnerIdx == 0 && !forcedIndexMeta && lookupJoinCanUsePrefixes
             && read->GetTableStorageType() == NYql::EStorageType::RowStorage && !pointPrefixes.empty()) {
-            // Annotated in place and the input returned: the plan, its types and metadata do not change
             read->RangeInfo = TOpRead::TRangeInfo {
                 .KeyColumns = mainMeta.KeyColumnNames,
                 .PointPrefixes = std::move(pointPrefixes),
                 .MainTable = mainMeta.Name,
             };
+            return MakeIntrusive<TOpFilter>(filter->GetInput(), filter->Pos, filter->Props,
+                                            filter->GetFilterExpression(), filter->PartiallyPushedDown);
         }
 
         return input;

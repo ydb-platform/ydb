@@ -4,6 +4,7 @@
 #include "type_ann_pg.h"
 #include "type_ann_yql.h"
 #include "type_ann_yql_flatten.h"
+#include "type_ann_yql_group_by.h"
 #include "type_ann_yql_projection.h"
 #include "type_ann_yql_without.h"
 
@@ -26,6 +27,7 @@ struct TGroupExpr {
     TExprNode::TPtr Row;
     ui64 Hash;
     TExprNode::TPtr TypeNode;
+    TStringBuf MemberName;
 };
 
 TMaybe<ui32> TInput::FindColumn(TStringBuf name, bool* isVirtual) const {
@@ -45,7 +47,6 @@ TMaybe<ui32> TInput::FindColumn(TStringBuf name, bool* isVirtual) const {
 }
 
 bool TUsingColumn::Contains(TStringBuf alias, TStringBuf physicalName) const {
-    // Explicit non-ANSI USING keeps its existing name-based handling.
     return InputColumns.empty() || InputColumns.contains(MakeAliasedColumn(alias, physicalName));
 }
 
@@ -60,6 +61,10 @@ const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf nam
 }
 
 namespace {
+
+TString NormalizeColumnName(TStringBuf name, bool caseSensitive) {
+    return caseSensitive ? TString(name) : to_lower(TString(name));
+}
 
 bool IsRegexStar(const TExprNode& node) {
     return node.IsCallable({"YqlRegexStar", "YqlIRegexStar"});
@@ -211,7 +216,8 @@ TMaybe<bool> ScanExprForMatchedGroup(
     TNodeMap<TMaybe<bool>>& nodeVisited,
     TExprContext& ctx,
     TMaybe<ui32> groupingDepth,
-    bool isYql);
+    bool isYql,
+    const TStructExprType* projectionType = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -425,9 +431,8 @@ void ScanSublinks(TExprNode::TPtr root, TNodeSet& sublinks, bool& isUniversal) {
     });
 }
 
-TMaybe<ui32> FindInputColumn(const TInput& input, const TExprNode& reference, bool* isVirtual) {
-    const auto name = reference.Tail().Content();
-    if (reference.IsCallable({"YqlColumnRef", "YqlColumnRefOrType"}) && input.Order) {
+TMaybe<ui32> FindYqlInputColumn(const TInput& input, TStringBuf name, bool* isVirtual) {
+    if (input.Order) {
         if (isVirtual) {
             *isVirtual = false;
         }
@@ -443,6 +448,13 @@ TMaybe<ui32> FindInputColumn(const TInput& input, const TExprNode& reference, bo
         return index;
     }
     return input.FindColumn(name, isVirtual);
+}
+
+TMaybe<ui32> FindInputColumn(const TInput& input, const TExprNode& reference, bool* isVirtual) {
+    const auto name = reference.Tail().Content();
+    return reference.IsCallable({"YqlColumnRef", "YqlColumnRefOrType"})
+        ? FindYqlInputColumn(input, name, isVirtual)
+        : input.FindColumn(name, isVirtual);
 }
 
 bool IsAmbiguousColumn(const TInput& input, TStringBuf name) {
@@ -557,7 +569,6 @@ TSqlColumnRefMatch ResolveSqlColumnRef(
 
 bool IsUsingColumnMatch(const TSqlColumnRefMatch& match, const TUsingColumn& column) {
     if (column.InputColumns.empty()) {
-        // Preserve name-based resolution for non-ANSI explicit USING.
         return match.Status != ESqlColumnRefStatus::NoFrom;
     }
     if ((match.Status != ESqlColumnRefStatus::Found && match.Status != ESqlColumnRefStatus::Ambiguous) ||
@@ -571,11 +582,11 @@ bool IsUsingColumnMatch(const TSqlColumnRefMatch& match, const TUsingColumn& col
 }
 
 const TUsingColumn* FindUniqueUsingColumn(const TUsingColumns& columns, TStringBuf name, const TSqlColumnRefMatch& match) {
-    const auto lower = to_lower(TString(name));
+    const auto lower = NormalizeColumnName(name, false);
     const TUsingColumn* result = nullptr;
     // Physical input identities distinguish native keys such as Key and key.
     for (const auto& [key, column] : columns) {
-        if (to_lower(column.Name) == lower && IsUsingColumnMatch(match, column)) {
+        if (NormalizeColumnName(column.Name, false) == lower && IsUsingColumnMatch(match, column)) {
             if (result && (column.ValueIdentity.empty() || column.ValueIdentity != result->ValueIdentity)) {
                 return nullptr;
             }
@@ -699,7 +710,9 @@ bool ScanColumns(
             }
 
             hasColumnRef = true;
+
             const auto match = ResolveSqlColumnRef(*reference, inputs, possibleAliases, scanColumnsOnly, projectionRefsResolved, allowProjection);
+
             const auto deferred = columnOrType && match.Status != ESqlColumnRefStatus::AmbiguousTable;
             if (const auto* column = FindUniqueUsingColumn(usedInUsing, reference->Tail().Content(), match);
                 reference->ChildrenSize() == 1 && column)
@@ -812,7 +825,8 @@ bool ScanColumnsForSublinks(
                 needRebuildTestExprs = true;
 
                 if (!ScanColumns(testRowLambda.TailPtr(), inputs, possibleAliases, /*hasStar=*/nullptr, hasColumnRef,
-                    refs, qualifiedRefs, ctx, scanColumnsOnly)) {
+                    refs, qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, {},
+                    /*projectionRefsResolved=*/false, /*allowProjection=*/true)) {
                     return false;
                 }
             }
@@ -869,11 +883,19 @@ TMaybe<bool> ScanExprForMatchedGroup(
     TNodeMap<TMaybe<bool>>& nodeVisited,
     TExprContext& ctx,
     TMaybe<ui32> groupingDepth,
-    bool isYql)
+    bool isYql,
+    const TStructExprType* projectionType)
 {
     auto it = nodeVisited.find(&root);
     if (it != nodeVisited.end()) {
         return it->second;
+    }
+
+    // SELECT aliases referenced in ORDER BY must not be replaced with input group keys.
+    if (!groupingDepth && projectionType && root.IsCallable("Member") && root.HeadPtr() == row &&
+        projectionType->FindItem(root.Tail().Content())) {
+        nodeVisited[&root] = false;
+        return false;
     }
 
     if (root.IsCallable({"PgSubLink", "YqlSubLink"})) {
@@ -881,8 +903,9 @@ TMaybe<bool> ScanExprForMatchedGroup(
         if (!testRowLambda.IsCallable("Void")) {
             hashVisited[testRowLambda.Head().Child(0)] = MakeArgumentHash(0, 0); // original row
             hashVisited[testRowLambda.Head().Child(1)] = MakeArgumentHash(0, 1); // sublink value
+            // The sublink test uses input columns, not the outer SELECT projection.
             ScanExprForMatchedGroup(testRowLambda.Head().ChildPtr(0), testRowLambda.Tail(),
-                exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql);
+                exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, nullptr);
         }
 
         nodeVisited[&root] = false;
@@ -905,7 +928,7 @@ TMaybe<bool> ScanExprForMatchedGroup(
             childrenDepth = *childrenDepth + 1;
         }
 
-        auto ret = ScanExprForMatchedGroup(row, *child, exprs, replaces, hashVisited, nodeVisited, ctx, childrenDepth, isYql);
+        auto ret = ScanExprForMatchedGroup(row, *child, exprs, replaces, hashVisited, nodeVisited, ctx, childrenDepth, isYql, projectionType);
         if (!ret) {
             nodeVisited[&root] = Nothing();
             return Nothing();
@@ -945,29 +968,18 @@ TMaybe<bool> ScanExprForMatchedGroup(
                 continue;
             }
 
-            TStringBuf memberName;
-            if (IsPlainMemberOverArg(root, memberName)) {
-                // clang-format off
-                replaces[&root] = ctx.Builder(root.Pos())
-                    .Callable(isYql ? "YqlGroupRef" : "PgGroupRef")
-                        .Add(0, row)
-                        .Add(1, exprs[i].TypeNode)
-                        .Atom(2, ToString(i))
-                        .Atom(3, memberName)
-                    .Seal()
-                    .Build();
-                // clang-format on
-            } else {
-                // clang-format off
-                replaces[&root] = ctx.Builder(root.Pos())
-                    .Callable(isYql ? "YqlGroupRef" : "PgGroupRef")
-                        .Add(0, row)
-                        .Add(1, exprs[i].TypeNode)
-                        .Atom(2, ToString(i))
-                    .Seal()
-                    .Build();
-                // clang-format on
-            }
+            // clang-format off
+            replaces[&root] = ctx.Builder(root.Pos())
+                .Callable(isYql ? "YqlGroupRef" : "PgGroupRef")
+                    .Add(0, row)
+                    .Add(1, exprs[i].TypeNode)
+                    .Atom(2, ToString(i))
+                    .Do([&](TExprNodeBuilder& ref) -> TExprNodeBuilder& {
+                        return exprs[i].MemberName.IsInited() ? ref.Atom(3, exprs[i].MemberName) : ref;
+                    })
+                .Seal()
+                .Build();
+            // clang-format on
 
             nodeVisited[&root] = false;
             return false;
@@ -998,34 +1010,60 @@ TExprNode::TPtr ReplaceGroupByExpr(
     const TExprNode& groupExprs,
     const TExprNode& groupSets,
     TExprContext& ctx,
-    bool isYql)
+    bool isYql,
+    const TStructExprType* projectionType = nullptr)
 {
     TVector<TExprNode::TPtr> types = InferSqlGroupRefTypes(groupExprs, groupSets, ctx, isYql);
     YQL_ENSURE(types.size() == groupExprs.ChildrenSize());
 
+    const bool isAnyGroupByAliasPresent = HasAnyGroupByAlias(groupExprs);
     TVector<TGroupExpr> exprs(Reserve(groupExprs.ChildrenSize()));
     for (ui32 index = 0; index < groupExprs.ChildrenSize(); ++index) {
-        const auto& lambda = groupExprs.Child(index)->Tail();
+        const auto& group = *groupExprs.Child(index);
+        // Named keys follow all unnamed keys and are resolved by name alone.
+        if (HasGroupByAlias(group)) {
+            break;
+        }
+        const auto& lambda = *group.Child(1);
 
         TNodeMap<ui64> visited;
         visited[&lambda.Head().Head()] = MakeArgumentHash(0, 0);
         RegisterArgumentHashes(lambda.Tail(), visited);
         ui64 hash = CalculateExprHash(lambda.Tail(), visited);
 
+        TStringBuf memberName;
+        if (!isAnyGroupByAliasPresent) {
+            IsPlainMemberOverArg(lambda.Tail(), memberName);
+        }
         exprs.push_back({
             .OriginalRoot = lambda.TailPtr(),
             .Row = lambda.Head().HeadPtr(),
             .Hash = hash,
             .TypeNode = std::move(types[index]),
+            .MemberName = memberName,
         });
     }
 
     TNodeOnNodeOwnedMap replaces;
     TNodeMap<ui64> hashVisited;
     TNodeMap<TMaybe<bool>> nodeVisited;
+    if (projectionType) {
+        // ORDER BY output columns have priority over input grouping expressions.
+        // Preserve them so projection rebinding cannot cycle back to GroupRef.
+        VisitExpr(root->TailPtr(), [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable({"YqlAgg", "PgAgg", "YqlGrouping", "PgGrouping", "YqlSubLink", "PgSubLink"})) {
+                return false;
+            }
+            if (node->IsCallable("Member") && node->Child(0) == root->Head().Child(0) &&
+                projectionType->FindItem(node->Tail().Content())) {
+                nodeVisited[node.Get()] = false;
+            }
+            return true;
+        });
+    }
     hashVisited[&root->Head().Head()] = MakeArgumentHash(0, 0);
     RegisterArgumentHashes(root->Tail(), hashVisited);
-    auto scanStatus = ScanExprForMatchedGroup(root->Head().HeadPtr(), root->Tail(), exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql);
+    auto scanStatus = ScanExprForMatchedGroup(root->Head().HeadPtr(), root->Tail(), exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, projectionType);
     if (!scanStatus) {
         return nullptr;
     }
@@ -1491,6 +1529,10 @@ IGraphTransformer::TStatus RebuildLambdaColumns(
     };
 
     auto status = OptimizeExpr(resolvedRoot, newRoot, [&](const TExprNode::TPtr& node, TExprContext&) -> TExprNode::TPtr {
+        if (node->IsCallable("YqlGroupAliasRef")) {
+            return BindYqlGroupAliasRef(*node, argNode, ctx.Expr);
+        }
+
         if (node->IsCallable("YqlAgg") && node->ChildrenSize() > 2U && node->Child(2U)->IsCallable("Void")) {
             return ctx.Expr.ChangeChild(*node, 2U, TExprNode::TPtr(argNode));
         }
@@ -1793,9 +1835,6 @@ bool ValidateInputTypes(TExprNode& node, TExprContext& ctx) {
 bool ValidateByProjection(TExtContext& ctx, const TExprNodePtr lambda, const THashSet<TString>& refs,
     const TExprNodePtr projection, bool caseSensitive) {
     auto projectionItems = projection->Tail().ChildrenSize();
-    auto normalizeName = [caseSensitive](TStringBuf name) {
-        return caseSensitive ? TString(name) : to_lower(TString(name));
-    };
 
     // if column in order is ambigous, throw error
     // column reference is not ambigous when
@@ -1804,7 +1843,7 @@ bool ValidateByProjection(TExtContext& ctx, const TExprNodePtr lambda, const THa
     THashMap<TString, ui32> nameToIndex;
     TVector<TExprNodePtr> columnProjections;
     auto emplace = [&](const TString& name) {
-        if (nameToIndex.emplace(normalizeName(name), nameToIndex.size()).second) {
+        if (nameToIndex.emplace(NormalizeColumnName(name, caseSensitive), nameToIndex.size()).second) {
             columnProjections.emplace_back();
         }
     };
@@ -1831,7 +1870,7 @@ bool ValidateByProjection(TExtContext& ctx, const TExprNodePtr lambda, const THa
         const auto lambdaPtr = projection->Tail().Child(i)->TailPtr();
         auto columnOrder = projection->Tail().Child(i)->HeadPtr();
         if (columnOrder->IsAtom()) {
-            TString name = normalizeName(columnOrder->Content());
+            TString name = NormalizeColumnName(columnOrder->Content(), caseSensitive);
             if (auto it = nameToIndex.FindPtr(name)) {
                 if (!columnProjections[*it]) {
                     columnProjections[*it] = lambdaPtr;
@@ -1846,9 +1885,9 @@ bool ValidateByProjection(TExtContext& ctx, const TExprNodePtr lambda, const THa
             for (auto& e: columnOrder->Children()) {
                 TString name;
                 if (e->IsAtom()) {
-                    name = normalizeName(e->Content());
+                    name = NormalizeColumnName(e->Content(), caseSensitive);
                 } else if (EnsureTuple(*e, ctx.Expr)) {
-                    name = normalizeName(e->HeadPtr()->Content());
+                    name = NormalizeColumnName(e->HeadPtr()->Content(), caseSensitive);
                 } else {
                     return false;
                 }
@@ -1901,18 +1940,18 @@ bool ValidateGroups(
             return false;
         }
 
-        YQL_ENSURE(group->Tail().IsLambda());
+        YQL_ENSURE(group->Child(1)->IsLambda());
         THashSet<TString> refs;
         THashMap<TString, THashSet<TString>> qualifiedRefs;
         if (group->Child(0)->IsCallable("Void")) {
             if (!scanColumnsOnly && projectionOrders && projectionAliases) {
-                auto newLambda = group->TailPtr();
+                auto newLambda = group->ChildPtr(1);
                 const bool caseSensitive = !inputs.empty() && inputs.front().CaseSensitive;
                 if (!ReplaceGroupByProjectionAlias(newLambda, inputs, possibleAliases, *projectionOrders, *projectionAliases, caseSensitive, ctx.Expr)) {
                     return false;
                 }
 
-                if (newLambda != group->TailPtr()) {
+                if (newLambda != group->ChildPtr(1)) {
                     newGroups.push_back(ctx.Expr.ChangeChild(*group, 1, std::move(newLambda)));
                     hasNewGroups = true;
                     continue;
@@ -1920,8 +1959,8 @@ bool ValidateGroups(
             }
 
             // no effective type yet, scan lambda body
-            if (!ScanColumns(group->Tail().TailPtr(), inputs, possibleAliases, /*hasStar=*/nullptr, hasColumnRef,
-                refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing)) {
+            if (!ScanColumns(group->Child(1)->TailPtr(), inputs, possibleAliases, /*hasStar=*/nullptr, hasColumnRef,
+                             refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing)) {
                 return false;
             }
 
@@ -1930,7 +1969,7 @@ bool ValidateGroups(
             }
 
             bool hasNestedAggregations = false;
-            ScanAggregations(group->Tail().TailPtr(), hasNestedAggregations, isUniversal);
+            ScanAggregations(group->Child(1)->TailPtr(), hasNestedAggregations, isUniversal);
             if (isUniversal) {
                 return true;
             }
@@ -1972,7 +2011,7 @@ bool ValidateGroups(
             auto argNode = ctx.Expr.NewArgument(group->Pos(), "row");
             auto arguments = ctx.Expr.NewArguments(group->Pos(), { argNode });
             TExprNode::TPtr newRoot;
-            auto status = RebuildLambdaColumns(group->Tail().TailPtr(), argNode, newRoot, inputs, /*expandedColumns=*/nullptr, ctx, usedInUsing);
+            auto status = RebuildLambdaColumns(group->Child(1)->TailPtr(), argNode, newRoot, inputs, /*expandedColumns=*/nullptr, ctx, usedInUsing);
             if (status == IGraphTransformer::TStatus::Error) {
                 return false;
             }
@@ -1988,12 +2027,12 @@ bool ValidateGroups(
         }
 
         if (groupExprs) {
-            auto ret = ReplaceGroupByExpr(group->TailPtr(), groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql);
+            auto ret = ReplaceGroupByExpr(group->ChildPtr(1), groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql);
             if (!ret) {
                 return false;
             }
 
-            if (ret != group->TailPtr()) {
+            if (ret != group->ChildPtr(1)) {
                 newGroups.push_back(ctx.Expr.ChangeChild(*group, 1, std::move(ret)));
                 hasNewGroups = true;
                 continue;
@@ -2022,7 +2061,8 @@ bool ScanColumnsAndSubLinks(
     TUsingColumns usedInUsing = {})
 {
     if (!ScanColumns(root, inputs, aliases, /*hasStar=*/nullptr, hasColumnRef,
-        refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing)) {
+        refs, &qualifiedRefs, ctx, scanColumnsOnly, /*hasEmitPgStar=*/false, usedInUsing,
+        /*projectionRefsResolved=*/false, /*allowProjection=*/true)) {
         return false;
     }
     return ScanColumnsForSublinks(rebuildSubLinks, rebuildTestExprs, sublinks,
@@ -2045,8 +2085,14 @@ bool ValidateSort(
     const TExprNode::TPtr& projection,
     bool isYql,
     TUsingColumns usedInUsing,
-    bool& isUniversal)
+    bool& isUniversal,
+    bool yqlUsing = false)
 {
+    // Preserve legacy ambiguity for USING keys outside the projection in non-grouped ORDER BY.
+    if (yqlUsing && projection && !groupExprs) {
+        usedInUsing.clear();
+    }
+
     newSorts.clear();
     isUniversal = false;
     for (ui32 index = 0; index < data.ChildrenSize(); ++index) {
@@ -2104,7 +2150,14 @@ bool ValidateSort(
         }
 
         TVector<const TItemExprType*> items;
-        AddColumns(needRebuildSubLinks ? subLinkInputs : inputs, /*hasStar=*/nullptr, refs, &qualifiedRefs, items, ctx.Expr);
+        auto sortColumns = yqlUsing ? usedInUsing : TUsingColumns{};
+        EraseNodesIf(sortColumns, [&](const auto& entry) {
+            return AnyOf(inputs, [&](const auto& input) {
+                return input.Priority == TInput::Projection && input.FindColumn(entry.second.Name);
+            });
+        });
+        AddColumns(needRebuildSubLinks ? subLinkInputs : inputs, /*hasStar=*/nullptr, refs, &qualifiedRefs, items, ctx.Expr,
+            sortColumns);
 
         auto effectiveType = ctx.Expr.MakeType<TStructExprType>(items);
         if (!effectiveType->Validate(oneSort->Pos(), ctx.Expr)) {
@@ -2153,16 +2206,15 @@ bool ValidateSort(
 
         if (groupExprs) {
             YQL_ENSURE(groupSets);
-
-            auto ret = ReplaceGroupByExpr(newLambda, groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql);
-            if (!ret) {
-                return false;
-            }
             const TStructExprType* projectionType = nullptr;
             for (const auto& item : inputs) {
                 if (item.Priority == TInput::Projection) {
                     projectionType = item.Type;
                 }
+            }
+            auto ret = ReplaceGroupByExpr(newLambda, groupExprs->Tail(), groupSets->Tail(), ctx.Expr, isYql, projectionType);
+            if (!ret) {
+                return false;
             }
             if (!ValidateGroupedColumns(*ret, ctx.Expr, projectionType)) {
                 return false;
@@ -2351,9 +2403,9 @@ struct TJoinScope {
 };
 
 const TJoinScope::TColumn* FindJoinOutputColumn(const TJoinScope& scope, TStringBuf name) {
-    const auto lower = to_lower(TString(name));
+    const auto lower = NormalizeColumnName(name, false);
     const auto it = FindIf(scope.Columns, [&](const auto& column) {
-        return to_lower(column.Name) == lower;
+        return NormalizeColumnName(column.Name, false) == lower;
     });
     return it == scope.Columns.end() ? nullptr : &*it;
 }
@@ -2411,17 +2463,72 @@ TUsingColumn ResolveUsingColumn(const TExprNode& reference, const TJoinScope& sc
 }
 
 TUsingColumn MergeUsingColumn(const TExprNode& references, TStringBuf joinType, const TJoinScope& left,
-                             const TJoinScope& right, const TInputs& inputs, TExtContext& ctx) {
+                             const TJoinScope& right, const TInputs& inputs, TExtContext& ctx,
+                             bool coalesceKeys = false) {
     auto leftColumn = ResolveUsingColumn(references.Head(), left, inputs);
     auto rightColumn = ResolveUsingColumn(references.Tail(), right, inputs);
-    leftColumn.InputColumns.insert(rightColumn.InputColumns.begin(), rightColumn.InputColumns.end());
-    if (joinType == "right") {
-        leftColumn.Name = rightColumn.Name;
-        leftColumn.Type = rightColumn.Type;
+    auto column = leftColumn;
+    column.InputColumns.insert(rightColumn.InputColumns.begin(), rightColumn.InputColumns.end());
+    // Native USING lowers its merged key to Coalesce, unlike ANSI join-side selection.
+    if (coalesceKeys) {
+        const auto* leftType = leftColumn.Type;
+        const auto* rightType = rightColumn.Type;
+        if (leftType->GetKind() == ETypeAnnotationKind::Null || rightType->GetKind() == ETypeAnnotationKind::Null) {
+            column.Type = leftType->GetKind() == ETypeAnnotationKind::Null ? rightType : leftType;
+        } else {
+            // Match Coalesce: unwrap the left optional and keep fallback optionality only when needed.
+            const auto* rightItemType = leftType->GetKind() == ETypeAnnotationKind::Optional
+                ? rightType : RemoveOptionalType(rightType);
+            column.Type = CommonType<false>(references.Pos(), RemoveOptionalType(leftType), rightItemType, ctx.Expr, ctx.Types);
+        }
+    } else if (joinType == "right") {
+        column.Name = rightColumn.Name;
+        column.Type = rightColumn.Type;
     } else if (joinType == "full") {
-        leftColumn.Type = CommonType<false>(references.Pos(), leftColumn.Type, rightColumn.Type, ctx.Expr, ctx.Types);
+        column.Type = CommonType<false>(references.Pos(), leftColumn.Type, rightColumn.Type, ctx.Expr, ctx.Types);
     }
-    return leftColumn;
+    return column;
+}
+
+TExprNode::TPtr ReportUsingReferenceError(TStringBuf name, const TVector<ui32>& side, const TInputs& inputs,
+                                          bool isYql, TStringBuf sideName, ui32 matches, TPositionHandle pos, TExtContext& ctx) {
+    TString message;
+    if (isYql && !matches && side.size() == 1) {
+        const auto& input = inputs[side.front()];
+        message = !name.StartsWith("_yql_") && input.Type->FindItemI(name, nullptr)
+                      ? TStringBuilder() << "No such column: " << name
+                      : TStringBuilder() << "Unknown column: " << name << " in correlation name: " << input.Alias;
+    } else {
+        message = !matches ? TStringBuilder() << "Can't find column: " << name
+                           : TStringBuilder() << " common column name \"" << name << "\" appears more than once in " << sideName << " table ";
+    }
+    ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(pos), message));
+    return nullptr;
+}
+
+TExprNode::TPtr ResolveUsingReference(TStringBuf name, const TVector<ui32>& side,
+                                      const THashMap<TString, TString>& previous, const TInputs& inputs, bool isYql,
+                                      TStringBuf sideName, TPositionHandle pos, TExtContext& ctx)
+{
+    const auto key = NormalizeColumnName(name, isYql);
+    if (const auto* merged = previous.FindPtr(key)) {
+        return ctx.Expr.NewList(pos, {ctx.Expr.NewAtom(pos, *merged)});
+    }
+    TExprNode::TPtr reference;
+    ui32 matches = 0;
+    for (ui32 index : side) {
+        if (isYql && name.StartsWith("_yql_")) {
+            break;
+        }
+        const auto& input = inputs[index];
+        bool isVirtual;
+        const auto position = isYql ? FindYqlInputColumn(input, name, &isVirtual) : input.FindColumn(name, &isVirtual);
+        if (position) {
+            reference = ctx.Expr.NewAtom(pos, MakeAliasedColumn(input.Alias, input.Type->GetItems()[*position]->GetCleanName(isVirtual)));
+            ++matches;
+        }
+    }
+    return matches == 1 ? reference : ReportUsingReferenceError(name, side, inputs, isYql, sideName, matches, pos, ctx);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2430,26 +2537,29 @@ ui32 RegisterGroupExpression(
     const TExprNode::TPtr& root,
     const TExprNode::TPtr& args,
     const TExprNode::TPtr& group,
+    const TExprNode* alias,
     THashMap<ui64, TVector<ui32>>& hashes,
     TExprNode::TListType& groupExprsItems,
     TExprContext& ctx)
 {
-    TNodeMap<ui64> visitedHashes;
-    visitedHashes[&args->Head()] = MakeArgumentHash(0, 0);
-    RegisterArgumentHashes(*root, visitedHashes);
-    auto hash = CalculateExprHash(*root, visitedHashes);
-    auto it = hashes.find(hash);
-    if (it != hashes.end()) {
-        for (auto i : it->second) {
+    const auto index = groupExprsItems.size();
+
+    if (!alias) {
+        TNodeMap<ui64> visitedHashes;
+        visitedHashes[&args->Head()] = MakeArgumentHash(0, 0);
+        RegisterArgumentHashes(*root, visitedHashes);
+        const auto hash = CalculateExprHash(*root, visitedHashes);
+        auto& candidates = hashes[hash];
+        for (auto i : candidates) {
             const auto& groupLambda = groupExprsItems[i]->Tail();
             if (ExprNodesEquals(*root, args->Head(), groupLambda.Tail(), groupLambda.Head().Head())) {
                 return i;
             }
         }
+
+        candidates.push_back(index);
     }
 
-    auto index = groupExprsItems.size();
-    hashes[hash].push_back(index);
     // clang-format off
     auto newLambda = ctx.Builder(group->Pos())
         .Lambda()
@@ -2462,28 +2572,88 @@ ui32 RegisterGroupExpression(
     // clang-format on
 
     newLambda->Head().Head().SetArgIndex(0);
-    auto newExpr = ctx.ChangeChild(*group, 1, std::move(newLambda));
-    groupExprsItems.push_back(newExpr);
+    // clang-format off
+    groupExprsItems.push_back(ctx.Builder(group->Pos())
+        .Callable(group->Content())
+            .Add(0, group->HeadPtr())
+            .Add(1, std::move(newLambda))
+            .Do([&](TExprNodeBuilder& key) -> TExprNodeBuilder& {
+                return alias ? key.Atom(2, alias->Pos(), alias->Content()) : key;
+            })
+        .Seal()
+        .Build());
+    // clang-format on
     return index;
 }
 
-bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprNode::TPtr& groupExprs, TExprContext& ctx) {
+bool RegisterGroupingKeys(const TExprNode& data, TVector<TSqlGroupingKeys>& elements, TExprNode::TListType& groupExprsItems,
+                          THashMap<TString, ui32>& aliasIndices, TVector<const TExprNode*>& keyRoots, TExprContext& ctx) {
+    elements.resize(data.ChildrenSize());
+    bool isAnyGroupByAliasPresent = false;
+    for (ui32 i = 0; i < elements.size(); ++i) {
+        const auto& group = *data.Child(i);
+        if (!ReadSqlGroupingKeys(group, elements[i], ctx)) {
+            return false;
+        }
+
+        isAnyGroupByAliasPresent |= HasGroupByAlias(group);
+    }
+
+    THashMap<ui64, TVector<ui32>> hashes;
+    // Structural lookup takes the first equal expression. Register unnamed keys
+    // first, before expanding any sets, so that an input reference keeps its slot.
+    for (ui32 pass = 0; pass < (isAnyGroupByAliasPresent ? 2U : 1U); ++pass) {
+        const bool named = (pass == 1);
+
+        for (ui32 i = 0; i < elements.size(); ++i) {
+            const auto& group = data.ChildPtr(i);
+            const auto& args = group->Child(1)->HeadPtr();
+
+            for (auto& component : elements[i]) {
+                for (auto& key : component) {
+                    const bool hasName = (key.Alias && !key.Alias->Content().empty());
+                    if (hasName != named) {
+                        continue;
+                    }
+
+                    key.Index = RegisterGroupExpression(key.Expression, args, group, named ? key.Alias : nullptr, hashes, groupExprsItems, ctx);
+                    if (isAnyGroupByAliasPresent && key.Index == keyRoots.size()) {
+                        keyRoots.push_back(key.Expression.Get());
+                    }
+
+                    if (named) {
+                        aliasIndices.emplace(key.Alias->Content(), key.Index);
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprNode::TPtr& groupExprs,
+                       THashMap<TString, ui32>& aliasIndices, TVector<const TExprNode*>& keyRoots, TExprContext& ctx) {
     TExprNode::TListType groupSetsItems;
     TExprNode::TListType groupExprsItems;
-    THashMap<ui64, TVector<ui32>> hashes;
-    for (const auto& child : data.Children()) {
-        const auto& lambda = child->Tail();
+    TVector<TSqlGroupingKeys> elements;
+    if (!RegisterGroupingKeys(data, elements, groupExprsItems, aliasIndices, keyRoots, ctx)) {
+        return false;
+    }
+
+    for (ui32 groupIndex = 0; groupIndex < elements.size(); ++groupIndex) {
+        const auto& lambda = *data.Child(groupIndex)->Child(1);
+        const auto& components = elements[groupIndex];
         TExprNode::TPtr sets;
         if (lambda.Tail().IsCallable({"PgGroupingSet", "YqlGroupingSet"})) {
             const auto& gs = lambda.Tail();
             auto kind = gs.Head().Content();
             if (kind == "cube" || kind == "rollup") {
                 TVector<TExprNode::TListType> indices;
-                for (const auto& expr : gs.Tail().Children()) {
+                for (const auto& component : components) {
                     TExprNode::TListType group;
-                    for (const auto& key : expr->IsList() ? expr->ChildrenList() : TExprNode::TListType{expr}) {
-                        auto index = RegisterGroupExpression(key, lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
-                        group.push_back(ctx.NewAtom(key->Pos(), ToString(index)));
+                    for (const auto& key : component) {
+                        group.push_back(ctx.NewAtom(key.Expression->Pos(), ToString(key.Index)));
                     }
                     indices.push_back(std::move(group));
                 }
@@ -2518,19 +2688,13 @@ bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprN
                 sets = ctx.NewList(data.Pos(), std::move(setsItems));
             } else {
                 YQL_ENSURE(kind == "sets" || kind == "sets_with_keys");
-                if (kind == "sets_with_keys") {
-                    // Declared keys may be absent from every set (Hive-compatible GROUPING SETS).
-                    for (const auto& expr : gs.Child(1)->Children()) {
-                        RegisterGroupExpression(expr, lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
-                    }
-                }
                 TExprNode::TListType setsItems;
-                for (ui32 setIndex = kind == "sets_with_keys" ? 2 : 1; setIndex < gs.ChildrenSize(); ++setIndex) {
-                    const auto& g = gs.Child(setIndex);
+                // Declared keys may be absent from every set (Hive-compatible GROUPING SETS).
+                for (ui32 setIndex = kind == "sets_with_keys" ? 1 : 0; setIndex < components.size(); ++setIndex) {
+                    const auto& g = components[setIndex];
                     TExprNode::TListType oneSetItems;
-                    for (const auto& expr : g->Children()) {
-                        auto index = RegisterGroupExpression(expr, lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
-                        oneSetItems.push_back(ctx.NewAtom(expr->Pos(), ToString(index)));
+                    for (const auto& key : g) {
+                        oneSetItems.push_back(ctx.NewAtom(key.Expression->Pos(), ToString(key.Index)));
                     }
 
                     setsItems.push_back(ctx.NewList(data.Pos(), std::move(oneSetItems)));
@@ -2539,7 +2703,7 @@ bool BuildGroupingSets(const TExprNode& data, TExprNode::TPtr& groupSets, TExprN
                 sets = ctx.NewList(data.Pos(), std::move(setsItems));
             }
         } else {
-            auto index = RegisterGroupExpression(lambda.TailPtr(), lambda.HeadPtr(), child, hashes, groupExprsItems, ctx);
+            auto index = components.front().front().Index;
             // clang-format off
             sets = ctx.Builder(data.Pos())
                 .List()
@@ -2705,6 +2869,16 @@ bool EnsureSqlSelectWarnings(TExprNode& option, TExprContext& ctx) {
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TStringBuf ResolveUnqualifiedColumnSource(const TExprNode& reference, const TInputs& inputs) {
+    const auto match = ResolveSqlColumnRef(reference, inputs, {}, /*scanColumnsOnly=*/false);
+    return match.Status == ESqlColumnRefStatus::Found ? TStringBuf(match.Input->Alias) : TStringBuf{};
+}
+
+bool MatchesCurrentInputColumn(const TExprNode& reference, const TInputs& inputs) {
+    const auto match = ResolveSqlColumnRef(reference, inputs, {}, /*scanColumnsOnly=*/true);
+    return match.Status == ESqlColumnRefStatus::Found && match.Input->Priority == TInput::Current;
+}
 
 bool ScanSqlLambdaColumns(
     const TExprNode::TPtr& lambda, TInputs& inputs, const THashSet<TString>& aliases,
@@ -3341,8 +3515,14 @@ IGraphTransformer::TStatus SqlReplaceUnknownWrapper(const TExprNode::TPtr& input
 
 IGraphTransformer::TStatus SqlWhereWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
     Y_UNUSED(output);
-    if (!EnsureArgsCount(*input, 2, ctx.Expr)) {
+    const bool hasAliases = (input->IsCallable("YqlGroup") && (input->ChildrenSize() == 3));
+    if (!hasAliases && !EnsureArgsCount(*input, 2, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (hasAliases && input->Tail().GetTypeAnn() && input->Tail().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Tail().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     bool hasType = false;
@@ -3368,6 +3548,13 @@ IGraphTransformer::TStatus SqlWhereWrapper(const TExprNode::TPtr& input, TExprNo
     if (isUniversal) {
         input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
         return IGraphTransformer::TStatus::Ok;
+    }
+
+    if (hasAliases) {
+        TSqlGroupingKeys keys;
+        if (!ReadSqlGroupingKeys(*input, keys, ctx.Expr)) {
+            return IGraphTransformer::TStatus::Error;
+        }
     }
 
     if (!hasType) {
@@ -3488,16 +3675,23 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         return IGraphTransformer::TStatus::Error;
     }
 
+    THashSet<TStringBuf> groupAliases;
+
     if (isYql) {
         if (auto status = PromoteYqlAggOptions(input, output, ctx);
             status != IGraphTransformer::TStatus::Ok) {
             return status;
+        }
+
+        if (const auto status = CollectYqlGroupAliases(input, groupAliases, ctx.Expr)) {
+            return *status;
         }
     }
 
     bool scanColumnsOnly = true;
     const bool allowDuplicateColumns = isYql && HasSetting(options, "allow_duplicate_columns");
     const bool ansiJoins = isYql && HasSetting(options, "ansi_joins");
+    const bool explicitYqlUsing = isYql && !ansiJoins;
     const bool caseSensitive = isYql && !HasSetting(options, "case_insensitive_columns");
     const auto havingProjectionAliases = isYql ? GetSetting(options, "having_projection_aliases") : nullptr;
     const auto groupByProjectionAliases = isYql ? GetSetting(options, "group_by_projection_aliases") : nullptr;
@@ -3530,6 +3724,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         TExprNode::TPtr groupSets;
         TExprNode::TPtr result;
         bool isUsing = false;
+        bool hasYqlUsing = false;
         TUsingColumns repeatedColumnsInUsing;
         THashMap<TString, const TTypeAnnotationNode*> usingColumnsAnnotation;
         // pass 0 - from/values
@@ -3541,6 +3736,20 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         // pass 6 - distinct_all, distinct_on
         // pass 7 - sort
         for (ui32 pass = 0; pass < 8; ++pass) {
+            if (pass == 1 && !groupAliases.empty()) {
+                if (HasSetting(options, "group_by_expr_before_where")) {
+                    if (auto where = GetSetting(options, "where"); where && where->ChildrenSize() == 2 &&
+                        !ValidateWhereGroupAliases(where->TailPtr(), groupAliases, inputs, possibleAliases, ctx.Expr)) {
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
+                const TStringBuf sourceAlias = inputs.size() == 1 ? TStringBuf(inputs.front().Alias) : TStringBuf{};
+                if (auto resolved = ResolveYqlGroupAliases(options, groupAliases, sourceAlias, possibleAliases, ctx.Expr)) {
+                    output = ctx.Expr.ChangeChild(*input, 0, std::move(resolved));
+                    return IGraphTransformer::TStatus::Repeat;
+                }
+            }
+
             if (pass > 1 && !inputs.empty() && !hasJoinOps) {
                 ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()), "Missing join_ops"));
                 return IGraphTransformer::TStatus::Error;
@@ -3669,7 +3878,9 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     }
 
                     result = option;
-                    if (pass == 2 && GetSetting(options, "projection_order")) {
+                    // Grouped projections must expand again after JOIN binding, even with cached projection order.
+                    const bool canReuseProjectionOrder = scanColumnsOnly || groupAliases.empty();
+                    if (pass == 2 && GetSetting(options, "projection_order") && canReuseProjectionOrder) {
                         continue;
                     }
 
@@ -3691,8 +3902,10 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         }
                     }
 
-                    if (isYql && pass == 5 && !scanColumnsOnly) {
-                        auto settings = RewriteYqlProjection(options, data, joinInputs, repeatedColumnsInUsing, ctx.Expr);
+                    const bool groupedProjection = pass == 2 && !canReuseProjectionOrder;
+                    if (groupedProjection || (isYql && pass == 5 && !scanColumnsOnly)) {
+                        auto settings = RewriteYqlProjection(options, data, groupedProjection ? inputs : joinInputs,
+                            repeatedColumnsInUsing, ctx.Expr, groupedProjection ? &GetSetting(options, "group_by")->Tail() : nullptr);
                         if (!settings.Defined()) {
                             return IGraphTransformer::TStatus::Error;
                         }
@@ -3985,7 +4198,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                         outputItems[outputItemIndex[rightName]] = itemRef;
                                     } else {
                                         if (isUsing) {
-                                            auto lcase = to_lower(TString(itemRef->GetName()));
+                                            auto lcase = NormalizeColumnName(itemRef->GetName(), false);
                                             if (auto it = repeatedColumnsInUsing.find(lcase); it != repeatedColumnsInUsing.end()) {
                                                 usingColumnsAnnotation[lcase] = itemRef->GetItemType();
                                                 outputItems.emplace_back(itemRef);
@@ -4374,7 +4587,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     }
                 }
                 else if (optionName == "where" || optionName == "having") {
-                    if (optionName == "where" && pass != 3) {
+                    if (optionName == "where" && pass != (HasSetting(options, "group_by_expr_before_where") ? 4U : 3U)) {
                         continue;
                     }
 
@@ -4416,16 +4629,18 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         THashMap<TString, THashSet<TString>> qualifiedRefs;
                         bool needRebuildSubLinks;
                         bool needRebuildTestExprs;
+
                         if (!ScanColumnsAndSubLinks(newLambda->TailPtr(),
                             joinInputs, joinInputs, possibleAliases, sublinks,
                             hasColumnRef, refs, qualifiedRefs, needRebuildSubLinks, needRebuildTestExprs,
-                            ctx, scanColumnsOnly, ansiJoins ? repeatedColumnsInUsing : TUsingColumns{})) {
+                            ctx, scanColumnsOnly, ansiJoins || hasYqlUsing ? repeatedColumnsInUsing : TUsingColumns{})) {
                             return IGraphTransformer::TStatus::Error;
                         }
 
                         if (!scanColumnsOnly) {
                             TVector<const TItemExprType*> items;
-                            AddColumns(joinInputs, /*hasStar=*/nullptr, refs, &qualifiedRefs, items, ctx.Expr, ansiJoins ? repeatedColumnsInUsing : TUsingColumns{});
+                            AddColumns(joinInputs, /*hasStar=*/nullptr, refs, &qualifiedRefs, items, ctx.Expr,
+                                ansiJoins || hasYqlUsing ? repeatedColumnsInUsing : TUsingColumns{});
                             auto effectiveType = ctx.Expr.MakeType<TStructExprType>(items);
                             if (!effectiveType->Validate(data.Pos(), ctx.Expr)) {
                                 return IGraphTransformer::TStatus::Error;
@@ -4650,7 +4865,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                 bool leftSideIsOptional = (joinType == "right" || joinType == "full");
                                 bool rightSideIsOptional = (joinType == "left" || joinType == "full");
                                 if (leftSideIsOptional) {
-                                    if (ansiJoins) {
+                                    if (ansiJoins || hasYqlUsing) {
                                         MakeJoinSideOptional(leftScope, joinInputs, ctx.Expr);
                                     } else {
                                         for (ui32 index = 0; index + 1 < inputIndex; ++index) {
@@ -4660,7 +4875,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                 }
 
                                 if (rightSideIsOptional) {
-                                    if (ansiJoins) {
+                                    if (ansiJoins || hasYqlUsing) {
                                         MakeJoinSideOptional(rightScope, joinInputs, ctx.Expr);
                                     } else {
                                         MakeOptionalColumns(joinInputs.back().Type, ctx.Expr);
@@ -4671,10 +4886,18 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                         return IGraphTransformer::TStatus::Error;
                                     }
                                     isUsing = true;
+                                    hasYqlUsing = explicitYqlUsing;
                                     auto columnNames = child->Child(2);
+                                    if (AnyOf(columnNames->Children(), [](const auto& name) { return name->IsCallable("EvaluateAtom"); })) {
+                                        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+                                        return IGraphTransformer::TStatus::Ok;
+                                    }
+                                    if (!EnsureTupleOfAtoms(*columnNames, ctx.Expr)) {
+                                        return IGraphTransformer::TStatus::Error;
+                                    }
                                     needRewriteUsing = needRewriteUsing || child->ChildrenSize() == 3;
                                     for (ui32 columnIndex = 0; columnIndex < columnNames->ChildrenSize(); ++columnIndex) {
-                                        auto lcase = to_lower(TString(columnNames->Child(columnIndex)->Content()));
+                                        auto lcase = NormalizeColumnName(columnNames->Child(columnIndex)->Content(), explicitYqlUsing);
                                         if (usedInUsingBefore.contains(lcase)) {
                                             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), TStringBuilder() << "Duplicated column in USING clause: " << columnNames->Child(columnIndex)->Content()));
                                             return IGraphTransformer::TStatus::Error;
@@ -4707,13 +4930,18 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                             }
                                         }
                                         TUsingColumn column{.Name=TString(columnNames->Child(columnIndex)->Content())};
-                                        if (ansiJoins && child->ChildrenSize() > 3) {
-                                            column = MergeUsingColumn(*child->Child(3)->Child(columnIndex), joinType, leftScope, rightScope, joinInputs, ctx);
+                                        if ((ansiJoins || explicitYqlUsing) && child->ChildrenSize() > 3) {
+                                            column = MergeUsingColumn(*child->Child(3)->Child(columnIndex), joinType, leftScope, rightScope, joinInputs, ctx,
+                                                explicitYqlUsing);
                                             if (!column.Type) {
                                                 return IGraphTransformer::TStatus::Error;
                                             }
                                         }
-                                        column.PhysicalName = ansiJoins
+                                        if (explicitYqlUsing) {
+                                            // Keep the USING spelling even when lookup resolves a differently cased input.
+                                            column.Name = columnNames->Child(columnIndex)->Content();
+                                        }
+                                        column.PhysicalName = isYql
                                             ? child->ChildrenSize() > 4
                                                 ? TString(child->Child(4)->Child(columnIndex)->Content())
                                                 : TString(TStringBuilder() << "_yql_using_" << joinGroupNo << "_" << i << "_" << columnIndex)
@@ -4801,13 +5029,13 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                             if (ansiJoins) {
                                 THashSet<TString> mergedNames;
                                 for (const auto& column : mergedColumns) {
-                                    mergedNames.insert(to_lower(column.Name));
+                                    mergedNames.insert(NormalizeColumnName(column.Name, false));
                                 }
                                 for (const auto* columns : {&leftScope.Columns, &rightScope.Columns}) {
                                     const auto& consumedInputs = columns == &leftScope.Columns ? consumedLeftInputs : consumedRightInputs;
                                     const auto& consumedUsing = columns == &leftScope.Columns ? consumedLeftUsing : consumedRightUsing;
                                     for (const auto& column : *columns) {
-                                        const auto key = to_lower(column.Name);
+                                        const auto key = NormalizeColumnName(column.Name, false);
                                         if (mergedNames.contains(key) &&
                                             (column.InputColumn.empty()
                                                 ? consumedUsing.contains(column.UsingKey)
@@ -4995,80 +5223,48 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                 } else if (needRewriteUsing) {
                                     auto join = data.Child(joinGroupNo)->ChildPtr(i);
                                     auto inp = join->Child(2);
-                                    TExprNode::TListType nodes(inp->ChildrenSize());
+                                    TExprNode::TListType nodes;
                                     TExprNode::TListType usingColumnNames;
                                     TExprNode::TListType usingPhysicalNames;
+                                    THashSet<TStringBuf> uniqueYqlKeys;
                                     for (ui32 colIdx = 0; colIdx < inp->ChildrenSize(); ++colIdx) {
                                         auto name = inp->Child(colIdx)->Content();
+                                        if (explicitYqlUsing && !uniqueYqlKeys.insert(name).second) {
+                                            continue;
+                                        }
                                         TExprNode::TListType lrNames(2);
-                                        auto lcase = to_lower(TString(name));
+                                        auto lcase = NormalizeColumnName(name, explicitYqlUsing);
 
                                         if (ansiJoins) {
                                             lrNames = join->ChildrenSize() > 3
                                                 ? join->Child(3)->Child(colIdx)->ChildrenList()
                                                 : ansiUsingReferences.at(join.Get())[colIdx]->ChildrenList();
-                                        } else if (leftSideUsing.contains(lcase)) {
-                                            lrNames[0] = ctx.Expr.NewList(inp->Pos(), {ctx.Expr.NewAtom(inp->Pos(), leftSideUsing[lcase])});
                                         } else {
-                                            int matchCount = 0;
-                                            for (const auto& j: leftSide) {
-                                                bool isVirtual;
-                                                auto pos = groupInputs[j].FindColumn(name, &isVirtual);
-                                                if (!pos) {
-                                                    continue;
-                                                }
-                                                lrNames[0] = ctx.Expr.NewAtom(inp->Pos(), MakeAliasedColumn(groupInputs[j].Alias, groupInputs[j].Type->GetItems()[*pos]->GetCleanName(isVirtual)));
-                                                ++matchCount;
+                                            lrNames[0] = ResolveUsingReference(name, leftSide, leftSideUsing, groupInputs, explicitYqlUsing, "left", child->Pos(), ctx);
+                                            if (lrNames[0]) {
+                                                lrNames[1] = ResolveUsingReference(name, rightSide, rightSideUsing, groupInputs, explicitYqlUsing, "right", child->Pos(), ctx);
                                             }
-                                            if (!matchCount) {
-                                                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), TStringBuilder() << "Can't find column: " << name));
-                                                return IGraphTransformer::TStatus::Error;
-                                            }
-                                            if (matchCount > 1) {
-                                                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), TStringBuilder() << " common column name \"" << name << "\" appears more than once in left table "));
+                                            if (!lrNames[0] || !lrNames[1]) {
                                                 return IGraphTransformer::TStatus::Error;
                                             }
                                         }
 
-                                        if (!ansiJoins && rightSideUsing.contains(lcase)) {
-                                            lrNames[1] = ctx.Expr.NewList(inp->Pos(), {ctx.Expr.NewAtom(inp->Pos(), rightSideUsing[lcase])});
-                                        } else if (!ansiJoins) {
-                                            int matchCount = 0;
-                                            for (const auto& j: rightSide) {
-                                                bool isVirtual;
-                                                auto pos = groupInputs[j].FindColumn(name, &isVirtual);
-                                                if (!pos) {
-                                                    continue;
-                                                }
-                                                lrNames[1] = ctx.Expr.NewAtom(inp->Pos(), MakeAliasedColumn(groupInputs[j].Alias, groupInputs[j].Type->GetItems()[*pos]->GetCleanName(isVirtual)));
-                                                ++matchCount;
-                                            }
-                                            if (!matchCount) {
-                                                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), TStringBuilder() << "Can't find column: " << name));
-                                                return IGraphTransformer::TStatus::Error;
-                                            }
-                                            if (matchCount > 1) {
-                                                ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), TStringBuilder() << " common column name \"" << name << "\" appears more than once in right table "));
-                                                return IGraphTransformer::TStatus::Error;
-                                            }
-                                        }
-
-                                        const TString physicalName = ansiJoins
+                                        const TString physicalName = isYql
                                             ? TString(TStringBuilder() << "_yql_using_" << joinGroupNo << "_" << i << "_" << colIdx)
                                             : TString(name);
                                         usingNames.back()[lcase] = physicalName;
                                         usingColumnNames.push_back(inp->ChildPtr(colIdx));
-                                        if (ansiJoins) {
+                                        if (isYql) {
                                             usingPhysicalNames.push_back(ctx.Expr.NewAtom(inp->Pos(), physicalName));
                                         }
-                                        nodes[colIdx] = ctx.Expr.NewList(inp->Pos(), std::move(lrNames));
+                                        nodes.push_back(ctx.Expr.NewList(inp->Pos(), std::move(lrNames)));
                                     }
-                                    TExprNode::TListType newJoin(ansiJoins ? 5 : 4);
+                                    TExprNode::TListType newJoin(isYql ? 5 : 4);
                                     newJoin[0] = join->Child(0);
                                     newJoin[1] = join->Child(1);
                                     newJoin[2] = ctx.Expr.NewList(inp->Pos(), std::move(usingColumnNames));
                                     newJoin[3] = ctx.Expr.NewList(inp->Pos(), std::move(nodes));
-                                    if (ansiJoins) {
+                                    if (isYql) {
                                         newJoin[4] = ctx.Expr.NewList(inp->Pos(), std::move(usingPhysicalNames));
                                     }
                                     newGroupItems.push_back(ctx.Expr.NewList(data.Pos(), std::move(newJoin)));
@@ -5169,13 +5365,19 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                     if (!scanColumnsOnly) {
                         TExprNode::TPtr groupSets;
                         TExprNode::TPtr groupExprs;
-                        if (!BuildGroupingSets(data, groupSets, groupExprs, ctx.Expr)) {
+                        THashMap<TString, ui32> aliasIndices;
+                        TVector<const TExprNode*> keyRoots;
+                        if (!BuildGroupingSets(data, groupSets, groupExprs, aliasIndices, keyRoots, ctx.Expr)) {
                             return IGraphTransformer::TStatus::Error;
                         }
 
                         auto newSettings = RemoveSetting(options, "group_by", ctx.Expr);
                         newSettings = AddSetting(*newSettings, {}, "group_sets", groupSets, ctx.Expr);
                         newSettings = AddSetting(*newSettings, {}, "group_exprs", groupExprs, ctx.Expr);
+                        if (!AnnotateYqlGroupAliasRefs(newSettings, *groupSets, aliasIndices, keyRoots, ctx.Expr)) {
+                            return IGraphTransformer::TStatus::Error;
+                        }
+
                         output = ctx.Expr.ChangeChild(*input, 0, std::move(newSettings));
                         return IGraphTransformer::TStatus::Repeat;
                     }
@@ -5203,7 +5405,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                             return IGraphTransformer::TStatus::Error;
                         }
 
-                        if (child->Tail().Tail().IsCallable(sqlGroupingSet)) {
+                        if (child->Child(1)->Tail().IsCallable(sqlGroupingSet)) {
                             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), "Grouping sets aren't expanded"));
                             return IGraphTransformer::TStatus::Error;
                         }
@@ -5327,7 +5529,8 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                             /*projection=*/nullptr,
                             isYql,
                             repeatedColumnsInUsing,
-                            isUniversal))
+                            isUniversal,
+                            hasYqlUsing))
                         {
                             return IGraphTransformer::TStatus::Error;
                         }
@@ -5469,7 +5672,8 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         GetSetting(options, "result"),
                         isYql,
                         repeatedColumnsInUsing,
-                        isUniversal))
+                        isUniversal,
+                        hasYqlUsing))
                     {
                         return IGraphTransformer::TStatus::Error;
                     }
@@ -5601,7 +5805,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         return IGraphTransformer::TStatus::Error;
                     }
                 }
-                else if (isYql && optionName == "group_by_compact") {
+                else if (isYql && (optionName == "group_by_compact" || optionName == "group_by_expr_before_where")) {
                     if (!EnsureTupleSize(*option, 1, ctx.Expr)) {
                         return IGraphTransformer::TStatus::Error;
                     }
@@ -5893,6 +6097,19 @@ IGraphTransformer::TStatus SqlSelectWrapper(const TExprNode::TPtr& input, TExprN
                 if (!EnsureTupleSize(*option, 1, ctx.Expr)) {
                     return IGraphTransformer::TStatus::Error;
                 }
+            } else if (isYql && optionName == "union_by_name") {
+                if (!EnsureTupleSize(*option, 2, ctx.Expr) || !EnsureTuple(option->Tail(), ctx.Expr)) {
+                    return IGraphTransformer::TStatus::Error;
+                }
+                for (const auto& flag : option->Tail().Children()) {
+                    if (!EnsureTupleSize(*flag, 1, ctx.Expr) || !EnsureAtom(flag->Head(), ctx.Expr)) {
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                    if (flag->Head().Content() != "allow_missing_columns") {
+                        ctx.Expr.AddError(TIssue(flag->Pos(ctx.Expr), "Unexpected UNION BY NAME option"));
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
             } else if (optionName == "set_ops") {
                 if (!EnsureTupleSize(*option, 2, ctx.Expr)) {
                     return IGraphTransformer::TStatus::Error;
@@ -6043,6 +6260,14 @@ IGraphTransformer::TStatus SqlSelectWrapper(const TExprNode::TPtr& input, TExprN
         return IGraphTransformer::TStatus::Error;
     }
 
+    const bool unionByName = isYql && HasSetting(options, "union_by_name");
+    if (unionByName && AnyOf(setOps->Children(), [](const auto& op) {
+            return op->Content() != "push" && op->Content() != "union_all" && op->Content() != "union";
+        })) {
+        ctx.Expr.AddError(TIssue(input->Pos(ctx.Expr), "UNION BY NAME only supports union operations"));
+        return IGraphTransformer::TStatus::Error;
+    }
+
     const bool hasRecursive = AnyOf(setItems->Children(), [](const auto& n) {
         return n->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit;
     });
@@ -6190,7 +6415,9 @@ IGraphTransformer::TStatus SqlSelectWrapper(const TExprNode::TPtr& input, TExprN
     IGraphTransformer::TStatus status = IGraphTransformer::TStatus::Error;
     bool areColumnsOrdered = true;
     bool isUniversal = false;
-    if (isYql && !ctx.Types.PositionalUnionAll && (1 != setItems->ChildrenSize())) {
+    if (unionByName) {
+        status = InferYqlUnionByNameType(options, setItems->ChildrenList(), resultColumnOrder, resultStructType, ctx, isUniversal);
+    } else if (isYql && !ctx.Types.PositionalUnionAll && (1 != setItems->ChildrenSize())) {
         status = InferYqlInferUnionType(
             input->Pos(), setItems->ChildrenList(),
             resultColumnOrder, resultStructType,

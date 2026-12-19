@@ -8,6 +8,8 @@ import re
 DELIM = '================================'
 CONTRIB_JAVA_PREFIX = 'contrib/java/'
 NULLAWAY_CONTRIB_DIR = 'contrib/java/com/uber/nullaway/nullaway'
+ERROR_PRONE_CONTRIB_DIR = 'contrib/java/com/google/errorprone/error_prone_core'
+ERROR_PRONE_VERSION_PATTERN = re.compile(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?')
 
 
 def split_args(s):  # TODO quotes, escapes
@@ -363,12 +365,69 @@ def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: str):
         ymake.report_configure_error(msg)
 
 
+def _check_java_tool_version_args(macro, args, pattern, version_format):
+    if len(args) > 1:
+        ymake.report_configure_error(f'{macro}([Version]) accepts at most one version')
+        return False
+    if args and not re.fullmatch(pattern, args[0]):
+        ymake.report_configure_error(f'{macro}: expected a version in {version_format} format, got {args[0]!r}')
+        return False
+    return True
+
+
+def _check_java_tool_imported(unit, macro, contrib_dir, version):
+    if os.path.isdir(unit.resolve(os.path.join('$S', contrib_dir, version))):
+        return True
+    ymake.report_configure_error(f'{macro}: {version} is not in Arcadia, import it into {contrib_dir} first')
+    return False
+
+
+@ymake.macro
+def _CONFIGURE_ERROR_PRONE_VERSION(unit: ymake.Unit, *args: str):
+    if not _check_java_tool_version_args('USE_ERROR_PRONE', args, ERROR_PRONE_VERSION_PATTERN, 'major.minor[.patch]'):
+        return
+    if not args:
+        return
+
+    _check_java_tool_imported(unit, 'USE_ERROR_PRONE', ERROR_PRONE_CONTRIB_DIR, args[0])
+
+
+@ymake.macro
+def _CONFIGURE_ERROR_PRONE(unit: ymake.Unit, *args: str):
+    if not unit.enabled('ERROR_PRONE_VALUE'):
+        return
+
+    version = unit.get_subst('ERROR_PRONE_VERSION') or ''
+    if not ERROR_PRONE_VERSION_PATTERN.fullmatch(version):
+        return
+    major, minor, *_ = map(int, version.split('.'))
+
+    unit.set(['_USE_ERROR_PRONE_SEM', 'use_errorprone ' + version])
+    # Gradle can use a different JDK and resolves one Error Prone version for all source sets.
+    error_prone_needs_type_annotations = (major, minor) >= (2, 46)
+    if error_prone_needs_type_annotations:
+        unit.set(['_ERROR_PRONE_TYPE_ANNOTATIONS_SEM', 'errorprone_requires_type_annotations'])
+    if 'EXPORT_ONLY' in args:
+        return
+
+    flags = []
+    if (major, minor) >= (2, 36):
+        flags.append(unit.get('ERROR_PRONE_SHOULD_STOP_OPTS'))
+    jdk = unit.get('JDK_REAL_VERSION')
+    if not unit.get('USE_SYSTEM_JDK') and jdk and (major, minor) >= (2, 43) and int(jdk) < 21:
+        ymake.report_configure_error(f'USE_ERROR_PRONE: {version} requires JDK 21 or newer, got {jdk}')
+        return
+
+    nullaway_needs_type_annotations = unit.enabled('USE_NULLAWAY_VALUE') and jdk in ('11', '17', '21')
+    if (jdk == '21' and error_prone_needs_type_annotations) or nullaway_needs_type_annotations:
+        # javac 22+ already keeps type annotations on symbols (JDK-8225377).
+        flags.append('-XDaddTypeAnnotationsToSymbol=true')
+    unit.set(['_ERROR_PRONE_JAVAC_FLAGS', ' '.join(flags)])
+
+
 @ymake.macro
 def _CHECK_NULLAWAY_VERSION_ARGS(unit: ymake.Unit, *args: str):
-    if len(args) > 1:
-        ymake.report_configure_error('USE_NULLAWAY([Version]) accepts at most one version')
-    elif args and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args[0]):
-        ymake.report_configure_error(f'USE_NULLAWAY: expected a version in major.minor.patch format, got {args[0]!r}')
+    _check_java_tool_version_args('USE_NULLAWAY', args, r'[0-9]+\.[0-9]+\.[0-9]+', 'major.minor.patch')
 
 
 @ymake.macro
@@ -380,13 +439,6 @@ def _CHECK_NULLAWAY(unit: ymake.Unit, *args: str):
         ymake.report_configure_error('USE_NULLAWAY() requires USE_ERROR_PRONE()')
         return
 
-    if unit.enabled('USE_SYSTEM_ERROR_PRONE'):
-        ymake.report_configure_error(
-            'USE_NULLAWAY: NullAway is not available with USE_SYSTEM_ERROR_PRONE, '
-            'its version is paired with the Error Prone version from java.conf'
-        )
-        return
-
     version = unit.get_subst('NULLAWAY_REAL_VERSION')
     if not version:
         ymake.report_configure_error(
@@ -396,10 +448,7 @@ def _CHECK_NULLAWAY(unit: ymake.Unit, *args: str):
         )
         return
 
-    if not os.path.isdir(unit.resolve(os.path.join('$S', NULLAWAY_CONTRIB_DIR, version))):
-        ymake.report_configure_error(
-            'USE_NULLAWAY: {} is not in Arcadia, import it into {} first'.format(version, NULLAWAY_CONTRIB_DIR)
-        )
+    if not _check_java_tool_imported(unit, 'USE_NULLAWAY', NULLAWAY_CONTRIB_DIR, version):
         return
 
     nullaway_version = tuple(map(int, version.split('.')))
@@ -413,8 +462,12 @@ def _CHECK_NULLAWAY(unit: ymake.Unit, *args: str):
     elif nullaway_version >= (0, 10, 15):
         minimum_error_prone = (2, 10, 0)
 
-    error_prone_version = unit.get('ERROR_PRONE_VERSION')
+    error_prone_version = unit.get_subst('ERROR_PRONE_VERSION')
+    if error_prone_version and not ERROR_PRONE_VERSION_PATTERN.fullmatch(error_prone_version):
+        return  # _CONFIGURE_ERROR_PRONE_VERSION reports malformed versions.
     error_prone = tuple(map(int, error_prone_version.split('.'))) if error_prone_version else ()
+    if len(error_prone) == 2:
+        error_prone += (0,)
     if error_prone and minimum_error_prone and error_prone < minimum_error_prone:
         ymake.report_configure_error(
             'USE_NULLAWAY: {} requires Error Prone {} or newer, got {} for JDK {}'.format(
@@ -427,11 +480,6 @@ def _CHECK_NULLAWAY(unit: ymake.Unit, *args: str):
     if jdk_version:
         if nullaway_version >= (0, 13, 0) and int(jdk_version) < 17:
             ymake.report_configure_error(f'USE_NULLAWAY: {version} requires JDK 17 or newer, got {jdk_version}')
-            return
-        if error_prone >= (2, 43, 0) and int(jdk_version) < 21:
-            ymake.report_configure_error(
-                f'USE_NULLAWAY: Error Prone {error_prone_version} requires JDK 21 or newer, got {jdk_version}'
-            )
             return
 
     severity = 'ERROR'  # The module's flags come after the default NullAway severity.

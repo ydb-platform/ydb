@@ -930,7 +930,7 @@ void FormatQuery(TStringBuilderBase* builder, const TQuery& query, const TFormat
         },
         [&] (const NAst::TExpressionList& expression) {
             builder->AppendChar('(');
-            FormatExpression(builder, expression, /*depth*/ 0, options);
+            FormatExpressions(builder, expression, /*depth*/ 0, options);
             builder->AppendChar(')');
         },
         [&] (const TUnionAllClause& unionAll) {

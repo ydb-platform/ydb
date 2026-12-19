@@ -1,0 +1,5 @@
+SELECT
+    Unpickle(String, operand) AS result
+FROM
+    Input
+;

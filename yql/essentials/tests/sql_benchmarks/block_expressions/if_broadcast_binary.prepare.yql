@@ -1,0 +1,5 @@
+SELECT
+    CAST(index AS String) || EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u)))) AS item
+FROM
+    Input
+;

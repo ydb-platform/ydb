@@ -154,6 +154,28 @@ WITH (
 END DO
 ```
 
+```yql
+CREATE STREAMING QUERY my_streaming_query AS
+DO BEGIN
+
+PRAGMA pq.Consumer = "my_consumer";
+
+UPSERT INTO output_table
+SELECT
+    Id,
+    Name
+FROM
+    input_topic -- или внешний топик ext_source.input_topic
+WITH (
+    FORMAT = json_each_row,  -- Формат входных данных
+    SCHEMA = (               -- Схема входных данных
+        Id Uint64 NOT NULL,
+        Name Utf8 NOT NULL
+    )
+);
+
+END DO
+```
 
 ### Running in a Resource Pool {#example-resource-pool}
 

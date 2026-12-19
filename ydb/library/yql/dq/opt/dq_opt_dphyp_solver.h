@@ -300,6 +300,12 @@ private:
     auto maybeBytesHint = this->BytesHintsTable_.contains(joined) ? this->BytesHintsTable_[joined] : nullptr;
     auto maybeJoinAlgoHint = this->JoinAlgoHintsTable_.contains(joined) ? this->JoinAlgoHintsTable_[joined] : nullptr;
 
+    if (!maybeJoinAlgoHint && !this->Pctx_.IsJoinOrderApplicable(
+            leftNodes, rightNodes, csgCmpEdge->LeftJoinKeys, csgCmpEdge->RightJoinKeys, csgCmpEdge->JoinKind))
+    {
+        return;
+    }
+
     auto bestJoin = PickBestJoin(
         leftNodes,
         rightNodes,
@@ -1067,6 +1073,11 @@ template<typename TNodeSet> void TDPHypSolverShuffleElimination<TNodeSet>::EmitC
 
     for (const auto& leftNode: *leftNodes) {
         for (const auto& rightNode: *rightNodes) {
+            if (!maybeJoinAlgoHint && !this->Pctx_.IsJoinOrderApplicable(
+                    leftNode, rightNode, csgCmpEdge->LeftJoinKeys, csgCmpEdge->RightJoinKeys, csgCmpEdge->JoinKind))
+            {
+                continue;
+            }
             if (csgCmpEdge->JoinKind == EJoinKind::Cross) {
                 for (auto&& tree: PickCrossJoinTrees(leftNode, rightNode, *csgCmpEdge, maybeCardHint, maybeBytesHint)) {
                     AddNodeToDpTableEntries(std::move(tree), this->DpTable_[joined]);

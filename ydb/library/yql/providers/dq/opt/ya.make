@@ -17,9 +17,14 @@ PEERDIR(
 )
 
 SRCS(
+    cbo_provider_context.cpp
     dqs_opt.cpp
     logical_optimize.cpp
     physical_optimize.cpp
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

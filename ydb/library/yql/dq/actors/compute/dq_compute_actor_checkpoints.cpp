@@ -808,7 +808,7 @@ void TDqComputeActorCheckpoints::OnSinkStateCommitted(ui64 outputIndex, const ND
     if (!PendingCommitCheckpoint || checkpoint.GetGeneration() < PendingCommitCheckpoint.Checkpoint->GetGeneration()) {
         // Stale sink commit from previous coordinator
         Y_ABORT_UNLESS(checkpoint.GetGeneration() < CheckpointCoordinator->Generation);
-        auto addLogParams = YDB_LOG_CREATE({"pendingCommitCheckpoint", static_cast<bool>(PendingCommitCheckpoint)});
+        auto addLogParams = YDB_LOG_CREATE_MESSAGE({"pendingCommitCheckpoint", static_cast<bool>(PendingCommitCheckpoint)});
         if (PendingCommitCheckpoint) {
             YDB_LOG_UPDATE(addLogParams, {"pendingCommitCheckpointGeneration", PendingCommitCheckpoint.Checkpoint->GetGeneration()});
         }

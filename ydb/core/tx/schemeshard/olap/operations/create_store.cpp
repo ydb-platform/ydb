@@ -20,7 +20,7 @@ namespace {
 
 void ApplySharding(TTxId txId, TPathId pathId, TOlapStoreInfo::TPtr storeInfo,
                    const TChannelsBindings& channelsBindings,
-                   TTxState& txState, TSchemeShard* ss)
+                   TTxState& txState, TSchemeShard* ss, TSideEffects& onComplete)
 {
     ui32 numShards = storeInfo->GetColumnShards().size();
     txState.Shards.reserve(numShards);
@@ -37,7 +37,7 @@ void ApplySharding(TTxId txId, TPathId pathId, TOlapStoreInfo::TPtr storeInfo,
         shardsIndexes.push_back(idx);
     }
     storeInfo->ApplySharding(shardsIndexes);
-    ss->SetPartitioning(pathId, storeInfo);
+    ss->SetPartitioning(pathId, storeInfo, onComplete);
 }
 
 class TConfigureParts: public TSubOperationState {
@@ -435,7 +435,7 @@ public:
         TPathId pathId = dstPath.Base()->PathId;
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxCreateOlapStore, pathId);
 
-        ApplySharding(OperationId.GetTxId(), pathId, storeInfo, channelsBindings, txState, context.SS);
+        ApplySharding(OperationId.GetTxId(), pathId, storeInfo, channelsBindings, txState, context.SS, context.OnComplete);
 
         // Undo-safety contract: the first direct DB write follows — from here
         // on this Propose is undo-unsafe. Single-part suboperation only

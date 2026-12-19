@@ -8914,7 +8914,7 @@ bool TSchemeShard::FillUniformPartitioning(TVector<TString>& rangeEnds, ui32 key
     return true;
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>& partitioning) {
+void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>& partitioning, TSideEffects& onComplete) {
     TVector<std::pair<ui64, ui64>> shardIndices;
     shardIndices.reserve(partitioning.size());
     for (auto& shardIdx : partitioning) {
@@ -8924,18 +8924,18 @@ void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>&
     auto path = TPath::Init(pathId, this);
     auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    onComplete.Send(SysPartitionStatsCollector, ev.Release());
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo) {
-    SetPartitioning(pathId, storeInfo->GetColumnShards());
+void TSchemeShard::SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo, TSideEffects& onComplete) {
+    SetPartitioning(pathId, storeInfo->GetColumnShards(), onComplete);
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, TColumnTableInfo::TPtr tableInfo) {
-    SetPartitioning(pathId, tableInfo->BuildOwnedColumnShardsVerified());
+void TSchemeShard::SetPartitioning(TPathId pathId, TColumnTableInfo::TPtr tableInfo, TSideEffects& onComplete) {
+    SetPartitioning(pathId, tableInfo->BuildOwnedColumnShardsVerified(), onComplete);
 }
 
-void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning) {
+void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, TVector<TTableShardInfo>&& newPartitioning, TSideEffects& onComplete) {
     TVector<std::pair<ui64, ui64>> shardIndices;
     shardIndices.reserve(newPartitioning.size());
     for (auto& info : newPartitioning) {
@@ -8947,7 +8947,7 @@ void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, T
     auto path = TPath::Init(pathId, this);
     auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    onComplete.Send(SysPartitionStatsCollector, ev.Release());
 
     tableInfo->SetPartitioning(std::move(newPartitioning));
 

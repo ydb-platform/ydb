@@ -784,7 +784,7 @@ public:
                 *tableInfo->StandaloneSharding->AddColumnShards() = idx.SerializeToProto();
             }
 
-            context.SS->SetPartitioning(pathId, tableInfo);
+            context.SS->SetPartitioning(pathId, tableInfo, context.OnComplete);
 
             NIceDb::TNiceDb db(context.GetDB());
             for (auto shard : txState.Shards) {

@@ -1,5 +1,6 @@
 #include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
@@ -1316,6 +1317,81 @@ void ResumePendingBackupsAfterRestart(bool isFs, ERecoveryBackupMode mode) {
     test.Forget(exportId);
 }
 
+class TPartitionStatsCheckpoint {
+    TExportEnv& Test;
+    const TActorId Collector;
+    const TActorId Sender;
+    const TPathId Domain;
+    TBlockEvents<NSysView::TEvSysView::TEvSendPartitionStats> StatsUpdates;
+    TBlockEvents<NSysView::TEvSysView::TEvSetPartitioning> PartitioningUpdates;
+    NKikimrSysView::TEvGetPartitionStatsResult Before;
+
+public:
+    TPartitionStatsCheckpoint(TExportEnv& test, NSchemeShard::TSchemeShard* ss)
+        : Test(test)
+        , Collector(ss->SysPartitionStatsCollector)
+        , Sender(test.Runtime.AllocateEdgeActor())
+        , Domain(ss->GetDomainKey(ss->MakeLocalId(DescribePath(test.Runtime, "/MyRoot/Table").GetPathId())))
+        , StatsUpdates(test.Runtime, [this](const auto& ev) { return ev->Sender != Sender; })
+        , PartitioningUpdates(test.Runtime)
+    {
+        const auto pathId = ss->MakeLocalId(DescribePath(test.Runtime, "/MyRoot/Table").GetPathId());
+        const auto shard = FindIf(ss->ShardInfos, [&](const auto& item) { return item.second.PathId == pathId; });
+        UNIT_ASSERT(shard != ss->ShardInfos.end());
+        auto stats = MakeHolder<NSysView::TEvSysView::TEvSendPartitionStats>(Domain, pathId,
+            std::make_pair(ui64(shard->first.GetOwnerId()), ui64(shard->first.GetLocalId())));
+        stats->Stats.SetTabletId(ui64(shard->second.TabletID));
+        stats->Stats.SetRowCount(42);
+        Test.Runtime.Send(new IEventHandle(Collector, Sender, stats.Release()));
+        Before = Read();
+        UNIT_ASSERT(Before.StatsSize() > 0);
+        bool found = false;
+        for (const auto& partition : Before.GetStats()) {
+            for (const auto& stats : partition.GetStats()) {
+                found |= stats.GetRowCount() == 42;
+            }
+        }
+        UNIT_ASSERT(found);
+    }
+
+    NKikimrSysView::TEvGetPartitionStatsResult Read() {
+        auto request = MakeHolder<NSysView::TEvSysView::TEvGetPartitionStats>();
+        request->Record.SetDomainKeyOwnerId(Domain.OwnerId);
+        request->Record.SetDomainKeyPathId(Domain.LocalPathId);
+        Test.Runtime.Send(new IEventHandle(Collector, Sender, request.Release()), 0, true);
+        auto response = Test.Runtime.GrabEdgeEvent<NSysView::TEvSysView::TEvGetPartitionStatsResult>(Sender);
+        UNIT_ASSERT(response->Get()->Record.GetLastBatch());
+        UNIT_ASSERT(!response->Get()->Record.GetOverloaded());
+        return response->Get()->Record;
+    }
+
+    void CheckUnchanged() {
+        // Deliver even partitioning events that were queued before the proposal was rejected.
+        PartitioningUpdates.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(Read().ShortDebugString(), Before.ShortDebugString());
+    }
+
+    void CheckCommittedCopy(const TString& path, TPathId pathId, size_t partitionCount) {
+        PartitioningUpdates.Stop().Unblock();
+        auto after = Read();
+        UNIT_ASSERT(partitionCount > 0);
+        UNIT_ASSERT_VALUES_EQUAL(after.StatsSize(), Before.StatsSize() + partitionCount);
+        size_t copyPartitions = 0;
+        for (size_t i = 0; i < after.StatsSize();) {
+            const auto& partition = after.GetStats(i);
+            if (partition.GetKey().GetOwnerId() == pathId.OwnerId && partition.GetKey().GetPathId() == pathId.LocalPathId) {
+                UNIT_ASSERT_VALUES_EQUAL(partition.GetPath(), path);
+                UNIT_ASSERT_VALUES_EQUAL(partition.GetKey().GetPartIdx(), copyPartitions++);
+                after.MutableStats()->DeleteSubrange(i, 1);
+            } else {
+                ++i;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(copyPartitions, partitionCount);
+        UNIT_ASSERT_VALUES_EQUAL(after.ShortDebugString(), Before.ShortDebugString());
+    }
+};
+
 enum class ESchemeShardVersionSwitch {
     None,
     Upgrade,
@@ -1431,6 +1507,67 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
     }
 
+    Y_UNIT_TEST_QUAD(RejectedCopyPreservesPartitionStats, ColumnTable, RedoLimit) {
+        NSchemeShard::TSchemeShard* schemeShard = nullptr;
+        TExportEnv test(true, [&](const TActorId& tablet, TTabletStorageInfo* info) {
+            schemeShard = static_cast<NSchemeShard::TSchemeShard*>(CreateFlatTxSchemeShard(tablet, info));
+            return schemeShard;
+        });
+        test.CreateTable(ColumnTable ? ETableKind::Column : ETableKind::Row);
+        TPartitionStatsCheckpoint checkpoint(test, schemeShard);
+        const auto txId = ++test.TxId;
+        auto request = ConsistentCopyTablesRequest(txId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/Copy"
+                IsBackup: true
+                CaptureTableSchemeSnapshot: true
+                OmitIndexes: true
+            }
+        )");
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
+        if (RedoLimit) {
+            // Make the copy proposal exceed the effective redo budget.
+            maxCommitRedoMB.Reset(1, 1, 4096);
+        } else {
+            request = CombineSchemeTransactions({request, CreateTableRequest(txId, "/MyRoot", R"(Name: "Invalid")")});
+        }
+        AsyncSend(test.Runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResults(test.Runtime, txId, {{NKikimrScheme::StatusSchemeError}});
+        maxCommitRedoMB = initialMaxCommitRedoMB;
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Copy"), {NLs::PathNotExist});
+        checkpoint.CheckUnchanged();
+    }
+
+    Y_UNIT_TEST_TWIN(CommittedCopyPublishesPartitionStats, ColumnTable) {
+        NSchemeShard::TSchemeShard* schemeShard = nullptr;
+        TExportEnv test(true, [&](const TActorId& tablet, TTabletStorageInfo* info) {
+            schemeShard = static_cast<NSchemeShard::TSchemeShard*>(CreateFlatTxSchemeShard(tablet, info));
+            return schemeShard;
+        });
+        test.CreateTable(ColumnTable ? ETableKind::Column : ETableKind::Row);
+        TPartitionStatsCheckpoint checkpoint(test, schemeShard);
+        TestConsistentCopyTables(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/Copy"
+                IsBackup: true
+                CaptureTableSchemeSnapshot: true
+                OmitIndexes: true
+            }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
+        const auto copyId = schemeShard->MakeLocalId(DescribePath(test.Runtime, "/MyRoot/Copy").GetPathId());
+        const auto partitionCount = ColumnTable
+            ? schemeShard->ColumnTables.GetVerified(copyId)->BuildOwnedColumnShardsVerified().size()
+            : schemeShard->Tables.at(copyId)->GetPartitions().size();
+        checkpoint.CheckCommittedCopy("/MyRoot/Copy", copyId, partitionCount);
+    }
+
     Y_UNIT_TEST_QUAD(ExportFitsCompactSnapshotRedoBudget, IsFs, SplitIndexes) {
         TExportEnv test(IsFs);
         const auto feature = SplitIndexes ? EWideTableFeature::SplitIndexes : EWideTableFeature::Sequence;
@@ -1467,6 +1604,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
 
         const auto sequenceCount = schemeShard->TabletCounters->Simple()[NSchemeShard::COUNTER_SEQUENCE_COUNT].Get();
         UNIT_ASSERT_VALUES_EQUAL(sequenceCount, 2);
+        TPartitionStatsCheckpoint checkpoint(test, schemeShard);
 
         TDelayedCopy copy(test);
         const ui64 exportId = test.Export("", {"Other"});
@@ -1487,6 +1625,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT(!test.HasFile("data_00.csv"));
 
         maxCommitRedoMB = initialMaxCommitRedoMB;
+        checkpoint.CheckUnchanged();
         test.Forget(exportId);
         UNIT_ASSERT_VALUES_EQUAL(schemeShard->TabletCounters->Simple()[NSchemeShard::COUNTER_SEQUENCE_COUNT].Get(), sequenceCount);
     }

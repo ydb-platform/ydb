@@ -581,7 +581,7 @@ public:
                 context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
             }
 
-            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
+            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr(), context.OnComplete);
         }
         context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "copy table info");
 

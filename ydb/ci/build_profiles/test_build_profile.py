@@ -135,6 +135,10 @@ class BuildProfilesTest(unittest.TestCase):
             ['--build', 'release', '--sanitize=address', '-DHARDENING=no'],
         )
 
+    def test_pr_check_legacy_preset(self):
+        # PR-check uses this preset for runner selection and required commit statuses.
+        self.assertEqual(build_profiles.get_profile('ci-tests')['legacy_build_preset'], 'relwithdebinfo')
+
     def test_workflow_profiles_resolve_through_cli(self):
         names = (
             'release',

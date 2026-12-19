@@ -22,7 +22,13 @@ class BuildProfile(TypedDict):
 _PROFILES: dict[str, BuildProfile] = {
     'release': {
         "legacy_build_preset": 'release',
-        "args": ('--build=release',),
+        "args": (
+            '--build=release',
+            '--thinlto',
+            '-DDEBUGINFO_LINES_ONLY=yes',
+            '-DHARDENING=yes',
+            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling',
+        ),
     },
     'ci-tests': {
         "legacy_build_preset": 'relwithdebinfo',
@@ -121,17 +127,6 @@ def resolve_build(
     }
 
 
-def profile_for_preset(preset: str) -> str:
-    return {
-        "relwithdebinfo": "ci-tests",
-        "release-asan": "ci-tests-asan",
-        "release-tsan": "ci-tests-tsan",
-        "release-msan": "ci-tests-msan",
-        "debug": "dev-cache-warm-debug",
-        "profile": "ci-coverage",
-    }.get(preset, preset)
-
-
 def portable_reproduction_args(args: Sequence[str], profile_args: Sequence[str] = ()) -> str:
     # Reports are public: never copy arbitrary test environments or credentials.
     # Preserve only compiler options understood by the shared profiles.
@@ -175,7 +170,7 @@ def portable_reproduction_args(args: Sequence[str], profile_args: Sequence[str] 
 def reproduction_args(name: str) -> str:
     # A missing/invalid profile must not hide the test results themselves.
     try:
-        return resolve_build(profile_for_preset(name), source_path=PROFILE_PATH)["reproduction_args"]
+        return resolve_build(name, source_path=PROFILE_PATH)["reproduction_args"]
     except (OSError, ValueError, TypeError, KeyError, SyntaxError) as error:
         logging.warning("Cannot generate a reproduction command for profile %r: %s", name, error)
         return ""

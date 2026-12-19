@@ -107,6 +107,50 @@ Y_UNIT_TEST_SUITE(KqpOlapCompact) {
         UNIT_ASSERT_VALUES_EQUAL(CountPortionsWithColumn(testHelper, "Extra"), 0);
         testHelper.ReadData("SELECT COUNT(*) FROM `/Root/ColumnTable` WHERE Extra IS NULL", "[[1000u]]");
     }
+
+    Y_UNIT_TEST(CascadeSchemaActualizationTaskSplit) {
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        csController->SetOverrideTasksActualizationLag(TDuration::Zero());
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.FeatureFlags.SetEnableForcedColumnCompactions(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetTieringsMemoryLimit(1);
+        TTestHelper testHelper(settings);
+
+        TVector<TTestHelper::TColumnSchema> schema = {
+            TTestHelper::TColumnSchema().SetName("Key").SetType(NScheme::NTypeIds::Uint64).SetNullable(false),
+            TTestHelper::TColumnSchema().SetName("Value").SetType(NScheme::NTypeIds::Utf8),
+        };
+        TTestHelper::TColumnTable table;
+        table.SetName("/Root/ColumnTable").SetPrimaryKey({ "Key" }).SetSchema(schema);
+        testHelper.CreateTable(table);
+        testHelper.ExecuteQuery(R"(
+            ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (
+                ACTION=UPSERT_OPTIONS,
+                `COMPACTION_PLANNER.CLASS_NAME`=`tiling++`,
+                `COMPACTION_PLANNER.FEATURES`=`{"accumulator_portion_size_limit": 1, "last_level_compaction_portions": 2, "aging_enabled": false}`
+            );
+        )");
+
+        for (ui64 key = 0; key < 2; ++key) {
+            TTestHelper::TUpdatesBuilder updates(table.GetArrowSchema(schema));
+            updates.AddRow().Add(key).Add("value");
+            testHelper.BulkUpsert(table, updates);
+        }
+        const auto versionsBefore = GetPortionSchemaVersions(testHelper);
+        UNIT_ASSERT_VALUES_EQUAL(versionsBefore.size(), 2);
+        const ui64 oldVersion = *std::max_element(versionsBefore.begin(), versionsBefore.end());
+
+        testHelper.ExecuteQuery("ALTER TABLE `/Root/ColumnTable` ADD COLUMN Extra Uint64;");
+        Compact(testHelper, /*cascade=*/true);
+        const auto versionsAfter = GetPortionSchemaVersions(testHelper);
+        UNIT_ASSERT_VALUES_EQUAL(versionsAfter.size(), 2);
+        for (const ui64 version : versionsAfter) {
+            UNIT_ASSERT_GT(version, oldVersion);
+        }
+        testHelper.ReadData("SELECT COUNT(*) FROM `/Root/ColumnTable` WHERE Extra IS NULL", "[[2u]]");
+    }
 }
 
 }   // namespace NKikimr::NKqp

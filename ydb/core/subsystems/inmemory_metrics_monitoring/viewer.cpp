@@ -382,7 +382,17 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  $('settings-reset').addEventListener('click',()=>{const id=settingsTarget();if(id===null){chartSettings={...defaultChartSettings,legend:true};querySettings.clear();lineSettings.clear();}else querySettings.delete(id);draw();});
  $('toggle-legend').addEventListener('click',()=>{const show=$('legend-panel').hidden;chartSettings.legend=show;for(const settings of querySettings.values())delete settings.legend;draw();});
  $('line-target').addEventListener('change',loadLineSettings);
- for(const name of ['line-display','line-fill','line-format','line-color','line-width'])$(name).addEventListener('input',()=>{if(!$('line-width').checkValidity())return;const key=$('line-target').value;if(!key)return;lineSettings.set(key,{type:$('line-display').value,format:$('line-format').value||undefined,fill:$('line-fill').value===''?undefined:$('line-fill').value==='true',color:$('line-color').value,width:Number($('line-width').value)});draw();});
+ const lineOverrides={
+  'line-display':value=>({type:value}),
+  'line-fill':value=>({fill:value===''?undefined:value==='true'}),
+  'line-format':value=>({format:value||undefined}),
+  'line-color':value=>({color:value}),
+  'line-width':value=>({width:value===''?undefined:Number(value)}),
+ };
+ for(const [name,read] of Object.entries(lineOverrides))$(name).addEventListener('input',()=>{
+  const key=$('line-target').value,input=$(name);if(!key||!input.checkValidity())return;
+  lineSettings.set(key,{...lineSettings.get(key),...read(input.value)});draw();
+ });
  $('line-reset').addEventListener('click',()=>{lineSettings.delete($('line-target').value);draw();});
  $('root').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.defaultPrevented){e.preventDefault();applyQueries();}});
  $('apply').addEventListener('click',applyQueries);$('add-query').addEventListener('click',()=>{addEditor({metric:editors.at(-1).card.querySelector('[data-control=field]').value,filters:[]});});

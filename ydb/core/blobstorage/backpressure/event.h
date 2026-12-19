@@ -57,19 +57,25 @@ class TEventHolder {
     ui32 ByteSize;
     TActorId Sender;
     ui64 Cookie;
-    ui32 InterconnectChannel;
+    ui32 Flags;
     mutable NLWTrace::TOrbit Orbit;
     TIntrusivePtr<TEventSerializedData> Buffer;
     TBSProxyContextPtr BSProxyCtx;
     std::unique_ptr<IEventBase> LocalEvent;
     std::optional<TMessageRelevance> Tracker;
 
+    static inline ui32 MakeFlags(ui32 channel, ui32 flags) {
+        ui32 newFlags = IEventHandle::FlagTrackDelivery;
+        newFlags |= flags & IEventHandle::FlagDisablePayloadChecksums;
+        return IEventHandle::MakeFlags(channel, newFlags);
+    }
+
 public:
     TEventHolder()
         : Type(0)
         , ByteSize(0)
         , Cookie(0)
-        , InterconnectChannel(0)
+        , Flags(0)
     {}
 
     template<typename TPtr>
@@ -79,7 +85,7 @@ public:
         : Type(ev->GetTypeRewrite())
         , Sender(ev->Sender)
         , Cookie(ev->Cookie)
-        , InterconnectChannel(interconnectChannel)
+        , Flags(MakeFlags(interconnectChannel, ev->Flags))
         , Orbit(MoveOrbit(ev))
         , BSProxyCtx(bspctx)
         , Tracker(std::move(ev->Get()->MessageRelevanceTracker))

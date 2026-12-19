@@ -51,8 +51,6 @@ void TEventHolder::SendToVDisk(const TActorContext& ctx, const TActorId& remoteV
         LWTRACK(DSQueueVPutIsSent, Orbit, inSenderQueue.SecondsFloat() * 1e3);
     };
 
-    const ui32 flags = IEventHandle::MakeFlags(InterconnectChannel, IEventHandle::FlagTrackDelivery);
-
     if (LocalEvent) {
         auto callback = [&](auto *ev) -> std::unique_ptr<IEventBase> {
             using T = std::remove_pointer_t<decltype(ev)>;
@@ -64,7 +62,7 @@ void TEventHolder::SendToVDisk(const TActorContext& ctx, const TActorId& remoteV
             }
             return clone;
         };
-        ctx.Send(remoteVDisk, Apply(callback).release(), flags, queueCookie, std::move(traceId));
+        ctx.Send(remoteVDisk, Apply(callback).release(), Flags, queueCookie, std::move(traceId));
     } else {
         // FIXME: ensure that MsgQoS has the same field identifier in all structures
         NKikimrBlobStorage::TEvVPut record;
@@ -76,7 +74,7 @@ void TEventHolder::SendToVDisk(const TActorContext& ctx, const TActorId& remoteV
         Y_ABORT_UNLESS(status);
 
         // send it to disk
-        ctx.Send(new IEventHandle(Type, flags, remoteVDisk, ctx.SelfID,
+        ctx.Send(new IEventHandle(Type, Flags, remoteVDisk, ctx.SelfID,
             MakeIntrusive<TEventSerializedData>(*Buffer, std::move(buf)), queueCookie, nullptr, std::move(traceId)));
     }
 }

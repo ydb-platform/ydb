@@ -816,8 +816,33 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
             }
         }
     }
+    // A target made before the catalog replicates its object without a row: a deferred adoption is not unjoined.
+    THashSet<ui64> linked;
+    for (const auto& [_, object] : state.Objects) {
+        linked.insert(object.TargetId);
+    }
+    THashMap<TString, const TReplication::ITarget*> legacyBySrcPath;
+    for (const auto* target : replication.GetTargets()) {
+        if (EqualToOneOf(target->GetKind(), TReplication::ETargetKind::Table, TReplication::ETargetKind::Topic)
+            && !linked.contains(target->GetId()))
+        {
+            legacyBySrcPath.emplace(CanonizePath(target->GetSrcPath()), target);
+        }
+    }
     TMap<ui64, TSchemaObject> kept;
     for (auto& [id, object] : state.Objects) {
+        const auto* legacy = object.TargetId ? nullptr : legacyBySrcPath.Value(object.SrcPath, nullptr);
+        if (legacy && legacy->GetKind() == object.Kind && CanonizePath(legacy->GetDstPath()) == CanonizePath(object.DstPath)) {
+            if (!unsyncedTables.contains(legacy->GetId())) {
+                EraseSchemaObject(db, rid, id);
+                continue;
+            }
+            object.State = ESchemaObjectState::Active;
+            object.Issue = TString(notScanned);
+            PersistSchemaObject(db, rid, object);
+            kept.emplace(id, std::move(object));
+            continue;
+        }
         const bool unsynced = unsyncedTables.contains(object.TargetId);
         // A table that lacks indexes on the replica is listed with them, unlinked from its target.
         if (object.State == ESchemaObjectState::Active && (unsynced || !object.TargetId || !object.NotReplicatedIndexes.empty())) {
@@ -851,7 +876,10 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         }
     }
     for (const auto& entry : state.NotReplicatedObjects) {
-        if (!entry.Topic || !keptPaths.insert(entry.SrcPath).second) {
+        const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
+        if (!entry.Topic || (legacy && legacy->GetKind() == TReplication::ETargetKind::Topic)
+            || !keptPaths.insert(entry.SrcPath).second)
+        {
             continue;
         }
         TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .State = ESchemaObjectState::Blocked,

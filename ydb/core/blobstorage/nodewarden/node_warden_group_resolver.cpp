@@ -206,17 +206,16 @@ namespace NKikimr::NStorage {
             }
             nodeInfo.StartedGroupIds.clear();
 
-            // fill in new started groups vector and create appropriate map
-            const auto& startedGroupIds = record.GetStartedGroupIds();
-            nodeInfo.StartedGroupIds.insert(nodeInfo.StartedGroupIds.end(), startedGroupIds.begin(), startedGroupIds.end());
+            // Keep the vector and the index in sync, even when a reply repeats an id.
             bool trustworthy = false;
-            for (ui32 groupId : nodeInfo.StartedGroupIds) {
-                const bool inserted = Ctx.StartedGroupIdToNodes.emplace(groupId, nodeId).second;
-                Y_ABORT_UNLESS(inserted);
+            for (ui32 groupId : record.GetStartedGroupIds()) {
+                if (Ctx.StartedGroupIdToNodes.emplace(groupId, nodeId).second) {
+                    nodeInfo.StartedGroupIds.push_back(groupId);
+                }
                 trustworthy |= groupId == GroupId; // the group we are looking for
             }
 
-            if (trustworthy && record.HasGroup()) { // remember group info
+            if (trustworthy && record.HasGroup() && record.GetGroup().GetGroupID() == GroupId) {
                 GroupInfoReceived.emplace(nodeId, record.GetGroup());
             }
 

@@ -47,6 +47,7 @@ namespace NKikimr::NBlobDepot {
 
             void Complete(const TActorContext&) override {
                 Self->RecommissionSealed = true;
+                Self->JsonHandler.Invalidate();
                 Self->ReplyToRecommissionChecks();
             }
         };

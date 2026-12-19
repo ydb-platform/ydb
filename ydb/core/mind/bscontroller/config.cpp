@@ -2055,6 +2055,25 @@ namespace NKikimr::NBsController {
                     vgi->SetErrorReason(*group.ErrorReason);
                 }
                 vgi->SetDecommitStatus(group.DecommitStatus);
+                using D = NKikimrBlobStorage::TGroupDecommitStatus;
+                if (group.DecommitStatus == D::DONE && !group.NeedAlter.GetOrElse(false)) {
+                    vgi->SetRecommissionPhase("decommitted");
+                } else if (group.BlobDepotConfig && (group.DecommitStatus == D::DONE ||
+                        group.DecommitStatus == D::RECOMMISSIONING ||
+                        group.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING)) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    if (config.ParseFromString(*group.BlobDepotConfig) && config.GetRecommissionGeneration()) {
+                        if (group.IsPhysicalGroup()) {
+                            vgi->SetRecommissionPhase("retiring");
+                        } else if (config.GetCancelRecommission()) {
+                            vgi->SetRecommissionPhase("cancelling");
+                        } else if (config.GetPrepareRecommission()) {
+                            vgi->SetRecommissionPhase("preparing");
+                        } else {
+                            vgi->SetRecommissionPhase(group.IsRecommissionTargetReady() ? "copying" : "waiting for slots");
+                        }
+                    }
+                }
             }
         }
 

@@ -620,6 +620,19 @@ namespace NKikimr::NBlobDepot {
         bool RecommissionLeasesExpired = false;
         void OnRecommissionLeasesExpired();
         void OnRecommissionCopyComplete();
+        TString GetRecommissionPhase() const {
+            if (Config.GetPrepareRecommission()) {
+                return "preparing";
+            } else if (RecommissionSealed) {
+                return "sealed";
+            } else if (RecommissionClosing) {
+                return "draining";
+            }
+            return RecommissionPhase.empty() ? "loading" : RecommissionPhase;
+        }
+        size_t GetRecommissionChanges() const {
+            return RecommissionDirtyBlobs.size() + RecommissionDirtyBlocks.size() + RecommissionDirtyBarriers.size();
+        }
 
         void StartGroupAssimilator();
         void OnUpdateDecommitState();

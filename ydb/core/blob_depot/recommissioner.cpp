@@ -440,6 +440,7 @@ namespace NKikimr::NBlobDepot {
                 Schedule(Retry.Next(), new TEvents::TEvWakeup);
             }
             Self->RecommissionBytesInFlight = 0;
+            Self->JsonHandler.Invalidate();
             CopiedBytes = NumBlocks = NumBarriers = 0;
         }
     };

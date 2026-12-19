@@ -11,6 +11,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
         blob_depot_move_data.cpp
         blob_depot_test_functions.cpp
         blob_depot_event_managers.cpp
+        recommission_routing.cpp
     )
 
     PEERDIR(

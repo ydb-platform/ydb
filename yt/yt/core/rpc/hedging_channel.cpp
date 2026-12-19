@@ -89,9 +89,20 @@ public:
         if (HedgingOptions_.HedgingDelay == TDuration::Zero()) {
             OnDeadlineReached(false);
         } else {
-            DeadlineCookie_ = TDelayedExecutor::Submit(
+            if (auto guard = Guard(SpinLock_); !ResponseHandler_) {
+                return;
+            }
+
+            auto cookie = TDelayedExecutor::Submit(
                 BIND(&THedgingSession::OnDeadlineReached, MakeWeak(this)),
                 HedgingOptions_.HedgingDelay);
+
+            if (auto guard = Guard(SpinLock_); ResponseHandler_) {
+                DeadlineCookie_ = std::move(cookie);
+                return;
+            }
+
+            TDelayedExecutor::Cancel(cookie);
         }
     }
 

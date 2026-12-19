@@ -27,6 +27,7 @@ using TEvDescribeTableRequest = TGrpcRequestOperationCall<Ydb::Table::DescribeTa
 class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest> {
     using TBase = TRpcSchemeRequestActor<TDescribeTableRPC, TEvDescribeTableRequest>;
 
+    TString LogicalPath;
     const TString TablePath;
     TString OverrideName;
     NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr PendingDescribeResult;
@@ -51,7 +52,7 @@ class TDescribeTableRPC : public TRpcSchemeRequestActor<TDescribeTableRPC, TEvDe
 public:
     TDescribeTableRPC(IRequestOpCtx* msg)
         : TBase(msg)
-        , TablePath(Request_->NormalizePath(GetProtoRequest()->path()))
+        , TablePath(Request_->NormalizePath(GetProtoRequest()->path(), {}, &LogicalPath))
     {}
 
     void Bootstrap(const TActorContext &ctx) {
@@ -147,7 +148,7 @@ private:
                     selfEntry->set_name(OverrideName);
                 }
                 if (TablePath != GetProtoRequest()->path()) {
-                    const auto parts = NKikimr::SplitPath(TString{GetProtoRequest()->path()});
+                    const auto parts = NKikimr::SplitPath(LogicalPath);
                     selfEntry->set_name(parts.empty() ? TString("/") : parts.back());
                 }
 
@@ -184,10 +185,10 @@ private:
                     return Reply(Ydb::StatusIds::UNSUPPORTED, ctx);
                 }
                 // Neither the dump schema nor replication's public schema can represent expressions.
-                if (requestType == "dump" || requestType == "replication") {
+                const bool replication = requestType == "replication";
+                if (requestType == "dump" || replication) {
                     for (const auto& column : tableDescription.GetColumns()) {
                         if (column.HasDefaultFromExpression()) {
-                            const bool replication = requestType == "replication";
                             Request_->RaiseIssue(NYql::TIssue(TStringBuilder()
                                 << "Cannot " << (replication ? "replicate" : "dump") << " table " << TablePath.Quote()
                                 << ": " << (replication ? "replicating" : "exporting") << " tables with "
@@ -232,7 +233,9 @@ private:
                 }
 
                 try {
-                    FillIndexDescription(describeTableResult, tableDescription);
+                    const bool physicalBloomOnly = (requestType == "dump" || replication)
+                        && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+                    FillIndexDescription(describeTableResult, tableDescription, physicalBloomOnly);
                 } catch (const std::exception& ex) {
                     return ReplyOnException(ex, "Unable to fill index description");
                 }

@@ -1712,6 +1712,12 @@ namespace NKikimr {
                 ForwardToOrdinaryProxy(*ev, *ev->Get());
                 return;
             }
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet>) {
+                if (ev->Get()->ReplicationTarget && !ev->Get()->ForceGroupGeneration) {
+                    ReplyWithError(*ev, "replication part request requires a physical group generation");
+                    return;
+                }
+            }
             MarkReceived(*ev->Get());
             if (routingBudget == TDuration::Zero()) {
                 ReplyWithError(*ev, "bridge request timed out", /*routingTimeout=*/ true);

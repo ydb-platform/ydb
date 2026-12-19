@@ -131,7 +131,7 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
+    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
     // std::nullopt means there was no explicit decision.
     // Empty vector means shuffle is eliminated.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
@@ -627,6 +627,7 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns;           // physical key columns pinned by the points
         TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        TMaybe<double> Selectivity;         // Share of the table's rows under the prefix, when the read is chosen by cost
         std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
         TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
 
@@ -1145,6 +1146,9 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 
@@ -1332,6 +1336,8 @@ private:
 enum class ELookupStrategy : ui32 {
     LookupRows,
     LookupJoinRows,
+    // Bind the list of distinct keys from an earlier transaction before looking up rows.
+    LookupRowsWithMaterializedKeys,
 };
 
 class TOpTableLookup: public IUnaryOperator {
@@ -1345,6 +1351,7 @@ public:
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
         TMaybe<size_t> ExpectedMaxPoints;
+        TMaybe<double> Selectivity; // Share of the table's rows under the prefix
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,

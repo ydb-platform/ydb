@@ -5,6 +5,7 @@
 #include <ydb/core/base/defs.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -42,12 +43,18 @@ struct TSchemaRoundRequest {
     // The version stored after the last walk, and whether the walk must run whatever the version says.
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
+    bool VersionWalkAllowed = true; // false: a changed version alone does not walk yet
     ui32 MaxInflight = 32;
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
     bool FollowTopics = false;
     bool JoinNewTopics = true; // EnableTopicReplication off: keep following known topics, join no new ones
     bool RowConsistency = true;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
+    // Targets made before the catalog: destinations described for adoption, streams Ready before the round.
+    TString Database;
+    TVector<TString> LegacyDstPaths;
+    THashSet<ui64> LegacyReadyStreams;
+    THashSet<TString> LegacyTopics; // canonical src paths: described even when not replicable or not joinable, for adoption to classify
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

@@ -1,12 +1,18 @@
+#include "kqp_opt_log.h"
 #include "kqp_opt_log_impl.h"
 #include "kqp_opt_log_rules.h"
 
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
+#include <ydb/library/yql/dq/opt/dq_opt_join.h>
+
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_join.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 
@@ -989,6 +995,10 @@ TExprBase KqpJoinToIndexLookup(const TExprBase& node, TExprContext& ctx, const T
     }
 
     auto join = node.Cast<TDqJoin>();
+    if (DqJoinHasAny(join)) {
+        // An index lookup does not implement the per-key ANY selection.
+        return node;
+    }
     auto algo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
 
     if (algo == EJoinAlgoType::Undefined) {
@@ -1040,6 +1050,180 @@ TExprBase KqpJoinToIndexLookup(const TExprBase& node, TExprContext& ctx, const T
     }
 
     return node;
+}
+
+namespace {
+
+// Use the comparison type DqBuildHashJoin would choose for two shuffled inputs.
+const TTypeAnnotationNode* JoinKeyCastType(const TCoEquiJoinTuple& tuple, const TTypeAnnotationNode* left,
+    const TTypeAnnotationNode* right, bool hashOptionality, TExprContext& ctx, const TTypeAnnotationContext& types)
+{
+    const auto kind = tuple.Type().Value();
+    const bool outer = kind != "Inner" && !kind.EndsWith("Semi");
+    const TTypeAnnotationNode* common;
+    if (kind.StartsWith("Left")) {
+        common = JoinDryKeyType(outer, left, right, ctx);
+    } else if (kind.StartsWith("Right")) {
+        common = JoinDryKeyType(outer, right, left, ctx);
+    } else {
+        common = JoinCommonDryKeyType(tuple.Pos(), outer, left, right, ctx, types);
+    }
+
+    // Block HashV1 includes the presence marker. Match a fallible StrictCast on both sides.
+    if (hashOptionality && common && !common->IsOptionalOrNull() && common->GetKind() != ETypeAnnotationKind::Pg &&
+        ((CastResult<true>(left, common) | CastResult<true>(right, common)) & NUdf::ECastOptions::MayFail)) {
+        return ctx.MakeType<TOptionalExprType>(common);
+    }
+    return common;
+}
+
+// Materialize each conversion once on the input. The original columns remain
+// available to other predicates and to the SELECT list.
+TExprNode::TPtr CastJoinKeys(const TCoEquiJoin& join, const TKqpOptimizeContext& kqpCtx,
+    TExprContext& ctx, const TTypeAnnotationContext& types, bool hashOptionality)
+{
+    struct TInput {
+        const TStructExprType* Type = nullptr;
+        TExprNode::TPtr Row;
+        TExprNode::TPtr Body;
+        THashMap<std::pair<TStringBuf, const TTypeAnnotationNode*>, TExprNode::TPtr> Casts;
+    };
+
+    const auto count = join.ArgCount() - 2;
+    THashMap<TStringBuf, TInput> inputs;
+    for (size_t i = 0; i < count; ++i) {
+        const auto input = join.Arg(i).Cast<TCoEquiJoinInput>();
+        if (!input.Scope().Maybe<TCoAtom>()) {
+            return join.Ptr(); // Legacy CBO requires a single label per input.
+        }
+        inputs[input.Scope().Ref().Content()].Type = GetSeqItemType(*input.List().Ref().GetTypeAnn()).Cast<TStructExprType>();
+    }
+
+    const auto sameKeyType = [hashOptionality](const TTypeAnnotationNode* left, const TTypeAnnotationNode* right) {
+        return hashOptionality ? IsSameAnnotation(*left, *right)
+                               : IsSameAnnotation(RemoveOptionality(*left), RemoveOptionality(*right));
+    };
+
+    auto options = join.Ref().Tail().ChildrenList();
+    const auto* outputType = GetSeqItemType(*join.Ref().GetTypeAnn()).Cast<TStructExprType>();
+    ui32 nextKey = 0;
+    auto castKey = [&](TExprNode::TListType& keys, size_t i, const TTypeAnnotationNode* target) {
+        const auto label = keys[i]->Content();
+        auto& input = inputs.at(label);
+        auto& key = keys[i + 1];
+        const auto* src = input.Type->FindItemType(key->Content());
+        if (sameKeyType(src, target)) {
+            return;
+        }
+
+        auto& name = input.Casts[{key->Content(), target}];
+        if (!name) {
+            const auto pos = key->Pos();
+            if (!input.Row) {
+                input.Body = input.Row = ctx.NewArgument(pos, "row");
+            }
+            // An EquiJoin rename can expose an alias that is absent from the input schema.
+            do {
+                name = ctx.NewAtom(pos, TStringBuilder() << "_kqp_join_key_" << nextKey++);
+            } while (input.Type->FindItemType(name->Content()) ||
+                     outputType->FindItemType(FullColumnName(label, name->Content())) ||
+                     outputType->FindItemType(name->Content()));
+
+            auto member = ctx.NewCallable(pos, "Member", {input.Row, key});
+            auto cast = ctx.NewCallable(pos, "StrictCast", {member, ExpandType(pos, *target, ctx)});
+            input.Body = ctx.NewCallable(pos, "AddMember", {input.Body, name, cast});
+            options.push_back(ctx.NewList(pos, {ctx.NewAtom(pos, "rename"),
+                ctx.NewAtom(pos, FullColumnName(label, name->Content())), ctx.NewAtom(pos, "")}));
+        }
+        key = name;
+    };
+
+    auto rewrite = [&](auto&& self, const TExprNode::TPtr& scope) -> TExprNode::TPtr {
+        if (scope->IsAtom()) {
+            return scope;
+        }
+        const TCoEquiJoinTuple tuple(scope);
+        const auto leftKeys = tuple.LeftKeys();
+        const auto rightKeys = tuple.RightKeys();
+        TExprNode::TListType lhs, rhs;
+        for (size_t i = 0; i < leftKeys.Size(); i += 2) {
+            const auto* left = inputs.at(leftKeys.Item(i).Value()).Type->FindItemType(leftKeys.Item(i + 1).Value());
+            const auto* right = inputs.at(rightKeys.Item(i).Value()).Type->FindItemType(rightKeys.Item(i + 1).Value());
+            if (sameKeyType(left, right)) {
+                continue;
+            }
+            const auto* common = JoinKeyCastType(tuple, left, right, hashOptionality, ctx, types);
+            if (!common) {
+                continue;
+            }
+            if (lhs.empty()) {
+                lhs = leftKeys.Ref().ChildrenList();
+                rhs = rightKeys.Ref().ChildrenList();
+            }
+            castKey(lhs, i, common);
+            castKey(rhs, i, common);
+        }
+
+        auto left = self(self, tuple.LeftScope().Ptr());
+        auto right = self(self, tuple.RightScope().Ptr());
+        if (lhs.empty() && left == tuple.LeftScope().Ptr() && right == tuple.RightScope().Ptr()) {
+            return scope;
+        }
+        return ctx.NewList(tuple.Pos(), {tuple.Type().Ptr(), left, right,
+            lhs.empty() ? leftKeys.Ptr() : ctx.NewList(leftKeys.Pos(), std::move(lhs)),
+            rhs.empty() ? rightKeys.Ptr() : ctx.NewList(rightKeys.Pos(), std::move(rhs)), tuple.Options().Ptr()});
+    };
+
+    auto tree = rewrite(rewrite, join.Arg(count).Ptr());
+    if (tree == join.Arg(count).Ptr()) {
+        return join.Ptr();
+    }
+    // Row-store joins cannot eliminate shuffles and may use index lookups.
+    if (FindNode(join.Ptr(), [&](const TExprNode::TPtr& node) {
+        auto table = TMaybeNode<TKqpTable>(node);
+        return table && (table.Cast().PathId() == "" ||
+            kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, table.Cast().Path()).Metadata->Kind == EKikimrTableKind::Datashard);
+    })) {
+        return join.Ptr();
+    }
+
+    auto args = join.Ref().ChildrenList();
+    for (size_t i = 0; i < count; ++i) {
+        auto& input = inputs.at(args[i]->Tail().Content());
+        if (input.Row) {
+            auto lambda = ctx.NewLambda(join.Pos(), ctx.NewArguments(join.Pos(), {input.Row}), std::move(input.Body));
+            auto map = ctx.NewCallable(join.Pos(), "Map", {args[i]->ChildPtr(0), lambda});
+            args[i] = ctx.ChangeChild(*args[i], TCoEquiJoinInput::idx_List, std::move(map));
+        }
+    }
+    args[count] = std::move(tree);
+    args.back() = ctx.NewList(join.Ref().Tail().Pos(), std::move(options));
+    return ctx.ChangeChildren(join.Ref(), std::move(args));
+}
+
+} // namespace
+
+TAutoPtr<IGraphTransformer> CreateKqpJoinKeyCastsTransformer(const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx,
+    TTypeAnnotationContext& types)
+{
+    return CreateFunctorTransformer([kqpCtx, &types](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        const auto& config = kqpCtx->Config;
+        if (!config->OptShuffleElimination.Get().GetOrElse(config->GetDefaultEnableShuffleElimination()) ||
+            config->CostBasedOptimizationLevel.Get().GetOrElse(config->GetDefaultCostBasedOptimizationLevel()) <= 1) {
+            output = input;
+            return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Ok);
+        }
+
+        const auto hash = config->HashShuffleFuncType.Get().GetOrElse(config->GetDqDefaultHashShuffleFuncType());
+        const auto shardHash = config->ColumnShardHashShuffleFuncType.Get().GetOrElse(EHashShuffleFuncType::ColumnShardHashV1);
+        const bool hashOptionality = hash == EHashShuffleFuncType::HashV1 || shardHash == EHashShuffleFuncType::HashV1;
+        return OptimizeExpr(input, output, [&](const TExprNode::TPtr& node, TExprContext& ctx) {
+            if (auto join = TMaybeNode<TCoEquiJoin>(node)) {
+                return CastJoinKeys(join.Cast(), *kqpCtx, ctx, types, hashOptionality);
+            }
+            return node;
+        }, ctx, TOptimizeExprSettings(nullptr));
+    });
 }
 
 #undef DBG

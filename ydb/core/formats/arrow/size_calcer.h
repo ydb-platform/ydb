@@ -9,6 +9,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_binary.h>
 #include <util/system/types.h>
 #include <util/generic/string.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -46,12 +47,12 @@ public:
     }
 
     const TString& GetSpecialKeysPayloadSafe() const {
-        YDB_LOG_VERIFY(SpecialKeysPayload);
+        YDB_LOG_VERIFY_OR_THROW(SpecialKeysPayload);
         return *SpecialKeysPayload;
     }
 
     const TString& GetSpecialKeysFullSafe() const {
-        YDB_LOG_VERIFY(SpecialKeysFull);
+        YDB_LOG_VERIFY_OR_THROW(SpecialKeysFull);
         return *SpecialKeysFull;
     }
 
@@ -72,7 +73,7 @@ public:
         , RawBytes(rawBytes)
         , SpecialKeysFull(specialKeysFull)
         , SpecialKeysPayload(specialKeysPayload) {
-        YDB_LOG_VERIFY(!!SpecialKeysPayload == !!SpecialKeysFull);
+        YDB_LOG_VERIFY_OR_THROW(!!SpecialKeysPayload == !!SpecialKeysFull);
     }
 };
 

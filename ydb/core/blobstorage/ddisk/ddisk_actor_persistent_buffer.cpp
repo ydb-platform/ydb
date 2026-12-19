@@ -767,7 +767,7 @@ namespace NKikimr::NDDisk {
                     removal.Stage = TPersistentBufferRemoval::EStage::Wait;
                     const auto delay = TDuration::MilliSeconds(ui64(PersistentBufferFormat.RegistrationTimeoutMilliseconds) * 2);
                     // A restart starts a fresh grace interval; no pre-restart request may revive it.
-                    removal.Deadline = TActivationContext::Now() + delay;
+                    removal.Deadline = TActivationContext::Monotonic() + delay;
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 }
             }
@@ -1008,10 +1008,14 @@ namespace NKikimr::NDDisk {
             ClearPersistentBufferRecords(inflight, partCookie);
         }
         if (inflight.OperationCookies.empty()) {
-            Counters.Interface.ErasePersistentBuffer.Reply(!inflight.ErrorMessage, inflightRecord.Size,
-                HPMilliSecondsFloat(HPNow() - inflight.StartTs));
+            using EOperation = TPersistentBufferDiskOperationInFlight::EBarrierOperation;
+            const auto operation = inflight.BarrierOperation;
+            if (operation == EOperation::None || operation == EOperation::Erase) {
+                Counters.Interface.ErasePersistentBuffer.Reply(!inflight.ErrorMessage, inflightRecord.Size,
+                    HPMilliSecondsFloat(HPNow() - inflight.StartTs));
+            }
 
-            if (inflight.BarrierOperation != TPersistentBufferDiskOperationInFlight::EBarrierOperation::None) {
+            if (operation != EOperation::None) {
                 CompletePersistentBufferBarrierWrite(inflight);
             } else if (!inflight.ErrorMessage) {
                 PersistentBufferSpaceAllocator.Free(inflightRecord.Sectors);
@@ -1019,8 +1023,6 @@ namespace NKikimr::NDDisk {
                 PersistentBufferSpaceAllocator.Free(inflight.OccupiedSectors);
             }
 
-            using EOperation = TPersistentBufferDiskOperationInFlight::EBarrierOperation;
-            const auto operation = inflight.BarrierOperation;
             const TPersistentBufferTabletKey key{inflightRecord.TabletId, inflightRecord.DirectBlockGroupIndex};
             const bool success = inflight.Status == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
             std::unique_ptr<IEventBase> replyEv;
@@ -1032,10 +1034,17 @@ namespace NKikimr::NDDisk {
                 if (success && operation == EOperation::Close) {
                     removal.Stage = TPersistentBufferRemoval::EStage::Wait;
                     const auto delay = TDuration::MilliSeconds(ui64(PersistentBufferFormat.RegistrationTimeoutMilliseconds) * 2);
-                    removal.Deadline = TActivationContext::Now() + delay;
+                    removal.Deadline = TActivationContext::Monotonic() + delay;
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 } else {
                     if (removal.Request) {
+                        if (success) {
+                            // the registration is retired, and so is the tablet's connection to it, unless a newer one;
+                            // CheckQuery resolved the request's credentials to the tablet's when it was accepted
+                            const TQueryCredentials creds(removal.Request->Get<TEvUnregisterPersistentBuffer>()->Record.GetCredentials());
+                            DropTabletConnections(key.TabletId, creds.Generation,
+                                EConnectionTokenInvalidationReason::PersistentBufferUnregistered, key.DirectBlockGroupIndex);
+                        }
                         SendReply(*removal.Request, std::make_unique<TEvUnregisterPersistentBufferResult>(inflight.Status, inflight.ErrorMessage));
                     }
                     PersistentBufferRemovals.erase(key);
@@ -2021,6 +2030,9 @@ namespace NKikimr::NDDisk {
             return;
         }
         if (!PersistentBufferBarriersManager.HasBarrier(key.TabletId, key.DirectBlockGroupIndex)) {
+            // nothing to retire, yet the tablet's connection to it is released all the same, unless a newer one
+            DropTabletConnections(key.TabletId, creds.Generation,
+                EConnectionTokenInvalidationReason::PersistentBufferUnregistered, key.DirectBlockGroupIndex);
             SendReply(*ev, std::make_unique<TEvUnregisterPersistentBufferResult>(TStatus::INCORRECT_REQUEST, "registration is not found"));
             return;
         }
@@ -2052,7 +2064,7 @@ namespace NKikimr::NDDisk {
         if (removal.Stage == EStage::Close || removal.Stage == EStage::Remove) {
             return;
         }
-        const auto now = TActivationContext::Now();
+        const auto now = TActivationContext::Monotonic();
         if (removal.Stage == EStage::Wait && now < removal.Deadline) {
             Schedule(removal.Deadline - now, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
             return;
@@ -2090,7 +2102,9 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::BarrierErasePersistentBuffer(IEventHandle& queryEv, const TQueryCredentials& creds, const std::vector<TEraseLsnId>& erases, ui64 lsn,
             TPersistentBufferDiskOperationInFlight::EBarrierOperation operation) {
-        Counters.Interface.ErasePersistentBuffer.Request(0);
+        if (operation == TPersistentBufferDiskOperationInFlight::EBarrierOperation::Erase) {
+            Counters.Interface.ErasePersistentBuffer.Request(0);
+        }
         YDB_LOG_TRACE_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::BarrierErasePersistentBuffer",
             {"marker", "BSPB"},
             {"PBufferId", SelfId()},

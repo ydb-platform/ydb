@@ -216,10 +216,10 @@ void TTransactionCache::TEntry::UpdateColumnarStat(NYT::TRichYPath ytPath, const
     }
 }
 
-ITransactionPtr TTransactionCache::TEntry::GetSnapshotTx(bool createTx) {
+ITransactionPtr TTransactionCache::TEntry::GetSnapshotTx(bool createTx, bool passiveExecution) {
     auto guard = Guard(Lock_);
     if (createTx || !LastSnapshotTx) {
-        LastSnapshotTx = Tx->StartTransaction(TStartTransactionOptions().Attributes(TransactionSpec).PingAncestors(true));
+        LastSnapshotTx = Tx->StartTransaction(TStartTransactionOptions().Attributes(TransactionSpec).PingAncestors(passiveExecution));
         SnapshotTxs.emplace(LastSnapshotTx->GetId(), LastSnapshotTx);
     }
     return LastSnapshotTx;

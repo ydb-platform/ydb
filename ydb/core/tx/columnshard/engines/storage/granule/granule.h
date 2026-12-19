@@ -32,6 +32,8 @@ class TColumnEngineForLogs;
 class TGranuleMeta: TNonCopyable {
 private:
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
+    // LocalDB metadata is erased, but the portion stays in memory until Complete.
+    THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
     THashMap<ui64, std::shared_ptr<TWrittenPortionInfo>> InsertedPortionsById;
     THashMap<TInsertWriteId, std::shared_ptr<TPortionDataAccessor>> InsertedAccessors;
@@ -151,7 +153,7 @@ public:
 
     // a committed portion: the output of compaction, TTL or eviction, or one received by data sharing
     void AppendPortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion) const;
-    void ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion) const;
+    void ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion);
 
     std::vector<NStorageOptimizer::TTaskDescription> GetOptimizerTasksDescription() const {
         return OptimizerPlanner->GetTasksDescription();
@@ -370,7 +372,14 @@ public:
         return it != InsertedPortionsById.end() ? it->second : nullptr;
     }
 
-    bool ErasePortion(const ui64 portion);
+    TPortionInfo::TConstPtr GetPortionForAccessorLoad(const ui64 portion) const {
+        if (ErasingPortions.contains(portion)) {
+            return nullptr;
+        }
+        return GetPortionOptional(portion, false);
+    }
+
+    bool ErasePortionOnComplete(const ui64 portion);
 
     explicit TGranuleMeta(const TInternalPathId pathId, const TGranulesStorage& owner, const NColumnShard::TGranuleDataCounters& counters,
         const TVersionedIndex& versionedIndex);

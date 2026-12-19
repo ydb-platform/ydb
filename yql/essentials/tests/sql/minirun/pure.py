@@ -29,8 +29,7 @@ def mode_expander(lst):
         res.append((suite, case, cfg, 'RunOnOpt'))
         res.append((suite, case, cfg, 'LLVM'))
         res.append((suite, case, cfg, 'PartialTypeCheck'))
-        # TODO(YQL-20436): Enable when it is working well
-        # res.append((suite, case, cfg, 'AutoYqlSelect'))
+        res.append((suite, case, cfg, 'AutoYqlSelect'))
         if suite == 'blocks':
             res.append((suite, case, cfg, 'Blocks'))
             res.append((suite, case, cfg, 'Peephole'))

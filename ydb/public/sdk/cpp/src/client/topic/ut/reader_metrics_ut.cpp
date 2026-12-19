@@ -1,3 +1,4 @@
+#include "ut_utils/reader_metrics_fixtures.h"
 #include "ut_utils/topic_sdk_test_setup.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -8,22 +9,26 @@
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
-#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
+#include <ydb/public/sdk/cpp/tests/common/otel_metric_reader.h>
 
 #include <library/cpp/testing/common/network.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/scope.h>
 #include <util/generic/serialized_enum.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -36,7 +41,10 @@ namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
 
 using NYdb::NObservability::TMetricExporter;
+using NYdb::NTests::CommitOffsetLagMaxName;
+using NYdb::NTests::PartitionSessionCountName;
 using NYdb::NTests::TFakeMetricRegistry;
+using NYdb::NTests::TFakeObservableGaugeRegistry;
 
 constexpr std::string_view ReaderName = "test-reader";
 
@@ -54,11 +62,12 @@ const std::vector<std::string> TopicCounterMetrics{
 };
 const std::string ReceivedBytesMetric = "ydb.topic.reader.received.bytes";
 const std::string SessionErrorsMetric = "ydb.topic.reader.session.errors";
+const std::string LocalBufferMessageAgeMetric = "ydb.topic.reader.local_buffer.message_age.max";
 
 const std::string UnitTopic = "/Root/topic";
 const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
 
-class TRecordingMetricRegistry : public TFakeMetricRegistry {
+class TRecordingMetricRegistry : public TFakeObservableGaugeRegistry {
 public:
     std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
         const std::string& description, const std::string& unit) override
@@ -253,21 +262,6 @@ private:
     std::size_t CompletionThreadCalls = 0;
 };
 
-// Stores the posted tasks until the test runs them, and signals the first one.
-class TStoringExecutor final : public TManagedExecutor {
-public:
-    TStoringExecutor()
-        : TManagedExecutor(CreateSyncExecutor())
-    {}
-
-    void Post(TFunction&& f) override {
-        TManagedExecutor::Post(std::move(f));
-        Posted.TrySetValue();
-    }
-
-    NThreading::TPromise<void> Posted = NThreading::NewPromise();
-};
-
 enum class EVisit {
     Done,
     Refuse,  // returns false with budget left, as when the registry refused
@@ -332,44 +326,13 @@ private:
     std::condition_variable Changed;
 };
 
-// A reader state on an exporter of its own, without a driver. The test starts and stops the exporter.
-// The state's reference to the registry reports its release, and the nodes a test adds live as long
-// as the fixture, so they outlive the last pass whatever the test does.
-class TReaderState {
-public:
-    explicit TReaderState(std::shared_ptr<TFakeMetricRegistry> registry = std::make_shared<TFakeMetricRegistry>(),
-        std::chrono::milliseconds interval = std::chrono::milliseconds(1))
-        : Registry(std::move(registry))
-        , Exporter(std::make_shared<TMetricExporter>(TMetricExporter::TScope{}, interval))
-        , Metrics(TReaderMetrics::Create(Exporter,
-            std::shared_ptr<NMetrics::IMetricRegistry>(Registry.get(), [released = RegistryReleased](NMetrics::IMetricRegistry*) mutable {
-                released.SetValue(std::this_thread::get_id());
-            }),
-            {}))
-    {}
-
-    ~TReaderState() {
-        if (Exporter) {
-            Exporter->Stop();
-        }
-    }
-
-    TCountingNode& AddNode(std::vector<EVisit> script = {}) {
-        return *Nodes.emplace_back(std::make_unique<TCountingNode>(*Metrics, std::move(script)));
-    }
-
-    // The thread on which the state let go of the registry; fails when that does not happen within 30 s.
-    std::thread::id WaitRegistryReleased() const {
-        UNIT_ASSERT(RegistryReleased.GetFuture().Wait(TDuration::Seconds(30)));
-        return RegistryReleased.GetFuture().GetValue();
-    }
-
-    const std::shared_ptr<TFakeMetricRegistry> Registry;
-    const NThreading::TPromise<std::thread::id> RegistryReleased = NThreading::NewPromise<std::thread::id>();
-    std::shared_ptr<TMetricExporter> Exporter;
-    std::vector<std::unique_ptr<TCountingNode>> Nodes;
-    std::shared_ptr<TReaderMetrics> Metrics;
-};
+// A counting node enlisted in the state; it lives as long as the fixture.
+TCountingNode& AddNode(TReaderState& state, std::vector<EVisit> script = {}) {
+    auto node = std::make_unique<TCountingNode>(*state.Metrics, std::move(script));
+    auto& result = *node;
+    state.Nodes.push_back(std::move(node));
+    return result;
+}
 
 std::int64_t ExportedValue(const TFakeMetricRegistry& registry, const std::string& name,
     const NMetrics::TLabels& labels = UnitTopicLabels)
@@ -409,6 +372,14 @@ bool WaitValues(const TFakeMetricRegistry& registry, const std::vector<std::stri
             }
         }
         return true;
+    });
+}
+
+// Waits until both partition gauges on `labels` are registered, or both are released when `registered` is false.
+bool WaitGauges(TFakeObservableGaugeRegistry& registry, const NMetrics::TLabels& labels, bool registered) {
+    return registry.WaitUntil([&] {
+        return registry.HasGauge(PartitionSessionCountName, labels) == registered
+            && registry.HasGauge(CommitOffsetLagMaxName, labels) == registered;
     });
 }
 
@@ -577,6 +548,251 @@ void CheckRegistryThreads(const std::string& testCaseName, bool inlineExecutor) 
     UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
     UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
 }
+
+namespace sdkmetrics = opentelemetry::sdk::metrics;
+using NYdb::NTests::AssignmentGaugesAre;
+using NYdb::NTests::MakeFixture;
+using NYdb::NTests::TPoints;
+
+// Forwards to the OTel registry and counts the observable gauges registered and released through it,
+// so that a test can wait for the export thread of a reader.
+class TNotifyingGauges final : public NMetrics::IMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+    struct TState {
+        NYdb::NTests::TFakeMetricUpdates Updates;
+        std::atomic<int> Registrations = 0;
+        std::atomic<int> Releases = 0;
+    };
+
+    struct TCountedGauge final : NMetrics::IObservableGauge {
+        TCountedGauge(std::shared_ptr<NMetrics::IObservableGauge> gauge, std::shared_ptr<TState> state)
+            : Gauge(std::move(gauge))
+            , State(std::move(state))
+        {}
+
+        ~TCountedGauge() override {
+            Gauge.reset();
+            ++State->Releases;
+            State->Updates.Notify();
+        }
+
+        std::shared_ptr<NMetrics::IObservableGauge> Gauge;
+        const std::shared_ptr<TState> State;
+    };
+
+public:
+    explicit TNotifyingGauges(std::shared_ptr<NMetrics::IMetricRegistry> registry)
+        : Registry_(std::move(registry))
+    {}
+
+    std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return Registry_->Counter(name, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IGauge> Gauge(const std::string& name, const NMetrics::TLabels& labels,
+        const std::string& description, const std::string& unit) override
+    {
+        return Registry_->Gauge(name, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
+        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        return Registry_->Histogram(name, buckets, labels, description, unit);
+    }
+
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(const std::string& name,
+        TObservableGaugeCallback callback, const NMetrics::TLabels& labels, const std::string& description,
+        const std::string& unit) override
+    {
+        auto gauge = dynamic_cast<NMetrics::IObservableGaugeRegistry&>(*Registry_).ObservableGauge(
+            name, std::move(callback), labels, description, unit);
+        // Every reader state also registers its buffer age gauge, which the counts leave out.
+        if (!gauge || name == LocalBufferMessageAgeMetric) {
+            return gauge;
+        }
+        ++State_->Registrations;
+        State_->Updates.Notify();
+        return std::make_shared<TCountedGauge>(std::move(gauge), State_);
+    }
+
+    // False when the counts are not reached within 30 s.
+    bool Wait(int registrations, int releases) const {
+        std::unique_lock lock(State_->Updates.Mutex);
+        return State_->Updates.Changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return State_->Registrations == registrations && State_->Releases == releases;
+        });
+    }
+
+private:
+    const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
+    const std::shared_ptr<TState> State_ = std::make_shared<TState>();
+};
+
+// The caller stops it before the reader states it exports are dropped for good.
+std::shared_ptr<TMetricExporter> StartExporter() {
+    auto exporter = std::make_shared<TMetricExporter>(TMetricExporter::TScope{}, std::chrono::milliseconds(1));
+    exporter->Start();
+    return exporter;
+}
+
+std::shared_ptr<TReaderMetrics> MakeReaderMetrics(const std::shared_ptr<TNotifyingGauges>& gauges,
+    std::shared_ptr<TMetricExporter> exporter, const std::string& readerName)
+{
+    return TReaderMetrics::Create(std::move(exporter), gauges, NMetrics::TLabels{
+        {"endpoint", "endpoint:2135"}, {"database", "/Root"}, {"consumer", "consumer"}, {"reader.name", readerName}});
+}
+
+void RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality temporality) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    const auto gauges = std::make_shared<TNotifyingGauges>(f.Registry);
+    const auto exporter = StartExporter();
+    Y_DEFER { exporter->Stop(); };
+    auto reader = MakeReaderMetrics(gauges, exporter, "reader");
+    auto orders = reader->GetTopic("orders");
+    auto returns = reader->GetTopic("returns");
+    orders->StartPartitionAssignment(1, 10);
+    orders->UpdateCommitOffsetLagMaxRequestedEnd(1, 15);
+    returns->StartPartitionAssignment(2, 20);
+    returns->UpdateCommitOffsetLagMaxRequestedEnd(2, 22);
+    UNIT_ASSERT(gauges->Wait(4, 0));
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 5}, {"returns", 2}}));
+
+    // The reader callback omits the topic once its last partition is gone, or the pass has released it.
+    orders->RemovePartitionAssignment(1);
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+    UNIT_ASSERT(AssignmentGaugesAre(f,
+        cumulative ? TPoints{{"orders", 0}, {"returns", 1}} : TPoints{{"returns", 1}},
+        cumulative ? TPoints{{"orders", 0}, {"returns", 2}} : TPoints{{"returns", 2}}));
+    UNIT_ASSERT(gauges->Wait(4, 2));
+
+    // The export pass releases the handles before any collection has seen the revocation.
+    orders->StartPartitionAssignment(3, 30);
+    orders->UpdateCommitOffsetLagMaxRequestedEnd(3, 34);
+    UNIT_ASSERT(gauges->Wait(6, 2));
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 4}, {"returns", 2}}));
+    orders->RemovePartitionAssignment(3);
+    UNIT_ASSERT(gauges->Wait(6, 4));
+    UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+    UNIT_ASSERT(AssignmentGaugesAre(f,
+        cumulative ? TPoints{{"orders", 0}, {"returns", 1}} : TPoints{{"returns", 1}},
+        cumulative ? TPoints{{"orders", 0}, {"returns", 2}} : TPoints{{"returns", 2}}));
+}
+
+constexpr std::string_view DurationMetric = "test.duration";
+constexpr std::string_view DurationDescription = "Test durations";
+// The histogram's own labels, unlike the owner's base labels UnitTopicLabels.
+const NMetrics::TLabels DurationLabels{{"topic", UnitTopic}, {"outcome", "ok"}};
+
+// Registers the histograms of the duration tests. The first `Throws` registrations throw; after them, with
+// `Refuse`, registration returns null. A returned handle forwards to the fake histogram and reports what it
+// recorded, on which thread, and its destruction; its first `RecordManyThrows` calls throw after recording.
+// The test sets `Throws`, `Refuse` and `RecordManyThrows` before the exporter starts and reads the rest in
+// Wait() or after the exporter stopped.
+class TDurationRegistry final : public TFakeMetricRegistry {
+public:
+    struct TRegistration {
+        std::vector<double> Buckets;
+        NMetrics::TLabels Labels;
+        std::string Description;
+        std::string Unit;
+        std::thread::id Thread;
+    };
+
+    std::shared_ptr<NMetrics::IHistogram> Histogram(const std::string& name, const std::vector<double>& buckets,
+        const NMetrics::TLabels& labels, const std::string& description, const std::string& unit) override
+    {
+        std::lock_guard guard(Lock);
+        Registrations.push_back({.Buckets = buckets, .Labels = labels, .Description = description, .Unit = unit,
+            .Thread = std::this_thread::get_id()});
+        Changed.notify_all();
+        if (Registrations.size() <= Throws) {
+            throw std::runtime_error("registration failed");
+        }
+        if (Refuse) {
+            return nullptr;
+        }
+        return std::make_shared<THandle>(TFakeMetricRegistry::Histogram(name, buckets, labels, description, unit), *this);
+    }
+
+    // False when `predicate` does not hold within 30 s; it runs under the registry's lock.
+    bool Wait(const std::function<bool()>& predicate) {
+        std::unique_lock lock(Lock);
+        return Changed.wait_for(lock, std::chrono::seconds(30), predicate);
+    }
+
+    size_t Throws = 0;
+    bool Refuse = false;
+    size_t RecordManyThrows = 0;
+    std::vector<TRegistration> Registrations;
+    size_t Recorded = 0;
+    size_t LargestRecord = 0; // the most values one RecordMany() call got
+    std::vector<std::thread::id> RecordThreads;
+    std::thread::id ReleaseThread;
+
+private:
+    class THandle final : public NMetrics::IHistogram {
+    public:
+        THandle(std::shared_ptr<NMetrics::IHistogram> histogram, TDurationRegistry& registry)
+            : Histogram(std::move(histogram))
+            , Registry(registry)
+        {}
+
+        ~THandle() override {
+            std::lock_guard guard(Registry.Lock);
+            Registry.ReleaseThread = std::this_thread::get_id();
+        }
+
+        void Record(double value) override {
+            RecordMany({value});
+        }
+
+        void RecordMany(const std::vector<double>& values) override {
+            Histogram->RecordMany(values);
+            std::lock_guard guard(Registry.Lock);
+            Registry.Recorded += values.size();
+            Registry.LargestRecord = std::max(Registry.LargestRecord, values.size());
+            Registry.RecordThreads.push_back(std::this_thread::get_id());
+            Registry.Changed.notify_all();
+            if (Registry.RecordThreads.size() <= Registry.RecordManyThrows) {
+                throw std::runtime_error("RecordMany failed");
+            }
+        }
+
+    private:
+        const std::shared_ptr<NMetrics::IHistogram> Histogram;
+        TDurationRegistry& Registry;
+    };
+
+    std::mutex Lock;
+    std::condition_variable Changed;
+};
+
+// A duration histogram under DurationLabels, on a reader state of its own exporter. The exporter stops
+// before the histogram goes away.
+struct TDurationState {
+    explicit TDurationState(std::shared_ptr<TDurationRegistry> registry)
+        : Registry(std::move(registry))
+        , State(Registry)
+    {}
+
+    ~TDurationState() {
+        State.Exporter->Stop();
+    }
+
+    std::vector<double> Exported() const {
+        const auto histogram = Registry->GetHistogram(std::string(DurationMetric), DurationLabels);
+        UNIT_ASSERT(histogram);
+        return histogram->GetValues();
+    }
+
+    const std::shared_ptr<TDurationRegistry> Registry;
+    TReaderState State;
+    const std::shared_ptr<TReaderMetrics> Metrics = TReaderMetrics::Create(State.Exporter, State.Registry, UnitTopicLabels);
+    TTopicMetricsSource::TDurationHistogram Histogram{*Metrics, DurationLabels, DurationMetric, DurationDescription};
+};
 
 } // namespace
 
@@ -907,9 +1123,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(ThrownRegistrationIsNotRepeatedInTheSameCycle) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
-        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto& node = AddNode(state, {EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
         auto thrown = NThreading::NewPromise();
         int cycleRequests = 0;
         registry->OnCounter = [&](const std::string&, std::shared_ptr<NMetrics::ICounter> counter)
@@ -931,6 +1147,31 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
         // The throw spent the only unit: the cycle neither repeats it nor registers DeliveredMessages.
         UNIT_ASSERT_VALUES_EQUAL(cycleRequests, 1);
+    }
+
+    Y_UNIT_TEST(ThrownGaugeRegistrationIsNotRepeatedInTheSameCycle) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry, {}, std::chrono::hours(1));
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        auto& node = AddNode(state, {EVisit::LeaveOne});
+        auto thrown = NThreading::NewPromise();
+        int requests = 0;
+        registry->OnGauge = [&](const std::string& name) {
+            // The reader's buffer registers its age gauge on its own visit, in the next turn of the cycle.
+            if (name != LocalBufferMessageAgeMetric && ++requests == 1) {
+                thrown.SetValue();
+                throw std::runtime_error("registration failed");
+            }
+        };
+        topic->StartPartitionAssignment(1, 0);
+        node.MarkDirty(); // marked last: visited first, it leaves the topic one unit
+        state.Exporter->Start();
+
+        UNIT_ASSERT(thrown.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+
+        // The throw spent the only unit: the cycle neither repeats it nor registers the lag gauge.
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
     }
 
     Y_UNIT_TEST(FailedAddDropsTheDeltaInFlight) {
@@ -1037,7 +1278,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(RetiredStateRetriesItsFinalZeroUntilItSucceeds) {
         TReaderState state;
-        auto& node = state.AddNode({EVisit::Refuse, EVisit::Refuse});
+        auto& node = AddNode(state, {EVisit::Refuse, EVisit::Refuse});
         node.MarkDirty();
         state.Metrics.reset();
         state.Exporter->Start();
@@ -1052,8 +1293,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(PassVisitsOnlyMarkedNodes) {
         TReaderState state;
-        auto& a = state.AddNode();
-        auto& b = state.AddNode();
+        auto& a = AddNode(state);
+        auto& b = AddNode(state);
         state.Exporter->Start();
 
         a.MarkDirty();
@@ -1069,8 +1310,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(OutOfBudgetNodeContinuesInTheSameCycle) {
-        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
-        auto& node = state.AddNode({EVisit::Exhaust, EVisit::Exhaust});
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), {}, std::chrono::hours(1));
+        auto& node = AddNode(state, {EVisit::Exhaust, EVisit::Exhaust});
         state.Exporter->Start();
 
         node.MarkDirty();
@@ -1079,9 +1320,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(ThrowingNodeDoesNotStopOtherNodes) {
-        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
-        auto& a = state.AddNode({EVisit::Throw});
-        auto& b = state.AddNode();
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), {}, std::chrono::hours(1));
+        auto& a = AddNode(state, {EVisit::Throw});
+        auto& b = AddNode(state);
         b.MarkDirty();
         a.MarkDirty(); // the stack of marked nodes is visited from the top: A first
         state.Exporter->Start();
@@ -1119,7 +1360,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
     }
 
     Y_UNIT_TEST(StopPublishesWhatWasRecordedInTheCoolDown) {
-        TReaderState state(std::make_shared<TFakeMetricRegistry>(), std::chrono::hours(1));
+        TReaderState state(std::make_shared<TFakeMetricRegistry>(), {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
         state.Exporter->Start();
 
@@ -1135,8 +1376,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(StopVisitsEveryNodeOnceAndReleasesIt) {
         TReaderState state;
-        auto& a = state.AddNode();
-        auto& b = state.AddNode();
+        auto& a = AddNode(state);
+        auto& b = AddNode(state);
         state.Exporter->Start();
 
         a.MarkDirty();
@@ -1324,6 +1565,141 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         driver.Stop(true);
         AssertCounters(*registry, labels, 3);
         reader.reset();
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesAreRegisteredAndRemovedOffCallerAndGrpcThreads) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        TThreadLog log;
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        registry->OnGauge = [&log](const std::string&) { log.Record(); };
+        registry->OnGaugeRemoved([&log] { log.Record(); });
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
+        auto event = GetNextEvent(*reader);
+        auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&event);
+        UNIT_ASSERT_C(start, DebugString(event));
+        const auto labels = MakeTopicLabels(setup, start->GetPartitionSession()->GetTopicPath());
+        start->Confirm();
+
+        UNIT_ASSERT(registry->WaitUntil([&] { return registry->HasGauge(PartitionSessionCountName, labels); }));
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 1.0);
+
+        reader->Close(TDuration::Seconds(10));
+        reader.reset();
+        driver.Stop(true);
+
+        UNIT_ASSERT(!registry->HasGauge(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, labels));
+        const auto threads = log.GetThreads();
+        UNIT_ASSERT(!threads.empty());
+        UNIT_ASSERT(!threads.contains(std::this_thread::get_id()));
+        UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
+    }
+
+    Y_UNIT_TEST(GaugeRegistrationIsRetriedPerGauge) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        std::map<std::string, int> registrations;
+        registry->OnGauge = [&registrations](const std::string& name) {
+            if (++registrations[name] == 1 && name == CommitOffsetLagMaxName) {
+                throw std::runtime_error("registration failed");
+            }
+        };
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->StartPartitionAssignment(1, 10);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(WaitGauges(*registry, UnitTopicLabels, true));
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 0.0);
+        state.Exporter->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(PartitionSessionCountName), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(CommitOffsetLagMaxName), 2);
+    }
+
+    Y_UNIT_TEST(RefusedObservableGaugeIsNotRequestedAgain) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        int requests = 0;
+        auto requested = NThreading::NewPromise();
+        registry->RefuseGauges = true;
+        registry->OnGauge = [&requests, requested](const std::string&) mutable {
+            ++requests;
+            requested.TrySetValue();
+        };
+        TReaderState state(registry);
+        state.Metrics->GetTopic(UnitTopic)->StartPartitionAssignment(1, 10);
+        state.Exporter->Start();
+
+        UNIT_ASSERT(requested.GetFuture().Wait(TDuration::Seconds(30)));
+        state.Exporter->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesFollowHooksWithoutExport) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic(UnitTopic);
+        topic->StartPartitionAssignment(1, 10);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitGauges(*registry, UnitTopicLabels, true));
+
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(1, 15);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 5.0);
+        topic->StartPartitionAssignment(2, 20);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(2, 30);
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, UnitTopicLabels) == 2.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 10.0);
+        topic->RemovePartitionAssignment(2);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 5.0);
+        topic->UpdateCommitOffsetLagMaxAcknowledged(1, 15);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 0.0);
+        state.Metrics->ResetPartitionAssignments();
+        UNIT_ASSERT(!registry->Observe(PartitionSessionCountName, UnitTopicLabels));
+        UNIT_ASSERT(!registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels));
+    }
+
+    Y_UNIT_TEST(PartitionGaugesRetireAndReappear) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderState state(registry);
+        auto topic = state.Metrics->GetTopic("orders");
+        const NMetrics::TLabels labels{{"topic", "orders"}};
+        const auto expectAbsent = [&] {
+            UNIT_ASSERT(!registry->Observe(PartitionSessionCountName, labels));
+            UNIT_ASSERT(!registry->Observe(CommitOffsetLagMaxName, labels));
+        };
+
+        topic->StartPartitionAssignment(2, 10);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(2, 17);
+        topic->StartPartitionAssignment(3, -1);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(3, 100);
+        state.Exporter->Start();
+        UNIT_ASSERT(WaitGauges(*registry, labels, true));
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 2.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 7.0);
+        topic->UpdateCommitOffsetLagMaxAcknowledged(3, 90);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 10.0);
+
+        topic->RemovePartitionAssignment(2);
+        topic->RemovePartitionAssignment(3);
+        expectAbsent();
+        UNIT_ASSERT(WaitGauges(*registry, labels, false));
+        topic->StartPartitionAssignment(4, 20);
+        UNIT_ASSERT(WaitGauges(*registry, labels, true));
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 1.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
+
+        state.Metrics->ResetPartitionAssignments();
+        expectAbsent();
+        UNIT_ASSERT(WaitGauges(*registry, labels, false));
+        topic->StartPartitionAssignment(5, 25);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(4, 999);
+        UNIT_ASSERT(WaitGauges(*registry, labels, true));
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, labels) == 1.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
+        state.Exporter->Stop();
+        UNIT_ASSERT(!registry->HasGauge(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, labels));
     }
 
     Y_UNIT_TEST(NoMetricsWithoutReaderName) {
@@ -1550,7 +1926,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
                 throw std::runtime_error("update failed before recording");
             }
         });
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         const auto a = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "a"}});
         const auto b = TReaderMetrics::Create(state.Exporter, registry, {{"reader.name", "b"}});
         for (const char* path : {"/Root/a", "/Root/b", "/Root/c"}) {
@@ -1576,9 +1952,9 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(ThrownHistogramRegistrationIsNotRepeatedInTheSameCycle) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
-        auto& node = state.AddNode({EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
+        auto& node = AddNode(state, {EVisit::LeaveOne}); // enlisted after the topic: the last pass visits it first
         auto thrown = NThreading::NewPromise();
         std::map<std::string, int> cycleRequests; // per histogram name
         registry->OnHistogram = [&](const std::string& name, const NMetrics::TLabels&, std::shared_ptr<NMetrics::IHistogram>)
@@ -1613,7 +1989,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             }
             return histogram;
         };
-        TReaderState state(registry, std::chrono::hours(1));
+        TReaderState state(registry, {}, std::chrono::hours(1));
         auto topic = state.Metrics->GetTopic(UnitTopic);
         const auto labels = UnitHistogramLabels("gzip");
         for (int i = 0; i < 8'000; ++i) { // each task hands over a processing pair, then a compression pair
@@ -1733,8 +2109,8 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
             chunks.push_back(values);
             throw std::runtime_error("update failed before recording");
         });
-        TReaderState state(registry, std::chrono::hours(1));
-        auto& node = state.AddNode();
+        TReaderState state(registry, {}, std::chrono::hours(1));
+        auto& node = AddNode(state);
         node.MarkDirty();
         // A processing pair, then a compression pair; marked after the node, so the first cycle visits them first.
         RunTask(*state.Metrics->GetTopic(UnitTopic), ECodec::KAFKA_BATCH, 4'096);
@@ -2135,6 +2511,251 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(RegistryIsNeverCalledOnDriverThreadsWithInlineExecutor) {
         CheckRegistryThreads(TEST_CASE_NAME, true);
+    }
+}
+
+Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
+    Y_UNIT_TEST(RevokedTopicReportsZeroOnceCumulative) {
+        RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality::kCumulative);
+    }
+
+    Y_UNIT_TEST(RevokedTopicReportsZeroOnceDelta) {
+        RevokedTopicReportsZeroOnce(sdkmetrics::AggregationTemporality::kDelta);
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesFollowPartitionSessions) {
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+        const auto gauges = std::make_shared<TNotifyingGauges>(f.Registry);
+        const auto exporter = StartExporter();
+        Y_DEFER { exporter->Stop(); };
+
+        auto neverAssigned = MakeReaderMetrics(gauges, exporter, "reader");
+        neverAssigned->GetTopic("orders");
+        UNIT_ASSERT(AssignmentGaugesAre(f, {}, {}));
+        neverAssigned.reset();
+
+        auto reader = MakeReaderMetrics(gauges, exporter, "reader");
+        auto orders = reader->GetTopic("orders");
+        auto returns = reader->GetTopic("returns");
+
+        orders->StartPartitionAssignment(1, 10);
+        UNIT_ASSERT(gauges->Wait(2, 0));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}}, {{"orders", 0}}));
+        orders->StartPartitionAssignment(2, 20);
+        returns->StartPartitionAssignment(3, 30);
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(1, 17);
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(2, 24);
+        returns->UpdateCommitOffsetLagMaxRequestedEnd(3, 32);
+        UNIT_ASSERT(gauges->Wait(4, 0));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 2}, {"returns", 1}}, {{"orders", 7}, {"returns", 2}}));
+
+        orders->RemovePartitionAssignment(1);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 4}, {"returns", 2}}));
+        orders->RemovePartitionAssignment(2);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+        UNIT_ASSERT(gauges->Wait(4, 2));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"returns", 1}}, {{"returns", 2}}));
+
+        orders->StartPartitionAssignment(4, 100);
+        UNIT_ASSERT(gauges->Wait(6, 2));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 0}, {"returns", 2}}));
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 106);
+        orders->UpdateCommitOffsetLagMaxAcknowledged(4, 103);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}, {"returns", 1}}, {{"orders", 3}, {"returns", 2}}));
+
+        reader->ResetPartitionAssignments();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}, {"returns", 0}}, {{"orders", 0}, {"returns", 0}}));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {}, {}));
+        UNIT_ASSERT(gauges->Wait(6, 6));
+        orders->StartPartitionAssignment(5, 103);
+        UNIT_ASSERT(gauges->Wait(8, 6));
+        orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 999);
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 1}}, {{"orders", 0}}));
+
+        reader->ResetPartitionAssignments();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"orders", 0}}, {}));
+        orders.reset();
+        returns.reset();
+        reader.reset();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {}, {}));
+    }
+
+    Y_UNIT_TEST(AssignmentGaugesForNamedReadersOnTheSameTopicAreIndependent) {
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+        const auto gauges = std::make_shared<TNotifyingGauges>(f.Registry);
+        const auto exporter = StartExporter();
+        Y_DEFER { exporter->Stop(); };
+        auto first = MakeReaderMetrics(gauges, exporter, "first");
+        auto second = MakeReaderMetrics(gauges, exporter, "second");
+        auto firstTopic = first->GetTopic("orders");
+        auto secondTopic = second->GetTopic("orders");
+        firstTopic->StartPartitionAssignment(11, 100);
+        secondTopic->StartPartitionAssignment(22, 50);
+        firstTopic->UpdateCommitOffsetLagMaxRequestedEnd(11, 107);
+        secondTopic->UpdateCommitOffsetLagMaxRequestedEnd(22, 53);
+        UNIT_ASSERT(gauges->Wait(4, 0));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"first/orders", 1}, {"second/orders", 1}},
+            {{"first/orders", 7}, {"second/orders", 3}}, true, true));
+
+        first->ResetPartitionAssignments();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"first/orders", 0}, {"second/orders", 1}},
+            {{"first/orders", 0}, {"second/orders", 3}}, true, true));
+        UNIT_ASSERT(gauges->Wait(4, 2));
+        firstTopic.reset();
+        first.reset();
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"second/orders", 1}}, {{"second/orders", 3}}, true, true));
+
+        auto replacement = MakeReaderMetrics(gauges, exporter, "first");
+        const auto topic = replacement->GetTopic("orders");
+        topic->StartPartitionAssignment(23, 50);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(23, 56);
+        UNIT_ASSERT(gauges->Wait(6, 2));
+        UNIT_ASSERT(AssignmentGaugesAre(f, {{"first/orders", 1}, {"second/orders", 1}},
+            {{"first/orders", 6}, {"second/orders", 3}}, true, true));
+    }
+}
+
+Y_UNIT_TEST_SUITE(TopicDurationHistogram) {
+    Y_UNIT_TEST(PublishesSecondsOnTheExportThread) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(0.25);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        std::thread recorder([&] { state.Histogram.Record(4.0); });
+        const auto recorderThread = recorder.get_id();
+        recorder.join();
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 2; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Registrations.size(), 1u);
+        const auto& registration = registry->Registrations.front();
+        UNIT_ASSERT(registration.Buckets == (std::vector<double>{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}));
+        UNIT_ASSERT(registration.Labels == DurationLabels);
+        UNIT_ASSERT_VALUES_EQUAL(registration.Description, std::string(DurationDescription));
+        UNIT_ASSERT_VALUES_EQUAL(registration.Unit, "s");
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{0.25, 4.0}));
+        auto threads = registry->RecordThreads;
+        threads.push_back(registration.Thread);
+        for (const auto thread : threads) {
+            UNIT_ASSERT(thread != std::this_thread::get_id());
+            UNIT_ASSERT(thread != recorderThread);
+        }
+    }
+
+    Y_UNIT_TEST(NullRegistrationIsAPermanentRefusal) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Refuse = true;
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Registrations.size() == 1; }));
+        state.Histogram.Record(2.0);
+        state.State.Exporter->Stop(); // the last pass visits the node again
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Registrations.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->Recorded, 0u);
+    }
+
+    Y_UNIT_TEST(ThrownRegistrationIsRetriedNextCycleWithItsSamples) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = 1;
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.5);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Registrations.size(), 2u);
+        UNIT_ASSERT(state.Exported() == std::vector<double>{1.5});
+    }
+
+    Y_UNIT_TEST(PendingSamplesAreOfferedWithinTheTurnBudget) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        for (int i = 0; i < 16'385; ++i) {
+            state.Histogram.Record(0.5);
+        }
+        state.State.Exporter->Start();
+
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 16'384; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(registry->Recorded, 16'384u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->LargestRecord, TMetricExporter::WorkPerTurn);
+        // The registration takes one unit of the first turn: 1023 values, 15 full turns, and the last one.
+        UNIT_ASSERT_VALUES_EQUAL(registry->RecordThreads.size(), 17u);
+    }
+
+    Y_UNIT_TEST(BatchIsRecordedUpToTheCap) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        state.Histogram.Record(std::vector<double>(16'383, 0.5));
+        state.Histogram.Record(std::vector<double>{1.0, 2.0});
+        state.State.Exporter->Start();
+
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 16'384; }));
+        state.State.Exporter->Stop();
+
+        const auto exported = state.Exported();
+        UNIT_ASSERT_VALUES_EQUAL(exported.size(), 16'384u);
+        UNIT_ASSERT_VALUES_EQUAL(exported.back(), 1.0);
+    }
+
+    Y_UNIT_TEST(FinalPassRegistrationThrowDropsTheBatch) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = std::numeric_limits<size_t>::max();
+        TDurationState state(registry);
+        state.Histogram.Record(1.0);
+        state.State.Exporter->Start();
+        state.State.Exporter->Stop(); // the last pass registers once more, and that throws too
+
+        UNIT_ASSERT(!registry->Registrations.empty());
+        UNIT_ASSERT_VALUES_EQUAL(registry->Recorded, 0u);
+    }
+
+    Y_UNIT_TEST(ThrownRecordManyIsNotOfferedAgain) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->RecordManyThrows = 1;
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        state.Histogram.Record(2.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 2; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{1.0, 2.0}));
+    }
+
+    Y_UNIT_TEST(FinalPassTakesSamplesRecordedBehindAWaitingBatch) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        registry->Throws = 1;
+        TDurationState state(registry);
+        state.Histogram.Record(1.0);
+        state.State.Exporter->Start();
+        UNIT_ASSERT(registry->Wait([&] { return registry->Registrations.size() == 1; })); // the batch waits for a retry
+        state.Histogram.Record(2.0);
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(state.Exported() == (std::vector<double>{1.0, 2.0}));
+    }
+
+    Y_UNIT_TEST(StopReleasesTheHandleOnTheExportThread) {
+        auto registry = std::make_shared<TDurationRegistry>();
+        TDurationState state(registry);
+        state.State.Exporter->Start();
+
+        state.Histogram.Record(1.0);
+        UNIT_ASSERT(registry->Wait([&] { return registry->Recorded == 1; }));
+        state.State.Exporter->Stop();
+
+        UNIT_ASSERT(registry->ReleaseThread != std::thread::id{});
+        UNIT_ASSERT(registry->ReleaseThread != std::this_thread::get_id());
     }
 }
 

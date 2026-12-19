@@ -77,6 +77,10 @@ public:
         return Proto->GetEnableShuffleElimination();
     }
 
+    bool EnablePartialQueryExecution() const {
+        return Proto->GetEnablePartialQueryExecution();
+    }
+
     ui32 DqChannelVersion() const {
         return Proto->GetDqChannelVersion();
     }

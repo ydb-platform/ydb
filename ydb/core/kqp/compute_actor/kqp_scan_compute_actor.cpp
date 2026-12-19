@@ -233,6 +233,12 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvRegisterFetcher::TPtr& ev)
     YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_COMPUTE, "Received TEvRegisterFetcher",
         {"sender", ev->Sender});
     Y_ABORT_UNLESS(Fetchers.emplace(ev->Sender).second);
+    if (State == NDqProto::COMPUTE_STATE_UNKNOWN) {
+        // Confirm registration so the fetcher timeout does not include time
+        // waiting for TEvRun. PollSources grants space on the first execution.
+        Send(ev->Sender, new TEvScanExchange::TEvAckData(0));
+        return;
+    }
     Send(ev->Sender, new TEvScanExchange::TEvAckData(CalculateFreeSpace()));
     ++AcksSent;
     ScanDataInFlight = true;
@@ -249,7 +255,7 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
 }
 
 void TKqpScanComputeActor::PollSources(ui64 prevFreeSpace) {
-    if (!ScanData || ScanData->IsFinished()) {
+    if (!ScanData || ScanData->IsFinished() || Fetchers.empty()) {
         return;
     }
     if (ScanDataInFlight) {

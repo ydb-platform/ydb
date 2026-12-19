@@ -32,7 +32,7 @@ TKqpScanFetcherActor::TKqpScanFetcherActor(const NKikimrKqp::TKqpSnapshot& snaps
     const std::optional<NScheduler::NHdrf::TFullPoolId>& schedulerPool,
     const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, const TShardsScanningPolicy& shardsScanningPolicy,
     TIntrusivePtr<TKqpCounters> counters, NWilson::TTraceId traceId,
-    const TCPULimits& cpuLimits, const bool useBatchPool)
+    const TCPULimits& cpuLimits, const bool useBatchPool, bool createSuspended)
     : Meta(meta)
     , ScanDataMeta(Meta)
     , RuntimeSettings(settings)
@@ -44,6 +44,7 @@ TKqpScanFetcherActor::TKqpScanFetcherActor(const NKikimrKqp::TKqpSnapshot& snaps
     , LockMode(lockMode)
     , CPULimits(cpuLimits)
     , UseBatchPool(useBatchPool)
+    , WaitingForCompute(createSuspended)
     , ComputeActorIds(std::move(computeActors))
     , Snapshot(snapshot)
     , ShardsScanningPolicy(shardsScanningPolicy)
@@ -99,14 +100,20 @@ void TKqpScanFetcherActor::Bootstrap() {
         {"computeActorsCount", ComputeActorIds.size()},
         {"pendingShardsCount", PendingShards.size()},
         {"selfId", SelfId()});
-    StartTableScan();
+    if (!WaitingForCompute) {
+        StartTableScan();
+    }
     Become(&TKqpScanFetcherActor::StateFunc);
     Schedule(PING_PERIOD, new NActors::TEvents::TEvWakeup());
 }
 
 void TKqpScanFetcherActor::HandleExecute(TEvScanExchange::TEvAckData::TPtr& ev) {
     RegistrationFinished = true;
-    YDB_LOG_ENSURE(ev->Get()->GetFreeSpace());
+    if (!ev->Get()->GetFreeSpace()) {
+        // A suspended compute actor has registered but cannot accept data yet.
+        // Another actor sharing this fetcher may already have resumed.
+        return;
+    }
     YDB_LOG_DEBUG("Received AckData from compute actor",
         {"event", "AckDataFromCompute"},
         {"logPrefix", LogPrefix},
@@ -118,6 +125,10 @@ void TKqpScanFetcherActor::HandleExecute(TEvScanExchange::TEvAckData::TPtr& ev) 
         {"inFlightScansCount", InFlightShards.GetScansCount()},
         {"inFlightShardsCount", InFlightShards.GetShardsCount()});
     InFlightComputes.OnComputeAck(ev->Sender, ev->Get()->GetFreeSpace());
+    if (WaitingForCompute) {
+        WaitingForCompute = false;
+        StartTableScan();
+    }
     CheckFinish();
 }
 

@@ -2083,7 +2083,7 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     SerializeCtxToMap(*GetMeta().UserRequestContext, *result->MutableRequestContext());
 
     result->SetDisableMetering(!enableMetering);
-    result->SetCreateSuspended(GetMeta().CreateSuspended);
+    result->SetCreateSuspended(GetMeta().CreateSuspended || task.Meta.CreateSuspended);
     FillTaskMeta(stageInfo, task, *result);
 }
 

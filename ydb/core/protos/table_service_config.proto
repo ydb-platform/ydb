@@ -691,4 +691,6 @@ message TTableServiceConfig {
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
     optional bool EnableHashJoinAny = 165 [default = false, (InvalidateCompileCache) = true];
+
+    optional bool EnablePartialQueryExecution = 166 [default = false, (InvalidateCompileCache) = true];
 };

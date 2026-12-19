@@ -734,10 +734,12 @@ struct TSyncComputeActorTestFixture: public NUnitTest::TBaseFixture {
         };
     }
 
+    TReportStatsSettings ReportSettings{TDuration::Seconds(1), TDuration::Seconds(1)};
+
     auto CreateTestSyncComputeActor(NDqProto::TDqTask& task, TComputeMemoryLimits memoryLimits, NDqProto::EDqStatsMode statsMode = NDqProto::DQ_STATS_MODE_PROFILE) {
         TComputeRuntimeSettings runtimeSettings;
         runtimeSettings.StatsMode = statsMode;
-        runtimeSettings.ReportStatsSettings = TReportStatsSettings{TDuration::Seconds(1), TDuration::Seconds(1)};
+        runtimeSettings.ReportStatsSettings = ReportSettings;
         auto actor = CreateDqComputeActor(
                 EdgeActor,
                 LogPrefix,
@@ -1804,6 +1806,31 @@ Y_UNIT_TEST_SUITE(TSyncComputeActorTest) {
 
         WaitForSinkFinished();
         UNIT_ASSERT_EQUAL_C(SinkState->Rows.load(), rows, "expected " << rows << " rows, got " << SinkState->Rows.load());
+    }
+
+    Y_UNIT_TEST_F(ResumedTaskStopsReportingAfterTermination, TSyncComputeActorTestFixture) {
+        NDqProto::TDqTask task;
+        GenerateSquareProgram(task, [](TExprContext& ctx) {
+            return ctx.MakeType<TDataExprType>(EDataSlot::Int32);
+        });
+        auto input = AddDummyInputChannel(task, InputChannelId);
+        AddMockSinkOutput(task);
+        task.SetCreateSuspended(true);
+        // Make every execution step eligible for a stats report, including the last one.
+        ReportSettings = {TDuration::Zero(), TDuration::Zero()};
+        const auto actor = CreateTestSyncComputeActor(task);
+        ActorSystem.GrabEdgeEvent<TEvDqCompute::TEvState>(EdgeActor); // Bootstrap
+
+        ui32 seqNo = 0;
+        SendFinish(actor, input, &seqNo);
+        ActorSystem.Send(actor, EdgeActor, new TEvDqCompute::TEvRun());
+        auto ev = ActorSystem.GrabEdgeEventIf<TEvDqCompute::TEvState>({EdgeActor}, [](const auto& event) {
+            return event->Get()->Record.GetState() != NDqProto::COMPUTE_STATE_EXECUTING;
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT(ev);
+        const auto& state = ev->Get()->Record;
+        UNIT_ASSERT_C(state.GetState() == NDqProto::COMPUTE_STATE_FINISHED, state.ShortDebugString());
+        UNIT_ASSERT(state.HasStats());
     }
 
     Y_UNIT_TEST_F(StreamingQuerySendStatsWithCreateSuspended, TSyncComputeActorTestFixture) {

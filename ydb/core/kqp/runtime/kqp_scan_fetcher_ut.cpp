@@ -10,6 +10,42 @@
 
 Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
 
+    Y_UNIT_TEST_TWIN(SuspendedScanWaitsForSpace, ResumeBeforeRegistration) {
+        using namespace NKikimr;
+        using namespace NKikimr::NKqp;
+        using NScanPrivate::TEvScanExchange;
+        NActors::TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto pipeCache = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipeCache);
+        const auto compute = runtime.AllocateEdgeActor();
+        const auto other = runtime.AllocateEdgeActor();
+        NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta meta;
+        auto& read = *meta.AddReads();
+        read.SetShardId(1001001);
+        read.AddKeyRanges();
+        const auto fetcher = runtime.Register(CreateKqpScanFetcher({}, {compute, other}, meta, {},
+            "/Root", {}, 42, {}, 0, {}, TShardsScanningPolicy(),
+            MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()), {}, TCPULimits(),
+            /* useBatchPool */ false, /* createSuspended */ true));
+        runtime.EnableScheduleForActor(fetcher, true);
+        runtime.GrabEdgeEvent<TEvScanExchange::TEvRegisterFetcher>(compute);
+        runtime.GrabEdgeEvent<TEvScanExchange::TEvRegisterFetcher>(other);
+        if (!ResumeBeforeRegistration) {
+            runtime.Send(fetcher, compute, new TEvScanExchange::TEvAckData(0));
+            // Suspension may outlast the fetcher's registration timeout.
+            UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(120)));
+            UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvScanExchange::TEvTerminateFromFetcher>(compute, TDuration::Seconds(1)));
+        }
+        runtime.Send(fetcher, compute, new TEvScanExchange::TEvAckData(1024));
+        const auto scan = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(1));
+        UNIT_ASSERT(scan && dynamic_cast<TEvDataShard::TEvKqpScan*>(scan->Get()->Ev.get()));
+        runtime.Send(fetcher, other, new TEvScanExchange::TEvAckData(0));
+        runtime.Send(fetcher, other, new TEvScanExchange::TEvAckData(1024));
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(1)));
+    }
+
+
     Y_UNIT_TEST_TWIN(SortedReadPolicySurvivesRetry, Reverse) {
         using namespace NKikimr;
         using namespace NKikimr::NKqp;

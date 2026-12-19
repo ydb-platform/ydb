@@ -727,6 +727,12 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
         {"snapshotStep", GetSnapshot().Step});
 
     PrepareCheckpoints();
+    if (!StreamingQuery && !UserRequestContext->IsStreamingQuery) {
+        PipelineScheduler.emplace();
+        if (!PipelineScheduler->Prepare(TasksGraph)) {
+            PipelineScheduler.reset();
+        }
+    }
 
     if (UnassignedTasks.empty() && TasksPerNode.size() == 1 && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
         // query affects a single key or shard, so it might be more effective
@@ -845,6 +851,11 @@ bool TKqpPlanner::AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::
             it->second.Set(state->GetStats());
         }
 
+        if (PipelineScheduler && !ShuttingDown && task.Meta.CreateSuspended &&
+            (!state || state->GetState() == NDqProto::COMPUTE_STATE_EXECUTING) && PipelineScheduler->IsReady(taskId)) {
+            RunSuspendedTask(task);
+        }
+
         if (PendingComputeTasks.empty() && StreamingQuery) {
             SendReadyState();
         }
@@ -864,7 +875,16 @@ bool TKqpPlanner::AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::
     return false;
 }
 
-bool TKqpPlanner::CompletedCA(ui64 taskId, TActorId computeActor) {
+void TKqpPlanner::RunSuspendedTask(const TTask& task) {
+    // Whichever happens last (first acknowledgement or pipeline release)
+    // sends the single Run event. Startup retries keep the original suspension flag.
+    if (task.ComputeActorId && !task.Meta.Completed) {
+        TlsActivationContext->Send(std::make_unique<IEventHandle>(task.ComputeActorId, ExecuterId,
+            new NDq::TEvDqCompute::TEvRun(), IEventHandle::FlagTrackDelivery, task.Id));
+    }
+}
+
+bool TKqpPlanner::CompletedCA(ui64 taskId, TActorId computeActor, bool success) {
     auto& task = TasksGraph.GetTask(taskId);
     if (task.Meta.Completed) {
         YQL_ENSURE(!PendingComputeActors.contains(computeActor));
@@ -872,6 +892,11 @@ bool TKqpPlanner::CompletedCA(ui64 taskId, TActorId computeActor) {
     }
 
     task.Meta.Completed = true;
+    if (success && PipelineScheduler && !ShuttingDown) {
+        for (ui64 ready : PipelineScheduler->OnTaskFinished(taskId)) {
+            RunSuspendedTask(TasksGraph.GetTask(ready));
+        }
+    }
     auto it = PendingComputeActors.find(computeActor);
     YQL_ENSURE(it != PendingComputeActors.end());
     LastStats.emplace_back(std::move(it->second));

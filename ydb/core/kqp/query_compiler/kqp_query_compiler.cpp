@@ -48,6 +48,76 @@ using namespace NYql::NNodes;
 
 namespace {
 
+// Only mark boundaries that can consume their input while the continuation is suspended.
+void ClassifyPipelineStage(const TDqPhyStage& stage, NKqpProto::TKqpPhyStage& proto) {
+    using TStage = NKqpProto::TKqpPhyStage;
+    const auto program = stage.Program();
+    VisitExpr(program.Body().Ptr(), [&](const TExprNode::TPtr& node) {
+        if (proto.GetPipelineBreaker() == TStage::UNSUPPORTED) {
+            return false;
+        }
+        if (node->IsCallable({"GraceJoinCore", "GraceSelfJoinCore", "DqPhyGraceJoin"})) {
+            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
+            return false;
+        }
+
+        // Match the WideCombiner and DqPhyHashCombine lowering rules. A numeric
+        // memory limit allows intermediate results before the input is exhausted.
+        i64 limit;
+        const bool finalAggregate = node->IsCallable("BlockMergeFinalizeHashed") ||
+            (node->IsCallable({"WideCombiner", "DqPhyHashCombine"}) &&
+                !TryFromString<i64>(node->Child(1)->Content(), limit));
+        const bool hashJoin = node->IsCallable({"ScalarHashJoinCore", "BlockHashJoinCore"});
+        if (!finalAggregate && !hashJoin && !node->IsCallable("MapJoinCore")) {
+            return true;
+        }
+        if (proto.GetPipelineBreaker() != TStage::NONE) {
+            // Multiple boundaries within one actor cannot be scheduled separately.
+            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
+            return false;
+        }
+        if (finalAggregate) {
+            if (stage.Inputs().Size() == 1 && proto.InputsSize() == 1) {
+                proto.SetPipelineBreaker(TStage::FINAL_AGGREGATION);
+            }
+            return true;
+        }
+
+        if (stage.Inputs().Size() != 2 || proto.InputsSize() != 2) {
+            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
+            return false;
+        }
+        // MapJoinCore builds its right dictionary. Hash joins default to right
+        // and can swap sides independently of the order of stage arguments.
+        ui32 build = 1;
+        if (hashJoin) {
+            const auto settings = node->IsCallable("ScalarHashJoinCore")
+                ? TDqScalarHashJoinCore(node).Settings()
+                : TDqBlockHashJoinCore(node).Settings();
+            for (const auto& setting : settings.Ref().Children()) {
+                if (setting->Head().Content() == "BuildSide" && setting->Child(1)->Content() == "Left") {
+                    build = 0;
+                }
+            }
+        }
+        auto uses = [&](ui32 side, ui32 arg) {
+            const auto* input = program.Args().Arg(arg).Ptr().Get();
+            return !!FindNode(node->ChildPtr(side), [&](const TExprNode::TPtr& n) {
+                return n.Get() == input;
+            });
+        };
+        const ui32 index = uses(build, 0) ? 0 : 1;
+        if (!uses(build, index) || uses(build, 1 - index) ||
+            uses(1 - build, index) || !uses(1 - build, 1 - index)) {
+            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
+            return false;
+        }
+        proto.SetPipelineBreaker(TStage::JOIN_BUILD);
+        proto.SetBuildInputIndex(index);
+        return true;
+    });
+}
+
 TString WrapRemoteEmbedderProgram(TStringBuf bytecode, const TTypeEnvironment& env) {
     // Wrap the compiled root so MiniKQL keeps all of the original lambda scopes.
     const auto program = DeserializeRuntimeNode(bytecode, env);
@@ -1255,6 +1325,8 @@ private:
         auto txSettings = TKqpPhyTxSettings::Parse(tx);
         YQL_ENSURE(txSettings.Type);
         txProto.SetType(GetPhyTxType(*txSettings.Type));
+        txProto.SetEnablePartialQueryExecution(Config->EnablePartialQueryExecution.Get().GetOrElse(
+            Config->GetEnablePartialQueryExecution()));
 
         bool hasEffectStage = false;
         bool hasPqSources = false;
@@ -1267,6 +1339,9 @@ private:
         for (const auto& stage : tx.Stages()) {
             physicalStageByID[stage.Ref().UniqueId()] = txProto.AddStages();
             CompileStage(stage, *physicalStageByID[stage.Ref().UniqueId()], ctx, stagesMap, rPredictor, tablesMap, physicalStageByID);
+            if (txProto.GetEnablePartialQueryExecution()) {
+                ClassifyPipelineStage(stage, *physicalStageByID.at(stage.Ref().UniqueId()));
+            }
             hasEffectStage |= physicalStageByID[stage.Ref().UniqueId()]->GetIsEffectsStage();
             stagesMap[stage.Ref().UniqueId()] = txProto.StagesSize() - 1;
             const auto* compiledStage = physicalStageByID[stage.Ref().UniqueId()];

@@ -1,3 +1,4 @@
+#include <ydb/services/persqueue_v1/actors/events.h>
 #include <ydb/services/persqueue_v1/actors/read_init_auth_actor.h>
 
 #include <ydb/core/testlib/basics/appdata.h>
@@ -83,6 +84,58 @@ namespace NKikimr::NGRpcProxy::V1 {
             UNIT_ASSERT_VALUES_EQUAL(topicConverter->GetPrimaryPath(), topicPath);
             UNIT_ASSERT_VALUES_EQUAL(topicConverter->GetOriginalPath(), streamPath);
             UNIT_ASSERT_VALUES_EQUAL(converter->GetPrimaryPath(), streamPath);
+        }
+
+        Y_UNIT_TEST(InvalidCdcChildrenCloseSession) {
+            for (const int childrenCount : {-1, 0, 2}) {
+                TTestBasicRuntime runtime;
+                TAppPrepare app;
+                runtime.Initialize(app.Unwrap());
+                const auto parent = runtime.AllocateEdgeActor();
+                const auto metaCache = runtime.AllocateEdgeActor();
+
+                const TString streamPath = "/Root/table/stream";
+                NPersQueue::TTopicNamesConverterFactory factory(true, "/Root", "");
+                const auto converter = factory.MakeDiscoveryConverter(streamPath, Nothing(), "", "/Root");
+                UNIT_ASSERT_C(converter->IsValid(), converter->GetReason());
+                NPersQueue::TTopicsToConverter topics;
+                topics.Topics.emplace(streamPath, converter);
+                runtime.Register(new TStartAuthActor(parent, metaCache, std::move(topics)));
+
+                auto firstRequest = runtime.GrabEdgeEvent<TEvMetaCache::TEvDescribeTopicsRequest>(metaCache);
+                auto result = std::make_shared<NSchemeCache::TSchemeCacheNavigate>();
+                auto& entry = result->ResultSet.emplace_back();
+                entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindCdcStream;
+                entry.Path = {"Root", "table", "stream"};
+                if (childrenCount >= 0) {
+                    auto children = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TListNodeEntry>();
+                    for (int i = 0; i < childrenCount; ++i) {
+                        children->Children.emplace_back(
+                            "topic" + ToString(i), TPathId(), NSchemeCache::TSchemeCacheNavigate::KindTopic);
+                    }
+                    entry.ListNodeEntry = children;
+                }
+                runtime.Send(new IEventHandle(
+                    firstRequest->Sender, metaCache,
+                    new TEvMetaCache::TEvDescribeTopicsResponse(std::move(firstRequest->Get()->Topics), result)));
+
+                auto close = runtime.GrabEdgeEvent<TEvPQProxy::TEvCloseSession>(parent, TDuration::Seconds(5));
+                UNIT_ASSERT(close);
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(close->Get()->ErrorCode),
+                    static_cast<int>(Ydb::PersQueue::ErrorCode::ERROR));
+                UNIT_ASSERT_STRING_CONTAINS(close->Get()->Reason, "could not retrieve child topic description");
+
+                // An empty edge queue throws instead of returning null. That is the
+                // expected outcome: the session was closed after the single describe.
+                bool secondDescribe = false;
+                try {
+                    TAutoPtr<IEventHandle> second;
+                    secondDescribe = runtime.GrabEdgeEvent<TEvMetaCache::TEvDescribeTopicsRequest>(
+                        second, TDuration::MilliSeconds(1)) != nullptr;
+                } catch (const TEmptyEventQueueException&) {
+                }
+                UNIT_ASSERT(!secondDescribe);
+            }
         }
     } // Y_UNIT_TEST_SUITE(ReadInitAndAuthActor)
 

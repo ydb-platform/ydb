@@ -2020,9 +2020,13 @@ private:
         return FromFirst<TEmptyConstraintNode, TChoppedConstraintNode, TPartOfChoppedConstraintNode, TUniqueConstraintNode, TPartOfUniqueConstraintNode, TDistinctConstraintNode, TPartOfDistinctConstraintNode, TVarIndexConstraintNode, TMultiConstraintNode>(input, output, ctx);
     }
 
-    TStatus SwitchWrap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
+    TStatus SwitchWrap(const TExprNode::TPtr& input, TExprNode::TPtr&, TExprContext& ctx) const {
         TStatus status = TStatus::Ok;
-        TDynBitMap outFromChildren; // children, from which take a multi constraint for output
+        // Indexed by the handler lambda's child position in Switch. A set bit means the
+        // input alternatives may supply rows to that handler. Without a Multi constraint,
+        // all handlers are candidates, and emptyInput handles a globally empty input.
+        TDynBitMap handlersWithInput;
+        const auto* emptyInput = input->Head().GetConstraint<TEmptyConstraintNode>();
         const auto inputStreaming = input->Head().GetConstraint<TStreamingConstraintNode>();
         const auto* inputVarIndex = input->Head().GetConstraint<TVarIndexConstraintNode>();
         const bool isVariantOutput = GetSeqItemType(*input->GetTypeAnn()).GetKind() == ETypeAnnotationKind::Variant;
@@ -2033,9 +2037,9 @@ private:
                 ui32 lambdaInputIndex = 0;
                 for (auto& child : input->Child(i)->Children()) {
                     const ui32 index = FromString<ui32>(child->Content());
-                    if (auto c = multi->GetItem(index)) {
+                    if (const auto* c = multi->GetItem(index); c && !emptyInput && !c->GetConstraint<TEmptyConstraintNode>()) {
                         items[lambdaInputIndex] = *c;
-                        outFromChildren.Set(i + 1);
+                        handlersWithInput.Set(i + 1);
                     }
                     ++lambdaInputIndex;
                 }
@@ -2055,8 +2059,11 @@ private:
                             argConstraints.push_back(inputStreaming);
                         }
                     }
-                } else if (inputStreaming) {
-                    argConstraints.push_back(inputStreaming);
+                } else {
+                    argConstraints.push_back(ctx.MakeConstraint<TEmptyConstraintNode>());
+                    if (inputStreaming) {
+                        argConstraints.push_back(inputStreaming);
+                    }
                 }
 
                 status = status.Combine(UpdateLambdaConstraints(input->ChildRef(++i), ctx, {argConstraints}));
@@ -2077,31 +2084,46 @@ private:
                 } else {
                     argConstraintsList = input->Head().GetAllConstraints();
                 }
-            } else if (inputStreaming) {
-                argConstraintsList.push_back(inputStreaming);
+            } else {
+                if (emptyInput) {
+                    argConstraintsList.push_back(emptyInput);
+                }
+                if (inputStreaming) {
+                    argConstraintsList.push_back(inputStreaming);
+                }
             }
 
             for (size_t i = 3; i < input->ChildrenSize(); i += 2) {
                 status = status.Combine(UpdateLambdaConstraints(input->ChildRef(i), ctx, {argConstraintsList}));
             }
-            outFromChildren.Set(0, input->ChildrenSize());
+            handlersWithInput.Set(0, input->ChildrenSize());
         }
 
         if (status != TStatus::Ok) {
             return status;
         }
 
-        const bool emptyInput = input->Head().GetConstraint<TEmptyConstraintNode>();
+        // Legacy Switch can run a handler on empty input. Only its output constraints
+        // can prove that it emits no rows in that mode.
+        const auto skipsHandler = [&](size_t i) {
+            return Types_.FixedSwitchBehavior && (emptyInput || !handlersWithInput.Test(i));
+        };
         bool hasStreamingInVariantOutput = false;
         bool hasStreamingDirectOutput = false;
         if (isVariantOutput) {
             ui32 outIndexOffset = 0;
             TMultiConstraintNode::TMapType multiItems;
             TVarIndexConstraintNode::TMapType remapItems;
-            bool emptyOut = true;
+            bool hasUnknownAlternatives = false;
             for (size_t i = 2; i < input->ChildrenSize(); i += 2) {
                 const auto lambda = input->Child(i + 1);
                 const auto& lambdaItemType = GetSeqItemType(*lambda->GetTypeAnn());
+                const bool variant = lambdaItemType.GetKind() == ETypeAnnotationKind::Variant;
+                const auto width = variant ? lambdaItemType.Cast<TVariantExprType>()->GetUnderlyingType()->Cast<TTupleExprType>()->GetSize() : 1U;
+                if (skipsHandler(i + 1) || lambda->GetConstraint<TEmptyConstraintNode>()) {
+                    outIndexOffset += width;
+                    continue;
+                }
 
                 if (inputVarIndex) {
                     if (auto varIndex = lambda->GetConstraint<TVarIndexConstraintNode>()) {
@@ -2123,25 +2145,26 @@ private:
                     }
                 }
 
-                const bool lambdaEmpty = lambda->GetConstraint<TEmptyConstraintNode>();
-                if (!lambdaEmpty) {
-                    emptyOut = false;
-                }
-                if (lambdaItemType.GetKind() == ETypeAnnotationKind::Variant) {
-                    if (!emptyInput && outFromChildren.Test(i + 1)) {
-                        if (auto multi = lambda->GetConstraint<TMultiConstraintNode>()) {
-                            for (auto& item : multi->GetItems()) {
+                if (variant) {
+                    if (const auto* multi = lambda->GetConstraint<TMultiConstraintNode>()) {
+                        for (const auto& item : multi->GetItems()) {
+                            if (!item.second.GetConstraint<TEmptyConstraintNode>()) {
                                 multiItems.insert_unique(std::make_pair(outIndexOffset + item.first, item.second));
                             }
                         }
+                    } else {
+                        hasUnknownAlternatives = true;
+                        if (input->ChildrenSize() > 4) {
+                            // Keep this handler's possible outputs when combining it with other handlers.
+                            for (ui32 j = 0; j < width; ++j) {
+                                multiItems.insert_unique(std::make_pair(outIndexOffset + j, TConstraintSet{}));
+                            }
+                        }
                     }
-                    outIndexOffset += lambdaItemType.Cast<TVariantExprType>()->GetUnderlyingType()->Cast<TTupleExprType>()->GetSize();
                 } else {
-                    if (!emptyInput && outFromChildren.Test(i + 1) && !lambdaEmpty) {
-                        multiItems[outIndexOffset] = lambda->GetConstraintSet();
-                    }
-                    ++outIndexOffset;
+                    multiItems[outIndexOffset] = lambda->GetConstraintSet();
                 }
+                outIndexOffset += width;
             }
 
             if (inputVarIndex && !remapItems.empty()) {
@@ -2163,21 +2186,23 @@ private:
                     return !!item.second.template GetConstraint<TStreamingConstraintNode>();
                 });
                 input->AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(std::move(multiItems)));
-            }
-            if (emptyOut) {
+            } else if (!hasUnknownAlternatives) {
                 input->AddConstraint(ctx.MakeConstraint<TEmptyConstraintNode>());
             }
         } else {
             YQL_ENSURE(input->ChildrenSize() == 4);
             hasStreamingDirectOutput = input->Child(3)->GetConstraint<TStreamingConstraintNode>();
             input->CopyConstraints(*input->Child(3));
+            if (skipsHandler(3) && !input->GetConstraint<TEmptyConstraintNode>()) {
+                input->AddConstraint(ctx.MakeConstraint<TEmptyConstraintNode>());
+            }
         }
 
         if (hasStreamingInVariantOutput || (inputStreaming && !hasStreamingDirectOutput)) {
             input->AddConstraint(ctx.MakeConstraint<TStreamingConstraintNode>());
         }
 
-        return FromFirst<TEmptyConstraintNode>(input, output, ctx);
+        return TStatus::Ok;
     }
 
     TStatus VisitWrap(const TExprNode::TPtr& input, TExprNode::TPtr&, TExprContext& ctx) const {

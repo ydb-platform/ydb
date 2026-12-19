@@ -1025,6 +1025,57 @@ Y_UNIT_TEST(EmptyForMissingMultiOut) {
     CheckConstraint<TMultiConstraintNode>(exprRoot, "FlatMap", "Multi(0:{})");
 }
 
+Y_UNIT_TEST(SwitchEmptyInputConstraints) {
+    struct TCase {
+        const char* Input;
+        const char* Handlers;
+        const char* ExpectedEmpty;
+        const char* ExpectedMulti;
+    };
+    const TCase cases[] = {
+        {"empty", "'('0) constant", "Empty", ""},
+        {"rows", "'('0) unknownVariants", "", ""},
+        {"empty", "'('0) identity '('0) identity", "Empty", ""},
+        {"empty", "'('0) constant '('0) identity", "Empty", ""},
+        {"(Mux '(empty empty))", "'('0) constant '('1) constant", "Empty", ""},
+        {"(Mux '(empty rows))", "'('0) constant '('1) constant", "", "Multi(1:{})"},
+        {"(Mux '(empty rows))", "'('0) constant '('1) constantEmpty", "Empty", ""},
+        {"(Mux '(empty rows empty))", "'('0 '2) unknownVariants '('1) constant", "", "Multi(2:{})"},
+        {"(Mux '(empty rows empty))", "'('0 '2) constant", "Empty", ""},
+        {"(Mux '(empty rows empty))", "'('0 '2) constant '('0) identity", "Empty", ""},
+        {"(Mux '(empty rows empty))", "'('0 '2) unknownVariants '('1) identity", "", "Multi(2:{})"},
+        {"(Mux '(empty rows empty))", "'('0 '1) identity '('2) constant", "", "Multi(1:{})"},
+        {"(Mux '(empty rows))", "'('0) identity '('1) unknownVariants", "", "Multi(1:{},2:{})"},
+        {"explicitEmpty", "'('1) constant", "Empty", ""},
+        {"explicitEmpty", "'('1 '0) identity", "", "Multi(1:{})"},
+    };
+    const TParseAndAnnotateSettings settings{
+        .ConfigureTypes = [](TTypeAnnotationContext& types) { types.FixedSwitchBehavior = true; },
+    };
+    for (const auto& test : cases) {
+        const auto program = Sprintf(R"((
+            (let empty (List (ListType (DataType 'String))))
+            (let rows (AsList (String 'value)))
+            (let vt (VariantType (TupleType (DataType 'String) (DataType 'String))))
+            (let explicitEmpty (AssumeConstraints (AsList (Variant (String 'value) '0 vt))
+                '"{\"Multi\"=[[0u;{}];[1u;{\"Empty\"=#}]]}"))
+            (let identity (lambda '(items) items))
+            (let constant (lambda '(unused) (Iterator rows)))
+            (let constantEmpty (lambda '(unused) (Iterator empty)))
+            (let unknownVariants (lambda '(unused) (Iterator (Unpickle (ListType vt)
+                (Pickle (AsList (Variant (String 'value) '0 vt)))))))
+            (let result (Switch (Iterator %s) '0 %s))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))", test.Input, test.Handlers);
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx, settings);
+        CheckConstraint<TEmptyConstraintNode>(root, "Switch", test.ExpectedEmpty);
+        CheckConstraint<TMultiConstraintNode>(root, "Switch", test.ExpectedMulti);
+    }
+}
+
 Y_UNIT_TEST(SwitchWithReplicate) {
     const auto s = R"((
 (let res (DataSink 'result))
@@ -4041,11 +4092,11 @@ Y_UNIT_TEST(StreamingEventTimeThroughIf) {
         TStringBuf Constraint;
     };
     for (const auto& [body, constraint] : std::vector<TTestCase>{
-             {"(If predicate item (EmptyFrom item))", "Streaming(time)"},
-             {"(If predicate (EmptyFrom item) item)", "Streaming(time)"},
-             {"(If predicate item (Nothing (TypeOf item)))", "Streaming(time)"},
-             {"(If predicate item item)", "Streaming(time)"},
-             {"(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", "Streaming"},
+             {.Body = "(If predicate item (EmptyFrom item))", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate (EmptyFrom item) item)", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item (Nothing (TypeOf item)))", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item item)", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", .Constraint = "Streaming"},
          }) {
         const TString program = TStringBuilder() << R"((
             (let data (AsList (AsStruct

@@ -1394,6 +1394,20 @@
             "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_select_yql-from_values-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[select_yql-group_by_alias_where_join-2025_02_before-Debug]": [
+        {
+            "checksum": "809f330fed403e4bad13e8daba5f6ac2",
+            "size": 5610,
+            "uri": "https://{canondata_backend}/1937424/5c442d9db0bda37ade475341d187e76ac6e6961a/resource.tar.gz#test.test_select_yql-group_by_alias_where_join-2025_02_before-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join-2025_02_before-Results]": [
+        {
+            "checksum": "e5ae3915607feb900c6fd4f4448f8038",
+            "size": 10957,
+            "uri": "https://{canondata_backend}/1889210/38806b65e51c106acc5bd93bebeb93c2b8b67bbd/resource.tar.gz#test.test_select_yql-group_by_alias_where_join-2025_02_before-Results_/results.txt"
+        }
+    ],
     "test.test[select_yql-grouping_sets_a_explicit_tuple-default.txt-Debug]": [
         {
             "checksum": "391478dc0e032b042c162a3229d96e1e",
@@ -1420,6 +1434,20 @@
             "checksum": "a2f4c38db050c668bc51a9bca737055d",
             "size": 981,
             "uri": "https://{canondata_backend}/1925842/9e0ede8ecc1b0efe0ac30821aefa1b6d024e36a4/resource.tar.gz#test.test_select_yql-join_on_merged_key_identity-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-join_using_types-default.txt-Debug]": [
+        {
+            "checksum": "5bdda57ca1f323aec7650f9811bc3074",
+            "size": 6718,
+            "uri": "https://{canondata_backend}/1775319/23fea60f01f508032b3b88e7ae08174128b2c785/resource.tar.gz#test.test_select_yql-join_using_types-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-join_using_types-default.txt-Results]": [
+        {
+            "checksum": "6de41f90ad38229ee1d94fd726f9b084",
+            "size": 35308,
+            "uri": "https://{canondata_backend}/1775319/23fea60f01f508032b3b88e7ae08174128b2c785/resource.tar.gz#test.test_select_yql-join_using_types-default.txt-Results_/results.txt"
         }
     ],
     "test.test[select_yql-join_v1_compat_inner_star_legacy-default.txt-Debug]": [

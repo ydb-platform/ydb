@@ -71,14 +71,30 @@ Y_UNIT_TEST_SUITE(KqpPipelineScheduler) {
         g.Add({3});
         UNIT_ASSERT(g.Prepare({2, 1, 1, 1, 1}));
         g.CheckSuspended({4, 5, 6});
-        UNIT_ASSERT(g.Scheduler.OnTaskFinished(2).empty());
-        UNIT_ASSERT(g.Scheduler.OnTaskFinished(1) == TVector<ui64>{5});
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(2) == TVector<ui64>{5});
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(1).empty());
         UNIT_ASSERT(!g.Scheduler.IsReady(4));
         auto ready = g.Scheduler.OnTaskFinished(3);
         Sort(ready);
         UNIT_ASSERT_VALUES_EQUAL(ready.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(ready[0], 4);
         UNIT_ASSERT_VALUES_EQUAL(ready[1], 6);
+    }
+
+    Y_UNIT_TEST(FirstDirectInputTaskReleasesContinuationOnce) {
+        TGraph g;
+        g.Add();
+        g.Add({0});
+        g.Add({1}, TStage::FINAL_AGGREGATION);
+        g.Add({2});
+        UNIT_ASSERT(g.Prepare({2, 2, 1, 1}));
+        g.CheckSuspended({6});
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(1).empty());
+        UNIT_ASSERT(!g.Scheduler.IsReady(6));
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(4) == TVector<ui64>{6});
+        UNIT_ASSERT(g.Scheduler.IsReady(6));
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(3).empty());
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(2).empty());
     }
 
     Y_UNIT_TEST(IndependentBuilds) {

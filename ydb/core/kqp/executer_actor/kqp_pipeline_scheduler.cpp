@@ -29,6 +29,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
     struct TVisit {
         ui32 Stage;
         size_t Pipeline;
+        bool FeedsBreaker = false;
     };
     TVector<TVisit> stack{{tx->GetResults(0).GetConnection().GetStageIndex(), 0}};
     TVector<bool> visited(stages.size());
@@ -36,7 +37,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
     Pipelines.emplace_back();
     Tasks.resize(graph.GetTasks().size() + 1);
     while (!stack.empty()) {
-        const auto [index, continuation] = stack.back();
+        const auto [index, continuation, feedsBreaker] = stack.back();
         stack.pop_back();
         if (index >= visited.size() || visited[index]) {
             return fallback("shared or invalid stage");
@@ -71,17 +72,20 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
                 return fallback("GraceJoin or unsupported stage");
         }
 
-        // A breaker consumes its input in the prerequisite but only finishes
-        // in the continuation. Waiting for its completion here would deadlock.
+        // Only a direct input to the breaker can release its continuation.
+        // A nested breaker may itself be that input.
         for (ui64 taskId : it->second.Tasks) {
-            Tasks[taskId] = {start, continuation};
+            Tasks[taskId].Start = start;
             Pipelines[start].Tasks.push_back(taskId);
-            ++Pipelines[continuation].Remaining;
+            if (feedsBreaker) {
+                Tasks[taskId].Finish = continuation;
+                Pipelines[continuation].WaitingForInputTask = true;
+            }
         }
         for (const auto& input : stage.GetInputs()) {
             const bool probe = stage.GetPipelineBreaker() == TStage::JOIN_BUILD &&
                 input.GetInputIndex() != stage.GetBuildInputIndex();
-            stack.push_back({input.GetStageIndex(), probe ? continuation : start});
+            stack.push_back({input.GetStageIndex(), probe ? continuation : start, start != continuation && !probe});
         }
     }
     if (count != stages.size() || Pipelines.size() == 1) {
@@ -92,7 +96,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
     // which tasks should be created suspended.
     for (size_t i = Pipelines.size() - 1; i > 0; --i) {
         const auto& pipeline = Pipelines[i];
-        if (!pipeline.Remaining && !pipeline.Dependencies) {
+        if (!pipeline.WaitingForInputTask && !pipeline.Dependencies) {
             --Pipelines[pipeline.Continuation].Dependencies;
         }
     }
@@ -110,9 +114,11 @@ bool TKqpPipelineScheduler::IsReady(ui64 taskId) const {
 TVector<ui64> TKqpPipelineScheduler::OnTaskFinished(ui64 taskId) {
     TVector<ui64> ready;
     size_t index = Tasks[taskId].Finish;
-    Y_DEBUG_ABORT_UNLESS(Pipelines[index].Remaining);
-    --Pipelines[index].Remaining;
-    while (index && !Pipelines[index].Remaining && !Pipelines[index].Dependencies) {
+    if (!index || !Pipelines[index].WaitingForInputTask) {
+        return ready;
+    }
+    Pipelines[index].WaitingForInputTask = false;
+    while (index && !Pipelines[index].WaitingForInputTask && !Pipelines[index].Dependencies) {
         YDB_LOG_DEBUG("Query pipeline finished", {"pipeline", index});
         index = Pipelines[index].Continuation;
         auto& next = Pipelines[index];

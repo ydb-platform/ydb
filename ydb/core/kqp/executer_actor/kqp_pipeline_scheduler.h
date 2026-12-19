@@ -19,13 +19,13 @@ private:
     struct TPipeline {
         size_t Continuation = 0;
         size_t Dependencies = 0;
-        size_t Remaining = 0;
+        bool WaitingForInputTask = false;
         TVector<ui64> Tasks;
     };
 
     struct TTask {
         size_t Start = 0;
-        size_t Finish = 0;
+        size_t Finish = 0; // Zero means this task cannot release a continuation.
     };
 
     TVector<TPipeline> Pipelines;

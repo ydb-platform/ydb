@@ -10,7 +10,8 @@
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
-#include <util/generic/hash_multi_map.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/strbuf.h>
 
 #include <memory>
@@ -97,10 +98,10 @@ private:
     };
 
     struct TResponseContext {
-        using TIncomingOrderId = ui64;
-        THashMultiMap<TString, TIncomingOrderId> Secrets;
+        TVector<TString> Secrets;
         NThreading::TPromise<NKqp::TEvDescribeSecretsResponse::TDescription> Result;
         size_t FilledSecretsCnt = 0;
+        TString InvalidatedSecret;
     };
 
     struct TRequestContext {
@@ -145,7 +146,7 @@ private:
     bool HandleSchemeCacheErrorsIfAny(const ui64& requestId, NSchemeCache::TSchemeCacheNavigate& result);
     bool HandleSchemeShardErrorsIfAny(const ui64& requestId, const NKikimrScheme::TEvDescribeSchemeResult& record);
     void FillResponseIfFinished(const ui64& requestId, const TResponseContext& responseCtx);
-    bool ScheduleSchemeCacheRetry(const ui64& requestId, const TString& unresolvedSecretPath);
+    void RetrySchemeCacheOrFail(ui64 requestId, const TString& secretPath);
     bool ScheduleSchemeShardRetry(const ui64& requestId, const TString& secretPath);
 
 public:
@@ -195,6 +196,7 @@ private:
     THashMap<ui64, TResponseContext> ResolveInFlight;
     THashMap<TString, TVersionedSecret> VersionedSecrets;
     THashMap<TString, TActorId> SchemeBoardSubscribers;
+    THashMap<TString, THashSet<ui64>> RequestsBySecret;
     ISecretUpdateListener* SecretUpdateListener = nullptr;
     ISchemeCacheStatusGetter* SchemeCacheStatusGetter = nullptr;
     ISchemeShardStatusGetter* SchemeShardStatusGetter = nullptr;

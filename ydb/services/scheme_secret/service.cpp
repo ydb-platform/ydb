@@ -308,6 +308,10 @@ void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
 
     auto respIt = ResolveInFlight.find(requestId);
     Y_ENSURE(respIt != ResolveInFlight.end(), "such requestId is not registered");
+    if (!respIt->second.InvalidatedSecret.empty()) {
+        RetrySchemeCacheOrFail(requestId, respIt->second.InvalidatedSecret);
+        return;
+    }
 
     TAutoPtr<NSchemeCache::TSchemeCacheNavigate> request = ev->Get()->Request;
     if (HandleSchemeCacheErrorsIfAny(requestId, *request)) {
@@ -369,6 +373,12 @@ void TDescribeSchemaSecretsService::HandleSchemeShardResponse(
         return;
     }
 
+    if (!respIt->second.InvalidatedSecret.empty()) {
+        ++respIt->second.FilledSecretsCnt;
+        FillResponseIfFinished(requestId, respIt->second);
+        return;
+    }
+
     const auto& rec = ev->Get()->GetRecord();
     if (HandleSchemeShardErrorsIfAny(requestId, rec)) {
         return;
@@ -400,6 +410,16 @@ void TDescribeSchemaSecretsService::FillResponse(const ui64& requestId,
 ) {
     auto respIt = ResolveInFlight.find(requestId);
     Y_ENSURE(respIt != ResolveInFlight.end(), "Unregistered requestId: " << ToString(requestId));
+    for (const TString& path : respIt->second.Secrets) {
+        auto it = RequestsBySecret.find(path);
+        if (it == RequestsBySecret.end()) {
+            continue;
+        }
+        it->second.erase(requestId);
+        if (it->second.empty()) {
+            RequestsBySecret.erase(it);
+        }
+    }
     respIt->second.Result.SetValue(response);
     ResolveInFlight.erase(respIt);
     RequestsInFlight.erase(requestId);
@@ -412,9 +432,11 @@ void TDescribeSchemaSecretsService::Bootstrap() {
 
 void TDescribeSchemaSecretsService::SaveIncomingRequestInfo(const TEvResolveSecret& ev) {
     TResponseContext ctx;
-    for (size_t i = 0; i < ev.SecretNames.size(); ++i) {
-        ctx.Secrets.emplace(ev.SecretNames[i], i);
-        ctx.Result = ev.Promise;
+    ctx.Result = ev.Promise;
+    ctx.Secrets.reserve(ev.SecretNames.size());
+    for (const TString& name : ev.SecretNames) {
+        const TString& path = ctx.Secrets.emplace_back(CanonizePath(name));
+        RequestsBySecret[path].insert(LastRequestId);
     }
     ResolveInFlight[LastRequestId] = std::move(ctx);
 
@@ -422,6 +444,9 @@ void TDescribeSchemaSecretsService::SaveIncomingRequestInfo(const TEvResolveSecr
 }
 
 void TDescribeSchemaSecretsService::SendSchemeCacheRequests(const TEvResolveSecret& ev, const ui64 requestId) {
+    auto& response = ResolveInFlight.at(requestId);
+    response.FilledSecretsCnt = 0;
+    response.InvalidatedSecret.clear();
     const auto userToken = ev.UserToken;
     TAutoPtr<NSchemeCache::TSchemeCacheNavigate> request(new NSchemeCache::TSchemeCacheNavigate());
     for (const auto& secretName : ev.SecretNames) {
@@ -525,24 +550,7 @@ bool TDescribeSchemaSecretsService::HandleSchemeCacheErrorsIfAny(const ui64& req
     }
 
     if (retryableError) {
-        if (ScheduleSchemeCacheRetry(requestId, firstUnresolvedPath)) {
-            return true;
-        }
-
-        // no more retries
-        YDB_LOG_NOTICE("Retry limit exceeded for secret",
-            {"event", "TEvNavigateKeySetResult"},
-            {"requestId", requestId},
-            {"secret", firstUnresolvedPath}
-        );
-        FillResponse(
-            requestId,
-            NKqp::TEvDescribeSecretsResponse::TDescription(
-                Ydb::StatusIds::UNAVAILABLE,
-                { NYql::TIssue(TStringBuilder() << "Retry limit exceeded for secret `" << firstUnresolvedPath << "`") }
-            )
-        );
-
+        RetrySchemeCacheOrFail(requestId, firstUnresolvedPath);
         return true;
     }
 
@@ -600,9 +608,7 @@ bool TDescribeSchemaSecretsService::HandleSchemeShardErrorsIfAny(
     return true;
 }
 
-bool TDescribeSchemaSecretsService::ScheduleSchemeCacheRetry(const ui64& requestId,
-    const TString& unresolvedSecretPath
-) {
+void TDescribeSchemaSecretsService::RetrySchemeCacheOrFail(ui64 requestId, const TString& secretPath) {
     auto requestIt = RequestsInFlight.find(requestId);
     Y_ENSURE(requestIt != RequestsInFlight.end(), "Unregistered requestId: " << ToString(requestId));
 
@@ -612,17 +618,28 @@ bool TDescribeSchemaSecretsService::ScheduleSchemeCacheRetry(const ui64& request
     }
 
     if (const auto delay = requestIt->second.SchemeCacheRetryState->GetNextRetryDelay()) {
-        YDB_LOG_NOTICE("Secret not found. Request will be retried",
+        YDB_LOG_NOTICE("Secret is unavailable. Request will be retried",
             {"event", "TEvNavigateKeySetResult"},
             {"requestId", requestId},
-            {"secret", unresolvedSecretPath},
+            {"secret", secretPath},
             {"retryDelay", *delay}
         );
         this->Schedule(*delay, new TEvResolveSecretSchemeCacheRetry(requestId));
-        return true;
+        return;
     }
 
-    return false;
+    YDB_LOG_NOTICE("Retry limit exceeded for secret",
+        {"event", "TEvNavigateKeySetResult"},
+        {"requestId", requestId},
+        {"secret", secretPath}
+    );
+    FillResponse(
+        requestId,
+        NKqp::TEvDescribeSecretsResponse::TDescription(
+            Ydb::StatusIds::UNAVAILABLE,
+            { NYql::TIssue(TStringBuilder() << "Retry limit exceeded for secret `" << secretPath << "`") }
+        )
+    );
 }
 
 bool TDescribeSchemaSecretsService::ScheduleSchemeShardRetry(const ui64& requestId, const TString& secretPath) {
@@ -655,12 +672,16 @@ void TDescribeSchemaSecretsService::FillResponseIfFinished(const ui64& requestId
         return;
     }
 
-    std::vector<TString> secretValues;
-    secretValues.resize(responseCtx.Secrets.size());
+    if (!responseCtx.InvalidatedSecret.empty()) {
+        RetrySchemeCacheOrFail(requestId, responseCtx.InvalidatedSecret);
+        return;
+    }
+
+    std::vector<TString> secretValues(responseCtx.Secrets.size());
     std::vector<NKqp::TSecretRevision> revisions(responseCtx.Secrets.size());
-    for (const auto& secret : responseCtx.Secrets) {
-        const auto& secretPath = secret.first;
-        auto it = VersionedSecrets.find(secret.first);
+    for (size_t i = 0; i < responseCtx.Secrets.size(); ++i) {
+        const TString& secretPath = responseCtx.Secrets[i];
+        auto it = VersionedSecrets.find(secretPath);
         if (it == VersionedSecrets.end()) {
             YDB_LOG_NOTICE("FillResponseIfFinished: secret was dropped during request",
                 {"requestId", requestId},
@@ -676,9 +697,8 @@ void TDescribeSchemaSecretsService::FillResponseIfFinished(const ui64& requestId
             return;
         }
 
-        Y_ENSURE(secret.second < secretValues.size());
-        secretValues[secret.second] = it->second.Value;
-        revisions[secret.second] = NKqp::TSecretRevision{it->second.PathOwnerId, it->second.PathId, it->second.SecretVersion};
+        secretValues[i] = it->second.Value;
+        revisions[i] = NKqp::TSecretRevision{it->second.PathOwnerId, it->second.PathId, it->second.SecretVersion};
     }
     FillResponse(requestId, NKqp::TEvDescribeSecretsResponse::TDescription(std::move(secretValues), std::move(revisions)));
 }
@@ -689,15 +709,25 @@ void TDescribeSchemaSecretsService::HandleNotifyUpdate(TSchemeBoardEvents::TEvNo
 
 void TDescribeSchemaSecretsService::HandleNotifyDelete(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev) {
     const TString& secretName = CanonizePath(ev->Get()->Path);
+    const auto subscriberIt = SchemeBoardSubscribers.find(secretName);
+    if (subscriberIt == SchemeBoardSubscribers.end() || subscriberIt->second != ev->Sender) {
+        return;
+    }
+
+    VersionedSecrets.erase(secretName);
+    if (const auto* requests = RequestsBySecret.FindPtr(secretName)) {
+        for (ui64 requestId : *requests) {
+            ResolveInFlight.at(requestId).InvalidatedSecret = secretName;
+        }
+    }
+    if (!ev->Get()->Strong) {
+        return;
+    }
 
     if (SecretUpdateListener) {
         SecretUpdateListener->HandleNotifyDelete(secretName);
     }
 
-    VersionedSecrets.erase(secretName);
-
-    const auto subscriberIt = SchemeBoardSubscribers.find(secretName);
-    Y_ENSURE(subscriberIt != SchemeBoardSubscribers.end());
     Send(subscriberIt->second, new TEvents::TEvPoisonPill());
     SchemeBoardSubscribers.erase(subscriberIt);
 }

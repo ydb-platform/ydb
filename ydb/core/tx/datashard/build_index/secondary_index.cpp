@@ -151,9 +151,7 @@ protected:
     TUploadStatus UploadStatus;
 
     const bool DisableChangeCollection;
-    virtual const NTxProxy::TColumnBuildTarget* GetColumnBuildTarget() const {
-        return nullptr;
-    }
+    std::optional<NTxProxy::TColumnBuildTarget> ColumnBuild;
 
     TBuildScanUpload(ui64 buildIndexId,
                      const TString& databaseName,
@@ -281,7 +279,7 @@ public:
 
         UploadStatusToMessage(progress->Record);
 
-        if (GetColumnBuildTarget() && progress->Record.GetStatus() != NKikimrIndexBuilder::ABORTED) {
+        if (ColumnBuild && progress->Record.GetStatus() != NKikimrIndexBuilder::ABORTED) {
             // Durable terminal replies repair missing or reordered transient progress.
             progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
             if (!LastUploadedKey.GetBuffer().empty()) {
@@ -372,7 +370,7 @@ protected:
             {"senderActorId", ev->Sender});
 
         // A completed or retried generated upload may deliver its response again.
-        if (GetColumnBuildTarget() && Uploader != ev->Sender) {
+        if (ColumnBuild && Uploader != ev->Sender) {
             return;
         }
 
@@ -390,7 +388,7 @@ protected:
         }
 
         UploadStatus.StatusCode = ev->Get()->Status;
-        if (GetColumnBuildTarget()) {
+        if (ColumnBuild) {
             // Generated progress describes the acknowledged batch. Keep only the current
             // attempt's diagnostics for progress and terminal failures.
             UploadStatus.Issues = ev->Get()->Issues;
@@ -482,9 +480,9 @@ protected:
             {"debug", Debug()});
 
         IActor* actor;
-        if (const auto* columnBuild = GetColumnBuildTarget()) {
+        if (ColumnBuild) {
             actor = NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
-                UploadColumnsTypes, WriteBuf.GetRowsData(), *columnBuild);
+                UploadColumnsTypes, WriteBuf.GetRowsData(), *ColumnBuild);
         } else {
             actor = NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
                 UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,
@@ -534,12 +532,10 @@ class TGeneratedColumnScan final
     };
 
     const NKikimrConfig::TGeneratedColumnBuildConfig Config;
-    const NTxProxy::TColumnBuildTarget ColumnBuild;
     const ui64 MaxSerializedKeyBytes = NLimits::MaxWriteKeySize + sizeof(ui16) + KeyTypes.size() * sizeof(ui32);
 
     TString Bytecode;
     TVector<NGeneratedColumns::TRowColumn> InputSchema;
-    TVector<ui32> InputColumnIds;
     NGeneratedColumns::TRowColumn OutputSchema;
     TVector<TInputColumn> InputColumns;
     TVector<TCell> InputCells;
@@ -558,11 +554,10 @@ public:
                          const TColumnsTags& tags,
                          const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true)
-        , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild())
-        , ColumnBuild{buildIndexId, columnBuildSettings.column(0).GetColumnId(), dataShardId} {
+        , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild()) {
         Y_ENSURE(columnBuildSettings.columnSize() == 1);
-        UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
         const auto& column = columnBuildSettings.column(0);
+        ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, column.GetColumnId(), dataShardId};
         const auto bytecodeBytes = column.GetGeneratedProgram().size();
         if (!Config.GetMaxInputRowBytes() || !Config.GetMaxResultRowBytes()
             || !Config.GetProgramMemoryLimitBytes()) {
@@ -578,7 +573,7 @@ public:
             SetBuildError("Generated column program lists too many dependencies");
             return;
         }
-        OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild.ColumnId));
+        OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild->ColumnId));
         for (const auto& name : dependencies) {
             const auto* id = tags.FindPtr(name);
             if (!id) {
@@ -587,7 +582,13 @@ public:
             }
 
             InputSchema.push_back(MakeColumnSchema(tableInfo.Columns.at(*id)));
-            InputColumnIds.push_back(*id);
+            const size_t keyPosition = FindIndex(KeyColumnIds, *id);
+            if (keyPosition < KeyColumnIds.size()) {
+                InputColumns.push_back({keyPosition, true});
+            } else {
+                InputColumns.push_back({ScanTags.size(), false});
+                ScanTags.push_back(*id);
+            }
         }
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         Bytecode = column.GetGeneratedProgram();
@@ -611,16 +612,6 @@ public:
 
 private:
     bool PrepareProgram() {
-        for (ui32 id : std::exchange(InputColumnIds, {})) {
-            const size_t keyPosition = FindIndex(KeyColumnIds, id);
-            if (keyPosition < KeyColumnIds.size()) {
-                InputColumns.push_back({keyPosition, true});
-            } else {
-                InputColumns.push_back({ScanTags.size(), false});
-                ScanTags.push_back(id);
-            }
-        }
-
         const TAlignedPagePoolCounters counters(AppData()->Counters, "generated_column_backfill");
         auto result = NGeneratedColumns::PrepareRowProgram(
             Bytecode, InputSchema, OutputSchema, *AppData()->FunctionRegistry, Config.GetProgramMemoryLimitBytes(), &counters);
@@ -685,12 +676,8 @@ private:
         return Program->Evaluate(InputCells, limit - keyBytes);
     }
 
-    const NTxProxy::TColumnBuildTarget* GetColumnBuildTarget() const override {
-        return &ColumnBuild;
-    }
-
-    void SetBuildError(const TString& issue, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::BAD_REQUEST) {
-        UploadStatus.StatusCode = status;
+    void SetBuildError(const TString& issue) {
+        UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
         UploadStatus.Issues.AddIssue(issue);
     }
 };

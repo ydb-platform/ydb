@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
 
     Y_UNIT_TEST(SchemaChangeAfterBuildCompletion) {
         const auto schema = MakeIntrusive<TUserTable>(1u, BuildingColumnsSchema(), 0u);
-        UNIT_ASSERT(schema->FinishColumnBuilding());
+        UNIT_ASSERT(schema->FinishUnownedColumnBuilding());
         schema->SetTableSchemaVersion(18);
 
         auto expected = ExpectedSchemaChange();
@@ -325,13 +325,6 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
             UNIT_ASSERT(original != description.GetColumns().end());
             UNIT_ASSERT_VALUES_EQUAL(column.SerializeAsString(), original->SerializeAsString());
         }
-
-        // The historical all-columns operation also publishes columns that have an owner.
-        const auto all = MakeIntrusive<TUserTable>(1u, description, 0u);
-        UNIT_ASSERT(all->FinishColumnBuilding());
-        UNIT_ASSERT(!all->Columns.at(10).IsBuildInProgress);
-        UNIT_ASSERT_VALUES_EQUAL(all->Columns.at(10).BuildIndexId, 0u);
-        UNIT_ASSERT(!all->FinishColumnBuilding());
     }
 
     Y_UNIT_TEST(SchemaChangeAfterBuildCancellation) {
@@ -342,7 +335,7 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         alter.AddDropColumns()->SetId(6);
         alter.AddDropColumns()->SetId(10);
         const auto cancelled = MakeIntrusive<TUserTable>(*schema, alter);
-        UNIT_ASSERT(!cancelled->FinishColumnBuilding());
+        UNIT_ASSERT(!cancelled->FinishUnownedColumnBuilding());
 
         auto expected = ExpectedSchemaChange();
         expected["tableChanges"][0]["table"]["schemaVersion"] = 18;

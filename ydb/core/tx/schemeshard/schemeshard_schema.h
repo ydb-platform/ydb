@@ -1328,6 +1328,7 @@ struct Schema : NIceDb::Schema {
         struct IncludeIndexData : Column<21, NScheme::NTypeIds::Bool> {};
         struct CancelRequestedBy : Column<22, NScheme::NTypeIds::Utf8> {};
         struct EnableTableChecksum : Column<23, NScheme::NTypeIds::Bool> {};
+        struct CopyTxId : Column<24, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
 
         struct ExportMetadata : Column<19, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TExportMetadata; };
 
@@ -1355,7 +1356,8 @@ struct Schema : NIceDb::Schema {
             SanitizedToken,
             IncludeIndexData,
             CancelRequestedBy,
-            EnableTableChecksum
+            EnableTableChecksum,
+            CopyTxId
         >;
     };
 

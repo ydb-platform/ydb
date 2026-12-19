@@ -518,8 +518,9 @@ public:
         })
     {}
 
-    void WaitForProposal() {
+    ui64 WaitForProposal() {
         Test.Runtime.WaitFor("consistent copy proposal", [&] { return !Proposal.empty(); });
+        return Proposal.front()->Get()->Record.GetTxId();
     }
 
     void ReleaseProposal() {
@@ -527,8 +528,7 @@ public:
     }
 
     void WaitForCopy(ESnapshotCapture capture = ESnapshotCapture::Enabled) {
-        WaitForProposal();
-        CopyTxId = Proposal.front()->Get()->Record.GetTxId();
+        CopyTxId = WaitForProposal();
         if (capture == ESnapshotCapture::Disabled) {
             // An old SchemeShard does not request scheme capture.
             auto& transaction = *Proposal.front()->Get()->Record.MutableTransaction(0);
@@ -558,6 +558,19 @@ public:
         Resume();
     }
 };
+
+void ReplaceExportCopy(TExportEnv& test, ui64 exportId) {
+    const auto originalId = test.TableCopyPathId(exportId);
+    const auto directory = Sprintf("/MyRoot/export-%lu", exportId);
+
+    TestDropTable(test.Runtime, ++test.TxId, directory, "0");
+    test.Env.TestWaitNotification(test.Runtime, test.TxId);
+    TestCreateTable(test.Runtime, ++test.TxId, directory, TExportEnv::RowTableDescription("0"));
+    test.Env.TestWaitNotification(test.Runtime, test.TxId);
+    WriteRow(test.Runtime, ++test.TxId, test.TableCopyPath(exportId), 0, 1, "replacement");
+
+    UNIT_ASSERT_VALUES_UNEQUAL(test.TableCopyPathId(exportId), originalId);
+}
 
 void RebootTableShards(TExportEnv& test, const TString& path) {
     const auto description = DescribePrivatePath(test.Runtime, path, true, true);
@@ -2173,6 +2186,81 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
         CheckCancelledExportAudit(test, auditLines, entry);
+
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(ReplacedCopyBeforeBackupPreparationCancelsExport, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy();
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(test.Runtime, [exportId](const auto& ev) {
+            return ev->Cookie == exportId;
+        });
+        copy.Resume();
+        test.Runtime.WaitFor("backup allocation", [&] { return !allocations.empty(); });
+        ReplaceExportCopy(test, exportId);
+
+        allocations.clear();
+        allocations.Stop();
+        test.Reboot();
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Export table copy changed");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv"));
+
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(ReplacedCopyBeforeBackupAcceptanceCancelsExport, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(test.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).HasBackup();
+        });
+        const ui64 exportId = test.Export();
+        test.Runtime.WaitFor("backup proposal", [&] { return !backups.empty(); });
+        ReplaceExportCopy(test, exportId);
+
+        backups.Stop().Unblock();
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Export table copy changed");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv"));
+
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(LostCopyAcceptanceDoesNotRecopyAfterRestart, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        const ui64 copyTxId = copy.WaitForProposal();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> acceptance(test.Runtime, [copyTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == copyTxId;
+        });
+        copy.ReleaseProposal();
+        test.Env.TestWaitNotification(test.Runtime, copyTxId);
+        UNIT_ASSERT_VALUES_EQUAL(acceptance.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(acceptance.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        acceptance.clear();
+        acceptance.Stop();
+
+        TestDropTable(test.Runtime, ++test.TxId, Sprintf("/MyRoot/export-%lu", exportId), "0");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        WriteRow(test.Runtime, ++test.TxId, "/MyRoot/Table", 0, 1, "after");
+
+        test.Reboot();
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Export table copy changed");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv"));
 
         test.Forget(exportId);
     }

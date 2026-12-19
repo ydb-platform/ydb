@@ -1950,6 +1950,7 @@ private:
             }
 
             exportInfo->State = EState::Transferring;
+            exportInfo->CopyTxId = txId;
             exportInfo->WaitTxId = InvalidTxId;
 
             if (exportInfo->RecoveryError.empty()) {

@@ -774,6 +774,15 @@ public:
         }
 
         TPath path = TPath::Resolve(parentPath, context.SS).Dive(name);
+        const auto& backup = Transaction.GetBackup();
+        if (internal && TxType == TTxState::TxBackup && backup.HasTableId() && path.IsResolved()
+            && path->PathId.LocalPathId != TLocalPathId(backup.GetTableId())) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Export table copy changed: " << path.PathString() << ", expected table id " << backup.GetTableId()
+                << ", got " << path->PathId.LocalPathId);
+            return result;
+        }
+
         {
             TPath::TChecker checks = path.Check();
             checks

@@ -222,6 +222,7 @@ void TSchemeShard::PersistExportState(NIceDb::TNiceDb& db, const TExportInfo& ex
     db.Table<Schema::Exports>().Key(exportInfo.Id).Update(
         NIceDb::TUpdate<Schema::Exports::State>(static_cast<ui8>(exportInfo.State)),
         NIceDb::TUpdate<Schema::Exports::WaitTxId>(exportInfo.WaitTxId),
+        NIceDb::TUpdate<Schema::Exports::CopyTxId>(exportInfo.CopyTxId),
         NIceDb::TUpdate<Schema::Exports::Issue>(exportInfo.Issue),
         NIceDb::TUpdate<Schema::Exports::StartTime>(exportInfo.StartTime.Seconds()),
         NIceDb::TUpdate<Schema::Exports::EndTime>(exportInfo.EndTime.Seconds())

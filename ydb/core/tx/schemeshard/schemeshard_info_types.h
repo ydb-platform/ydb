@@ -4053,6 +4053,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TPathId ExportPathId = InvalidPathId;
     EState State = EState::Invalid;
     TTxId WaitTxId = InvalidTxId;
+    TTxId CopyTxId = InvalidTxId;
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)
     TString Issue;
     TString RecoveryError; // volatile diagnostic from loading persisted state

@@ -656,35 +656,37 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
 
-    const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
-    auto& task = *modifyScheme.MutableBackup();
-
-    if (item.ParentIdx == Max<ui32>()) {
-        modifyScheme.SetWorkingDir(exportPath.PathString());
-        task.SetTableName(ToString(itemIdx));
-
-        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)), exportInfo, error)) {
-            return nullptr;
-        }
-    } else {
-        auto parentPath = exportPath.Child(ToString(item.ParentIdx));
+    TPath parentPath = TPath::Init(exportInfo.ExportPathId, ss);
+    TString tableName = ToString(itemIdx);
+    if (item.ParentIdx != Max<ui32>()) {
+        parentPath.Dive(ToString(item.ParentIdx));
 
         auto childParts = SplitPath(item.SourcePathName);
         Y_ABORT_UNLESS(!childParts.empty());
-
-        auto childName = std::move(childParts.back());
+        tableName = std::move(childParts.back());
         childParts.pop_back();
 
         for (const auto& part : childParts) {
             parentPath.Dive(part);
         }
+    }
 
-        modifyScheme.SetWorkingDir(parentPath.PathString());
-        task.SetTableName(childName);
+    const auto copyPath = parentPath.Child(tableName);
+    if (exportInfo.CopyTxId != InvalidTxId
+        && (!copyPath.IsResolved() || copyPath.IsDeleted() || copyPath->CreateTxId != exportInfo.CopyTxId)) {
+        error = TStringBuilder() << "Export table copy changed: " << copyPath.PathString()
+            << ", expected a table created by transaction " << exportInfo.CopyTxId;
+        return nullptr;
+    }
 
-        if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName), exportInfo, error)) {
-            return nullptr;
-        }
+    modifyScheme.SetWorkingDir(parentPath.PathString());
+    auto& task = *modifyScheme.MutableBackup();
+    task.SetTableName(tableName);
+    if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), copyPath, exportInfo, error)) {
+        return nullptr;
+    }
+    if (copyPath.IsResolved() && !copyPath.IsDeleted()) {
+        task.SetTableId(copyPath->PathId.LocalPathId);
     }
 
     if (exportInfo.Kind != TExportInfo::EKind::YT

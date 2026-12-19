@@ -20,8 +20,9 @@ class WorkloadTli(WorkloadBase):
       victim writes Table2, victim aborted)
     """
 
-    def __init__(self, client, prefix, stop):
+    def __init__(self, client, prefix, stop, *, require_span=True):
         super().__init__(client, prefix, "tli", stop)
+        self.require_span = require_span
         self._lock = threading.Lock()
         self._basic_iterations = 0
         self._cross_tables_iterations = 0
@@ -50,7 +51,7 @@ class WorkloadTli(WorkloadBase):
         if "BreakerQuerySpanId:" in issues:
             raise Exception(f"{scenario_name}: unexpected 'BreakerQuerySpanId:' in issues: {issues}")
         victim_query_span_id = self._extract_victim_query_span_id(issues)
-        if victim_query_span_id is None:
+        if victim_query_span_id is None and (self.require_span or "VictimQuerySpanId:" in issues):
             raise Exception(f"{scenario_name}: expected 'VictimQuerySpanId:' in issues: {issues}.")
         if victim_query_span_id == 0:
             raise Exception(f"{scenario_name}: VictimQuerySpanId should not be 0: {issues}")

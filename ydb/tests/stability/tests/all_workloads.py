@@ -65,8 +65,10 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/olap_workload/olap_workload'
         },
         'Oltp': {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--path", "oltp_workload_{node_host}_iter_{iteration_num}_{uuid}"],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--path", "oltp_workload_{node_host}_iter_{iteration_num}_{uuid}",
+            ] + (['--optional-tli-span'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/oltp_workload/oltp_workload'
         },
         # TODO does not support custom cluster configs

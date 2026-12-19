@@ -2,6 +2,7 @@
 import ydb
 import random
 import threading
+import uuid
 
 from ydb.tests.stress.common.common import WorkloadBase
 
@@ -61,29 +62,50 @@ class WorkloadRenameTables(WorkloadBase):
             except ydb.issues.Overloaded as e:
                 print(e)
 
+    def _find_committed_write(self, table, parameters):
+        # The table may have been renamed after the INSERT committed.
+        directory = self.client.driver.scheme_client.list_directory(self.get_table_path("").rstrip("/"))
+        names = [entry.name for entry in directory.children if entry.is_column_table() or entry.is_table()]
+        for name in sorted(names, key=lambda name: name != table):
+            try:
+                result = self.client.query(
+                    f"DECLARE $value AS String; SELECT id FROM `{self.get_table_path(name)}` WHERE str = $value LIMIT 1;",
+                    False, parameters=parameters, log_error=False,
+                )
+            except ydb.SchemeError:
+                # A concurrent rename can invalidate the directory listing.
+                continue
+            if result[0].rows:
+                return True
+        return False
+
     def _write_loop(self):
         while not self.is_stop_requested():
             table = f"tbl_{random.randint(0, self._get_table_name_range())}"
             print(f"Writing to table {table}")
+            value = f"This row was written to table {table}, write {uuid.uuid4().hex}".encode()
+            parameters = {"$value": (value, ydb.PrimitiveType.String)}
             try:
                 self.client.query(
                     f"""
+                        DECLARE $value AS String;
                         $next = select max(id) from `{self.get_table_path(table)}`;
                         INSERT INTO `{self.get_table_path(table)}` (id, str)
-                            VALUES(Unwrap($next) + 1, "This row was written to table {table}")
-                            """,
-                    True,
-                    )
-                with self.lock:
-                    self.writes += 1
-            except ydb.issues.BadRequest as e:
-                print(e)
-            except ydb.issues.SchemeError as e:
-                print(e)
-            except ydb.issues.PreconditionFailed as e:
-                print(e)
-            except ydb.issues.GenericError as e:
-                print(e)
+                            VALUES(Unwrap($next) + 1, $value)
+                    """,
+                    False, parameters=parameters,
+                )
+            except ydb.Undetermined:
+                # Replaying MAX(id) + 1 could insert a second row. Only a
+                # positive read of this particular write confirms the commit.
+                if not self._find_committed_write(table, parameters):
+                    raise
+                print(f"Confirmed previously undetermined write to {table}: {value!r}")
+            except (ydb.BadRequest, ydb.SchemeError, ydb.PreconditionFailed, ydb.GenericError) as error:
+                print(error)
+                continue
+            with self.lock:
+                self.writes += 1
 
     def get_stat(self):
         with self.lock:

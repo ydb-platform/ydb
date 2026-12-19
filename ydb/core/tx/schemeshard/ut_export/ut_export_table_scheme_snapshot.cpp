@@ -44,6 +44,27 @@ enum class EWideTableFeature {
     FullCoverage,
 };
 
+// Substitute YT storage with the existing S3 mock, keeping backup execution and the data scan real.
+class TYtExportToS3MockFactory : public TDataShardExportFactory {
+public:
+    TString Endpoint;
+
+    NDataShard::IExport* CreateExportToYt(const NDataShard::IExport::TTask& task,
+            const NDataShard::IExport::TTableColumns& columns) const override {
+        auto mockTask = task;
+        const auto& yt = task.GetYTSettings();
+        mockTask.ClearYTSettings();
+        // The real YT uploader exports data without reading CDC metadata.
+        mockTask.MutableTable()->MutableTable()->ClearCdcStreams();
+        mockTask.ClearChangefeedUnderlyingTopics();
+        auto& s3 = *mockTask.MutableS3Settings();
+        s3.SetEndpoint(Endpoint);
+        s3.SetScheme(NKikimrSchemeOp::TS3Settings::HTTP);
+        s3.SetObjectKeyPattern(yt.GetTablePattern().substr(2));
+        return new NDataShard::TS3Export(mockTask, columns);
+    }
+};
+
 struct TExportEnv {
     TTestBasicRuntime Runtime;
     TTestEnv Env;
@@ -2144,6 +2165,130 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.ImportWithSchemeShardReboot();
         UNIT_ASSERT_VALUES_EQUAL(test.ReadRows("/MyRoot/Restored/index/indexImplTable"), expectedIndex);
 
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(YtExportWhileChangefeedIsDropping, UploadSucceeds) {
+        TYtExportToS3MockFactory ytExportFactory;
+        TExportEnv test(false);
+        ytExportFactory.Endpoint = Sprintf("localhost:%u", test.Port);
+        test.Runtime.GetAppData().DataShardExportFactory = &ytExportFactory;
+        test.CreateTable();
+        test.CreateChangefeed();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = ++test.TxId;
+        TestExport(test.Runtime, exportId, "/MyRoot", R"(
+            ExportToYtSettings {
+                items { source_path: "/MyRoot/Table" destination_path: "//backup" }
+            }
+        )");
+        copy.WaitForCopy();
+
+        const ui64 dropTxId = ++test.TxId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> dropPlan(test.Runtime, [dropTxId](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransactions(), [dropTxId](const auto& tx) {
+                return tx.GetTxId() == dropTxId;
+            });
+        });
+        TestDropCdcStream(test.Runtime, dropTxId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "feed"
+        )");
+        test.Runtime.WaitFor("changefeed drop plan", [&] { return !dropPlan.empty(); }, TDuration::Seconds(10));
+
+        const auto source = DescribePath(test.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPathDescription().GetTable().CdcStreamsSize(), 1);
+        const auto topic = DescribePrivatePath(test.Runtime, "/MyRoot/Table/feed/streamImpl");
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        using namespace NKikimr::NWrappers::NExternalStorage;
+        auto uploadFailures = test.Runtime.AddObserver<TEvPutObjectRequest>([&](auto& ev) {
+            const TString key(ev->Get()->Request.GetKey());
+            if (UploadSucceeds || !key.EndsWith("/data_00.csv")) {
+                return;
+            }
+            Aws::Client::AWSError<Aws::S3::S3Errors> error(
+                Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied", "YT storage access denied", false);
+            error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
+            test.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                new TEvPutObjectResponse(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
+            ev.Reset();
+        });
+
+        bool backupProposed = false;
+        auto releaseDrop = test.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 1 && record.GetTransaction(0).GetBackup().HasYTSettings()) {
+                const auto& backup = record.GetTransaction(0).GetBackup();
+                const auto& table = backup.GetTable().GetTable();
+                UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(table.GetCdcStreams(0).GetName(), "feed");
+                UNIT_ASSERT_VALUES_EQUAL(backup.ChangefeedUnderlyingTopicsSize(), 0);
+                backupProposed = true;
+                // Metadata capture has finished; let the coordinator schedule the backup.
+                dropPlan.Stop().Unblock();
+            }
+        });
+        copy.Resume();
+
+        const auto entry = test.WaitForExport(exportId, UploadSucceeds ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(entry.HasEndTime());
+        if (UploadSucceeds) {
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_DONE);
+            UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "YT storage access denied");
+            UNIT_ASSERT(!test.HasFile("data_00.csv"));
+        }
+        UNIT_ASSERT(backupProposed);
+
+        dropPlan.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, dropTxId);
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyExportRejectsDroppingChangefeedTopic, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+        test.CreateChangefeed();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy(ESnapshotCapture::Disabled);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+
+        const ui64 dropTxId = ++test.TxId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> dropPlan(test.Runtime, [dropTxId](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransactions(), [dropTxId](const auto& tx) {
+                return tx.GetTxId() == dropTxId;
+            });
+        });
+        TestDropCdcStream(test.Runtime, dropTxId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamName: "feed"
+        )");
+        test.Runtime.WaitFor("changefeed drop plan", [&] { return !dropPlan.empty(); }, TDuration::Seconds(10));
+
+        const auto source = DescribePath(test.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPathDescription().GetTable().CdcStreamsSize(), 1);
+        const auto topic = DescribePrivatePath(test.Runtime, "/MyRoot/Table/feed/streamImpl");
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        copy.Resume();
+
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(entry.HasEndTime());
+        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "failed to describe changefeed topic");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv"));
+        UNIT_ASSERT(!test.HasExportCompletionMarker());
+
+        dropPlan.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, dropTxId);
         test.Forget(exportId);
     }
 

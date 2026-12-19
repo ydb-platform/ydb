@@ -590,13 +590,13 @@ static bool ValidateChangefeedTopics(const NKikimrSchemeOp::TBackupTask& snapsho
     return true;
 }
 
-static bool PrepareRowTableDescription(TSchemeShard* ss, const TPathId& copyPathId, const NKikimrSchemeOp::TBackupTask& snapshot,
+static bool PrepareRowTableDescription(TSchemeShard* ss, const TPathId& copyPathId, const NKikimrSchemeOp::TBackupTask* snapshot,
         NKikimrSchemeOp::TPathDescription& description, const char* layoutMismatchError, TString& error) {
     if (!description.HasTable() || !description.GetTable().ColumnsSize()) {
         error = "Table scheme snapshot does not contain a row table description";
         return false;
     }
-    if (!ValidateChangefeedTopics(snapshot, error)) {
+    if (snapshot && !ValidateChangefeedTopics(*snapshot, error)) {
         return false;
     }
 
@@ -665,16 +665,21 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
             error = "Source table is not available and the table scheme snapshot is missing";
             return false;
         }
-        if (!isYt) {
+        const auto sourcePathId = sourcePath.Base()->PathId;
+        if (isYt) {
+            // YT exports the table data without uploading changefeed topics.
+            auto source = DescribeExportTable(ss, sourcePathId);
+            legacySnapshot.MutableTable()->Swap(source->MutableRecord()->MutablePathDescription());
+        } else {
             YDB_LOG_WARN_COMP(NKikimrServices::EXPORT, "TExport: table scheme snapshot is missing, using live source scheme as legacy fallback",
                 {"sourcePath", sourcePath.PathString()},
                 {"exportItemPath", exportItemPath.PathString()},
             );
-        }
 
-        const auto& ctx = TlsActivationContext->AsActorContext();
-        if (!MakeTableSchemeSnapshot(ss, ctx, sourcePath.Base()->PathId, exportInfo.IncludeIndexData, legacySnapshot, error)) {
-            return false;
+            const auto& ctx = TlsActivationContext->AsActorContext();
+            if (!MakeTableSchemeSnapshot(ss, ctx, sourcePathId, exportInfo.IncludeIndexData, legacySnapshot, error)) {
+                return false;
+            }
         }
         snapshot = &legacySnapshot;
     }
@@ -694,7 +699,7 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
     auto description = snapshot->GetTable();
     const auto copyPathId = exportItemPath.Base()->PathId;
     if (exportItemPath->IsTable()) {
-        if (!PrepareRowTableDescription(ss, copyPathId, *snapshot, description, layoutMismatchError, error)) {
+        if (!PrepareRowTableDescription(ss, copyPathId, isYt ? nullptr : snapshot, description, layoutMismatchError, error)) {
             return false;
         }
     } else if (!ValidateColumnTableDescription(ss, copyPathId, description, layoutMismatchError, error)) {

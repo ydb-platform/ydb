@@ -49,7 +49,8 @@ public:
     // so the database and the pool are created if needed. An empty pool means the default one.
     NHdrf::NDynamic::TPoolPtr GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
 
-    NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId);
+    NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId,
+        bool requireConfiguredPool = false);
     NHdrf::NDynamic::TQueryPtr GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
     bool RemoveQuery(const NHdrf::TQueryId& queryId, bool isForceRemove = false);
 

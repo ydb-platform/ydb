@@ -125,7 +125,7 @@ bool TSchedulableBase::StartExecution(TMonotonic now) {
     return Executed;
 }
 
-void TSchedulableBase::StopExecution() {
+void TSchedulableBase::StopExecution(std::optional<TDuration> cpuTime) {
     Y_ASSERT(SchedulableTask);
 
     if (!Executed && !Throttled) {
@@ -143,8 +143,8 @@ void TSchedulableBase::StopExecution() {
             ? TimeProvider->Now() - StartTime
             : TDuration::MicroSeconds(Timer.Passed() * 1'000'000);
         SchedulableTask->Query->CurrentTasksTime -= LastExecutionTime.MicroSeconds();
-        LastExecutionTime = timePassed;
-        SchedulableTask->DecreaseUsage(timePassed, ForcedResume ? TSchedulableTask::CPU_RESUMED : TSchedulableTask::CPU_DEFAULT);
+        LastExecutionTime = cpuTime.value_or(timePassed);
+        SchedulableTask->DecreaseUsage(LastExecutionTime, ForcedResume ? TSchedulableTask::CPU_RESUMED : TSchedulableTask::CPU_DEFAULT);
         ForcedResume = false;
         Executed = false;
 

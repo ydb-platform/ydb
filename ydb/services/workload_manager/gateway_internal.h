@@ -42,6 +42,8 @@ public:
         Snapshot_.atomic_store(std::move(snapshot));
     }
 
+    std::optional<NResourcePool::TPoolSettings> GetPoolSettings(const TString& databaseId, const TString& poolId) override;
+
     IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) override;
     IClassifierPtr TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) override;
 

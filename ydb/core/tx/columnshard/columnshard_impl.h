@@ -532,6 +532,9 @@ private:
     THashMap<ui64, NKikimrTxColumnShard::TCompletedBackupTransaction> LastCompletedBackupTransactionsByTxId;   // TxId -> BackupTransaction
     ui64 StatsReportRound = 0;
     TString OwnerPath;
+    TString DatabaseId;
+    std::shared_ptr<NOlap::TCompactionCpu> PendingCompactionCpu;
+    bool CompactionCpuRequestQueued = false;
 
     const TDuration PeriodicWakeupActivationPeriod;
     TDuration FailActivationDelay = TDuration::Seconds(1);
@@ -635,10 +638,11 @@ private:
     void SetupCompaction(const std::set<TInternalPathId>& pathIds);
     void TryScheduleCompaction(const std::set<TInternalPathId>& pathIds);
     void RecheckForcedCompactions(const TActorContext& ctx);
-    void StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
+    void StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard, const std::shared_ptr<NOlap::TCompactionCpu>& cpu);
     void StartCompactionTasksUpToLimit();
+    TString GetCompactionPool() const;
     void StartOneCompactionTask(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
-        const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
+        const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard, std::shared_ptr<NOlap::TCompactionCpu> cpu = {});
 
     void Handle(TEvFindEmptyHistoryIntervals::TEvScanFinished::TPtr& ev, const TActorContext& ctx);
     void SubmitMetadataRequest(const NOlap::TCSMetadataRequest& request);

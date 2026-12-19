@@ -37,6 +37,7 @@
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -61,6 +62,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/services/metadata/service.h>
+#include <ydb/services/workload_manager/common/helpers.h>
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <util/generic/object_counter.h>
@@ -482,14 +484,28 @@ namespace {
 class TCompactionAllocated: public NPrioritiesQueue::IRequest {
 private:
     const NActors::TActorId TabletActorId;
+    const std::shared_ptr<NOlap::TCompactionCpu> Cpu;
+
+    bool TryAcquireResources() override {
+        if (Cpu) {
+            if (const auto delay = Cpu->TryAcquire()) {
+                // Retry on the tablet so a schema or flag change is observed before requesting a slot again.
+                NActors::TActivationContext::Schedule(
+                    *delay, new NActors::IEventHandle(TabletActorId, {}, new TEvPrivate::TEvStartCompaction({}, Cpu)));
+                return false;
+            }
+        }
+        return true;
+    }
 
     virtual void DoOnAllocated(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard) override {
-        NActors::TActorContext::AsActorContext().Send(TabletActorId, new TEvPrivate::TEvStartCompaction(guard));
+        NActors::TActorContext::AsActorContext().Send(TabletActorId, new TEvPrivate::TEvStartCompaction(guard, Cpu));
     }
 
 public:
-    TCompactionAllocated(const NActors::TActorId& tabletActorId)
+    TCompactionAllocated(const NActors::TActorId& tabletActorId, const std::shared_ptr<NOlap::TCompactionCpu>& cpu = {})
         : TabletActorId(tabletActorId)
+        , Cpu(cpu)
     {
     }
 };
@@ -498,6 +514,20 @@ public:
 
 void TColumnShard::SetupCompaction(const std::set<TInternalPathId>& pathIds) {
     TryScheduleCompaction(pathIds);
+}
+
+TString TColumnShard::GetCompactionPool() const {
+    const auto& app = AppDataVerified();
+    if (!app.FeatureFlags.GetEnableCompositeConveyorScheduling() || !app.KqpComputeScheduler || !app.KqpComputeScheduler->IsEnabled()) {
+        return {};
+    }
+    if (!app.WorkloadManagerConfig.GetEnabled() &&
+        (!app.FeatureFlags.GetEnableResourcePools() ||
+            (!app.FeatureFlags.GetEnableResourcePoolsOnServerless() && NWorkloadManager::IsServerlessDatabaseId(DatabaseId)))) {
+        return {};
+    }
+    const auto& index = TablesManager.GetPrimaryIndexSafe().GetVersionedIndex();
+    return index.IsEmpty() ? TString{} : index.GetLastSchema()->GetIndexInfo().GetCompactionResourcePool();
 }
 
 void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathIds) {
@@ -513,10 +543,27 @@ void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathId
     }
 
     BackgroundController.CheckDeadlines();
-    if (!BackgroundController.GetCompactionsCount() && BackgroundController.HasCompactionSession()) {
+    const auto pool = GetCompactionPool();
+    if (PendingCompactionCpu && (PendingCompactionCpu->Pool.PoolId != pool || PendingCompactionCpu->Pool.DatabaseId != DatabaseId)) {
+        PendingCompactionCpu.reset();
+        CompactionCpuRequestQueued = false;
+        BackgroundController.ResetWaitingPriority();
+    }
+    if (pool && !DatabaseId) {
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "Waiting for database id for pooled compaction", {"pool", pool});
+        return;
+    }
+    if (CompactionCpuRequestQueued) {
+        return;
+    }
+    if (BackgroundController.HasCompactionSession() && (pool || !BackgroundController.GetCompactionsCount())) {
         BackgroundController.ClearCompactionSession();
     }
-    if (BackgroundController.GetCompactionsCount()) {
+    if (pool) {
+        if (!BackgroundController.CanStartMoreCompactions()) {
+            return;
+        }
+    } else if (BackgroundController.GetCompactionsCount()) {
         if (TablesManager.GetPrimaryIndexSafe().UsesPullCompactionScheduling()) {
             if (BackgroundController.CanStartMoreCompactions() && BackgroundController.HasCompactionSession()) {
                 StartCompactionTasksUpToLimit();
@@ -531,11 +578,20 @@ void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathId
     const ui64 priority = TablesManager.GetPrimaryIndexSafe().GetCompactionPriority(pathIds, BackgroundController.GetWaitingPriorityOptional());
     if (priority) {
         BackgroundController.UpdateWaitingPriority(priority);
-        if (pathIds.size()) {
+        if (pool) {
+            if (!PendingCompactionCpu) {
+                PendingCompactionCpu = std::make_shared<NOlap::TCompactionCpu>(DatabaseId, pool, BuildEphemeralTxId());
+            }
+            CompactionCpuRequestQueued = true;
+            NPrioritiesQueue::TCompServiceOperator::Ask(
+                PrioritizationClientId, priority, std::make_shared<TCompactionAllocated>(SelfId(), PendingCompactionCpu));
+        } else if (pathIds.size()) {
             NPrioritiesQueue::TCompServiceOperator::AskMax(PrioritizationClientId, priority, std::make_shared<TCompactionAllocated>(SelfId()));
         } else {
             NPrioritiesQueue::TCompServiceOperator::Ask(PrioritizationClientId, priority, std::make_shared<TCompactionAllocated>(SelfId()));
         }
+    } else {
+        PendingCompactionCpu.reset();
     }
 }
 
@@ -659,7 +715,7 @@ public:
 };
 
 void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
-    const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard) {
+    const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard, std::shared_ptr<NOlap::TCompactionCpu> cpu) {
     YDB_LOG_VERIFY(indexChanges);
     YDB_LOG_VERIFY(guard);
     indexChanges->SetActivityFlag(GetTabletActivity());
@@ -677,7 +733,7 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
         std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction, std::move(cpu));
 }
 
 void TColumnShard::StartCompactionTasksUpToLimit() {
@@ -700,7 +756,35 @@ void TColumnShard::StartCompactionTasksUpToLimit() {
     }
 }
 
-void TColumnShard::StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard) {
+void TColumnShard::StartCompaction(
+    const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard, const std::shared_ptr<NOlap::TCompactionCpu>& cpu) {
+    if (cpu && cpu != PendingCompactionCpu) {
+        return;
+    }
+    const auto pool = GetCompactionPool();
+    if (cpu) {
+        CompactionCpuRequestQueued = false;
+        BackgroundController.ResetWaitingPriority();
+        if (!guard || pool != cpu->Pool.PoolId || DatabaseId != cpu->Pool.DatabaseId) {
+            TryScheduleCompaction({});
+            return;
+        }
+        PendingCompactionCpu.reset();
+        if (auto task = TablesManager.MutablePrimaryIndex().GetNextCompactionTask(DataLocksManager)) {
+            Counters.GetCSCounters().OnSetupCompaction();
+            if (!BackgroundController.GetCompactionsCount()) {
+                BackgroundController.SetMaxInflightCompactions(task->GetGranuleMeta()->GetMaxCompactionInflight());
+            }
+            StartOneCompactionTask(task, guard, cpu);
+            TryScheduleCompaction({});
+        }
+        return;
+    }
+    if (pool) {
+        BackgroundController.ResetWaitingPriority();
+        TryScheduleCompaction({});
+        return;
+    }
     if (TablesManager.GetPrimaryIndexSafe().UsesPullCompactionScheduling()) {
         if (!BackgroundController.CanStartMoreCompactions() && BackgroundController.GetCompactionsCount()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "Dump event, reason",
@@ -1131,7 +1215,9 @@ void TColumnShard::SetupGC() {
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvStartCompaction::TPtr& ev, const TActorContext& /*ctx*/) {
-    StartCompaction(ev->Get()->GetGuard());
+    // Drop an unused grant inside the actor handler so its guard can notify the priorities queue.
+    auto request = ev->Release();
+    StartCompaction(request->GetGuard(), request->Cpu);
 }
 
 static bool CanReportForcedCompactionComplete(const NOlap::TGranuleMeta& granule, const bool actualizeSchema) {

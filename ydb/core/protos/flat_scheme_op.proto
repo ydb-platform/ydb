@@ -852,6 +852,7 @@ message TColumnTableSchemeOptions {
     optional bool DeduplicationEnabled = 7;
     optional bool CacheBlobsAfterWrite = 8 [default = false];
     optional bool TieringNeedActualization = 9 [default = false];
+    optional string CompactionResourcePool = 11;
 }
 
 message TColumnTableSchema {
@@ -905,6 +906,7 @@ message TColumnTableRequestedOptions {
     // columnshard falls back to its config. The names are those of ALTER OBJECT ... SET (ACTION=RESET_OPTIONS,
     // NAME=...), the schemeshard checks them (see TOlapOptionsDescription::ApplyUpdate).
     repeated string ResetOptions = 10;
+    optional string CompactionResourcePool = 11;
 }
 
 message TAlterColumnTableSchema {

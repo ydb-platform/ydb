@@ -1,5 +1,7 @@
 #include "columnshard_impl.h"
 
+#include <ydb/core/base/path.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
@@ -103,7 +105,15 @@ void TColumnShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev
     const auto* msg = ev->Get();
     YDB_LOG_DEBUG("",
         {"notifySubdomain", msg->PathId});
-    const auto& domainState = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
+    const auto& domain = msg->Result->GetPathDescription().GetDomainDescription();
+    const auto domainKey = TPathId::FromDomainKey(domain.GetDomainKey());
+    const bool serverless = domain.HasResourcesDomainKey() && TPathId::FromDomainKey(domain.GetResourcesDomainKey()) != domainKey;
+    const bool firstDatabaseId = DatabaseId.empty();
+    DatabaseId = CreateDatabaseId(msg->Path, serverless, domainKey);
+    if (firstDatabaseId && DatabaseId && CurrentStateFunc() == &TThis::StateWork && TablesManager.HasPrimaryIndex() && GetCompactionPool()) {
+        SetupCompaction({});
+    }
+    const auto& domainState = domain.GetDomainState();
     const bool outOfSpace = domainState.GetDiskQuotaExceeded();
     const bool smallBlobsQuotaExceeded = domainState.GetSmallBlobsQuotaExceeded();
 

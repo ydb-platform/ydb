@@ -1848,6 +1848,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
         UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
     }
+
+    // An adopted legacy topic may read through a consumer older than its stream name: that consumer proves the source.
+    Y_UNIT_TEST(UpgradedCatalogFindsAdoptedTopicConsumer) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        auto desc = env.Describe();
+        const auto legacy = TargetIds(desc);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+        const TString stream = desc.GetTargets(0).GetSrcStreamName();
+        UNIT_ASSERT(stream);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "ALTER TOPIC `/Root/src/topic` ADD CONSUMER replicationConsumer;");
+        env.Exec(env.Source, TStringBuilder() << "ALTER TOPIC `/Root/src/topic` DROP CONSUMER `" << stream << "`;");
+        const auto rid = env.GetReplicationId();
+        const auto tid = *legacy.begin();
+        env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (let s '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))
+                (UpdateRow 'SrcStreams s '('('ConsumerName (Utf8 '"replicationConsumer"))))))
+        ))", rid, rid, tid, static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EState::Ready)));
+        StartCatalog(env, true);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 1 && StoredDatabaseIdentity(env); },
+            "adopted with an identity");
+
+        // The catalog of a controller from before identities: the first identity needs the replicated topic's consumer.
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return StoredDatabaseIdentity(env) || desc.GetSchemaSync().GetRoundIssue().Contains("not adopted");
+        }, "identity adopted or refused");
+        UNIT_ASSERT_C(!desc.GetSchemaSync().GetRoundIssue().Contains("not adopted"), desc.ShortDebugString());
+        desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // still adopted
+    }
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncClock) {

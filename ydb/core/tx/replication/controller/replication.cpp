@@ -287,7 +287,9 @@ class TReplication::TImpl: public TLagProvider {
                 auto& known = request.Known.back();
                 const auto* target = adopting && object.TargetId ? FindTarget(object.TargetId) : nullptr;
                 if (target && target->GetStreamState() == EStreamState::Ready) {
-                    known.StreamName = target->GetStreamName();
+                    // A topic's stream is its consumer: an adopted legacy one may predate the stream-named consumer.
+                    known.StreamName = target->GetKind() == ETargetKind::Topic
+                        ? target->GetStreamConsumerName() : target->GetStreamName();
                 }
             }
         }

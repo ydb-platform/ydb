@@ -1,6 +1,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "schema_poller.h"
+#include "schema_sync.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
 #include "util.h"
@@ -531,10 +532,17 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
-        if (req->ExpectedStream && !AnyOf(description.GetConsumers(), [&](const auto& consumer) {
-            return consumer.GetConsumerName() == req->ExpectedStream;
-        })) {
-            NoteMissingStream(*req, "consumer");
+        if (req->ExpectedStream) {
+            TVector<TString> consumers;
+            for (const auto& consumer : description.GetConsumers()) {
+                consumers.emplace_back(consumer.GetConsumerName());
+            }
+            const auto marked = description.GetAttributes().find("_ydb_replication_consumer");
+            if (!IsTopicConsumerListed(consumers, marked != description.GetAttributes().end() ? TString(marked->second) : TString(),
+                req->ExpectedStream))
+            {
+                NoteMissingStream(*req, "consumer");
+            }
         }
         auto error = CheckTopic(Request.RowConsistency, description);
         const auto& partitions = description.GetPartitions();

@@ -936,6 +936,12 @@ public:
         // A group with restricted realm participation uses ordinary Get/Put for patching.
         UseVPatch &= Info->IsInNormalState();
 
+        if (Info->GetBridgeProxyGroupId()) {
+            // VPatch and moved patch write the patched blob on the VDisks without ForceGroupGeneration, which a part
+            // of a bridged group requires, so such a part keeps to the naive path
+            UseVPatch = false;
+        }
+
         IsGoodPatchedBlobId = result;
         IsAllowedErasure = (Info->Type.ErasureFamily() == TErasureType::ErasureParityBlock
                 && Info->Type.GetErasure() != TErasureType::Erasure8Plus2Block)

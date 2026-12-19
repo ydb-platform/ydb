@@ -280,6 +280,7 @@ private:
         const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
     void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
     TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
+    bool AwaitsAdoption(TReplication& replication, const TReplication::ITarget& target) const; // legacy, not classified yet
     TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
     bool IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
     bool IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;

@@ -14,6 +14,7 @@ struct TDstRemoverSettings {
     TRequired<TReplication::ETargetKind> Kind;
     TRequired<TPathId> DstPathId;
     TPathId ReplicationPathId;
+    bool KeepUnmarked = false;
 };
 
 IActor* CreateDstRemover(TReplication* replication, ui64 targetId, const TActorContext& ctx);

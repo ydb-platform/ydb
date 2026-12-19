@@ -7,6 +7,8 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -270,7 +272,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     Result->NotReplicated.push_back(src);
                     break;
                 }
-                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))) {
+                // A legacy mirror is still described: the round may adopt it, but joins nothing new.
+                if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))
+                    && !Request.LegacyTopics.contains(src))
+                {
                     if (KnownKinds.contains(src)) {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);
@@ -336,7 +341,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Result->Objects[req->ObjectIdx].Issue = TStringBuilder() << "Waiting for source index build: " << index;
             return MaybeDone();
         }
-        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
+        auto& table = Result->Objects[req->ObjectIdx];
+        table.Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
+        for (const auto& changefeed : description.GetChangefeedDescriptions()) {
+            table.Streams.emplace_back(changefeed.GetName());
+        }
+        for (const auto& index : description.GetIndexDescriptions()) {
+            table.Indexes.emplace_back(index.GetIndexName());
+        }
         MaybeDone();
     }
 
@@ -407,23 +419,34 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"path", req->SrcPath},
                 {"reason", error});
             auto& topic = Result->Objects[req->ObjectIdx];
-            if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                topic.Issue = error;
+            const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
+            if (!known && !Request.LegacyTopics.contains(topic.SrcPath)) {
+                if (KnownKinds.contains(topic.SrcPath)) {
+                    // A replacement of a known object: the known one is gone, whatever now stands at its path.
+                    ReplacedPaths.insert(topic.SrcPath);
+                }
+                // A known path is still checked: a topic where a table was is the table gone.
+                Ineligible.insert(req->ObjectIdx);
+                SeenObjects.erase(req->SrcPath);
+                Result->NotReplicated.push_back(req->SrcPath);
                 return MaybeDone();
             }
-            if (KnownKinds.contains(topic.SrcPath)) {
-                // A replacement of a known object: the known one is gone, whatever now stands at its path.
-                ReplacedPaths.insert(topic.SrcPath);
+            topic.Issue = error;
+            if (known) {
+                return MaybeDone();
             }
-            // A known path is still checked: a topic where a table was is the table gone.
-            Ineligible.insert(req->ObjectIdx);
-            SeenObjects.erase(req->SrcPath);
-            Result->NotReplicated.push_back(req->SrcPath);
-            return MaybeDone();
+            // A legacy mirror: described in full so that adoption can classify it.
         }
 
         auto& topic = Result->Objects[req->ObjectIdx];
         topic.PartitionCount = rootPartitions;
+        topic.Streams.clear();
+        for (const auto& consumer : description.GetConsumers()) {
+            topic.Streams.emplace_back(consumer.GetConsumerName());
+        }
+        const auto& attrs = description.GetAttributes();
+        const auto marked = attrs.find("_ydb_replication_consumer");
+        topic.ReplicationConsumer = marked != attrs.end() ? TString(marked->second) : TString();
         topic.Targets.clear();
         topic.Targets.emplace_back(TReplication::ETargetKind::Topic,
             std::make_shared<TTargetTopic::TTopicConfig>(req->SrcPath, req->DstPath));
@@ -521,6 +544,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         const ui64 tag = ev->Get()->Tag;
+        if (tag == DestinationsTimeoutTag) {
+            if (std::exchange(DescribingDestinations, false)) {
+                YDB_LOG_INFO("Legacy destination describe timed out", {"roundId", RoundId});
+                MaybeDone();
+            }
+            return;
+        }
         const ui64 id = tag >> 1;
         if (tag & 1) {
             auto it = Waiting.find(id);
@@ -568,8 +598,41 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
     }
 
+    void DescribeLegacyDestinations() {
+        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = Request.Database;
+        for (const auto& path : Request.LegacyDstPaths) {
+            auto& entry = request->ResultSet.emplace_back();
+            entry.Path = SplitPath(path);
+            entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByPath;
+            entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
+        }
+        DescribingDestinations = DestinationsDescribed = true;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(DestinationsTimeoutTag));
+    }
+
+    // An entry that cannot be described stays unknown: its adoption waits for a round that can.
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        if (!std::exchange(DescribingDestinations, false)) {
+            return;
+        }
+        for (const auto& entry : ev->Get()->Request->ResultSet) {
+            if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok
+                || entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable)
+            {
+                continue;
+            }
+            auto& indexes = DstIndexes[CanonizePath(entry.Path)];
+            for (const auto& index : entry.Indexes) {
+                indexes.push_back(index.GetName());
+            }
+        }
+        MaybeDone();
+    }
+
     void MaybeDone() {
-        if (Inflight || Waiting || Pending) {
+        if (Inflight || Waiting || Pending || DescribingDestinations) {
             return;
         }
         if (ConfirmQueue) {
@@ -584,10 +647,17 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
         }
+        if (Request.LegacyDstPaths && !DestinationsDescribed) {
+            // After the source walk: a stream Ready by now was Ready before its describe.
+            return DescribeLegacyDestinations();
+        }
         if (VanishedObjects) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
+            for (const auto idx : VanishedObjects) {
+                Result->Indeterminate.insert(Result->Objects[idx].SrcPath);
+            }
         }
         if (VanishedObjects || Ineligible) {
             TVector<TResult::TSeenObject> objects;
@@ -598,6 +668,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             Result->Objects = std::move(objects);
         }
+        for (auto& object : Result->Objects) {
+            if (const auto* indexes = DstIndexes.FindPtr(object.DstPath)) {
+                object.DstIndexes = *indexes;
+            }
+        }
+        Result->LegacyReadyStreams = Request.LegacyReadyStreams;
         YDB_LOG_INFO("Schema round completed",
             {"roundId", RoundId},
             {"objects", Result->Objects.size()},
@@ -693,6 +769,7 @@ public:
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -725,6 +802,10 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
     bool RootNotDirectory = false;
+    static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1
+    bool DescribingDestinations = false;
+    bool DestinationsDescribed = false;
+    THashMap<TString, TVector<TString>> DstIndexes; // legacy destinations by canonical path
     THolder<TResult> Result;
 
 }; // TSchemaPoller

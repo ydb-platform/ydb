@@ -236,18 +236,27 @@ static std::shared_ptr<arrow::Array> InplaceConvertColumn(const std::shared_ptr<
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> InplaceConvertColumns(const std::shared_ptr<arrow::RecordBatch>& batch,
                                                           const THashMap<TString, NScheme::TTypeInfo>& columnsToConvert) {
+    const auto& schema = batch->schema();
+    if (!schema->HasDistinctFieldNames()) {
+        for (const auto& field : schema->fields()) {
+            if (schema->GetAllFieldIndices(field->name()).size() > 1) {
+                return arrow::Status::Invalid("Cannot convert Arrow batch with duplicate field name: ", field->name());
+            }
+        }
+    }
+
     std::vector<std::shared_ptr<arrow::Array>> columns = batch->columns();
     std::vector<std::shared_ptr<arrow::Field>> fields;
     fields.reserve(batch->num_columns());
 
     for (i32 i = 0; i < batch->num_columns(); ++i) {
-        auto& colName = batch->column_name(i);
-        auto origType = batch->schema()->GetFieldByName(colName);
+        const auto& field = schema->field(i);
+        const auto& colName = field->name();
         auto it = columnsToConvert.find(TString(colName.data(), colName.size()));
         if (it != columnsToConvert.end()) {
             columns[i] = InplaceConvertColumn(columns[i], it->second);
         }
-        fields.push_back(std::make_shared<arrow::Field>(colName, columns[i]->type(), origType->nullable()));
+        fields.push_back(std::make_shared<arrow::Field>(colName, columns[i]->type(), field->nullable()));
     }
     auto resultSchemaFixed = std::make_shared<arrow::Schema>(std::move(fields));
     auto convertedBatch = arrow::RecordBatch::Make(resultSchemaFixed, batch->num_rows(), std::move(columns));

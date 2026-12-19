@@ -133,6 +133,10 @@ bool HasTargetIssue(const NKikimrReplication::TEvDescribeReplicationResult& desc
     return false;
 }
 
+bool IsNotReplicated(const NKikimrReplication::TEvDescribeReplicationResult& desc, const TString& srcPath) {
+    return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [&](const auto& entry) { return entry.GetSrcPath() == srcPath; });
+}
+
 THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
     THashSet<ui64> ids;
     for (const auto& target : desc.GetTargets()) {
@@ -648,7 +652,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
         UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
-        UNIT_ASSERT_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), desc.ShortDebugString());
+        UNIT_ASSERT_C(IsNotReplicated(desc, "/Root/src/t1/by_async"), desc.ShortDebugString());
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
         env.WaitFor([&] {
@@ -947,7 +951,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), !IndexReplicatedBefore,
+        UNIT_ASSERT_VALUES_EQUAL_C(IsNotReplicated(desc, "/Root/src/t1/by_async"), !IndexReplicatedBefore,
             desc.ShortDebugString());
     }
 

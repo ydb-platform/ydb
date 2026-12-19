@@ -1,3 +1,6 @@
+#include "hive_impl.h"
+#include "ut_common.h"
+
 #include <algorithm>
 #include <deque>
 #include <math.h>
@@ -53,8 +56,6 @@
 
 #include <google/protobuf/text_format.h>
 #include <library/cpp/testing/unittest/registar.h>
-
-#include "ut_common.h"
 
 #ifdef NDEBUG
 #define Ctest Cnull
@@ -5662,14 +5663,31 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     }
 
     Y_UNIT_TEST(TestMonRebalanceFromScratchConfirmation) {
+        class TConfirmationHive : public NHive::THive {
+        public:
+            using THive::THive;
+
+            void ForgetDomain() {
+                Domains.erase(GetMySubDomainKey());
+            }
+
+            void SetDomainPath(const TString& path) {
+                Domains[GetMySubDomainKey()].Path = path;
+            }
+        };
+
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);
         const ui64 hiveTablet = MakeDefaultHiveID();
         const ui64 owner = MakeTabletID(false, 1);
         const auto sender = runtime.AllocateEdgeActor();
-        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [](const TActorId& tablet, TTabletStorageInfo* info) {
+                return new TConfirmationHive(info, tablet);
+            });
         MakeSureTabletIsUp(runtime, hiveTablet, 0);
         const auto hiveActor = GetHiveActor(runtime, hiveTablet);
+        auto* hive = static_cast<TConfirmationHive*>(runtime.FindActor(hiveActor));
         runtime.EnableScheduleForActor(hiveActor);
         auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 0, TTabletTypes::Dummy, BINDED_CHANNELS);
         create->Record.SetBalancerPolicy(NKikimrHive::POLICY_IGNORE);
@@ -5684,7 +5702,25 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             return response->Get()->Blob;
         };
 
+        auto assertRejected = [&](const TString& tenant) {
+            const auto response = request(tenant, HTTP_METHOD_POST);
+            UNIT_ASSERT_STRING_CONTAINS(response, "400 Bad Request");
+            UNIT_ASSERT_STRING_CONTAINS(response, "Tenant name does not match");
+            UNIT_ASSERT_VALUES_EQUAL(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxRestartTablet"), 0);
+            UNIT_ASSERT(boots.empty());
+        };
+
+        hive->ForgetDomain();
+        assertRejected("");
+        assertRejected("/dc-1");
+
+        hive->SetDomainPath("");
+        assertRejected("");
+        assertRejected("/dc-1");
+
         // Setup initializes the root Hive's known domain path to /dc-1.
+        hive->SetDomainPath("/dc-1");
+        assertRejected("");
         const auto mismatch = request("/dc-1-typo", HTTP_METHOD_POST);
         UNIT_ASSERT_STRING_CONTAINS(mismatch, "400 Bad Request");
         UNIT_ASSERT_STRING_CONTAINS(mismatch, "Tenant name does not match");

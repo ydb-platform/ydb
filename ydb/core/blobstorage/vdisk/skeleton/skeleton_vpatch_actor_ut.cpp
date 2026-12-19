@@ -1,4 +1,5 @@
 #include "skeleton_vpatch_actor.h"
+#include "skeleton_vmovedpatch_actor.h"
 
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 
@@ -228,6 +229,67 @@ namespace NKikimr {
 
 
     Y_UNIT_TEST_SUITE(TVPatchTests) {
+
+        void CheckMovedPatchPutStatus(NKikimrProto::EReplyStatus putStatus, ui32 flags, float share,
+                ui32 expectedFlags, float expectedShare) {
+            TVPatchTestGeneralData testData(TBlobStorageGroupType(TErasureType::ErasureNone), 4);
+            TTestBasicRuntime& runtime = testData.Runtime;
+            TActorId edge = testData.EdgeActors.front();
+            TVDiskID disk = testData.VDiskIds.front();
+            ui32 group = disk.GroupID.GetRawId();
+            runtime.RegisterService(MakeBlobStorageProxyID(group), edge);
+            TVDiskContextPtr vctx = MakeIntrusive<TVDiskContext>(edge,
+                    std::make_shared<TBlobStorageGroupInfo::TTopology>(testData.GType, 1, 1, 1, true),
+                    MakeIntrusive<::NMonitoring::TDynamicCounters>(), disk, nullptr, NPDisk::DEVICE_TYPE_SSD);
+            TEvBlobStorage::TEvVMovedPatch::TPtr request = CreateEventHandle(edge, edge,
+                    std::make_unique<TEvBlobStorage::TEvVMovedPatch>(group, group, testData.OriginalBlobId,
+                        testData.PatchedBlobId, disk, false, 1, TInstant::Max()));
+            request->Get()->AddDiff(0, TString("b"));
+            TActorId actor = runtime.Register(CreateSkeletonVMovedPatchActor(edge,
+                    {NKikimrBlobStorage::StatusIsValid, 0.5f}, request, nullptr, nullptr, 1, vctx));
+
+            TEvBlobStorage::TEvGet::TPtr get = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGet>(edge);
+            UNIT_ASSERT(get);
+            std::unique_ptr<TEvBlobStorage::TEvGetResult> reply =
+                    std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, group);
+            reply->Responses[0].Status = NKikimrProto::OK;
+            reply->Responses[0].Buffer = TRope(TString("aaaa"));
+            runtime.Send(new IEventHandle(actor, edge, reply.release(), 0, get->Cookie));
+            TEvBlobStorage::TEvPut::TPtr put = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPut>(edge);
+            UNIT_ASSERT(put);
+            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), "baaa");
+            runtime.Send(new IEventHandle(actor, edge, new TEvBlobStorage::TEvPutResult(putStatus,
+                    testData.PatchedBlobId, flags, group, share), 0, put->Cookie));
+            TEvBlobStorage::TEvVMovedPatchResult::TPtr result =
+                    runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVMovedPatchResult>(edge);
+            UNIT_ASSERT(result);
+            const NKikimrBlobStorage::TEvVMovedPatchResult& record = result->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), putStatus);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatusFlags(), expectedFlags);
+            UNIT_ASSERT(record.HasApproximateFreeSpaceShare());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetApproximateFreeSpaceShare(), expectedShare);
+        }
+
+        Y_UNIT_TEST(MovedPatchReportsSuccessfulPutStatus) {
+            ui32 cyan = NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceCyan;
+            CheckMovedPatchPutStatus(NKikimrProto::OK, cyan, 0.125f, cyan, 0.125f);
+        }
+
+        Y_UNIT_TEST(MovedPatchPutWithoutFreeSpaceMeasurement) {
+            ui32 cyan = NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceCyan;
+            CheckMovedPatchPutStatus(NKikimrProto::OK, cyan, 0.0f, cyan, 0.0f);
+        }
+
+        Y_UNIT_TEST(MovedPatchUnchangedPutStatus) {
+            CheckMovedPatchPutStatus(NKikimrProto::OK, NKikimrBlobStorage::StatusIsValid, 0.5f,
+                    NKikimrBlobStorage::StatusIsValid, 0.5f);
+        }
+
+        Y_UNIT_TEST(MovedPatchFailedPutPreservesDiskStatus) {
+            CheckMovedPatchPutStatus(NKikimrProto::ERROR,
+                    NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceCyan, 0.125f,
+                    NKikimrBlobStorage::StatusIsValid, 0.5f);
+        }
 
         struct TBlob {
             TLogoBlobID BlobId;

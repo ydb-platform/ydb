@@ -127,7 +127,7 @@ public:
 
     std::vector<TSplittedBlob> GroupChunksByBlobs(const NSplitter::TEntityGroups& groups) {
         std::vector<TSplittedBlob> blobs;
-        YDB_LOG_VERIFY(GroupBlobs(blobs, groups));
+        YDB_LOG_ENSURE(GroupBlobs(blobs, groups));
         return blobs;
     }
 
@@ -146,6 +146,7 @@ public:
 
     void MergeSlice(TGeneralSerializedSlice&& slice);
 
+    // false if a chunk has no split into parts that fit a blob: a row alone takes the blob size or more
     bool GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups);
 };
 

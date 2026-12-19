@@ -5212,7 +5212,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_async,by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_async (Async index replication is not enabled),by_vector (ADD INDEX of type GlobalVectorKmeansTree is not replicated)");
         env.ExpectUnlink();
     }
 

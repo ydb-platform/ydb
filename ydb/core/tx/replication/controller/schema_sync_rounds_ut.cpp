@@ -133,6 +133,10 @@ bool HasTargetIssue(const NKikimrReplication::TEvDescribeReplicationResult& desc
     return false;
 }
 
+bool IsNotReplicated(const NKikimrReplication::TEvDescribeReplicationResult& desc, const TString& srcPath) {
+    return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [&](const auto& entry) { return entry.GetSrcPath() == srcPath; });
+}
+
 THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
     THashSet<ui64> ids;
     for (const auto& target : desc.GetTargets()) {
@@ -416,8 +420,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.WaitRound();
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 1);
         bool topicReported = false;
-        for (const auto& path : desc.GetSchemaSync().GetNotReplicated()) {
-            topicReported |= path.EndsWith("/topic");
+        for (const auto& entry : desc.GetSchemaSync().GetNotReplicatedObjects()) {
+            topicReported |= entry.GetSrcPath().EndsWith("/topic");
         }
         UNIT_ASSERT_C(topicReported, desc.ShortDebugString());
     }
@@ -648,7 +652,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
         UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
-        UNIT_ASSERT_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), desc.ShortDebugString());
+        UNIT_ASSERT_C(IsNotReplicated(desc, "/Root/src/t1/by_async"), desc.ShortDebugString());
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
         env.WaitFor([&] {
@@ -758,7 +762,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
     // Adoption deferred by a source index build: Describe names the index.
     // Paused, so the legacy worker does not fail on the sync index add in ROW mode; the initial walk still runs.
-    Y_UNIT_TEST(LegacyAdoptionShowsBuildingIndex) {
+    // At DONE the deferred row is not listed as unjoined: its legacy target replicates the table.
+    Y_UNIT_TEST_TWIN(LegacyAdoptionShowsBuildingIndex, DoneWhileDeferred) {
         using namespace NResourceBroker;
         TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
@@ -797,6 +802,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const TString issue = desc.GetSchemaSync().GetObjects(0).GetIssue();
         UNIT_ASSERT_STRING_CONTAINS_C(issue, "by_value", desc.ShortDebugString());
         UNIT_ASSERT(!build.HasValue());
+
+        if (DoneWhileDeferred) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+            env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+            desc = env.Describe();
+            for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+                UNIT_ASSERT_C(!TStringBuf(object.GetIssue()).Contains("DONE before the object joined"), desc.ShortDebugString());
+            }
+        }
 
         source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvFinishTask(hold)));
         const auto built = build.GetValueSync();
@@ -936,7 +951,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), !IndexReplicatedBefore,
+        UNIT_ASSERT_VALUES_EQUAL_C(IsNotReplicated(desc, "/Root/src/t1/by_async"), !IndexReplicatedBefore,
             desc.ShortDebugString());
     }
 

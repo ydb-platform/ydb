@@ -1671,7 +1671,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     // ReadTable visibility during a column build: https://github.com/ydb-platform/ydb/issues/59560
     // ReadRows and Listing visibility during a column build: https://github.com/ydb-platform/ydb/issues/59554
-    // TODO: Restore the ImportData stale-metadata tests when automatic schema refresh is supported.
 
     Y_UNIT_TEST(ImportDataRejectsGeneratedColumnBuild) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
@@ -1711,6 +1710,48 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     // ImportData that resolves the schema before a generated build: https://github.com/ydb-platform/ydb/issues/59902
+
+    Y_UNIT_TEST_TWIN(ImportDataRejectsStaleSchemaBeforeGeneratedBuild, AfterPublication) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto client = kikimr.GetQueryClient();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto exec = [&](const TString& query) { return ExecuteOnRuntime(kikimr, client, query); };
+        exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));");
+        exec("UPSERT INTO Target(k,a) VALUES(1,10);");
+
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> raw(runtime, [](const auto& event) {
+            return !event->Get()->Record.HasFillIfUnset();
+        });
+        NYdb::NImport::TImportClient importer(kikimr.GetDriver());
+        auto imported = importer.ImportData("/Root/Target", std::string("1,99\n"),
+            NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a"));
+        runtime.WaitFor("raw import resolved before ALTER", [&] { return !raw.empty(); }, TDuration::Seconds(30));
+
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> backfill(runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        auto altered = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery("ALTER TABLE Target ADD COLUMN g Int32 GENERATED ALWAYS AS(a+1) STORED;",
+                TTxControl::NoTx()).GetValueSync();
+        });
+        runtime.WaitFor("generated upload held", [&] { return !backfill.empty(); }, TDuration::Seconds(30));
+        const auto publish = [&] {
+            backfill.Stop().Unblock();
+            const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
+            UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
+        };
+        if (AfterPublication) {
+            publish();
+        }
+        raw.Stop().Unblock();
+        const auto result = kikimr.RunCall([&] { return imported.GetValueSync(); });
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
+        CompareYson("[[1;[10]]]", FormatResultSetYson(exec("SELECT k,a FROM Target;").GetResultSet(0)));
+        if (!AfterPublication) {
+            publish();
+        }
+        CompareYson("[[1;[10];[11]]]", FormatResultSetYson(exec("SELECT k,a,g FROM Target;").GetResultSet(0)));
+    }
 
     Y_UNIT_TEST_TWIN(ImportDataRequiresStoredGeneratedColumns, AddGeneratedByAlter) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));

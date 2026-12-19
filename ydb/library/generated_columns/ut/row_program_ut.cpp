@@ -9,6 +9,8 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/yexception.h>
 
+#include <future>
+
 namespace NKikimr::NGeneratedColumns {
 namespace {
 
@@ -63,15 +65,26 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
             return builder.Add(value, builder.NewDataLiteral<i32>(1));
         });
 
-        auto worker = PrepareRowProgram(program, {&input, 1}, input, *fixture.Registry);
-        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+        auto prepared = PrepareRowProgram(program, {&input, 1}, input, *fixture.Registry);
+        UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
 
         for (const i32 value : {42, 0, -5}) {
             const TCell cell = TCell::Make(value);
-            const TSerializedCellVec generated(worker.Program->Evaluate({&cell, 1}));
+            const TSerializedCellVec generated(prepared.Program->Evaluate({&cell, 1}).Serialized);
 
             UNIT_ASSERT_VALUES_EQUAL(generated.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(generated.GetCells().front().AsValue<i32>(), value + 1);
+        }
+    }
+
+    Y_UNIT_TEST(RejectsTruncatedProgram) {
+        TFixture fixture;
+        const TRowColumn column{"a", NScheme::TTypeInfo(NScheme::NTypeIds::Uint32), true, {}};
+        const auto program = fixture.MakeIdentityProgram(column);
+        for (size_t size = 0; size < program.size(); ++size) {
+            auto result = PrepareRowProgram(TStringBuf(program).SubStr(0, size), {&column, 1}, column, *fixture.Registry);
+            UNIT_ASSERT(!result.Program);
+            UNIT_ASSERT(result.Issues.Size());
         }
     }
 
@@ -80,9 +93,9 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         const TRowColumn column{"a", NScheme::TTypeInfo(NScheme::NTypeIds::Int32), true, {}};
         const auto program = fixture.MakeIdentityProgram(column);
 
-        auto worker = PrepareRowProgram(program, {&column, 1}, column, *fixture.Registry, 1);
-        UNIT_ASSERT(!worker.Program);
-        UNIT_ASSERT_STRING_CONTAINS(worker.Issues.ToString(), "memory limit");
+        auto prepared = PrepareRowProgram(program, {&column, 1}, column, *fixture.Registry, 1);
+        UNIT_ASSERT(!prepared.Program);
+        UNIT_ASSERT_STRING_CONTAINS(prepared.Issues.ToString(), "memory limit");
     }
 
     Y_UNIT_TEST(ChecksMemoryLimitWhileEvaluatingRow) {
@@ -90,13 +103,13 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         const TRowColumn column{"a", NScheme::TTypeInfo(NScheme::NTypeIds::String), true, {}};
         const auto program = fixture.MakeIdentityProgram(column);
 
-        auto worker = PrepareRowProgram(program, {&column, 1}, column, *fixture.Registry, 1024 * 1024);
-        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+        auto prepared = PrepareRowProgram(program, {&column, 1}, column, *fixture.Registry, 1024 * 1024);
+        UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
 
         const TString large(2 * 1024 * 1024, 'x');
         const TCell largeCell(large.data(), large.size());
 
-        UNIT_ASSERT_EXCEPTION(worker.Program->Evaluate({&largeCell, 1}), TMemoryLimitExceededException);
+        UNIT_ASSERT_EXCEPTION(prepared.Program->Evaluate({&largeCell, 1}), TMemoryLimitExceededException);
     }
 
     Y_UNIT_TEST(RecoversAfterMemoryLimitWhileCopyingSecondCell) {
@@ -114,24 +127,24 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         constexpr ui64 memoryLimit = 3 * 1024 * 1024;
         const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         const TAlignedPagePoolCounters poolCounters(counters, "generated_column_test");
-        auto worker = PrepareRowProgram(program, inputs, output, *fixture.Registry, memoryLimit, &poolCounters);
-        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+        auto prepared = PrepareRowProgram(program, inputs, output, *fixture.Registry, memoryLimit, &poolCounters);
+        UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
 
         const TString large(largeSize, 'x');
         const TCell largeCell(large.data(), large.size());
         const TCell validRow[] = {largeCell, TCell("x", 1)};
         const TCell oversizedRow[] = {largeCell, largeCell};
         const auto checkValidRow = [&] {
-            const TSerializedCellVec result(worker.Program->Evaluate(validRow));
+            const TSerializedCellVec result(prepared.Program->Evaluate(validRow).Serialized);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), largeSize + 1);
         };
 
         checkValidRow();
-        UNIT_ASSERT_EXCEPTION(worker.Program->Evaluate(oversizedRow), TMemoryLimitExceededException);
+        UNIT_ASSERT_EXCEPTION(prepared.Program->Evaluate(oversizedRow), TMemoryLimitExceededException);
         checkValidRow();
 
-        worker.Program.reset();
+        prepared.Program.reset();
         UNIT_ASSERT_VALUES_EQUAL(poolCounters.TotalBytesAllocatedCntr->Val(), 0);
     }
 
@@ -148,21 +161,21 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
 
         constexpr ui32 largeSize = 2 * 1024 * 1024;
         constexpr ui64 memoryLimit = 3 * 1024 * 1024;
-        auto sizeWorker = PrepareRowProgram(size, {&input, 1}, output, *fixture.Registry, memoryLimit);
-        UNIT_ASSERT_C(sizeWorker.Program, sizeWorker.Issues.ToString());
-        auto concatWorker = PrepareRowProgram(concatSize, {&input, 1}, output, *fixture.Registry, memoryLimit);
-        UNIT_ASSERT_C(concatWorker.Program, concatWorker.Issues.ToString());
+        auto preparedSize = PrepareRowProgram(size, {&input, 1}, output, *fixture.Registry, memoryLimit);
+        UNIT_ASSERT_C(preparedSize.Program, preparedSize.Issues.ToString());
+        auto preparedConcatSize = PrepareRowProgram(concatSize, {&input, 1}, output, *fixture.Registry, memoryLimit);
+        UNIT_ASSERT_C(preparedConcatSize.Program, preparedConcatSize.Issues.ToString());
 
         const TString large(largeSize, 'x');
         const TCell largeCell(large.data(), large.size());
-        const TSerializedCellVec length(sizeWorker.Program->Evaluate({&largeCell, 1}));
+        const TSerializedCellVec length(preparedSize.Program->Evaluate({&largeCell, 1}).Serialized);
         UNIT_ASSERT_VALUES_EQUAL(length.GetCells().size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(length.GetCells().front().AsValue<ui32>(), largeSize);
 
-        UNIT_ASSERT_EXCEPTION(concatWorker.Program->Evaluate({&largeCell, 1}), TMemoryLimitExceededException);
+        UNIT_ASSERT_EXCEPTION(preparedConcatSize.Program->Evaluate({&largeCell, 1}), TMemoryLimitExceededException);
 
         const TCell smallCell("abc", 3);
-        const TSerializedCellVec doubledLength(concatWorker.Program->Evaluate({&smallCell, 1}));
+        const TSerializedCellVec doubledLength(preparedConcatSize.Program->Evaluate({&smallCell, 1}).Serialized);
         UNIT_ASSERT_VALUES_EQUAL(doubledLength.GetCells().size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(doubledLength.GetCells().front().AsValue<ui32>(), 6u);
     }
@@ -177,21 +190,23 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
 
         const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         const TAlignedPagePoolCounters poolCounters(counters, "generated_column_test");
-        auto worker = PrepareRowProgram(program, {&input, 1}, output, *fixture.Registry, ProgramMemoryLimit, &poolCounters);
-        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+        auto prepared = PrepareRowProgram(program, {&input, 1}, output, *fixture.Registry, ProgramMemoryLimit, &poolCounters);
+        UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
         UNIT_ASSERT_GT(poolCounters.TotalBytesAllocatedCntr->Val(), 0);
 
         const TString large(16 * 1024 * 1024, 'x');
         const TCell cell(large.data(), large.size());
 
-        for (size_t i = 0; i < 2; ++i) {
-            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}));
-
+        const auto evaluate = [&] {
+            TScopedAlloc callerAlloc(__LOCATION__);
+            const TSerializedCellVec result(prepared.Program->Evaluate({&cell, 1}).Serialized);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), large.size());
             UNIT_ASSERT_LT(poolCounters.TotalBytesAllocatedCntr->Val(), static_cast<i64>(large.size()));
-        }
+        };
+        std::async(std::launch::async, evaluate).get();
+        evaluate();
 
-        worker.Program.reset();
+        prepared.Program.reset();
         UNIT_ASSERT_VALUES_EQUAL(poolCounters.TotalBytesAllocatedCntr->Val(), 0);
     }
 
@@ -204,15 +219,15 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         });
 
         constexpr size_t memoryLimit = 3 * 1024 * 1024;
-        auto worker = PrepareRowProgram(program, {&input, 1}, output, *fixture.Registry, memoryLimit);
-        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+        auto prepared = PrepareRowProgram(program, {&input, 1}, output, *fixture.Registry, memoryLimit);
+        UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
 
         // Either row fits on its own. Retaining the first row exhausts the quota.
         constexpr size_t rowSize = 2 * 1024 * 1024;
         for (const size_t size : {rowSize, rowSize + 1}) {
             const TString value(size, 'x');
             const TCell cell(value.data(), value.size());
-            const TSerializedCellVec result(worker.Program->Evaluate({&cell, 1}));
+            const TSerializedCellVec result(prepared.Program->Evaluate({&cell, 1}).Serialized);
 
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<ui32>(), size);
         }
@@ -228,12 +243,12 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         });
 
         const TRowColumn reversedInputs[] = {inputs[1], inputs[0]};
-        auto worker = PrepareRowProgram(program, reversedInputs, output, *fixture.Registry);
-        UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+        auto prepared = PrepareRowProgram(program, reversedInputs, output, *fixture.Registry);
+        UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
 
         const auto checkDifference = [&](i32 b, i32 a, i32 expected) {
             const TCell row[] = {TCell::Make(b), TCell::Make(a)};
-            const TSerializedCellVec result(worker.Program->Evaluate(row));
+            const TSerializedCellVec result(prepared.Program->Evaluate(row).Serialized);
 
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result.GetCells().front().AsValue<i32>(), expected);
@@ -256,8 +271,8 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
         TString serializedBinary;
         TString serializedNullAfter;
         {
-            auto worker = PrepareRowProgram(program, {&input, 1}, input, *fixture.Registry);
-            UNIT_ASSERT_C(worker.Program, worker.Issues.ToString());
+            auto prepared = PrepareRowProgram(program, {&input, 1}, input, *fixture.Registry);
+            UNIT_ASSERT_C(prepared.Program, prepared.Issues.ToString());
 
             // The input has its own buffer, which goes out of scope before decoding.
             const TString source(expected.data(), expected.size());
@@ -266,12 +281,19 @@ Y_UNIT_TEST_SUITE(GeneratedRowProgram) {
             const TCell emptyCell(&emptyBuffer, 0);
             const TCell binaryCell(source.data(), source.size());
 
-            serializedNullBefore = worker.Program->Evaluate({&nullCell, 1});
-            serializedEmpty = worker.Program->Evaluate({&emptyCell, 1});
-            serializedBinary = worker.Program->Evaluate({&binaryCell, 1});
-            serializedNullAfter = worker.Program->Evaluate({&nullCell, 1});
+            serializedNullBefore = prepared.Program->Evaluate({&nullCell, 1}).Serialized;
+            const auto empty = prepared.Program->Evaluate({&emptyCell, 1});
+            UNIT_ASSERT_VALUES_EQUAL(empty.CellBytes, 0u);
+            serializedEmpty = empty.Serialized;
 
-            worker.Program.reset();
+            const auto limit = TSerializedCellVec::SerializedSize({&binaryCell, 1});
+            UNIT_ASSERT_EXCEPTION_CONTAINS(prepared.Program->Evaluate({&binaryCell, 1}, limit - 1), yexception, "result exceeds");
+            auto binary = prepared.Program->Evaluate({&binaryCell, 1}, limit);
+            UNIT_ASSERT_VALUES_EQUAL(binary.CellBytes, source.size());
+            serializedBinary = std::move(binary.Serialized);
+            serializedNullAfter = prepared.Program->Evaluate({&nullCell, 1}).Serialized;
+
+            prepared.Program.reset();
         }
 
         const TSerializedCellVec results[] = {

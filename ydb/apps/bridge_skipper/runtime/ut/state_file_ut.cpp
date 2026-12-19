@@ -5,6 +5,7 @@
 #include <library/cpp/json/json_writer.h>
 
 #include <util/folder/tempdir.h>
+#include <util/generic/scope.h>
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
 #include <util/string/builder.h>
@@ -46,6 +47,48 @@ Y_UNIT_TEST_SUITE(TSkipperStateFile) {
         struct stat info;
         UNIT_ASSERT_VALUES_EQUAL(stat((directory + "/state.json").c_str(), &info), 0);
     }
+
+    Y_UNIT_TEST(InitialStateRequiresParentDirectorySync) {
+        TTempDir parent;
+        const TString directory = TStringBuilder() << parent.Name() << "/new-state";
+        const auto failParentSync = [] { return true; };
+        struct stat info;
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TStateFile::Open(directory, "cluster", failParentSync),
+            yexception, "cannot sync parent of state directory");
+        UNIT_ASSERT_VALUES_EQUAL(stat(directory.c_str(), &info), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stat((directory + "/state.json").c_str(), &info), -1);
+
+        // A prior failure left the directory in place. Initialization must
+        // still require its entry to be durable before writing state.json.
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TStateFile::Open(directory, "cluster", failParentSync),
+            yexception, "cannot sync parent of state directory");
+
+        const auto expected = WithPending();
+        {
+            const auto file = TStateFile::Open(directory, "cluster");
+            UNIT_ASSERT_VALUES_EQUAL(file->Write(expected), "");
+        }
+
+        UNIT_ASSERT(TStateFile::Open(directory, "cluster", failParentSync)->GetState() == expected);
+    }
+
+#if defined(_linux_)
+    Y_UNIT_TEST(InitializesProvisionedDirectoryUnderSearchOnlyParent) {
+        TTempDir parent;
+        const TString directory = TStringBuilder() << parent.Name() << "/provisioned-state";
+        UNIT_ASSERT_VALUES_EQUAL(mkdir(directory.c_str(), 0700), 0);
+        UNIT_ASSERT_VALUES_EQUAL(chmod(parent.Name().c_str(), 0100), 0);
+        Y_DEFER {
+            chmod(parent.Name().c_str(), 0700);
+        };
+
+        const auto file = TStateFile::Open(directory, "cluster");
+        UNIT_ASSERT_VALUES_EQUAL(file->GetState().ClusterId, "cluster");
+        struct stat info;
+        UNIT_ASSERT_VALUES_EQUAL(stat((directory + "/state.json").c_str(), &info), 0);
+    }
+#endif
 
     Y_UNIT_TEST(RoundTripPreservesPendingAndFullWidthGeneration) {
         TTempDir dir;

@@ -10,7 +10,9 @@ namespace NBridgeSkipper {
 // Owns the nonblocking directory lock for its lifetime. Startup errors throw.
 class TStateFile {
 public:
-    static std::unique_ptr<TStateFile> Open(const TString& directory, const TString& clusterId);
+    // The optional failure hook is used by tests during initial state creation.
+    static std::unique_ptr<TStateFile> Open(const TString& directory, const TString& clusterId,
+        const std::function<bool()>& failParentSyncForTests = {});
     ~TStateFile();
 
     TStateFile(const TStateFile&) = delete;

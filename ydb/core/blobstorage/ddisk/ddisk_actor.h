@@ -1456,8 +1456,9 @@ namespace NKikimr::NDDisk {
         };
 
         struct TPersistentBufferEraseInflight {
-            ui64 EraseCookie;
-            std::vector<ui64> OperationsCookie;
+            std::vector<ui64> Waiters;
+            TPersistentBufferSectorInfo Sector;
+            bool ReclaimSector = false;
         };
 
         ui64 PersistentBufferBatchWriteCookie = 0;
@@ -1466,7 +1467,9 @@ namespace NKikimr::NDDisk {
 
         // map record to operation cookie + record in inflight position
         absl::flat_hash_map<TPersistentBufferRecordId, std::vector<std::tuple<ui64, ui32>>> PersistentBufferWriteInflightsByRecord;
-        absl::flat_hash_map<TPersistentBufferRecordId, TPersistentBufferEraseInflight> PersistentBufferEraseInflightsByRecord;
+        // The first data sector stays reserved until its invalidation I/O retires.
+        absl::flat_hash_map<ui64, TPersistentBufferEraseInflight> PersistentBufferEraseInflights;
+        absl::flat_hash_map<TPersistentBufferLocation, ui64> PersistentBufferEraseCookiesBySector;
 
         ui32 PersistentBufferRestoreChunksInflight = 0;
         std::vector<ui32> PersistentBufferChunks;
@@ -1556,7 +1559,7 @@ namespace NKikimr::NDDisk {
         void ClearPersistentBufferRecords(TPersistentBufferDiskOperationInFlight& inflight, ui64 partCookie);
         void HandleWritePart(TPersistentBufferDiskOperationInFlight& inflight,  ui64 opCookie, ui64 partCookie);
         void FinishPersistentBufferWrite(ui64 opCookie);
-        void HandleErasePart(TPersistentBufferDiskOperationInFlight& inflight, ui64 opCookie, ui64 partCookie, bool resultStatus);
+        void HandleErasePart(TPersistentBufferDiskOperationInFlight& inflight, ui64 opCookie, ui64 partCookie, bool clearRecords);
 
         void Handle(TEvWritePersistentBuffer::TPtr ev);
         void Handle(TEvReadPersistentBuffer::TPtr ev);

@@ -729,7 +729,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
         }
-        if (Request.LegacyDstPaths && !DestinationsDescribed) {
+        if (Result->Walked && Request.LegacyDstPaths && !DestinationsDescribed) {
             // After the source walk: a stream Ready by now was Ready before its describe.
             return DescribeLegacyDestinations();
         }

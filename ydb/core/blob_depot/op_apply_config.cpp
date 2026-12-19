@@ -23,6 +23,26 @@ namespace NKikimr::NBlobDepot {
         PendingS3EmptyChecks.clear();
     }
 
+    void TBlobDepot::ReplyToRecommissionChecks() {
+        if (PendingRecommissionChecks.empty() || !DecommitCompleted || !Data->IsLoaded() ||
+                RecommissionConfigGeneration != Config.GetRecommissionGeneration()) {
+            return;
+        }
+        if (!Config.GetPrepareRecommission() && !Config.GetCancelRecommission()) {
+            return;
+        }
+        for (auto& response : PendingRecommissionChecks) {
+            auto& record = response->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
+            if (Config.GetPrepareRecommission()) {
+                record.SetRecommissionBytes(Data->GetTotalStoredDataSize() + Data->GetTotalS3DataSize());
+            } else {
+                record.SetRecommissionedGeneration(RecommissionConfigGeneration);
+            }
+            TActivationContext::Send(response.release());
+        }
+        PendingRecommissionChecks.clear();
+    }
+
     void TBlobDepot::Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev) {
         YDB_LOG_DEBUG("TEvApplyConfig",
             {"marker", "BDT15"},
@@ -66,6 +86,20 @@ namespace NKikimr::NBlobDepot {
                     return false;
                 }
 
+                if (Self->RecommissionConfigGeneration || Next.HasRecommissionGeneration()) {
+                    // A previous config transaction may still be awaiting completion.
+                    const ui32 generation = Next.GetRecommissionGeneration();
+                    if (!generation || generation < Self->RecommissionConfigGeneration ||
+                            Next.GetTabletId() != Self->TabletID() || !Self->Config.GetIsDecommittingGroup() ||
+                            Next.GetVirtualGroupId() != Self->Config.GetVirtualGroupId() ||
+                            (generation == Self->RecommissionConfigGeneration &&
+                             table.GetValue<Schema::Config::ConfigProtobuf>() != ConfigProtobuf)) {
+                        Response.reset();
+                        return true;
+                    }
+                    Self->RecommissionConfigGeneration = generation;
+                }
+
                 if (!Self->Configured && !Self->Config.HasBridgeGroupGeneration() && Next.HasBridgeGroupGeneration()) {
                     // The first transaction can still be awaiting completion while its successor executes.
                     // Install the initial fence now; admission stays closed until StartOperation().
@@ -97,6 +131,9 @@ namespace NKikimr::NBlobDepot {
                     {"marker", "BDT17"},
                     {"id", Self->GetLogId()});
 
+                if (!Response) {
+                    return;
+                }
                 const bool wasConfigured = std::exchange(Self->Configured, true);
                 if (!wasConfigured) {
                     if (!Self->Config.HasBridgeGroupGeneration()) {
@@ -104,13 +141,19 @@ namespace NKikimr::NBlobDepot {
                     }
                     Self->StartOperation();
                 }
-                if (!CheckS3Empty) {
+                if (!CheckS3Empty && !Next.HasRecommissionGeneration()) {
                     TActivationContext::Send(Response.release());
                 }
                 if (wasConfigured && RestartRequired) {
                     // BSC resends the empty check on pipe disconnect, after the old S3 writers have stopped.
                     Self->RestartingForConfigChange = true;
                     Self->Send(Self->Tablet(), new TEvents::TEvPoison);
+                } else if (Next.HasRecommissionGeneration()) {
+                    // A changed config restarts the tablet. BSC retries on the new pipe.
+                    if (Next.GetRecommissionGeneration() == Self->Config.GetRecommissionGeneration()) {
+                        Self->PendingRecommissionChecks.push_back(std::move(Response));
+                        Self->ReplyToRecommissionChecks();
+                    }
                 } else if (CheckS3Empty) {
                     Self->PendingS3EmptyChecks.push_back(std::move(Response));
                     Self->ReplyToS3EmptyChecks();

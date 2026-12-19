@@ -117,6 +117,8 @@ message TEvApplyConfigResult {
     optional uint64 TxId = 2;
     // Only a fully loaded tablet running without an S3 backend can release the previous destination.
     optional bool S3Empty = 3;
+    optional uint32 RecommissionedGeneration = 4;
+    optional uint64 RecommissionBytes = 5;
 }
 
 message TEvRegisterAgent {
@@ -152,6 +154,7 @@ message TEvRegisterAgentResult {
     optional uint32 BridgeGroupGeneration = 11;
     // The tablet recalls unused grants on demand, so the agent can keep them between writes.
     optional bool SupportsHotWriteCreditRefill = 12;
+    optional bool Recommissioning = 13;
 }
 
 message TEvAllocateIds {

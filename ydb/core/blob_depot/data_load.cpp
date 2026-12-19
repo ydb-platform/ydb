@@ -342,6 +342,7 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::OnDataLoadComplete() {
         ReplyToS3EmptyChecks();
+        ReplyToRecommissionChecks();
         BarrierServer->OnDataLoaded();
         BlocksManager->OnDataLoaded();
         S3Manager->OnDataLoaded();

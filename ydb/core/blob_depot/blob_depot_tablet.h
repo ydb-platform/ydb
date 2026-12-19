@@ -505,6 +505,10 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobDepot::TEvApplyConfig::TPtr ev);
         void ReplyToS3EmptyChecks();
+        ui32 RecommissionConfigGeneration = 0;
+        bool DecommitCompleted = false;
+        std::vector<std::unique_ptr<IEventHandle>> PendingRecommissionChecks;
+        void ReplyToRecommissionChecks();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Blocks

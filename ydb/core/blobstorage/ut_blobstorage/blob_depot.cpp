@@ -876,7 +876,13 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
     struct TRecommissionFixture {
         static constexpr ui64 Tablet = 100500;
         using D = NKikimrBlobStorage::TGroupDecommitStatus;
-        TBlobDepotTestEnvironment Test;
+        static TFeatureFlags Features() {
+            TFeatureFlags flags;
+            flags.SetEnableGroupRecommission(true);
+            return flags;
+        }
+
+        TBlobDepotTestEnvironment Test{0, 1, 8, TBlobStorageGroupType::ErasureMirror3of4, Features()};
         TEnvironmentSetup& Env = *Test.Env;
         const ui32 Group = Test.RegularGroups.front();
         TBSState State;
@@ -915,6 +921,15 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             });
         }
 
+        void Recommission(bool cancel = false) {
+            NKikimrBlobStorage::TConfigRequest request;
+            auto* cmd = request.AddCommand()->MutableRecommissionGroups();
+            cmd->AddGroupIds(Group);
+            cmd->SetCancel(cancel);
+            const auto response = Env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.ShortDebugString());
+        }
+
         void WriteThroughDepot() {
             Blobs.emplace_back(Test.DataGen(1024), Tablet, 2, 2);
             VerifiedPut(Env, 1, Group, Blobs.back(), State);
@@ -947,10 +962,25 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         f.Decommit();
         f.WaitFor([&](const auto&) { return replies != 0; });
         f.WriteThroughDepot();
+        f.Recommission();
+        f.Env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT(!f.Describe().VSlotIdSize());
         const auto failed = replies;
         hold = false;
         f.WaitFor([&](const auto&) { return replies > failed; });
         f.Env.Runtime->FilterFunction = {};
+        f.WaitFor([](const auto& group) {
+            return group.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::RECOMMISSIONING &&
+                group.VSlotIdSize();
+        });
+        const auto generation = f.Describe().GetGroupGeneration();
+        f.Recommission();
+        UNIT_ASSERT_VALUES_EQUAL(f.Describe().GetGroupGeneration(), generation);
+        f.Recommission(true);
+        f.WaitFor([](const auto& group) {
+            return group.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::DONE && !group.VSlotIdSize();
+        });
+        f.Env.Sim(TDuration::Seconds(10));
         f.CheckReads();
     }
 

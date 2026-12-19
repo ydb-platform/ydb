@@ -3203,6 +3203,10 @@ public:
         }
         for (TGroupInfo *group : groups) {
             if (group->CalculateGroupStatus()) {
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
+                        group->VirtualGroupSetupMachineId && group->Status.OperatingStatus == NKikimrBlobStorage::TGroupStatus::FULL) {
+                    Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
+                }
                 SysViewChangedGroups.insert(group->ID);
                 if (const auto proxy = group->BridgeProxyGroupId) {
                     SysViewChangedGroups.insert(*proxy);

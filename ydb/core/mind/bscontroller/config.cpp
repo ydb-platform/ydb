@@ -455,6 +455,15 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    if (config.GetRecommissionGeneration()) {
+                        config.SetRecommissionGeneration(group->Generation);
+                        group->BlobDepotConfig = config.SerializeAsString();
+                        group->NeedAlter = true;
+                    }
+                }
                 if (group->IsBackupPileMember()) {
                     NKikimrBlobDepot::TBlobDepotConfig config;
                     Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));

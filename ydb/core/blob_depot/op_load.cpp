@@ -38,6 +38,7 @@ namespace NKikimr::NBlobDepot {
                         if (table.HaveValue<Schema::Config::ConfigProtobuf>()) {
                             Self->Configured = Self->Config.ParseFromString(table.GetValue<Schema::Config::ConfigProtobuf>());
                             Y_ABORT_UNLESS(Self->Configured);
+                            Self->RecommissionConfigGeneration = Self->Config.GetRecommissionGeneration();
                         }
                         auto& s3 = *Self->S3Manager;
                         s3.SetNumPutWatches(table.GetValueOrDefault<Schema::Config::NumPutWatches>());

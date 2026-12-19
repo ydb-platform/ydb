@@ -824,7 +824,9 @@ namespace NKikimr::NBlobDepot {
         const TGroupID groupId(Self->Config.GetVirtualGroupId());
         const ui64 tabletId = MakeBSControllerID();
         PipeId = Register(NTabletPipe::CreateClient(SelfId(), tabletId, NTabletPipe::TClientRetryPolicy::WithRetries()));
-        NTabletPipe::SendData(SelfId(), PipeId, new TEvBlobStorage::TEvControllerGroupDecommittedNotify(groupId.GetRaw()));
+        auto *notify = new TEvBlobStorage::TEvControllerGroupDecommittedNotify(groupId.GetRaw());
+        notify->Record.SetBlobDepotId(Self->TabletID());
+        NTabletPipe::SendData(SelfId(), PipeId, notify);
     }
 
     void TAssimilator::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
@@ -1013,6 +1015,8 @@ namespace NKikimr::NBlobDepot {
         c[NKikimrBlobDepot::COUNTER_DECOMMIT_MODE_PREPARING] = d && DecommitState < E::BlocksFinished;
         c[NKikimrBlobDepot::COUNTER_DECOMMIT_MODE_IN_PROGRESS] = d && E::BlocksFinished <= DecommitState && DecommitState < E::Done;
         c[NKikimrBlobDepot::COUNTER_DECOMMIT_MODE_DONE] = d && E::Done <= DecommitState;
+        DecommitCompleted = d && DecommitState == E::Done;
+        ReplyToRecommissionChecks();
     }
 
 } // NKikimr::NBlobDepot

@@ -816,7 +816,7 @@ namespace NTabletPipe {
                 }
 
                 auto msg = MakeHolder<TEvTabletPipe::TEvPush>(tabletId, Type, Sender, Buffer, cookie,
-                    Buffer->GetSerializationInfo(), supportsDataInPayload);
+                    Buffer->GetSerializationInfo(), supportsDataInPayload, Event.Get());
 
                 if (SeqNo) {
                     msg->SetSeqNo(SeqNo);

@@ -77,7 +77,8 @@ namespace NKikimr {
             TEvPush() {}
 
             TEvPush(ui64 tabletId, ui32 type, const TActorId& sender, const TIntrusivePtr<TEventSerializedData>& buffer,
-                ui64 cookie, const TEventSerializationInfo& serializationInfo, bool supportsDataInPayload)
+                ui64 cookie, const TEventSerializationInfo& serializationInfo, bool supportsDataInPayload,
+                const IEventBase* innerEvent = nullptr)
             {
                 Record.SetTabletId(tabletId);
                 Record.SetType(type);
@@ -89,11 +90,31 @@ namespace NKikimr {
                 }
                 Record.SetCookie(cookie);
                 Record.SetExtendedFormat(serializationInfo.IsExtendedFormat);
+
+                // The original event is released before Interconnect checks the size.
+                // Keep only a local summary, never deserialize an oversized buffer for logging.
+                if (innerEvent && buffer->GetSize() >= NActors::EventMaxByteSize) {
+                    InnerDiagnostics = innerEvent->GetSerializationDiagnostics();
+                }
+            }
+
+            TString GetSerializationDiagnostics() const override {
+                TStringBuilder out;
+                out << "tabletId=" << Record.GetTabletId()
+                    << " innerType=" << Record.GetType()
+                    << " innerBytes=" << (GetPayloadCount() ? GetPayload(0).GetSize() : Record.GetBuffer().size());
+                if (InnerDiagnostics) {
+                    out << " " << InnerDiagnostics;
+                }
+                return out;
             }
 
             void SetSeqNo(ui64 seqNo) {
                 Record.SetSeqNo(seqNo);
             }
+
+        private:
+            TString InnerDiagnostics;
         };
 
         struct TEvPeerClosed : public TEventPB<TEvPeerClosed, NKikimrTabletPipe::TEvPeerClosed, EvPeerClosed> {

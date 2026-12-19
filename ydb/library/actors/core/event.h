@@ -32,6 +32,10 @@ namespace NActors {
         virtual TString ToString() const {
             return ToStringHeader();
         }
+        // Only bounded, non-payload metadata for failed outgoing Interconnect events.
+        virtual TString GetSerializationDiagnostics() const {
+            return {};
+        }
         virtual ui32 CalculateSerializedSize() const {
             return 0;
         }

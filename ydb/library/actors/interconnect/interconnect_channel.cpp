@@ -192,7 +192,10 @@ namespace NActors {
                     } else if (Params.UseExternalDataChannel && !SerializationInfo->Sections.empty()) {
                         if (!IsXdcDeclareWithinLimit(*SerializationInfo, event.EventSerializedSize,
                                 MaxSerializedEventSize)) {
-                            throw TExSerializedEventTooLarge(event.Descr.Type);
+                            const ui32 limit = Min<ui32>(MaxSerializedEventSize, EventMaxByteSize);
+                            throw TExSerializedEventTooLarge(event,
+                                event.EventSerializedSize > limit ? "xdc_size" : "xdc_sections",
+                                limit, SerializationInfo->Sections.size());
                         }
                         State = EState::SECTIONS;
                         SectionIndex = 0;
@@ -323,7 +326,8 @@ namespace NActors {
 
             event.EventActuallySerialized += len;
             if (event.EventActuallySerialized > MaxSerializedEventSize) {
-                throw TExSerializedEventTooLarge(event.Descr.Type);
+                throw TExSerializedEventTooLarge(event, "chunk_overflow", MaxSerializedEventSize,
+                    SerializationInfo->Sections.size());
             }
         };
 
@@ -333,7 +337,8 @@ namespace NActors {
                 Y_ABORT_UNLESS(event.EventActuallySerialized <= MaxSerializedEventSize);
                 const size_t limitRemain = MaxSerializedEventSize - event.EventActuallySerialized;
                 if (!limitRemain) {
-                    throw TExSerializedEventTooLarge(event.Descr.Type);
+                    throw TExSerializedEventTooLarge(event, "limit_exhausted", MaxSerializedEventSize,
+                        SerializationInfo->Sections.size());
                 }
 
                 TMutableContiguousSpan out = task.AcquireSpanForWriting<External>()

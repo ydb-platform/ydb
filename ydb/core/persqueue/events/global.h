@@ -79,6 +79,8 @@ namespace NKikimr::TEvPersQueue {
             NKikimrClient::TPersQueueRequest, EvRequest> {
         TEvRequest() {}
 
+        TString GetSerializationDiagnostics() const override;
+
         // Mirrorer requests are sent locally to their own tablet; this flag is not serialized.
         bool FromMirrorer = false;
     };

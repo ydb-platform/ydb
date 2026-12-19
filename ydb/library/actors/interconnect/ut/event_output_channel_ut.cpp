@@ -19,6 +19,10 @@ struct TEvTestSerialization : public TEventPB<TEvTestSerialization, NInterconnec
 struct TEvLyingXdcSection
     : TEventPB<TEvLyingXdcSection, NInterconnectTest::TEvTestSerialization, 124>
 {
+    TString GetSerializationDiagnostics() const override {
+        return "test metadata";
+    }
+
     TEventSerializationInfo CreateSerializationInfo(bool allowExternalDataChannel) const override {
         if (!allowExternalDataChannel) {
             return {};
@@ -365,7 +369,18 @@ void AssertXdcDeclareNotSerialized(IEventBase* ev, ui32 maxSerializedEventSize) 
     NInterconnect::TOutgoingStream xdcStream;
     TTcpPacketOutTask task(params, mainStream, xdcStream);
 
-    UNIT_ASSERT_EXCEPTION(channel.FeedBuf(task, 1), TExSerializedEventTooLarge);
+    try {
+        channel.FeedBuf(task, 1);
+        UNIT_FAIL("Expected XDC rejection");
+    } catch (const TExSerializedEventTooLarge& ex) {
+        UNIT_ASSERT_VALUES_EQUAL(ex.Type, ev->Type());
+        UNIT_ASSERT_VALUES_EQUAL(ex.LimitBytes, maxSerializedEventSize);
+        UNIT_ASSERT_VALUES_EQUAL(ex.ExpectedBytes, ev->CalculateSerializedSize());
+        UNIT_ASSERT_VALUES_EQUAL(ex.SerializedBytes, 0u);
+        UNIT_ASSERT_GT(ex.Sections, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(ex.Reason, ex.ExpectedBytes > maxSerializedEventSize ? "xdc_size" : "xdc_sections");
+        UNIT_ASSERT_VALUES_EQUAL(ex.EventDetails, ev->GetSerializationDiagnostics());
+    }
     UNIT_ASSERT(channel.State == TEventOutputChannel::EState::BODY);
     UNIT_ASSERT(ProduceString(xdcStream).empty());
 }
@@ -431,7 +446,17 @@ Y_UNIT_TEST_SUITE(EventOutputChannel) {
         NInterconnect::TOutgoingStream xdcStream;
         TTcpPacketOutTask task(params, mainStream, xdcStream);
 
-        UNIT_ASSERT_EXCEPTION(channel.FeedBuf(task, 1), TExSerializedEventTooLarge);
+        try {
+            channel.FeedBuf(task, 1);
+            UNIT_FAIL("Expected serialization failure");
+        } catch (const TExSerializedEventTooLarge& ex) {
+            UNIT_ASSERT_VALUES_EQUAL(ex.Type, 123u);
+            UNIT_ASSERT_VALUES_EQUAL(ex.LimitBytes, 1u);
+            UNIT_ASSERT_GT(ex.ExpectedBytes, ex.LimitBytes);
+            UNIT_ASSERT_GE(ex.SerializedBytes, ex.LimitBytes);
+            UNIT_ASSERT(ex.Reason == "chunk_overflow" || ex.Reason == "limit_exhausted");
+            UNIT_ASSERT(ex.EventDetails.empty());
+        }
     }
 
     Y_UNIT_TEST(AbortsActiveCoroutineSerializerOnUndelivered) {

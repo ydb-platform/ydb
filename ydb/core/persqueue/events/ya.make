@@ -3,6 +3,7 @@ YQL_LIBRARY()
 SRCS(
     global.cpp
     internal.cpp
+    serialization_diagnostics.cpp
 )
 
 PEERDIR(
@@ -23,4 +24,8 @@ END()
 
 RECURSE(
     internal/protos
+)
+
+RECURSE_FOR_TESTS(
+    ut
 )

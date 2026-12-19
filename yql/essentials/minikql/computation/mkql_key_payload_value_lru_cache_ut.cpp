@@ -58,11 +58,42 @@ Y_UNIT_TEST(Simple) {
 }
 
 Y_UNIT_TEST(LruEviction) {
-    // TBD
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment typeEnv(alloc);
+    TTypeBuilder typeBuilder(typeEnv);
+    const auto now = std::chrono::steady_clock::time_point{};
+    TUnboxedKeyValueLruCacheWithTtl cache(2, typeBuilder.NewDataType(NUdf::EDataSlot::Uint32));
+    cache.Update(NUdf::TUnboxedValuePod(ui32(1)), NUdf::TUnboxedValue{}, now + std::chrono::seconds(10));
+    cache.Update(NUdf::TUnboxedValuePod(ui32(2)), NUdf::TUnboxedValuePod(ui64(20)), now + std::chrono::seconds(10));
+    {
+        const auto value = cache.Get(NUdf::TUnboxedValuePod(ui32(1)), now);
+        UNIT_ASSERT(value);
+        UNIT_ASSERT(!value->HasValue()); // A negative hit also updates recency.
+    }
+    cache.Update(NUdf::TUnboxedValuePod(ui32(3)), NUdf::TUnboxedValuePod(ui64(30)), now + std::chrono::seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 2);
+    UNIT_ASSERT(!cache.Get(NUdf::TUnboxedValuePod(ui32(2)), now));
+    UNIT_ASSERT(cache.Get(NUdf::TUnboxedValuePod(ui32(1)), now));
+    const auto value = cache.Get(NUdf::TUnboxedValuePod(ui32(3)), now);
+    UNIT_ASSERT(value);
+    UNIT_ASSERT_VALUES_EQUAL(value->Get<ui64>(), 30);
 }
 
 Y_UNIT_TEST(GarbageCollection) {
-    // TBD
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment typeEnv(alloc);
+    TTypeBuilder typeBuilder(typeEnv);
+    const auto now = std::chrono::steady_clock::time_point{};
+    TUnboxedKeyValueLruCacheWithTtl cache(3, typeBuilder.NewDataType(NUdf::EDataSlot::Uint32));
+    cache.Update(NUdf::TUnboxedValuePod(ui32(1)), NUdf::TUnboxedValue{}, now + std::chrono::seconds(10));
+    cache.Update(NUdf::TUnboxedValuePod(ui32(2)), NUdf::TUnboxedValue{}, now + std::chrono::seconds(20));
+    cache.Update(NUdf::TUnboxedValuePod(ui32(3)), NUdf::TUnboxedValue{}, now + std::chrono::seconds(20));
+    UNIT_ASSERT(!cache.Tick(now + std::chrono::seconds(9)));
+    UNIT_ASSERT(cache.Tick(now + std::chrono::seconds(10)));
+    UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 2);
+    cache.Prune(now + std::chrono::seconds(20));
+    UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 0);
+    UNIT_ASSERT(!cache.Tick(now + std::chrono::seconds(21)));
 }
 } // Y_UNIT_TEST_SUITE(TUnboxedKeyValueLruCacheWithTtlTest)
 

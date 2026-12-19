@@ -154,7 +154,6 @@ namespace NActors {
         TAtomic MaxUtilizationCounter = 0;
         TAtomic MaxUtilizationAccumulator = 0;
         TAtomic WrongWakenedThreadCount = 0;
-        std::atomic<ui64> SpinningTimeUs;
 
         TAtomic ThreadCount;
         TAtomic SuggestedThreadCount;
@@ -188,6 +187,8 @@ namespace NActors {
         const EASProfile ActorSystemProfile;
 
     private:
+        // Time the pool's threads, including the shared ones it owns, spent spinning in active wait for activations
+        alignas(PLATFORM_CACHE_LINE) std::atomic<ui64> SpinningTimeTs = 0;
         alignas(PLATFORM_CACHE_LINE) std::atomic<i64> ActivationCredits = 0;
         alignas(PLATFORM_CACHE_LINE) std::atomic<i16> DesiredSharedThreads = 0;
         alignas(PLATFORM_CACHE_LINE) std::atomic<i16> SleepingCount = 0;

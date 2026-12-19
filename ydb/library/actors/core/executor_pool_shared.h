@@ -90,7 +90,6 @@ namespace NActors {
         TArrayHolder<NThreading::TPadded<std::atomic<ui64>>> LocalThreads;
         TArrayHolder<NThreading::TPadded<std::atomic<ui64>>> LocalNotifications;
         alignas(64) std::atomic<ui64> SpinThresholdCycles;
-        alignas(64) std::atomic<ui64> SpinningTimeUs;
         alignas(64) NThreading::TPadded<std::atomic<ui64>> ThreadsState;
         alignas(64) std::atomic<bool> StopFlag;
 

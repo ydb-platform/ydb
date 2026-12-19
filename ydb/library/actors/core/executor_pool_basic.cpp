@@ -308,7 +308,7 @@ namespace NActors {
                 AskToGoToSleep(&needToWait, &needToBlock);
                 if (needToWait) {
                     EXECUTOR_POOL_BASIC_DEBUG(EDebugLevel::Activation, "go to sleep");
-                    if (Threads[workerId].Wait(SpinThresholdCycles, &StopFlag)) {
+                    if (Threads[workerId].Wait(SpinThresholdCycles, &StopFlag, &SpinningTimeTs)) {
                         EXECUTOR_POOL_BASIC_DEBUG(EDebugLevel::Activation, "sleep interrupted");
                         return nullptr;
                     }
@@ -345,7 +345,7 @@ namespace NActors {
                 }
                 if (state == EThreadState::Spin || state == EThreadState::Sleep || state == EThreadState::Blocking) {
                     const bool stopped = Threads[workerId].WaitForWaker(
-                        StopFlag, ActivationCredits, CheckToSleepWorkers, WakerRequestBit);
+                        StopFlag, ActivationCredits, CheckToSleepWorkers, WakerRequestBit, SpinningTimeTs);
                     if (stopped) {
                         return true;
                     }
@@ -915,7 +915,7 @@ namespace NActors {
         poolStats.CurrentThreadCount = GetThreadCount();
         poolStats.DefaultThreadCount = GetDefaultThreadCount();
         poolStats.MaxThreadCount = GetMaxThreadCount();
-        poolStats.SpinningTimeUs = Ts2Us(SpinningTimeUs);
+        poolStats.SpinningTimeUs = Ts2Us(SpinningTimeTs.load(std::memory_order_relaxed));
         poolStats.SpinThresholdUs = Ts2Us(SpinThresholdCycles);
         if (Harmonizer) {
             TPoolHarmonizerStats stats = Harmonizer->GetPoolStats(PoolId);

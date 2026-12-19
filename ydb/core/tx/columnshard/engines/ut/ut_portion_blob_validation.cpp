@@ -1,4 +1,3 @@
-#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/portions/common.h>
 #include <ydb/core/tx/columnshard/engines/portions/write_with_blobs.h>

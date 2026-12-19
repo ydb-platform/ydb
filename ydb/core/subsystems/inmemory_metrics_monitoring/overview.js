@@ -37,9 +37,12 @@ function draw(){
 
 function drawRegistry(){
  const c=data.config,s=data.stats;$('summary').replaceChildren();
- allocation.setData({capacity:Math.floor(c.memory_bytes/c.chunk_size_bytes),free:s.free_chunks,segments:data.lines.map(line=>({key:'line-'+line.id,lineId:line.id,name:line.name,label:line.name+(labels(line.labels)?' · '+labels(line.labels):'')+' (#'+line.id+')',value:line.chunks}))});
+ // GetStats reports UsedChunks = ChunkCount - FreeChunks. Use the actual pool size.
+ const capacity=s.free_chunks+s.used_chunks;
+ const lineLimit=c.max_lines===0?Math.floor(capacity/2)+' (auto)':c.max_lines;
+ allocation.setData({capacity,free:s.free_chunks,segments:data.lines.map(line=>({key:'line-'+line.id,lineId:line.id,name:line.name,label:line.name+(labels(line.labels)?' · '+labels(line.labels):'')+' (#'+line.id+')',value:line.chunks}))});
    for(const value of ['Memory '+(s.memory_used_bytes/1048576).toFixed(2)+' / '+(c.memory_bytes/1048576).toFixed(2)+' MiB','Lines '+s.lines,'Closed lines '+s.closed_lines,'Append failures '+s.append_failures_total]){const item=text('div',value);item.className='imo-summary-item';$('summary').append(item);}
-   entries('config',[['Memory limit',c.memory_bytes+' bytes'],['Chunk size',c.chunk_size_bytes+' bytes'],['Line limit',c.max_lines],['Pending request limit',c.max_pending_requests],['Allowed prefixes',c.allowed_prefixes.join(', ')],['Common labels',labels(data.common_labels)]]);
+   entries('config',[['Memory limit',c.memory_bytes+' bytes'],['Chunk size',c.chunk_size_bytes+' bytes'],['Line limit',lineLimit],['Pending request limit',c.max_pending_requests],['Allowed prefixes',c.allowed_prefixes.join(', ')],['Common labels',labels(data.common_labels)]]);
    entries('storage',[['Committed bytes',s.committed_bytes],['Free chunks',s.free_chunks],['Used chunks',s.used_chunks],['Sealed chunks',s.sealed_chunks],['Writable chunks',s.writable_chunks],['Retiring chunks',s.retiring_chunks]]);drawLines();
 }
 async function refresh(){

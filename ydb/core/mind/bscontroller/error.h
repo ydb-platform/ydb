@@ -93,6 +93,12 @@ namespace NKikimr::NBsController {
         }
     };
 
+    struct TExInsufficientStorageCapacity : TExError {
+        NKikimrBlobStorage::TConfigResponse::TStatus::EFailReason GetFailReason() const override {
+            return NKikimrBlobStorage::TConfigResponse::TStatus::kInsufficientStorageCapacity;
+        }
+    };
+
     struct TExGroupLayoutIncorrect : TExError {
         explicit TExGroupLayoutIncorrect(ui32 groupId) {
             *this << "Group layout is incorrect" << TErrorParams::GroupId(groupId)

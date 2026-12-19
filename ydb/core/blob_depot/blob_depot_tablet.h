@@ -607,6 +607,14 @@ namespace NKikimr::NBlobDepot {
         TString RecommissionError;
         TString RecommissionPhase;
         void StartRecommissioner();
+        THashSet<ui64> RecommissionDirtyBlocks;
+        THashSet<std::tuple<ui64, ui8>> RecommissionDirtyBarriers;
+        std::map<TLogoBlobID, ui64> RecommissionDirtyBlobs;
+        ui64 RecommissionRevision = 0;
+        ui64 RecommissionGcInFlight = 0;
+        void OnRecommissionGcDrained();
+        void TrackRecommissionBlock(ui64 tabletId);
+        void TrackRecommissionBarrier(ui64 tabletId, ui8 channel);
         bool RecommissionClosing = false;
         bool RecommissionSealed = false;
         bool RecommissionLeasesExpired = false;

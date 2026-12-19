@@ -103,6 +103,7 @@ namespace NKikimr::NBlobDepot {
                 }
             }
             Self->BlocksManager->IndexBridgeBlock(tabletId, block);
+            Self->TrackRecommissionBlock(tabletId);
             return true;
         }
 

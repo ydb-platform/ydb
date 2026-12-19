@@ -1,17 +1,28 @@
 #include "blob_depot_tablet.h"
 #include "blocks.h"
+#include "coro_tx.h"
 #include "data.h"
 #include "garbage_collection.h"
 
 #include <ydb/core/util/backoff.h>
+#include <ydb/library/actors/core/actor_bootstrapped.h>
 
 namespace NKikimr::NBlobDepot {
 
     class TBlobDepot::TRecommissioner : public TActorBootstrapped<TRecommissioner> {
         TBlobDepot* const Self;
         const std::weak_ptr<TToken> Token;
+        const std::shared_ptr<TToken> Worker = std::make_shared<TToken>();
         const ui32 GroupId;
         const ui32 Generation;
+
+        struct TBlob {
+            TLogoBlobID Id;
+            NKikimrBlobDepot::EKeepState KeepState;
+            bool HasData;
+            bool Uncertain;
+            ui64 Revision;
+        };
 
         struct TBlock {
             ui64 TabletId;
@@ -32,7 +43,12 @@ namespace NKikimr::NBlobDepot {
         std::deque<TBlock> Blocks;
         std::deque<TBarrier> Barriers;
         std::optional<TLogoBlobID> Cursor;
-        std::vector<TLogoBlobID> Blobs;
+        std::optional<TLogoBlobID> Last;
+        std::vector<TBlob> Blobs;
+        bool Bulk = true;
+        bool Scanning = true;
+        bool Starting = true;
+        bool WaitingForGC = false;
         size_t NumBlocks = 0;
         size_t NumBarriers = 0;
         size_t Pending = 0;
@@ -40,6 +56,11 @@ namespace NKikimr::NBlobDepot {
         TBackoffTimer Retry{50, 5000};
 
     public:
+        enum {
+            EvIssueBatch = EventSpaceBegin(TEvents::ES_PRIVATE),
+            EvGcDrained,
+        };
+
         static constexpr auto ActorActivityType() {
             return NKikimrServices::TActivity::BLOB_DEPOT_ASSIMILATOR_ACTOR;
         }
@@ -53,33 +74,20 @@ namespace NKikimr::NBlobDepot {
 
         void Bootstrap() {
             Become(&TThis::StateFunc);
-            if (Token.expired()) {
+            if (!Active()) {
                 return PassAway();
-            }
-            for (const auto& [tabletId, block] : Self->BlocksManager->Blocks) {
-                if (block.BlockedGeneration) {
-                    Blocks.push_back({tabletId, block.BlockedGeneration, block.IssuerGuid});
-                }
-                // VDisks store the storage-info version as a second block.
-                if (block.Version) {
-                    Blocks.push_back({~tabletId, block.Version, 0});
-                }
-            }
-            for (const auto& [key, barrier] : Self->BarrierServer->Barriers) {
-                const auto& [tabletId, channel] = key;
-                if (ui64(barrier.SoftGenCtr) || ui64(barrier.Soft)) {
-                    Barriers.push_back({tabletId, channel, barrier.SoftGenCtr, barrier.Soft, false});
-                }
-                if (ui64(barrier.HardGenCtr) || ui64(barrier.Hard)) {
-                    Barriers.push_back({tabletId, channel, barrier.HardGenCtr, barrier.Hard, true});
-                }
             }
             NextBatch();
         }
 
+        bool Active() const {
+            return !Token.expired() && Self->RecommissionConfigGeneration == Generation &&
+                Self->Config.GetRecommissionGeneration() == Generation &&
+                !Self->Config.GetCancelRecommission() && !Self->Config.GetPrepareRecommission();
+        }
+
         STATEFN(StateFunc) {
-            if (Token.expired() || Self->Config.GetRecommissionGeneration() != Generation ||
-                    Self->Config.GetCancelRecommission() || Self->Config.GetPrepareRecommission()) {
+            if (!Active()) {
                 return PassAway();
             }
             switch (ev->GetTypeRewrite()) {
@@ -88,6 +96,8 @@ namespace NKikimr::NBlobDepot {
                 hFunc(TEvBlobStorage::TEvBlockResult, Handle);
                 hFunc(TEvBlobStorage::TEvCollectGarbageResult, Handle);
                 cFunc(TEvents::TSystem::Wakeup, NextBatch);
+                cFunc(EvIssueBatch, IssueBatch);
+                cFunc(EvGcDrained, OnGcDrained);
                 cFunc(TEvents::TSystem::Poison, PassAway);
             }
         }
@@ -116,35 +126,207 @@ namespace NKikimr::NBlobDepot {
                 Deadline(), false, TWriteSource::BlobDepotRestore, false, true));
         }
 
-        void CopyBlob(TLogoBlobID id, const TData::TValue& value) {
-            Blobs.push_back(id);
-            if (value.GoingToAssimilate) {
-                Self->RecommissionError = TStringBuilder() << "Incomplete assimilation of " << id;
-            } else if (value.ValueChain.empty()) {
-                // A flag can arrive before the first PUT.
-                WriteFlag(id, value.KeepState);
-            } else {
-                // Resolve the logical ID through the agent, including uncertain writes and fragmented values.
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline(), NKikimrBlobStorage::AsyncRead);
-                SendToBSProxy(SelfId(), GroupId, ev.release(), Blobs.size() - 1);
-                Self->RecommissionBytesInFlight += id.BlobSize();
-                ++Pending;
+        // Cursor and revisions are local to this worker. On recovery replay the complete
+        // source, plus tombstones that no longer have an entry in the source index.
+        void LoadChanges(TCoroTx::TContextBase& tx) {
+            TString from;
+            for (;;) {
+                size_t processed = 0;
+                auto loadPage = [&] {
+                    NIceDb::TNiceDb db(tx.GetTxc()->DB);
+                    auto table = db.Table<Schema::RecommissionChanges>().GreaterOrEqual(from);
+                    if (!table.Precharge(10'000, 1'000'000)) {
+                        return false;
+                    }
+                    auto rows = table.Select();
+                    if (!rows.IsReady()) {
+                        return false;
+                    }
+                    while (rows.IsValid()) {
+                        if (auto key = rows.GetKey(); key != from) {
+                            Self->RecommissionDirtyBlobs.try_emplace(TLogoBlobID::FromBinary(key), ++Self->RecommissionRevision);
+                            from = std::move(key);
+                            if (++processed == 10'000) {
+                                return false;
+                            }
+                        }
+                        if (!rows.Next()) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                if (loadPage()) {
+                    return;
+                } else if (processed) {
+                    tx.FinishTx();
+                    tx.RunSuccessorTx();
+                } else {
+                    tx.RestartTx();
+                }
             }
         }
 
-        void NextBatch() {
-            Self->RecommissionError.clear();
+        void SnapshotBlock(ui64 tabletId, const TBlocksManager::TBlock& block) {
+            if (block.BlockedGeneration) {
+                Blocks.push_back({tabletId, block.BlockedGeneration, block.IssuerGuid});
+            }
+            // VDisks store the storage-info version as a second block.
+            if (block.Version) {
+                Blocks.push_back({~tabletId, block.Version, 0});
+            }
+        }
+
+        void SnapshotBarrier(const std::tuple<ui64, ui8>& key, const TBarrierServer::TBarrier& barrier) {
+            const auto& [tabletId, channel] = key;
+            if (ui64(barrier.SoftGenCtr) || ui64(barrier.Soft)) {
+                Barriers.push_back({tabletId, channel, barrier.SoftGenCtr, barrier.Soft, false});
+            }
+            if (ui64(barrier.HardGenCtr) || ui64(barrier.Hard)) {
+                Barriers.push_back({tabletId, channel, barrier.HardGenCtr, barrier.Hard, true});
+            }
+        }
+
+        void BeginPass() {
+            Cursor.reset();
+            Last.reset();
+            Scanning = true;
+            const auto& blocks = Self->BlocksManager->Blocks;
+            const auto& barriers = Self->BarrierServer->Barriers;
+            const auto& dirty = Self->RecommissionDirtyBlobs;
+            // Each pass has a finite upper bound. Changes arriving behind the cursor
+            // remain pending. Only emit barriers covered by this pass and its Keep flags.
+            if (Bulk) {
+                const auto& data = Self->Data->Data;
+                if (!data.empty()) {
+                    Last = data.rbegin()->first.GetBlobId();
+                }
+                for (const auto& [tabletId, block] : blocks) {
+                    SnapshotBlock(tabletId, block);
+                }
+                for (const auto& [key, barrier] : barriers) {
+                    SnapshotBarrier(key, barrier);
+                }
+            } else {
+                if (!dirty.empty()) {
+                    Last = dirty.rbegin()->first;
+                }
+                for (ui64 tabletId : Self->RecommissionDirtyBlocks) {
+                    SnapshotBlock(tabletId, blocks.at(tabletId));
+                }
+                for (const auto& key : Self->RecommissionDirtyBarriers) {
+                    if (const auto it = barriers.find(key); it != barriers.end()) {
+                        SnapshotBarrier(key, it->second);
+                    }
+                }
+                if (dirty.size() + Blocks.size() + Barriers.size() <= MaxBatch) {
+                    ui64 bytes = 0;
+                    for (const auto& [id, _] : dirty) {
+                        bytes += id.BlobSize();
+                    }
+                    Self->RecommissionClosing = bytes <= MaxBytes;
+                }
+            }
+            Self->RecommissionDirtyBlocks.clear();
+            Self->RecommissionDirtyBarriers.clear();
+        }
+
+        void ReadBatch() {
             const auto& data = Self->Data->Data;
-            auto it = Cursor ? data.upper_bound(TData::TKey(*Cursor)) : data.begin();
-            while (it != data.end() && Blobs.size() < MaxBatch) {
-                const auto& [key, value] = *it++;
-                if (Self->RecommissionBytesInFlight + key.GetBlobId().BlobSize() > MaxBytes) {
+            const auto& dirty = Self->RecommissionDirtyBlobs;
+            auto next = Cursor ? data.upper_bound(TData::TKey(*Cursor)) : data.begin();
+            auto changed = Cursor ? dirty.upper_bound(*Cursor) : dirty.begin();
+            while (Last && Blobs.size() < MaxBatch && (Bulk ? next != data.end() : changed != dirty.end())) {
+                const auto id = Bulk ? next->first.GetBlobId() : changed->first;
+                if (id > *Last || (!Blobs.empty() && Self->RecommissionBytesInFlight + id.BlobSize() > MaxBytes)) {
                     break;
                 }
-                CopyBlob(key.GetBlobId(), value);
+                const auto *value = Bulk ? &next->second : Self->Data->FindKey(TData::TKey(id));
+                const auto revision = Bulk ? dirty.find(id) : changed;
+                if (Bulk) {
+                    ++next;
+                } else {
+                    ++changed;
+                }
+                // A DoNotKeep below a soft barrier deletes the entire source row.
+                // Revoke any Keep already copied to the physical group.
+                const bool hasData = value && !value->ValueChain.empty();
+                Blobs.push_back({id, value ? value->KeepState : NKikimrBlobDepot::DoNotKeep, hasData,
+                    value && value->IsWrittenUncertainly(), revision == dirty.end() ? 0 : revision->second});
+                if (value && value->GoingToAssimilate) {
+                    Self->RecommissionError = TStringBuilder() << "Incomplete assimilation of " << id;
+                }
+                if (hasData) {
+                    Self->RecommissionBytesInFlight += id.BlobSize();
+                }
             }
+            Scanning = !Blobs.empty();
+        }
+
+        void AcknowledgeBatch(TCoroTx::TContextBase& tx) {
+            NIceDb::TNiceDb db(tx.GetTxc()->DB);
+            auto& dirty = Self->RecommissionDirtyBlobs;
+            for (const auto& blob : Blobs) {
+                if (auto it = dirty.find(blob.Id); it != dirty.end() && it->second == blob.Revision) {
+                    db.Table<Schema::RecommissionChanges>().Key(blob.Id.AsBinaryString()).Delete();
+                    dirty.erase(it);
+                }
+            }
+            Cursor = Blobs.back().Id;
+            Blobs.clear();
+        }
+
+        void NextBatch() {
+            Self->Execute(std::make_unique<TCoroTx>(Self, TTokens{Token, Worker}, [this](TCoroTx::TContextBase& tx) {
+                if (Starting) {
+                    LoadChanges(tx);
+                }
+                if (!Active()) {
+                    tx.FinishTx();
+                    return;
+                }
+                if (Starting) {
+                    Starting = false;
+                    BeginPass();
+                }
+                if (!Blobs.empty()) {
+                    AcknowledgeBatch(tx);
+                }
+                Self->RecommissionError.clear();
+                if (Scanning) {
+                    ReadBatch();
+                }
+                if (!Scanning && Blocks.empty() && Barriers.empty()) {
+                    Bulk = false;
+                    BeginPass();
+                    ReadBatch();
+                }
+                // Do not export in-memory flags or blocks of uncommitted transactions.
+                tx.FinishTx();
+                TActivationContext::Send(new IEventHandle(EvIssueBatch, 0, SelfId(), {}, nullptr, 0));
+            }));
+        }
+
+        void OnGcDrained() {
+            if (std::exchange(WaitingForGC, false)) {
+                NextBatch();
+            }
+        }
+
+        void IssueBatch() {
             if (!Blobs.empty()) {
-                Self->RecommissionPhase = "data";
+                Self->RecommissionPhase = Bulk ? "data" : "catch-up";
+                for (size_t i = 0; i < Blobs.size(); ++i) {
+                    const auto& blob = Blobs[i];
+                    if (blob.HasData) {
+                        // Resolve the logical ID through the agent, including uncertain writes and fragmented values.
+                        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(blob.Id, 0, 0, Deadline(), NKikimrBlobStorage::AsyncRead);
+                        SendToBSProxy(SelfId(), GroupId, ev.release(), i);
+                        ++Pending;
+                    } else {
+                        WriteFlag(blob.Id, blob.KeepState);
+                    }
+                }
             } else if (!Blocks.empty()) {
                 Self->RecommissionPhase = "blocks";
                 NumBlocks = Min(MaxBatch, Blocks.size());
@@ -164,6 +346,14 @@ namespace NKikimr::NBlobDepot {
                         b.Record.Step(), b.Channel, true, b.Collect.Generation(), b.Collect.Step(), nullptr, nullptr,
                         Deadline(), false, TWriteSource::BlobDepotRestore, b.Hard, true));
                 }
+            } else if (Self->RecommissionClosing && Self->RecommissionGcInFlight) {
+                // Admitted GC continuations may still move barriers or revoke Keeps.
+                WaitingForGC = true;
+                Self->RecommissionPhase = "draining GC";
+                return;
+            } else if (!Self->RecommissionClosing || !Self->RecommissionDirtyBlobs.empty() ||
+                    !Self->RecommissionDirtyBlocks.empty() || !Self->RecommissionDirtyBarriers.empty()) {
+                return NextBatch();
             } else {
                 Self->RecommissionPhase = "copied";
                 Self->RecommissionerId = {};
@@ -175,7 +365,8 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvGetResult::TPtr ev) {
             auto& msg = *ev->Get();
-            const auto id = Blobs.at(ev->Cookie);
+            const auto& blob = Blobs.at(ev->Cookie);
+            const auto& id = blob.Id;
             const auto *value = Self->Data->FindKey(TData::TKey(id));
             if (msg.Status != NKikimrProto::OK || msg.ResponseSz != 1 || msg.Responses[0].Id != id) {
                 Self->RecommissionError = TStringBuilder() << "GET failed for " << id << " " << msg.ErrorReason;
@@ -188,14 +379,14 @@ namespace NKikimr::NBlobDepot {
                         .Deadline = Deadline(),
                         .HandleClass = NKikimrBlobStorage::AsyncBlob,
                         .WriteSource = TWriteSource::BlobDepotRestore,
-                        .IssueKeepFlag = value->KeepState == NKikimrBlobDepot::Keep,
+                        .IssueKeepFlag = blob.KeepState == NKikimrBlobDepot::Keep,
                         .IgnoreBlock = true,
                     }));
-                    if (value->KeepState == NKikimrBlobDepot::DoNotKeep) {
-                        WriteFlag(id, value->KeepState);
+                    if (blob.KeepState == NKikimrBlobDepot::DoNotKeep) {
+                        WriteFlag(id, blob.KeepState);
                     }
-                } else if (r.Status == NKikimrProto::NODATA && value->IsWrittenUncertainly()) {
-                    WriteFlag(id, value->KeepState);
+                } else if (r.Status == NKikimrProto::NODATA && blob.Uncertain) {
+                    WriteFlag(id, blob.KeepState);
                 } else {
                     Self->RecommissionError = TStringBuilder() << "Failed to read " << id << " "
                         << NKikimrProto::EReplyStatus_Name(r.Status);
@@ -208,7 +399,8 @@ namespace NKikimr::NBlobDepot {
         void Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
             const auto& msg = *ev->Get();
             if (msg.Status != NKikimrProto::OK || msg.WrittenBeyondBarrier) {
-                Self->RecommissionError = TStringBuilder() << "Failed to restore " << msg.Id << " " << msg.ErrorReason;
+                Self->RecommissionError = TStringBuilder() << "Failed to restore " << msg.Id << " "
+                    << (msg.WrittenBeyondBarrier ? "written beyond barrier" : msg.ErrorReason.c_str());
             } else {
                 CopiedBytes += msg.Id.BlobSize();
             }
@@ -218,7 +410,7 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev) {
             if (ev->Get()->Status != NKikimrProto::OK) {
-                Self->RecommissionError = TStringBuilder() << "Block failed " << ev->Get()->ErrorReason;
+                Self->RecommissionError = ev->Get()->ToString();
             }
             --Pending;
             CheckBatch();
@@ -226,7 +418,7 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr ev) {
             if (ev->Get()->Status != NKikimrProto::OK) {
-                Self->RecommissionError = TStringBuilder() << "CollectGarbage failed " << ev->Get()->ErrorReason;
+                Self->RecommissionError = ev->Get()->ToString();
             }
             --Pending;
             CheckBatch();
@@ -237,22 +429,38 @@ namespace NKikimr::NBlobDepot {
                 return;
             }
             if (!Self->RecommissionError) {
-                if (!Blobs.empty()) {
-                    Cursor = Blobs.back();
-                }
                 Blocks.erase(Blocks.begin(), Blocks.begin() + NumBlocks);
                 Barriers.erase(Barriers.begin(), Barriers.begin() + NumBarriers);
                 Self->RecommissionBytesCopied += CopiedBytes;
                 Retry.Reset();
                 Send(SelfId(), new TEvents::TEvWakeup);
             } else {
+                Self->RecommissionClosing = false;
+                Blobs.clear();
                 Schedule(Retry.Next(), new TEvents::TEvWakeup);
             }
             Self->RecommissionBytesInFlight = 0;
             CopiedBytes = NumBlocks = NumBarriers = 0;
-            Blobs.clear();
         }
     };
+
+    void TBlobDepot::OnRecommissionGcDrained() {
+        if (RecommissionClosing && RecommissionerId) {
+            TActivationContext::Send(new IEventHandle(TRecommissioner::EvGcDrained, 0, RecommissionerId, {}, nullptr, 0));
+        }
+    }
+
+    void TBlobDepot::TrackRecommissionBlock(ui64 tabletId) {
+        if (RecommissionerId) {
+            RecommissionDirtyBlocks.insert(tabletId);
+        }
+    }
+
+    void TBlobDepot::TrackRecommissionBarrier(ui64 tabletId, ui8 channel) {
+        if (RecommissionerId) {
+            RecommissionDirtyBarriers.emplace(tabletId, channel);
+        }
+    }
 
     void TBlobDepot::StartRecommissioner() {
         if (!RecommissionerId && Config.HasRecommissionGeneration() && !Config.GetPrepareRecommission() &&

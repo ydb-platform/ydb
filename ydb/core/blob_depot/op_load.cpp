@@ -43,7 +43,7 @@ namespace NKikimr::NBlobDepot {
                                     !Self->Config.GetPrepareRecommission()) {
                                 Self->RecommissionSealed = Self->RecommissionConfigGeneration ==
                                     table.GetValueOrDefault<Schema::Config::RecommissionedGeneration>();
-                                Self->RecommissionClosing = true;
+                                Self->RecommissionClosing = Self->RecommissionSealed;
                             }
                         }
                         auto& s3 = *Self->S3Manager;

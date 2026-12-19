@@ -161,6 +161,14 @@ namespace NKikimr::NBlobDepot {
             using Precharge = NoAutoPrecharge;
         };
 
+        // An absent Data row may have had a Keep flag in the destination.
+        struct RecommissionChanges : Table<10> {
+            struct BlobId : Column<1, NScheme::NTypeIds::String> {};
+
+            using TKey = TableKey<BlobId>;
+            using TColumns = TableColumns<BlobId>;
+        };
+
         using TTables = SchemaTables<
             Config,
             Blocks,
@@ -170,7 +178,8 @@ namespace NKikimr::NBlobDepot {
             GC,
             TrashS3,
             CoolingS3Puts,
-            S3PutWatches
+            S3PutWatches,
+            RecommissionChanges
         >;
 
         using TSettings = SchemaSettings<

@@ -965,6 +965,43 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         f.CheckReads();
     }
 
+    Y_UNIT_TEST(RecommissionConcurrentChanges) {
+        bool copied = false;
+        TRecommissionFixture f;
+        f.Decommit();
+        f.WriteThroughDepot();
+        const auto depot = f.Describe().GetVirtualGroupInfo().GetBlobDepotId();
+
+        // The destination has the Keep, but the worker has not acknowledged the batch.
+        f.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvPutResult) {
+                const auto& result = *ev->Get<TEvBlobStorage::TEvPutResult>();
+                if (result.Id == f.Blobs.front().Id && result.Status == NKikimrProto::OK) {
+                    copied = true;
+                    return false;
+                }
+            }
+            return true;
+        };
+        f.Recommission();
+        f.WaitFor([&](const auto&) { return copied; });
+        f.Env.Runtime->FilterFunction = {};
+
+        TBlobInfo earlier(f.Test.DataGen(128), f.Tablet - 1, 1);
+        f.State[f.Tablet - 1];
+        VerifiedPut(f.Env, 2, f.Group, earlier, f.State);
+        UNIT_ASSERT(earlier.Status == TBlobInfo::WRITTEN);
+        VerifiedCollectGarbage(f.Env, 1, f.Group, f.Tablet, 3, 1, 0, true, 1, 1,
+            nullptr, new TVector<TLogoBlobID>{f.Blobs.front().Id}, false, false, f.Blobs, f.State);
+        UNIT_ASSERT(f.Blobs.front().Status == TBlobInfo::COLLECTED);
+        VerifiedBlock(f.Env, 1, f.Group, f.Tablet, 2, f.State);
+        UNIT_ASSERT_VALUES_EQUAL(f.State[f.Tablet].BlockedGen, 2);
+        RebootBlobDepotTablet(f.Env, depot);
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        VerifiedGet(f.Env, 1, f.Group, earlier, false, false, std::nullopt, f.State);
+        f.CheckReads();
+    }
+
     Y_UNIT_TEST(DecommitTxTypeCounters) {
         TActorId assimilator; // read by the filter below, so it must outlive tenv
         TBlobDepotTestEnvironment tenv;

@@ -1767,6 +1767,62 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         SchemeMatchesDataSnapshot(IsFs, Reboot, ETableKind::Row, ESourceChange::AddColumn);
     }
 
+    Y_UNIT_TEST_TWIN(DroppedSourceColumnRestoresAfterReboot, IsFs) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        TestCreateTable(test.Runtime, ++test.TxId, "/MyRoot", TExportEnv::RowTableDescription());
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        const TVector<std::pair<ui32, TString>> expectedRows = {
+            {1, "before-one"},
+            {7, "before-seven"},
+            {42, "before-forty-two"},
+        };
+        for (const auto& [key, value] : expectedRows) {
+            WriteRow(test.Runtime, ++test.TxId, "/MyRoot/Table", 0, key, value);
+        }
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy(ESnapshotCapture::Enabled);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
+
+        TestAlterTable(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            Name: "Table"
+            DropColumns { Name: "value" }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        const auto source = DescribePath(test.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPathDescription().GetTable().ColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPathDescription().GetTable().GetColumns(0).GetName(), "key");
+
+        copy.Reboot();
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
+        copy.Resume();
+        test.WaitForExport(exportId);
+
+        TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Restored"), {NLs::PathNotExist});
+        test.ImportWithSchemeShardReboot();
+        const auto restored = DescribePath(test.Runtime, "/MyRoot/Restored", true);
+        const auto& table = restored.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(0).GetName(), "key");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(0).GetType(), "Uint32");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(1).GetName(), "value");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(1).GetType(), "Utf8");
+
+        const auto& partitions = restored.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
+        const auto data = ReadTable(test.Runtime, partitions.Get(0).GetDatashardId(), table.GetName(), {"key"}, {"key", "value"});
+        const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), expectedRows.size());
+        for (ui32 i = 0; i < expectedRows.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[i]["key"]), expectedRows[i].first);
+            UNIT_ASSERT_VALUES_EQUAL(TString(rows[i]["value"]), expectedRows[i].second);
+        }
+
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_QUAD(DropSourceAfterCopy, IsFs, Reboot) {
         SchemeMatchesDataSnapshot(IsFs, Reboot, ETableKind::Row, ESourceChange::DropTable);
     }

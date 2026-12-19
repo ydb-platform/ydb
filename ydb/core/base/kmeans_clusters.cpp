@@ -357,10 +357,7 @@ public:
         }
         for (ui32 i = 0; i < clusterCount; i++) {
             auto cl = std::make_pair(i, (double)TMetric::Distance(getCentroid(i), embedding));
-            // upper_bound, not lower_bound: on equal distances the cluster with the lower number wins,
-            // the same way as in FindCluster(). Otherwise rows may be assigned to different clusters
-            // during the K-means and the upload passes of the index build.
-            auto it = std::upper_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
+            auto it = std::lower_bound(clusters.begin(), clusters.end(), cl, [](const std::pair<ui32, double>& a, const std::pair<ui32, double>& b) {
                 return a.second < b.second;
             });
             if (clusters.size() < n) {
@@ -401,7 +398,7 @@ public:
         std::optional<ui32> closest = {};
         for (size_t i = 0; const auto& cluster : Clusters) {
             auto distance = TMetric::Distance(cluster, embedding);
-            if (distance < min) {
+            if (distance <= min) {
                 min = distance;
                 closest = i;
             }

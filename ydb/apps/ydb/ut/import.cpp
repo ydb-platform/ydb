@@ -590,6 +590,45 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(ExcludeTypesFromS3Items, TImportFixture) {
+        PutS3TableExport("backup/orders");
+        PutS3Object("/" + TEST_BUCKET + "/backup/report/create_view.sql");
+        PutS3Object("/" + TEST_BUCKET + "/backup/changes/create_topic.pb");
+        PutS3Object("/" + TEST_BUCKET + "/backup/nested/locks/create_coordination_node.pb");
+        PutS3Object("/" + TEST_BUCKET + "/backup/nested/source/create_external_data_source.sql");
+
+        const TString endpoint = GetS3Endpoint();
+        TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+            "--item", "src=backup,dst=/test_database/restored", "--exclude", "report",
+            "--exclude-type", "topic", "--exclude-type", "coordination-node", "--exclude-type", "external-data-source"};
+        Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("backup/orders", "/test_database/restored/orders");
+        RunCli(args);
+
+        args.insert(args.end(), {"--exclude-type", "table"});
+        Service<TImportImpl>().ExpectNoImportCall();
+        ExpectFail();
+        TString error;
+        RunCli(args, {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "No objects to import");
+    }
+
+    Y_UNIT_TEST_F(RejectTypeFilterWithoutS3Items, TImportFixture) {
+        Service<TImportImpl>().ExpectNoImportCall();
+        ExpectFail();
+        TString error;
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--source-prefix", "backup", "--exclude-type", "view"}, {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "--exclude-type requires --item");
+    }
+
     Y_UNIT_TEST_F(ExcludeClientFilterFailsWhenAllItemsFilteredOut, TImportFixture) {
         PutS3TableExport("source/prefix/skip1");
         PutS3TableExport("source/prefix/skip2");

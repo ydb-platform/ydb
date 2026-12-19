@@ -250,7 +250,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
                 token = listResult.NextToken;
                 for (TStringBuf key : listResult.Keys) {
-                    if (IsSupportedObject(key)) {
+                    if (!TypeFilter.ExcludesKey(key) && IsSupportedObject(key)) {
                         key.ChopSuffix("/");
                         TString destination;
                         if (const auto suffix = key.substr(item.Source.size())) {
@@ -344,6 +344,10 @@ void TCommandImportFromS3::Config(TConfig& config) {
     config.Opts->AddLongOption("item", TItemS3::FormatHelp("Item specification", config.HelpCommandVerbosityLevel, 2))
         .RequiredArgument("PROPERTY=VALUE,...");
 
+#if !defined(_win32_)
+    TypeFilter.AddOption(*config.Opts, "Exclude objects of this type when scanning S3 prefixes specified with --item.");
+#endif
+
     config.Opts->AddLongOption("use-virtual-addressing", TStringBuilder()
             << "Sets bucket URL style. Value "
             << colors.BoldColor() << "true" << colors.OldColor()
@@ -358,6 +362,10 @@ void TCommandImportFromS3::Config(TConfig& config) {
 
 void TCommandImportFromS3::Parse(TConfig& config) {
     TCommandImportBase::Parse(config);
+
+    if (!TypeFilter.Empty() && Items.empty()) {
+        throw TMisuseException() << "--exclude-type requires --item for S3 import";
+    }
 
     ParseAwsProfile(config, "aws-profile");
     ParseAwsAccessKey(config, "access-key");

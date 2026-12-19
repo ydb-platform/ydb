@@ -275,6 +275,8 @@ void TCommandExportBase::Config(TConfig& config) {
     config.Opts->AddLongOption("root-path", "Root directory in database for the objects being exported, database root if not provided")
         .RequiredArgument("PATH").StoreResult(&CommonSourcePath);
 
+    TypeFilter.AddOption(*config.Opts, "Exclude objects of this type when the CLI expands export paths.");
+
     config.Opts->AddLongOption("include", "Schema objects to be included in the export. Directories are traversed recursively. The option can be used multiple times")
         .RequiredArgument("PATH").Handler([this](const TString& arg) {
             TItem item;
@@ -366,13 +368,16 @@ void TCommandExportBase::Parse(TConfig& config) {
     ParseOutputFormats();
 }
 
+bool TCommandExportBase::ShouldExpandItems() const {
+    return !CommonDestinationPrefix || !ExclusionPatterns.empty() || !TypeFilter.Empty();
+}
+
 void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
     for (auto& item : Items) {
         if (CommonSourcePath && item.Source && item.Source[0] != '/'
-            && (config.Database.empty() || config.Database.StartsWith('/')
-                || !CommonDestinationPrefix || !ExclusionPatterns.empty())) {
+            && (config.Database.empty() || config.Database.StartsWith('/') || ShouldExpandItems())) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -450,9 +455,7 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
 
     settings.IncludeIndexData(IncludeIndexData);
 
-    // YDB supported recursive directories handling along with --destination-prefix option.
-    // So if we use it, then we can suppose that YDB already supports expanding of items.
-    const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
+    const bool expandItems = ShouldExpandItems();
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
     if (expandItems && settings.Item_.empty()) {
         constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
@@ -471,7 +474,10 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
+        const auto filter = [this](const TSchemeEntry& entry) {
+            return FilterAllSupportedSchemeObjects(entry) && !TypeFilter.Excludes(entry.Type);
+        };
+        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, filter);
         if (relativeDatabase) {
             TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
             while (sourceRoot.ChopSuffix("/")) {
@@ -500,7 +506,7 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
             }
         }
         if (settings.Item_.empty()) {
-            if (!ExclusionPatterns.empty()) {
+            if (!ExclusionPatterns.empty() || !TypeFilter.Empty()) {
                 Cerr << "No items to export after applying exclude filters" << Endl;
             } else {
                 Cerr << "No items to export" << Endl;

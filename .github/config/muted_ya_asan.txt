@@ -121,6 +121,7 @@ ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_P
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt64
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKUInt32
 ydb/core/tx/columnshard/ut_rw unittest.[*/*] chunk
+ydb/core/tx/datashard/build_index/ut TVectorResolveActor.LevelTableCache
 ydb/core/tx/datashard/ut_change_exchange Cdc.EmptyBroadcastsCountUntilLastPartitionIsReady
 ydb/core/tx/datashard/ut_change_exchange Cdc.EnqueueRequestProcessSend
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanAndResolvedTimestamps

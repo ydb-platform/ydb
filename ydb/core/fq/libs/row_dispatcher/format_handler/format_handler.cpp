@@ -47,6 +47,8 @@ private:
         }
     };
 
+    using TColumnKey = std::pair<TString, TString>;   // Original JSON field name and exact type YSON
+
     struct TColumnDesc {
         ui64 ColumnId;   // Stable column id, used in TClientHandler
         TString TypeYson;
@@ -108,7 +110,7 @@ private:
                 {"column", column},
                 {"error", status.GetErrorMessage()});
 
-            const auto columnIt = Self.ColumnsDesc.find(column.Name);
+            const auto columnIt = Self.ColumnsDesc.find({ column.Name, column.TypeYson });
             if (columnIt == Self.ColumnsDesc.end()) {
                 return;
             }
@@ -166,14 +168,17 @@ private:
             }
 
             for (const auto& column : Columns) {
-                const auto it = Self.ColumnsDesc.find(column.Name);
-                if (it != Self.ColumnsDesc.end()) {
-                    if (it->second.TypeYson != column.TypeYson) {
+                if (Self.Settings.ParsingFormat != "json_each_row") {
+                    const auto existing = Self.ColumnsDesc.lower_bound({ column.Name, TString() });
+                    if (existing != Self.ColumnsDesc.end() && existing->first.first == column.Name &&
+                        existing->first.second != column.TypeYson) {
                         return TStatus::Fail(EStatusId::SCHEME_ERROR,
                             TStringBuilder() << "Use the same column type in all queries via RD, current type for column `" << column.Name
-                                             << "` is " << it->second.TypeYson << " (requested type is " << column.TypeYson << ")");
+                                             << "` is " << existing->first.second << " (requested type is " << column.TypeYson << ")");
                     }
-
+                }
+                const auto it = Self.ColumnsDesc.find({ column.Name, column.TypeYson });
+                if (it != Self.ColumnsDesc.end()) {
                     it->second.Clients.emplace(Client->GetClientId());
                     ColumnsIds.emplace_back(it->second.ColumnId);
                 } else {
@@ -183,7 +188,7 @@ private:
                         Self.FreeColumnIds.pop_back();
                     }
 
-                    Self.ColumnsDesc[column.Name] =
+                    Self.ColumnsDesc[{ column.Name, column.TypeYson }] =
                         TColumnDesc{ .ColumnId = columnId, .TypeYson = column.TypeYson, .Clients = { Client->GetClientId() } };
                     Self.MaxColumnId = std::max(Self.MaxColumnId, columnId + 1);
                     ColumnsIds.emplace_back(columnId);
@@ -626,7 +631,7 @@ public:
         }
 
         for (const auto& column : client->GetColumns()) {
-            const auto columnIt = ColumnsDesc.find(column.Name);
+            const auto columnIt = ColumnsDesc.find({ column.Name, column.TypeYson });
             if (columnIt == ColumnsDesc.end()) {
                 continue;
             }
@@ -687,8 +692,8 @@ private:
     TStatus UpdateParser() {
         TVector<TSchemaColumn> parerSchema;
         parerSchema.reserve(ColumnsDesc.size());
-        for (const auto& [columnName, columnDesc] : ColumnsDesc) {
-            parerSchema.emplace_back(TSchemaColumn{ .Name = columnName, .TypeYson = columnDesc.TypeYson });
+        for (const auto& [columnKey, columnDesc] : ColumnsDesc) {
+            parerSchema.emplace_back(TSchemaColumn{ .Name = columnKey.first, .TypeYson = columnDesc.TypeYson });
         }
 
         if (ParserHandler && parerSchema == ParserHandler->GetColumns()) {
@@ -815,7 +820,7 @@ private:
     ui64 MaxColumnId = 0;
     TVector<ui64> FreeColumnIds;
     TVector<ui64> ParserSchemaIndex;   // Column id to index in parser schema
-    std::map<TString, TColumnDesc> ColumnsDesc;
+    std::map<TColumnKey, TColumnDesc> ColumnsDesc;
     std::unordered_map<NActors::TActorId, TClientHandler::TPtr> Clients;
 
     // Parser and filters

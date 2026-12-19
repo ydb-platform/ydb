@@ -42,6 +42,30 @@ private:
     mutable std::mutex Mutex;
 };
 
+// Validate complex values after the actual per-client transport packing/unpacking.
+class TCheckedCell: public TBaseFixture::ICell {
+public:
+    using TCheck = std::function<void(const NYql::NUdf::TUnboxedValue&)>;
+
+    TCheckedCell(TString type, TCheck check)
+        : Type(std::move(type))
+        , Check(std::move(check))
+    {
+    }
+
+    TString GetType() const override {
+        return Type;
+    }
+
+    void Validate(const NYql::NUdf::TUnboxedValue& value) const override {
+        Check(value);
+    }
+
+private:
+    const TString Type;
+    const TCheck Check;
+};
+
 class TFormatHandlerFixture: public TBaseFixture {
 public:
     using TBase = TBaseFixture;
@@ -701,6 +725,172 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         });
     }
 
+    Y_UNIT_TEST_F(AlternativeStructuredSchemas, TFormatHandlerFixture) {
+        const TString a1 =
+            "[OptionalType; [StructType; [[x; [OptionalType; [DataType; Int32]]];"
+            "[z; [ListType; [StructType; [[c; [OptionalType; [DataType; Int32]]]; [d; [DataType; String]]]]]]]]]";
+        const TString a2 =
+            "[OptionalType; [StructType; [[y; [OptionalType; [DataType; String]]];"
+            "[z; [ListType; [StructType; [[d; [DataType; String]]; [f; [OptionalType; [DataType; Bool]]]]]]]]]]";
+        const TVector<TSchemaColumn> schema1 = {
+            { "a", a1 },
+            { "b", "[OptionalType; [TupleType; [[DataType; Int32]; [DataType; String]]]]" },
+            { "c", "[OptionalType; [StructType; [[x; [OptionalType; [DataType; Int32]]]; [y; [OptionalType; [DataType; Int32]]]]]]" },
+            { "d", "[OptionalType; [TupleType; [[DataType; Int32]; [DataType; Int32]; [DataType; Int32]]]]" },
+        };
+        const TVector<TSchemaColumn> schema2 = {
+            { "a", a2 },
+            { "b", "[OptionalType; [TupleType; [[DataType; Int32]; [DataType; String]; [DataType; Bool]]]]" },
+            { "c", "[OptionalType; [DictType; [DataType; String]; [DataType; Int32]]]" },
+            { "d", "[OptionalType; [ListType; [DataType; Int32]]]" },
+        };
+        const TString jsonType = "[OptionalType; [DataType; Json]]";
+        const TVector<TSchemaColumn> schema3 = { { "a", jsonType }, { "b", jsonType }, { "c", jsonType }, { "d", jsonType } };
+        const TString nestedString = "long nested payload that must survive replay parser reuse";
+        const TString rawA1 = R"({"x":1,"y":"no","z":[{"c":3,"d":"long nested payload that must survive replay parser reuse","f":true}]})";
+        const TString rawA2 = R"({"x":2,"y":"yes","z":[{"c":3,"d":"long nested payload that must survive replay parser reuse","f":true}]})";
+        auto input = [](const TString& a) -> TString {
+            return TStringBuilder() << R"({"a":)" << a << R"(,"b":[10,"str",true],"c":{"x":7,"y":8},"d":[20,21,22]})";
+        };
+        auto cell = [](const TString& type, TCheckedCell::TCheck check) -> ICell::TPtr {
+            return MakeIntrusive<TCheckedCell>(type, std::move(check));
+        };
+        auto row1 = [&] {
+            return TRow()
+                .AddCell(cell(a1,
+                             [=](const auto& v) {
+                                 UNIT_ASSERT(v);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 1);
+                                 const auto z = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(z.GetListLength(), 1);
+                                 NYql::NUdf::TUnboxedValue item;
+                                 UNIT_ASSERT(z.GetListIterator().Next(item));
+                                 UNIT_ASSERT_VALUES_EQUAL(item.GetElement(0).template Get<i32>(), 3);
+                                 const auto d = item.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(d.AsStringRef()), nestedString);
+                             }), false)
+                .AddCell(cell(schema1[1].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 2);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 10);
+                                 const auto text = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(text.AsStringRef()), "str");
+                             }), false)
+                .AddCell(cell(schema1[2].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 7);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(1).template Get<i32>(), 8);
+                             }), false)
+                .AddCell(cell(schema1[3].TypeYson, [](const auto& v) {
+                    UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 3);
+                    for (ui32 i = 0; i < 3; ++i) {
+                        UNIT_ASSERT_VALUES_EQUAL(v.GetElement(i).template Get<i32>(), 20 + i);
+                    }
+                }), false);
+        };
+        auto row2 = [&] {
+            return TRow()
+                .AddCell(cell(a2,
+                             [=](const auto& v) {
+                                 UNIT_ASSERT(v);
+                                 const auto y = v.GetElement(0);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(y.AsStringRef()), "yes");
+                                 const auto z = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(z.GetListLength(), 1);
+                                 NYql::NUdf::TUnboxedValue item;
+                                 UNIT_ASSERT(z.GetListIterator().Next(item));
+                                 const auto d = item.GetElement(0);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(d.AsStringRef()), nestedString);
+                                 UNIT_ASSERT(item.GetElement(1).template Get<bool>());
+                             }), false)
+                .AddCell(cell(schema2[1].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 3);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 10);
+                                 const auto text = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(text.AsStringRef()), "str");
+                                 UNIT_ASSERT(v.GetElement(2).template Get<bool>());
+                             }), false)
+                .AddCell(cell(schema2[2].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetDictLength(), 2);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.Lookup(NKikimr::NMiniKQL::MakeString("x")).template Get<i32>(), 7);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.Lookup(NKikimr::NMiniKQL::MakeString("y")).template Get<i32>(), 8);
+                             }), false)
+                .AddCell(cell(schema2[3].TypeYson, [](const auto& v) {
+                    UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 3);
+                    auto iter = v.GetListIterator();
+                    NYql::NUdf::TUnboxedValue item;
+                    for (i32 i = 20; i < 23; ++i) {
+                        UNIT_ASSERT(iter.Next(item));
+                        UNIT_ASSERT_VALUES_EQUAL(item.template Get<i32>(), i);
+                    }
+                }), false);
+        };
+        auto jsonRow = [&](const TString& a) {
+            TRow row;
+            for (const TString& raw : TVector<TString>{ a, "[10,\"str\",true]", "{\"x\":7,\"y\":8}", "[20,21,22]" }) {
+                row.AddCell(cell(jsonType, [raw](const auto& v) {
+                    UNIT_ASSERT(v);
+                    UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), raw);
+                }), false);
+            }
+            return row;
+        };
+
+        CheckSuccess(MakeClient(schema1, "", "a.x = 1", BatchCheck({ { { 42 }, {}, TBatch{ row1() } } }), 1));
+        CheckSuccess(MakeClient(schema2, "", "a.y = 'yes'", BatchCheck({ { { 43 }, {}, TBatch{ row2() } } }), 1));
+        CheckSuccess(MakeClient(schema3, "", "",
+            BatchCheck({
+                { { 42, 43 }, {}, TBatch{ jsonRow(rawA1), jsonRow(rawA2) } },
+                { { 44, 45 }, {}, TBatch{ jsonRow(rawA1), jsonRow(rawA2) } },
+            }), 4));
+        // Identical types share their parsed output, including after the original client leaves.
+        CheckSuccess(MakeClient(schema1, "", "a.x = 1",
+            BatchCheck({
+                { { 42 }, {}, TBatch{ row1() } },
+                { { 44 }, {}, TBatch{ row1() } },
+            }), 2));
+        ParseRecords({ GetRecord(42, input(rawA1)), GetRecord(43, input(rawA2)) });
+        RemoveClient(ClientIds[0]);
+        RemoveClient(ClientIds[1]);
+        // Reuse freed column IDs, with a different per-client column order.
+        TVector<TSchemaColumn> reversedSchema(schema2.rbegin(), schema2.rend());
+        auto reversedRow = row2();
+        std::reverse(reversedRow.Cells.begin(), reversedRow.Cells.end());
+        CheckSuccess(MakeClient(reversedSchema, "", "a.y = 'yes'", BatchCheck({ { { 45 }, {}, TBatch{ reversedRow } } }), 1));
+        ParseRecords({ GetRecord(44, input(rawA1)), GetRecord(45, input(rawA2)) });
+    }
+
+    Y_UNIT_TEST_F(AlternativeSchemaClientError, TFormatHandlerFixture) {
+        const TString type = "[StructType; [[x; [DataType; Int32]]]]";
+        CheckSuccess(MakeClient({ { "a", type } }, "", "", EmptyCheck(), 0));
+        auto raw = MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":"bad"})");
+        });
+        CheckSuccess(MakeClient({ { "a", "[DataType; Json]" }, { "tail", "[DataType; Uint64]" } }, "", "",
+            BatchCheck({ { { 42 }, {}, TBatch{ TRow().AddCell(raw, false).AddUint64(99) } } }), 1));
+        CheckClientError({ GetRecord(42, R"({"a":{"x":"bad"},"tail":99})") }, ClientIds[0], EStatusId::BAD_REQUEST,
+            TStringBuilder() << "Failed to parse json string at offset 42, got parsing error for column 'a' with type " << type);
+    }
+
+    Y_UNIT_TEST_F(AlternativeSchemasSkipErrors, TFormatHandlerFixture) {
+        CreateFormatHandler(
+            { .FunctionRegistry = FunctionRegistry, .JsonParserConfig = { .FunctionRegistry = FunctionRegistry, .SkipErrors = true },
+                .FiltersConfig = { .CompileServiceId = CompileService } });
+        const TString type = "[StructType; [[x; [DataType; Uint64]]]]";
+        auto parsed = MakeIntrusive<TCheckedCell>(type, [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<ui64>(), 123);
+        });
+        auto raw = MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":123})");
+        });
+        CheckSuccess(MakeClient({ { "a", type } }, "", "", BatchCheck({ { { 43 }, {}, TBatch{ TRow().AddCell(parsed, false) } } }), 1));
+        CheckSuccess(
+            MakeClient({ { "a", "[DataType; Json]" } }, "", "", BatchCheck({ { { 43 }, {}, TBatch{ TRow().AddCell(raw, false) } } }), 1));
+        ParseRecords({ GetRecord(42, R"({"a":{"x":"bad"}})"), GetRecord(43, R"({"a":{"x":123}})") });
+    }
+
     Y_UNIT_TEST_F(ClientValidation, TFormatHandlerFixture) {
         const TVector<TSchemaColumn> columns = { { "data", "[DataType; String]" } };
 
@@ -709,11 +899,19 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         CheckError(FormatHandler->AddClient(MakeIntrusive<TClientDataConsumer>(ClientIds.back(), columns, "", "", EmptyCheck(),
                        static_cast<ui64>(0))), EStatusId::INTERNAL_ERROR, "Failed to create new client, client with id [0:0:0] already exists");
 
-        CheckError(MakeClient({ { "data", "[OptionalType; [DataType; String]]" } }, "", "", EmptyCheck(), 0), EStatusId::SCHEME_ERROR,
-            "Failed to modify common parsing schema");
+        CheckSuccess(MakeClient({ { "data", "[OptionalType; [DataType; String]]" } }, "", "", EmptyCheck(), 0));
 
         CheckError(MakeClient({ { "data_2", "[EmptyListType; [DataType; String]]" } }, "", "", EmptyCheck(), 0), EStatusId::UNSUPPORTED,
             "Failed to update parser with new client");
+    }
+
+    Y_UNIT_TEST_F(RawClientSchemaConflict, TFormatHandlerFixture) {
+        CreateFormatHandler({ .FunctionRegistry = FunctionRegistry, .JsonParserConfig = { .FunctionRegistry = FunctionRegistry },
+                                .FiltersConfig = { .CompileServiceId = CompileService } },
+            { .ParsingFormat = "raw" });
+        CheckSuccess(MakeClient({ { "data", "[DataType; String]" } }, "", "", EmptyCheck(), 0));
+        CheckError(MakeClient({ { "data", "[OptionalType; [DataType; String]]" } }, "", "", EmptyCheck(), 0), EStatusId::SCHEME_ERROR,
+            "Failed to modify common parsing schema");
     }
 
     Y_UNIT_TEST_F(ClientError, TFormatHandlerFixture) {

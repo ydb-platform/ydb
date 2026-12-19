@@ -2875,4 +2875,99 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "g", "d * 10", false, {"d"});
     }
+
+    Y_UNIT_TEST_TWIN(GeneratedSchemaGuardRejectsDuplicateAfterBuildRemoval, ReplaceTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        const auto source = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> locks(runtime, [](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        ForwardStoredGeneratedBuildRequest(runtime, TTestTxConfig::SchemeShard, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("generated build lock proposed", [&] { return !locks.empty(); }, TDuration::Seconds(30));
+        const auto lockId = locks.front()->Get()->Record.GetTxId();
+
+        // Cancellation progresses Locking again before the first proposal is accepted.
+        TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        runtime.WaitFor("duplicate generated build lock proposed", [&] { return locks.size() == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(locks.back()->Get()->Record.GetTxId(), lockId);
+        UNIT_ASSERT_VALUES_EQUAL(locks.back()->Get()->Record.GetTransaction(0).DebugString(),
+            locks.front()->Get()->Record.GetTransaction(0).DebugString());
+
+        if (ReplaceTable) {
+            TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+            env.TestWaitNotification(runtime, txId);
+            const auto replacement = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+            UNIT_ASSERT_VALUES_UNEQUAL(replacement.GetPathDescription().GetSelf().GetPathId(),
+                source.GetPathDescription().GetSelf().GetPathId());
+        } else {
+            TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" DropColumns { Name: "a" })");
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        TVector<NKikimrScheme::TEvModifySchemeTransactionResult> replies;
+        auto observe = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& event) {
+            if (event->Get()->Record.GetTxId() == lockId) {
+                replies.push_back(event->Get()->Record);
+            }
+        });
+        locks.Unblock(1);
+        const auto rejected = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED,
+            rejected->Get()->Record.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Record.DebugString(), "ApplyIf");
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, GetBuildIndexRequest("/MyRoot", buildId));
+        const auto missing = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(missing->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL_C(replies.front().GetStatus(), NKikimrScheme::StatusPreconditionFailed, replies.front().DebugString());
+
+        // The build and its transaction routing have gone, but the delayed request still has its guard.
+        locks.Stop().Unblock();
+        runtime.WaitFor("duplicate generated build lock refused", [&] { return replies.size() == 2; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL_C(replies.back().GetStatus(), NKikimrScheme::StatusPreconditionFailed, replies.back().DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(replies.back().DebugString(), "ApplyIf");
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
+    }
+
+    Y_UNIT_TEST(GeneratedLockSchemaGuardBindsTargetWithoutBuild) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        const auto source = CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Other"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
+        auto& lock = *request->Record.AddTransaction();
+        lock.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateLock);
+        lock.SetInternal(true);
+        lock.SetWorkingDir("/MyRoot");
+        lock.MutableLockConfig()->SetName("Other");
+        auto& guard = *lock.AddApplyIf();
+        guard.SetPathOwnerId(source.GetPathDescription().GetSelf().GetSchemeshardId());
+        guard.SetPathId(source.GetPathDescription().GetSelf().GetPathId());
+        guard.SetPathVersion(source.GetPathDescription().GetTable().GetTableSchemaVersion());
+        guard.SetCheckEntityVersion(true);
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.Release());
+        const auto reply = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvModifySchemeTransactionResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed,
+            reply->Get()->Record.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.DebugString(), "ApplyIf");
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Other" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Other"), "next"));
+    }
 }

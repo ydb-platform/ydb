@@ -2,8 +2,6 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
-#include "index/index_build_info.h"
-
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
@@ -111,10 +109,10 @@ public:
         }
 
         const auto parentPath = TPath::Resolve(workingDir, context.SS);
-        const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
-        const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
-        const bool guardedBuild = build && (*build)->ExpectedTableSchemaVersion && (*build)->LockTxId == OperationId.GetTxId();
-        if (guardedBuild && (!parentPath.IsResolved() || parentPath.IsDeleted())) {
+        // Generated-column locks retain their identity guard even after the build is forgotten.
+        const auto* schemaGuard = Transaction.ApplyIfSize() == 1 && Transaction.GetApplyIf(0).GetCheckEntityVersion()
+            ? &Transaction.GetApplyIf(0) : nullptr;
+        if (schemaGuard && (!parentPath.IsResolved() || parentPath.IsDeleted())) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, "Lock target identity changed (ApplyIf)");
             return result;
         }
@@ -140,7 +138,8 @@ public:
         }
 
         const auto tablePath = parentPath.Child(op.GetName());
-        if (guardedBuild && (!tablePath.IsResolved() || tablePath.IsDeleted() || tablePath.Base()->PathId != (*build)->TablePathId))
+        if (schemaGuard && (!tablePath.IsResolved() || tablePath.IsDeleted()
+            || tablePath.Base()->PathId != TPathId(schemaGuard->HasPathOwnerId() ? schemaGuard->GetPathOwnerId() : context.SS->TabletID(), schemaGuard->GetPathId())))
         {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, "Lock target identity changed (ApplyIf)");
             return result;
@@ -183,7 +182,7 @@ public:
             return result;
         }
         TString errStr;
-        if (guardedBuild && !context.SS->CheckApplyIf(Transaction, errStr)) {
+        if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }

@@ -505,6 +505,157 @@ Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
             {NLs::HasNoGroup("group1")});
     }
 
+    Y_UNIT_TEST_FLAG(RemoveGroup_AclInSubDomain, ExternalSchemeShard) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableStrictAclCheck(true));
+        runtime.GetAppData().AuthConfig.SetDomainLoginOnly(true);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        ui64 txId = 100;
+
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "group1");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"),
+            {NLs::HasGroup("group1", {})});
+
+        const TString subDomain = R"(
+            Name: "SubDomain"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+            StoragePools { Name: "pool" Kind: "pool_kind" }
+        )";
+        ui64 tenantSchemeShard = TTestTxConfig::SchemeShard;
+        if (ExternalSchemeShard) {
+            TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "SubDomain")");
+            env.TestWaitNotification(runtime, txId);
+            TestAlterExtSubDomain(runtime, ++txId, "/MyRoot",
+                subDomain + "ExternalSchemeShard: true");
+            env.TestWaitNotification(runtime, txId);
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/SubDomain"),
+                {NLs::ExtractTenantSchemeshard(&tenantSchemeShard)});
+            UNIT_ASSERT(tenantSchemeShard && tenantSchemeShard != TTestTxConfig::SchemeShard);
+            TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain"),
+                {NLs::PathExist, NLs::HasNoGroup("group1")});
+        } else {
+            TestCreateSubDomain(runtime, ++txId, "/MyRoot", subDomain);
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        TestCreateTable(runtime, tenantSchemeShard, ++txId, "/MyRoot/SubDomain", R"(
+            Name: "Table1"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+
+        // A cluster administrator can grant access to a group from the root database.
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "group1");
+        auto modifyTx = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, tenantSchemeShard);
+        modifyTx->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+        auto* transaction = modifyTx->Record.AddTransaction();
+        transaction->SetWorkingDir("/MyRoot/SubDomain");
+        transaction->SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+        transaction->MutableModifyACL()->SetName("Table1");
+        transaction->MutableModifyACL()->SetDiffACL(diffACL.SerializeAsString());
+        AsyncSend(runtime, tenantSchemeShard, modifyTx.release());
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain/Table1"),
+            {NLs::HasRight("+U:group1")});
+
+        if (ExternalSchemeShard) {
+            // The root SchemeShard does not inspect the tenant table's ACL.
+            CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", "group1");
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"),
+                {NLs::PathExist, NLs::HasNoGroup("group1")});
+        } else {
+            // The same ACL blocks removal when the table belongs to the root SchemeShard.
+            CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", "group1",
+                {{NKikimrScheme::StatusPreconditionFailed,
+                    "Group group1 has an ACL record on /MyRoot/SubDomain/Table1 and can't be removed"}});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"),
+                {NLs::HasGroup("group1", {})});
+        }
+
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain/Table1"),
+            {NLs::HasRight("+U:group1")});
+    }
+
+    Y_UNIT_TEST(RemoveGroup_ParentDomainAcl) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableStrictAclCheck(true));
+        runtime.GetAppData().AuthConfig.SetDomainLoginOnly(false);
+        ui64 txId = 100;
+
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "group1");
+        NACLib::TDiffACL diffACL;
+        diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericRead, "group1");
+        TestModifyACL(runtime, ++txId, "/", "MyRoot", diffACL.SerializeAsString(), "");
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"),
+            {NLs::HasGroup("group1", {}), NLs::HasRight("+R:group1")});
+
+        // Set the parent ACL before creating the tenant so it is included in tenant initialization.
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "SubDomain")");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "SubDomain"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+            StoragePools { Name: "pool" Kind: "pool_kind" }
+            ExternalSchemeShard: true
+        )");
+        env.TestWaitNotification(runtime, txId);
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/SubDomain"),
+            {NLs::ExtractTenantSchemeshard(&tenantSchemeShard)});
+        UNIT_ASSERT(tenantSchemeShard && tenantSchemeShard != TTestTxConfig::SchemeShard);
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain"),
+            {NLs::PathExist, NLs::HasNoGroup("group1"),
+                NLs::HasNoRight("+R:group1"), NLs::HasEffectiveRight("+R:group1")});
+
+        // The tenant has a separate local group with the same SID as the root group.
+        {
+            auto modifyTx = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, tenantSchemeShard);
+            auto* transaction = modifyTx->Record.AddTransaction();
+            transaction->SetWorkingDir("/MyRoot/SubDomain");
+            transaction->SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+            transaction->MutableAlterLogin()->MutableCreateGroup()->SetGroup("group1");
+            AsyncSend(runtime, tenantSchemeShard, modifyTx.release());
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        }
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain"),
+            {NLs::HasGroup("group1", {})});
+
+        TestCreateTable(runtime, tenantSchemeShard, ++txId, "/MyRoot/SubDomain", R"(
+            Name: "Table1"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain/Table1"),
+            {NLs::PathExist, NLs::HasNoRight("+R:group1"), NLs::HasEffectiveRight("+R:group1")});
+
+        // CanRemoveSid scans local path ACLs, but not ParentDomainEffectiveACL.
+        {
+            auto modifyTx = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, tenantSchemeShard);
+            auto* transaction = modifyTx->Record.AddTransaction();
+            transaction->SetWorkingDir("/MyRoot/SubDomain");
+            transaction->SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+            transaction->MutableAlterLogin()->MutableRemoveGroup()->SetGroup("group1");
+            AsyncSend(runtime, tenantSchemeShard, modifyTx.release());
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        }
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain"),
+            {NLs::PathExist, NLs::HasNoGroup("group1"),
+                NLs::HasNoRight("+R:group1"), NLs::HasEffectiveRight("+R:group1")});
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/SubDomain/Table1"),
+            {NLs::HasNoRight("+R:group1"), NLs::HasEffectiveRight("+R:group1")});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"),
+            {NLs::HasGroup("group1", {}), NLs::HasRight("+R:group1")});
+    }
+
     Y_UNIT_TEST(TestExternalLogin) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

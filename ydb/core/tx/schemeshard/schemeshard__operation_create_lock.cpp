@@ -174,6 +174,19 @@ public:
             return result;
         }
 
+        // Recheck SET NOT NULL admission atomically with the lock: a replication
+        // stream may have been created since the initial check.
+        if (context.SS->TxIdToSetColumnConstraintOperations.contains(OperationId.GetTxId())) {
+            for (const auto& [_, childPathId] : tablePath.Base()->GetChildren()) {
+                const auto& childPath = context.SS->PathsById.at(childPathId);
+                if (childPath->IsCdcStream() && !childPath->Dropped() && childPath->AsyncReplication.IsDefined()) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot SET NOT NULL on a table with async replication");
+                    return result;
+                }
+            }
+        }
+
         auto guard = context.DbGuard();
         context.MemChanges.GrabPath(context.SS, pathId);
         context.MemChanges.GrabNewLongLock(context.SS, pathId);

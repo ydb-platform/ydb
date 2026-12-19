@@ -134,6 +134,14 @@ public:
             }
         }
 
+        for (const auto& [_, childPathId] : tablePath.Base()->GetChildren()) {
+            const auto& childPath = Self->PathsById.at(childPathId);
+            if (childPath->IsCdcStream() && !childPath->Dropped() && childPath->AsyncReplication.IsDefined()) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                    "Cannot SET NOT NULL on a table with async replication");
+            }
+        }
+
         auto operationInfo = std::make_shared<TSetColumnConstraintOperationInfo>();
         operationInfo->Id = BuildId;
         operationInfo->Uid = uid;

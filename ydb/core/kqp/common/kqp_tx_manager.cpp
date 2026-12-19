@@ -784,7 +784,21 @@ public:
         return Coordinator;
     }
 
-    void StartPrepare() override {
+    void ResetForCommitRetry() override {
+        YDB_LOG_ENSURE(RetryableCommit && (State == ETransactionState::PREPARING || State == ETransactionState::EXECUTING));
+        State = ETransactionState::COLLECTING;
+        SendingShards.clear();
+        ReceivingShards.clear();
+        Arbiter.reset();
+        ShardsToWait.clear();
+        // Keep CachedIsVolatile even if a merge leaves just one participant.
+        for (auto& [_, shard] : ShardsInfo) {
+            shard.State = EShardState::PROCESSING;
+            shard.ReattachState = {};
+        }
+    }
+
+    void StartPrepare(bool retryableCommit) override {
         YDB_LOG_ENSURE(!CollectOnly);
         YDB_LOG_ENSURE(State == ETransactionState::COLLECTING);
         YDB_LOG_ENSURE(NeedCommit());
@@ -796,23 +810,23 @@ public:
         // IsVolatile() may count all participants. Their membership is fixed during prepare.
         const bool isVolatile = IsVolatile();
         CachedIsVolatile = isVolatile;
+        YDB_LOG_ENSURE(!retryableCommit || isVolatile);
+        RetryableCommit = retryableCommit;
         for (auto& [shardId, shardInfo] : ShardsInfo) {
             if (!ParticipatesInCommit(shardInfo)) {
-                // Phantom shard holds no reads/writes/locks and does not take
-                // part in the distributed commit; it stays in PROCESSING.
+                // Non-participants stay in PROCESSING, including inherited
+                // roles without expected locks during commit retry.
                 YDB_LOG_ENSURE(shardInfo.State == EShardState::PROCESSING);
                 continue;
             }
-            if (shardInfo.Flags & (EAction::WRITE | EAction::PESSIMISTIC_LOCK)) {
+            const bool receiving = RetryableCommit || (shardInfo.Flags & (EAction::WRITE | EAction::PESSIMISTIC_LOCK));
+            if (receiving) {
                 ReceivingShards.insert(shardId);
                 if (shardInfo.IsOlap) {
                     receivingColumnShardsSet.insert(shardId);
                 }
-                if (isVolatile) {
-                    SendingShards.insert(shardId);
-                }
             }
-            if (!shardInfo.Locks.empty() || (shardInfo.Flags & EAction::READ)) {
+            if ((isVolatile && receiving) || !shardInfo.Locks.empty() || (shardInfo.Flags & EAction::READ)) {
                 SendingShards.insert(shardId);
                 if (shardInfo.IsOlap) {
                     sendingColumnShardsSet.insert(shardId);
@@ -1013,15 +1027,16 @@ public:
                 }
                 return inserted;
             }
-            case TWriteResult::STATUS_ABORTED_NOT_FATAL:
+            case TWriteResult::STATUS_ABORTED_NOT_FATAL: {
                 // A local refusal can arrive before the rest of the participants
                 // have reported their outcome. Only a full set excludes success.
                 YDB_LOG_ENSURE(!attempt.CompletedOrigins.contains(origin), {"txId", txId}, {"origin", origin});
-                attempt.AbortedOrigins.insert(origin);
+                const bool inserted = attempt.AbortedOrigins.insert(origin).second;
                 if (attempt.AbortedOrigins.size() == attempt.Participants.size()) {
                     attempt.State = ECommitAttemptState::NotCommitted;
                 }
-                break;
+                return inserted;
+            }
             case TWriteResult::STATUS_WRONG_SHARD_STATE:
             case TWriteResult::STATUS_OVERLOADED:
             case TWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE:
@@ -1038,7 +1053,9 @@ public:
                         CommitFatalError->SetStatus(TWriteResult::STATUS_UNDETERMINED);
                     }
                 }
-                break;
+                // Each shard may report its own broken locks, even after we chose
+                // the client error. Split descendants can replay the same report.
+                return attempt.FatalOrigins.insert(origin).second;
         }
         return false;
     }
@@ -1106,6 +1123,7 @@ private:
         const THashSet<ui64> Participants;
         THashSet<ui64> CompletedOrigins;
         THashSet<ui64> AbortedOrigins;
+        THashSet<ui64> FatalOrigins;
         ECommitAttemptState State = ECommitAttemptState::Preparing;
     };
 
@@ -1118,6 +1136,7 @@ private:
     bool CollectOnly = false;
     ETransactionState State = ETransactionState::COLLECTING;
     std::optional<bool> CachedIsVolatile;
+    bool RetryableCommit = false;
 
     struct TShardInfo {
         EShardState State = EShardState::PROCESSING;
@@ -1172,9 +1191,9 @@ private:
         }
     }
 
-    static bool ParticipatesInCommit(const TShardInfo& shardInfo) {
-        // Only shards with reads/writes/locks.
-        return shardInfo.Flags != 0 || !shardInfo.Locks.empty();
+    bool ParticipatesInCommit(const TShardInfo& shardInfo) const {
+        // After merge and split, inherited roles may cover more shards than the locks.
+        return !shardInfo.Locks.empty() || (!RetryableCommit && shardInfo.Flags != 0);
     }
 
     ui64 GetParticipatingShardsCount() const {

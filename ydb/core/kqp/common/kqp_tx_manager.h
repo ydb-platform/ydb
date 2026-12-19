@@ -170,7 +170,9 @@ public:
 
     virtual ui64 GetCoordinator() const = 0;
 
-    virtual void StartPrepare() = 0;
+    virtual void StartPrepare(bool retryableCommit = false) = 0;
+    // Allow re-resolving participants without losing earlier attempts.
+    virtual void ResetForCommitRetry() = 0;
 
     struct TPrepareInfo {
         const THashSet<ui64>& SendingShards;
@@ -230,7 +232,8 @@ public:
     virtual void MarkCommitAttemptNotPlanned(ui64 txId) = 0;
     // The caller filters obsolete cookies. Accepts errors from the current
     // PREPARE and results after proposal, including historical results via any
-    // current shard. Returns true for the first COMPLETED for (TxId, Origin).
+    // current shard. Returns true for the first completion, non-fatal abort
+    // or fatal error per (TxId, Origin) to collect its statistics once.
     virtual bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) = 0;
     // Choose the final result after the caller has collected all available responses.
     virtual TCommitRetryResult GetCommitRetryResult() const = 0;

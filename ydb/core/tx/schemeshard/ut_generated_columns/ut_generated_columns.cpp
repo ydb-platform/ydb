@@ -3982,6 +3982,142 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL(done, 0u);
     }
 
+    Y_UNIT_TEST_TWIN(CompletedGeneratedPhaseCannotAdmitLateProposal, Initiate) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto timecast = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        CreateGeneratedSourceTable(runtime, env, txId, "Int32");
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime, [](const auto&) { return !Initiate; });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == (Initiate
+                ? NKikimrSchemeOp::ESchemeOpCreateColumnBuild : NKikimrSchemeOp::ESchemeOpCancelIndexBuild);
+        });
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("before cancellation", [&] { return Initiate ? !proposals.empty() : !scans.empty(); }, TDuration::Seconds(30));
+        TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        scans.Stop().Unblock();
+        runtime.WaitFor("generated phase proposals", [&] { return proposals.size() >= (Initiate ? 2u : 1u); }, TDuration::Seconds(30));
+        const auto record = proposals.front()->Get()->Record;
+        const auto phase = record.GetTxId();
+        const auto actor = proposals.front()->Sender;
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> committed(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == phase && event->GetRecipientRewrite() == actor;
+        });
+        proposals.Unblock(1);
+        runtime.WaitFor("original operation completed", [&] { return !committed.empty(); }, TDuration::Seconds(30));
+        const auto before = DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable().GetTableSchemaVersion();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == phase;
+        });
+        ui32 duplicatePrepares = 0;
+        auto observe = runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](const auto& event) {
+            duplicatePrepares += event->Get()->Record.GetTxId() == phase;
+        });
+        if (Initiate) {
+            UNIT_ASSERT_VALUES_EQUAL(proposals.front()->Get()->Record.GetTxId(), phase);
+            proposals.Stop().Unblock();
+        } else {
+            proposals.Stop();
+            auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(phase, TTestTxConfig::SchemeShard);
+            replay->Record.CopyFrom(record);
+            runtime.Send(new IEventHandle(actor, actor, replay.Release()));
+        }
+        runtime.WaitFor("late proposal response", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL_C(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusInvalidParameter,
+            replies.front()->Get()->Record.ShortDebugString());
+        UNIT_ASSERT(!committed.empty());
+        const auto after = DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable().GetTableSchemaVersion();
+        UNIT_ASSERT_VALUES_EQUAL_C(duplicatePrepares, 0u,
+            replies.front()->Get()->Record.ShortDebugString() << " version before " << before << " after " << after);
+        UNIT_ASSERT_VALUES_EQUAL(before, after);
+        replies.Stop().Unblock();
+        committed.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
+            .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
+    }
+
+    Y_UNIT_TEST(ActiveGeneratedInitiateSurvivesReadOnlyRetry) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> initiate(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnBuild;
+        });
+        const auto buildId = ++txId;
+        const auto sender = runtime.AllocateEdgeActor();
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        runtime.WaitFor("generated Initiate", [&] { return !initiate.empty(); }, TDuration::Seconds(30));
+        const auto record = initiate.front()->Get()->Record;
+        const auto initiateTxId = record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == initiateTxId;
+        });
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTransaction().GetTxId() == initiateTxId;
+        });
+        initiate.Stop().Unblock();
+        runtime.WaitFor("accepted Initiate before plan", [&] { return !replies.empty() && !plans.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        replies.clear();
+        plans.clear();
+        SetSchemeshardReadOnlyMode(runtime, true);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> cleanup(runtime, [](const auto& event) {
+            const auto operation = event->Get()->Record.GetTransaction(0).GetOperationType();
+            return operation == NKikimrSchemeOp::ESchemeOpDropColumnBuild || operation == NKikimrSchemeOp::ESchemeOpCancelIndexBuild;
+        });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> completion(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == initiateTxId;
+        });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("active Initiate resolution", [&] {
+            return !completion.empty() || !cleanup.empty() || !replies.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(replies.empty(), "Accepted Initiate was reproposed instead of observed to completion");
+        UNIT_ASSERT_C(cleanup.empty(), "Active generated Initiate lost its transaction identity after restart");
+        UNIT_ASSERT(!completion.empty());
+        const auto actor = completion.front()->Sender;
+        auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(initiateTxId, TTestTxConfig::SchemeShard);
+        replay->Record.CopyFrom(record);
+        runtime.Send(new IEventHandle(actor, actor, replay.Release()));
+        runtime.WaitFor("read-only Initiate refusal", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+        completion.clear();
+        replies.Stop().Unblock();
+        runtime.WaitFor("accepted Initiate still awaited", [&] {
+            return !completion.empty() || !cleanup.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(cleanup.empty(), "A late refusal revoked the accepted generated Initiate");
+        SetSchemeshardReadOnlyMode(runtime, false);
+        completion.Stop().Unblock();
+        plans.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.WaitFor("resumed original Initiate", [&] { return !plans.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetTransaction().GetTxId(), initiateTxId);
+        plans.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT(cleanup.empty());
+        cleanup.Stop();
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(table, "g"));
+        UNIT_ASSERT(!FindColumn(table, "g")->GetIsBuildInProgress());
+    }
+
     Y_UNIT_TEST_TWIN(ActiveGeneratedFinalizeSurvivesReadOnlyRetry, Cancel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
@@ -4038,18 +4174,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return event->Get()->Record.GetTxId() == finalizeTxId;
         });
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-        if (Cancel) {
-            runtime.WaitFor("active Cancel subscription", [&] { return !completion.empty(); }, TDuration::Seconds(30));
-            UNIT_ASSERT(replies.empty());
-            UNIT_ASSERT_VALUES_EQUAL(completion.front()->Get()->Record.GetTxId(), finalizeTxId);
-            // Progress observes durable acceptance; replay the same proposal to exercise a genuine late ReadOnly refusal.
-            const auto actor = completion.front()->Sender;
-            auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(finalizeTxId, TTestTxConfig::SchemeShard);
-            replay->Record.CopyFrom(finalizeRecord);
-            runtime.Send(new IEventHandle(actor, actor, replay.Release()));
-        }
+        runtime.WaitFor("active finalize subscription", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(replies.empty());
+        UNIT_ASSERT_VALUES_EQUAL(completion.front()->Get()->Record.GetTxId(), finalizeTxId);
+        // Replay the real proposal to exercise a late ReadOnly refusal after durable acceptance.
+        const auto actor = completion.front()->Sender;
+        auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(finalizeTxId, TTestTxConfig::SchemeShard);
+        replay->Record.CopyFrom(finalizeRecord);
+        runtime.Send(new IEventHandle(actor, actor, replay.Release()));
         runtime.WaitFor("read-only finalize refusal", [&] { return !replies.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+        completion.clear();
         replies.Stop().Unblock();
         runtime.WaitFor("active finalize resolution", [&] { return !completion.empty() || !cleanup.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_C(cleanup.empty(), "Active generated finalize lost its transaction identity after a read-only retry");
@@ -4071,7 +4206,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g") != nullptr, !Cancel);
     }
 
-    Y_UNIT_TEST(CommittedGeneratedApplySurvivesRejectedReproposal) {
+    Y_UNIT_TEST(CommittedGeneratedApplySurvivesActualRetry) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
@@ -4092,7 +4227,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto sender = runtime.AllocateEdgeActor();
         SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
         runtime.WaitFor("generated Apply", [&] { return !applies.empty(); }, TDuration::Seconds(30));
-        const auto applyTxId = applies.front()->Get()->Record.GetTxId();
+        const auto applyRecord = applies.front()->Get()->Record;
+        const auto applyTxId = applyRecord.GetTxId();
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(runtime, [&](const auto& event) {
             return event->Get()->Record.GetTxId() == applyTxId;
         });
@@ -4106,7 +4242,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         accepted.clear(); // Lose the real Accepted reply while retaining the committed schema transaction.
         accepted.Stop();
 
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> reproposals(runtime, isApply);
+        ui32 duplicatePrepares = 0;
+        auto prepares = runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](const auto& event) {
+            duplicatePrepares += event->Get()->Record.GetTxId() == applyTxId;
+        });
+        TString schemaError;
+        auto observe = runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](const auto& event) {
+            const auto& result = event->Get()->Record;
+            if (result.GetTxId() == applyTxId && result.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::ERROR) {
+                schemaError = result.ShortDebugString();
+            }
+        });
         bool unlocking = false;
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> cleanup(runtime, [&](const auto& event) {
             const auto operation = event->Get()->Record.GetTransaction(0).GetOperationType();
@@ -4114,22 +4260,40 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return operation == NKikimrSchemeOp::ESchemeOpDropColumnBuild ||
                 operation == NKikimrSchemeOp::ESchemeOpCancelIndexBuild;
         });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> completion(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == applyTxId;
+        });
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-        runtime.WaitFor("generated Apply reproposal", [&] { return !reproposals.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(reproposals.front()->Get()->Record.GetTxId(), applyTxId);
-        const auto schemeShardActor = reproposals.front()->Sender;
-        auto rejected = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
-            NKikimrScheme::StatusInvalidParameter, applyTxId, TTestTxConfig::SchemeShard, "rejected committed Apply reproposal");
-        runtime.Send(new IEventHandle(schemeShardActor, schemeShardActor, rejected.Release()));
-        reproposals.clear();
-        reproposals.Stop();
-        runtime.WaitFor("committed generated Apply resolution", [&] { return unlocking || !cleanup.empty(); }, TDuration::Seconds(30));
+        runtime.WaitFor("committed Apply subscription", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+        // A proposal already queued before an upgrade may arrive after publication.
+        const auto actor = completion.front()->Sender;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> retried(runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == applyTxId;
+        });
+        auto replay = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(applyTxId, TTestTxConfig::SchemeShard);
+        replay->Record.CopyFrom(applyRecord);
+        runtime.Send(new IEventHandle(actor, actor, replay.Release()));
+        runtime.WaitFor("published Apply retry refused", [&] { return !retried.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(retried.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusInvalidParameter);
+        retried.Stop().Unblock();
+        completion.Stop().Unblock();
+        runtime.WaitFor("committed generated Apply resolution", [&] {
+            return unlocking || !cleanup.empty() || !schemaError.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(schemaError.empty(), schemaError);
         UNIT_ASSERT_C(cleanup.empty(), "Committed generated Apply started destructive cleanup after a rejected reproposal");
         cleanup.Stop();
         env.TestWaitNotification(runtime, buildId);
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
-        UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+        const auto finished = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(FindColumn(finished, "g"));
+        UNIT_ASSERT(!FindColumn(finished, "g")->GetIsBuildInProgress());
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetPathDescription().GetTable().GetTableSchemaVersion(),
+            published.GetPathDescription().GetTable().GetTableSchemaVersion());
+        UNIT_ASSERT_VALUES_EQUAL(duplicatePrepares, 0u);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
+        env.TestWaitNotification(runtime, txId);
     }
 
     Y_UNIT_TEST_TWIN(GeneratedBuildPreparePreservesIdentity, Initiate) {

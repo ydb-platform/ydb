@@ -13,6 +13,10 @@ items:
   include:
     mode: link
     path: devops/toc_p.yaml
+- name: Database management
+  include:
+    mode: link
+    path: database-management/toc_p.yaml
 - name: For Application Developers
   href: dev/index.md
   include:

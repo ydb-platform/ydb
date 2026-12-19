@@ -820,6 +820,14 @@ NNodes::TCoNameValueTupleList TKqpStreamLookupSettings::BuildNode(TExprContext& 
         );
     }
 
+    if (LookupAny) {
+        settings.emplace_back(
+            Build<TCoNameValueTuple>(ctx, pos)
+                .Name().Build(LookupAnySettingName)
+            .Done()
+        );
+    }
+
     if (VectorTopColumn) {
         settings.emplace_back(
             Build<TCoNameValueTuple>(ctx, pos)
@@ -909,6 +917,8 @@ TKqpStreamLookupSettings TKqpStreamLookupSettings::Parse(const NNodes::TCoNameVa
         } else if (name == AllowNullKeysSettingName) {
             YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
             settings.AllowNullKeysPrefixSize = FromString<ui32>(tuple.Value().Cast<TCoAtom>().Value());
+        } else if (name == LookupAnySettingName) {
+            settings.LookupAny = true;
         } else if (name == VectorTopColumnSettingName) {
             YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
             settings.VectorTopColumn = tuple.Value().Cast<TCoAtom>().Value();

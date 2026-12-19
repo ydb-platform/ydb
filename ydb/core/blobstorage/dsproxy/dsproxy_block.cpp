@@ -36,13 +36,13 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
         SeenObsoleteVersion |= record.GetIsTabletStorageInfoVersionObsolete();
         ActualGeneration = Max(ActualGeneration, record.GetGeneration());
 
-        Y_ABORT_UNLESS(shortId.FailRealm == vdisk.FailRealm &&
-                shortId.FailDomain == vdisk.FailDomain &&
-                shortId.VDisk == vdisk.VDisk,
-                "VDiskId does not match the cookie, cookie# %s VDiskId# %s",
-                shortId.ToString().c_str(), vdisk.ToString().c_str());
-        // You can't call GetActorId before calling IsValidId
-        Y_ABORT_UNLESS(Info->IsValidId(shortId), "Invalid VDiskId VDiskId# %s", shortId.ToString().c_str());
+        if (shortId.FailRealm != vdisk.FailRealm || shortId.FailDomain != vdisk.FailDomain ||
+                shortId.VDisk != vdisk.VDisk || !Info->IsValidId(shortId)) {
+            ErrorReason = TStringBuilder() << "VDiskId does not match the cookie, cookie# " << shortId.ToString()
+                << " VDiskId# " << vdisk.ToString();
+            DSP_LOG_LOG_S(NLog::PRI_ERROR, "DSPB06", "Handle TEvVBlockResult " << ErrorReason);
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "DSPB01", "Handle TEvVBlockResult"
             << " status# " << NKikimrProto::EReplyStatus_Name(status).data()

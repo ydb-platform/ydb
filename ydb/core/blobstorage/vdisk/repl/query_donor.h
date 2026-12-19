@@ -92,8 +92,13 @@ namespace NKikimr {
                 {"event", ev->Get()->ToString()});
             auto& result = Result->Record;
             for (const auto& item : ev->Get()->Record.GetResult()) {
+                if (!item.HasCookie()) {
+                    continue; // item without cookie can't be matched to a query
+                }
                 const ui64 index = item.GetCookie();
-                Y_DEBUG_ABORT_UNLESS(UnresolvedItems[index]);
+                if (index >= UnresolvedItems.Size() || !UnresolvedItems[index]) {
+                    continue; // unsolicited or duplicate item
+                }
 
                 auto *res = result.MutableResult(index);
 

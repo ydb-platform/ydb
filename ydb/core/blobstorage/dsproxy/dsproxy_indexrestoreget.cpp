@@ -144,18 +144,35 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             << " VDiskId# " << vdisk
             << " ev# " << ev->Get()->ToString());
 
-        Y_ABORT_UNLESS(record.HasCookie());
-        const ui64 queueId = record.GetCookie();
-        Y_ABORT_UNLESS(queueId > 0);
-
-        if (FlagVotes.empty() && QuorumTracker.at(queueId).ProcessReply(vdisk, status) == NKikimrProto::ERROR) {
+        if (!record.HasCookie()) {
+            ErrorReason = "TEvVGetResult without Cookie";
             return ReplyAndDie(NKikimrProto::ERROR);
+        }
+        const ui64 queueId = record.GetCookie();
+
+        if (FlagVotes.empty()) {
+            const auto it = QuorumTracker.find(queueId);
+            if (it == QuorumTracker.end()) {
+                ErrorReason = TStringBuilder() << "TEvVGetResult with unexpected Cookie# " << queueId;
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
+            if (it->second.ProcessReply(vdisk, status) == NKikimrProto::ERROR) {
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
         }
 
         for (const auto& result : record.GetResult()) {
+            if (!result.HasBlobID() || !result.HasCookie()) {
+                ErrorReason = "TEvVGetResult item without BlobID or Cookie";
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
             const TLogoBlobID& blobId = LogoBlobIDFromLogoBlobID(result.GetBlobID());
             const ui32 queryIdx = result.GetCookie();
-            Y_ABORT_UNLESS(queryIdx < QuerySize && blobId == Queries[queryIdx].Id);
+            if (queryIdx >= QuerySize || blobId != Queries[queryIdx].Id) {
+                ErrorReason = TStringBuilder() << "TEvVGetResult item does not match any query, Cookie# " << queryIdx
+                    << " BlobID# " << blobId.ToString();
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
             if (!FlagVotes.empty()) {
                 if (status == NKikimrProto::OK) {
                     const ui32 bit = 1u << Info->GetIdxInSubgroup(vdisk, blobId.Hash());
@@ -163,7 +180,10 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
                 }
                 continue;
             }
-            BlobStatus[queryIdx].UpdateFromResponseData(result, vdisk, Info.Get());
+            if (!BlobStatus[queryIdx].UpdateFromResponseData(result, vdisk, Info.Get())) {
+                ErrorReason = TStringBuilder() << "malformed TEvVGetResult item# " << result.ShortDebugString();
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
             auto& [keep, doNotKeep] = KeepFlags[blobId];
             keep |= result.GetKeep();
             doNotKeep |= result.GetDoNotKeep();

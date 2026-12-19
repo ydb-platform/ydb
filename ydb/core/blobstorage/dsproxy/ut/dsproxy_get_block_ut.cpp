@@ -255,3 +255,127 @@ UNIT_TEST_MAX_FAILURES(ErasureMirror3dc)
 #undef UNIT_TEST_MAX_FAILURES
 
 }
+
+Y_UNIT_TEST_SUITE(TDSProxyMalformedVDiskReplyTest) {
+    // A VDisk reply with missing mandatory fields, an out-of-group VDiskID or an unexpected
+    // status must fail the request with ERROR, not abort the whole node (#62356).
+
+    void SendGetBlockAndGrabFirstRequest(TTestBasicRuntime& runtime, TDSProxyEnv& env, TTestState& testState,
+            TEvBlobStorage::TEvVGetBlock::TPtr& req) {
+        const ui64 tabletId = 123456;
+        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
+        runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+        req = testState.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
+        UNIT_ASSERT(req);
+    }
+
+    void ExpectGetBlockError(TTestBasicRuntime& runtime) {
+        TAutoPtr<IEventHandle> resultHandle;
+        auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetBlockResult>(resultHandle);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::ERROR);
+    }
+
+    Y_UNIT_TEST(GetBlockReplyWithoutStatus) {
+        TTestBasicRuntime runtime(1, false);
+        runtime.SetDispatchTimeout(TDuration::Seconds(1));
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType(TBlobStorageGroupType::Erasure4Plus2Block), 0, 0);
+        TTestState testState(runtime, env.Info);
+
+        TEvBlobStorage::TEvVGetBlock::TPtr req;
+        SendGetBlockAndGrabFirstRequest(runtime, env, testState, req);
+        auto response = testState.CreateEventResultPtr(req, NKikimrProto::OK, 123456);
+        response->Get()->Record.ClearStatus();
+        runtime.Send(response.Release(), 0);
+        ExpectGetBlockError(runtime);
+    }
+
+    Y_UNIT_TEST(GetBlockReplyWithoutVDiskID) {
+        TTestBasicRuntime runtime(1, false);
+        runtime.SetDispatchTimeout(TDuration::Seconds(1));
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType(TBlobStorageGroupType::Erasure4Plus2Block), 0, 0);
+        TTestState testState(runtime, env.Info);
+
+        TEvBlobStorage::TEvVGetBlock::TPtr req;
+        SendGetBlockAndGrabFirstRequest(runtime, env, testState, req);
+        auto response = testState.CreateEventResultPtr(req, NKikimrProto::OK, 123456);
+        response->Get()->Record.ClearVDiskID();
+        runtime.Send(response.Release(), 0);
+        ExpectGetBlockError(runtime);
+    }
+
+    Y_UNIT_TEST(GetBlockReplyFromForeignVDisk) {
+        TTestBasicRuntime runtime(1, false);
+        runtime.SetDispatchTimeout(TDuration::Seconds(1));
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType(TBlobStorageGroupType::Erasure4Plus2Block), 0, 0);
+        TTestState testState(runtime, env.Info);
+
+        TEvBlobStorage::TEvVGetBlock::TPtr req;
+        SendGetBlockAndGrabFirstRequest(runtime, env, testState, req);
+        auto response = testState.CreateEventResultPtr(req, NKikimrProto::OK, 123456);
+        // a VDiskID outside of the group topology used to cause out-of-bounds access in GetOrderNumber
+        NKikimrBlobStorage::TVDiskID *vdiskId = response->Get()->Record.MutableVDiskID();
+        vdiskId->SetFailRealm(env.Info->GetTopology().GetTotalFailRealmsNum());
+        runtime.Send(response.Release(), 0);
+        ExpectGetBlockError(runtime);
+    }
+
+    Y_UNIT_TEST(GetBlockUnexpectedReplyStatus) {
+        TTestBasicRuntime runtime(1, false);
+        runtime.SetDispatchTimeout(TDuration::Seconds(1));
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType(TBlobStorageGroupType::Erasure4Plus2Block), 0, 0);
+        TTestState testState(runtime, env.Info);
+
+        const ui64 tabletId = 123456;
+        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max());
+        runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+
+        // an unexpected status from every disk used to abort in TGroupQuorumTracker::ProcessReply;
+        // now it is treated as ERROR and the request fails when the fail model is violated
+        for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
+            auto req = testState.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
+            UNIT_ASSERT(req);
+            auto response = testState.CreateEventResultPtr(req, NKikimrProto::TRY_AGAIN, tabletId);
+            runtime.Send(response.Release(), 0);
+        }
+        ExpectGetBlockError(runtime);
+    }
+
+    Y_UNIT_TEST(BlockReplyCookieMismatch) {
+        TTestBasicRuntime runtime(1, false);
+        runtime.SetDispatchTimeout(TDuration::Seconds(1));
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType(TBlobStorageGroupType::Erasure4Plus2Block), 0, 0);
+        TTestState testState(runtime, env.Info);
+
+        const ui64 tabletId = 123456;
+        auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(tabletId, 1, TInstant::Max());
+        runtime.Send(new IEventHandle(env.RealProxyActorId, testState.EdgeActor, ev.release()), 0);
+
+        auto req = testState.GrabEventPtr<TEvBlobStorage::TEvVBlock>();
+        UNIT_ASSERT(req);
+        const TVDiskID vdisk = VDiskIDFromVDiskID(req->Get()->Record.GetVDiskID());
+        // reply with a valid VDiskID of another disk: it does not match the request cookie
+        const ui32 orderNumber = env.Info->GetOrderNumber(vdisk);
+        const TVDiskID foreign = env.Info->GetVDiskId((orderNumber + 1) % env.Info->GetTotalVDisksNum());
+        auto response = std::make_unique<TEvBlobStorage::TEvVBlockResult>(NKikimrProto::OK, nullptr, foreign,
+            TAppData::TimeProvider->Now(), 0, &req->Get()->Record, nullptr, nullptr, nullptr, 0);
+        response->Record.MutableMsgQoS()->CopyFrom(req->Get()->Record.GetMsgQoS());
+        auto handle = testState.CreateEventPtr(req->Sender, req->Recipient, response, req->Cookie);
+        runtime.Send(handle.Release(), 0);
+
+        TAutoPtr<IEventHandle> resultHandle;
+        auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvBlockResult>(resultHandle);
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::ERROR);
+    }
+}

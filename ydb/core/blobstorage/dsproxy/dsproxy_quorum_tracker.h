@@ -60,9 +60,10 @@ namespace NKikimr {
             // should be handled in CheckForTermErrors
             Y_ABORT_UNLESS(status != NKikimrProto::RACE && status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE);
 
-            Y_ABORT_UNLESS(status == NKikimrProto::OK || status == NKikimrProto::ERROR ||
-                status == NKikimrProto::VDISK_ERROR_STATE || status == NKikimrProto::OUT_OF_SPACE,
-                "unexpected status# %s", NKikimrProto::EReplyStatus_Name(status).data());
+            if (status != NKikimrProto::OK && status != NKikimrProto::ERROR &&
+                    status != NKikimrProto::VDISK_ERROR_STATE && status != NKikimrProto::OUT_OF_SPACE) {
+                status = NKikimrProto::ERROR; // unexpected status from VDisk is treated as an error from this disk
+            }
 
             const auto& mask = TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), from);
             if (status == NKikimrProto::OK) {

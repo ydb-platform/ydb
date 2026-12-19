@@ -38,15 +38,18 @@ namespace NKikimr {
             str << "}";
         }
 
-        void UpdateFromResponseData(const NKikimrBlobStorage::TQueryResult& result, const TVDiskID& vdisk,
+        // returns false when the reply item is malformed; the caller is expected to fail the request
+        bool UpdateFromResponseData(const NKikimrBlobStorage::TQueryResult& result, const TVDiskID& vdisk,
                 const TBlobStorageGroupInfo *info) {
             // ensure that we have blob id set in reply and that it matches stored one, which we are processing
-            Y_ABORT_UNLESS(result.HasBlobID());
+            if (!result.HasBlobID() || !result.HasStatus()) {
+                return false;
+            }
             const TLogoBlobID id = LogoBlobIDFromLogoBlobID(result.GetBlobID());
-            Y_ABORT_UNLESS(id.FullID() == FullId);
+            if (id.FullID() != FullId || id.PartId() > info->Type.TotalPartCount()) {
+                return false;
+            }
 
-            // check the status
-            Y_ABORT_UNLESS(result.HasStatus());
             const NKikimrProto::EReplyStatus status = result.GetStatus();
 
             // get the node id for this blob and check the part index
@@ -87,7 +90,7 @@ namespace NKikimr {
                     break;
 
                 default:
-                    Y_ABORT("unexpected blob status# %s", NKikimrProto::EReplyStatus_Name(status).data());
+                    return false; // unexpected blob status from VDisk
             }
 
             if (result.HasKeep()) {
@@ -96,6 +99,7 @@ namespace NKikimr {
             if (result.HasDoNotKeep()) {
                 DoNotKeep |= result.GetDoNotKeep();
             }
+            return true;
         }
 
         TBlobStorageGroupInfo::EBlobState GetBlobState(const TBlobStorageGroupInfo *info, bool *lostByIngress,

@@ -2126,22 +2126,30 @@ class _ToolTestBase(BaseAiInteractiveTest):
     # -----------------------------------------------------------------------
 
     def test_request_interrupting(self):
-        def handler(request):
-            time.sleep(5)
-            return {"choices": [{"message": {"role": "assistant", "content": "Ping response."}}]}
+        release_response = threading.Event()
 
-        self.mock_server.set_openai_handler(handler)
-        child = self.spawn_ai_interactive("openai")
+        def handler(request):
+            release_response.wait(timeout=60)
+            if self.API_TYPE == "openai":
+                return self.mock_server.DEFAULT_OPENAI_RESPONSE
+            return self.mock_server.DEFAULT_ANTHROPIC_RESPONSE
+
+        self._set_handler(handler)
+        child = self._spawn()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
-            self._send_query(child, "ping")
-            child.expect("Agent is thinking...", timeout=15)
-            child.sendintr()
-            child.expect("<INTERRUPTED>", timeout=10)
-            child.expect("Request to model API was interrupted", timeout=10)
-            self._wait_for_ai_prompt(child)
-            self._send_query(child, "exit")
+            try:
+                self._send_query(child, "ping")
+                # The first turn initializes the driver and tools before showing progress.
+                child.expect_exact("Agent is thinking...", timeout=30)
+                child.sendintr()
+                child.expect("<INTERRUPTED>", timeout=10)
+                child.expect("Request to model API was interrupted", timeout=10)
+                self._wait_for_ai_prompt(child)
+            finally:
+                release_response.set()
+                child.sendcontrol("d")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)

@@ -10,10 +10,16 @@
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
+#include <library/cpp/string_utils/quote/quote.h>
+#include <library/cpp/string_utils/scan/scan.h>
 
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/stream/str.h>
+#include <util/string/cast.h>
+
+#include <array>
+#include <limits>
 
 namespace NMonitoring::NAudit {
 
@@ -58,6 +64,41 @@ namespace {
         TStringBuilder reason;
         reason << response.Get()->Status << " " << response.Get()->Message;
         return reason;
+    }
+
+    TString TabletAuditParams(TStringBuf input) {
+        // Audit runs before authorization. Keep only the first value per ID without copying row keys.
+        static constexpr TStringBuf names[] = {"TabletID", "TableID", "FollowerID", "KillTabletID", "RestartTabletID", "SsId"};
+        std::array<TStringBuf, std::size(names)> fields{};
+        char decoded[CgiEscapeBufLen(std::numeric_limits<ui64>::digits10 + 1)];
+        ScanKeyValue<false, '&', '='>(input, [&](TStringBuf name, TStringBuf value) {
+            if (name.size() >= sizeof(decoded)) {
+                return;
+            }
+            const auto key = CgiUnescapeBuf(decoded, name);
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (key == names[i] && !fields[i].IsInited()) {
+                    fields[i] = value;
+                }
+            }
+        });
+
+        TStringBuilder result;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (fields[i].empty() || fields[i].size() >= sizeof(decoded)) {
+                continue;
+            }
+            const auto value = CgiUnescapeBuf(decoded, fields[i]);
+            ui64 id;
+            if (!TryFromString(value, id) && !(value.StartsWith("0x") && TryIntFromString<16>(value.substr(2), id))) {
+                continue;
+            }
+            if (result) {
+                result << '&';
+            }
+            result << names[i] << '=' << id;
+        }
+        return result;
     }
 
     inline TUrlMatcher CreateDenylistMatcher() {
@@ -157,6 +198,14 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     RemoteAddress = ExtractRemoteAddress(request.Get());
     Method = TString(request->Method);
     Url = TString(request->URL.Before('?'));
+    // Tablet viewer queries and forms carry reversible row keys, including on ordinary paging.
+    if (Url.EndsWith("/tablets/db")) {
+        Params = TabletAuditParams(request->URL.After('?'));
+        const bool form = request->Method == "POST" &&
+            NHttp::THeaders(request->Headers).Get("Content-Type").Before(';') == "application/x-www-form-urlencoded";
+        Body = form ? TabletAuditParams(request->Body) : TString{};
+        return;
+    }
     Params = ToString(request->URL.After('?'));
     Body = ExtractAuditBody(*request);
 }

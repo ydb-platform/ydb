@@ -529,25 +529,95 @@ Y_UNIT_TEST_SUITE(Charge) {
     using TArr = TModel::TArr;
     using TGroupId = NPage::TGroupId;
 
-    Y_UNIT_TEST(PrechargeBTreeMainBytes)
+    Y_UNIT_TEST(PrechargeMainBytes)
     {
-        TLayoutCook layout;
-        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
-        NPage::TConf conf;
-        conf.WriteBTreeIndexV1 = true;
-        conf.Group(0).PageRows = 1;
         const TString value(8192, 'x');
-        auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
-        const auto& keys = *layout.RowScheme()->Keys;
-        TRun run(keys);
-        run.Insert(part, part->Slices->front());
-        TTestEnv env;
-        for (auto charge : {ChargeRange, ChargeRangeReverse}) {
-            // The first page is needed even if oversized. A second page must fit in full.
-            for (ui64 budget : {4096, 12288}) {
-                auto result = charge(&env, {}, {}, run, keys, {}, 100, budget, false, EHint::FirstSliceOnly);
-                UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(),
-                    result.BytesPrecharged);
+        for (bool btree : {false, true}) {
+            TLayoutCook layout;
+            layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
+            NPage::TConf conf;
+            conf.WriteBTreeIndexV1 = btree;
+            conf.Group(0).PageRows = 1;
+            auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
+            const auto& keys = *layout.RowScheme()->Keys;
+            TRun run(keys);
+            run.Insert(part, part->Slices->front());
+            TTestEnv env;
+            for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+                // The first page is needed even if oversized. A second page must fit in full.
+                for (ui64 budget : {4096, 12288}) {
+                    auto result = charge(&env, {}, {}, run, keys, {}, 100, budget, false, EHint::FirstSliceOnly);
+                    UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(),
+                        result.BytesPrecharged);
+                }
+            }
+        }
+    }
+
+    struct TPrechargeEnv : TTestEnv {
+        TVector<std::pair<const TPart*, TRowId>> Main;
+        bool ColdMain = false;
+        size_t Secondary = 0;
+        bool Cold = false;
+
+        const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId group) override {
+            if (group.Index) {
+                ++Secondary;
+                return Cold ? nullptr : TTestEnv::TryGetPage(part, location, group);
+            }
+            const auto* page = TTestEnv::TryGetPage(part, location, group);
+            Main.emplace_back(part, NPage::TDataPage(page).BaseRow());
+            return ColdMain ? nullptr : page;
+        }
+    };
+
+    Y_UNIT_TEST(PrechargeGroupBytes)
+    {
+        const TString value(8192, 'x');
+        for (bool btree : {false, true}) {
+            TLayoutCook layout;
+            layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(1, 1, NScheme::NTypeIds::String)
+                .Col(2, 2, NScheme::NTypeIds::String).Key({0});
+            NPage::TConf conf;
+            conf.WriteBTreeIndexV1 = btree;
+            conf.Group(1).PageRows = conf.Group(2).PageRows = 1;
+            auto part = TPartCook(layout, conf).AddN(1_u32, value, value).AddN(2_u32, value, value).Finish().Lone();
+            const auto& keys = *layout.RowScheme()->Keys;
+            TRun run(keys);
+            run.Insert(part, part->Slices->front());
+            conf.Group(0).PageRows = 1;
+            auto split = TPartCook(layout, conf).AddN(1_u32, "a", "a").AddN(2_u32, "b", "b").AddN(3_u32, "c", "c").Finish().Lone();
+            TRun splitRun(keys);
+            splitRun.Insert(split, split->Slices->front());
+            for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+                // Wait for the starting key before precharging other groups.
+                TPrechargeEnv seekEnv;
+                seekEnv.ColdMain = true;
+                const TCell middle = TCell::Make<ui32>(2);
+                UNIT_ASSERT(!charge(&seekEnv, {middle}, {}, splitRun, keys, {0, 1}, 1, 4096, false, EHint::FirstSliceOnly).Ready);
+                UNIT_ASSERT_C(!seekEnv.Secondary, "btree " << btree << ", secondary " << seekEnv.Secondary);
+
+                auto pages = [&](TTagsRef tags, ui64 bytes, ui64 flags, TCells start = {}) {
+                    TPrechargeEnv env;
+                    const auto result = charge(&env, start, {}, run, keys, tags, 100, bytes, false, flags);
+                    UNIT_ASSERT(!flags || result.BytesPrecharged <= bytes);
+                    return env.Secondary;
+                };
+                UNIT_ASSERT_VALUES_EQUAL(pages({0, 1}, 4096, EHint::FirstSliceOnly), 0);
+                if (btree) {
+                    // Only the selected physical groups share the viewer budget.
+                    UNIT_ASSERT_VALUES_EQUAL(pages({0, 1, 2}, 20000, 0), 2 + 2);
+                    UNIT_ASSERT_VALUES_EQUAL(pages({0, 1, 2}, 36000, EHint::FirstSliceOnly), 1 + 1);
+                    UNIT_ASSERT_VALUES_EQUAL(pages({0, 1}, 36000, EHint::FirstSliceOnly), 2);
+                    const TCell seek = TCell::Make<ui32>(charge == ChargeRange ? 2 : 1);
+                    UNIT_ASSERT_VALUES_EQUAL(pages({0, 1}, 4096, 0, {seek}), 0);
+                    UNIT_ASSERT_VALUES_EQUAL(pages({0, 1}, 20000, EHint::FirstSliceOnly, {seek}), 1);
+                } else {
+                    TPrechargeEnv cold;
+                    cold.Cold = true;
+                    UNIT_ASSERT(!charge(&cold, {}, {}, run, keys, {0, 1}, 100, 1, false, 0).Ready);
+                    UNIT_ASSERT_VALUES_EQUAL(pages({0, 1, 2}, 12000, EHint::FirstSliceOnly), 1);
+                }
             }
         }
     }
@@ -557,22 +627,38 @@ Y_UNIT_TEST_SUITE(Charge) {
         TLayoutCook layout;
         layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
         NPage::TConf conf;
-        auto first = TPartCook(layout, conf).AddN(1_u32, "one").Finish().Lone();
-        auto last = TPartCook(layout, conf).AddN(2_u32, "two").Finish().Lone();
+        conf.WriteBTreeIndexV1 = true;
+        conf.Group(0).PageRows = 1;
+        const TString value(8192, 'x');
+        auto first = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
+        auto last = TPartCook(layout, conf).AddN(3_u32, value).AddN(4_u32, value).Finish().Lone();
         const auto& keys = *layout.RowScheme()->Keys;
         TRun run(keys);
         for (const auto& part : {first, last}) {
             run.Insert(part, part->Slices->front());
         }
         for (auto charge : {ChargeRange, ChargeRangeReverse}) {
-            TTestEnv env;
-            const auto one = TCell::Make<ui32>(1);
-            const auto two = TCell::Make<ui32>(2);
-            const auto start = charge == ChargeRange ? two : one;
-            const ui64 flags = EHint::FirstSliceOnly;
-            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {}, {}, run, keys, {}, 100, 4096, false, flags).ItemsPrecharged, 1);
-            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {start}, {}, run, keys, {}, 100, 4096, false, flags | EHint::ExclusiveStart).ItemsPrecharged, 0);
-            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {}, {}, run, keys, {0, 1}, 100, 4096, false, 0).ItemsPrecharged, 1 + 1);
+            const bool forward = charge == ChargeRange;
+            auto check = [&](TCells start, const TPart* expected, TRowId row) {
+                TPrechargeEnv env;
+                ui64 flags = EHint::FirstSliceOnly;
+                if (start) {
+                    flags |= EHint::ExclusiveStart;
+                }
+                auto result = charge(&env, start, {}, run, keys, {0, 1}, 100, 4096, false, flags);
+                UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(), result.BytesPrecharged);
+                UNIT_ASSERT_VALUES_EQUAL(env.Main.size(), 1);
+                UNIT_ASSERT(env.Main.front() == std::make_pair(expected, row));
+            };
+            check({}, forward ? first.Get() : last.Get(), forward ? 0 : 1);
+            check({TCell::Make<ui32>(forward ? 2 : 3)}, forward ? last.Get() : first.Get(), forward ? 0 : 1);
+            if (!forward) {
+                // A reverse seek can skip the page starting at the exclusive key.
+                check({TCell::Make<ui32>(4)}, last.Get(), 0);
+            }
+            TPrechargeEnv ordinary;
+            charge(&ordinary, {}, {}, run, keys, {0, 1}, 100, 1024 * 1024, false, 0);
+            UNIT_ASSERT_VALUES_EQUAL(ordinary.Main.size(), 2 + 2);
         }
     }
 

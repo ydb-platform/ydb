@@ -1,3 +1,5 @@
+#include "index_build_info.h"
+
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -332,7 +334,16 @@ public:
         if (schema.GetBuildColumnId()) {
             const auto table = context.SS->Tables.at(tablePathId);
             const auto* column = table->Columns.FindPtr(schema.GetBuildColumnId());
-            if (!schema.GetBuildIndexId() || !column || column->IsDropped() || !column->IsBuildInProgress) {
+            const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(schema.GetBuildIndexId()));
+            if (!Transaction.GetInternal() || !build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
+                || (*build)->State != TIndexBuildInfo::EState::Initiating
+                || (*build)->InitiateTxId != OperationId.GetTxId() || (*build)->InitiateTxDone
+                || (*build)->InitiateTxStatus == NKikimrScheme::StatusAccepted
+                || (*build)->TablePathId != tablePathId || !(*build)->LockTxId
+                || Transaction.GetLockGuard().GetOwnerTxId() != ui64((*build)->LockTxId)
+                || schema.GetBuildColumnId() != (*build)->BuildColumns.front().ColumnId
+                || !column || column->IsDropped() || !column->IsBuildInProgress)
+            {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "Generated-column build target changed");
                 return result;
             }

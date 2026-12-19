@@ -31,6 +31,11 @@ function loadGrafanaConfig(){
   }).finally(()=>{cache.pending=null});
   return cache.pending;
 }
+function grafanaDashboardHint(item){
+  if(!item.bundle)return 'Existing dashboard · benchmark filters depend on its queries';
+  if(item.uid.endsWith('-v1'))return 'Older bundle · use v2 for reliable profile filters on Grafana 12';
+  return 'Bundled · filters by host, run, profile and attempt';
+}
 function grafanaLink(base,uid,runId,host,selection,from,to,datasource,scoped){
   const url=new URL(base.replace(/\/$/,'')+'/d/'+encodeURIComponent(uid));
   url.searchParams.set('from',String(Math.floor(from)));
@@ -82,7 +87,7 @@ async function showGrafanaChooser(opener,runId,selection,from,to,localId){
         const row=document.createElement('div');row.className='grafana-dashboard';
         const label=document.createElement('div');label.textContent=item.title;
         const detail=document.createElement('small');
-        detail.textContent=item.bundle?'Bundled · filters by host, run, profile and attempt':'Existing dashboard · benchmark filters depend on its queries';
+        detail.textContent=grafanaDashboardHint(item);
         label.append(detail);row.append(label);
         if(item.installed){
           const link=document.createElement('a');link.className='button';link.textContent='Open';link.target='_blank';link.rel='noopener noreferrer';
@@ -92,9 +97,9 @@ async function showGrafanaChooser(opener,runId,selection,from,to,localId){
           install.onclick=async()=>{
             install.disabled=true;error.textContent='';
             try{
-              await api('/api/grafana/install',jsonOptions({bundle:item.bundle,datasource_uid:source.value,revision:data.revision}));
+              const installed=await api('/api/grafana/install',jsonOptions({bundle:item.bundle,datasource_uid:source.value,revision:data.revision}));
               if(!dialog.isConnected)return;
-              const url=grafanaLink(data.url,item.uid,runId,host,selection,from,to,source.value,true);
+              const url=grafanaLink(installed.url,installed.uid,runId,host,selection,from,to,source.value,true);
               const link=document.createElement('a');link.className='button primary';link.textContent='Installed — open';
               link.href=url;link.target='_blank';link.rel='noopener noreferrer';install.replaceWith(link);
               link.click();

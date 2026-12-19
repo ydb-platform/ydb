@@ -829,9 +829,29 @@ The user can choose another datasource before opening or installing a dashboard.
 The binary bundles all JSON dashboards in `ydb/deploy/helm/ydb-prometheus/dashboards/`.
 New files are discovered automatically during the next build; deployed binaries
 do not fetch new templates at runtime. Dashboard names come from their JSON titles.
-**Install and open** uses a separate versioned UID and `overwrite=false`;
-existing dashboards are never overwritten. Installation
-does not export metrics. Export counters separately before viewing archived data.
+Use **Install and open** to install the **(v2)** dashboards alongside existing
+copies. They keep literal profile names such as `All` distinct from the wildcard
+on Grafana 12 and scope storage pool choices to the selected run. Older copies
+and saved links keep their original definitions. After upgrading the Bench web
+hosts and the monitoring settings owner, reload open Bench pages before
+installing dashboards. An old chooser can still open the v1 link after a v2
+installation. If that happens, reload the page and open the installed v2 copy
+from the chooser. Installation uses a versioned UID and `overwrite=false`.
+Export counters separately before viewing archived data.
+
+On the storage latency dashboard, **All** covers all named databases.
+The DSProxy pool dropdown and panels both exclude samples without a database
+label, even when they share a pool with a named database.
+
+For custom run directories, avoid the reserved ID `$__all` and backslashes
+that Grafana can pass through as PromQL escapes. Avoid Grafana time macros
+such as `$__range` or `${__rate_interval_ms}` in run IDs. Grafana can replace
+them inside the quoted matcher before sending the query to Prometheus.
+On Grafana 12, avoid names containing dashboard variable references such
+as `run-$bench_profile`.
+Use indexed lookups for IDs containing double quotes. Grafana 12 can drop
+matching entries when rechecking `/series` results. In Query Inspector,
+verify that the panel's `bench_run` matcher contains the literal run ID.
 
 The offline UI has the following persistent navigation sections:
 

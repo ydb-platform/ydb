@@ -18,6 +18,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -309,6 +310,16 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 }
                 if (TopicMirrorError) {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
+                }
+                if (Config.HasConsumerName()) {
+                    // Use the same canonical name as when assigning the stream name.
+                    const auto name = NPersQueue::ConvertNewConsumerName(Config.GetConsumerName());
+                    for (const auto& consumer : result.GetTopicDescription().GetConsumers()) {
+                        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
+                            return RejectTarget(ev->Cookie, TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
+                                << "' already exists in the source topic; replication must create its own consumer");
+                        }
+                    }
                 }
 
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,

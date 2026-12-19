@@ -368,6 +368,39 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardSnapshots) {
+    Y_UNIT_TEST(FinalizeGeneratedBuildRejectsCancellationForMissingWrongColumn) {
+        TGeneratedBuildFinalizationTest test;
+        auto& runtime = test.Runtime;
+        auto finalization = test.BlockFinalizationProposals();
+        const auto buildId = test.StartBuild();
+        runtime.WaitFor("generated build finalization proposal", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
+        const auto before = test.ReadShardSchema();
+        const auto proposal = finalization.front()->Get()->Record;
+        auto changed = ParseSchemeTx(proposal);
+        auto& finalize = *changed.MutableFinalizeBuildIndex();
+        UNIT_ASSERT(finalize.GetOutcome().HasApplyColumn());
+        UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildIndexId(), buildId);
+        UNIT_ASSERT_VALUES_EQUAL(test.FindBuildColumn(before, finalize.GetBuildColumnId()).GetBuildIndexId(), buildId);
+
+        // A missing column is valid after cancellation has dropped its owner.
+        // This build still owns a different column on the same table.
+        finalize.ClearOutcome();
+        finalize.SetBuildColumnId(Max<ui32>());
+        UNIT_ASSERT(!AnyOf(before.GetColumns(), [&](const auto& column) {
+            return column.GetId() == finalize.GetBuildColumnId();
+        }));
+        auto retry = MakeHolder<TEvDataShard::TEvProposeTransaction>();
+        retry->Record = proposal;
+        retry->Record.SetTxBody(changed.SerializeAsString());
+        finalization.Stop();
+        runtime.SendToPipe(test.Shard, test.Sender, retry.Release());
+        const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(test.Sender);
+        CheckFinalizeSchemeChanged(result->Get()->Record, "build identity");
+        CheckSameSchema(test.ReadShardSchema(), before);
+        finalization.Unblock();
+        test.WaitForBuildDone(buildId);
+    }
+
     Y_UNIT_TEST_TWIN(FinalizeGeneratedBuildRejectsMismatchedIdentity, MismatchedColumn) {
         TGeneratedBuildFinalizationTest test;
         auto& runtime = test.Runtime;

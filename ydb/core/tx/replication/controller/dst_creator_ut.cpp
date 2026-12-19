@@ -541,10 +541,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         return {.Name = name, .CreateStep = self.GetCreateStep(), .CreateTxId = self.GetCreateTxId()};
     }
 
-    Y_UNIT_TEST(UndiscoveredIndexLayoutMismatch) {
+    Y_UNIT_TEST_TWIN(UndiscoveredIndexLayoutMismatch, SameBackingPath) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
-        flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
+        flags.FeatureFlags.SetEnableCompactFulltextIndex(!SameBackingPath);
         TEnv env(flags, true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         NYdb::NTable::TTableClient client(env.GetDriver());
@@ -552,16 +552,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
         auto session = sessionResult.GetSession();
         const auto create = env.RunCall([&] {
-            return session.ExecuteSchemeQuery(R"(
+            return session.ExecuteSchemeQuery(TStringBuilder() << R"(
                 CREATE TABLE `/Root/Source` (key Uint64 NOT NULL, value Utf8, PRIMARY KEY(key),
-                    INDEX idx GLOBAL USING fulltext_relevance ON (value) WITH (tokenizer=standard));
-            )").GetValueSync();
+                    INDEX idx GLOBAL USING )" << (SameBackingPath ? "fulltext_plain" : "fulltext_relevance")
+                << " ON (value) WITH (tokenizer=standard));").GetValueSync();
         });
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
         AddFeed(env, "/Root/Source", "stream-x");
 
-        // The source already has a compact index. The destination expects a dictionary backing table.
-        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(false);
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(SameBackingPath);
         runtime.Register(CreateDstCreator({
             .Parent = env.GetSender(),
             .SchemeShardId = env.GetSchemeshardId("/Root/Source"),
@@ -580,8 +579,13 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender(), TDuration::Minutes(1));
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "/Root/Source/idx/indexImplDictTable");
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "index layouts may differ");
+        if (SameBackingPath) {
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "/Root/Replica/idx/indexImplTable");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "index layouts differ");
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "/Root/Source/idx/indexImplDictTable");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "index layouts may differ");
+        }
     }
 
     Y_UNIT_TEST_TWIN(IndexAddedAfterStreamCreation, SchemaAware) {

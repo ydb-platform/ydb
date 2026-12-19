@@ -113,6 +113,40 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(1).Kind, TReplication::ETargetKind::IndexTable);
     }
 
+    Y_UNIT_TEST(BatchesAndBoundsDiscoveryStatus) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto proxy = runtime.AllocateEdgeActor();
+        TVector<std::pair<TString, TString>> paths;
+        for (ui32 i = 0; i < 10; ++i) {
+            paths.emplace_back(TStringBuilder() << "/Root/Table" << i, TStringBuilder() << "/Root/Replica" << i);
+        }
+
+        const auto discoverer = runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, proxy, CreateConfig(paths)));
+        runtime.EnableScheduleForActor(discoverer);
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
+            NYdb::NScheme::TSchemeEntry entry;
+            entry.Type = NYdb::NScheme::ESchemeEntryType::Table;
+            runtime.Send(new IEventHandle(discoverer, proxy, new TEvYdbProxy::TEvDescribePathResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(entry)), 0, request->Cookie));
+        }
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue(TStringBuilder() << "Source unavailable for request " << request->Cookie << ' ' << TString(2000, 'x'));
+            runtime.Send(new IEventHandle(discoverer, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, std::move(issues)), Ydb::Table::DescribeTableResult(),
+                NYdb::NTable::TDescribeTableSettings()), 0, request->Cookie));
+        }
+
+        const auto status = runtime.GrabEdgeEvent<TEvPrivate::TEvSourceStatus>(env.GetSender(), TDuration::Seconds(10));
+        UNIT_ASSERT(status);
+        UNIT_ASSERT_STRING_CONTAINS(status->Get()->Issue, "10 source tables waiting for discovery");
+        UNIT_ASSERT_STRING_CONTAINS(status->Get()->Issue, "Source unavailable for request 0");
+        UNIT_ASSERT(status->Get()->Issue.size() <= 2048);
+    }
+
     Y_UNIT_TEST(Transfer) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);

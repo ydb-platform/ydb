@@ -182,7 +182,11 @@ struct TEvPrivate {
         const TPathId DstPathId;
         const bool WaitingImport = false;
         TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
-        TVector<TReplication::ITarget::IConfig::TPtr> BootstrapIndexTargets;
+        struct TBootstrapIndexTarget {
+            TReplication::ITarget::IConfig::TPtr Config;
+            TPathId DstPathId;
+        };
+        TVector<TBootstrapIndexTarget> BootstrapIndexTargets;
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,

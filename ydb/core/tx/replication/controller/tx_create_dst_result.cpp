@@ -22,12 +22,17 @@ class TController::TTxCreateDstResult: public TTxBase {
         }
 
         const auto rid = Replication->GetId();
-        for (const auto& config : targets) {
+        for (const auto& [config, pathId] : targets) {
             if (!existingPaths.insert(config->GetDstPath()).second) {
                 continue;
             }
-            Self->PersistNewTarget(db, *Replication,
+            const auto tid = Self->PersistNewTarget(db, *Replication,
                 TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry(TReplication::ETargetKind::IndexTable, config));
+            // Forced DONE can cancel stream setup before the backing target attaches.
+            Replication->FindTarget(tid)->SetDstPathId(pathId);
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(pathId.OwnerId),
+                NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(pathId.LocalPathId));
         }
         db.Table<Schema::Replications>().Key(rid).Update<Schema::Replications::NextTargetId>(Replication->GetNextTargetId());
     }
@@ -90,7 +95,6 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
             AddBootstrapIndexTargets(db);
-            target->SetIssue({});
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
             if (target->GetKind() == TReplication::ETargetKind::Table) {

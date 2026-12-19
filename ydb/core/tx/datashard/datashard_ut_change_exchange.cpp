@@ -17,6 +17,7 @@
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -31,6 +32,9 @@
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/scheme_board/events_internal.h>
 #include <ydb/library/aclib/user_context.h>
+#include <ydb/library/generated_columns/row_program.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/minikql/mkql_program_builder.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/datastreams/datastreams.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -44,7 +48,10 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
+#include <util/generic/scope.h>
 #include <util/string/join.h>
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/string/printf.h>
 #include <util/string/strip.h>
 
@@ -7739,6 +7746,17 @@ Y_UNIT_TEST_SUITE(Cdc) {
         auto request = CreateBuildColumnRequest(buildId, "/Root", "/Root/Table",
             first.GetColumnName(), first.default_from_literal());
         request->Record.MutableSettings()->mutable_column_build_operation()->CopyFrom(columns);
+        if (first.has_default_from_expression()) {
+            const auto description = DescribePath(runtime, tableId.PathId.OwnerId, "/Root/Table");
+            const auto& table = description.GetPathDescription().GetTable();
+            NKikimrSchemeOp::TModifyScheme alter;
+            auto& guard = *alter.AddApplyIf();
+            guard.SetPathOwnerId(tableId.PathId.OwnerId);
+            guard.SetPathId(tableId.PathId.LocalPathId);
+            guard.SetPathVersion(table.GetTableSchemaVersion());
+            guard.SetCheckEntityVersion(true);
+            request->Record.MutableSettings()->MutableAlterMainTablePayload()->PackFrom(alter);
+        }
         runtime.SendToPipe(tableId.PathId.OwnerId, sender, request.release(), 0, GetPipeConfigWithRetries());
         const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
@@ -7880,14 +7898,24 @@ Y_UNIT_TEST_SUITE(Cdc) {
     private:
         TPortManager PortManager;
 
+        static TServerSettings MakeSettings(ui16 port, ui16 grpcPort) {
+            TServerSettings settings(port, {}, DefaultPQConfig());
+            settings.SetUseRealThreads(false).SetDomainName("Root").SetGrpcPort(grpcPort);
+            return settings;
+        }
+
     public:
-        explicit TColumnBuildCdcFixture(const TShardedTableOptions& options = SimpleTable())
-            : Server(new TServer(TServerSettings(PortManager.GetPort(2134), {}, DefaultPQConfig())
-                .SetUseRealThreads(false)
-                .SetDomainName("Root")))
+        const ui16 GrpcPort = PortManager.GetPort(2135);
+
+        explicit TColumnBuildCdcFixture(const TShardedTableOptions& options = SimpleTable(),
+                bool enableGrpc = false)
+            : Server(new TServer(MakeSettings(PortManager.GetPort(2134), GrpcPort)))
             , Runtime(*Server->GetRuntime())
             , Sender(Runtime.AllocateEdgeActor())
         {
+            if (enableGrpc) {
+                Server->EnableGRpc(GrpcPort);
+            }
             Runtime.GetAppData().FeatureFlags.SetEnableAddColumsWithDefaults(true);
             SetupLogging(Runtime);
             InitRoot(Server, Sender);
@@ -7945,6 +7973,208 @@ Y_UNIT_TEST_SUITE(Cdc) {
         TTableId TableId;
         ui64 Shard;
     };
+
+    enum class EGeneratedCdcOutcome { Complete, Cancel, Rollback, Replay, Unlock };
+
+    void CheckGeneratedColumnCdc(EGeneratedCdcOutcome outcome) {
+        TColumnBuildCdcFixture fixture(SimpleTable().Families({
+            {.Name = "default"},
+            {.Name = "archive", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4},
+        }), /* enableGrpc */ true);
+        auto& runtime = fixture.Runtime;
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
+        fixture.Write("UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+        if (outcome == EGeneratedCdcOutcome::Rollback) {
+            fixture.Write("UPSERT INTO `/Root/Table` (key) VALUES (2);");
+        }
+        fixture.AddStream(NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false));
+
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint("localhost:" + ToString(fixture.GrpcPort)).SetDatabase("/Root")
+            .SetDiscoveryMode(NYdb::EDiscoveryMode::Async));
+        NYdb::NTopic::TTopicClient topicClient(driver);
+        const auto consumer = runtime.WaitFuture(topicClient.AlterTopic("/Root/Table/Stream", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("user").EndAddConsumer()));
+        UNIT_ASSERT_C(consumer.IsSuccess(), consumer.GetIssues().ToString());
+        auto reader = topicClient.CreateReadSession(NYdb::NTopic::TReadSessionSettings()
+            .AppendTopics(std::string{"/Root/Table/Stream"}).ConsumerName("user"));
+        Y_DEFER { reader->Close(TDuration::Zero()); };
+
+        NKikimrIndexBuilder::TColumnBuildSettings columns;
+        auto* column = columns.add_column();
+        column->SetColumnName("g");
+        column->SetFamily("archive");
+        column->SetNotNull(true);
+        column->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        auto* expression = column->mutable_default_from_expression();
+        expression->SetExprText("Unwrap(value)");
+        expression->SetStored(true);
+        expression->AddDependencyColumnNames("value");
+        {
+            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+            NMiniKQL::TTypeEnvironment types(alloc);
+            NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
+            const auto type = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32));
+            const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(types).Add("value", type).Build());
+            column->SetGeneratedProgram(NGeneratedColumns::SerializeRowProgram(row,
+                builder.Unwrap(builder.Member(row, "value"), builder.NewDataLiteral<NUdf::EDataSlot::String>("CDC null"),
+                    "CDC", 1, 1), types));
+        }
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
+        const auto buildId = fixture.BuildColumns(columns);
+        runtime.WaitFor("generated CDC scan boundary", [&] { return !scans.empty(); });
+        const auto building = fixture.CheckColumns({"key", "value", "g"}, {"g"});
+        const auto settings = TestGetBuildIndex(runtime, fixture.TableId.PathId.OwnerId, "/Root", buildId)
+            .GetIndexBuild().GetSettings();
+        const auto checkSettings = [&] {
+            const auto get = TestGetBuildIndex(runtime, fixture.TableId.PathId.OwnerId, "/Root", buildId);
+            const auto list = TestListBuildIndex(runtime, fixture.TableId.PathId.OwnerId, "/Root");
+            UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1);
+            for (const auto* info : {&get.GetIndexBuild(), &list.GetEntries(0)}) {
+                UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equivalent(info->GetSettings(), settings));
+                UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(info->GetSettings().column_build_operation(),
+                    settings.column_build_operation()));
+                const auto& actual = info->GetSettings().column_build_operation().column(0);
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetFamily(), "archive");
+                UNIT_ASSERT(actual.GetNotNull());
+                UNIT_ASSERT(actual.GetColumnId());
+                UNIT_ASSERT(!actual.HasGeneratedProgram());
+            }
+        };
+        checkSettings();
+        for (const auto& actual : building.GetColumns()) {
+            if (actual.GetName() == "g") {
+                UNIT_ASSERT(actual.GetNotNull());
+                UNIT_ASSERT_VALUES_EQUAL(actual.GetFamily(), 1u);
+            }
+        }
+        fixture.Write("UPDATE `/Root/Table` SET value = 11 WHERE key = 1;");
+        TVector<TString> expected{
+            R"({"update":{},"key":[1],"oldImage":{"value":10},"newImage":{"value":11}})",
+        };
+        fixture.CheckStream("Stream", expected);
+        if (outcome == EGeneratedCdcOutcome::Replay) {
+            const auto before = TestGetBuildIndex(runtime, fixture.TableId.PathId.OwnerId, "/Root", buildId).GetIndexBuild();
+            scans.clear();
+            fixture.RebootSchemeShard();
+            runtime.WaitFor("replayed generated CDC scan", [&] { return !scans.empty(); });
+            const auto after = TestGetBuildIndex(runtime, fixture.TableId.PathId.OwnerId, "/Root", buildId).GetIndexBuild();
+            UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equivalent(before.GetSettings(), after.GetSettings()));
+            UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(before.GetSettings().column_build_operation(),
+                after.GetSettings().column_build_operation()));
+        }
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlocks(runtime, [&](const auto& event) {
+            return outcome == EGeneratedCdcOutcome::Unlock && event->Get()->Record.TransactionSize()
+                && event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+        if (outcome == EGeneratedCdcOutcome::Cancel) {
+            CancelAddIndex(fixture.Server, "/Root", buildId);
+        }
+        scans.Stop().Unblock();
+        const bool published = outcome != EGeneratedCdcOutcome::Cancel && outcome != EGeneratedCdcOutcome::Rollback;
+        if (outcome == EGeneratedCdcOutcome::Unlock) {
+            runtime.WaitFor("generated CDC publication before unlock", [&] { return !unlocks.empty(); });
+        } else {
+            WaitTxNotification(fixture.Server, fixture.Sender, buildId);
+        }
+        const auto table = published ? fixture.CheckColumns({"key", "value", "g"}) : fixture.CheckColumns({"key", "value"});
+        if (published) {
+            NJson::TJsonValue schema;
+            UNIT_ASSERT(NJson::ReadJsonTree(R"({"tableChanges":[{"table":{
+                "columns":{"key":{"type":"Uint32","family":"default"},
+                    "value":{"type":"Uint32","family":"default"},"g":{"type":"Uint32","family":"archive"}},
+                "columnFamilies":{"default":{"compression":"off","cacheMode":"regular"},
+                    "archive":{"compression":"lz4","cacheMode":"regular"}},
+                "primaryKeyColumnNames":["key"],"indexes":{}}}],"ts":"***"})", &schema, true));
+            schema["tableChanges"][0]["table"]["schemaVersion"] = table.GetTableSchemaVersion();
+            expected.push_back(NJson::WriteJson(schema, false));
+            fixture.CheckStream("Stream", expected);
+        }
+        if (outcome == EGeneratedCdcOutcome::Unlock) {
+            // A real read-only proposal refusal after publication must retain
+            // the generated schema and retry unlock without publishing again.
+            const auto setReadOnly = [&](bool value) {
+                NKikimrMiniKQL::TResult result;
+                TString error;
+                UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, fixture.TableId.PathId.OwnerId, Sprintf(R"((
+                    (let key '('('Id (Uint64 '3))))
+                    (let value '('('Value (Utf8 '%s))))
+                    (return (AsList (UpdateRow 'SysParams key value)))
+                ))", value ? "1" : "0"), result, error), NKikimrProto::OK);
+                UNIT_ASSERT_C(error.empty(), error);
+            };
+            // The neighboring SchemeShard helper hardcodes a different test
+            // tablet. This full server uses the table's actual owning tablet.
+            setReadOnly(true);
+            unlocks.clear();
+            fixture.RebootSchemeShard();
+            runtime.WaitFor("generated CDC unlock after coordinator restart", [&] { return !unlocks.empty(); });
+            const auto refusedTxId = unlocks.front()->Get()->Record.GetTxId();
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& event) {
+                return event->Get()->Record.GetTxId() == refusedTxId;
+            });
+            unlocks.Unblock(1);
+            runtime.WaitFor("real generated CDC unlock refusal", [&] { return !replies.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusReadOnly);
+            fixture.CheckColumns({"key", "value", "g"});
+            fixture.CheckStream("Stream", expected);
+            setReadOnly(false);
+            replies.Stop().Unblock();
+            runtime.WaitFor("generated CDC unlock retry", [&] { return !unlocks.empty(); });
+            UNIT_ASSERT_VALUES_UNEQUAL(unlocks.front()->Get()->Record.GetTxId(), refusedTxId);
+            unlocks.clear();
+            fixture.RebootSchemeShard();
+            runtime.WaitFor("generated CDC retry after read-only cleared", [&] { return !unlocks.empty(); });
+            unlocks.Stop().Unblock();
+            WaitTxNotification(fixture.Server, fixture.Sender, buildId);
+        }
+        fixture.RebootDataShard();
+        fixture.RebootSchemeShard();
+        checkSettings();
+        const auto build = TestGetBuildIndex(runtime, fixture.TableId.PathId.OwnerId, "/Root", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), published ? Ydb::Table::IndexBuildState::STATE_DONE
+            : outcome == EGeneratedCdcOutcome::Cancel ? Ydb::Table::IndexBuildState::STATE_CANCELLED
+            : Ydb::Table::IndexBuildState::STATE_REJECTED);
+        if (published) {
+            fixture.CheckRows("key = 1, value = 11, g = 11\n");
+        }
+        fixture.Write("UPDATE `/Root/Table` SET value = 12 WHERE key = 1;");
+        expected.push_back(published
+            ? R"({"update":{},"key":[1],"oldImage":{"value":11,"g":11},"newImage":{"value":12,"g":12}})"
+            : R"({"update":{},"key":[1],"oldImage":{"value":11},"newImage":{"value":12}})");
+        // The final committed row is a durable barrier for exact count/order,
+        // including zero schema notifications for cancellation and rollback.
+        fixture.CheckStream("Stream", expected);
+        size_t received = 0;
+        while (received < expected.size()) {
+            runtime.WaitFuture(reader->WaitEvent());
+            auto event = reader->GetEvent(false);
+            UNIT_ASSERT(event);
+            if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                for (const auto& message : data->GetMessages()) {
+                    UNIT_ASSERT_LT(received, expected.size());
+                    AssertJsonsEqual(TString{message.GetData()}, expected.at(received++));
+                }
+                data->Commit();
+            } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                start->Confirm();
+            } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&*event)) {
+                stop->Confirm();
+            } else if (auto* closed = std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(received, expected.size());
+        reader->Close(TDuration::Zero());
+        // Dispatch a real topic request while the streaming RPC is cancelled.
+        fixture.CheckStream("Stream", expected);
+    }
+
+    Y_UNIT_TEST(BuildingGeneratedColumnCdcComplete) { CheckGeneratedColumnCdc(EGeneratedCdcOutcome::Complete); }
+    Y_UNIT_TEST(BuildingGeneratedColumnCdcCancel) { CheckGeneratedColumnCdc(EGeneratedCdcOutcome::Cancel); }
+    Y_UNIT_TEST(BuildingGeneratedColumnCdcRollback) { CheckGeneratedColumnCdc(EGeneratedCdcOutcome::Rollback); }
+    Y_UNIT_TEST(BuildingGeneratedColumnCdcReplay) { CheckGeneratedColumnCdc(EGeneratedCdcOutcome::Replay); }
+    Y_UNIT_TEST(BuildingGeneratedColumnCdcUnlock) { CheckGeneratedColumnCdc(EGeneratedCdcOutcome::Unlock); }
 
     struct TColumnBuildStreamExpectation {
         TCdcStream Stream;

@@ -2,6 +2,8 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/tx_helpers.h>
+#include <google/protobuf/util/message_differencer.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -68,6 +70,147 @@ public:
 }
 
 Y_UNIT_TEST_SUITE(ColumnBuildTest) {
+    Y_UNIT_TEST(SchemeShardCompatibilitySchema) {
+        TColumnBuildFixture fixture;
+        NTabletFlatScheme::TSchemeChanges schema;
+        TString error;
+        UNIT_ASSERT_VALUES_EQUAL_C(LocalSchemeTx(fixture.Runtime, TTestTxConfig::SchemeShard, "", true, schema, error),
+            NKikimrProto::OK, error);
+        // This is the same tablet schema response consumed by the functional canonical-schema harness.
+        THashMap<ui32, TString> tableNames;
+        THashMap<TString, std::pair<ui32, ui32>> columns;
+        for (const auto& delta : schema.GetDelta()) {
+            if (delta.GetDeltaType() == NTabletFlatScheme::TAlterRecord::AddTable) {
+                tableNames[delta.GetTableId()] = delta.GetTableName();
+            } else if (delta.GetDeltaType() == NTabletFlatScheme::TAlterRecord::AddColumn) {
+                columns[tableNames.at(delta.GetTableId()) + "." + delta.GetColumnName()] =
+                    {delta.GetColumnId(), delta.GetColumnType()};
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(tableNames.at(42), "TxInFlightV2");
+        UNIT_ASSERT_VALUES_EQUAL(tableNames.at(107), "BuildColumnOperationSettings");
+        const auto check = [&](const TString& name, ui32 id, ui32 type) {
+            UNIT_ASSERT_VALUES_EQUAL(columns.at(name).first, id);
+            UNIT_ASSERT_VALUES_EQUAL(columns.at(name).second, type);
+        };
+        check("TxInFlightV2.BuildColumnId", 19, NScheme::NTypeIds::Uint32);
+        check("BuildColumnOperationSettings.DefaultFromExpression", 9, NScheme::NTypeIds::String);
+        check("BuildColumnOperationSettings.BuildColumnId", 10, NScheme::NTypeIds::Uint32);
+        check("BuildColumnOperationSettings.GeneratedProgram", 11, NScheme::NTypeIds::String);
+    }
+
+    Y_UNIT_TEST(OldDefaultBuildRowsSurviveRestart) {
+        TColumnBuildFixture fixture;
+        auto& runtime = fixture.Runtime;
+        WriteRow(runtime, ++fixture.TxId, "/MyRoot/Table", 0, 1, "before upgrade");
+        Ydb::TypedValue literal;
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal.mutable_value()->set_uint32_value(42);
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            return tx.HasAlterTable() && tx.GetAlterTable().GetName() == "Table";
+        });
+        const auto created = fixture.CreateBuild("extra", literal, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(created.GetStatus(), Ydb::StatusIds::SUCCESS, created.DebugString());
+        const auto buildId = fixture.TxId;
+        runtime.WaitFor("ordinary column build transaction", [&] { return !proposals.empty(); }, TDuration::Seconds(30));
+
+        const auto phaseTxId = proposals.front()->Get()->Record.GetTxId();
+        // Ordinary DEFAULT builds existed before generated builds. Emulate the old writer's absent optional cells,
+        // retaining its literal and all original operation fields; generated-only builds are not old fixtures.
+        const auto clearSettings = [&] {
+            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"((
+                (let key '('('Id (Uint64 '%lu)) '('ColumnNo (Uint64 '0))))
+                (let row '('('DefaultFromExpression (Nothing (OptionalType (DataType 'String))))
+                    '('BuildColumnId (Nothing (OptionalType (DataType 'Uint32))))
+                    '('GeneratedProgram (Nothing (OptionalType (DataType 'String))))))
+                (return (AsList (UpdateRow 'BuildColumnOperationSettings key row)))
+            ))", buildId));
+        };
+        const auto checkSettings = [&] {
+            const auto result = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "BuildColumnOperationSettings",
+                {"Id", "ColumnNo"}, {"Id", "DefaultFromExpression", "BuildColumnId", "GeneratedProgram", "DefaultFromLiteral"});
+            const auto rows = NClient::TValue::Create(result)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[0]["Id"]), buildId);
+            UNIT_ASSERT(rows[0]["DefaultFromExpression"].IsNull());
+            UNIT_ASSERT(rows[0]["BuildColumnId"].IsNull());
+            UNIT_ASSERT(rows[0]["GeneratedProgram"].IsNull());
+            UNIT_ASSERT(!rows[0]["DefaultFromLiteral"].IsNull());
+        };
+        clearSettings();
+        checkSettings();
+        const auto persisted = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "TxInFlightV2",
+            {"TxId", "TxPartId"}, {"TxId", "TxPartId", "BuildColumnId"});
+        const auto operations = NClient::TValue::Create(persisted)["Result"]["List"];
+        UNIT_ASSERT_C(operations.Size() > 0, persisted.DebugString());
+        ui32 clearedParts = 0;
+        for (size_t i = 0; i < operations.Size(); ++i) {
+            if (static_cast<ui64>(operations[i]["TxId"]) != phaseTxId) {
+                continue;
+            }
+            ++clearedParts;
+            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"((
+                (let key '('('TxId (Uint64 '%lu)) '('TxPartId (Uint32 '%u))))
+                (let row '('('BuildColumnId (Nothing (OptionalType (DataType 'Uint32))))))
+                (return (AsList (UpdateRow 'TxInFlightV2 key row)))
+            ))", static_cast<ui64>(operations[i]["TxId"]), static_cast<ui32>(operations[i]["TxPartId"])));
+        }
+        UNIT_ASSERT(clearedParts > 0);
+        const auto oldOperations = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "TxInFlightV2",
+            {"TxId", "TxPartId"}, {"TxId", "TxPartId", "BuildColumnId"});
+        const auto oldRows = NClient::TValue::Create(oldOperations)["Result"]["List"];
+        ui32 absentParts = 0;
+        for (size_t i = 0; i < oldRows.Size(); ++i) {
+            if (static_cast<ui64>(oldRows[i]["TxId"]) == phaseTxId) {
+                UNIT_ASSERT(oldRows[i]["BuildColumnId"].IsNull());
+                ++absentParts;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(absentParts, clearedParts);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkSettings();
+        const auto active = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        const auto activeList = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(activeList.EntriesSize(), 1u);
+        UNIT_ASSERT_VALUES_UNEQUAL(active.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT(NProtoBuf::util::MessageDifferencer::Equals(active.GetIndexBuild(), activeList.GetEntries(0)));
+        const auto& activeColumn = active.GetIndexBuild().GetSettings().column_build_operation().column(0);
+        UNIT_ASSERT(!activeColumn.HasColumnId() && !activeColumn.has_default_from_expression() && !activeColumn.HasGeneratedProgram());
+        UNIT_ASSERT_VALUES_EQUAL(int(activeColumn.default_from_literal().type().type_id()), int(Ydb::Type::UINT32));
+        UNIT_ASSERT_VALUES_EQUAL(activeColumn.default_from_literal().value().uint32_value(), 42u);
+        proposals.Stop().Unblock();
+        const auto finished = fixture.FinishBuild(buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(finished.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
+            finished.DebugString());
+        clearSettings();
+        checkSettings();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkSettings();
+        const auto restored = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        const auto listed = TestListBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        UNIT_ASSERT_VALUES_EQUAL(listed.EntriesSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(listed.GetEntries(0).GetId(), buildId);
+        UNIT_ASSERT(NProtoBuf::util::MessageDifferencer::Equals(restored.GetIndexBuild(), listed.GetEntries(0)));
+        const auto& column = restored.GetIndexBuild().GetSettings().column_build_operation().column(0);
+        UNIT_ASSERT(!column.HasColumnId() && !column.has_default_from_expression() && !column.HasGeneratedProgram());
+        UNIT_ASSERT_VALUES_EQUAL(int(column.default_from_literal().type().type_id()), int(Ydb::Type::UINT32));
+        UNIT_ASSERT_VALUES_EQUAL(column.default_from_literal().value().uint32_value(), 42u);
+        const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        const auto data = ReadTable(runtime, shards[0], "Table", {"key"}, {"key", "value", "extra"});
+        const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["key"]), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(TString(rows[0]["value"]), "before upgrade");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["extra"]), 42u);
+    }
+
     Y_UNIT_TEST(InitialScanBlocksColumnBuild) {
         TColumnBuildFixture fixture(TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)

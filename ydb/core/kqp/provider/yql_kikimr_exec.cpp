@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
@@ -68,6 +69,36 @@ namespace {
         astNode.Ptr()->SetTypeAnn(ctx.MakeType<TUnitExprType>());
         astNode.Ptr()->SetState(TExprNode::EState::ConstrComplete);
         exec.Ptr()->ChildRef(TKiExecDataQuery::idx_Ast) = astNode.Ptr();
+    }
+
+    void FillGeneratedColumnBuild(const TCoNameValueTuple& constraint, NKikimrKqp::TKqpColumnMetadataProto& column,
+        NKikimrIndexBuilder::TColumnBuildSetting& build)
+    {
+        const auto& generated = constraint.Value().Cast().Ref();
+        YQL_ENSURE(generated.ChildrenSize() == 5);
+        const TString expressionText(generated.Child(1)->Content());
+        const auto& dependencyNodes = generated.Child(3)->Children();
+
+        build.SetColumnName(column.GetName());
+        build.SetGeneratedProgram(TString(generated.Child(4)->Content()));
+        const auto typeInfo = NKikimr::NScheme::TypeInfoModFromProtoColumnType(
+            column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
+        NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo, *build.mutable_default_from_literal()->mutable_type());
+
+        auto& expression = *build.mutable_default_from_expression();
+        expression.SetExprText(expressionText);
+        expression.SetStored(true);
+        expression.SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
+        column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+        auto& metadata = *column.MutableDefaultFromExpression();
+        metadata.SetExprText(expressionText);
+        metadata.SetStored(true);
+        metadata.SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
+        for (const auto& dependencyNode : dependencyNodes) {
+            const TString dependency(dependencyNode->Content());
+            expression.AddDependencyColumnNames(dependency);
+            metadata.AddDependencies(dependency);
+        }
     }
 
     TModifyPermissionsSettings ParsePermissionsSettings(TKiModifyPermissions modifyPermissions) {
@@ -2116,14 +2147,17 @@ public:
                                     return SyncError();
                                 } else if (constraint.Name().Value() == "generated") {
                                     const TGeneratedColumnConstraint value(constraint.Value().Cast().Ref());
+                                    if (value.IsStored()) {
+                                        if (columnBuild == nullptr) {
+                                            columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
+                                        }
+                                        FillGeneratedColumnBuild(constraint, *add_column, *columnBuild);
+                                        hasDefaultValue = true;
+                                        continue;
+                                    }
                                     if (!value.HasDependencies()) {
                                         ctx.AddError(YqlIssue(ctx.GetPosition(constraint.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
                                             "Missing validated dependencies for the generated column"));
-                                        return SyncError();
-                                    }
-                                    if (value.IsStored()) {
-                                        ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                            "Adding STORED GENERATED columns is not supported"));
                                         return SyncError();
                                     }
 
@@ -2210,6 +2244,9 @@ public:
 
                         if (isGenerated) {
                             add_column->SetNotNull(hasNotNullConstraint || isNonOptionalType);
+                            if (columnBuild && columnBuild->has_default_from_expression()) {
+                                columnBuild->SetNotNull(add_column->GetNotNull());
+                            }
                         }
 
                         if (hasNotNullConstraint && !hasDefaultValue && !isGenerated) {

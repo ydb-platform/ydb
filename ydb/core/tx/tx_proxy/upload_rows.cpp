@@ -7,6 +7,44 @@
 namespace NKikimr {
 namespace NTxProxy {
 
+class TUploadRowsRequestLimiter::TAttempt final : public TThrRefBase {
+public:
+    TAttempt(TUploadRowsRequestLimiter* limiter, ui64 bytes)
+        : Limiter(limiter)
+        , Bytes(bytes)
+    {
+        *Limiter->RetainedBytes += Bytes;
+    }
+
+    ~TAttempt() override {
+        std::lock_guard lock(Limiter->Lock);
+        *Limiter->RetainedBytes -= Bytes;
+        Limiter->Busy = false;
+    }
+
+private:
+    const TIntrusivePtr<TUploadRowsRequestLimiter> Limiter;
+    const ui64 Bytes;
+};
+
+TUploadRowsRequestLimiter::TUploadRowsRequestLimiter(NMonitoring::TDynamicCounters::TCounterPtr retainedBytes)
+    : RetainedBytes(std::move(retainedBytes))
+{}
+
+TIntrusivePtr<TThrRefBase> TUploadRowsRequestLimiter::TryAcquire(const TUploadRows& rows) {
+    std::lock_guard lock(Lock);
+    if (Busy) {
+        return {};
+    }
+    ui64 bytes = 0;
+    for (const auto& [key, value] : rows) {
+        bytes += key.GetBuffer().size() + value.size();
+    }
+    auto attempt = MakeIntrusive<TAttempt>(this, bytes);
+    Busy = true;
+    return attempt;
+}
+
 class TUploadRowsInternal : public TUploadRowsBase<NKikimrServices::TActivity::UPLOAD_ROWS_INTERNAL> {
 public:
     TUploadRowsInternal(
@@ -23,8 +61,9 @@ public:
         ui64 cookie,
         TBackoff backoff,
         const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence,
-        std::optional<TColumnBuildTarget> columnBuild = std::nullopt)
-        : TUploadRowsBase(std::move(rows), userCtx)
+        std::optional<TColumnBuildTarget> columnBuild = std::nullopt,
+        TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter = {})
+        : TUploadRowsBase(std::move(rows), userCtx, TDuration::Max(), false, {}, std::move(requestLimiter))
         , Sender(sender)
         , Database(database)
         , Table(table)
@@ -142,7 +181,8 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
     std::shared_ptr<const TUploadRows> rows,
     TColumnBuildTarget target,
     ui64 cookie,
-    TBackoff backoff)
+    TBackoff backoff,
+    TIntrusivePtr<TUploadRowsRequestLimiter> requestLimiter)
 {
     return new TUploadRowsInternal(sender,
         database,
@@ -157,7 +197,8 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
         cookie,
         backoff,
         nullptr,
-        target);
+        target,
+        std::move(requestLimiter));
 }
 
 } // namespace NTxProxy

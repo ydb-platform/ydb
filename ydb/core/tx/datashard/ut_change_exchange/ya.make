@@ -19,6 +19,7 @@ PEERDIR(
     ydb/core/kqp/ut/common
     ydb/core/testlib/pg
     ydb/core/tx
+    ydb/library/generated_columns
     ydb/core/tx/schemeshard/ut_helpers
     yql/essentials/public/udf/service/exception_policy
     ydb/public/lib/yson_value

@@ -7,6 +7,10 @@
 
 #include <grpc++/server_context.h>
 
+#include <util/datetime/base.h>
+
+#include <optional>
+
 namespace grpc {
 class ByteBuffer;
 }
@@ -17,7 +21,14 @@ struct ICounterBlock;
 
 extern const char* GRPC_USER_AGENT_HEADER;
 
-TString MakeResourceExhaustedRetryDetails(const TString& message, NYql::TIssuesIds::EIssueCode issueCode);
+struct TGrpcErrorDetails {
+    std::optional<NYql::TIssuesIds::EIssueCode> IssueCode;
+    std::optional<TDuration> RetryDelay;
+
+    TString Serialize(grpc::StatusCode code, const TString& message) const;
+};
+
+grpc::Status MakeGrpcStatus(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details);
 
 struct TAuthState {
     enum EAuthState {

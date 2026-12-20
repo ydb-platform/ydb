@@ -350,6 +350,8 @@ public:
     virtual const TAuditLogParts& GetAuditLogParts() const = 0;
 };
 
+std::optional<NYql::TIssue> TryGetGrpcIssue(grpc::StatusCode code, const TString& details);
+
 class IRequestCtxBase
     : public virtual IAuditCtx
 {
@@ -361,6 +363,9 @@ public:
     virtual void ReplyWithYdbStatus(Ydb::StatusIds::StatusCode status) = 0;
     // Reply using "transport error code"
     virtual void ReplyWithRpcStatus(grpc::StatusCode code, const TString& msg = "", const TString& details = "") = 0;
+    void ReplyWithRpcStatus(grpc::StatusCode code, const TString& msg, const NYdbGrpc::TGrpcErrorDetails& details) {
+        ReplyWithRpcStatus(code, msg, details.Serialize(code, msg));
+    }
     // Auth property from connection
     virtual TVector<TStringBuf> FindClientCert() const = 0;
     // Raise issue on the context
@@ -1347,6 +1352,7 @@ public:
         return Ctx_->GetAuthState();
     }
 
+    using IRequestCtxBase::ReplyWithRpcStatus;
     void ReplyWithRpcStatus(grpc::StatusCode code, const TString& reason, const TString& details) override {
         FinishSpan();
         Ctx_->ReplyError(code, reason, details);

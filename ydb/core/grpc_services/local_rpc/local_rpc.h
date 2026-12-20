@@ -266,13 +266,17 @@ public:
     void SetRuHeader(ui64) override {
     }
 
+    using NGRpcService::IRequestCtxBase::ReplyWithRpcStatus;
     void ReplyWithRpcStatus(grpc::StatusCode status, const TString& reason, const TString& details) override {
-        if (reason) {
-            TBase::IssueManager.RaiseIssue(NYql::TIssue(reason));
-        }
-
-        if (details) {
-            TBase::IssueManager.RaiseIssue(NYql::TIssue(TStringBuilder() << "gRPC Details: " << details));
+        if (auto issue = NGRpcService::TryGetGrpcIssue(status, details)) {
+            RaiseIssue(*issue);
+        } else {
+            if (reason) {
+                RaiseIssue(NYql::TIssue(reason));
+            }
+            if (details) {
+                RaiseIssue(NYql::TIssue(TStringBuilder() << "gRPC Details: " << details));
+            }
         }
 
         ReplyWithYdbStatus(GrpcStatusToYdbStatus(status));

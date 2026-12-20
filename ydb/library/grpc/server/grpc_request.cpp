@@ -9,20 +9,32 @@ namespace NYdbGrpc {
 
 const char* GRPC_USER_AGENT_HEADER = "user-agent";
 
-TString MakeResourceExhaustedRetryDetails(const TString& message, NYql::TIssuesIds::EIssueCode issueCode) {
-    google::rpc::RetryInfo retryInfo;
-    retryInfo.mutable_retry_delay()->set_seconds(1);
+grpc::Status MakeGrpcStatus(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details) {
+    return grpc::Status(code, message, details.Serialize(code, message));
+}
 
-    Ydb::Issue::IssueMessage issue;
-    issue.set_issue_code(issueCode);
-    issue.set_severity(NYql::TSeverityIds::S_ERROR);
-    issue.set_message(message);
+TString TGrpcErrorDetails::Serialize(grpc::StatusCode code, const TString& message) const {
+    if (!IssueCode && !RetryDelay) {
+        return {};
+    }
 
     google::rpc::Status status;
-    status.set_code(grpc::StatusCode::RESOURCE_EXHAUSTED);
+    status.set_code(code);
     status.set_message(message);
-    status.add_details()->PackFrom(retryInfo);
-    status.add_details()->PackFrom(issue);
+    if (RetryDelay) {
+        google::rpc::RetryInfo retryInfo;
+        auto* delay = retryInfo.mutable_retry_delay();
+        delay->set_seconds(RetryDelay->Seconds());
+        delay->set_nanos(RetryDelay->NanoSecondsOfSecond());
+        status.add_details()->PackFrom(retryInfo);
+    }
+    if (IssueCode) {
+        Ydb::Issue::IssueMessage issue;
+        issue.set_issue_code(*IssueCode);
+        issue.set_severity(NYql::TSeverityIds::S_ERROR);
+        issue.set_message(message);
+        status.add_details()->PackFrom(issue);
+    }
     return status.SerializeAsString();
 }
 

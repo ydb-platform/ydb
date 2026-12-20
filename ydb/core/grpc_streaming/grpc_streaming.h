@@ -267,9 +267,10 @@ private:
             AcceptCallback(std::move(facade));
         } else {
             // There is no facade, so after finish completes we will be freed
-            const TString message = "Too many requests";
-            FinishInternal(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, message,
-                NYdbGrpc::MakeResourceExhaustedRetryDetails(message, NYql::TIssuesIds::KIKIMR_OVERLOADED)));
+            FinishInternal(NYdbGrpc::MakeGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many requests", {
+                .IssueCode = NYql::TIssuesIds::KIKIMR_OVERLOADED,
+                .RetryDelay = TDuration::Seconds(1),
+            }));
         }
     }
 

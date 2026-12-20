@@ -25,9 +25,13 @@ public:
     }
 
     void ReplyError(grpc::StatusCode code, const TString& msg, const TString& details = "") override {
-        NYql::TIssue issue{ TStringBuilder() << "grpc code: " << static_cast<i32>(code) << ", msg: " << msg << " (" << details << ")" };
-        issue.SetCode(code, NYql::ESeverity::TSeverityIds_ESeverityId_S_ERROR);
-        RaiseIssue(issue);
+        if (auto issue = TryGetGrpcIssue(code, details)) {
+            RaiseIssue(*issue);
+        } else {
+            NYql::TIssue fallback{ TStringBuilder() << "grpc code: " << static_cast<i32>(code) << ", msg: " << msg << " (" << details << ")" };
+            fallback.SetCode(code, NYql::ESeverity::TSeverityIds_ESeverityId_S_ERROR);
+            RaiseIssue(fallback);
+        }
         ReplyWithYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
     }
 

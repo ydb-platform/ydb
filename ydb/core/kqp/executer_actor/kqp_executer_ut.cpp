@@ -513,7 +513,10 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
     }
     */
     Y_UNIT_TEST(OversizedStartKqpTasksRequestReturnsLimitExceeded) {
-        TKikimrRunner kikimr(RemoteTaskSettings(2));
+        auto settings = RemoteTaskSettings(2);
+        const auto shutdownTimeout = TDuration::Seconds(5);
+        settings.AppConfig.MutableTableServiceConfig()->MutableQueryLimits()->SetWaitCAStatsTimeoutMs(shutdownTimeout.MilliSeconds());
+        TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         size_t largestTask = 0;
         size_t remoteRequests = 0;
@@ -536,8 +539,10 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         SetMaxStartKqpTasksRequestSize(largestTask);
         Y_DEFER { SetMaxStartKqpTasksRequestSize(oldLimit); };
         remoteRequests = 0;
+        const auto startedAt = runtime.GetCurrentTime();
         reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(StartDistributedCount(runtime), TDuration::Seconds(10));
         UNIT_ASSERT(reply);
+        UNIT_ASSERT_C(runtime.GetCurrentTime() - startedAt < shutdownTimeout, "Executer waited for the shutdown timer");
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
         UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), "TEvStartKqpTasksRequest size limit exceeded");
         UNIT_ASSERT_VALUES_EQUAL(remoteRequests, 0u);

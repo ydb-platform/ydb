@@ -797,6 +797,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             request.SerializedRequest = SerializeRequest(request);
             auto ev = CheckRequestSize(TxId, UserRequestContext, nodeId, *request.SerializedRequest);
             if (ev != nullptr) {
+                // Submit is skipped for all nodes. Started local actors are tracked in PendingComputeActors.
+                PendingComputeTasks.clear();
                 return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.release());
             }
         }

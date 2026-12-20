@@ -490,6 +490,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             TString& error)
     {
         bool found = false;
+        IndexAlreadyReady = false;
         Alter.Clear();
         for (const auto& index : current.GetTableIndexes()) {
             if (index.GetName() != ReadyIndex) {
@@ -505,6 +506,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 return NKikimrScheme::StatusPreconditionFailed;
             }
 
+            IndexAlreadyReady = CancelIndex && state == NKikimrSchemeOp::EIndexStateReady;
             if (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly) {
                 Alter.SetOperationType(CancelIndex ? NKikimrSchemeOp::ESchemeOpCancelIndexBuild
                     : NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
@@ -685,6 +687,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
+        result->IndexAlreadyReady = IndexAlreadyReady;
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
         Sort(result->NotReplicatedIndexes);
         Send(Parent, result.Release());
@@ -777,6 +780,7 @@ private:
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
+    bool IndexAlreadyReady = false;
     TVector<TString> NotReplicatedIndexes;
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;

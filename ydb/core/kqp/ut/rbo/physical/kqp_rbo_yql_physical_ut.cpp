@@ -844,6 +844,30 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(ShuffleEliminationJoinOutputPartitioning) {
+        NTests::TIdTestContext f;
+        const auto leftKey = f.Id("leftKey"), rightKey = f.Id("rightKey");
+        struct TCase {
+            TString Kind;
+            TOrderedIUs<> Expected;
+        };
+        for (const auto& testCase : TVector<TCase>{
+                {"Left", {leftKey}},
+                {"Right", {rightKey}},
+                {"Full", {}},
+                {"Exclusion", {}}}) {
+            auto left = f.Read({leftKey});
+            auto right = f.Read({rightKey});
+            left->Props.Metadata.emplace().ColumnsCount = 1;
+            right->Props.Metadata.emplace().ColumnsCount = 1;
+            auto join = MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos,
+                testCase.Kind, TPairedIUs{{leftKey, rightKey}});
+            join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == testCase.Expected, testCase.Kind);
+        }
+    }
+
     Y_UNIT_TEST(DistinctShuffleEliminationPreservesRenamedKeys) {
         NTests::TIdTestContext f;
         const auto id = f.Id(), k = f.Id(), intermediateId = f.Id(), intermediateK = f.Id();
@@ -2118,6 +2142,49 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         for (const auto& transaction : transactions) {
             UNIT_ASSERT(!transaction->EnableShuffleElimination());
         }
+    }
+
+    Y_UNIT_TEST(ShuffleEliminationFullJoinGroupsUnmatchedRows) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(settings);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(tableSession, {"lhs", "rhs"});
+
+        // Spread the right keys across tasks. Every unmatched row has the same NULL left key.
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        for (i32 id = 0; id < 32; ++id) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("id").Int32(id)
+                .AddMember("k").OptionalInt32(id)
+                .AddMember("payload").OptionalInt32(0)
+                .EndStruct();
+        }
+        const auto inserted = tableClient.BulkUpsert("/Root/rhs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        const TString query = R"(
+            PRAGMA YqlSelect = 'force';
+            PRAGMA ydb.CostBasedOptimizationLevel = '4';
+            PRAGMA ydb.OptShuffleElimination = 'true';
+            PRAGMA ydb.OptimizerHints = 'JoinType(l r Shuffle) JoinOrder(l r)';
+
+            SELECT l.k, COUNT(r.k)
+            FROM lhs AS l FULL OUTER JOIN rhs AS r ON l.k = r.k
+            GROUP BY l.k;
+        )";
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[#;32u]]", FormatResultSetYson(result.GetResultSet(0)));
     }
 
     // A flat 3-way join on TPCH tables with overridden statistics and fixed

@@ -3,10 +3,10 @@
 
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
-#include <type_traits>
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -95,22 +95,6 @@ private:
         HandleWithOperationParams(ev, ctx);
     }
 
-    void Handle(TEvConsole::TEvAlterTenantResponse::TPtr& ev, const TActorContext& ctx) {
-        const auto& operation = ev->Get()->Record.GetResponse().operation();
-        if constexpr (std::is_same_v<TCmsResponse, TEvConsole::TEvAlterTenantResponse>) {
-            // Older Console versions ignore an unknown AlterDatabase field.
-            // Their immediate SUCCESS must not masquerade as a completed fence.
-            if (this->GetProtoRequest()->has_data_read_only() && operation.ready()
-                && operation.status() == Ydb::StatusIds::SUCCESS && operation.id().empty())
-            {
-                this->Request_->RaiseIssue(NYql::TIssue("Console does not support data_read_only operations"));
-                this->Request_->ReplyWithYdbStatus(Ydb::StatusIds::UNSUPPORTED);
-                return Die(ctx);
-            }
-        }
-        HandleWithOperationParams(ev, ctx);
-    }
-
     template<typename T>
     void Handle(T& ev, const TActorContext& ctx)
     {
@@ -160,6 +144,19 @@ private:
     {
         auto request = MakeHolder<TCmsRequest>();
         request->Record.MutableRequest()->CopyFrom(*this->GetProtoRequest());
+        if (AppData(ctx)->FeatureFlags.GetEnableRelativePaths()) {
+            auto& body = *request->Record.MutableRequest();
+            const auto root = DatabaseFromDomain(AppData(ctx));
+            if constexpr (requires { body.path(); }) {
+                body.set_path(PrependDomainIfNeeded(root, body.path()));
+            }
+            if constexpr (requires { body.serverless_resources(); }) {
+                if (body.has_serverless_resources()) {
+                    auto* resources = body.mutable_serverless_resources();
+                    resources->set_shared_database_path(PrependDomainIfNeeded(root, resources->shared_database_path()));
+                }
+            }
+        }
         request->Record.SetUserToken(this->Request_->GetSerializedToken());
         request->Record.SetPeerName(this->Request_->GetPeerName());
         NTabletPipe::SendData(ctx, CmsPipe, request.Release());

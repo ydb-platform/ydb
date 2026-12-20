@@ -648,7 +648,7 @@ public:
         }
         return AllowVolatile
             && !HasOlapTable()
-            && !IsSingleShard()
+            && !IsSingleShardForCommit()
             && !HasTopics();
 
         // TODO: && !HasPersistentChannels;
@@ -672,7 +672,7 @@ public:
     }
 
     bool CanUseImmediateCommit() const override {
-        return IsSingleShard() && !HasOlapTable()
+        return IsSingleShardForCommit() && !HasOlapTable()
             && GetTopicOperations().GetSize() <= 1
             && IsolationLevel != NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE;
     }
@@ -785,7 +785,7 @@ public:
     }
 
     void ResetForCommitRetry() override {
-        YDB_LOG_ENSURE(RetryableCommit && (State == ETransactionState::PREPARING || State == ETransactionState::EXECUTING));
+        YDB_LOG_ENSURE(!CommitAttempts.empty() && (State == ETransactionState::PREPARING || State == ETransactionState::EXECUTING));
         State = ETransactionState::COLLECTING;
         SendingShards.clear();
         ReceivingShards.clear();
@@ -987,11 +987,23 @@ public:
     }
 
     bool StartCommitAttempt(ui64 txId, THashSet<ui64> participants) override {
-        YDB_LOG_ENSURE(txId && !participants.empty() && !participants.contains(0));
+        YDB_LOG_ENSURE(!participants.empty() && !participants.contains(0));
         YDB_LOG_ENSURE(!CommittedTxId && !CommitFatalError);
         const bool mayHaveCommittedBefore = HasUndeterminedCommitAttempt();
-        const bool inserted = CommitAttempts.try_emplace(txId, std::move(participants)).second;
-        YDB_LOG_ENSURE(inserted, {"txId", txId});
+        if (txId) {
+            const bool inserted = CommitAttempts.try_emplace(txId, std::move(participants)).second;
+            YDB_LOG_ENSURE(inserted, {"txId", txId});
+        } else {
+            // All IMMEDIATE sends target the same shard and precede the first PREPARE.
+            YDB_LOG_ENSURE(participants.size() == 1);
+            const ui64 shardId = *participants.begin();
+            auto& immediate = CommitAttempts.try_emplace(0, std::move(participants)).first->second;
+            YDB_LOG_ENSURE(CommitAttempts.size() == 1 && immediate.Participants.size() == 1);
+            YDB_LOG_ENSURE(immediate.Participants.contains(shardId), {"shardId", shardId});
+            // IMMEDIATE can commit as soon as the shard receives EvWrite, without a coordinator proposal.
+            immediate.State = ECommitAttemptState::Proposed;
+            immediate.MayHaveCommittedBefore = mayHaveCommittedBefore;
+        }
         return mayHaveCommittedBefore;
     }
 
@@ -1004,15 +1016,24 @@ public:
     void MarkCommitAttemptNotPlanned(ui64 txId) override {
         auto& attempt = CommitAttempts.at(txId);
         YDB_LOG_ENSURE(attempt.CompletedOrigins.empty(), {"txId", txId});
-        attempt.State = ECommitAttemptState::NotCommitted;
+        // Rejecting the latest IMMEDIATE cannot rule out an earlier lost reply.
+        if (!attempt.MayHaveCommittedBefore) {
+            attempt.State = ECommitAttemptState::NotCommitted;
+        }
     }
 
     bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) override {
         using TWriteResult = NKikimrDataEvents::TEvWriteResult;
-        const ui64 txId = result.GetTxId();
         const ui64 origin = result.GetOrigin();
-        auto& attempt = CommitAttempts.at(txId);
-        YDB_LOG_ENSURE(attempt.Participants.contains(origin), {"txId", txId}, {"origin", origin});
+        auto it = CommitAttempts.find(result.GetTxId());
+        if (it == CommitAttempts.end() || !it->second.Participants.contains(origin)) {
+            // IMMEDIATE replies carry a shard-assigned id. Match them by origin,
+            // even if that id happens to equal a later coordinator TxId.
+            it = CommitAttempts.find(0);
+            YDB_LOG_ENSURE(it != CommitAttempts.end() && it->second.Participants.contains(origin),
+                {"txId", result.GetTxId()}, {"origin", origin});
+        }
+        auto& [txId, attempt] = *it;
 
         switch (result.GetStatus()) {
             case TWriteResult::STATUS_COMPLETED: {
@@ -1021,7 +1042,7 @@ public:
                 YDB_LOG_ENSURE(!attempt.AbortedOrigins.contains(origin), {"txId", txId}, {"origin", origin});
                 const bool inserted = attempt.CompletedOrigins.insert(origin).second;
                 if (inserted && attempt.CompletedOrigins.size() == attempt.Participants.size()) {
-                    YDB_LOG_ENSURE(!CommittedTxId, {"committedTxId", CommittedTxId}, {"txId", txId});
+                    YDB_LOG_ENSURE(!CommittedTxId, {"txId", txId});
                     attempt.State = ECommitAttemptState::Committed;
                     CommittedTxId = txId;
                 }
@@ -1064,7 +1085,7 @@ public:
         // A full set of historical confirmations wins over an error reported
         // while recovering the outcome of that logical commit.
         if (CommittedTxId) {
-            return {ECommitRetryState::COMMITTED, CommittedTxId};
+            return {ECommitRetryState::COMMITTED, *CommittedTxId};
         }
         if (CommitFatalError) {
             return {ECommitRetryState::FATAL_ABORTED, 0, CommitFatalError.get()};
@@ -1125,6 +1146,7 @@ private:
         THashSet<ui64> AbortedOrigins;
         THashSet<ui64> FatalOrigins;
         ECommitAttemptState State = ECommitAttemptState::Preparing;
+        bool MayHaveCommittedBefore = false; // An earlier IMMEDIATE send may already have committed.
     };
 
     bool HasUndeterminedCommitAttempt() const {
@@ -1194,6 +1216,16 @@ private:
     bool ParticipatesInCommit(const TShardInfo& shardInfo) const {
         // After merge and split, inherited roles may cover more shards than the locks.
         return !shardInfo.Locks.empty() || (!RetryableCommit && shardInfo.Flags != 0);
+    }
+
+    bool IsSingleShardForCommit() const {
+        // Only a sent IMMEDIATE pins the participant. A merge before the first send is safe.
+        const auto* immediate = CommitAttempts.FindPtr(0);
+        if (!immediate) {
+            return IsSingleShard();
+        }
+        const auto* shard = ShardsInfo.FindPtr(*immediate->Participants.begin());
+        return shard && ParticipatesInCommit(*shard) && IsSingleShard();
     }
 
     ui64 GetParticipatingShardsCount() const {
@@ -1269,7 +1301,7 @@ private:
     THashSet<ui64> ShardsToWait;
 
     THashMap<ui64, TCommitAttempt> CommitAttempts;
-    ui64 CommittedTxId = 0;
+    std::optional<ui64> CommittedTxId;
     std::unique_ptr<NKikimrDataEvents::TEvWriteResult> CommitFatalError;
 
     NTopic::TTopicOperations TopicOperations;

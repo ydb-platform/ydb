@@ -224,20 +224,20 @@ public:
         const NKikimrDataEvents::TEvWriteResult* FatalError = nullptr;
     };
 
-    // Register the original participants before sending PREPARE. The return
-    // value is MayHaveCommittedBefore for this attempt.
+    // Register the original participants and return MayHaveCommittedBefore.
+    // IMMEDIATE (txId = 0) may commit as soon as it is sent, without a proposal.
     virtual bool StartCommitAttempt(ui64 txId, THashSet<ui64> participants) = 0;
     virtual void MarkCommitAttemptProposed(ui64 txId) = 0;
-    // Only definitive evidence that the proposal could not reach planning.
+    // Only when the proposal could not reach planning or IMMEDIATE could not execute.
     virtual void MarkCommitAttemptNotPlanned(ui64 txId) = 0;
-    // The caller filters obsolete cookies. Accepts errors from the current
-    // PREPARE and results after proposal, including historical results via any
-    // current shard. Returns true for the first completion, non-fatal abort
-    // or fatal error per (TxId, Origin) to collect its statistics once.
+    // The caller filters obsolete cookies. Accepts IMMEDIATE replies, PREPARE
+    // errors and results after proposal. Any current shard may replay history.
+    // Returns true for the first completion, non-fatal abort or fatal error
+    // per attempt and origin so the caller collects its statistics only once.
     virtual bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) = 0;
     // Choose the final result after the caller has collected all available responses.
     virtual TCommitRetryResult GetCommitRetryResult() const = 0;
-    // Called when another attempt is required but the retry budget is exhausted.
+    // Choose the client status when another attempt is needed but cannot be started.
     virtual Ydb::StatusIds::StatusCode GetCommitRetryLimitStatus() const = 0;
 
     virtual const THashSet<ui64>& StartRollback() = 0;

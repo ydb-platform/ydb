@@ -2005,6 +2005,13 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         auto tx = written.GetTransaction();
         UNIT_ASSERT(tx);
 
+        // The final reply must echo the same write cookie as PREPARED, independently of TxId.
+        THashMap<ui64, ui64> prepareCookies;
+        auto prepared = runtime.AddObserver<NEvents::TDataEvents::TEvWriteResult>([&](auto& ev) {
+            if (ev->Get()->IsPrepared()) {
+                prepareCookies[ev->Get()->Record.GetOrigin()] = ev->Cookie;
+            }
+        });
         TBlockEvents<TEvPipeCache::TEvForward> proposal(runtime, [](const auto& ev) {
             return ev->Get()->Ev->Type() == TEvTxProxy::TEvProposeTransaction::EventType;
         });
@@ -2055,7 +2062,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                     reply->Record.MutableTxStats()->SetLocksBrokenAsBreaker(1);
                     reply->Record.MutableTxStats()->AddBreakerQuerySpanIds(17);
                 }
-                runtime.Send(new IEventHandle(buffer, sender, reply.release(), 0, txId), 0, true);
+                runtime.Send(new IEventHandle(buffer, sender, reply.release(), 0, prepareCookies.at(shard.GetTabletId())), 0, true);
             }
             if (retry) {
                 auto completedStats = runtime.AddObserver<NEvents::TDataEvents::TEvWriteResult>([&](auto& ev) {
@@ -2197,6 +2204,330 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         UNIT_ASSERT(secondDelay >= TDuration::MilliSeconds(400) && secondDelay < TDuration::MilliSeconds(800));
         UNIT_ASSERT(sends[3] - sends[2] < TDuration::MilliSeconds(200));
     }
+
+    enum class EImmediateDelivery {
+        NotDelivered, LostReply, Split, Merge, MergeAfterNotDelivered, Overload, ReadyBeforeOverload,
+        DisconnectBeforeReady, LatePrepareOverload, OverloadWithoutSubscription, SplitWithoutVolatile, RetryRejected,
+    };
+
+    static void CheckImmediateCommitRetry(EImmediateDelivery delivery) {
+        const bool latePrepareOverload = delivery == EImmediateDelivery::LatePrepareOverload;
+        const bool mergeAfterNotDelivered = delivery == EImmediateDelivery::MergeAfterNotDelivered || latePrepareOverload;
+        const bool merge = delivery == EImmediateDelivery::Merge || mergeAfterNotDelivered;
+        const bool noVolatile = delivery == EImmediateDelivery::SplitWithoutVolatile;
+        const bool backoff = delivery == EImmediateDelivery::OverloadWithoutSubscription;
+        const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER { SetWriteActorSettings(previous); };
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        SetupUncommittedWriteSeqNum(settings);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCommitRetry(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableDataShardVolatileTransactions(!noVolatile);
+        if (backoff) {
+            settings.AppConfig.MutableTableServiceConfig()->MutableWriteActorSettings()->SetUnsertaintyRatio(0);
+        }
+        TKikimrRunner kikimr(settings);
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        auto edge = runtime.AllocateEdgeActor();
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        TString createTable = "CREATE TABLE Items (Key Uint32 NOT NULL, Value Uint32 NOT NULL, PRIMARY KEY (Key))";
+        if (merge) {
+            // Only the first partition receives a write and participates in the commit.
+            createTable += " WITH (AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1, UNIFORM_PARTITIONS = 2)";
+        }
+        auto created = kikimr.RunCall([&] {
+            return session.ExecuteQuery(createTable, TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const TString path = "/Root/Items";
+        auto shards = GetTableShards(&server, edge, path);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), merge ? 2u : 1u);
+        const ui64 source = shards.front();
+        auto written = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key, Value) VALUES (11u, 42u)",
+                TTxControl::BeginTx(TTxSettings::ReadCommittedRW())).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+        auto tx = written.GetTransaction();
+        UNIT_ASSERT(tx);
+
+        using TWrite = NEvents::TDataEvents::TEvWrite;
+        using TResult = NEvents::TDataEvents::TEvWriteResult;
+        using TStatus = NKikimrDataEvents::TEvWriteResult;
+        const bool split = delivery == EImmediateDelivery::Split || noVolatile;
+        const bool changeParticipants = split || merge;
+        const bool rejectRetry = delivery == EImmediateDelivery::RetryRejected;
+        const bool loseReply = split || delivery == EImmediateDelivery::Merge
+            || rejectRetry || delivery == EImmediateDelivery::LostReply;
+        const bool readyFirst = delivery == EImmediateDelivery::ReadyBeforeOverload;
+        const bool resendOnReady = readyFirst || delivery == EImmediateDelivery::Overload;
+        const bool disconnectBeforeReady = delivery == EImmediateDelivery::DisconnectBeforeReady;
+        TActorId buffer;
+        ui64 commitId = 0;
+        ui64 firstCookie = 0;
+        ui64 originalResultTxId = 0;
+        ui64 subscription = 0;
+        ui64 retryCookie = 0;
+        ui64 retryTxId = 0;
+        ui64 rejectedPrepareSubscription = 0;
+        THashSet<ui64> retries;
+        THashSet<ui64> cleanup;
+        ui64 executerTxId = 0;
+        auto commits = runtime.AddObserver<TEvKqpBuffer::TEvCommit>([&](auto& ev) {
+            executerTxId = ev->Get()->TxId;
+        });
+        // The cleanup handle is allocated before the first send. Even after a
+        // split or merge the first PREPARE can still use the executer's original TxId.
+        auto allocations = runtime.AddObserver<TEvTxUserProxy::TEvAllocateTxId>([&](auto& ev) {
+            UNIT_ASSERT(!buffer || ev->Sender != buffer);
+        });
+        auto writes = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto& fwd = *ev->Get();
+            if (buffer && ev->Sender == buffer && !changeParticipants) {
+                UNIT_ASSERT(fwd.Ev->Type() != TEvDataShard::TEvCancelTransactionProposal::EventType);
+            }
+            if (fwd.Ev->Type() != TWrite::EventType) {
+                return;
+            }
+            const auto& write = static_cast<const TWrite&>(*fwd.Ev).Record;
+            if (write.GetLocks().GetOp() == NKikimrDataEvents::TKqpLocks::Rollback) {
+                UNIT_ASSERT_VALUES_EQUAL(write.GetCommitId(), commitId);
+                cleanup.insert(fwd.TabletId);
+                return;
+            }
+            UNIT_ASSERT(write.GetLocks().GetOp() == NKikimrDataEvents::TKqpLocks::Commit);
+            UNIT_ASSERT_VALUES_EQUAL(write.OperationsSize(), 0);
+            UNIT_ASSERT(write.GetCommitId() && ev->Cookie && write.GetLocks().LocksSize());
+            if (write.GetTxMode() == NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE) {
+                UNIT_ASSERT(!write.HasTxId());
+            } else {
+                UNIT_ASSERT(write.GetTxId());
+                UNIT_ASSERT_VALUES_EQUAL(write.GetTxId(), executerTxId);
+            }
+            UNIT_ASSERT(fwd.Options.Subscribe && fwd.Options.SubscribeCookie);
+            UNIT_ASSERT_VALUES_EQUAL(write.GetOverloadSubscribe(), fwd.Options.SubscribeCookie);
+            if (!buffer) {
+                buffer = ev->Sender;
+                commitId = write.GetCommitId();
+                firstCookie = ev->Cookie;
+                subscription = fwd.Options.SubscribeCookie;
+                UNIT_ASSERT_VALUES_EQUAL(fwd.TabletId, source);
+                UNIT_ASSERT_VALUES_EQUAL(write.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+                UNIT_ASSERT(!write.GetMayHaveCommittedBefore());
+                if (!loseReply) {
+                    ev.Reset();
+                }
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ev->Sender, buffer);
+            UNIT_ASSERT_VALUES_EQUAL(write.GetCommitId(), commitId);
+            UNIT_ASSERT_VALUES_EQUAL(write.GetMayHaveCommittedBefore(), loseReply);
+            UNIT_ASSERT_VALUES_EQUAL(write.GetTxMode(), changeParticipants
+                ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE : NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+            UNIT_ASSERT_UNEQUAL(fwd.Options.SubscribeCookie, subscription);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Cookie == firstCookie, resendOnReady);
+            if (!retryCookie) {
+                retryCookie = ev->Cookie;
+                retryTxId = write.GetTxId();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, retryCookie);
+            UNIT_ASSERT_VALUES_EQUAL(write.GetTxId(), retryTxId);
+            if (latePrepareOverload) {
+                if (!rejectedPrepareSubscription) {
+                    // Delay the rejection until the resent PREPARE has reached StateCommit.
+                    rejectedPrepareSubscription = write.GetOverloadSubscribe();
+                    runtime.Send(new IEventHandle(buffer, edge,
+                        new TEvDataShard::TEvOverloadReady(fwd.TabletId, rejectedPrepareSubscription)), 0, true);
+                    ev.Reset();
+                    return;
+                }
+                UNIT_ASSERT_UNEQUAL(write.GetOverloadSubscribe(), rejectedPrepareSubscription);
+            }
+            UNIT_ASSERT(retries.insert(fwd.TabletId).second);
+            if (rejectRetry) {
+                // A dropping shard may reject T2 before looking up T1.
+                auto error = TResult::BuildError(source, retryTxId, TStatus::STATUS_INTERNAL_ERROR, "Table is dropping");
+                runtime.Send(new IEventHandle(buffer, edge, error.release(), 0, retryCookie), 0, true);
+                ev.Reset();
+            }
+        });
+
+        TActorId right;
+        bool leftFinished = false;
+        size_t completed = 0;
+        TBlockEvents<TResult> results(runtime, [&](const auto& ev) {
+            if (!buffer || ev->GetRecipientRewrite() != buffer) {
+                return false;
+            }
+            const auto& record = ev->Get()->Record;
+            if (loseReply && ev->Cookie == firstCookie) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), TStatus::STATUS_COMPLETED);
+                originalResultTxId = record.GetTxId();
+                UNIT_ASSERT(originalResultTxId);
+                return true;
+            }
+            if (rejectRetry || !retryCookie || ev->Cookie != retryCookie || record.HasOverloadSubscribed()
+                    || record.GetStatus() == TStatus::STATUS_PREPARED) {
+                return false;
+            }
+            if (mergeAfterNotDelivered) {
+                // T1 never reached the source. The merged shard must commit T2 itself.
+                UNIT_ASSERT_VALUES_EQUAL(record.GetOrigin(), shards.front());
+                UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), retryTxId);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), TStatus::STATUS_COMPLETED);
+                ++completed;
+                return latePrepareOverload;
+            } else if (record.GetStatus() == TStatus::STATUS_COMPLETED) {
+                if (loseReply) {
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), originalResultTxId);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(record.GetOrigin(), source);
+                // Only the left child delivers the historical success. Keep both T2 finals.
+                if (split && ev->Sender == right) {
+                    return true;
+                }
+                ++completed;
+                // Deliver the stale rejection while the resend is still pending.
+                return readyFirst;
+            } else {
+                UNIT_ASSERT(changeParticipants);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), retryTxId);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), TStatus::STATUS_ABORTED_NOT_FATAL);
+                leftFinished |= record.GetOrigin() == shards.front();
+            }
+            return false;
+        });
+        TBlockEvents<TEvPipeCache::TEvDeliveryProblem> disconnects(runtime, [&](const auto& ev) {
+            return buffer && ev->GetRecipientRewrite() == buffer;
+        });
+        size_t errors = 0;
+        auto observeErrors = runtime.AddObserver<TEvKqpBuffer::TEvError>([&](auto& ev) {
+            if (ev->Sender == buffer) {
+                ++errors;
+            }
+        });
+        auto commit = kikimr.RunInThreadPool([&] { return tx->Commit().ExtractValueSync(); });
+        runtime.WaitFor("first immediate commit", [&] { return buffer && (!loseReply || !results.empty()); });
+        if (split) {
+            SetSplitMergePartCountLimit(&runtime, -1);
+            WaitTxNotification(server, edge, AsyncSplitTable(server, edge, path, source, 10u));
+            shards = GetTableShards(&server, edge, path);
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+            right = ResolveTablet(runtime, shards.back());
+        } else if (merge) {
+            SetSplitMergePartCountLimit(&runtime, -1);
+            WaitTxNotification(server, edge, AsyncMergeTable(server, edge, path, shards));
+            shards = GetTableShards(&server, edge, path);
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+            UNIT_ASSERT_UNEQUAL(shards.front(), source);
+        }
+        TBlockEvents<TResult> lastFinal(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return split && ev->GetRecipientRewrite() == buffer && record.GetOrigin() == shards.back()
+                && record.GetTxId() == retryTxId && record.GetStatus() == TStatus::STATUS_ABORTED_NOT_FATAL;
+        });
+        disconnects.Stop();
+        if (delivery == EImmediateDelivery::Overload || disconnectBeforeReady) {
+            auto rejected = TResult::BuildError(source, 0, TStatus::STATUS_OVERLOADED, "Test overload");
+            rejected->Record.SetOverloadSubscribed(subscription);
+            runtime.Send(new IEventHandle(buffer, edge, rejected.release(), 0, firstCookie), 0, true);
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!retryCookie);
+        }
+        if (backoff) {
+            // Without a subscription the buffer must wake itself up and start a new attempt.
+            runtime.EnableScheduleForActor(buffer);
+            const auto start = runtime.GetCurrentTime();
+            auto rejected = TResult::BuildError(source, 0, TStatus::STATUS_OVERLOADED, "Test overload without subscription");
+            runtime.Send(new IEventHandle(buffer, edge, rejected.release(), 0, firstCookie), 0, true);
+            runtime.WaitFor("immediate commit retry after backoff", [&] { return retryCookie != 0; }, TDuration::Seconds(1));
+            const auto delay = runtime.GetCurrentTime() - start;
+            UNIT_ASSERT(delay >= TDuration::MilliSeconds(200) && delay < TDuration::MilliSeconds(400));
+        } else if (resendOnReady) {
+            runtime.Send(new IEventHandle(buffer, edge, new TEvDataShard::TEvOverloadReady(source, subscription)), 0, true);
+        } else {
+            // A disconnect before Ready loses the notification, not the rejected write.
+            const bool notDelivered = delivery == EImmediateDelivery::NotDelivered || mergeAfterNotDelivered;
+            runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
+                new TEvPipeCache::TEvDeliveryProblem(source, notDelivered), 0, subscription), 0, true);
+        }
+
+        if (readyFirst || latePrepareOverload) {
+            runtime.WaitFor("COMPLETED after resend on Ready alone", [&] { return !results.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+            auto rejected = TResult::BuildError(shards.front(), retryTxId, TStatus::STATUS_OVERLOADED, "Late overload");
+            rejected->Record.SetOverloadSubscribed(readyFirst ? subscription : rejectedPrepareSubscription);
+            runtime.Send(new IEventHandle(buffer, edge, rejected.release(), 0, retryCookie), 0, true);
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!commit.IsReady());
+            results.Unblock();
+        }
+        if (delivery == EImmediateDelivery::Split) {
+            // T1 is confirmed, but KQP must still finish collecting the current attempt.
+            runtime.WaitFor("left reply and delayed right final", [&] {
+                return completed && leftFinished && !lastFinal.empty();
+            }, TDuration::Seconds(30));
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!commit.IsReady() && cleanup.empty());
+            lastFinal.Stop().Unblock();
+        }
+        const auto outcome = runtime.WaitFuture(commit, TDuration::Seconds(60));
+        if (noVolatile || rejectRetry) {
+            UNIT_ASSERT_VALUES_EQUAL_C(outcome.GetStatus(), EStatus::UNDETERMINED, outcome.GetIssues().ToString());
+            UNIT_ASSERT_C(HasIssue(outcome.GetIssues(), NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN),
+                outcome.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(errors, 1);
+            UNIT_ASSERT_VALUES_EQUAL(retries.size(), rejectRetry ? 1u : 0u);
+            return;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(outcome.GetStatus(), EStatus::SUCCESS, outcome.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(completed, 1);
+        if (changeParticipants && loseReply) {
+            UNIT_ASSERT(leftFinished);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), split ? 2u : loseReply ? 1u : 0u);
+        for (ui64 shard : shards) {
+            UNIT_ASSERT(retries.contains(shard));
+            UNIT_ASSERT(cleanup.contains(shard));
+        }
+        // Read directly from the current owner of the key, without a snapshot.
+        const auto table = Navigate(runtime, edge, path, NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown);
+        const auto& entry = table->ResultSet.at(0);
+        auto read = std::make_unique<TEvDataShard::TEvRead>();
+        read->Record.SetReadId(1);
+        read->Record.MutableTableId()->SetOwnerId(entry.TableId.PathId.OwnerId);
+        read->Record.MutableTableId()->SetTableId(entry.TableId.PathId.LocalPathId);
+        read->Record.MutableTableId()->SetSchemaVersion(entry.TableId.SchemaVersion);
+        read->Record.SetResultFormat(NKikimrDataEvents::FORMAT_CELLVEC);
+        for (const auto& [id, column] : entry.Columns) {
+            if (column.Name == "Value") {
+                read->Record.AddColumns(id);
+            }
+        }
+        read->Keys.emplace_back(TVector<TCell>{TCell::Make<ui32>(11)});
+        runtime.SendToPipe(shards.back(), edge, read.release(), 0, GetPipeConfigWithRetries());
+        auto reply = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->GetRowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->GetCells(0).size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->GetCells(0)[0].AsValue<ui32>(), 42u);
+    }
+
+    Y_UNIT_TEST(CommitRetryImmediateNotDelivered) { CheckImmediateCommitRetry(EImmediateDelivery::NotDelivered); }
+    Y_UNIT_TEST(CommitRetryImmediateLostReply) { CheckImmediateCommitRetry(EImmediateDelivery::LostReply); }
+    Y_UNIT_TEST(CommitRetryImmediateSplit) { CheckImmediateCommitRetry(EImmediateDelivery::Split); }
+    Y_UNIT_TEST(CommitRetryImmediateMerge) { CheckImmediateCommitRetry(EImmediateDelivery::Merge); }
+    Y_UNIT_TEST(CommitRetryImmediateMergeAfterNotDelivered) { CheckImmediateCommitRetry(EImmediateDelivery::MergeAfterNotDelivered); }
+    Y_UNIT_TEST(CommitRetryImmediateOverload) { CheckImmediateCommitRetry(EImmediateDelivery::Overload); }
+    Y_UNIT_TEST(CommitRetryImmediateReadyBeforeOverload) { CheckImmediateCommitRetry(EImmediateDelivery::ReadyBeforeOverload); }
+    Y_UNIT_TEST(CommitRetryImmediateDisconnectBeforeReady) { CheckImmediateCommitRetry(EImmediateDelivery::DisconnectBeforeReady); }
+    Y_UNIT_TEST(CommitRetryImmediateLatePrepareOverload) { CheckImmediateCommitRetry(EImmediateDelivery::LatePrepareOverload); }
+    Y_UNIT_TEST(CommitRetryImmediateOverloadWithoutSubscription) { CheckImmediateCommitRetry(EImmediateDelivery::OverloadWithoutSubscription); }
+    Y_UNIT_TEST(CommitRetryImmediateSplitWithoutVolatile) { CheckImmediateCommitRetry(EImmediateDelivery::SplitWithoutVolatile); }
+    Y_UNIT_TEST(CommitRetryImmediateRejectedAfterLostReply) { CheckImmediateCommitRetry(EImmediateDelivery::RetryRejected); }
 
     enum class ECommitRetryCase {
         Disabled,

@@ -4006,9 +4006,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 );)", "endpoint"_a = YDB_ENDPOINT, "database"_a = YDB_DATABASE, "shared_reading"_a = sharedReading ? "true" : "false"));
         }
 
-        NYdb::NTopic::TPartitionConsumerStats GetConsumerStats() {
+        NYdb::NTopic::TPartitionConsumerStats GetConsumerStats(const std::string& consumer = "test_consumer") {
             const auto result = GetTopicClient()
-                                    ->DescribeConsumer(InputTopic, "test_consumer", NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
+                                    ->DescribeConsumer(InputTopic, consumer, NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true))
                                     .GetValue(TEST_OPERATION_TIMEOUT);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             const auto& partitions = result.GetConsumerDescription().GetPartitions();
@@ -4087,6 +4087,66 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     private:
         bool UsesSharedReading = false;
     };
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHint, SharedReading, TConsumerRewindFixture) {
+        InitConsumerRewind(SharedReading);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                PRAGMA pq.Consumer = "missing_default";
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        CheckReadingMode(SharedReading);
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live" });
+        StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintSeparateSessions, TConsumerRewindFixture) {
+        InitConsumerRewind(true);
+        Y_DEFER {
+            DropTopics();
+        };
+        ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+        CreateConsumerQuery("FRESH");
+        CheckReadingMode(true);
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY secondQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        WaitFor(TDuration::Seconds(30), "Both consumers have active read sessions", [&]() {
+            return !GetConsumerStats().GetReadSessionId().empty() && !GetConsumerStats("second_consumer").GetReadSessionId().empty();
+        });
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live", "live" });
+        ExecQuery("ALTER STREAMING QUERY secondQuery SET (RUN = FALSE);");
+        StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintValidation, TConsumerRewindFixture) {
+        InitConsumerRewind(false);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        const auto checkError = [&](const std::string& consumer, const std::string& issue) {
+            ExecQuery(fmt::format(R"(
+                CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                    PRAGMA pq.Consumer = "test_consumer";
+                    INSERT INTO rewindSource.`{output_topic}`
+                    SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "{consumer}");
+                END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic, "consumer"_a = consumer),
+                EStatus::GENERIC_ERROR, issue);
+        };
+        checkError("", "CONSUMER must not be empty");
+        checkError("missing", "Consumer `missing` does not exist in topic");
+    }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {
         InitConsumerRewind(SharedReading, /* enableReadFrom */ false);

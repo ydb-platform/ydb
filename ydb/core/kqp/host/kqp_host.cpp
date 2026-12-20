@@ -2358,6 +2358,7 @@ private:
         if (const auto requestContext = SessionCtx->GetUserRequestContext()) {
             if (requestContext->IsStreamingQuery) {
                 state->StreamingTopicsReadByDefault = true;
+                state->EnableConsumerHint = true;
 
                 if (Config->FeatureFlags.GetEnableExactlyOnceTopicsWriting()) {
                     state->DeferredPublicationExtIdPrefix = TStringBuilder() << "__ydb_streaming:" << requestContext->StreamingQueryPath << ":" << requestContext->CurrentExecutionId;

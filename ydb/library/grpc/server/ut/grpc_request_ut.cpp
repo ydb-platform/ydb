@@ -1,5 +1,6 @@
 #include <ydb/library/grpc/server/grpc_request.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/common/network.h>
@@ -185,10 +186,15 @@ Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
         UNIT_ASSERT(details.ParseFromString(status.error_details()));
         UNIT_ASSERT(details.code() == status.error_code());
         UNIT_ASSERT_VALUES_EQUAL(details.message(), status.error_message());
-        UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 2);
         google::rpc::RetryInfo retryInfo;
         UNIT_ASSERT(details.details(0).UnpackTo(&retryInfo));
         UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().seconds(), 1);
+        Ydb::Issue::IssueMessage issue;
+        UNIT_ASSERT(details.details(1).UnpackTo(&issue));
+        UNIT_ASSERT(issue.issue_code() == NYql::TIssuesIds::KIKIMR_OVERLOADED);
+        UNIT_ASSERT(issue.severity() == NYql::TSeverityIds::S_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(issue.message(), status.error_message());
     }
 
     Y_UNIT_TEST(NormalListEndpoints) {

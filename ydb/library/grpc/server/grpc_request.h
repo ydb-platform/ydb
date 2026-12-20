@@ -466,7 +466,8 @@ private:
             //This request has not been counted
             SkipUpdateCountersOnError = true;
             const TString message = "no resource";
-            FinishGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, message, MakeResourceExhaustedRetryDetails(message), true);
+            FinishGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, message,
+                MakeResourceExhaustedRetryDetails(message, NYql::TIssuesIds::KIKIMR_OVERLOADED), true);
         }
         return true;
     }

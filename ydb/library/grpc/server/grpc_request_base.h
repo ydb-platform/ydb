@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
+
 #include <google/protobuf/message.h>
 #include <library/cpp/threading/future/future.h>
 
@@ -15,7 +17,7 @@ struct ICounterBlock;
 
 extern const char* GRPC_USER_AGENT_HEADER;
 
-TString MakeResourceExhaustedRetryDetails(const TString& message);
+TString MakeResourceExhaustedRetryDetails(const TString& message, NYql::TIssuesIds::EIssueCode issueCode);
 
 struct TAuthState {
     enum EAuthState {

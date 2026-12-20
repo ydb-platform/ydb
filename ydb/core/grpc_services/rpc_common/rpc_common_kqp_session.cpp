@@ -129,7 +129,7 @@ private:
         if (record.GetResourceExhausted()) {
             auto responseCode = grpc::StatusCode::RESOURCE_EXHAUSTED;
             Request->ReplyWithRpcStatus(responseCode, record.GetError(),
-                NYdbGrpc::MakeResourceExhaustedRetryDetails(record.GetError()));
+                NYdbGrpc::MakeResourceExhaustedRetryDetails(record.GetError(), NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE));
             Span.EndError("Resource exhausted");
             Die(ctx);
             return;

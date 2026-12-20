@@ -269,7 +269,7 @@ private:
             // There is no facade, so after finish completes we will be freed
             const TString message = "Too many requests";
             FinishInternal(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, message,
-                NYdbGrpc::MakeResourceExhaustedRetryDetails(message)));
+                NYdbGrpc::MakeResourceExhaustedRetryDetails(message, NYql::TIssuesIds::KIKIMR_OVERLOADED)));
         }
     }
 

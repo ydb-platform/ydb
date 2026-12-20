@@ -1,5 +1,7 @@
 #include "grpc_request.h"
 
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+
 #include <google/rpc/error_details.pb.h>
 #include <google/rpc/status.pb.h>
 
@@ -7,14 +9,20 @@ namespace NYdbGrpc {
 
 const char* GRPC_USER_AGENT_HEADER = "user-agent";
 
-TString MakeResourceExhaustedRetryDetails(const TString& message) {
+TString MakeResourceExhaustedRetryDetails(const TString& message, NYql::TIssuesIds::EIssueCode issueCode) {
     google::rpc::RetryInfo retryInfo;
     retryInfo.mutable_retry_delay()->set_seconds(1);
+
+    Ydb::Issue::IssueMessage issue;
+    issue.set_issue_code(issueCode);
+    issue.set_severity(NYql::TSeverityIds::S_ERROR);
+    issue.set_message(message);
 
     google::rpc::Status status;
     status.set_code(grpc::StatusCode::RESOURCE_EXHAUSTED);
     status.set_message(message);
     status.add_details()->PackFrom(retryInfo);
+    status.add_details()->PackFrom(issue);
     return status.SerializeAsString();
 }
 

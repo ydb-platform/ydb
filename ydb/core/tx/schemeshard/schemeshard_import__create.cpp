@@ -55,22 +55,34 @@ concept HasIndexPopulationMode = requires(const T& t) {
     { t.index_population_mode() } -> std::same_as<Ydb::Import::ImportFromS3Settings::IndexPopulationMode>;
 };
 
-bool PrepareNextBuildableIndex(const TImportInfo& importInfo, ui32 itemIdx, TItem& item) {
-    if (!item.Table) {
+bool PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
+    if (!item.Table || !item.DstPathId) {
         return false;
     }
 
-    const bool buildIndexes = NeedToBuildIndexes(importInfo, itemIdx);
-    while (item.NextIndexIdx < item.Table->indexes_size()) {
-        const auto& index = item.Table->indexes(item.NextIndexIdx);
-        if (!NTableIndex::IsLocalTableIndex(index.type_case())
-                && (buildIndexes || index.has_global_async_index())) {
-            break;
-        }
-        ++item.NextIndexIdx;
+    const TPath tablePath = TPath::Init(item.DstPathId, ss);
+    if (!tablePath.IsResolved()) {
+        return false;
     }
 
-    return item.NextIndexIdx < item.Table->indexes_size();
+    while (item.NextIndexIdx < item.Table->indexes_size()) {
+        const auto& index = item.Table->indexes(item.NextIndexIdx);
+        if (NTableIndex::IsLocalTableIndex(index.type_case())) {
+            ++item.NextIndexIdx;
+            continue;
+        }
+
+        const auto indexPath = tablePath.Child(index.name());
+        if (indexPath.IsResolved() && !indexPath.IsDeleted()) {
+            // Already materialized or built.
+            ++item.NextIndexIdx;
+            continue;
+        }
+
+        return true;
+    }
+
+    return false;
 }
 
 THashMap<EState, int> CountItemsByState(const TVector<TItem>& items) {
@@ -673,7 +685,7 @@ private:
 
     void ContinueAfterData(TImportInfo& info, ui32 idx) {
         auto& item = info.Items.at(idx);
-        if (PrepareNextBuildableIndex(info, idx, item)) {
+        if (PrepareNextBuildableIndex(Self, item)) {
             item.State = EState::BuildIndexes;
             AllocateTxId(info, idx);
         } else if (
@@ -2059,10 +2071,37 @@ private:
             }
 
             TString error;
-            if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
+            TVector<TString> indexesToBuild;
+            if (!CreateTablePropose(
+                    Self, TTxId(), *importInfo, msg.ItemIdx, error, indexesToBuild)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
             }
 
+            if (!indexesToBuild.empty()) {
+                THashSet<TString> warned;
+                THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
+                for (auto it = item.MaterializedIndexes.begin();
+                     it != item.MaterializedIndexes.end();) {
+                    const auto& prefix = it->first.ImplTablePrefix;
+                    const auto pos = prefix.find('/');
+                    const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
+                    if (toBuild.contains(indexName)) {
+                        if (!warned.contains(indexName)) {
+                            if (item.Issue) {
+                                item.Issue += "\n";
+                            }
+                            item.Issue += TStringBuilder()
+                                << "index '"
+                                << indexName
+                                << "' scheme is incompatible with the backup, so it will be built "
+                                   "from the table data";
+                            warned.insert(indexName);
+                        }
+                        it = item.MaterializedIndexes.erase(it);
+                    } else {
+                        it++;
+                    }
+                }
             }
         }
 
@@ -2871,7 +2910,7 @@ private:
             if (item.Table) {
                 ++item.NextIndexIdx;
             }
-            if (PrepareNextBuildableIndex(*importInfo, itemIdx, item)) {
+            if (PrepareNextBuildableIndex(Self, item)) {
                 AllocateTxId(*importInfo, itemIdx);
             } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
                        AppData()->FeatureFlags.GetEnableChangefeedsImport()) {

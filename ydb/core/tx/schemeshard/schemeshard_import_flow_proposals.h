@@ -18,8 +18,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     TTxId txId,
     const TImportInfo& importInfo,
     ui32 itemIdx,
-    TString& error
-);
+    TString& error,
+    TVector<TString>& indexesToBuild);
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     TSchemeShard* ss,

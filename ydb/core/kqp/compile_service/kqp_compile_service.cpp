@@ -530,6 +530,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         PathNormalizer = AppData(ctx)->GetPathNormalizer();
+        UpdatePreCboGraphEnabled();
 
         QueryReplayBackend.Reset(CreateQueryReplayBackend(TableServiceConfig, Counters, QueryReplayFactory));
         // Subscribe for TableService config changes
@@ -865,10 +866,16 @@ private:
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
         ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
+        UpdatePreCboGraphEnabled();
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
         ProcessValidationQueue(ctx);
+    }
+
+    void UpdatePreCboGraphEnabled() {
+        *Counters->PreCboGraphEnabled = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
+            && TableServiceConfig.GetNewRBORolloutRatio() > 0 && TableServiceConfig.GetEnableNewRboPreCboSnapshot();
     }
 
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
@@ -1144,11 +1151,39 @@ private:
             {"status", compileResult->Status},
             {"compileActor", ev->Sender});
 
+        // One observation per compile actor, even when several requests share its result.
+        // RBO returns the input graph on restore. A fresh snapshot or a lookup alone is not a resume.
+        const auto& output = ev->Get()->CacheOutput;
+        const bool resumed = compileRequest.Attempt.StartedWithSourceGraph && !output.ShouldInvalidateInputGraph
+            && output.PreCboGraph == compileRequest.Attempt.SourceEntry->PreCboGraph;
+        const char* graphStatus = compileRequest.Attempt.StartedWithSourceGraph ? "attempted" : "none";
+        if (output.ShouldInvalidateInputGraph) {
+            graphStatus = "rejected";
+            Counters->ReportPreCboGraphRejected(compileRequest.DbCounters);
+            if (GraphRejectionLog.Kick()) {
+                YDB_LOG_INFO_CTX(ctx, "Optimizer rejected cached pre-CBO graph", {"queryUid", compileRequest.Uid});
+            }
+        } else if (resumed) {
+            graphStatus = "resumed";
+            Counters->ReportPreCboGraphResumed(compileRequest.DbCounters);
+            YDB_LOG_DEBUG_CTX(ctx, "Resumed compilation from cached pre-CBO graph",
+                {"queryUid", compileRequest.Uid}, {"graphBytes", output.PreCboGraph->ByteSize()},
+                {"usedBytes", Counters->PreCboGraphBytes->Val()});
+        }
+
         if (compileResult->NeedToSplit) {
             Reply(compileRequest.Sender, compileResult, compileStats, ctx,
-                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
+                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan),
+                nullptr, false, graphStatus);
             ProcessQueue(ctx);
             return;
+        }
+
+        if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
+            auto& duration = resumed ? Counters->PreCboGraphDuration : Counters->WithoutPreCboGraphDuration;
+            auto& cpu = resumed ? Counters->PreCboGraphCpuTimeUs : Counters->WithoutPreCboGraphCpuTimeUs;
+            duration->Collect(TDuration::MicroSeconds(compileStats.DurationUs).MilliSeconds());
+            cpu->Add(compileStats.CpuTimeUs);
         }
 
         const bool hasTempTablesNameClashes = HasTempTablesNameClashes(compileResult, compileRequest.TempTablesState, true);
@@ -1225,7 +1260,7 @@ private:
                     EndQueryTraceSpan(request.WaitSpan, compileResult->Status);
                     Reply(request.Sender, compileResult, compileStats, ctx,
                         request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetPreCboEntry(),
-                        request.IsClientPrepare() && request.Attempt.SourceEntry.has_value());
+                        request.IsClientPrepare() && request.Attempt.SourceEntry.has_value(), graphStatus);
                 }
                 if (!hasPreparedUid && rule.RetryUnpublishedPrepare) {
                     // Compile under the current configuration with the original client deadline.
@@ -1252,7 +1287,7 @@ private:
             LWTRACK(KqpCompileServiceGetCompilation, compileRequest.Orbit, TString(compileRequest.Query.UserSid()), compileActorId.ToString());
             Reply(compileRequest.Sender, compileResult, compileStats, ctx,
                 compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan), published.GetPreCboEntry(),
-                compileRequest.IsClientPrepare() && compileResult->Uid != compileRequest.Uid);
+                compileRequest.IsClientPrepare() && compileResult->Uid != compileRequest.Uid, graphStatus);
         }
         catch (const std::exception& e) {
             LogException("TEvCompileResponse", ev->Sender, e, ctx);
@@ -1351,15 +1386,22 @@ private:
                 result = std::move(copy);
             }
         }
+        if (published.BudgetRejected) {
+            YDB_LOG_DEBUG_CTX(ctx, "Pre-CBO graph exceeds remaining cache budget, stored the plan",
+                {"queryUid", result->Uid}, {"graphBytes", graph->ByteSize()},
+                {"usedBytes", Counters->PreCboGraphBytes->Val()}, {"budgetBytes", Counters->PreCboGraphBudgetBytes->Val()});
+        }
         if (published.Evicted) {
-            Counters->CompileQueryCacheEvicted->Inc();
+            Counters->CompileQueryCacheEvicted->Add(published.Evicted);
         }
         if (published.Inserted) {
             YDB_LOG_DEBUG_CTX(ctx, "Insert query into compile cache",
                 {"queryId", result->Query->SerializeToString()});
             // A graph has one publication token. Its typed form is compiled on first use.
-            if (rule.ExplicitPrepare && published.Record.GetPlan() && !result->Query->QueryParameterTypes() && InsertPreparingQuery(ctx, result)) {
-                Counters->CompileQueryCacheEvicted->Inc();
+            if (rule.ExplicitPrepare && published.Record.GetPlan() && !result->Query->QueryParameterTypes()) {
+                if (const auto evicted = InsertPreparingQuery(ctx, result)) {
+                    Counters->CompileQueryCacheEvicted->Add(evicted);
+                }
             }
         }
         if (published.Record && request.CompileSettings.IsWarmupCompilation && !request.Attempt.RevalidatePgCompatibility) {
@@ -1414,14 +1456,14 @@ private:
 
     // TODO(anely-d): the separate typed plan can outlive a later replacement of the primary entry.
     // Revisit this alias with the cache key redesign.
-    bool InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult) {
+    size_t InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult) {
         YQL_ENSURE(compileResult->Query);
         auto query = *compileResult->Query;
 
         YQL_ENSURE(compileResult->PreparedQuery);
         YQL_ENSURE(!query.QueryParameterTypes());
         if (compileResult->PreparedQuery->GetParameters().empty()) {
-            return false;
+            return 0;
         }
         auto queryParameterTypes = std::make_shared<std::map<TString, Ydb::Type>>();
         for (const auto& param : compileResult->PreparedQuery->GetParameters()) {
@@ -1431,7 +1473,7 @@ private:
         }
         query.SetQueryParameterTypes(queryParameterTypes);
         if (QueryCache->LookupByQuery(query, true)) {
-            return false;
+            return 0;
         }
         YDB_LOG_DEBUG_CTX(ctx, "Insert preparing query with params",
             {"queryId", compileResult->Query->SerializeToString()});
@@ -1531,6 +1573,7 @@ private:
         if (request.CanUseSourceGraph(ConfigGeneration, *QueryCache)) {
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
             request.Attempt.StartedWithSourceGraph = true;
+            Counters->ReportPreCboGraphAttempt(request.DbCounters);
         }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
@@ -1556,7 +1599,8 @@ private:
 
     void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
         const TKqpStatsCompile& compileStats, const TActorContext& ctx, ui64 cookie,
-        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TPreCboCacheEntry* source = nullptr, bool checkTableVersions = false)
+        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TPreCboCacheEntry* source = nullptr, bool checkTableVersions = false,
+        const char* graphStatus = "none")
     {
         const auto& query = compileResult->Query;
         LWTRACK(KqpCompileServiceReply,
@@ -1579,6 +1623,7 @@ private:
         if (span) {
             span.Attribute("ydb.actor.type", TString("TKqpCompileService"));
             span.Attribute("ydb.compile.cache_hit", compileStats.FromCache);
+            span.Attribute("ydb.compile.pre_cbo_graph", TString(graphStatus));
             span.Attribute("ydb.cpu_us", static_cast<i64>(compileStats.CpuTimeUs));
             EndQueryTraceSpan(span, compileResult->Status);
         }
@@ -1629,6 +1674,7 @@ private:
 private:
     TKqpQueryCachePtr QueryCache;
     const bool CompileCacheV2;
+    NActors::TTrivialLogThrottler GraphRejectionLog{TDuration::Minutes(1)};
     EDatabaseType DatabaseType = EDatabaseType::Unknown;
     bool DatabaseTypeCheckScheduled = false;
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);
@@ -1923,8 +1969,10 @@ TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>
             {"sender", request.Sender}, {"queryUid", *uid},
             {"expectedSid", *rejectedOwnerSid}, {"actualSid", request.UserSid});
     }
-    *request.Counters->CompileQueryCacheSize = read.Entries;
-    *request.Counters->CompileQueryCacheBytes = read.Bytes;
+    if (read.Entries) {
+        *request.Counters->CompileQueryCacheSize = *read.Entries;
+        *request.Counters->CompileQueryCacheBytes = read.Bytes;
+    }
     if (auto plan = read.Record.GetPlan()) {
         request.Counters->ReportQueryCacheHit(request.DbCounters, true);
         if (read.CountWarmup) {

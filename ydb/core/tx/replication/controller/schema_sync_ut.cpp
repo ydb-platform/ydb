@@ -111,6 +111,24 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedSize(), 1);
     }
 
+    Y_UNIT_TEST(TopicConsumerPublicNames) {
+        UNIT_ASSERT(IsTopicConsumerListed({"c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerListed({"c1"}, "other", "c1"));
+        UNIT_ASSERT(IsTopicConsumerListed({"other", "shared/c1"}, "shared/c1", "c1")); // federated
+        UNIT_ASSERT(IsTopicConsumerListed({"a/c1"}, "", "a/c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c2", "c11", "other/c1"}, "shared/c2", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({}, "shared/c1", "c1"));
+        // first-class source: an application consumer shared/c1 is not c1
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1", "r"}, "r", "c1"));
+        // prefixed only and unmarked: neither listed nor missing
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1", "r"}, "r", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"shared/c1"}, "shared/c1", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"c1", "shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"other"}, "", "c1"));
+    }
+
     Y_UNIT_TEST(NotReplicatedIndexes) {
         TSchemaSyncState state;
         auto& object = state.Objects[1];

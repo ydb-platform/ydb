@@ -10,6 +10,7 @@
 #include "type_ann_pg.h"
 #include "type_ann_sql.h"
 #include "type_ann_yql.h"
+#include "type_ann_yql_group_by.h"
 #include "type_ann_match_recognize.h"
 
 #include <yql/essentials/core/sql_types/yql_atom_enums.h>
@@ -16969,6 +16970,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["YqlSort"] = &SqlSortWrapper;
     Functions["YqlGroup"] = &SqlWhereWrapper;
     Functions["YqlGroupRef"] = &SqlGroupRefWrapper;
+    Functions["YqlGroupAliasRef"] = &YqlGroupAliasRefWrapper;
     Functions["YqlGrouping"] = &SqlGroupingWrapper;
     Functions["YqlGroupingSet"] = &SqlGroupingSetWrapper;
     Functions["YqlIterate"] = &SqlIterateWrapper;

@@ -7,6 +7,7 @@ import allure
 import logging
 import os
 import time as time_module
+import threading
 from typing import Optional
 
 import yatest.common
@@ -917,16 +918,14 @@ class StressUtilDeployer:
             )
             return nemesis_log + [error_msg]
 
-    def delayed_nemesis_start(self, delay_seconds: int, stress_util_names: list[str]):
+    def delayed_nemesis_start(self, delay_seconds: int, stress_util_names: list[str], cancelled: threading.Event):
         """
         Starts nemesis with delay after workload begins
 
         Args:
             delay_seconds: Delay in seconds before starting nemesis
-
-        Note:
-            Creates a separate thread to handle the delayed start
-            and attaches detailed timing information to Allure report
+            stress_util_names: Workloads with at least one prepared host.
+            cancelled: Set when workload execution ends.
         """
         try:
             # Create log for Allure
@@ -954,8 +953,8 @@ class StressUtilDeployer:
                 attachment_type=allure.attachment_type.TEXT,
             )
 
-            # Wait specified time
-            time_module.sleep(delay_seconds)
+            if cancelled.wait(delay_seconds):
+                return
 
             # Update log
             actual_start_time = datetime.now()

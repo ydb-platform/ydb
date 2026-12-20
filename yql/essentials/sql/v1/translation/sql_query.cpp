@@ -25,8 +25,11 @@
 #include <yql/essentials/sql/v1/proto_parser/token.h>
 
 #include <yql/essentials/core/langver/feature.gen.h>
+#include <yql/essentials/core/sql_types/validate_args.h>
 #include <yql/essentials/utils/yql_paths.h>
 #include <yql/essentials/public/udf/udf_log.h>
+
+#include <library/cpp/yson/node/node_io.h>
 
 #include <util/generic/scope.h>
 #include <util/string/ascii.h>
@@ -2825,16 +2828,20 @@ struct TPragmaDescr {
     TString CanonicalName;
     bool IsYqlSelectCompatible;
     bool IsAllowedForProject;
+    ui32 MinValues = 0;
+    ui32 MaxValues = 0;
     PragmaStatementCb Cb;
 };
 
-template <typename T, std::convertible_to<T> U>
-PragmaStatementCb SetCtxField(T TContext::*ParamPtr, U ParamValue)
-    requires std::movable<U>
-{
-    return [ParamPtr, ParamValue = std::move(ParamValue)](CB_SIG) {
-        auto& Ctx_ = query.Context();
-        Ctx_.*ParamPtr = std::move(ParamValue);
+template <typename T>
+PragmaStatementCb SetCtxField(T TContext::*field, bool value) {
+    return [field, value](CB_SIG) -> TMaybe<TNodePtr> {
+        bool enabled = true;
+        if (!values.empty() && (!values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), enabled))) {
+            query.Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
+            return {};
+        }
+        query.Context().*field = enabled ? value : !value;
         return TNodePtr{};
     };
 }
@@ -2846,18 +2853,25 @@ THashMap<TString, TPragmaDescr>::value_type TableElemExt(TPragmaDescr pragma) {
     return {std::move(normalizedName), std::move(pragma)};
 }
 
-#define TABLE_ELEM(name, param, value, isYqlSelectCompatible, isAllowedForProject) \
-    TableElemExt({                                                                 \
-        .CanonicalName = name,                                                     \
-        .IsYqlSelectCompatible = (isYqlSelectCompatible),                          \
-        .IsAllowedForProject = (isAllowedForProject),                              \
-        .Cb = SetCtxField((&TContext::param), (value)),                            \
+#define TABLE_ELEM_WITH_LIMIT(name, param, value, isYqlSelectCompatible, isAllowedForProject, maxValues) \
+    TableElemExt({                                                                                       \
+        .CanonicalName = name,                                                                           \
+        .IsYqlSelectCompatible = (isYqlSelectCompatible),                                                \
+        .IsAllowedForProject = (isAllowedForProject),                                                    \
+        .MaxValues = maxValues,                                                                          \
+        .Cb = SetCtxField((&TContext::param), (value)),                                                  \
     })
 
 // clang-format off
+#define TABLE_ELEM(name, param, value, isYqlSelectCompatible, isAllowedForProject) \
+    TABLE_ELEM_WITH_LIMIT(name, param, value, isYqlSelectCompatible, isAllowedForProject, 0)
+
+#define PAIRED_TABLE_ELEM_WITH_LIMIT(name, param, isYqlSelectCompatible, isAllowedForProject, maxValues) \
+    TABLE_ELEM_WITH_LIMIT(name, param, true, isYqlSelectCompatible, isAllowedForProject, maxValues), \
+    TABLE_ELEM_WITH_LIMIT("Disable" name, param, false, isYqlSelectCompatible, isAllowedForProject, maxValues)
+
 #define PAIRED_TABLE_ELEM(name, param, isYqlSelectCompatible, isAllowedForProject) \
-    TABLE_ELEM(name, param, true, (isYqlSelectCompatible), (isAllowedForProject)), \
-    TABLE_ELEM("Disable" name, param, false, (isYqlSelectCompatible), (isAllowedForProject))
+    PAIRED_TABLE_ELEM_WITH_LIMIT(name, param, isYqlSelectCompatible, isAllowedForProject, 0)
 // clang-format on
 
 THashMap<TString, TPragmaDescr> PragmaDescrs{
@@ -2865,12 +2879,14 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "DynamicLibrary",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MinValues = 2,
+        .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.EnsureAvailable(ctx.Pos(), NYql::NFeature::DynamicLibrary)) {
                 return {};
             }
-            if ((values.size() != 2 && values.size() != 3) || pragmaValueDefault) {
+            if (pragmaValueDefault) {
                 query.Error() << "Expected module name, content and optional syntax for DynamicLibrary";
                 return {};
             }
@@ -2898,9 +2914,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Udf",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if ((values.size() != 1 && values.size() != 2) || pragmaValueDefault) {
+            if (pragmaValueDefault) {
                 query.Error() << "Expected file alias as pragma value";
                 return {};
             }
@@ -2926,9 +2944,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "PackageVersion",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 2,
+        .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 2 || pragmaValueDefault) {
+            if (pragmaValueDefault) {
                 query.Error() << "Expected package name and version";
                 return {};
             }
@@ -2953,9 +2973,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "File",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 2,
+        .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() < 2U || values.size() > 3U || pragmaValueDefault) {
+            if (pragmaValueDefault) {
                 query.Error() << "Expected file alias, url and optional token name as pragma values";
                 return {};
             }
@@ -2967,12 +2989,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "FileOption",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 3,
+        .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() < 3U) {
-                query.Error() << "Expected file alias, option key and value";
-                return {};
-            }
 
             return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "SetFileOption", values, /*valueDefault=*/false);
         },
@@ -2981,9 +3001,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Folder",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 2,
+        .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() < 2U || values.size() > 3U || pragmaValueDefault) {
+            if (pragmaValueDefault) {
                 query.Error() << "Expected folder alias, url and optional token name as pragma values";
                 return {};
             }
@@ -2996,7 +3018,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values.empty() || pragmaValueDefault) {
+            if (pragmaValueDefault) {
                 query.Error() << "Expected no pragma arguments";
                 return {};
             }
@@ -3009,16 +3031,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Library",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.empty()) {
-                query.Error() << "Expected non-empty file alias";
-                return {};
-            }
-            if (values.size() > 3) {
-                query.Error() << "Expected file alias and optional url and token name as pragma values";
-                return {};
-            }
 
             TString alias;
             if (!values.front().GetLiteral(alias, ctx)) {
@@ -3067,12 +3083,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Package",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 2,
+        .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() < 2U || values.size() > 3U) {
-                query.Error() << "Expected package name, url and optional token name as pragma values";
-                return {};
-            }
 
             TString packageName;
             if (!values.front().GetLiteral(packageName, ctx)) {
@@ -3139,12 +3153,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "OverrideLibrary",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1U) {
-                query.Error() << "Expected override library alias as pragma value";
-                return {};
-            }
 
             TString alias;
             if (!values.front().GetLiteral(alias, ctx)) {
@@ -3170,6 +3182,8 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "RelativePathPrefix",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (ctx.Scoped->CurrService != KikimrProviderName) {
@@ -3180,7 +3194,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 query.Error() << "RelativePathPrefix must be specified before SQL statements";
                 return {};
             }
-            if (values.size() != 1 || !values.front().GetLiteral()) {
+            if (!values.front().GetLiteral()) {
                 query.Error() << "Expected one relative path for: " << pragma;
                 return {};
             }
@@ -3197,29 +3211,25 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "TablePathPrefix",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             TString value;
             TMaybe<TString> arg;
 
-            if (values.size() == 1 || values.size() == 2) {
-                if (!values.front().GetLiteral(value, ctx)) {
+            if (!values.front().GetLiteral(value, ctx)) {
+                return {};
+            }
+
+            if (values.size() == 2) {
+                arg = value;
+                if (!values.back().GetLiteral(value, ctx)) {
                     return {};
                 }
+            }
 
-                if (values.size() == 2) {
-                    arg = value;
-                    if (!values.back().GetLiteral(value, ctx)) {
-                        return {};
-                    }
-                }
-
-                if (!ctx.SetPathPrefix(value, arg)) {
-                    return {};
-                }
-            } else {
-                query.Error() << "Expected path prefix or tuple of (Provider, PathPrefix) or"
-                              << " (Cluster, PathPrefix) as pragma value";
+            if (!ctx.SetPathPrefix(value, arg)) {
                 return {};
             }
 
@@ -3230,9 +3240,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "GroupByLimit",
         .IsYqlSelectCompatible = false,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByLimit)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3243,9 +3255,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "GroupByCubeLimit",
         .IsYqlSelectCompatible = false,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByCubeLimit)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByCubeLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3256,9 +3270,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "ResultRowsLimit",
         .IsYqlSelectCompatible = false,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultRowsLimit)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultRowsLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3270,9 +3286,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "ResultSizeLimit",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultSizeLimit)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultSizeLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3284,9 +3302,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "RuntimeLogLevel",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral()) {
+            if (!values[0].GetLiteral()) {
                 query.Error() << "Expected LogLevel as a single argument for: " << pragma;
                 return {};
             }
@@ -3305,9 +3325,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Warning",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 2,
+        .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 2U || values.front().Empty() || values.back().Empty()) {
+            if (values.front().Empty() || values.back().Empty()) {
                 query.Error() << "Expected arguments <action>, <issueId> for: " << pragma;
                 return {};
             }
@@ -3343,12 +3365,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Greetings",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 0,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() > 1) {
-                query.Error() << "Multiple arguments are not expected for " << pragma;
-                return {};
-            }
 
             if (values.empty()) {
                 values.emplace_back(TDeferredAtom(ctx.Pos(), "Hello, world! And best wishes from the YQL Team!"));
@@ -3366,9 +3386,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "WarningMsg",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral()) {
+            if (!values[0].GetLiteral()) {
                 query.Error() << "Expected string literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3384,9 +3406,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "ErrorMsg",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral()) {
+            if (!values[0].GetLiteral()) {
                 query.Error() << "Expected string literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3398,9 +3422,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "ClassicDivision",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaClassicDivision)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaClassicDivision)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3411,9 +3437,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "CheckedOps",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaCheckedOps)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaCheckedOps)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3424,6 +3452,8 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "TestBitStringSemantics",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             static const THashMap<TStringBuf, TStringBuf> Bindings = {
                 {"legacy", "TestBitLegacy"},
@@ -3432,7 +3462,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             };
             auto& ctx = query.Context();
             TString mode;
-            if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
+            if (values[0].GetLiteral(mode, ctx)) {
                 if (const auto* binding = Bindings.FindPtr(mode)) {
                     ctx.Scoped->TestBitImplementation = *binding;
                     return TNodePtr{};
@@ -3461,9 +3491,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "RotateJoinTree",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.RotateJoinTree)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.RotateJoinTree)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3474,9 +3506,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "EnableSystemColumns",
         .IsYqlSelectCompatible = false,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.EnableSystemColumns)) {
+            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.EnableSystemColumns)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3504,9 +3538,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "RegexUseRe2",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1U || !values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), ctx.PragmaRegexUseRe2)) {
+            if (!values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), ctx.PragmaRegexUseRe2)) {
                 query.Error() << "Expected 'true' or 'false' for: " << pragma;
                 return {};
             }
@@ -3529,9 +3565,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "PqReadBy",
         .IsYqlSelectCompatible = false,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1 || !values[0].GetLiteral()) {
+            if (!values[0].GetLiteral()) {
                 query.Error() << "Expected string literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3633,6 +3671,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "DataWatermarks",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [&](auto& out) {
@@ -3663,6 +3702,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "FeatureR010",
         .IsYqlSelectCompatible = false,
         .IsAllowedForProject = true,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [&](auto& out) {
@@ -3677,12 +3717,14 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "CostBasedOptimizer",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() == 1 && values[0].GetLiteral()) {
+            if (values[0].GetLiteral()) {
                 ctx.CostBasedOptimizer = to_lower(*values[0].GetLiteral());
             }
-            if (values.size() != 1 || !values[0].GetLiteral() || !(ctx.CostBasedOptimizer == "disable" || ctx.CostBasedOptimizer == "pg" || ctx.CostBasedOptimizer == "native"))
+            if (!values[0].GetLiteral() || !(ctx.CostBasedOptimizer == "disable" || ctx.CostBasedOptimizer == "pg" || ctx.CostBasedOptimizer == "native"))
             {
                 query.Error() << "Expected `disable|pg|native' argument for: " << pragma;
                 return {};
@@ -3694,9 +3736,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "CostBasedOptimizerVersion",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() == 1 && values[0].GetLiteral()) {
+            if (values[0].GetLiteral()) {
                 ui32 version;
                 if (!TryFromString(*values[0].GetLiteral(), version)) {
                     query.Error() << "Expected integer argument for: " << pragma;
@@ -3731,12 +3775,12 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Engine",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
 
-            const TString* literal = values.size() == 1
-                                         ? values[0].GetLiteral()
-                                         : nullptr;
+            const TString* literal = values[0].GetLiteral();
 
             if (!literal || !(*literal == "default" || *literal == "dq" || *literal == "ytflow")) {
                 query.Error() << "Expected `default|dq|ytflow' argument for: " << pragma;
@@ -3764,12 +3808,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "Layer",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = true,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.size() != 1) {
-                query.Error() << "Expected exactly one argument for: " << pragma;
-                return {};
-            }
             return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "Layer", values, /*valueDefault=*/false);
         },
     }),
@@ -3777,6 +3819,8 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .CanonicalName = "YqlSelect",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
 
@@ -3784,7 +3828,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return Nothing();
             }
 
-            const TString* literal = values.size() == 1 ? values[0].GetLiteral() : nullptr;
+            const TString* literal = values[0].GetLiteral();
             if (!literal) {
                 query.Error() << "Expected an only literal argument for: " << pragma;
                 return Nothing();
@@ -3816,22 +3860,18 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return Nothing();
             }
 
-            if (!values.empty()) {
-                query.Error() << "Expected no pragma arguments";
-                return Nothing();
-            }
-
             ctx.FlattenAndAggrExprsPersistence = EFlattenAndAggrExprsPersistence::Force;
             return TNodePtr();
         },
     }),
 
     // TMaybe<bool> fields.
-    PAIRED_TABLE_ELEM(
+    PAIRED_TABLE_ELEM_WITH_LIMIT(
         "AnsiInForEmptyOrNullableItemsCollections",
         AnsiInForEmptyOrNullableItemsCollections,
         /*isYqlSelectCompatible=*/true,
-        /*isAllowedForProject=*/true),
+        /*isAllowedForProject=*/true,
+        /*maxValues=*/1),
     PAIRED_TABLE_ELEM(
         "AnsiRankForNullableKeys",
         AnsiRankForNullableKeys,
@@ -3966,21 +4006,23 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         /*isAllowedForProject=*/false),
 
     // TODO DqEngine/blockengine
-    PAIRED_TABLE_ELEM(
+    PAIRED_TABLE_ELEM_WITH_LIMIT(
         "AnsiOptionalAs",
         AnsiOptionalAs,
         /*isYqlSelectCompatible=*/true,
-        /*isAllowedForProject=*/true),
+        /*isAllowedForProject=*/true,
+        /*maxValues=*/1),
     PAIRED_TABLE_ELEM(
         "WarnOnAnsiAliasShadowing",
         WarnOnAnsiAliasShadowing,
         /*isYqlSelectCompatible=*/true,
         /*isAllowedForProject=*/true),
-    PAIRED_TABLE_ELEM(
+    PAIRED_TABLE_ELEM_WITH_LIMIT(
         "OrderedColumns",
         OrderedColumns,
         /*isYqlSelectCompatible=*/true,
-        /*isAllowedForProject=*/true),
+        /*isAllowedForProject=*/true,
+        /*maxValues=*/1),
     PAIRED_TABLE_ELEM(
         "DeriveColumnOrder",
         DeriveColumnOrder,
@@ -4081,6 +4123,8 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         /*isAllowedForProject=*/false),
 };
 
+#undef PAIRED_TABLE_ELEM_WITH_LIMIT
+#undef TABLE_ELEM_WITH_LIMIT
 #undef PAIRED_TABLE_ELEM
 #undef TABLE_ELEM
 #undef TableElemExt
@@ -4204,6 +4248,11 @@ enum class EYsonPragma { Unknown,
                          DisableStrict,
                          CastToString,
                          DisableCastToString };
+
+constexpr ui32 EnginePragmaValueCount = 1;
+
+constexpr ui32 MaxYsonPragmaValues = 1;
+
 EYsonPragma YsonPragmaKind(const TString& name) {
     static const THashMap<TString, EYsonPragma> Pragmas = {
         {"fast", EYsonPragma::Fast},
@@ -4220,6 +4269,14 @@ EYsonPragma YsonPragmaKind(const TString& name) {
 TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pragma, const TString& normalizedPragma,
                                         TVector<TDeferredAtom>& values, bool pragmaValueDefault, bool allowTopLevelPragmas, bool hasLexicalScope, bool failOnUnknownPragma) {
     const TString lowerPrefix = to_lower(prefix);
+    auto validateCount = [&](ui32 minValues, ui32 maxValues) {
+        if (auto error = NYql::ValidateArgumentCount(pragma, values.size(), minValues, maxValues)) {
+            Error() << error;
+            Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
+            return false;
+        }
+        return true;
+    };
     if (prefix.empty()) {
         if (!allowTopLevelPragmas && !hasLexicalScope) {
             Error() << "This pragma '" << pragma << "' is not allowed to be used in actions or subqueries";
@@ -4228,6 +4285,9 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
         }
 
         if (auto descr = PragmaDescrs.FindPtr(normalizedPragma)) {
+            if (!validateCount(descr->MinValues, descr->MaxValues)) {
+                return {};
+            }
             TMaybe<TNodePtr> result = descr->Cb(values, pragmaValueDefault, pragma, *this);
 
             if (!result) {
@@ -4239,7 +4299,10 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
             return result;
         } else if (normalizedPragma == "dqengine" || normalizedPragma == "blockengine") {
             Ctx_.IncrementMonCounter("sql_pragma", "DqEngine");
-            if (values.size() != 1 || !values[0].GetLiteral() || !(*values[0].GetLiteral() == "disable" || *values[0].GetLiteral() == "auto" || *values[0].GetLiteral() == "force"))
+            if (!validateCount(EnginePragmaValueCount, EnginePragmaValueCount)) {
+                return {};
+            }
+            if (!values[0].GetLiteral() || !(*values[0].GetLiteral() == "disable" || *values[0].GetLiteral() == "auto" || *values[0].GetLiteral() == "force"))
             {
                 Error() << "Expected `disable|auto|force' argument for: " << pragma;
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
@@ -4290,6 +4353,9 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
                 return {};
             }
+            if (kind != EYsonPragma::Fast && kind != EYsonPragma::Unknown && !validateCount(0, MaxYsonPragmaValues)) {
+                return {};
+            }
             if (kind == EYsonPragma::Fast) {
                 if (!Ctx_.Warning(Ctx_.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [](auto& out) {
                         out << "Use of deprecated yson.Fast pragma. It will be dropped soon";
@@ -4298,13 +4364,16 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                 }
                 return TNodePtr{};
             } else if (kind == EYsonPragma::AutoConvert) {
-                Ctx_.PragmaYsonAutoConvert = true;
-                return TNodePtr{};
+                auto result = SetCtxField(&TContext::PragmaYsonAutoConvert, /*value=*/true)(values, pragmaValueDefault, pragma, *this);
+                if (!result) {
+                    Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
+                }
+                return result;
             } else if (kind == EYsonPragma::Strict) {
                 if (values.empty()) {
                     Ctx_.PragmaYsonStrict = true;
                     return TNodePtr{};
-                } else if (values.size() == 1U && values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), Ctx_.PragmaYsonStrict)) {
+                } else if (values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), Ctx_.PragmaYsonStrict)) {
                     return TNodePtr{};
                 }
                 Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
@@ -4316,7 +4385,7 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                     return TNodePtr{};
                 }
                 bool pragmaYsonDisableStrict;
-                if (values.size() == 1U && values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonDisableStrict)) {
+                if (values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonDisableStrict)) {
                     Ctx_.PragmaYsonStrict = !pragmaYsonDisableStrict;
                     return TNodePtr{};
                 }
@@ -4331,8 +4400,8 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                     return TNodePtr{};
                 }
                 bool pragmaYsonCastToString;
-                if (values.size() == 1U && values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonCastToString)) {
-                    Ctx_.PragmaYsonStrict = allow ? pragmaYsonCastToString : !pragmaYsonCastToString;
+                if (values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonCastToString)) {
+                    Ctx_.YsonCastToString = allow ? pragmaYsonCastToString : !pragmaYsonCastToString;
                     return TNodePtr{};
                 }
                 Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
@@ -4592,35 +4661,60 @@ TSourcePtr TSqlQuery::Build(const TRule_multiple_column_assignment& stmt) {
     }
 }
 
-TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
+bool TSqlQuery::DeclareExternalParameters() {
+    if (Mode_ != NSQLTranslation::ESqlMode::QUERY && Mode_ != NSQLTranslation::ESqlMode::DISCOVERY) {
+        return true;
+    }
+    TMap<TString, TNodePtr> declarations;
     if (Mode_ == NSQLTranslation::ESqlMode::QUERY) {
-        // inject externally declared named expressions
-        for (auto [name, type] : Ctx_.Settings.DeclaredNamedExprs) {
+        for (const auto& [name, type] : Ctx_.Settings.DeclaredNamedExprs) {
             if (name.empty()) {
                 Error() << "Empty names for externally declared expressions are not allowed";
-                return nullptr;
+                return false;
             }
             TString varName = "$" + name;
             if (IsAnonymousName(varName)) {
                 Error() << "Externally declared name '" << name << "' is anonymous";
-                return nullptr;
+                return false;
             }
 
             auto parsed = ParseType(type, *Ctx_.Pool, Ctx_.Issues, Ctx_.Pos());
             if (!parsed) {
                 Error() << "Failed to parse type for externally declared name '" << name << "'";
-                return nullptr;
+                return false;
             }
 
             TNodePtr typeNode = Unwrap(BuildBuiltinFunc(Ctx_, Ctx_.Pos(), "ParseType", {BuildLiteralRawString(Ctx_.Pos(), type)},
                                                         /*isYqlSelect=*/false));
-            PushNamedAtom(Ctx_.Pos(), varName);
-            // no duplicates are possible at this stage
-            bool isWeak = true;
-            Ctx_.DeclareVariable(varName, {}, typeNode, isWeak);
-            // avoid 'Symbol is not used' warning for externally declared expression
-            YQL_ENSURE(GetNamedNode(varName));
+            declarations.emplace(varName, std::move(typeNode));
         }
+    }
+    for (const auto& [name, parameter] : Ctx_.Settings.ProjectSettings.Parameters.AsMap()) {
+        if (name == "$" || IsAnonymousName(name)) {
+            Error() << "Invalid project parameter name '" << name << "'";
+            return false;
+        }
+        if (declarations.contains(name)) {
+            Error() << "Project parameter '" << name << "' is also present in DeclaredNamedExprs";
+            return false;
+        }
+        const auto schema = NYT::NodeToYsonString(parameter["Type"], NYT::NYson::EYsonFormat::Text);
+        declarations.emplace(name, new TCallNodeImpl(Ctx_.Pos(), "SqlTypeFromYson", {BuildQuotedAtom(Ctx_.Pos(), schema)}));
+    }
+    for (const auto& [varName, typeNode] : declarations) {
+        PushNamedAtom(Ctx_.Pos(), varName);
+        // no duplicates are possible at this stage
+        const bool isWeak = !Ctx_.Settings.ProjectSettings.Parameters.HasKey(varName);
+        Ctx_.DeclareVariable(varName, {}, typeNode, isWeak);
+        // avoid 'Symbol is not used' warning for externally declared expression
+        YQL_ENSURE(GetNamedNode(varName));
+    }
+    return true;
+}
+
+TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
+    if (!DeclareExternalParameters()) {
+        return nullptr;
     }
 
     const auto& query = ast.GetRule_sql_query();
@@ -4780,34 +4874,8 @@ bool TSqlQuery::ApplyProjectSettings(TVector<TNodePtr>& blocks) {
 }
 
 TNodePtr TSqlQuery::Build(const std::vector<::NSQLv1Generated::TRule_sql_stmt_core>& statements) {
-    if (Mode_ == NSQLTranslation::ESqlMode::QUERY) {
-        // inject externally declared named expressions
-        for (auto [name, type] : Ctx_.Settings.DeclaredNamedExprs) {
-            if (name.empty()) {
-                Error() << "Empty names for externally declared expressions are not allowed";
-                return nullptr;
-            }
-            TString varName = "$" + name;
-            if (IsAnonymousName(varName)) {
-                Error() << "Externally declared name '" << name << "' is anonymous";
-                return nullptr;
-            }
-
-            auto parsed = ParseType(type, *Ctx_.Pool, Ctx_.Issues, Ctx_.Pos());
-            if (!parsed) {
-                Error() << "Failed to parse type for externally declared name '" << name << "'";
-                return nullptr;
-            }
-
-            TNodePtr typeNode = Unwrap(BuildBuiltinFunc(Ctx_, Ctx_.Pos(), "ParseType", {BuildLiteralRawString(Ctx_.Pos(), type)},
-                                                        /*isYqlSelect=*/false));
-            PushNamedAtom(Ctx_.Pos(), varName);
-            // no duplicates are possible at this stage
-            bool isWeak = true;
-            Ctx_.DeclareVariable(varName, {}, typeNode, isWeak);
-            // avoid 'Symbol is not used' warning for externally declared expression
-            YQL_ENSURE(GetNamedNode(varName));
-        }
+    if (!DeclareExternalParameters()) {
+        return nullptr;
     }
 
     TVector<TNodePtr> blocks;
@@ -4933,7 +5001,7 @@ bool IsYqlSelectCompatiblePragma(TStringBuf prefix, TStringBuf pragma) {
     return descr->IsYqlSelectCompatible;
 }
 
-void EnumeratePragmas(std::function<void(std::string_view)> callback) {
+void EnumeratePragmas(std::function<void(std::string_view, TPragmaMeta)> callback) {
     THashSet<TStringBuf> deprecatedPragmas = {
         "EquiJoin",
         "DisableUnordered",
@@ -4945,17 +5013,16 @@ void EnumeratePragmas(std::function<void(std::string_view)> callback) {
         if (deprecatedPragmas.contains(descr.CanonicalName)) {
             continue;
         }
-        callback(descr.CanonicalName);
+        callback(descr.CanonicalName, {.MinValues = descr.MinValues, .MaxValues = descr.MaxValues});
     }
 
-    callback("DqEngine");
-    callback("BlockEngine");
+    constexpr TPragmaMeta engineMeta{.MinValues = EnginePragmaValueCount, .MaxValues = EnginePragmaValueCount};
+    callback("DqEngine", engineMeta);
+    callback("BlockEngine", engineMeta);
 
-    callback("yson.AutoConvert");
-    callback("yson.Strict");
-    callback("yson.DisableStrict");
-    callback("yson.CastToString");
-    callback("yson.DisableCastToString");
+    for (const auto name : {"yson.AutoConvert", "yson.Strict", "yson.DisableStrict", "yson.CastToString", "yson.DisableCastToString"}) {
+        callback(name, {.MinValues = 0, .MaxValues = MaxYsonPragmaValues});
+    }
 }
 
 void EnumerateStmtContexts(std::function<void(std::string_view)> callback) {

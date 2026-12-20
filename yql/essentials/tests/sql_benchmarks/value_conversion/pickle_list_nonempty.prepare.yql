@@ -1,0 +1,5 @@
+SELECT
+    AsList(-1l, 0l, 1l) AS operand
+FROM
+    Input
+;

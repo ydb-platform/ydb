@@ -181,6 +181,15 @@ void TNodeDescriptor::Persist(const TStreamPersistenceContext& context)
     }
 }
 
+void Serialize(
+    const TNodeDescriptor& descriptor,
+    NYson::IYsonConsumer* consumer)
+{
+    consumer->OnBeginMap();
+    SerializeFragment(descriptor, consumer);
+    consumer->OnEndMap();
+}
+
 void SerializeFragment(const TNodeDescriptor& descriptor, NYson::IYsonConsumer* consumer)
 {
     BuildYsonMapFragmentFluently(consumer)

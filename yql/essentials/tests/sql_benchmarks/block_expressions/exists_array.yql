@@ -1,0 +1,5 @@
+SELECT
+    item IS NOT NULL AS value
+FROM
+    Input
+;

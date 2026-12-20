@@ -23,6 +23,43 @@ constexpr std::array WithoutSyntaxCases = {
     TWithoutSyntaxCase{.Query = "FROM plato.Input SELECT * WITHOUT a;"},
 };
 
+struct TJoinUsingErrorCase {
+    TStringBuf Query;
+    TStringBuf Error;
+};
+
+constexpr std::array JoinUsingErrorCases = {
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (0)) AS l(key) CROSS JOIN (VALUES (0)) AS r(key) USING (key);",
+        "Cross join should not have ON or USING expression"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) USING (key);",
+        "<main>:1:46: Error: At least one correlation name is required in join"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) AS rhs(key) USING (key);",
+        "<main>:1:24: Error: JOIN: missing correlation name for source"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (1)) AS lhs(key) JOIN (VALUES (1)) USING (key);",
+        "<main>:1:54: Error: JOIN: missing correlation name for source"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (1)) AS `l.h.s`(key) JOIN (VALUES (1)) AS rhs(key) USING (key);",
+        "<main>:1:31: Error: Invalid label: l.h.s, unable to use name with dot symbol"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (1)) AS src(key) JOIN (VALUES (1)) AS src(key) USING (key);",
+        "<main>:1:61: Error: Self joins are not supporting ON syntax"},
+    TJoinUsingErrorCase{
+        "WITH x AS (SELECT 1 AS k) SELECT k FROM x JOIN x USING (k);",
+        "<main>:1:48: Error: Self joins are not supporting ON syntax"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (1)) AS x(key) JOIN (VALUES (1)) AS y(key) ON x.key = y.key "
+        "JOIN (VALUES (1)) AS z(key) USING (key);",
+        "<main>:1:111: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
+    TJoinUsingErrorCase{
+        "SELECT * FROM (VALUES (0)) AS l(key) JOIN (VALUES (0)) AS r(key) USING (key) "
+        "JOIN (VALUES (0)) AS e(key) USING (key);",
+        "<main>:1:66: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
+};
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(YqlSelect) {
@@ -158,6 +195,7 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
     for (const TString query : {
              "SELECT ROW_NUMBER() OVER (ORDER BY random(TableRow())) FROM AS_TABLE([<|key: 1|>]);",
              "SELECT ROW_NUMBER() OVER w FROM AS_TABLE([<|key: 1|>]) WINDOW w AS (PARTITION BY random(TableRow()));",
+             "SELECT ROW_NUMBER() OVER (ROWS CAST(1 IN COMPACT (1, 2) AS Int32) PRECEDING) FROM AS_TABLE([<|key: 1|>]);",
              "SELECT SessionStart() OVER w FROM AS_TABLE([<|ts: 1|>]) WINDOW w AS (PARTITION BY SessionWindow(ts, 10));",
              "SELECT ROW_NUMBER() OVER w FROM AS_TABLE([<|ts: 1|>]) WINDOW w AS (PARTITION BY SessionWindow(ts, 10));",
          }) {
@@ -174,24 +212,6 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
         const auto forced = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(!forced.IsOk(), query);
         UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), "YqlSelect unsupported");
-    }
-}
-
-Y_UNIT_TEST(CompactMembershipSettings) {
-    NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
-    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
-    for (const TString query : {
-             "SELECT key IN COMPACT (1, 2) FROM plato.Input;",
-             "SELECT ROW_NUMBER() OVER (ROWS CAST(1 IN COMPACT (1, 2) AS Int32) PRECEDING) FROM AS_TABLE([<|key: 1|>]);",
-             "SELECT key NOT IN COMPACT (SELECT key FROM plato.Other) FROM plato.Input;",
-         }) {
-        const auto result = SqlToYqlWithSettings(query, settings);
-        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
-        TWordCountHive stat = {YqlSelectCall, "isCompact"};
-        VerifyProgram(result, stat);
-        UNIT_ASSERT_GT(stat[YqlSelectCall], 0);
-        UNIT_ASSERT_VALUES_EQUAL(stat["isCompact"], 1);
     }
 }
 
@@ -769,6 +789,106 @@ Y_UNIT_TEST(Join2) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 }
 
+Y_UNIT_TEST(JoinUsing) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+
+    const auto result = SqlToYqlWithSettings(R"sql(
+        USE plato;
+        $column = 'subkey';
+        SELECT lhs.key, rhs.subkey FROM lhs JOIN rhs USING (key, $column);
+    )sql", settings);
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    TWordCountHive statistics = {"YqlSelect", "using", "YqlWhere", "YqlColumnRef", "EvaluateAtom"};
+    VerifyProgram(result, statistics);
+    UNIT_ASSERT_GT(statistics["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["using"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["YqlWhere"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["YqlColumnRef"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["EvaluateAtom"], 1);
+}
+
+Y_UNIT_TEST(JoinUsingInvalidSources) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+
+    for (const auto& testCase : JoinUsingErrorCases) {
+        const auto result = SqlToYqlWithSettings(TString(testCase.Query), settings);
+        UNIT_ASSERT_C(!result.IsOk(), testCase.Query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), testCase.Error);
+    }
+}
+
+Y_UNIT_TEST(JoinUsingUnsupportedKinds) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+    for (const TStringBuf kind : {"LEFT SEMI", "RIGHT SEMI", "LEFT ONLY", "RIGHT ONLY", "EXCLUSION"}) {
+        const TString query = TStringBuilder() << "SELECT COUNT(*) FROM plato.lhs AS l " << kind
+                                               << " JOIN plato.rhs AS r USING (key);";
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!result.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "YqlSelect unsupported");
+    }
+}
+
+Y_UNIT_TEST(JoinUsingHintFallback) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    const std::array cases = {
+        std::pair{"merge", "forceSortedMerge"},
+        std::pair{"streamlookup", "forceStreamLookup"},
+        std::pair{"map", "MapJoin"},
+        std::pair{"grace", "GraceJoin"},
+        std::pair{"star", "force_star"},
+        std::pair{"compact", "compact"},
+    };
+    for (const auto& [hint, option] : cases) {
+        const TString query = TStringBuilder() << "SELECT l.key FROM plato.lhs AS l JOIN /*+ " << hint
+                                               << "() */ plato.rhs AS r USING (key);";
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+        const auto forced = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!forced.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), "JOIN USING with join hints");
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Auto;
+        const auto automatic = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(automatic.IsOk(), query << Endl << Err2Str(automatic));
+        TWordCountHive statistics = {"YqlSelect", "EquiJoin", option};
+        VerifyProgram(automatic, statistics);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["YqlSelect"], 0, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["EquiJoin"], 1, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics[option], 1, query);
+    }
+}
+
+Y_UNIT_TEST(JoinUsingProjectionFallback) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    const std::array cases = {
+        std::pair{"*", "JOIN USING with star projections"},
+        std::pair{"l.*, r.*", "JOIN USING with star projections"},
+        std::pair{"* WITHOUT l.value", "JOIN USING with WITHOUT"},
+    };
+    for (const auto& [projection, error] : cases) {
+        const TString query = TStringBuilder() << "SELECT " << projection
+                                               << " FROM plato.lhs AS l JOIN plato.rhs AS r USING (key);";
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+        const auto forced = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!forced.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), error);
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Auto;
+        const auto automatic = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(automatic.IsOk(), query << Endl << Err2Str(automatic));
+        TWordCountHive statistics = {"YqlSelect", "EquiJoin"};
+        VerifyProgram(automatic, statistics);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["YqlSelect"], 0, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["EquiJoin"], 1, query);
+    }
+}
+
 Y_UNIT_TEST(QualifiedAsteriskJoin) {
     NSQLTranslation::TTranslationSettings settings;
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
@@ -1256,19 +1376,6 @@ Y_UNIT_TEST(GroupByDisableCompactPragma) {
     UNIT_ASSERT_VALUES_EQUAL(stat["group_by_compact"], 0);
 }
 
-Y_UNIT_TEST(GroupByExprAliasUnsupported) {
-    NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
-        PRAGMA YqlSelect = 'force';
-        SELECT a1 FROM plato.x GROUP BY a + 1 AS a1;
-    )sql", settings);
-    UNIT_ASSERT(!res.IsOk());
-
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "YqlSelect unsupported: GROUP BY aliases");
-}
-
 Y_UNIT_TEST(GroupByExprUnnamed) {
     NSQLTranslation::TTranslationSettings settings;
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
@@ -1290,6 +1397,7 @@ Y_UNIT_TEST(GroupByExprAllowUnnamed) {
         PRAGMA YqlSelect = 'force';
         PRAGMA YqlSelectAllowUnnamedGroupByExpr;
         SELECT a + 1 FROM plato.x GROUP BY a + 1;
+        SELECT c FROM plato.x GROUP BY (a AS c, b + 1);
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 }

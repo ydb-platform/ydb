@@ -1,0 +1,6 @@
+SELECT
+    AsSet(0L, 2L) AS dictionary,
+    0L AS key
+FROM
+    Input
+;

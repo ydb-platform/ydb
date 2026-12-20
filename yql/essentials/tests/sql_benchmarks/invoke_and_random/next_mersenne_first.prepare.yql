@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST(index AS Uint64)) AS seed
+FROM
+    Input
+;

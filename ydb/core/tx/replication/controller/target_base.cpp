@@ -155,6 +155,10 @@ bool TTargetBase::IsExpectedDstAlterer(const TActorId& actorId) const {
     return DstAlterer && DstAlterer == actorId;
 }
 
+bool TTargetBase::IsExpectedWorkerRegistar(const TActorId& actorId) const {
+    return WorkerRegistar && WorkerRegistar == actorId;
+}
+
 void TTargetBase::SetDstPathId(const TPathId& value) {
     DstPathId = value;
 }
@@ -181,6 +185,18 @@ EStreamState TTargetBase::GetStreamState() const {
 
 void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
+    if (value != EStreamState::Ready) {
+        FinalScanProgress.reset();
+    }
+}
+
+const TReplication::TFinalScanProgress* TTargetBase::GetFinalScanProgress(ui64 revision) const {
+    return FinalScanProgress && FinalScanProgress->first == revision ? &FinalScanProgress->second : nullptr;
+}
+
+void TTargetBase::SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) {
+    Y_ABORT_UNLESS(StreamState == EStreamState::Ready);
+    FinalScanProgress.emplace(revision, value);
 }
 
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
@@ -321,6 +337,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
             Reset(WorkerRegistar);
         }
         if (Replication->GetState() == TReplication::EState::Ready && !WorkerRegistar) {
+            WorkerRunRejected = false;
             WorkerRegistar = ctx.Register(CreateWorkerRegistar(ctx));
             WorkerRegistarProxy = Replication->GetYdbProxy();
         }
@@ -377,6 +394,10 @@ void TTargetBase::Shutdown(const TActorContext& ctx) {
             ctx.Send(actorId, new TEvents::TEvPoison());
         }
     }
+}
+
+void TTargetBase::ResetWorkerRegistar() {
+    Reset(WorkerRegistar);
 }
 
 void TTargetBase::Reset(TActorId& id) {

@@ -71,6 +71,28 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(output->Reopens, 1);
     }
 
+    Y_UNIT_TEST(CaptureBackendRetainsWholeUtf8CharactersWithinByteLimit) {
+        auto store = std::make_shared<TDiagnosticStore>("capture");
+        auto* output = new TRecordingBackend;
+        const auto tokens = std::make_shared<TTokenSource>(Nothing(), TString());
+        const auto backend = CreateCaptureBackend(store, tokens, TAutoPtr<TLogBackend>(output));
+        constexpr size_t Limit = 4096;
+        const TStringBuf jsonPrefix = R"({"message":")";
+        const TStringBuf rune = "😀";
+
+        const TString splitPrefix = TString(jsonPrefix) + TString(Limit - jsonPrefix.size() - 1, 'x');
+        const TString splitRecord = splitPrefix + rune + R"("})";
+        backend->WriteData(TLogRecord(TLOG_INFO, splitRecord.data(), splitRecord.size()));
+        UNIT_ASSERT_VALUES_EQUAL(output->Text, splitRecord);
+        UNIT_ASSERT_VALUES_EQUAL(store->ReadLogs()["rows"][0]["message"].GetString(), splitPrefix);
+
+        const TString fittingPrefix = TString(jsonPrefix) + TString(Limit - jsonPrefix.size() - rune.size(), 'x') + rune;
+        const TString fittingRecord = fittingPrefix + R"("})";
+        backend->WriteData(TLogRecord(TLOG_INFO, fittingRecord.data(), fittingRecord.size()));
+        UNIT_ASSERT_VALUES_EQUAL(output->Text, fittingRecord);
+        UNIT_ASSERT_VALUES_EQUAL(store->ReadLogs()["rows"][1]["message"].GetString(), fittingPrefix);
+    }
+
     Y_UNIT_TEST(MutationErrorSummaryIncludesStatusAndIssue) {
         TDiagnosticStore store("boot");
         store.Log("error", R"({"event":"mutation_outcome","message":"Mutation completed","status":"INTERNAL_ERROR","issues":"No quorum"})", TInstant::Seconds(1));
@@ -116,14 +138,64 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
 
     Y_UNIT_TEST(FiltersKeepSeverityThresholdAndCaseInsensitiveSearchAndPile) {
         TDiagnosticStore store("boot", "debug");
-        store.Log("debug", "PileA preparing", TInstant::Seconds(1));
+        store.Log("debug", "PileA lost quorum", TInstant::Seconds(1));
         store.Log("warn", "PileA lost quorum", TInstant::Seconds(2));
         store.Log("error", "PileB lost quorum", TInstant::Seconds(3));
+        store.Log("info", "PileA preparing", TInstant::Seconds(4));
         const auto filtered = store.ReadLogs({}, "info", "LOST", "pilea");
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"].GetArray().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"][0]["level"].GetString(), "warn");
-        UNIT_ASSERT_VALUES_EQUAL(filtered["next_cursor"].GetString(), "boot:3");
+        UNIT_ASSERT_VALUES_EQUAL(filtered["next_cursor"].GetString(), "boot:4");
         UNIT_ASSERT(filtered["debug_available"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(FiltersLogsByUnicodeSearchWithoutCase) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "ОШИБКА запуска", TInstant::Seconds(1));
+        store.Log("info", "сервис запущен", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, "ошибка");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "ОШИБКА запуска");
+    }
+
+    Y_UNIT_TEST(FiltersLogsByUnicodePileWithoutCase) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "узел СЕВЕР готов", TInstant::Seconds(1));
+        store.Log("info", "узел ЮГ готов", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, {}, "север");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "узел СЕВЕР готов");
+    }
+
+    Y_UNIT_TEST(FiltersLogsWithIncompleteUtf8) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "PILEA: \xD0", TInstant::Seconds(1));
+        store.Log("info", "PILEB: \xD0", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, {}, "pilea");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "PILEA: \xD0");
+    }
+
+    Y_UNIT_TEST(MalformedUtf8UsesByteMatchingForBothOperands) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "ОШИБКА \xD0", TInstant::Seconds(1));
+        store.Log("info", "ОШИБКА \xED\xA0\x80", TInstant::Seconds(2));
+        store.Log("info", "ОШИБКА", TInstant::Seconds(3));
+
+        for (const TStringBuf malformed : {"ОШИБКА \xD0", "ОШИБКА \xED\xA0\x80"}) {
+            UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, malformed)["rows"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, malformed)["rows"].GetArray().size(), 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "ОШИБКА")["rows"].GetArray().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, "ОШИБКА")["rows"].GetArray().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "ошибка")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, "ошибка")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "BOOT:2")["rows"].GetArray().size(), 1);
+
+        TDiagnosticStore valid("boot");
+        valid.Log("info", "ОШИБКА Я", TInstant::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(valid.ReadLogs({}, {}, "ОШИБКА \xD0")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT(valid.ReadLogs({}, {}, "ошибка \xD0")["rows"].GetArray().empty());
     }
 
     Y_UNIT_TEST(TailReadsPreserveMatchingOrderCursorsAndWholeStreamMetadata) {

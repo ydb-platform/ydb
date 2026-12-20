@@ -1,0 +1,6 @@
+SELECT
+    index + 3L AS first,
+    index - 1L AS after_last
+FROM
+    Input
+;

@@ -13,7 +13,44 @@ namespace {
 
 using TVarValue = std::variant<ui32, TString>;
 using TYieldMark = std::monostate;
-using TStreamScript = std::variant<TVarValue, TYieldMark>;
+struct TRejectedVariantMark {
+    ui32 Index = 65;
+    ui32* TagReads = nullptr;
+    size_t* MemorySample = nullptr;
+};
+
+class TRejectedVariant: public TComputationValue<TRejectedVariant> {
+public:
+    TRejectedVariant(TMemoryUsageInfo* memInfo, TRejectedVariantMark mark)
+        : TComputationValue(memInfo)
+        , Mark_(mark)
+    {
+    }
+
+private:
+    ui32 GetVariantIndex() const override {
+        if (Mark_.TagReads) {
+            ++*Mark_.TagReads;
+        }
+        if (Mark_.MemorySample) {
+            *Mark_.MemorySample = TlsAllocState->GetUsed();
+        }
+        return Mark_.Index;
+    }
+
+    NUdf::TUnboxedValue GetVariantItem() const override {
+        ythrow yexception() << "Switch accessed the payload of a rejected variant";
+    }
+
+    const TRejectedVariantMark Mark_;
+};
+
+struct TTaggedString {
+    ui32 Index;
+    TString Value;
+};
+
+using TStreamScript = std::variant<TVarValue, TYieldMark, TTaggedString, TRejectedVariantMark>;
 
 class TScriptedStreamWrapper: public TMutableComputationNode<TScriptedStreamWrapper> {
     using TBaseComputation = TMutableComputationNode<TScriptedStreamWrapper>;
@@ -39,6 +76,15 @@ public:
             const auto& item = Script_[Index_++];
             if (std::holds_alternative<TYieldMark>(item)) {
                 return NUdf::EFetchStatus::Yield;
+            }
+
+            if (const auto* rejected = std::get_if<TRejectedVariantMark>(&item)) {
+                result = CompCtx_.HolderFactory.Create<TRejectedVariant>(*rejected);
+                return NUdf::EFetchStatus::Ok;
+            }
+            if (const auto* tagged = std::get_if<TTaggedString>(&item)) {
+                result = CompCtx_.HolderFactory.CreateVariantHolder(MakeString(tagged->Value), tagged->Index);
+                return NUdf::EFetchStatus::Ok;
             }
 
             const auto& data = std::get<TVarValue>(item);
@@ -332,6 +378,269 @@ TComputationNodeFactory GetSwitchTestFactory(const TVector<TStreamScript>& scrip
 
 Y_UNIT_TEST_SUITE(TMiniKQLSwitchTest) {
 
+Y_UNIT_TEST_QUAD(TestSwitchEmptyInput, LLVM, StreamInput) {
+    for (ui32 handlerCount : {1U, 2U, 3U}) {
+        TSetup<LLVM> setup;
+        setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+        auto& pb = *setup.PgmBuilder;
+        const auto list = NTest::ConvertValueToLiteralNode(pb, TVector<ui32>{});
+        const auto input = StreamInput ? pb.Iterator(list, {}) : pb.ToFlow(list, {});
+        const TSwitchInput branch{{0U}, input.GetStaticType(), std::nullopt};
+        const TVector<TSwitchInput> handlers(handlerCount, branch);
+        const auto handler = [&](ui32, TRuntimeNode items) {
+            const auto marker = NTest::ConvertValueToLiteralNode(pb, TVector<ui32>{42U});
+            return pb.OrderedExtend({items, StreamInput ? pb.Iterator(marker, {}) : pb.ToFlow(marker, {})});
+        };
+        const auto switched = pb.Switch(input, handlers, handler, 0ULL, input.GetStaticType());
+        const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+        NUdf::TUnboxedValue item;
+        UNIT_ASSERT_VALUES_EQUAL(graph->GetValue().Fetch(item), NUdf::EFetchStatus::Finish);
+    }
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchEmptyInputYieldsBeforeFinish, LLVM, StreamInput) {
+    for (ui32 yieldCount : {1U, 3U}) {
+        const TVector<TStreamScript> script(yieldCount, TYieldMark{});
+        TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+        setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+        auto& pb = *setup.PgmBuilder;
+        const auto variantType = NTest::ConvertToMinikqlType<std::variant<ui32, TStringBuf>>(pb);
+        TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variantType));
+        const TRuntimeNode stream(source.Build(), false);
+        const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
+        const auto itemType = NTest::ConvertToMinikqlType<ui32>(pb);
+        const auto handlerType = StreamInput ? pb.NewStreamType(itemType) : pb.NewFlowType(itemType);
+        const auto handler = [&](ui32, TRuntimeNode items) {
+            const auto marker = NTest::ConvertValueToLiteralNode(pb, TVector<ui32>{42U});
+            return pb.OrderedExtend({items, StreamInput ? pb.Iterator(marker, {}) : pb.ToFlow(marker, {})});
+        };
+        const auto switched = pb.Switch(input, {{{0U}, handlerType, std::nullopt}}, handler, 0ULL, handlerType);
+        const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+        const auto output = graph->GetValue();
+        NUdf::TUnboxedValue item;
+        for (ui32 i = 0; i < yieldCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Yield);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Finish);
+    }
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchStartsHandlerAfterYield, LLVM, StreamInput) {
+    const TVector<TStreamScript> script = {
+        TVarValue{TString("other")},
+        TYieldMark{},
+        TVarValue{7U},
+        TYieldMark{},
+        TVarValue{TString("other")},
+    };
+    TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+    auto& pb = *setup.PgmBuilder;
+    const auto variantType = NTest::ConvertToMinikqlType<std::variant<ui32, TStringBuf>>(pb);
+    TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variantType));
+    const TRuntimeNode stream(source.Build(), false);
+    const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
+    const auto numbers = NTest::ConvertToMinikqlType<ui32>(pb);
+    const auto handlerType = StreamInput ? pb.NewStreamType(numbers) : pb.NewFlowType(numbers);
+    const auto handler = [&](ui32, TRuntimeNode items) {
+        // Keep the matching value pending until the handler sees the end of its input.
+        const auto pending = pb.Condense1(items, [](TRuntimeNode item) { return item; },
+                                          [&](TRuntimeNode, TRuntimeNode) { return pb.NewDataLiteral(false); },
+                                          [&](TRuntimeNode item, TRuntimeNode state) { return pb.Add(item, state); });
+        const auto marker = NTest::ConvertValueToLiteralNode(pb, TVector<ui32>{42U});
+        return pb.OrderedExtend({pending, StreamInput ? pb.Iterator(marker, {}) : pb.ToFlow(marker, {})});
+    };
+    const auto switched = pb.Switch(input, {{{0U}, handlerType, std::nullopt}}, handler, 0ULL, handlerType);
+    const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+    const auto output = graph->GetValue();
+    NUdf::TUnboxedValue item;
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Yield);
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Yield);
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Ok);
+    UNIT_ASSERT_VALUES_EQUAL(item.Get<ui32>(), 7U);
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Ok);
+    UNIT_ASSERT_VALUES_EQUAL(item.Get<ui32>(), 42U);
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Finish);
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchHandlerYieldOnLastRow, LLVM, StreamInput) {
+    const TVector<TStreamScript> script = {TVarValue{7U}};
+    TSetup<LLVM> setup(GetSwitchTestFactory(script, 1U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+    auto& pb = *setup.PgmBuilder;
+    const auto variant = NTest::ConvertToMinikqlType<std::variant<ui32, TStringBuf>>(pb);
+    const auto number = NTest::ConvertToMinikqlType<ui32>(pb);
+    TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variant));
+    const TRuntimeNode stream(source.Build(), false);
+    const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
+    const auto type = StreamInput ? pb.NewStreamType(number) : pb.NewFlowType(number);
+    const auto handler = [&](ui32 index, TRuntimeNode items) {
+        if (index) {
+            return items;
+        }
+        TCallableBuilder yielding(*setup.Env, "TestYieldMidBufferHandler", pb.NewStreamType(number));
+        yielding.Add(StreamInput ? items : pb.FromFlow(items));
+        const TRuntimeNode result(yielding.Build(), false);
+        return StreamInput ? result : pb.ToFlow(result, {});
+    };
+    const auto switched = pb.Switch(input, {{{0U}, type, std::nullopt}, {{0U}, type, std::nullopt}}, handler, 0ULL, type);
+    const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+    const auto output = graph->GetValue();
+    NUdf::TUnboxedValue item;
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Ok);
+    UNIT_ASSERT_VALUES_EQUAL(item.Get<ui32>(), 7U);
+    // Stream confirms buffer exhaustion on the next input fetch. Flow has already advanced its cursor.
+    if constexpr (StreamInput) {
+        UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Yield);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Ok);
+    UNIT_ASSERT_VALUES_EQUAL(item.Get<ui32>(), 7U);
+    UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Finish);
+}
+
+template <bool LLVM, bool StreamInput>
+void CheckSwitchAbsentHandlers(ui32 distinctTags, ui32 rows) {
+    ui32 tagReads = 0;
+    TVector<TStreamScript> script;
+    for (ui32 i = 0; i < rows; ++i) {
+        script.emplace_back(TRejectedVariantMark{i % distinctTags, &tagReads});
+    }
+    size_t memoryBefore = 0, memoryAfter = 0;
+    std::get<TRejectedVariantMark>(script.front()).MemorySample = &memoryBefore;
+    std::get<TRejectedVariantMark>(script.back()).MemorySample = &memoryAfter;
+    TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+    auto& pb = *setup.PgmBuilder;
+    const auto number = NTest::ConvertToMinikqlType<ui32>(pb);
+    const auto variant = pb.NewVariantType(pb.NewTupleType(TVector<TType*>(distinctTags + 1, number)));
+    TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variant));
+    const TRuntimeNode stream(source.Build(), false);
+    const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
+    const auto type = StreamInput ? pb.NewStreamType(number) : pb.NewFlowType(number);
+    const TVector<TSwitchInput> handlers(8, {{distinctTags}, type, std::nullopt});
+    const auto constant = [&](ui32, TRuntimeNode) {
+        const auto marker = NTest::ConvertValueToLiteralNode(pb, TVector<ui32>{42U});
+        return StreamInput ? pb.Iterator(marker, {}) : pb.ToFlow(marker, {});
+    };
+    const auto switched = pb.Switch(input, handlers, constant, 0ULL, type);
+    const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+    NUdf::TUnboxedValue item;
+    UNIT_ASSERT_VALUES_EQUAL(graph->GetValue().Fetch(item), NUdf::EFetchStatus::Finish);
+    UNIT_ASSERT_VALUES_EQUAL(tagReads, script.size());
+    UNIT_ASSERT_VALUES_EQUAL(memoryAfter, memoryBefore);
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchAlternatingTagsWithAbsentHandlers, LLVM, StreamInput) {
+    CheckSwitchAbsentHandlers<LLVM, StreamInput>(2, 128);
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchIndexSkipsUnsubscribedTags, LLVM, StreamInput) {
+    CheckSwitchAbsentHandlers<LLVM, StreamInput>(4096, 4096);
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchOverlappingHandlerRanges, LLVM, StreamInput) {
+    using TItem = std::variant<ui32, TStringBuf>;
+    TSetup<LLVM> setup;
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+    TProgramBuilder& pb = *setup.PgmBuilder;
+    const auto number = NTest::ConvertToMinikqlType<ui32>(pb);
+    const auto string = NTest::ConvertToMinikqlType<TStringBuf>(pb);
+    const auto variant = pb.NewVariantType(pb.NewTupleType({number, string, number}));
+    const auto list = pb.NewList(variant, {
+                                              pb.NewVariant(pb.NewDataLiteral<ui32>(1), 0U, variant),
+                                              pb.NewVariant(pb.NewDataLiteral<ui32>(2), 2U, variant),
+                                              pb.NewVariant(NTest::ConvertValueToLiteralNode(pb, TStringBuf("shared")), 1U, variant),
+                                          });
+    const auto input = StreamInput ? pb.Iterator(list, {}) : pb.ToFlow(list, {});
+    const auto itemType = NTest::ConvertToMinikqlType<TItem>(pb);
+    const auto type = StreamInput ? pb.NewStreamType(itemType) : pb.NewFlowType(itemType);
+    const auto identity = [](ui32, TRuntimeNode items) { return items; };
+    const auto switched = pb.Switch(input, {{{0U, 1U}, type, std::nullopt}, {{2U, 1U}, type, std::nullopt}},
+                                    identity, 0ULL, type);
+    const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+    AssertUnboxedValueElementEqual(graph->GetValue(), NYql::NUdf::TUnboxedValueComparatorStreamView<TItem>({
+                                                          TItem{1U},
+                                                          TItem{TStringBuf("shared")},
+                                                          TItem{2U},
+                                                          TItem{TStringBuf("shared")},
+                                                      }));
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchCachedSeekAcrossYield, LLVM, StreamInput) {
+    // Tags above the inline variant limit force boxed payload extraction.
+    const TString first = "first matching payload retained across a yield";
+    const TString second = "second matching payload retained after finish";
+    ui32 trailingTagReads = 0;
+    const TVector<TStreamScript> script = {
+        TTaggedString{0, "a"},
+        TTaggedString{0, "b"},
+        TTaggedString{0, "c"},
+        TTaggedString{63, first},
+        TRejectedVariantMark{65, &trailingTagReads},
+        TYieldMark{},
+        TTaggedString{0, "d"},
+        TTaggedString{64, second},
+        TRejectedVariantMark{65, &trailingTagReads},
+    };
+    TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
+    auto& pb = *setup.PgmBuilder;
+    const auto stringType = NTest::ConvertToMinikqlType<TStringBuf>(pb);
+    const TVector<TType*> alternatives(66, stringType);
+    const auto variant = pb.NewVariantType(pb.NewTupleType(alternatives));
+    TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variant));
+    const TRuntimeNode stream(source.Build(), false);
+    const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
+    const auto type = StreamInput ? pb.NewStreamType(stringType) : pb.NewFlowType(stringType);
+    const auto identity = [](ui32, TRuntimeNode items) { return items; };
+    const auto switched = pb.Switch(input, {{{63U}, type, std::nullopt}, {{64U}, type, std::nullopt},
+                                            {{64U}, type, std::nullopt}}, identity, 0ULL, type);
+    const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+    AssertUnboxedValueElementEqual(graph->GetValue(), NYql::NUdf::TUnboxedValueComparatorStreamView<TString>({first, second, second}));
+    // Only the shared index reads the trailing tag in each buffer.
+    UNIT_ASSERT_VALUES_EQUAL(trailingTagReads, 2U);
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchConstantHandlersWithEmptyAlternatives, LLVM, StreamInput) {
+    using TItem = std::variant<ui32, TStringBuf>;
+    for (bool fixedSwitchBehavior : {false, true}) {
+        for (ui32 populated : {0U, 1U}) {
+            TSetup<LLVM> setup;
+            setup.RuntimeSettings->FixedSwitchBehavior.Set(fixedSwitchBehavior);
+            auto& pb = *setup.PgmBuilder;
+            const auto value = populated == 0 ? TItem{17U} : TItem{TStringBuf("present")};
+            const auto list = NTest::ConvertValueToLiteralNode(pb, TVector<TItem>{value});
+            const auto input = StreamInput ? pb.Iterator(list, {}) : pb.ToFlow(list, {});
+            const auto seqType = [&](TType* item) { return StreamInput ? pb.NewStreamType(item) : pb.NewFlowType(item); };
+            const auto numbers = seqType(NTest::ConvertToMinikqlType<ui32>(pb));
+            const auto strings = seqType(NTest::ConvertToMinikqlType<TStringBuf>(pb));
+            const auto handler = [&](ui32 index, TRuntimeNode) {
+                const auto marker = NTest::ConvertValueToLiteralNode(pb, TVector<ui32>{index});
+                return StreamInput ? pb.Iterator(marker, {}) : pb.ToFlow(marker, {});
+            };
+            const auto switched = pb.Switch(input, {{{0U}, numbers, std::nullopt}, {{1U}, strings, std::nullopt}},
+                                            handler, 0ULL, numbers);
+            const auto graph = setup.BuildGraph(StreamInput ? switched : pb.FromFlow(switched));
+            // A clone must use the Switch behavior selected when its pattern was built.
+            const auto cloneSettings = NYql::MakeRuntimeSettingsMutable();
+            cloneSettings->FixedSwitchBehavior.Set(!fixedSwitchBehavior);
+            const TComputationOptsFull cloneOpts(setup.StatsRegistry.Get(), setup.Alloc.Ref(), *setup.Env,
+                                                 *setup.RandomProvider, *setup.TimeProvider, NUdf::EValidatePolicy::Exception,
+                                                 nullptr, setup.CountersProvider, nullptr, NYql::UnknownLangVersion,
+                                                 cloneSettings, NUdf::EBridgeMode::None, {});
+            const auto clone = setup.Pattern->Clone(cloneOpts);
+            const auto output = clone->GetValue();
+            NUdf::TUnboxedValue item;
+            const auto expected = fixedSwitchBehavior ? TVector<ui32>{populated} : TVector<ui32>{0U, 1U};
+            for (auto index : expected) {
+                UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Ok);
+                UNIT_ASSERT_VALUES_EQUAL(item.Get<ui32>(), index);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(output.Fetch(item), NUdf::EFetchStatus::Finish);
+        }
+    }
+}
+
 Y_UNIT_TEST_LLVM(TestStreamOfVariantsSwap) {
     TSetup<LLVM> setup;
     TProgramBuilder& pb = *setup.PgmBuilder;
@@ -580,7 +889,8 @@ Y_UNIT_TEST_QUAD(TestSwitchDoesNotPropagateStaleYield, LLVM, StreamInput) {
     UNIT_ASSERT_VALUES_EQUAL(yieldCount, 0U);
 }
 
-Y_UNIT_TEST_QUAD(TestSwitchFinishesWhenHandlerStops, LLVM, StreamInput) {
+template <bool LLVM, bool StreamInput>
+void CheckSwitchFinishesWhenHandlerStops(bool fixed) {
     const TVector<TStreamScript> script = {
         TVarValue{std::in_place_type<ui32>, 1U},
         TVarValue{std::in_place_type<ui32>, 2U},
@@ -590,6 +900,7 @@ Y_UNIT_TEST_QUAD(TestSwitchFinishesWhenHandlerStops, LLVM, StreamInput) {
         TYieldMark{},
     };
     TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(fixed);
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto intType = NTest::ConvertToMinikqlType<ui32>(pb);
@@ -636,13 +947,20 @@ Y_UNIT_TEST_QUAD(TestSwitchFinishesWhenHandlerStops, LLVM, StreamInput) {
     UNIT_ASSERT_VALUES_EQUAL(yieldCount, 0U);
 }
 
-Y_UNIT_TEST_QUAD(TestSwitchWaitsForHandlerDataAfterInputFinish, LLVM, StreamInput) {
+Y_UNIT_TEST_QUAD(TestSwitchFinishesWhenHandlerStops, LLVM, StreamInput) {
+    CheckSwitchFinishesWhenHandlerStops<LLVM, StreamInput>(false);
+    CheckSwitchFinishesWhenHandlerStops<LLVM, StreamInput>(true);
+}
+
+template <bool LLVM, bool StreamInput>
+void CheckSwitchWaitsForHandlerDataAfterInputFinish(bool fixed) {
     const TVector<TStreamScript> script = {
         TVarValue{std::in_place_type<ui32>, 1U},
         TVarValue{std::in_place_type<ui32>, 2U},
         TVarValue{std::in_place_type<ui32>, 3U},
     };
     TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(fixed);
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto intType = NTest::ConvertToMinikqlType<ui32>(pb);
@@ -680,13 +998,20 @@ Y_UNIT_TEST_QUAD(TestSwitchWaitsForHandlerDataAfterInputFinish, LLVM, StreamInpu
     AssertUnboxedValueElementEqual(graph->GetValue(), NYql::NUdf::TUnboxedValueComparatorStreamView<ui32>({1U, 2U, 3U}));
 }
 
-Y_UNIT_TEST_QUAD(TestSwitchKeepsBufferOnHandlerYield, LLVM, StreamInput) {
+Y_UNIT_TEST_QUAD(TestSwitchWaitsForHandlerDataAfterInputFinish, LLVM, StreamInput) {
+    CheckSwitchWaitsForHandlerDataAfterInputFinish<LLVM, StreamInput>(false);
+    CheckSwitchWaitsForHandlerDataAfterInputFinish<LLVM, StreamInput>(true);
+}
+
+template <bool LLVM, bool StreamInput>
+void CheckSwitchKeepsBufferOnHandlerYield(bool fixed) {
     const TVector<TStreamScript> script = {
         TVarValue{std::in_place_type<ui32>, 1U},
         TVarValue{std::in_place_type<ui32>, 2U},
         TVarValue{std::in_place_type<ui32>, 3U},
     };
     TSetup<LLVM> setup(GetSwitchTestFactory(script, 1U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(fixed);
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto intType = NTest::ConvertToMinikqlType<ui32>(pb);
@@ -724,7 +1049,13 @@ Y_UNIT_TEST_QUAD(TestSwitchKeepsBufferOnHandlerYield, LLVM, StreamInput) {
     AssertUnboxedValueElementEqual(graph->GetValue(), NYql::NUdf::TUnboxedValueComparatorStreamView<ui32>({1U, 2U, 3U}));
 }
 
-Y_UNIT_TEST_QUAD(TestSwitchDoesNotRereadBufferOnYield, LLVM, StreamInput) {
+Y_UNIT_TEST_QUAD(TestSwitchKeepsBufferOnHandlerYield, LLVM, StreamInput) {
+    CheckSwitchKeepsBufferOnHandlerYield<LLVM, StreamInput>(false);
+    CheckSwitchKeepsBufferOnHandlerYield<LLVM, StreamInput>(true);
+}
+
+template <bool LLVM, bool StreamInput>
+void CheckSwitchDoesNotRereadBufferOnYield(bool fixed) {
     const TVector<TStreamScript> script = {
         TVarValue{std::in_place_type<ui32>, 1U},
         TVarValue{std::in_place_type<TString>, "a"},
@@ -733,6 +1064,7 @@ Y_UNIT_TEST_QUAD(TestSwitchDoesNotRereadBufferOnYield, LLVM, StreamInput) {
         TVarValue{std::in_place_type<TString>, "b"},
     };
     TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
+    setup.RuntimeSettings->FixedSwitchBehavior.Set(fixed);
     TProgramBuilder& pb = *setup.PgmBuilder;
 
     const auto intType = NTest::ConvertToMinikqlType<ui32>(pb);
@@ -784,6 +1116,11 @@ Y_UNIT_TEST_QUAD(TestSwitchDoesNotRereadBufferOnYield, LLVM, StreamInput) {
                                                                                                                 TVarValue{std::in_place_type<TString>, "a"},
                                                                                                                 TVarValue{std::in_place_type<ui32>, 2U},
                                                                                                                 TVarValue{std::in_place_type<TString>, "b"}}));
+}
+
+Y_UNIT_TEST_QUAD(TestSwitchDoesNotRereadBufferOnYield, LLVM, StreamInput) {
+    CheckSwitchDoesNotRereadBufferOnYield<LLVM, StreamInput>(false);
+    CheckSwitchDoesNotRereadBufferOnYield<LLVM, StreamInput>(true);
 }
 
 Y_UNIT_TEST_QUAD(TestNestedSwitch, LLVM, StreamInput) {

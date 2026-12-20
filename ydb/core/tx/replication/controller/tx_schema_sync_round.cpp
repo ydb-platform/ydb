@@ -1,9 +1,12 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
+#include "util.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -66,6 +69,7 @@ public:
                 // A root that is not a directory cannot be followed: fall back to the fixed set of today.
                 Replication->DisableSchemaSync();
                 FellBack = true;
+                FailAllHeldTargets(db, ctx);
                 EraseSchemaSync(db, rid, state);
                 state = {};
                 db.Table<Schema::Replications>().Key(rid).Update(
@@ -73,6 +77,7 @@ public:
                 YDB_LOG_NOTICE_CTX(ctx, "Schema sync disabled", {"rid", rid}, {"reason", result.Error});
                 return true;
             }
+            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
             state.RoundIssue = result.Error;
             PersistSchemaSyncState(db, rid, state);
             return true;
@@ -82,6 +87,7 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            state.NotReplicatedCount = result.NotReplicated.size();
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
@@ -172,13 +178,43 @@ private:
         YDB_LOG_NOTICE_CTX(ctx, "Schema object joined", {"rid", rid}, {"srcPath", object.SrcPath}, {"tid", objectTid});
     }
 
+    std::optional<THashMap<ui64, TVector<ui64>>> HeldByTable; // held target ids by base table id, built once a round
+
     // The table is still the one we replicate: the held worker error was real.
     void FailHeldTargets(NIceDb::TNiceDb& db, const TSchemaObject& object, ui64 roundId, const TActorContext& ctx) {
         if (!Replication->HasHeldTargets()) {
             return;
         }
+        if (!HeldByTable) {
+            HeldByTable.emplace();
+            const auto targets = Replication->GetTargets();
+            THashMap<TString, ui64> tableBySrcPath; // first match wins, as in FindBaseTableTarget
+            for (const auto* target : targets) {
+                if (target->GetKind() == TReplication::ETargetKind::Table) {
+                    tableBySrcPath.emplace(CanonizePath(target->GetSrcPath()), target->GetId());
+                }
+            }
+            for (const auto* target : targets) {
+                if (!Replication->IsTargetHeld(target->GetId())) {
+                    continue;
+                }
+                ui64 tableId = target->GetId();
+                if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
+                    const auto* id = tableBySrcPath.FindPtr(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))));
+                    if (!id) {
+                        continue;
+                    }
+                    tableId = *id;
+                }
+                (*HeldByTable)[tableId].push_back(target->GetId());
+            }
+        }
+        const auto* held = HeldByTable->FindPtr(object.TargetId);
+        if (!held) {
+            return;
+        }
         const auto rid = Replication->GetId();
-        for (const auto tid : Self->CollectSchemaObjectTargets(*Replication, object)) {
+        for (const auto tid : *held) {
             if (!Replication->CanConfirmHold(tid, roundId)) {
                 continue;
             }
@@ -202,41 +238,53 @@ private:
         }
     }
 
-    // Never Block: that would remove the target and drop the destination topic.
-    void FailTopicTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
-        auto* target = Replication->FindTarget(object.TargetId);
-        if (!target || target->GetDstState() == TReplication::EDstState::Error
-            || target->GetDstState() == TReplication::EDstState::Removing)
-        {
-            return;
-        }
-        if (target->GetDstState() == TReplication::EDstState::Creating
-            || (target->GetDstState() == TReplication::EDstState::Alter && !target->GetDstPathId()))
-        {
-            // Stopping the create could leave a proposed mirror topic that no target refers to.
-            WalkAgain = true;
-            return;
-        }
+    // No round will decide a hold any more: each held worker error fails as it would without schema sync.
+    void FailAllHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
         const auto rid = Replication->GetId();
-        target->SetDstState(TReplication::EDstState::Error);
-        target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
-        Self->SetReplicationError(*Replication, *target);
-        object.Issue = target->GetIssue();
-        PersistSchemaObject(db, rid, object);
-        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
-            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
-            NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-        db.Table<Schema::Replications>().Key(rid).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
-        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", rid}, {"tid", target->GetId()},
-            {"srcPath", object.SrcPath}, {"reason", reason});
+        for (auto* target : Replication->GetTargets()) {
+            auto error = Replication->ReleaseHeldTarget(target->GetId());
+            if (!error) {
+                continue;
+            }
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).UpdateToNull<Schema::Targets::HeldError>();
+            if (target->GetDstState() == TReplication::EDstState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(*error);
+            Self->SetReplicationError(*Replication, *target);
+            FailedTargets.emplace_back(rid, target->GetId());
+            db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            db.Table<Schema::Replications>().Key(rid).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            YDB_LOG_ERROR_CTX(ctx, "Held worker error failed by the fallback", {"rid", rid}, {"tid", target->GetId()},
+                {"error", *error});
+        }
+    }
+
+    void UpdateTopicIssue(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+        TString issue;
+        if (reason) {
+            issue = TStringBuilder() << "Source topic cannot be followed: " << reason;
+            TruncatedIssue(issue);
+        }
+        if (object.Issue == issue) {
+            return;
+        }
+        object.Issue = std::move(issue);
+        PersistSchemaObject(db, Replication->GetId(), object);
+        if (object.Issue) {
+            YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", Replication->GetId()},
+                {"tid", object.TargetId}, {"srcPath", object.SrcPath}, {"reason", reason});
+        }
     }
 
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
-        if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount
-            || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
+        if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
         {
             return;
         }
@@ -263,15 +311,139 @@ private:
     }
 
 
+    // Every target made with a catalog has a row, so an unlinked one was made before it (rolling upgrade).
+    std::optional<THashMap<TString, TVector<TReplication::ITarget*>>> LegacyTargets; // by canonical dst path
+    THashSet<ui64> AdoptionDeferred;
+
+    // Unlinked targets this walk did not defer cannot be adopted: their probe and held worker errors go on.
+    void ClassifyUnlinked(NIceDb::TNiceDb& db, TSchemaSyncState& state, const THashMap<TString, const TSeenObject*>& seenByPath,
+            const THashSet<TString>& indeterminate, ui64 roundId, const TActorContext& ctx)
+    {
+        THashSet<ui64> linked;
+        state.Identified.clear();
+        for (const auto& [_, object] : state.Objects) {
+            linked.insert(object.TargetId);
+            if (object.TargetId && object.SrcIdentity) {
+                state.Identified.insert(object.TargetId);
+            }
+        }
+        state.Unadoptable.clear();
+        for (auto* target : Replication->GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::IndexTable || linked.contains(target->GetId())
+                || AdoptionDeferred.contains(target->GetId()))
+            {
+                continue;
+            }
+            const auto srcPath = CanonizePath(target->GetSrcPath());
+            const auto* seen = seenByPath.Value(srcPath, nullptr);
+            if ((seen && !seen->Finished) || indeterminate.contains(srcPath)) {
+                continue;
+            }
+            state.Unadoptable.insert(target->GetId());
+            FailHeldTargets(db, TSchemaObject{.TargetId = target->GetId()}, roundId, ctx);
+        }
+    }
+
+    TVector<TReplication::ITarget*>& LegacyTargetsAt(const TString& dstPath) {
+        if (!LegacyTargets) {
+            LegacyTargets.emplace();
+            THashSet<ui64> linked;
+            for (const auto& [_, object] : Replication->GetSchemaSync().Objects) {
+                linked.insert(object.TargetId);
+            }
+            for (auto* target : Replication->GetTargets()) {
+                if ((target->GetKind() == TReplication::ETargetKind::Table || target->GetKind() == TReplication::ETargetKind::Topic)
+                    && !linked.contains(target->GetId())
+                    && target->GetDstState() != TReplication::EDstState::Removing
+                    && target->GetStreamState() != TReplication::EStreamState::Removing
+                    && target->GetStreamState() != TReplication::EStreamState::Removed)
+                {
+                    (*LegacyTargets)[CanonizePath(target->GetDstPath())].push_back(target);
+                }
+            }
+        }
+        return (*LegacyTargets)[CanonizePath(dstPath)];
+    }
+
+    // True when the row must not join: adopted (index targets follow the base table) or destination used outside the catalog.
+    bool TryAdopt(TSchemaObject& row, const TSeenObject& seen, const TActorContext& ctx) {
+        auto& legacy = LegacyTargetsAt(row.DstPath);
+        if (legacy.empty() || IsDstPathHeld(row)) {
+            return false;
+        }
+        auto* target = legacy.size() == 1 ? legacy.front() : nullptr;
+        if (!target || target->GetKind() != row.Kind || CanonizePath(target->GetSrcPath()) != row.SrcPath) {
+            row.Issue = "Destination path is used by a target outside the catalog";
+            return true;
+        }
+        if (!seen.Targets || (row.Kind == TReplication::ETargetKind::Table && !seen.DstIndexes)) {
+            row.Issue = seen.Issue; // e.g. a source index build
+            AdoptionDeferred.insert(target->GetId());
+            return true; // not described: wait for a round that does
+        }
+        const bool streamSeen = target->GetKind() == TReplication::ETargetKind::Topic
+            ? IsTopicConsumerListed(seen.Streams, seen.ReplicationConsumer, target->GetStreamConsumerName())
+            : IsIn(seen.Streams, target->GetStreamName());
+        const bool streamReady = target->GetStreamState() == TReplication::EStreamState::Ready;
+        if (streamReady && !streamSeen && target->GetKind() == TReplication::ETargetKind::Topic
+            && IsTopicConsumerUnmarked(seen.Streams, seen.ReplicationConsumer, target->GetStreamConsumerName()))
+        {
+            // Neither the same source nor a new one: replacing could drop a healthy mirror, so the target stays as is.
+            row.Issue = TStringBuilder() << "Cannot tell whether the source topic is still replicated: consumer "
+                << target->GetStreamConsumerName() << " is not marked by _ydb_replication_consumer";
+            return true;
+        }
+        if (streamReady && !streamSeen && !Ev->Get()->LegacyReadyStreams.contains(target->GetId())) {
+            AdoptionDeferred.insert(target->GetId());
+            return true; // Ready after the describe: a pending row makes the next walk confirm it
+        }
+        legacy.clear();
+        // A stream missing from the source means an earlier incarnation: the unknown identity makes the next walk replace it.
+        const bool sameSource = !streamReady || streamSeen;
+        row.TargetId = target->GetId();
+        ++DstHolders[row.DstPath];
+        row.SrcIdentity = sameSource ? seen.Identity : TString();
+        if (!sameSource) {
+            Replication->RequestSchemaRound();
+        }
+        row.PartitionCount = 0; // the destination's count is unknown: TryJoin follows the source one
+        if (seen.DstIndexes) {
+            TVector<TString> skipped;
+            for (const auto& index : seen.Indexes) {
+                if (!IsIn(*seen.DstIndexes, index)) {
+                    skipped.push_back(index);
+                }
+            }
+            Sort(skipped);
+            SetNotReplicatedIndexes(row, skipped);
+        }
+        row.State = ESchemaObjectState::Active;
+        row.Issue.clear();
+        YDB_LOG_NOTICE_CTX(ctx, "Legacy target adopted", {"rid", Replication->GetId()}, {"srcPath", row.SrcPath},
+            {"tid", row.TargetId}, {"sameSource", sameSource});
+        return true;
+    }
+
     void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& seen,
             const TActorContext& ctx)
     {
+        if (TryAdopt(row, seen, ctx)) {
+            if (row.Kind == TReplication::ETargetKind::Topic && row.TargetId && row.SrcIdentity) {
+                UpdateTopicIssue(db, row, seen.Issue, ctx);
+                if (!seen.Issue) {
+                    FollowPartitions(db, row, seen, ctx);
+                }
+            }
+            return;
+        }
         if (IsDstPathHeld(row)) {
             row.Issue = "Destination path is held by an earlier object";
         } else if (row.State == ESchemaObjectState::Blocked && !IsBlockedRetryDue(row, Now)) {
             return;
-        } else if (!seen.Targets && seen.Issue) {
-            row.Issue = seen.Issue;
+        } else if (row.Kind == TReplication::ETargetKind::Topic && !AppData()->FeatureFlags.GetEnableTopicReplication()) {
+            row.Issue = "Topic replication is disabled by EnableTopicReplication";
+        } else if (seen.Issue && (!seen.Targets || row.Kind == TReplication::ETargetKind::Topic)) {
+            row.Issue = seen.Issue; // a topic described only for adoption must not join
         } else if (CanJoin(state) && seen.Targets) {
             Join(db, row, seen, ctx);
         }
@@ -340,11 +512,12 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (seen->Issue && object.Kind == TReplication::ETargetKind::Topic) {
+                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
                     // A table's issue only explains a deferred join.
-                    FailTopicTarget(db, object, seen->Issue, ctx);
-                } else {
-                    FollowPartitions(db, object, *seen, ctx);
+                    UpdateTopicIssue(db, object, seen->Issue, ctx);
+                    if (!seen->Issue) {
+                        FollowPartitions(db, object, *seen, ctx);
+                    }
                 }
                 continue;
             }
@@ -409,6 +582,8 @@ private:
             TryJoin(db, state, row, seen, ctx);
             PersistSchemaObject(db, rid, row);
         }
+
+        ClassifyUnlinked(db, state, seenByPath, result.Indeterminate, result.RoundId, ctx);
     }
 
 }; // TTxSchemaSyncRoundResult
@@ -421,6 +596,17 @@ TSchemaObject* TController::FindSchemaObject(TReplication& replication, const TR
         ? replication.FindBaseTableTarget(target)
         : &target;
     return table ? replication.GetSchemaSync().FindByTargetId(table->GetId()) : nullptr;
+}
+
+bool TController::AwaitsAdoption(TReplication& replication, const TReplication::ITarget& target) const {
+    if (!IsSchemaSync(replication.GetConfig())) {
+        return false;
+    }
+    const auto* table = target.GetKind() == TReplication::ETargetKind::IndexTable
+        ? replication.FindBaseTableTarget(target)
+        : &target;
+    auto& state = replication.GetSchemaSync();
+    return table && !state.FindByTargetId(table->GetId()) && !state.Unadoptable.contains(table->GetId());
 }
 
 TVector<ui64> TController::CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const {
@@ -592,6 +778,39 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     }
     EraseSchemaSync(db, replication.GetId(), replication.GetSchemaSync());
     replication.GetSchemaSync() = {};
+}
+
+void TController::UpdateSchemaSyncCounters(ui64 rid) {
+    auto replication = Find(rid);
+    if (!replication || !IsSchemaSync(replication->GetConfig())) {
+        SchemaSyncCounts.erase(rid);
+        return UpdateSchemaSyncCounters();
+    }
+    const auto& state = replication->GetSchemaSync();
+    TSchemaSyncCounts counts;
+    counts.FailedTargets = CountFailedTargets(*replication);
+    counts.NotReplicatedObjects = state.NotReplicatedCount;
+    for (const auto& [_, object] : state.Objects) {
+        counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
+        counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;
+        counts.PendingObjects += object.State == ESchemaObjectState::Pending;
+    }
+    SchemaSyncCounts[rid] = counts;
+    UpdateSchemaSyncCounters();
+}
+
+void TController::UpdateSchemaSyncCounters() {
+    TSchemaSyncCounts total;
+    for (const auto& [_, counts] : SchemaSyncCounts) {
+        total.FailedTargets += counts.FailedTargets;
+        total.NotReplicatedObjects += counts.NotReplicatedObjects;
+        total.BlockedObjects += counts.BlockedObjects;
+        total.PendingObjects += counts.PendingObjects;
+    }
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_FAILED_TARGETS] = total.FailedTargets;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_NOT_REPLICATED_OBJECTS] = total.NotReplicatedObjects;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_BLOCKED_OBJECTS] = total.BlockedObjects;
+    TabletCounters->Simple()[COUNTER_SCHEMA_SYNC_PENDING_OBJECTS] = total.PendingObjects;
 }
 
 void TController::RunTxSchemaSyncRoundResult(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActorContext& ctx) {

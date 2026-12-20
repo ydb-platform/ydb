@@ -6,8 +6,6 @@
 
 #include <yt/yt/core/ytree/public.h>
 
-#include <yt/yt_proto/yt/client/misc/proto/signature.pb.h>
-
 #include <vector>
 
 namespace NYT::NSignature {

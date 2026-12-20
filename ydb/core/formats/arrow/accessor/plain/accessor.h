@@ -4,6 +4,7 @@
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -24,7 +25,7 @@ protected:
         return TLocalDataAddress(Array, 0, 0);
     }
     virtual std::shared_ptr<arrow::Scalar> DoGetScalar(const ui32 index) const override {
-        return NArrow::TStatusValidator::GetValid(Array->GetScalar(index));
+        return NArrow::TStatusValidator::GetValidOrThrow(Array->GetScalar(index));
     }
     virtual TMinMax DoGetMinMaxScalars() const override;
     virtual std::shared_ptr<IChunkedArray> DoISlice(const ui32 offset, const ui32 count) const override {
@@ -60,8 +61,8 @@ public:
     }
 
     static std::shared_ptr<arrow::Array> BuildArrayFromScalar(const std::shared_ptr<arrow::Scalar>& scalar) {
-        YDB_LOG_VERIFY(scalar);
-        return TStatusValidator::GetValid(arrow::MakeArrayFromScalar(*scalar, 1));
+        YDB_LOG_VERIFY_OR_THROW(scalar);
+        return TStatusValidator::GetValidOrThrow(arrow::MakeArrayFromScalar(*scalar, 1));
     }
 
     static std::shared_ptr<arrow::Array> BuildArrayFromOptionalScalar(
@@ -86,12 +87,12 @@ public:
         template <class TAppender>
         void AddAt(const ui32 recordIndex, const TAppender& append) {
             if (LastRecordIndex) {
-                YDB_LOG_VERIFY(*LastRecordIndex < recordIndex,
+                YDB_LOG_VERIFY_OR_THROW(*LastRecordIndex < recordIndex,
                     {"last", LastRecordIndex},
                     {"index", recordIndex});
-                TStatusValidator::Validate(Builder->AppendNulls(recordIndex - *LastRecordIndex - 1));
+                TStatusValidator::ValidateOrThrow(Builder->AppendNulls(recordIndex - *LastRecordIndex - 1));
             } else {
-                TStatusValidator::Validate(Builder->AppendNulls(recordIndex));
+                TStatusValidator::ValidateOrThrow(Builder->AppendNulls(recordIndex));
             }
             append(*Builder);
             LastRecordIndex = recordIndex;
@@ -100,21 +101,21 @@ public:
     public:
         TPlainBuilderBase(std::unique_ptr<arrow::ArrayBuilder> builder)
             : Builder(std::move(builder)) {
-            YDB_LOG_VERIFY(!!Builder);
+            YDB_LOG_VERIFY_OR_THROW(!!Builder);
         }
 
         void AddNull(const ui32 recordIndex) {
-            AddAt(recordIndex, [](arrow::ArrayBuilder& builder) { TStatusValidator::Validate(builder.AppendNull()); });
+            AddAt(recordIndex, [](arrow::ArrayBuilder& builder) { TStatusValidator::ValidateOrThrow(builder.AppendNull()); });
         }
 
         std::shared_ptr<IChunkedArray> Finish(const ui32 recordsCount) {
             if (LastRecordIndex) {
-                YDB_LOG_VERIFY(*LastRecordIndex < recordsCount,
+                YDB_LOG_VERIFY_OR_THROW(*LastRecordIndex < recordsCount,
                     {"last", LastRecordIndex},
                     {"count", recordsCount});
-                TStatusValidator::Validate(Builder->AppendNulls(recordsCount - *LastRecordIndex - 1));
+                TStatusValidator::ValidateOrThrow(Builder->AppendNulls(recordsCount - *LastRecordIndex - 1));
             } else {
-                TStatusValidator::Validate(Builder->AppendNulls(recordsCount));
+                TStatusValidator::ValidateOrThrow(Builder->AppendNulls(recordsCount));
             }
             return std::make_shared<TTrivialArray>(NArrow::FinishBuilder(std::move(Builder)));
         }
@@ -133,7 +134,7 @@ public:
 
         template <class TValue>
         void AddValue(const ui32 recordIndex, const TValue& value) {
-            AddAt(recordIndex, [&](arrow::ArrayBuilder& builder) { YDB_LOG_VERIFY(NArrow::Append<TArrowDataType>(builder, value)); });
+            AddAt(recordIndex, [&](arrow::ArrayBuilder& builder) { YDB_LOG_VERIFY_OR_THROW(NArrow::Append<TArrowDataType>(builder, value)); });
         }
     };
 
@@ -174,7 +175,7 @@ protected:
 
     virtual std::shared_ptr<arrow::Scalar> DoGetScalar(const ui32 index) const override {
         auto chunk = GetChunkSlow(index);
-        return NArrow::TStatusValidator::GetValid(chunk.GetArray()->GetScalar(chunk.GetAddress().GetLocalIndex(index)));
+        return NArrow::TStatusValidator::GetValidOrThrow(chunk.GetArray()->GetScalar(chunk.GetAddress().GetLocalIndex(index)));
     }
 
     virtual std::shared_ptr<IChunkedArray> DoISlice(const ui32 offset, const ui32 count) const override {

@@ -10,6 +10,7 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_monitoring.pb.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/scope.h>
@@ -47,10 +48,11 @@ TRpcResult Rpc(EYdbMethod method = EYdbMethod::PlainState) {
 
 NYdb::NBridge::TGetClusterStateResult State(
     std::vector<NYdb::NBridge::TPileStateUpdate> piles = {{"a", NYdb::NBridge::EPileState::PRIMARY}, {"b", NYdb::NBridge::EPileState::SYNCHRONIZED}},
-    std::optional<NYdb::NBridge::TPileConnectivityReport> connectivity = std::nullopt)
+    std::optional<NYdb::NBridge::TPileConnectivityReport> connectivity = std::nullopt,
+    NYdb::NBridge::TPendingPileOperation::EKind pendingKind = NYdb::NBridge::TPendingPileOperation::EKind::REMOVE)
 {
     return NYdb::NBridge::TGetClusterStateResult(Status(), std::move(piles), 42, true,
-        NYdb::NBridge::TPendingPileOperation{"", NYdb::NBridge::TPendingPileOperation::EKind::REMOVE, "retry"},
+        NYdb::NBridge::TPendingPileOperation{"", pendingKind, "retry"},
         std::move(connectivity));
 }
 
@@ -77,6 +79,8 @@ struct TWireCapture {
     std::chrono::system_clock::time_point Deadline;
     bool DatabaseHeader = false;
     TString AuthTicket;
+    TString FetchConfigAuthTicket;
+    TString ListEndpointsAuthTicket;
     size_t Updates = 0;
 };
 
@@ -91,11 +95,12 @@ public:
     // Answers the next call with this operation status, then SUCCESS again.
     Ydb::StatusIds::StatusCode NextStatus = Ydb::StatusIds::SUCCESS;
     std::atomic<bool> HangSelfCheck{false};
-    std::atomic<bool> SelfCheckEntered{false};
+    NThreading::TPromise<bool> SelfCheckEntered;
     bool EchoSelfCheckToken = false;
     std::atomic<bool> HangDiscovery{false};
     bool DedicatedStorage = false;
     bool IncludeHotStandby = false;
+    ui64 StateGeneration = 42;
     std::optional<ui16> IpEndpointPort;
 
     grpc::Status FetchConfig(grpc::ServerContext* context, const Ydb::Config::FetchConfigRequest* request,
@@ -103,7 +108,7 @@ public:
     {
         std::lock_guard lock(Mutex);
         Capture.Config = *request;
-        CaptureContext(*context);
+        CaptureContext(*context, Capture.FetchConfigAuthTicket);
         Ydb::Config::FetchConfigResult result;
         auto* entry = result.add_config();
         entry->mutable_identity()->mutable_main();
@@ -128,7 +133,7 @@ public:
         {
             std::lock_guard lock(Mutex);
             Capture.Discovery = *request;
-            CaptureContext(*context);
+            CaptureContext(*context, Capture.ListEndpointsAuthTicket);
         }
         while (HangDiscovery && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -205,7 +210,7 @@ public:
             status = std::exchange(NextStatus, Ydb::StatusIds::SUCCESS);
         }
         Ydb::Bridge::GetClusterStateResult result;
-        result.set_generation(42);
+        result.set_generation(StateGeneration);
         auto* a = result.add_pile_states();
         a->set_pile_name("a");
         a->set_state(Ydb::Bridge::PileState::PRIMARY);
@@ -219,7 +224,7 @@ public:
         }
         if (request->include_pile_connectivity()) {
             auto* report = result.mutable_pile_connectivity();
-            report->set_generation(42);
+            report->set_generation(StateGeneration);
             report->set_reporter_node_id(99);
             report->add_piles()->set_pile_name("a");
         }
@@ -246,7 +251,9 @@ public:
             }
             status = std::exchange(NextStatus, Ydb::StatusIds::SUCCESS);
         }
-        SelfCheckEntered = true;
+        if (SelfCheckEntered.Initialized()) {
+            SelfCheckEntered.TrySetValue(true);
+        }
         while (HangSelfCheck && !context->IsCancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -296,11 +303,17 @@ private:
     }
 
     void CaptureContext(const grpc::ServerContext& context) {
+        CaptureContext(context, Capture.AuthTicket);
+    }
+
+    void CaptureContext(const grpc::ServerContext& context, TString& authTicket) {
         Capture.Deadline = context.deadline();
         const auto& metadata = context.client_metadata();
         Capture.DatabaseHeader = metadata.find("x-ydb-database") != metadata.end();
         if (const auto it = metadata.find("x-ydb-auth-ticket"); it != metadata.end()) {
-            Capture.AuthTicket = TString(it->second.data(), it->second.size());
+            authTicket = TString(it->second.data(), it->second.size());
+        } else {
+            authTicket.clear();
         }
     }
 
@@ -376,7 +389,7 @@ void VerifyTokenPreparationExpiry(ui64 preparationSeconds) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
-    Y_UNIT_TEST(DiscoverySupportsDedicatedStorageWithoutDowngrade) {
+    Y_UNIT_TEST(DiscoveryRejectsDedicatedStorage) {
         TWireService service;
         service.DedicatedStorage = true;
         TString endpoint;
@@ -386,11 +399,9 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         const auto result = Await<TInventoryResult>([&](auto completed) {
             clients->Discover({endpoint, "a", 1}, std::move(completed));
         });
-        UNIT_ASSERT_C(result.Rpc.Success, result.Rpc.Status);
-        UNIT_ASSERT_VALUES_EQUAL(result.Endpoints.size(), 1);
-        const auto capture = service.ReadCapture();
-        UNIT_ASSERT(!capture.Config.all().has_add_blob_storage_and_domains_config());
-        UNIT_ASSERT_VALUES_EQUAL(capture.Discovery.database(), "/DedicatedRoot");
+        UNIT_ASSERT(result.Rpc.SdkStatus == NYdb::EStatus::PRECONDITION_FAILED);
+        UNIT_ASSERT(result.Endpoints.empty());
+        UNIT_ASSERT(service.ReadCapture().Discovery.database().empty());
         clients->Stop();
     }
 
@@ -414,16 +425,21 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT(!capture.Config.all().has_add_blob_storage_and_domains_config());
         UNIT_ASSERT_VALUES_EQUAL(capture.Config.operation_params().operation_timeout().seconds(), 1);
         UNIT_ASSERT_VALUES_EQUAL(capture.Discovery.database(), "/CustomRoot");
-        UNIT_ASSERT_VALUES_EQUAL(capture.AuthTicket, "discovery-token");
+        UNIT_ASSERT_VALUES_EQUAL_C(capture.FetchConfigAuthTicket, "discovery-token", "FetchConfig auth ticket");
+        UNIT_ASSERT_VALUES_EQUAL_C(capture.ListEndpointsAuthTicket, "discovery-token", "ListEndpoints auth ticket");
         // A newly registered pinned client can be used and is rejected after removal.
         TWireService second;
+        constexpr ui64 learnedGeneration = 43;
+        second.StateGeneration = learnedGeneration;
         TString learned;
         auto other = StartWireServer(second, learned);
         clients->AddEndpoint(ParseEndpoint(learned), "b");
         const auto state = Await<TStateResult>([&](auto completed) {
             clients->GetState({learned, "b", 8}, EYdbMethod::PlainState, std::move(completed));
         });
-        UNIT_ASSERT(state.Rpc.Success);
+        UNIT_ASSERT_C(state.Rpc.Success, state.Error);
+        UNIT_ASSERT_C(state.View, state.Error);
+        UNIT_ASSERT_VALUES_EQUAL(state.View->Generation, learnedGeneration);
         clients->RemoveEndpoint(learned);
         const auto removed = Await<TStateResult>([&](auto completed) {
             clients->GetState({learned, "b", 9}, EYdbMethod::PlainState, std::move(completed));
@@ -560,10 +576,6 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             "config: {storage_pool_types: [{kind: hdd}], " + names + "}"), "/Modern");
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase(
             "config: {storage_pool_types: [{kind: hdd}], domains_config: {domain: [{name: Old}]}}"), "/Old");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {" + names + "}",
-            "config: {storage_pool_types: [{kind: hdd}]}"), "/Modern");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {storage_pool_types: [], " + names + "}",
-            "config: {storage_pool_types: [{kind: hdd}]}"), "/Old");
     }
 
     Y_UNIT_TEST(DiscoveryIncludesPlaintextIpAliasesAndChecksTheirIdentity) {
@@ -583,6 +595,7 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         };
         const auto result = decode();
         UNIT_ASSERT_VALUES_EQUAL(result.Error, "");
+        UNIT_ASSERT_VALUES_EQUAL(result.Endpoints.size(), 3);
         std::set<TString> addresses;
         for (const auto& item : result.Endpoints) {
             addresses.insert(item.Endpoint.Uri);
@@ -606,11 +619,9 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domains_config: {domain: [{name: Other}]}}"), "/Other");
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {}"), "/Root");
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domain_name: Modern}"), "/Modern");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {}", "config: {domain_name: StorageRoot}"), "/StorageRoot");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domain_name: MainRoot}", "config: {domain_name: StorageRoot}"), "/MainRoot");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domains_config: {security_config: {}}}",
-            "config: {domains_config: {domain: [{name: StorageRoot}]}}"), "/Root");
-        for (const TString yaml : {"config: []", "config: {domains_config: {domain: [{name: a}, {name: b}]}}",
+        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domains_config: {security_config: {}}}"), "/Root");
+        for (const TString yaml : {"config: []", "config: {}\n---\nconfig: {domain_name: StorageRoot}",
+                "config: {domains_config: {domain: [{name: a}, {name: b}]}}",
                 "config: {domains_config: {domain: [{name: 'bad/path'}]}}", "!!broken secret"})
         {
             UNIT_ASSERT_EXCEPTION_CONTAINS(DiscoveryDatabase(yaml), yexception, "INVALID_DISCOVERY_CONFIG");
@@ -765,6 +776,22 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Kind, "REMOVE");
         UNIT_ASSERT_VALUES_EQUAL(result.View->Pending->Error, "retry");
         UNIT_ASSERT(!result.Connectivity);
+    }
+
+    Y_UNIT_TEST(StateApiReportsPendingRollback) {
+        using EKind = NYdb::NBridge::TPendingPileOperation::EKind;
+        const auto result = DecodeStateResult(
+            State({{"a", NYdb::NBridge::EPileState::PRIMARY}}, std::nullopt, EKind::ROLLBACK),
+            Rpc(), TRedactor(TLoadedCredentials{}));
+        UNIT_ASSERT_C(result.View, result.Error);
+
+        TSkipperSnapshot snapshot;
+        snapshot.Selection.View = result.View;
+        const auto response = RouteHttpRequest("GET", "/api/state", snapshot, TMonotonic::Now(), TInstant::Now());
+        UNIT_ASSERT_VALUES_EQUAL(response.Status, 200);
+        NJson::TJsonValue body;
+        UNIT_ASSERT(NJson::ReadJsonTree(response.Body, &body, true));
+        UNIT_ASSERT_VALUES_EQUAL(body["view"]["pending_operation"]["kind"].GetString(), "ROLLBACK");
     }
 
     Y_UNIT_TEST(WireStateWithHotStandbyPreservesClusterView) {
@@ -1114,13 +1141,15 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         service.HangSelfCheck = true;
         auto promise = NThreading::NewPromise<TSelfCheckResult>();
         auto future = promise.GetFuture();
-        clients->SelfCheck({endpoint, "a", 2}, [promise](auto result) mutable {
+        service.SelfCheckEntered = NThreading::NewPromise<bool>();
+        auto entered = service.SelfCheckEntered.GetFuture();
+        clients->SelfCheck({endpoint, "a", 2}, [promise, enteredSignal = service.SelfCheckEntered](auto result) mutable {
             promise.SetValue(std::move(result));
+            enteredSignal.TrySetValue(false);
         });
-        for (unsigned n = 0; n < 100 && !service.SelfCheckEntered; ++n) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        UNIT_ASSERT(service.SelfCheckEntered);
+        UNIT_ASSERT_C(entered.Wait(config.Timing.SelfCheckClientTimeout),
+            "Timed out waiting for the SelfCheck handler to capture the request");
+        UNIT_ASSERT_C(entered.GetValueSync(), "SelfCheck RPC completed before the handler captured the request");
         UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "intermediate-secret-token");
         rotate("final-secret-token\n");
         UNIT_ASSERT_VALUES_EQUAL(service.ReadCapture().AuthTicket, "final-secret-token");

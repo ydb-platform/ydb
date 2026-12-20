@@ -65,6 +65,7 @@ namespace NKikimr::NBlobDepot {
                 doForward = ev->Get<TEvBlobStorage::TEvGet>()->Decommission
                     || ev->Get<TEvBlobStorage::TEvGet>()->PhantomCheck;
                 Y_ABORT_UNLESS(!doForward || !ev->Get<TEvBlobStorage::TEvGet>()->MustRestoreFirst);
+                doForward |= ev->Get<TEvBlobStorage::TEvGet>()->ReplicationTarget.has_value();
                 break;
 
             case TEvBlobStorage::EvRange:

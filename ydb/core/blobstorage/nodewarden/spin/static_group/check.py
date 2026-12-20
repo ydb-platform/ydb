@@ -26,13 +26,16 @@ CASES = {
     "lost_transfer": ("geometry", "MIRROR REQUIRE_PROGRESS", "available"),
     "resume_on_destination": ("ballot", "WITNESS_TRANSFER", "partialTransfer"),
     "turnover": ("ballot", "", None),
+    "require_checkpoint": ("ballot", "REQUIRE_CHECKPOINT", "fresh.phase"),
+    "reject_replay": ("ballot", "REJECT_REPLAY", "fresh.phase"),
+    "check_base_only": ("ballot", "CHECK_BASE_ONLY", "latest>0 lastOK>0"),
     "ignore_accepted": ("ballot", "IGNORE_ACCEPTED", "!(chosen["),
     "lowest_ballot": ("ballot", "LOWEST_BALLOT", "!(chosen["),
     "late_accept": ("ballot", "STALE_WRITE", "!(chosen["),
     "late_commit": ("ballot", "STALE_COMMIT", "fresh.phase"),
     "early_apply": ("ballot", "EARLY_APPLY", "confirmed"),
-    "forget_child": ("ballot", "CLEAR_CHILD", "lastOK>0"),
-    "stale_fresh": ("ballot", "BLIND_FRESH", "lastOK>0"),
+    "forget_child": ("ballot", "CLEAR_CHILD", "inherited==lastOK"),
+    "stale_fresh": ("ballot", "BLIND_FRESH", "fresh.value>0 lastOK>0"),
     "return": ("return", "", None),
     "stop_at_old_root": ("return", "LEGACY_GATE", "cycle"),
     "no_contact": ("return", "NO_CONTACT", "cycle"),
@@ -72,7 +75,7 @@ def check(directory, name, timeout):
             if expected == "cycle" and reason == "acceptance cycle" and "START OF CYCLE" in trace:
                 status = "EXPECTED_COUNTEREXAMPLE"
             elif expected and expected != "cycle" and any(
-                "text of failed assertion" in line and expected in line.replace(" ", "")
+                "text of failed assertion" in line and all(token in line.replace(" ", "") for token in expected.split())
                 for line in trace.splitlines()
             ):
                 status, reason = "EXPECTED_COUNTEREXAMPLE", expected

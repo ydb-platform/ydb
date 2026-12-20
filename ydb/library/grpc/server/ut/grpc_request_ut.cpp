@@ -4,6 +4,9 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/common/network.h>
 
+#include <google/rpc/error_details.pb.h>
+#include <google/rpc/status.pb.h>
+
 #include <util/system/event.h>
 
 #include <memory>
@@ -157,6 +160,37 @@ struct TFinishObserver {
 } // namespace
 
 Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
+    Y_UNIT_TEST(RequestLimitReturnsRetryInfo) {
+        struct TOverloadedService : TDiscoveryService {
+            bool IncRequest() override {
+                return false;
+            }
+        };
+
+        auto port = NTesting::GetFreePort();
+        TGRpcServer server(TServerOptions().SetHost("127.0.0.1").SetPort(port));
+        server.AddService(MakeIntrusive<TOverloadedService>());
+        server.Start();
+        auto channel = grpc::CreateChannel(TStringBuilder() << "127.0.0.1:" << server.GetPort(), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::Discovery::V1::DiscoveryService::NewStub(channel);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+        Ydb::Discovery::ListEndpointsResponse response;
+        auto status = stub->ListEndpoints(&context, {}, &response);
+        server.Stop();
+
+        UNIT_ASSERT_VALUES_EQUAL(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+        UNIT_ASSERT_VALUES_EQUAL(status.error_message(), "no resource");
+        google::rpc::Status details;
+        UNIT_ASSERT(details.ParseFromString(status.error_details()));
+        UNIT_ASSERT_VALUES_EQUAL(details.code(), status.error_code());
+        UNIT_ASSERT_VALUES_EQUAL(details.message(), status.error_message());
+        UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 1);
+        google::rpc::RetryInfo retryInfo;
+        UNIT_ASSERT(details.details(0).UnpackTo(&retryInfo));
+        UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().seconds(), 1);
+    }
+
     Y_UNIT_TEST(NormalListEndpoints) {
         TRequestFixture fixture;
         TFinishObserver observer(*fixture.Request);

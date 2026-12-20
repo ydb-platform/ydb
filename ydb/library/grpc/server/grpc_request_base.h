@@ -15,6 +15,8 @@ struct ICounterBlock;
 
 extern const char* GRPC_USER_AGENT_HEADER;
 
+TString MakeResourceExhaustedRetryDetails(const TString& message);
+
 struct TAuthState {
     enum EAuthState {
         AS_NOT_PERFORMED,

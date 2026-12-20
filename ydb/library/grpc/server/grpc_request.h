@@ -465,7 +465,8 @@ private:
         } else {
             //This request has not been counted
             SkipUpdateCountersOnError = true;
-            FinishGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "no resource", "", true);
+            const TString message = "no resource";
+            FinishGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, message, MakeResourceExhaustedRetryDetails(message), true);
         }
         return true;
     }

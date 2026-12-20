@@ -1,8 +1,22 @@
 #include "grpc_request.h"
 
+#include <google/rpc/error_details.pb.h>
+#include <google/rpc/status.pb.h>
+
 namespace NYdbGrpc {
 
 const char* GRPC_USER_AGENT_HEADER = "user-agent";
+
+TString MakeResourceExhaustedRetryDetails(const TString& message) {
+    google::rpc::RetryInfo retryInfo;
+    retryInfo.mutable_retry_delay()->set_seconds(1);
+
+    google::rpc::Status status;
+    status.set_code(grpc::StatusCode::RESOURCE_EXHAUSTED);
+    status.set_message(message);
+    status.add_details()->PackFrom(retryInfo);
+    return status.SerializeAsString();
+}
 
 class TStreamAdaptor: public IStreamAdaptor {
 public:

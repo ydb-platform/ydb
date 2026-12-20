@@ -79,6 +79,8 @@ public:
     const TReplication::TFinalScanProgress* GetFinalScanProgress(ui64 revision) const override;
     void SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) override;
 
+    Ydb::Table::ChangefeedFormat_Format GetStreamFormat() const override;
+    void SetStreamFormat(Ydb::Table::ChangefeedFormat_Format format) override;
     std::optional<bool> GetStreamSchemaChanges() const override;
     void SetStreamSchemaChanges(bool value) override;
 
@@ -122,6 +124,7 @@ private:
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
     std::optional<std::pair<ui64, TReplication::TFinalScanProgress>> FinalScanProgress;
+    Ydb::Table::ChangefeedFormat_Format StreamFormat;
     std::optional<bool> StreamSchemaChanges;
     TString Issue;
     TVector<TString> NotReplicatedIndexes;

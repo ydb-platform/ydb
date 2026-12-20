@@ -8798,7 +8798,8 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         TKikimrRunner kikimr(TKikimrSettings()
             .SetPQConfig(DefaultPQConfig())
             .SetEnableChangefeedDynamoDBStreamsFormat(true)
-            .SetEnableChangefeedDebeziumJsonFormat(true));
+            .SetEnableChangefeedDebeziumJsonFormat(true)
+            .SetEnableChangefeedInteroperableJsonFormat(true));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -8850,6 +8851,24 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             const auto result = session.ExecuteSchemeQuery(query, execOpts).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
+    }
+
+    Y_UNIT_TEST(InteroperableJsonWithPgColumns) {
+        TKikimrRunner kikimr(TKikimrSettings()
+            .SetPQConfig(DefaultPQConfig())
+            .SetDisablePgCompatibility(false)
+            .SetEnableChangefeedInteroperableJsonFormat(true));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto ok = [&](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        ok("CREATE TABLE plain (k Uint64, PRIMARY KEY (k))");
+        ok("CREATE TABLE with_pg (k Uint64, v pgint4, PRIMARY KEY (k))");
+        const TString feed = " ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = 'INTEROPERABLE_JSON')";
+        ok("ALTER TABLE with_pg" + feed);
+        ok("ALTER TABLE plain" + feed);
+        ok("ALTER TABLE plain ADD COLUMN v pgint4");
     }
 
     Y_UNIT_TEST(AddChangefeed) {

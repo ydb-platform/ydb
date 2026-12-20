@@ -1,5 +1,7 @@
 #include "private_events.h"
 
+#include <ydb/public/api/protos/ydb_table.pb.h>
+
 #include <util/string/join.h>
 
 namespace NKikimr::NReplication::NController {
@@ -54,6 +56,12 @@ TString TEvPrivate::TEvAssignStreamName::ToString() const {
         << " ReplicationId: " << ReplicationId
         << " TargetId: " << TargetId
     << " }";
+}
+
+TEvPrivate::TEvCreateStreamResult::TEvCreateStreamResult(ui64 rid, ui64 tid, NYdb::TStatus&& status)
+    : TBase(rid, tid, std::move(status))
+    , StreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_JSON)
+{
 }
 
 TEvPrivate::TEvCreateDstResult::TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport)

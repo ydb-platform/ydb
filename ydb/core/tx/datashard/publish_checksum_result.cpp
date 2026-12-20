@@ -1,5 +1,6 @@
 #include "datashard_impl.h"
 
+#include <ydb/core/base/changefeed.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/table_digest/aggregate.h>
 
@@ -89,7 +90,7 @@ public:
             if (!feed || (keyRangeFeedsOnly && feed->PartitioningMode != NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange)) {
                 continue;
             }
-            if (feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->Format == NKikimrSchemeOp::ECdcStreamFormatJson) {
+            if (feed->State == NKikimrSchemeOp::ECdcStreamStateReady && IsYdbJsonChangefeedFormat(feed->Format)) {
                 feeds.push_back(pathId);
             } else if (success) {
                 Status = Ydb::StatusIds::PRECONDITION_FAILED;

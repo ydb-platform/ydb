@@ -26,6 +26,7 @@
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/datetime/base.h>
@@ -1201,6 +1202,44 @@ void AssertIndexCancellationCleanedUp(TIndexBuildTestEnv& env) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(ReplicationCreation) {
+    Y_UNIT_TEST_TWIN(WorkerUsesPersistedChangefeedFormat, Interoperable) {
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableChangefeedInteroperableJsonFormat(true);
+        flags.SetEnableAsyncReplicationInteroperableJson(Interoperable);
+        const auto info = StartReplication(env);
+        const auto expected = Interoperable
+            ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+            : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+
+        for (bool restart : {false, true}) {
+            if (restart) {
+                flags.SetEnableAsyncReplicationInteroperableJson(!Interoperable);
+                RestartController(env, info.ControllerId);
+                // ROW index heartbeat support alone does not imply INTEROPERABLE_JSON support.
+                AttachWorkers(env, info.ControllerId, {}, true);
+            }
+            if (Interoperable) {
+                // The mock service initially reports a legacy status without decoder support.
+                UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(1)));
+                auto status = MakeHolder<TEvService::TEvStatus>();
+                status->Record.SetSupportsInteroperableJson(true);
+                env.SendAsync(info.ControllerId, status.Release());
+            }
+            const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(60));
+            UNIT_ASSERT(run);
+            const auto& command = run->Get()->Record.GetCommand();
+            UNIT_ASSERT(command.GetLocalTableWriter().GetStreamFormat() == expected);
+            const auto path = command.GetRemoteTopicReader().GetTopicPath();
+            const auto stream = env.GetDescription(path).GetPathDescription().GetCdcStreamDescription();
+            const auto expectedStreamFormat = Interoperable
+                ? NKikimrSchemeOp::ECdcStreamFormatInteroperableJson
+                : NKikimrSchemeOp::ECdcStreamFormatJson;
+            UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), expectedStreamFormat);
+        }
+    }
+
     Y_UNIT_TEST(InitialScanDisabledCreatesWaitingImportDestination) {
         // SDK requests use real gRPC threads, so keep actor timers on real time too.
         TTestEnv env;

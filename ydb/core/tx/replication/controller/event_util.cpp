@@ -22,8 +22,12 @@ THolder<TEvService::TEvRunWorker> MakeRunWorkerEv(
         replication->GetDatabase(),
         replication->GetConfig().GetMetricsConfig().GetLevel(),
         replication->GetLocation());
+    auto& command = *ev->Record.MutableCommand();
+    if (command.HasLocalTableWriter()) {
+        command.MutableLocalTableWriter()->SetStreamFormat(target.GetStreamFormat());
+    }
     const auto* base = replication->FindBaseTableTarget(target);
-    ev->Record.MutableCommand()->MutableRemoteTopicReader()->SetRetryOnSchemeError(
+    command.MutableRemoteTopicReader()->SetRetryOnSchemeError(
         base && base->GetStreamSchemaChanges().value_or(false));
     return ev;
 }

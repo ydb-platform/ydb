@@ -321,6 +321,7 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
     const bool needsSourceOffsets = TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id);
     const bool needsHeartbeats = NeedsRowIndexHeartbeats(id);
     bool hasReadySession = false;
+    bool hasStreamSupport = false;
     bool hasSourceOffsets = false;
     for (auto node : NodesManager.GetNodes(tenant)) {
         const auto session = Sessions.find(node);
@@ -328,6 +329,10 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
             continue;
         }
         hasReadySession = true;
+        if (!CanReadStream(session->second, *target)) {
+            continue;
+        }
+        hasStreamSupport = true;
         if (needsSourceOffsets && !session->second.SupportsSourceOffsets) {
             continue;
         }
@@ -338,6 +343,9 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
     }
     if (!hasReadySession) {
         return "waiting for ready session";
+    }
+    if (!hasStreamSupport) {
+        return "waiting for INTEROPERABLE_JSON support";
     }
     return hasSourceOffsets ? "waiting for ROW index heartbeat support" : "waiting for source-offset support";
 }

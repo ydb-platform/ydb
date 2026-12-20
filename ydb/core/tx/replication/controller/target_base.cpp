@@ -8,6 +8,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/events.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -84,6 +85,7 @@ TTargetBase::TTargetBase(
     : Replication(replication)
     , Kind(kind)
     , Id(id)
+    , StreamFormat(Ydb::Table::ChangefeedFormat::FORMAT_JSON)
     , Config(config)
 {
     Y_ABORT_UNLESS(kind == config->GetKind());
@@ -195,6 +197,14 @@ const TReplication::TFinalScanProgress* TTargetBase::GetFinalScanProgress(ui64 r
 void TTargetBase::SetFinalScanProgress(ui64 revision, const TReplication::TFinalScanProgress& value) {
     Y_ABORT_UNLESS(StreamState == EStreamState::Ready);
     FinalScanProgress.emplace(revision, value);
+}
+
+Ydb::Table::ChangefeedFormat::Format TTargetBase::GetStreamFormat() const {
+    return StreamFormat;
+}
+
+void TTargetBase::SetStreamFormat(Ydb::Table::ChangefeedFormat::Format format) {
+    StreamFormat = format;
 }
 
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {

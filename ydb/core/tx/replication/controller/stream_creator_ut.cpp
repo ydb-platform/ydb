@@ -507,6 +507,39 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic();
     }
 
+    Y_UNIT_TEST(PgColumnUsesJsonForReplication) {
+        TEnv env(TFeatureFlags().SetEnableTablePgTypes(true).SetDisablePgCompatibility(false));
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "pgint4"}},
+            .ReplicationConfig = Nothing(),
+        }));
+
+        auto& runtime = env.GetRuntime();
+        const auto creator = runtime.Register(CreateStreamCreator({
+            .Parent = env.GetSender(),
+            .Proxy = env.GetYdbProxy(),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .StreamName = "Stream",
+            .StreamPath = "/Root/Table/Stream",
+            .ConsumerName = "replicationConsumer",
+            .RetentionPeriod = TDuration::Hours(1),
+            .ResolvedTimestamps = TDuration::Seconds(10),
+        }));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
+        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
+
+        const auto desc = env.GetDescription("/Root/Table/Stream");
+        const auto& stream = desc.GetPathDescription().GetCdcStreamDescription();
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJson);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), 10000);
+    }
+
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
         Basic({}, true);
     }
@@ -740,8 +773,9 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         Basic(TDuration::Seconds(1), false, true, true, false);
     }
 
-    Y_UNIT_TEST(ExistingStreamKeepsActualSchemaChangeCapability) {
+    Y_UNIT_TEST_TWIN(ExistingStreamKeepsActualCapabilities, Interoperable) {
         TEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableChangefeedInteroperableJsonFormat(true);
         env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
             .Name = "Table",
             .KeyColumns = {"key"},
@@ -763,12 +797,17 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 .SupportsTopicAutopartitioning = false,
                 .NeedCreate = true,
                 .SchemaChanges = schemaChanges,
+                .InteroperableJson = schemaChanges ? !Interoperable : Interoperable,
             }));
             const auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
             env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
             UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
             UNIT_ASSERT(!result->Get()->SchemaChanges);
+            const auto expected = Interoperable
+                ? Ydb::Table::ChangefeedFormat::FORMAT_INTEROPERABLE_JSON
+                : Ydb::Table::ChangefeedFormat::FORMAT_JSON;
+            UNIT_ASSERT(result->Get()->StreamFormat == expected);
         }
     }
 
@@ -879,12 +918,14 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         TActorId Parent;
         TActorId Proxy;
         TActorId Creator;
+        const bool Transfer;
         bool RetentionRequested = false;
         TTestActorRuntime::TEventObserverHolder Observer;
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
                 TString streamPath = {}, bool enableOmitBackupAttribute = false)
+            : Transfer(transfer)
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -945,6 +986,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
             Ydb::Table::Changefeed changefeed;
             settings.AddChangefeeds_.at(0).SerializeTo(changefeed);
+            UNIT_ASSERT_C(changefeed.format() == Ydb::Table::ChangefeedFormat::FORMAT_JSON, changefeed.ShortDebugString());
             UNIT_ASSERT_VALUES_EQUAL(changefeed.retention_period().seconds(), TDuration::Days(1).Seconds());
             Reply<TEvYdbProxy::TEvAlterTableResponse>(request->Cookie);
             return Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(Proxy);
@@ -970,6 +1012,15 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
 
         void Finish(NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
+            if (!Transfer && status == NYdb::EStatus::SUCCESS) {
+                const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
+                Ydb::Table::DescribeTableResult table;
+                auto* stream = table.add_changefeeds();
+                stream->set_name("Stream");
+                stream->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+                Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                    NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()), 0, request->Cookie));
+            }
             const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(Parent);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }
@@ -1016,6 +1067,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 {NYdb::EStatus::BAD_REQUEST, "UserAttributes: unsupported attribute '__another_attribute'"},
                 {NYdb::EStatus::BAD_REQUEST, "UserAttributes: attribute '__omit_backup' accepts only 'true', got 'false'"},
                 {NYdb::EStatus::UNAUTHORIZED, "UserAttributes: unsupported attribute '__omit_backup'"},
+                {NYdb::EStatus::BAD_REQUEST, "Invalid changefeed format"},
                 {NYdb::EStatus::BAD_REQUEST, "Invalid changefeed settings"}})
         {
             TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, true);

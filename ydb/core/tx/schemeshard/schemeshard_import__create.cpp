@@ -1691,7 +1691,7 @@ private:
     TString GetChecksumIssue(const TImportInfo& importInfo, const TItem& item, TTxId restoreTxId)
         const {
         const auto& expected = item.Metadata.GetTableChecksum();
-        if (!importInfo.ShouldValidateTableChecksum() || item.ParentIdx != Max<ui32>() || !expected) {
+        if (!importInfo.ShouldValidateTableChecksum() || !expected) {
             return {};
         }
         const auto* result = FindRestoreResult(item, restoreTxId);
@@ -1769,6 +1769,9 @@ private:
             output << "shard: " << shardId << ", error: " << status.Error;
         }
 
+        if (!output.empty() && item.ParentIdx != Max<ui32>()) {
+            return TStringBuilder() << item.DstPathName << ": " << output;
+        }
         return output;
     }
 
@@ -2122,7 +2125,7 @@ private:
                 THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
                 for (auto it = item.MaterializedIndexes.begin();
                      it != item.MaterializedIndexes.end();) {
-                    const auto& prefix = it->first.ImplTablePrefix;
+                    const auto& prefix = it->Index.ImplTablePrefix;
                     const auto pos = prefix.find('/');
                     const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
                     if (toBuild.contains(indexName)) {
@@ -2141,6 +2144,13 @@ private:
                     } else {
                         it++;
                     }
+                }
+            }
+            for (const auto& index : item.MaterializedIndexes) {
+                if (index.ChecksumIssue) {
+                    return CancelAndPersist(
+                        db, importInfo, msg.ItemIdx, index.ChecksumIssue,
+                        "cannot read index backup");
                 }
             }
         }
@@ -2174,7 +2184,7 @@ private:
         item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
         importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
 
-        for (auto& [indexMetadata, scheme] : materializedIndexes) {
+        for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
             auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
 
@@ -2187,6 +2197,7 @@ private:
             childItem.State = EState::Waiting;
             childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
+            childItem.Metadata = std::move(metadata);
             childItem.ExportItemIV = indexMetadata.IV;
 
             Self->PersistNewImportItem(db, *importInfo, childIdx);

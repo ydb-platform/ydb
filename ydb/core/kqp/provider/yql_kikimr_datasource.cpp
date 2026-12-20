@@ -2,6 +2,7 @@
 #include "rewrite_io_utils.h"
 #include "yql_kikimr_provider_impl.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/external_sources/external_source_factory.h>
 #include <ydb/core/fq/libs/result_formatter/result_formatter.h>
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
@@ -137,6 +138,22 @@ TExprNode::TPtr BuildChecksum(const TExprNode::TPtr& input, TStringBuf algorithm
     auto value = ctx.NewCallable(pos, "RemoveSystemMembers", {row});
     if (prefixes->ChildrenSize()) {
         value = ctx.NewCallable(pos, "RemovePrefixMembers", {value, prefixes});
+        const TStringBuf rowId = NTableIndex::NFulltext::RowIdColumn;
+        if (std::ranges::any_of(prefixes->Children(), [rowId](const auto& prefix) {
+            return rowId.StartsWith(prefix->Content());
+        }))
+        {
+            // Preserve only the exact row ID, which may be absent from the input schema
+            auto rowIdField = ctx.NewCallable(
+                pos, "FilterMembers", { row, ctx.NewList(pos, { ctx.NewAtom(pos, rowId) }) });
+            auto emptyPrefix = ctx.NewAtom(pos, "");
+            value = ctx.NewCallable(
+                pos, "FlattenMembers",
+                {
+                    ctx.NewList(pos, { emptyPrefix, value }),
+                    ctx.NewList(pos, { emptyPrefix, rowIdField }),
+                });
+        }
     }
     auto extractor = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}),
                                    ctx.NewCallable(pos, "PersistableRepr", {value}));

@@ -2,6 +2,7 @@
 #include "tables_manager.h"
 
 #include "engines/column_engine_logs.h"
+#include "engines/db_wrapper.h"
 #include "engines/index_portions_by_last_key.h"
 #include "engines/metadata_accessor.h"
 #include "engines/reader/simple_reader/iterator/sys_view/abstract/schema.h"
@@ -825,12 +826,34 @@ void TTablesManager::CopyTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapsh
     }
 }
 
-void TTablesManager::TruncateTablePropose(const TSchemeShardLocalPathId) {
-    // TODO: implement ColumnShard truncate preparation.
+void TTablesManager::TruncateTableOnExecute(
+    NTable::TDatabase& database, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId schemeShardLocalPathId) {
+    const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
+    YDB_LOG_ENSURE(pathId && HasTable(*pathId), {"pathId", schemeShardLocalPathId});
+    YDB_LOG_ENSURE(!GetTable(*pathId).IsReadOnly(schemeShardLocalPathId), {"pathId", schemeShardLocalPathId});
+
+    MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(*pathId).AddTruncate(version);
+    NIceDb::TNiceDb db(database);
+    Schema::SaveTableTruncate(db, *pathId, version);
+    DataStats->TruncateTableOnExecute(*pathId);
+    NOlap::TDbWrapper wrapper(database, nullptr);
+    DataStats->PersistEssentials(wrapper);
 }
 
-void TTablesManager::TruncateTableProgress(NIceDb::TNiceDb&, const NOlap::TSnapshot&, const TSchemeShardLocalPathId) {
-    // TODO: implement ColumnShard truncate at the planned snapshot.
+void TTablesManager::TruncateTableOnComplete(
+    const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& version, const TTabletCountersHandle& counters) {
+    const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
+    YDB_LOG_ENSURE(pathId, {"pathId", schemeShardLocalPathId});
+    auto& engine = MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
+    for (const auto& [portionId, portion] : engine.GetGranuleVerified(*pathId).GetPortions()) {
+        if (portion->HasRemoveSnapshot()) {
+            continue;
+        }
+        const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        YDB_LOG_ENSURE(appearance <= version,
+            {"pathId", *pathId}, {"portionId", portionId}, {"appearance", appearance}, {"truncate", version});
+        engine.DeactivatePortionOnComplete(portion, version, &counters);
+    }
 }
 
 std::vector<TTablesManager::TSchemasChain> TTablesManager::ExtractSchemasToClean() const {

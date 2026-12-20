@@ -233,9 +233,9 @@ void TColumnShard::RunSchemaTx(
             return;
         }
         case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
-            NIceDb::TNiceDb db(txc.DB);
             const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(body.GetTruncateTable());
-            TablesManager.TruncateTableProgress(db, version, schemeShardLocalPathId);
+            TablesManager.TruncateTableOnExecute(txc.DB, version, schemeShardLocalPathId);
+            PublishShardCounters();
             return;
         }
         case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET: {

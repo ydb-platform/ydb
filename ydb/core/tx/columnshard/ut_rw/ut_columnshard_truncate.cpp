@@ -16,6 +16,13 @@ using namespace NTxUT::NPortionTests;
 
 namespace {
 
+TString TruncateTableTxBody(ui64 tableId, ui32 round) {
+    NKikimrTxColumnShard::TSchemaTxBody tx;
+    TSchemeShardLocalPathId::FromRawValue(tableId).ToProto(*tx.MutableTruncateTable());
+    tx.MutableSeqNo()->SetRound(round);
+    return tx.SerializeAsString();
+}
+
 class TObservedCleanup: public NOlap::TCleanupPortionsColumnEngineChanges {
     void DoWriteIndexOnExecute(TColumnShard* self, NOlap::TWriteIndexContext& context) override {
         TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(self, context);
@@ -100,6 +107,27 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
+    Y_UNIT_TEST(PlannedTruncateMarksLivePortions) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        const auto txId = shard.TxId++;
+        const auto step = SetupSchema(shard.Runtime, shard.Sender, TruncateTableTxBody(TableId, 2), txId);
+        const NOlap::TSnapshot truncate(step, txId);
+
+        const auto& portions = shard.Engine().GetTables().begin()->second->GetPortions();
+        UNIT_ASSERT(!portions.empty());
+        for (const auto& [_, portion] : portions) {
+            UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), truncate);
+        }
+    }
+
+    Y_UNIT_TEST(RejectTruncateOfReadOnlyCopy) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const ui64 copyId = TableId + 1;
+        Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, TTestSchema::CopyTableTxBody(TableId, copyId, 2), shard.TxId++));
+        ProposeSchemaTxFail(shard.Runtime, shard.Sender, TruncateTableTxBody(copyId, 3), shard.TxId++);
+    }
+
     Y_UNIT_TEST(FullLoadRestoresVisibilityBetweenTruncates) {
         TTruncateShard shard({ .DeferredLoading = false });
         const auto first = shard.Snapshot;

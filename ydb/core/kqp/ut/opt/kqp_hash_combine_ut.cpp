@@ -748,6 +748,22 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
                     {3, {}, true},
                     {3, {{"sum", "identity", {3}, {3}, {2}}}},
                 }},
+            {"global-count", "SELECT COUNT(*) FROM aggregatable", "[[7u]]", {
+                    {1, {{"count_rows", "identity", {}, {0}, {0}}}, true},
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}},
+                }},
+            {"global-count-present", "SELECT COUNT(data) FROM aggregatable", "[[4u]]", {
+                    {1, {{"count_present", "identity", {0}, {0}, {0}}}, true},
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}},
+                }},
+            {"global-sum", "SELECT SUM(data) FROM aggregatable", "[[[1400]]]", {
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}, true},
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}},
+                }},
+            {"global-mixed", "SELECT SUM(CAST(data AS Double)), COUNT(data) FROM aggregatable", "[[[1400.];4u]]", {
+                    {2, {{"count_present", "identity", {1}, {1}, {1}}}, true},
+                    {2, {{"sum", "identity", {1}, {1}, {1}}}},
+                }},
             {"avg-count", "SELECT group_key, AVG(data), COUNT(data) FROM aggregatable GROUP BY group_key ORDER BY group_key",
                 "[[0;[350.];2u];[1;[350.];2u];[2;#;0u]]", {
                     {2, {{"avg", "identity", {1}, {1}, {0}}, {"count_present", "identity", {1}, {2}, {1}}}, true},

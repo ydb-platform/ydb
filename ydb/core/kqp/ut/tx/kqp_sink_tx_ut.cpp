@@ -16,6 +16,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
+#include <ydb/core/tx/coordinator/coordinator.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
 #include <ydb/core/tx/data_events/events.h>
@@ -2543,6 +2544,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         SplitAfterNonFatalAbort,
         MergeAfterNonFatalAbort,
         ReplayBrokenLocksAfterSplit,
+        CoordinatorMove,
         CoordinatorRestart,
         DelayedCoordinatorRestart,
     };
@@ -2554,14 +2556,15 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         using TResult = NEvents::TDataEvents::TEvWriteResult;
         using TStatus = NKikimrDataEvents::TEvWriteResult;
         const bool enabled = scenario != ECommitRetryCase::Disabled;
-        const bool coordinatorRestart = scenario == ECommitRetryCase::CoordinatorRestart
+        const bool coordinatorMove = scenario == ECommitRetryCase::CoordinatorMove;
+        const bool coordinatorRestart = coordinatorMove || scenario == ECommitRetryCase::CoordinatorRestart
             || scenario == ECommitRetryCase::DelayedCoordinatorRestart;
         const bool partialPrepare = scenario == ECommitRetryCase::PartialPrepare;
         const bool nonFatalAbort = scenario == ECommitRetryCase::SplitAfterNonFatalAbort
             || scenario == ECommitRetryCase::MergeAfterNonFatalAbort;
         const bool replayBrokenLocks = scenario == ECommitRetryCase::ReplayBrokenLocksAfterSplit;
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
-        if (scenario == ECommitRetryCase::Move) {
+        if (scenario == ECommitRetryCase::Move || coordinatorMove) {
             settings.SetNodeCount(2);
         }
         SetupUncommittedWriteSeqNum(settings);
@@ -2663,7 +2666,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 attempts.push_back({write.GetTxId(), ev->Cookie, {}});
             }
             UNIT_ASSERT_VALUES_EQUAL(write.GetMayHaveCommittedBefore(),
-                attempts.size() > 1 && !partialPrepare && !nonFatalAbort && scenario != ECommitRetryCase::CoordinatorRestart);
+                attempts.size() > 1 && !partialPrepare && !nonFatalAbort && !coordinatorMove
+                    && scenario != ECommitRetryCase::CoordinatorRestart);
             UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, attempts.back().Cookie);
             if (attempts.size() > 1) {
                 if (const auto* previous = attempts[attempts.size() - 2].Subscriptions.FindPtr(fwd.TabletId)) {
@@ -2896,6 +2900,54 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             const auto& proposal = static_cast<const TEvTxProxy::TEvProposeTransaction&>(*proposals.front()->Get()->Ev);
             UNIT_ASSERT_VALUES_EQUAL(proposal.Record.GetTransaction().GetTxId(), attempts.back().TxId);
             proposals.Stop().Unblock();
+        } else if (coordinatorMove) {
+            runtime.WaitFor("first proposal", [&] { return !proposals.empty(); });
+            const ui64 coordinator = proposals.front()->Get()->TabletId;
+            const auto oldSys = ResolveTablet(runtime, coordinator, 0, /* sysTablet */ true);
+            const auto oldLeader = ResolveTablet(runtime, coordinator);
+            UNIT_ASSERT_VALUES_EQUAL(oldLeader.NodeId(), runtime.GetNodeId(0));
+
+            // Let the proposal pass through the pipe, then deliver it during graceful shutdown.
+            TBlockEvents<TEvTxProxy::TEvProposeTransaction> incoming(runtime, [&](const auto& ev) {
+                return ev->GetRecipientRewrite() == oldLeader && ev->Get()->Record.GetTransaction().GetTxId() == attempts.front().TxId;
+            });
+            proposals.Unblock(1);
+            runtime.WaitFor("proposal at the old coordinator", [&] { return !incoming.empty(); });
+            TBlockEvents<TEvTablet::TEvTabletStopped> stopped(runtime, [&](const auto& ev) {
+                return ev->Sender == oldLeader;
+            });
+            runtime.Send(oldSys, edge, new TEvTablet::TEvTabletStop(coordinator, TEvTablet::TEvTabletStop::ReasonStop));
+            runtime.WaitFor("coordinator stopping", [&] { return !stopped.empty(); });
+            incoming.Stop().Unblock();
+            runtime.WaitFor("retry after StatusRestarting", [&] { return !proposals.empty(); });
+
+            // The root coordinator is bootstrapped outside Hive. Suppress its automatic
+            // restart on node 0 and boot the same tablet on node 1.
+            TBlockEvents<TEvTablet::TEvTabletDead> restart(runtime, [&](const auto& ev) {
+                return ev->Sender == oldSys && ev->GetRecipientRewrite() != oldLeader;
+            });
+            stopped.Stop().Unblock();
+            runtime.WaitFor("old coordinator stopped", [&] { return !restart.empty(); });
+            TBlockEvents<TEvTablet::TEvReady> ready(runtime, [&](const auto& ev) {
+                return ev->Get()->TabletID == coordinator;
+            });
+            CreateTestBootstrapper(runtime, CreateTestTabletInfo(coordinator, TTabletTypes::Coordinator),
+                &CreateFlatTxCoordinator, /* nodeIndex */ 1);
+            runtime.WaitFor("coordinator ready on node 1", [&] { return !ready.empty(); });
+            const auto newLeader = ready.front()->Get()->UserTabletActor;
+            UNIT_ASSERT_VALUES_EQUAL(newLeader.NodeId(), runtime.GetNodeId(1));
+            ready.Stop().Unblock();
+            InvalidateTabletResolverCache(runtime, coordinator);
+            UNIT_ASSERT_VALUES_EQUAL(ResolveTablet(runtime, coordinator), newLeader);
+            using TProposalStatus = TEvTxProxy::TEvProposeTransactionStatus;
+            TBlockEvents<TProposalStatus> accepted(runtime, [&](const auto& ev) {
+                return ev->Sender == newLeader && ev->Get()->Record.GetTxId() == attempts.back().TxId
+                    && ev->Get()->GetStatus() == TProposalStatus::EStatus::StatusAccepted;
+            });
+            disconnects.Stop().Unblock();
+            proposals.Stop().Unblock();
+            runtime.WaitFor("retry accepted by the new coordinator", [&] { return !accepted.empty(); });
+            accepted.Stop().Unblock();
         } else if (coordinatorRestart) {
             runtime.WaitFor("first proposal", [&] { return !proposals.empty(); });
             const auto coordinator = proposals.front()->Get()->TabletId;
@@ -3063,6 +3115,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     Y_UNIT_TEST(CommitRetrySplitAfterNonFatalAbort) { CheckDistributedCommitRetry(ECommitRetryCase::SplitAfterNonFatalAbort); }
     Y_UNIT_TEST(CommitRetryMergeAfterNonFatalAbort) { CheckDistributedCommitRetry(ECommitRetryCase::MergeAfterNonFatalAbort); }
     Y_UNIT_TEST(CommitRetryReplaysBrokenLocksAfterSplit) { CheckDistributedCommitRetry(ECommitRetryCase::ReplayBrokenLocksAfterSplit); }
+    Y_UNIT_TEST(CommitRetryCoordinatorMove) { CheckDistributedCommitRetry(ECommitRetryCase::CoordinatorMove); }
     Y_UNIT_TEST(CommitRetryCoordinatorRestart) { CheckDistributedCommitRetry(ECommitRetryCase::CoordinatorRestart); }
     Y_UNIT_TEST(CommitRetryDelayedCoordinatorRestart) { CheckDistributedCommitRetry(ECommitRetryCase::DelayedCoordinatorRestart); }
 

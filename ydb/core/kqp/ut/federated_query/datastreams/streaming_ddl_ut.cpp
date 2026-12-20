@@ -4038,6 +4038,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             });
         }
 
+        void WaitForBothConsumerSessions() {
+            WaitFor(TDuration::Seconds(30), "Both consumers have active read sessions", [&]() {
+                return !GetConsumerStats().GetReadSessionId().empty() && !GetConsumerStats("second_consumer").GetReadSessionId().empty();
+            });
+        }
+
         void CheckReadingMode(bool sharedReading) {
             WaitConsumerSession(true);
             const auto counters = GetCounters()->GetSubgroup("subsystem", "row_dispatcher")->GetSubgroup("format", "raw");
@@ -4120,13 +4126,40 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 INSERT INTO rewindSource.`{output_topic}`
                 SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
             END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
-        WaitFor(TDuration::Seconds(30), "Both consumers have active read sessions", [&]() {
-            return !GetConsumerStats().GetReadSessionId().empty() && !GetConsumerStats("second_consumer").GetReadSessionId().empty();
-        });
+        WaitForBothConsumerSessions();
         WriteTopicMessage(InputTopic, "live");
         ReadTopicMessages(OutputTopic, { "live", "live" });
         ExecQuery("ALTER STREAMING QUERY secondQuery SET (RUN = FALSE);");
         StopConsumerQuery();
+    }
+
+    Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHintUnionAll, SecondConsumerExists, TConsumerRewindFixture) {
+        InitConsumerRewind(false);
+        Y_DEFER {
+            DropTopics();
+        };
+        if constexpr (SecondConsumerExists) {
+            ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+        }
+
+        const auto query = fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data || "_first" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer")
+                UNION ALL
+                SELECT Data || "_second" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
+
+        if constexpr (SecondConsumerExists) {
+            ExecQuery(query);
+            WaitForBothConsumerSessions();
+            const auto disposition = TInstant::Now();
+            WriteTopicMessage(InputTopic, "live");
+            ReadTopicMessages(OutputTopic, { "live_first", "live_second" }, disposition, /* sort */ true);
+            StopConsumerQuery();
+        } else {
+            ExecQuery(query, EStatus::GENERIC_ERROR, "Consumer `second_consumer` does not exist in topic");
+        }
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintValidation, TConsumerRewindFixture) {

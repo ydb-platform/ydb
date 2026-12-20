@@ -32,6 +32,14 @@ namespace {
 
 const TString LineageFlagsLabel = "LineageFlags";
 
+bool CanCompareLineageReplay(const TTypeAnnotationContext& typeCtx) {
+    if (typeCtx.IsDqFallback) {
+        YQL_LOG(INFO) << "Skip lineage replay comparison after DQ fallback";
+        return false;
+    }
+    return true;
+}
+
 void RestoreLineageReplayFlags(TTypeAnnotationContext& typeCtx) {
     const auto loaded = typeCtx.QContext.GetReader()->Get({.Component = LineageComponent, .Label = LineageFlagsLabel}).GetValueSync();
     // Older captures have no LineageFlags record; treat their flags as empty.
@@ -279,18 +287,17 @@ TTransformationPipeline& TTransformationPipeline::AddOptimizationWithLineage(boo
                                 lineageError = std::current_exception();
                                 lineageResourceLimitExceeded = IsLineageResourceLimitError(e);
                             }
-                            if (!loadedLineage.empty()) {
-                                // if lineage calculation is failed, but loaded lineage exists, rethrow exception for replay mode
-                                if (lineageError) {
-                                    std::rethrow_exception(lineageError);
-                                }
+                            if (lineageError && !loadedLineage.empty()) {
+                                std::rethrow_exception(lineageError);
+                            }
+                            if (!loadedLineage.empty() && CanCompareLineageReplay(*typeCtx)) {
                                 try {
                                     CheckEquvalentLineages(calculatedLineage, loadedLineage, ambiguousReadSchemas, typeCtx->LineageSettings.LineageMemoryLimit);
                                     YQL_LOG(INFO) << "Lineage replay is the same";
                                 } catch (const std::exception& e) {
-                                    YQL_LOG(ERROR) << "Lineage in replay is different:\n"
-                                                   << e.what();
-                                    throw yexception() << "Lineage in replay is different";
+                                    YQL_LOG(INFO) << "Defer lineage replay mismatch until DQ fallback handling completes:\n"
+                                                  << e.what();
+                                    typeCtx->HasLineageReplayMismatch = true;
                                 }
                             }
                             EnsureLineageCalculated(lineageError, lineageResourceLimitExceeded);
@@ -420,17 +427,20 @@ TTransformationPipeline& TTransformationPipeline::AddLineageOptimization(TMaybe<
                 } catch (const std::exception& e) {
                     YQL_LOG(ERROR) << "Lineage calculation error: " << e.what();
                     typeCtx->LineageStats.CorrectStandalone = false;
+                    if (loaded) {
+                        throw;
+                    }
                     EnsureLineageCalculated(std::current_exception(), IsLineageResourceLimitError(e));
                     lineageOut = MakeLineageErrorYson(e.what());
                 }
-                if (loaded) {
+                if (loaded && CanCompareLineageReplay(*typeCtx)) {
                     try {
                         CheckEquvalentLineages(*lineageOut, loaded->Value, ambiguousReadSchemas, typeCtx->LineageSettings.LineageMemoryLimit);
                         YQL_LOG(INFO) << "Lineage replay is the same";
                     } catch (const std::exception& e) {
-                        YQL_LOG(ERROR) << "Lineage in replay is different for standalone mode:\n"
-                                       << e.what();
-                        throw yexception() << "Lineage in replay is different";
+                        YQL_LOG(INFO) << "Defer standalone lineage replay mismatch until DQ fallback handling completes:\n"
+                                      << e.what();
+                        typeCtx->HasLineageReplayMismatch = true;
                     }
                 }
                 if (typeCtx->LineageSettings.EnableStandaloneLineage) {

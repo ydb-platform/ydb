@@ -440,12 +440,7 @@ void INode::DoAdd(TNodePtr node) {
 }
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes) {
-    for (const TNodePtr& node : nodes) {
-        if (!node->Init(ctx, src)) {
-            return false;
-        }
-    }
-    return true;
+    return Init<TNodePtr>(ctx, src, nodes);
 }
 
 TNodeResult Wrap(TNodePtr node) {

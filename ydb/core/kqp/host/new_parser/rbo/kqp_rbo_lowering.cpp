@@ -1135,7 +1135,13 @@ private:
             definitions.Add(id, std::move(expression));
             return id;
         };
-        for (const auto& [column, expression] : grouping->Keys) {
+        // FIXME: SQL does not require a specific aggregate key order. For now, match
+        // the legacy parser by emitting unnamed keys before aliases, each in source order.
+        auto orderedKeys = grouping->Keys;
+        std::ranges::sort(orderedKeys, {}, [&](const auto& key) {
+            return std::pair{Names.GroupAliases.contains(key.second), key.second->Range.Begin};
+        });
+        for (const auto& [column, expression] : orderedKeys) {
             const auto id = map(Expression(*expression, input.ColumnMappings), "group_key");
             keys.Append(id); outputs[column] = id;
         }

@@ -508,6 +508,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, QueryCacheChunkLimit);
     REGISTER_SETTING(*this, IgnoreTypeV3);
     REGISTER_SETTING(*this, HybridDqExecution);
+    REGISTER_SETTING(*this, EnableHybridSortWithAuxColumns);
     REGISTER_SETTING(*this, HybridDqDataSizeLimitForOrdered);
     REGISTER_SETTING(*this, HybridDqDataSizeLimitForUnordered);
     REGISTER_SETTING(*this, HybridDqExecutionFallback);
@@ -666,7 +667,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, _SecureTmpAttributes).Parser([](const TString& v) { return NYT::NodeFromYsonString(v, ::NYson::EYsonType::Node); });
     REGISTER_SETTING(*this, TmpSecurity).Parser([](const TString& v) { return FromString<ETmpSecurityMode>(v); });
     REGISTER_SETTING(*this, _ParseExpressionColumns);
-    REGISTER_SETTING(*this, _SecureTmpTokenUsersAccessPeriod);
+    REGISTER_SETTING(*this, _SecureTmpAccessPeriod);
     REGISTER_SETTING(*this, _FixEndlessLoopInDropIfExists);
     REGISTER_SETTING(*this, _ForbidReservedColumns);
     REGISTER_SETTING(*this, _ReplaceEmptyOpWithTouch);
@@ -690,6 +691,15 @@ TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& clust
     return settings.TablesTmpFolder.Get(cluster).GetOrElse(settings.TmpFolder.Get(cluster).GetOrElse({}));
 }
 
+TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions) {
+    if (operationOptions.AgentOwner) {
+        return *operationOptions.AgentOwner;
+    }
+
+    YQL_ENSURE(operationOptions.AuthenticatedUser);
+    return *operationOptions.AuthenticatedUser;
+}
+
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions) {
     YQL_ENSURE(useSecureTmp);
 
@@ -702,8 +712,7 @@ TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, 
     if (operationOptions.ProjectSlug) {
         return TStringBuilder() << *secureTmpRoot << "/project/" << *operationOptions.ProjectSlug;
     } else {
-        YQL_ENSURE(operationOptions.AuthenticatedUser);
-        return TStringBuilder() << *secureTmpRoot << "/personal/" << *operationOptions.AuthenticatedUser;
+        return TStringBuilder() << *secureTmpRoot << "/personal/" << GetSecureTmpOwner(operationOptions);
     }
 }
 

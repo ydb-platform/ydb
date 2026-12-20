@@ -1,0 +1,5 @@
+SELECT
+    FromBytes(operand, Uuid) AS result
+FROM
+    Input
+;

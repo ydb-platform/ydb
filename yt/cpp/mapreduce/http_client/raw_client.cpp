@@ -1110,6 +1110,10 @@ std::unique_ptr<IOutputStreamWithResponse> THttpRawClient::WriteTableFragment(
     header.SetRequestCompression(ToString(Context_.Config->ContentEncoding));
     header.AddParameter("cookie", cookie.Underlying());
 
+    if (!Context_.Config->TableWriter.Empty()) {
+        header.AddParameter("table_writer", Context_.Config->TableWriter);
+    }
+
     TRequestConfig config;
     config.IsHeavy = true;
 

@@ -299,6 +299,11 @@ public:
         return Set_ || AbandonedUnset_;
     }
 
+    bool IsSetOK() const
+    {
+        return Set_ && ResultError_.IsOK();
+    }
+
     bool IsCanceled() const
     {
         return Canceled_;
@@ -1115,6 +1120,13 @@ bool TFutureBase<T>::IsSet() const
 }
 
 template <class T>
+bool TFutureBase<T>::IsSetOK() const
+{
+    YT_ASSERT(Impl_);
+    return Impl_->IsSetOK();
+}
+
+template <class T>
 const TErrorOr<T>& TFutureBase<T>::BlockingGet() const
 {
     YT_ASSERT(Impl_);
@@ -1598,6 +1610,13 @@ bool TPromiseBase<T>::IsSet() const
 {
     YT_ASSERT(Impl_);
     return Impl_->IsSet();
+}
+
+template <class T>
+bool TPromiseBase<T>::IsSetOK() const
+{
+    YT_ASSERT(Impl_);
+    return Impl_->IsSetOK();
 }
 
 template <class T>

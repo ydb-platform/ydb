@@ -67,6 +67,7 @@ SRCS(
     ut_bloom_ngram_size.cpp
     ut_loaded_key_ranges.cpp
     ut_cleanup_tables.cpp
+    ut_data_locks.cpp
     ut_index_key_order.cpp
     ut_index_portions_by_last_key.cpp
     ut_insert_write_id.cpp

@@ -554,7 +554,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         for (const auto& [_, portion] : portions) {
             if (const auto* compacted = dynamic_cast<const NOlap::TCompactedPortionInfo*>(portion.get())) {
-                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppeared(), schemaSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppearanceSnapshotVerified(), schemaSnapshot);
                 UNIT_ASSERT_VALUES_EQUAL(portion->RecordSnapshotMax(), writeSnapshot);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), schemaSnapshot);

@@ -12,6 +12,16 @@
 
 namespace NKikimr::NOlap {
 
+bool TChangesWithAppend::IsCancelled(const TColumnEngineForLogs& engine) const {
+    for (const auto& portion : GetPortionsToAccess()) {
+        const auto truncate = engine.GetGranuleVerified(portion->GetPathId()).GetLastTruncate();
+        if (truncate && portion->GetAppearanceSnapshotVerified() <= *truncate) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {

@@ -201,6 +201,45 @@ public:
 
 }   // namespace
 
+Y_UNIT_TEST_SUITE(TActualizationTruncate) {
+    bool IsEvictionCancelled(const std::optional<TSnapshot>& secondTableTruncate) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto tabletActor = runtime.AllocateEdgeActor();
+        return runtime.RunCall([&] {
+            const auto cache = std::make_shared<TSchemaObjectsCache>();
+            const auto storages = TTestStoragesManager::GetInstance();
+            TColumnEngineForLogs engine(1, cache, std::make_shared<NDataAccessorControl::TActorAccessorsManager>(tabletActor), storages,
+                TSnapshot(1, 1), MakeTestIndexInfo(cache, 1, false), std::make_shared<NColumnShard::TShardDataStats>(storages, 1));
+            const auto secondPathId = TInternalPathId::FromRawValue(2);
+            engine.RegisterTable(TestPathId);
+            engine.RegisterTable(secondPathId);
+
+            TTestEnv env;
+            TTTLColumnEngineChanges task(env.MakeAddress(Tier2), TSaverContext(storages));
+            task.AddPortionToEvict(NTest::MakeTestWrittenPortion(TestPathId, 1, 10, TSnapshot(10, 1)), env.MakeEvictionFeatures(Tier2));
+            task.AddPortionToEvict(
+                NTest::MakeTestCompactedPortion(secondPathId, 2, 1, 10, 10, TSnapshot(10, 3), std::nullopt), env.MakeEvictionFeatures(Tier2));
+            if (secondTableTruncate) {
+                engine.MutableGranuleVerified(secondPathId).AddTruncate(*secondTableTruncate);
+            }
+            return task.IsCancelled(engine);
+        });
+    }
+
+    Y_UNIT_TEST(NoTruncateAllowsEviction) {
+        UNIT_ASSERT(!IsEvictionCancelled(std::nullopt));
+    }
+
+    Y_UNIT_TEST(OlderInputFromAnotherTableDoesNotCancelEviction) {
+        UNIT_ASSERT(!IsEvictionCancelled(TSnapshot(10, 2)));
+    }
+
+    Y_UNIT_TEST(InputAtTruncateCancelsWholeEviction) {
+        UNIT_ASSERT(IsEvictionCancelled(TSnapshot(10, 3)));
+    }
+}
+
 Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
     Y_UNIT_TEST(FirstTaskIsBuiltForFreeAddress) {
         TTestEnv env;

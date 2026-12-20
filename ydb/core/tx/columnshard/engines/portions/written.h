@@ -137,6 +137,10 @@ public:
         return CommitSnapshot;
     }
 
+    const TSnapshot& GetAppearanceSnapshotVerified() const override {
+        return GetCommitSnapshotVerified();
+    }
+
     TInsertWriteId GetInsertWriteId() const {
         return InsertWriteId;
     }

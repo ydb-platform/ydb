@@ -266,7 +266,6 @@ public:
     void SetRuHeader(ui64) override {
     }
 
-    using NGRpcService::IRequestCtxBase::ReplyWithRpcStatus;
     void ReplyWithRpcStatus(grpc::StatusCode status, const TString& reason, const TString& details) override {
         if (auto issue = NGRpcService::TryGetGrpcIssue(status, details)) {
             RaiseIssue(*issue);

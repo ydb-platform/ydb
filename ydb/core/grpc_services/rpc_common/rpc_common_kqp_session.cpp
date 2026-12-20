@@ -126,7 +126,7 @@ private:
     void Handle(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
         if (record.GetResourceExhausted()) {
-            Request->ReplyWithRpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, record.GetError(), {
+            Request->ReplyWithRpcError(grpc::StatusCode::RESOURCE_EXHAUSTED, record.GetError(), {
                 .IssueCode = NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
                 .RetryDelay = TDuration::Seconds(1),
             });

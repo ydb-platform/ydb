@@ -28,7 +28,7 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
 
         auto check = [&](IRequestCtx& request, Ydb::StatusIds::StatusCode expected) {
             response.Clear();
-            request.ReplyWithRpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "shutting down", {
+            request.ReplyWithRpcError(grpc::StatusCode::RESOURCE_EXHAUSTED, "shutting down", {
                 .IssueCode = NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
                 .RetryDelay = TDuration::Seconds(1),
             });
@@ -45,12 +45,21 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
     Y_UNIT_TEST(RetryDelayDoesNotBecomeALocalIssue) {
         TResponse response;
         TContext local(TRequest{}, [&](const TResponse& value) { response = value; }, TContext::TSettings{});
-        local.ReplyWithRpcStatus(grpc::StatusCode::UNAVAILABLE, "try later", {
+        local.ReplyWithRpcError(grpc::StatusCode::UNAVAILABLE, "try later", {
             .RetryDelay = TDuration::MilliSeconds(250),
         });
         UNIT_ASSERT(response.operation().status() == Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(response.operation().issues(0).message(), "try later");
+    }
+
+    Y_UNIT_TEST(AcceptsEmptyRpcStatusArguments) {
+        TResponse response;
+        TContext local(TRequest{}, [&](const TResponse& value) { response = value; }, TContext::TSettings{});
+        IRequestCtx& request = local;
+        request.ReplyWithRpcStatus(grpc::StatusCode::CANCELLED, {}, {});
+        UNIT_ASSERT(response.operation().status() == Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 0);
     }
 
     Y_UNIT_TEST(PreservesTextDetails) {

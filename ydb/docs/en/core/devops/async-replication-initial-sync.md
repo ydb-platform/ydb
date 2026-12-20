@@ -165,7 +165,7 @@ Make sure that `ready = true`, `status = SUCCESS`, and `progress = Done`. Check 
 {{ ydb-cli }} -p target scheme describe replica_table
 ```
 
-Until replication starts, the restored table is a regular table. Do not write application data to it: these writes are not synchronized with the source and may be overwritten when changes are applied.
+The restored table remains read-only. While replication is `PAUSED`, it does not apply changes from the source to the table.
 
 ## 5. Start Change Data Replication {#start-replication}
 
@@ -175,9 +175,9 @@ After all table imports are complete, run [ALTER ASYNC REPLICATION](../yql/refer
 ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 ```
 
-The target checks that the restored table schemas match the source schemas and attaches the tables as replica objects. The check covers the primary key, columns, their types, column families, and indexes. Attached tables become read-only, and replication starts applying accumulated changes.
+The target checks that the restored table schemas match the source schemas and attaches the tables as replica objects. The check covers the primary key, columns, their types, column families, and indexes. Attached tables remain read-only, and replication starts applying accumulated changes.
 
-Synchronous secondary indexes, including unique indexes, are supported. Restored vector indexes are deleted when tables are attached to replication. For more information, see [Restrictions](../concepts/async-replication.md#restrictions).
+Restored vector indexes are preserved when the table is attached to replication, provided that you exported and imported their index table data. Use `--include-index-data true` during export and `--index-population-mode import` during import, as shown above. Rebuilding vector indexes during import does not allow them to be attached to replication. For more information, see [Restrictions](../concepts/async-replication.md#restrictions).
 
 Records are read from the changefeeds created before the export. They may include changes already reflected in the backup. Until the accumulated records have been processed, the target data may change and does not yet match the current source state.
 

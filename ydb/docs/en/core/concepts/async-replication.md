@@ -153,7 +153,7 @@ For recommendations on grouping tables by application and consistency requiremen
 * The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
-  * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes (unique indexes are supported; vector indexes are excluded)
+  * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes, including unique indexes, or with vector indexes. When restoring from a backup, [transfer the vector index data](../devops/async-replication-initial-sync.md#start-replication) together with the table data
   * [user topics](datamodel/topic.md), explicitly specified when replication is created, with the `ROW` consistency level, if topic replication support is enabled in the cluster configuration. Auto-partitioning must be disabled; all partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions
   * [directories](datamodel/dir.md)
 

@@ -1,29 +1,24 @@
 #include "dst_schema_changer.h"
 
 #include "logging.h"
-#include "private_events.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
-#include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/protos/replication.pb.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
-#include <ydb/core/tx/schemeshard/schemeshard.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <ydb/library/actors/core/hfunc.h>
+#include <ydb/core/tx/replication/controller/async_rpc/transport.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/stream/output.h>
+#include <util/string/builder.h>
 
 #include <algorithm>
+#include <optional>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
-
-using namespace NSchemeShard;
 
 namespace {
 
@@ -49,751 +44,752 @@ bool HasSupportedFamilySettings(const NKikimrSchemeOp::TFamilyDescription& famil
         || cacheMode == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory;
 }
 
-} // anonymous namespace
-
-// Executes the data-plane schema change after the controller has parked every
-// worker at the same CDC barrier. It always describes before proposing and
-// after completion: a completed SchemeShard notification alone is not enough
-// to distinguish a replay from a conflicting concurrent DDL.
-class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer> {
-    void AllocateTxId() {
-        Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
-        Become(&TThis::StateAllocateTxId);
+bool CheckColumnFamily(
+    const NKikimrSchemeOp::TColumnDescription& column,
+    const NKikimrReplication::TSchemaChange::TColumn& desired,
+    const THashMap<ui32, TStringBuf>& familyNames,
+    NKikimrSchemeOp::TModifyScheme& alter,
+    TString& error)
+{
+    const auto family = familyNames.find(column.GetFamily());
+    if (family == familyNames.end() || family->second.empty()) {
+        error = TStringBuilder() << "destination column '" << column.GetName()
+            << "' refers to unknown family id " << column.GetFamily();
+        return false;
     }
 
-    STATEFN(StateAllocateTxId) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateAllocateTxId"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
-        YDB_LOG_TRACE("Allocated tx id",
-            {"txId", ev->Get()->TxId});
-
-        PipeCache = ev->Get()->Services.LeaderPipeCache;
-        if (Kind != TReplication::ETargetKind::Table || !DstPathId) {
-            return Error(NKikimrScheme::StatusInvalidParameter,
-                "schema changes are supported only for existing table targets");
-        }
-
-        AllocatedTxId = ev->Get()->TxId;
-        DescribeDst();
-    }
-
-    STATEFN(StatePersistTxId) {
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved, Handle);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    void Handle(TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved::TPtr& ev) {
-        TxId = ev->Get()->TxId;
-        ProposeAlter();
-    }
-
-    void DescribeDst() {
-        Send(PipeCache, new TEvPipeCache::TEvForward(
-            new TEvSchemeShard::TEvDescribeScheme(DstPathId), SchemeShardId));
-        Become(&TThis::StateDescribeDst);
-    }
-
-    STATEFN(StateDescribeDst) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateDescribeDst"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, Handle);
-            sFunc(TEvents::TEvWakeup, DescribeDst);
-        default:
-            return StateBase(ev);
-        }
-    }
-
-    bool CheckColumnFamily(
-            const NKikimrSchemeOp::TColumnDescription& column,
-            const NKikimrReplication::TSchemaChange::TColumn& desired,
-            const THashMap<ui32, TStringBuf>& familyNames,
-            TString& error)
-    {
-        // Family IDs are local to the destination cluster.
-        const auto family = familyNames.find(column.GetFamily());
-        if (family == familyNames.end() || family->second.empty()) {
-            error = TStringBuilder() << "destination column '" << column.GetName()
-                << "' refers to unknown family id " << column.GetFamily();
-            return false;
-        }
-
-        if (family->second == desired.GetFamily()) {
-            return true;
-        }
-
-        auto* changed = Alter.MutableAlterTable()->AddColumns();
-        changed->SetName(column.GetName());
-        changed->SetFamilyName(desired.GetFamily());
-        if (error.empty()) {
-            error = TStringBuilder() << "column '" << column.GetName() << "' family"
-                << ": expected " << desired.GetFamily()
-                << ", actual " << family->second;
-        }
-
+    if (family->second == desired.GetFamily()) {
         return true;
     }
 
-    bool CheckAndBuildFamily(
-            const NKikimrReplication::TSchemaChange::TFamily& desired,
-            const NKikimrSchemeOp::TFamilyDescription* actual,
-            TString& error)
-    {
-        if (actual && !HasSupportedFamilySettings(*actual)) {
-            error = TStringBuilder() << "destination column family '" << desired.GetName()
-                << "' has unsupported compression or cache mode";
-            return false;
-        }
+    auto* changed = alter.MutableAlterTable()->AddColumns();
+    changed->SetName(column.GetName());
+    changed->SetFamilyName(desired.GetFamily());
+    if (error.empty()) {
+        error = TStringBuilder() << "column '" << column.GetName() << "' family"
+            << ": expected " << desired.GetFamily()
+            << ", actual " << family->second;
+    }
 
-        const TFamilySettings expectedSettings{
-            .Media = desired.GetMedia(),
-            .Compression = desired.GetCompression(),
-            .CacheMode = desired.GetCacheMode(),
-            .CompressionLevel = desired.GetCompression() == TFamily::COMPRESSION_ZSTD
-                ? std::make_optional(desired.GetCompressionLevel())
-                : std::nullopt,
-        };
-        const auto actualSettings = TFamilySettings::FromProto(actual);
-        if (actual && expectedSettings == actualSettings) {
-            return true;
-        }
+    return true;
+}
 
-        auto* changed = Alter.MutableAlterTable()->MutablePartitionConfig()->AddColumnFamilies();
-        changed->SetName(desired.GetName());
-        if (actualSettings.Media != expectedSettings.Media) {
-            auto* data = changed->MutableStorageConfig()->MutableData();
-            if (expectedSettings.Media) {
-                data->SetPreferredPoolKind(desired.GetMedia());
-                data->SetAllowOtherKinds(false);
-            }
-        }
+bool CheckAndBuildFamily(
+    const NKikimrReplication::TSchemaChange::TFamily& desired,
+    const NKikimrSchemeOp::TFamilyDescription* actual,
+    NKikimrSchemeOp::TModifyScheme& alter,
+    TString& error)
+{
+    if (actual && !HasSupportedFamilySettings(*actual)) {
+        error = TStringBuilder() << "destination column family '" << desired.GetName()
+            << "' has unsupported compression or cache mode";
+        return false;
+    }
 
-        if (!actual || actualSettings.Compression != expectedSettings.Compression) {
-            switch (desired.GetCompression()) {
-                case TFamily::COMPRESSION_OFF:
-                    changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
-                    break;
-                case TFamily::COMPRESSION_LZ4:
-                    changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
-                    break;
-                case TFamily::COMPRESSION_ZSTD:
-                    changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
-                    break;
-                default:
-                    error = TStringBuilder() << "unsupported compression for column family '"
-                        << desired.GetName() << "'";
-                    return false;
-            }
-        }
-
-        if (const auto level = expectedSettings.CompressionLevel; level && level != actualSettings.CompressionLevel) {
-            changed->SetColumnCodecLevel(*level);
-        }
-
-        if (!actual || actualSettings.CacheMode != expectedSettings.CacheMode) {
-            changed->SetColumnCacheMode(desired.GetCacheMode() == TFamily::CACHE_MODE_IN_MEMORY
-                ? NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory
-                : NKikimrSchemeOp::ColumnCacheModeRegular);
-        }
-
-        if (!error.empty()) {
-            return true;
-        }
-
-        if (!actual && desired.GetName() != DefaultFamilyName) {
-            error = TStringBuilder() << "missing column family '" << desired.GetName() << "'";
-        } else {
-            error = TStringBuilder() << "column family '" << desired.GetName() << "' differs"
-                << ": expected " << expectedSettings
-                << ", actual " << actualSettings;
-        }
-
+    const TFamilySettings expectedSettings{
+        .Media = desired.GetMedia(),
+        .Compression = desired.GetCompression(),
+        .CacheMode = desired.GetCacheMode(),
+        .CompressionLevel = desired.GetCompression() == TFamily::COMPRESSION_ZSTD
+            ? std::make_optional(desired.GetCompressionLevel())
+            : std::nullopt,
+    };
+    const auto actualSettings = TFamilySettings::FromProto(actual);
+    if (actual && expectedSettings == actualSettings) {
         return true;
     }
 
-    bool CheckAndBuildFamilies(const NKikimrSchemeOp::TTableDescription& current, TString& error) {
-        THashSet<TString> desiredFamilies;
-        for (const auto& family : DesiredSchema.GetFamilies()) {
-            if (!family.GetName() || !desiredFamilies.insert(family.GetName()).second) {
-                error = "schema change contains an invalid or duplicate column family";
-                return false;
-            }
+    auto* changed = alter.MutableAlterTable()->MutablePartitionConfig()->AddColumnFamilies();
+    changed->SetName(desired.GetName());
+    if (actualSettings.Media != expectedSettings.Media) {
+        auto* data = changed->MutableStorageConfig()->MutableData();
+        if (expectedSettings.Media) {
+            data->SetPreferredPoolKind(desired.GetMedia());
+            data->SetAllowOtherKinds(false);
         }
+    }
 
-        for (const auto& column : DesiredSchema.GetColumns()) {
-            if (!desiredFamilies.contains(column.GetFamily())) {
-                error = TStringBuilder() << "column '" << column.GetName() << "' names unknown family '"
-                    << column.GetFamily() << "'";
+    if (!actual || actualSettings.Compression != expectedSettings.Compression) {
+        switch (desired.GetCompression()) {
+            case TFamily::COMPRESSION_OFF:
+                changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
+                break;
+            case TFamily::COMPRESSION_LZ4:
+                changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+                break;
+            case TFamily::COMPRESSION_ZSTD:
+                changed->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+                break;
+            default:
+                error = TStringBuilder() << "unsupported compression for column family '"
+                    << desired.GetName() << "'";
                 return false;
-            }
         }
+    }
 
-        THashMap<TString, const NKikimrSchemeOp::TFamilyDescription*> currentFamilies;
+    if (const auto level = expectedSettings.CompressionLevel; level && level != actualSettings.CompressionLevel) {
+        changed->SetColumnCodecLevel(*level);
+    }
+
+    if (!actual || actualSettings.CacheMode != expectedSettings.CacheMode) {
+        changed->SetColumnCacheMode(desired.GetCacheMode() == TFamily::CACHE_MODE_IN_MEMORY
+            ? NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory
+            : NKikimrSchemeOp::ColumnCacheModeRegular);
+    }
+
+    if (!error.empty()) {
+        return true;
+    }
+
+    if (!actual && desired.GetName() != DefaultFamilyName) {
+        error = TStringBuilder() << "missing column family '" << desired.GetName() << "'";
+    } else {
+        error = TStringBuilder() << "column family '" << desired.GetName() << "' differs"
+            << ": expected " << expectedSettings
+            << ", actual " << actualSettings;
+    }
+
+    return true;
+}
+
+bool CheckAndBuildFamilies(
+    const NKikimrSchemeOp::TTableDescription& current,
+    const NKikimrReplication::TSchemaChange& desiredSchema,
+    NKikimrSchemeOp::TModifyScheme& alter,
+    TString& error)
+{
+    THashSet<TString> desiredFamilies;
+    for (const auto& family : desiredSchema.GetFamilies()) {
+        if (!family.GetName() || !desiredFamilies.insert(family.GetName()).second) {
+            error = "schema change contains an invalid or duplicate column family";
+            return false;
+        }
+    }
+
+    for (const auto& column : desiredSchema.GetColumns()) {
+        if (!desiredFamilies.contains(column.GetFamily())) {
+            error = TStringBuilder() << "column '" << column.GetName() << "' names unknown family '"
+                << column.GetFamily() << "'";
+            return false;
+        }
+    }
+
+    THashMap<TString, const NKikimrSchemeOp::TFamilyDescription*> currentFamilies;
+    for (const auto& family : current.GetPartitionConfig().GetColumnFamilies()) {
+        const TString name(GetFamilyName(family));
+        if (name.empty() || !currentFamilies.emplace(name, &family).second) {
+            error = "destination table has an invalid or duplicate column family";
+            return false;
+        }
+    }
+
+    for (const auto& desired : desiredSchema.GetFamilies()) {
+        const auto found = currentFamilies.find(desired.GetName());
+        const auto* actual = found == currentFamilies.end() ? nullptr : found->second;
+        if (!CheckAndBuildFamily(desired, actual, alter, error)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool HasAlterTableChanges(const NKikimrSchemeOp::TModifyScheme& alter) {
+    const auto& alterTable = alter.GetAlterTable();
+    return alterTable.ColumnsSize()
+        || alterTable.DropColumnsSize()
+        || alterTable.GetPartitionConfig().ColumnFamiliesSize();
+}
+
+bool CheckAndBuildAlter(
+    const NKikimrSchemeOp::TTableDescription& current,
+    const TPathId& dstPathId,
+    const NKikimrReplication::TSchemaChange& desiredSchema,
+    NKikimrSchemeOp::TModifyScheme& alter,
+    TString& error)
+{
+    if (current.KeyColumnNamesSize() != desiredSchema.PrimaryKeyColumnNamesSize()) {
+        error = "primary-key column count differs from the source schema";
+        return false;
+    }
+
+    THashSet<TString> desiredKeys;
+    for (ui32 idx = 0; idx < current.KeyColumnNamesSize(); ++idx) {
+        const auto& key = desiredSchema.GetPrimaryKeyColumnNames(idx);
+        if (current.GetKeyColumnNames(idx) != key || !desiredKeys.insert(key).second) {
+            error = "primary-key columns differ from the source schema";
+            return false;
+        }
+    }
+
+    THashMap<TString, const NKikimrReplication::TSchemaChange::TColumn*> desiredColumns;
+    for (const auto& column : desiredSchema.GetColumns()) {
+        if (!column.GetName() || !column.GetType() || !desiredColumns.emplace(column.GetName(), &column).second) {
+            error = "schema change contains an invalid or duplicate column";
+            return false;
+        }
+    }
+    for (const auto& key : desiredKeys) {
+        if (!desiredColumns.contains(key)) {
+            error = "schema change key does not name a column";
+            return false;
+        }
+    }
+
+    THashSet<TString> currentColumns;
+    alter.Clear();
+    alter.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+    alter.SetInternal(true);
+    dstPathId.ToProto(alter.MutableAlterTable()->MutablePathId());
+
+    const bool hasFamilies = desiredSchema.FamiliesSize();
+    THashMap<ui32, TStringBuf> familyNames;
+    if (hasFamilies) {
+        familyNames.emplace(0, DefaultFamilyName);
         for (const auto& family : current.GetPartitionConfig().GetColumnFamilies()) {
-            const TString name(GetFamilyName(family));
-            if (name.empty() || !currentFamilies.emplace(name, &family).second) {
-                error = "destination table has an invalid or duplicate column family";
-                return false;
-            }
+            familyNames.emplace(family.GetId(), GetFamilyName(family));
         }
-
-        for (const auto& desired : DesiredSchema.GetFamilies()) {
-            const auto it = currentFamilies.find(desired.GetName());
-            const auto* actual = it == currentFamilies.end() ? nullptr : it->second;
-            if (!CheckAndBuildFamily(desired, actual, error)) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
-    bool CheckAndBuildAlter(const NKikimrSchemeOp::TTableDescription& current, TString& error) {
-        if (current.KeyColumnNamesSize() != DesiredSchema.PrimaryKeyColumnNamesSize()) {
-            error = "primary-key column count differs from the source schema";
+    for (const auto& column : current.GetColumns()) {
+        if (!currentColumns.insert(column.GetName()).second) {
+            error = "destination table has duplicate column names";
             return false;
         }
-
-        THashSet<TString> desiredKeys;
-        for (ui32 i = 0; i < current.KeyColumnNamesSize(); ++i) {
-            const auto& key = DesiredSchema.GetPrimaryKeyColumnNames(i);
-            if (current.GetKeyColumnNames(i) != key || !desiredKeys.insert(key).second) {
-                error = "primary-key columns differ from the source schema";
+        const auto desired = desiredColumns.find(column.GetName());
+        if (desired == desiredColumns.end()) {
+            if (desiredKeys.contains(column.GetName())) {
+                error = TStringBuilder() << "attempt to drop primary-key column: " << column.GetName();
                 return false;
             }
-        }
-
-        THashMap<TString, const NKikimrReplication::TSchemaChange::TColumn*> desiredColumns;
-        for (const auto& column : DesiredSchema.GetColumns()) {
-            if (!column.GetName() || !column.GetType() || !desiredColumns.emplace(column.GetName(), &column).second) {
-                error = "schema change contains an invalid or duplicate column";
-                return false;
-            }
-        }
-        for (const auto& key : desiredKeys) {
-            if (!desiredColumns.contains(key)) {
-                error = "schema change key does not name a column";
-                return false;
-            }
-        }
-
-        THashSet<TString> currentColumns;
-        Alter.Clear();
-        Alter.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
-        Alter.SetInternal(true);
-        DstPathId.ToProto(Alter.MutableAlterTable()->MutablePathId());
-
-        const bool hasFamilies = DesiredSchema.FamiliesSize();
-        THashMap<ui32, TStringBuf> familyNames;
-        if (hasFamilies) {
-            familyNames.emplace(0, DefaultFamilyName);
-            for (const auto& family : current.GetPartitionConfig().GetColumnFamilies()) {
-                familyNames.emplace(family.GetId(), GetFamilyName(family));
-            }
-        }
-
-        for (const auto& column : current.GetColumns()) {
-            if (!currentColumns.insert(column.GetName()).second) {
-                error = "destination table has duplicate column names";
-                return false;
-            }
-            const auto desired = desiredColumns.find(column.GetName());
-            if (desired == desiredColumns.end()) {
-                if (desiredKeys.contains(column.GetName())) {
-                    error = TStringBuilder() << "attempt to drop primary-key column: " << column.GetName();
-                    return false;
-                }
-                Alter.MutableAlterTable()->AddDropColumns()->SetName(column.GetName());
-                if (error.empty()) {
-                    error = TStringBuilder() << "unexpected destination column '" << column.GetName() << "'";
-                }
-                continue;
-            }
-            if (desired->second->GetType() != column.GetType()) {
-                error = TStringBuilder() << "column type differs from source schema: " << column.GetName()
-                    << ", source: " << desired->second->GetType()
-                    << ", destination: " << column.GetType();
-                return false;
-            }
-            if (hasFamilies && !CheckColumnFamily(column, *desired->second, familyNames, error)) {
-                return false;
-            }
-        }
-
-        for (const auto& desired : DesiredSchema.GetColumns()) {
-            if (currentColumns.contains(desired.GetName())) {
-                continue;
-            }
-
-            auto* added = Alter.MutableAlterTable()->AddColumns();
-            added->SetName(desired.GetName());
-            added->SetType(desired.GetType());
-            if (hasFamilies) {
-                added->SetFamilyName(desired.GetFamily());
-            }
-
+            alter.MutableAlterTable()->AddDropColumns()->SetName(column.GetName());
             if (error.empty()) {
-                error = TStringBuilder() << "missing destination column '" << desired.GetName() << "'";
+                error = TStringBuilder() << "unexpected destination column '" << column.GetName() << "'";
             }
+            continue;
+        }
+        if (desired->second->GetType() != column.GetType()) {
+            error = TStringBuilder() << "column type differs from source schema: " << column.GetName()
+                << ", source: " << desired->second->GetType()
+                << ", destination: " << column.GetType();
+            return false;
+        }
+        if (hasFamilies && !CheckColumnFamily(column, *desired->second, familyNames, alter, error)) {
+            return false;
+        }
+    }
+
+    for (const auto& desired : desiredSchema.GetColumns()) {
+        if (currentColumns.contains(desired.GetName())) {
+            continue;
         }
 
-        if (hasFamilies && !CheckAndBuildFamilies(current, error)) {
+        auto* added = alter.MutableAlterTable()->AddColumns();
+        added->SetName(desired.GetName());
+        added->SetType(desired.GetType());
+        if (hasFamilies) {
+            added->SetFamilyName(desired.GetFamily());
+        }
+
+        if (error.empty()) {
+            error = TStringBuilder() << "missing destination column '" << desired.GetName() << "'";
+        }
+    }
+
+    if (hasFamilies && !CheckAndBuildFamilies(current, desiredSchema, alter, error)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool CheckAndBuildIndexes(
+    const NKikimrSchemeOp::TTableDescription& current,
+    const TString& path,
+    const NKikimrReplication::TSchemaChange& desiredSchema,
+    const TSchemaChangeDstAlterSettings& settings,
+    NKikimrSchemeOp::TModifyScheme& alter,
+    TVector<TString>& notReplicatedIndexes,
+    TString& error)
+{
+    notReplicatedIndexes.clear();
+    THashMap<TString, const NKikimrReplication::TSchemaChange::TIndex*> desired;
+    for (const auto& index : desiredSchema.GetIndexes().GetItems()) {
+        if (!desired.emplace(index.GetName(), &index).second) {
+            error = "schema change contains duplicate indexes";
+            return false;
+        }
+    }
+
+    TString dropped;
+    for (const auto& index : current.GetTableIndexes()) {
+        const auto found = desired.find(index.GetName());
+        if (found == desired.end()) {
+            if (dropped) {
+                error = "dropping multiple indexes in one schema change is not supported";
+                return false;
+            }
+            dropped = index.GetName();
+            continue;
+        }
+
+        const auto& expected = *found->second;
+        const TString typeName = NKikimrSchemeOp::EIndexType_Name(index.GetType());
+        const TString type = index.GetType() == NKikimrSchemeOp::EIndexTypeGlobal
+            ? TString("GlobalSync")
+            : typeName.substr(TStringBuf("EIndexType").size());
+        const bool sameKeys = std::equal(
+            expected.GetIndexColumns().begin(),
+            expected.GetIndexColumns().end(),
+            index.GetKeyColumnNames().begin(),
+            index.GetKeyColumnNames().end());
+        const bool sameData = std::equal(
+            expected.GetDataColumns().begin(),
+            expected.GetDataColumns().end(),
+            index.GetDataColumnNames().begin(),
+            index.GetDataColumnNames().end());
+        if (expected.GetType() != type || !sameKeys || !sameData) {
+            error = TStringBuilder() << "destination index differs from source schema: " << index.GetName();
             return false;
         }
 
+        desired.erase(found);
+    }
+
+    const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
+    for (const auto& [name, index] : desired) {
+        if (settings.CancelledIndexes.contains(name)) {
+            notReplicatedIndexes.push_back(name);
+            continue;
+        }
+
+        if (index->GetType() == "GlobalSync") {
+            if (added || dropped || HasAlterTableChanges(alter)) {
+                error = "combined ADD INDEX and other schema changes are not supported";
+                return false;
+            }
+            added = index;
+            continue;
+        }
+
+        const auto& type = index->GetType();
+        const bool asyncReplication = HasAppData()
+            && AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
+        if (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication)) {
+            error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
+            return false;
+        }
+
+        notReplicatedIndexes.push_back(name);
+    }
+
+    if (added) {
+        const bool rowSyncEnabled = HasAppData()
+            && AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex();
+        if (!settings.GlobalConsistency && !rowSyncEnabled) {
+            error = "ADD SYNC INDEX replication requires global consistency";
+            return false;
+        }
+
+        alter.Clear();
+        alter.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexBuild);
+        alter.SetInternal(true);
+        auto& build = *alter.MutableInitiateIndexBuild();
+        build.SetTable(path);
+        build.SetForReplication(true);
+        auto& index = *build.MutableIndex();
+        index.SetName(added->GetName());
+        index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        *index.MutableKeyColumnNames() = added->GetIndexColumns();
+        *index.MutableDataColumnNames() = added->GetDataColumns();
         return true;
     }
 
-    bool CheckAndBuildIndexes(const NKikimrSchemeOp::TTableDescription& current,
-            const TString& path, TString& error)
-    {
-        NotReplicatedIndexes.clear();
-        THashMap<TString, const NKikimrReplication::TSchemaChange::TIndex*> desired;
-        for (const auto& index : DesiredSchema.GetIndexes().GetItems()) {
-            if (!desired.emplace(index.GetName(), &index).second) {
-                error = "schema change contains duplicate indexes";
-                return false;
-            }
-        }
-
-        TString dropped;
-        for (const auto& index : current.GetTableIndexes()) {
-            const auto it = desired.find(index.GetName());
-            if (it == desired.end()) {
-                if (dropped) {
-                    error = "dropping multiple indexes in one schema change is not supported";
-                    return false;
-                }
-
-                dropped = index.GetName();
-                continue;
-            }
-
-            const auto& expected = *it->second;
-            const TString typeName = NKikimrSchemeOp::EIndexType_Name(index.GetType());
-            const TString type = index.GetType() == NKikimrSchemeOp::EIndexTypeGlobal
-                ? TString("GlobalSync") : typeName.substr(TStringBuf("EIndexType").size());
-            const bool sameKeys = std::equal(expected.GetIndexColumns().begin(), expected.GetIndexColumns().end(),
-                index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
-            const bool sameData = std::equal(expected.GetDataColumns().begin(), expected.GetDataColumns().end(),
-                index.GetDataColumnNames().begin(), index.GetDataColumnNames().end());
-            if (expected.GetType() != type || !sameKeys || !sameData) {
-                error = TStringBuilder() << "destination index differs from source schema: " << index.GetName();
-                return false;
-            }
-
-            desired.erase(it);
-        }
-
-        const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
-        for (const auto& [name, index] : desired) {
-            if (CancelledIndexes.contains(name)) {
-                NotReplicatedIndexes.push_back(name);
-                continue;
-            }
-
-            if (index->GetType() == "GlobalSync") {
-                if (added || dropped || HasTableChanges()) {
-                    error = "combined ADD INDEX and other schema changes are not supported";
-                    return false;
-                }
-
-                added = index;
-                continue;
-            }
-
-            const auto& type = index->GetType();
-            // Keep the same filtering as initial destination creation. An
-            // index excluded there does not become an ADD on a later snapshot.
-            const bool asyncReplication = AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
-            if (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication)) {
-                error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
-                return false;
-            }
-
-            NotReplicatedIndexes.push_back(name);
-        }
-
-        if (added) {
-            if (!GlobalConsistency && !AppData()->FeatureFlags.GetEnableAsyncReplicationRowSyncIndex()) {
-                error = "ADD SYNC INDEX replication requires global consistency";
-                return false;
-            }
-
-            Alter.Clear();
-            Alter.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexBuild);
-            Alter.SetInternal(true);
-            auto& build = *Alter.MutableInitiateIndexBuild();
-            build.SetTable(path);
-            build.SetForReplication(true);
-            auto& index = *build.MutableIndex();
-            index.SetName(added->GetName());
-            index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
-            *index.MutableKeyColumnNames() = added->GetIndexColumns();
-            *index.MutableDataColumnNames() = added->GetDataColumns();
-            return true;
-        }
-
-        if (!dropped) {
-            return true;
-        }
-
-        if (HasTableChanges()) {
-            error = "combined DROP INDEX and table alteration is not supported";
-            return false;
-        }
-
-        const auto parts = SplitPath(path);
-        if (parts.empty()) {
-            error = "destination table path is missing";
-            return false;
-        }
-
-        Alter.Clear();
-        Alter.SetOperationType(NKikimrSchemeOp::ESchemeOpDropIndex);
-        Alter.SetInternal(true);
-        Alter.SetWorkingDir(TString(ExtractParent(path)));
-        Alter.MutableDropIndex()->SetTableName(parts.back());
-        Alter.MutableDropIndex()->SetIndexName(dropped);
+    if (!dropped) {
         return true;
     }
 
-    bool HasTableChanges() const {
-        const auto& alter = Alter.GetAlterTable();
-        return alter.ColumnsSize()
-            || alter.DropColumnsSize()
-            || alter.GetPartitionConfig().ColumnFamiliesSize();
+    if (HasAlterTableChanges(alter)) {
+        error = "combined DROP INDEX and table alteration is not supported";
+        return false;
     }
 
-    bool HasChanges() const {
-        return HasTableChanges()
-            || Alter.HasDropIndex()
-            || Alter.HasInitiateIndexBuild()
-            || Alter.HasApplyIndexBuild()
-            || Alter.HasCancelIndexBuild();
+    const auto parts = SplitPath(path);
+    if (parts.empty()) {
+        error = "destination table path is missing";
+        return false;
     }
 
-    NKikimrScheme::EStatus CheckAndBuildIndexCompletion(
-            const NKikimrSchemeOp::TTableDescription& current,
-            const TString& path,
-            TString& error)
-    {
-        bool found = false;
-        Alter.Clear();
-        for (const auto& index : current.GetTableIndexes()) {
-            if (index.GetName() != ReadyIndex) {
-                continue;
-            }
+    alter.Clear();
+    alter.SetOperationType(NKikimrSchemeOp::ESchemeOpDropIndex);
+    alter.SetInternal(true);
+    alter.SetWorkingDir(TString(ExtractParent(path)));
+    alter.MutableDropIndex()->SetTableName(parts.back());
+    alter.MutableDropIndex()->SetIndexName(dropped);
+    return true;
+}
 
-            found = true;
-            const auto state = index.GetState();
-            const bool validState = state == NKikimrSchemeOp::EIndexStateWriteOnly
-                || state == NKikimrSchemeOp::EIndexStateReady;
-            if (index.GetType() != NKikimrSchemeOp::EIndexTypeGlobal || !validState) {
-                error = "Unexpected replica index type or state";
-                return NKikimrScheme::StatusPreconditionFailed;
-            }
-
-            if (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly) {
-                Alter.SetOperationType(CancelIndex ? NKikimrSchemeOp::ESchemeOpCancelIndexBuild
-                    : NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
-                Alter.SetInternal(true);
-                auto& apply = *(CancelIndex ? Alter.MutableCancelIndexBuild() : Alter.MutableApplyIndexBuild());
-                apply.SetTablePath(path);
-                apply.SetIndexName(ReadyIndex);
-                apply.SetSnapshotTxId(SnapshotTxId);
-                apply.SetBuildIndexId(SnapshotTxId);
-                apply.SetForReplication(true);
-            }
+NKikimrScheme::EStatus CheckAndBuildIndexCompletion(
+    const NKikimrSchemeOp::TTableDescription& current,
+    const TString& path,
+    const TSchemaChangeDstAlterSettings& settings,
+    NKikimrSchemeOp::TModifyScheme& alter,
+    TString& error)
+{
+    bool found = false;
+    alter.Clear();
+    for (const auto& index : current.GetTableIndexes()) {
+        if (index.GetName() != settings.IndexName) {
+            continue;
         }
 
-        if (!found && !CancelIndex) {
-            error = "Replica index disappeared before Ready";
-            return NKikimrScheme::StatusPathDoesNotExist;
+        found = true;
+        const auto state = index.GetState();
+        const bool validState = state == NKikimrSchemeOp::EIndexStateWriteOnly
+            || state == NKikimrSchemeOp::EIndexStateReady;
+        if (index.GetType() != NKikimrSchemeOp::EIndexTypeGlobal || !validState) {
+            error = "Unexpected replica index type or state";
+            return NKikimrScheme::StatusPreconditionFailed;
         }
 
-        return NKikimrScheme::StatusSuccess;
+        if (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly) {
+            alter.SetOperationType(settings.CancelIndex
+                ? NKikimrSchemeOp::ESchemeOpCancelIndexBuild
+                : NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+            alter.SetInternal(true);
+            auto& apply = *(settings.CancelIndex
+                ? alter.MutableCancelIndexBuild()
+                : alter.MutableApplyIndexBuild());
+            apply.SetTablePath(path);
+            apply.SetIndexName(settings.IndexName);
+            apply.SetSnapshotTxId(settings.SnapshotTxId);
+            apply.SetBuildIndexId(settings.SnapshotTxId);
+            apply.SetForReplication(true);
+        }
     }
 
-    void Handle(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
-        const auto& record = ev->Get()->GetRecord();
-        switch (record.GetStatus()) {
-        case NKikimrScheme::StatusSuccess:
-            break;
+    if (!found && !settings.CancelIndex) {
+        error = "Replica index disappeared before Ready";
+        return NKikimrScheme::StatusPathDoesNotExist;
+    }
+
+    return NKikimrScheme::StatusSuccess;
+}
+
+bool IsFatalDescribeStatus(NKikimrScheme::EStatus status) {
+    switch (status) {
         case NKikimrScheme::StatusPathDoesNotExist:
         case NKikimrScheme::StatusSchemeError:
         case NKikimrScheme::StatusAccessDenied:
         case NKikimrScheme::StatusInvalidParameter:
         case NKikimrScheme::StatusPreconditionFailed:
-            return Error(record.GetStatus(),
-                TStringBuilder() << "cannot describe destination table: " << record.GetReason());
+            return true;
         default:
-            return RetryDescribe();
-        }
+            return false;
+    }
+}
 
-        const auto& table = record.GetPathDescription().GetTable();
-        TString error;
-        if (ReadyIndex) {
-            const auto status = CheckAndBuildIndexCompletion(table, record.GetPath(), error);
-            if (status != NKikimrScheme::StatusSuccess) {
-                return Error(status, error);
-            }
-        } else if (!CheckAndBuildAlter(table, error)) {
-            return Error(NKikimrScheme::StatusPreconditionFailed, error);
-        }
-
-        if (DesiredSchema.HasIndexes() && !CheckAndBuildIndexes(table, record.GetPath(), error)) {
-            return Error(NKikimrScheme::StatusPreconditionFailed, error);
-        }
-
-        if (!HasChanges()) {
-            // SchemeShard publishes the new description at planning time,
-            // before all destination shards finish ProposedWaitParts. The
-            // persisted TxId may still own an in-flight DDL after recovery.
-            // A fresh TxId that was never proposed has nothing to wait for.
-            if (!AlterCompletionConfirmed && (StartedWithTxId || MayHaveProposedTxId)) {
-                return SubscribeTx(TxId);
-            }
-
-            return Success();
-        }
-
-        if (AlterCompletionConfirmed) {
-            return Error(NKikimrScheme::StatusPreconditionFailed,
-                TStringBuilder() << "destination schema differs after the DDL transaction completed: " << error);
-        }
-
-        if (StopBeforeTableChange && HasTableChanges()) {
-            auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
-            result->StoppedBeforeTableChange = true;
-            Send(Parent, result.Release());
-            return PassAway();
-        }
-
-        if (!TxId) {
-            // A no-op description must not leave an unproposed transaction id
-            // in durable barrier state: recovery would wait for it forever.
-            TxId = AllocatedTxId;
-            Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxId(ReplicationId, TargetId, TxId));
-            Become(&TThis::StatePersistTxId);
-            return;
-        }
-
-        ProposeAlter();
+TString EnrichPoolErrorReason(
+    const TString& originalReason,
+    const NKikimrReplication::TSchemaChange& desiredSchema)
+{
+    if (originalReason.find("unable determine pool") == TString::npos) {
+        return originalReason;
     }
 
-    void ProposeAlter() {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
-        *ev->Record.AddTransaction() = Alter;
-        MayHaveProposedTxId = true;
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
-        Become(&TThis::StateProposeAlter);
-    }
-
-    STATEFN(StateProposeAlter) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateProposeAlter"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
-            hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
-            sFunc(TEvents::TEvWakeup, AllocateTxId);
-        default:
-            return StateBase(ev);
+    TStringBuilder reason;
+    reason << originalReason;
+    for (const auto& family : desiredSchema.GetFamilies()) {
+        if (family.HasMedia()) {
+            reason << "; family '" << family.GetName() << "' requires pool kind '"
+                << family.GetMedia() << "'";
         }
     }
+    return reason;
+}
 
-    void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
-        switch (record.GetStatus()) {
-        case NKikimrScheme::StatusAccepted:
-            if (record.GetTxId() != TxId) {
-                return Error(NKikimrScheme::StatusSchemeError, "SchemeShard returned an unexpected transaction id");
-            }
-            return SubscribeTx(record.GetTxId());
-        case NKikimrScheme::StatusMultipleModifications:
-        case NKikimrScheme::StatusResourceExhausted:
-            return RetryAllocate();
-        case NKikimrScheme::StatusAlreadyExists:
-            // A lost proposal result can race its own completed DDL. Never
-            // treat this as success blindly: re-describe and release workers
-            // only if the destination exactly matches DesiredSchema.
-            MayHaveProposedTxId = true;
-            return DescribeDst();
-        default:
-            if (record.GetReason().find("unable determine pool") != TString::npos) {
-                TStringBuilder reason;
-                reason << record.GetReason();
-                for (const auto& family : DesiredSchema.GetFamilies()) {
-                    if (family.HasMedia()) {
-                        reason << "; family '" << family.GetName() << "' requires pool kind '"
-                            << family.GetMedia() << "'";
-                    }
-                }
-                return Error(record.GetStatus(), reason);
-            }
-            return Error(record.GetStatus(), record.GetReason());
-        }
-    }
-
-    void SubscribeTx(ui64 txId) {
-        Send(PipeCache, new TEvPipeCache::TEvForward(
-            new TEvSchemeShard::TEvNotifyTxCompletion(txId), SchemeShardId));
-        Become(&TThis::StateProposeAlter);
-    }
-
-    void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        if (ev->Get()->Record.GetTxId() != TxId) {
-            return Error(NKikimrScheme::StatusSchemeError,
-                "SchemeShard completed an unexpected transaction id");
-        }
-
-        AlterCompletionConfirmed = true;
-        // Re-describe before releasing workers. This makes replay after a
-        // controller restart safe and catches an ambiguous completion result.
-        DescribeDst();
-    }
-
-    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        if (ev->Get()->TabletId != SchemeShardId) {
-            return;
-        }
-        RetryAllocate();
-    }
-
-    void Handle(TEvents::TEvUndelivered::TPtr&) {
-        RetryAllocate();
-    }
-
-    void RetryDescribe() {
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
-    }
-
-    void RetryAllocate() {
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
-    }
-
-    void Success() {
-        auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
-        result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        Sort(result->NotReplicatedIndexes);
-        Send(Parent, result.Release());
-        PassAway();
-    }
-
-    void Error(NKikimrScheme::EStatus status, const TString& error) {
-        const TString reason = TStringBuilder() << "destination table " << DstPathId.ToString()
-            << ", source schema version " << DesiredSchema.GetSourceSchemaVersion() << ": " << error;
+NGenerated::TDstSchemaChangerOutcome MakeErrorOutcome(
+    const TDstSchemaChangerInput& input,
+    ui64 txId,
+    NKikimrScheme::EStatus status,
+    const TString& error)
+{
+    const TString reason = TStringBuilder() << "destination table " << input.DstPathId.ToString()
+        << ", source schema version " << input.DesiredSchema.GetSourceSchemaVersion() << ": " << error;
+    if (NActors::TlsActivationContext) {
+        const auto logPrefix = CreateActorLogPrefix("SchemaChangeDstAlterer", input.ReplicationId, input.TargetId);
+        YDB_LOG_CREATE_CONTEXT(logPrefix);
         YDB_LOG_ERROR("Schema change destination alter failed",
             {"status", status},
             {"reason", reason});
-        Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterResult(ReplicationId, TargetId, TxId, status, reason));
-        PassAway();
     }
+    return NGenerated::TDstSchemaChangerOutcome{
+        .TxId = txId,
+        .Status = status,
+        .Error = reason,
+    };
+}
 
-    void PassAway() override {
-        if (PipeCache) {
-            Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+}
+
+TSchemaAlterPlan BuildSchemaAlterPlan(
+    const NKikimrSchemeOp::TTableDescription& currentTable,
+    const TString& path,
+    const TPathId& dstPathId,
+    const NKikimrReplication::TSchemaChange& desiredSchema,
+    const TSchemaChangeDstAlterSettings& settings)
+{
+    TSchemaAlterPlan plan;
+
+    if (settings.IndexName) {
+        plan.Status = CheckAndBuildIndexCompletion(currentTable, path, settings, plan.Alter, plan.Error);
+        if (plan.Status != NKikimrScheme::StatusSuccess) {
+            return plan;
         }
-        TActorBootstrapped<TSchemaChangeDstAlterer>::PassAway();
+    } else if (!CheckAndBuildAlter(currentTable, dstPathId, desiredSchema, plan.Alter, plan.Error)) {
+        plan.Status = NKikimrScheme::StatusPreconditionFailed;
+        return plan;
     }
 
-public:
-    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
-        return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_ALTERER;
-    }
-
-    TSchemaChangeDstAlterer(
-            const TActorId& parent,
-            ui64 schemeShardId,
-            ui64 rid,
-            ui64 tid,
-            TReplication::ETargetKind kind,
-            const TPathId& dstPathId,
-            const NKikimrReplication::TSchemaChange& desiredSchema,
-            const TSchemaChangeDstAlterSettings& settings)
-        : Parent(parent)
-        , SchemeShardId(schemeShardId)
-        , ReplicationId(rid)
-        , TargetId(tid)
-        , Kind(kind)
-        , DstPathId(dstPathId)
-        , DesiredSchema(desiredSchema)
-        , LogPrefix(CreateActorLogPrefix("SchemaChangeDstAlterer", ReplicationId, TargetId))
-        , TxId(settings.TxId)
-        , StopBeforeTableChange(settings.StopBeforeTableChange)
-        , GlobalConsistency(settings.GlobalConsistency)
-        , ReadyIndex(settings.IndexName)
-        , SnapshotTxId(settings.SnapshotTxId)
-        , CancelIndex(settings.CancelIndex)
-        , CancelledIndexes(settings.CancelledIndexes)
-        , StartedWithTxId(settings.TxId != 0)
+    if (desiredSchema.HasIndexes()
+        && !CheckAndBuildIndexes(
+            currentTable,
+            path,
+            desiredSchema,
+            settings,
+            plan.Alter,
+            plan.NotReplicatedIndexes,
+            plan.Error))
     {
+        plan.Status = NKikimrScheme::StatusPreconditionFailed;
+        return plan;
     }
 
-    void Bootstrap() {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix);
-        AllocateTxId();
-    }
+    plan.HasTableChanges = HasAlterTableChanges(plan.Alter);
+    plan.HasChanges = plan.HasTableChanges
+        || plan.Alter.HasDropIndex()
+        || plan.Alter.HasInitiateIndexBuild()
+        || plan.Alter.HasApplyIndexBuild()
+        || plan.Alter.HasCancelIndexBuild();
+    return plan;
+}
 
-    STATEFN(StateBase) {
-        YDB_LOG_CREATE_CONTEXT(LogPrefix,
-            {"actorState", "StateBase"});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
-            hFunc(TEvents::TEvUndelivered, Handle);
-            sFunc(TEvents::TEvPoison, PassAway);
+NActors::async<NGenerated::TDstSchemaChangerOutcome> RunDstSchemaChanger(
+    TDstSchemaChangerInput input,
+    NGenerated::TDstSchemaChangerContext& context)
+{
+    ui64 txId = input.Settings.TxId;
+    const bool startedWithTxId = txId != 0;
+    bool mayHaveProposedTxId = false;
+    bool alterCompletionConfirmed = false;
+
+    for (;;) {
+        const TDuration retryInterval = context.Controls.RetryInterval;
+
+        auto allocateRes = co_await context.TxProxy.AllocateTxId();
+        const auto* allocated = std::get_if<NGenerated::TAllocatedTxId>(&allocateRes);
+        if (!allocated) {
+            co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+            continue;
+        }
+
+        context.SchemeShard.SetPipeCache(allocated->LeaderPipeCache);
+        if (input.Kind != TReplication::ETargetKind::Table || !input.DstPathId) {
+            co_return MakeErrorOutcome(
+                input,
+                txId,
+                NKikimrScheme::StatusInvalidParameter,
+                "schema changes are supported only for existing table targets");
+        }
+
+        const ui64 allocatedTxId = allocated->TxId;
+
+        for (;;) {
+            auto describeRes = co_await context.SchemeShard.DescribeScheme(input.SchemeShardId, input.DstPathId);
+            const auto* description = std::get_if<NKikimrScheme::TEvDescribeSchemeResult>(&describeRes);
+            if (!description) {
+                co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                continue;
+            }
+
+            if (IsFatalDescribeStatus(description->GetStatus())) {
+                co_return MakeErrorOutcome(
+                    input,
+                    txId,
+                    description->GetStatus(),
+                    TStringBuilder() << "cannot describe destination table: " << description->GetReason());
+            }
+            if (description->GetStatus() != NKikimrScheme::StatusSuccess) {
+                co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                continue;
+            }
+
+            auto plan = BuildSchemaAlterPlan(
+                description->GetPathDescription().GetTable(),
+                description->GetPath(),
+                input.DstPathId,
+                input.DesiredSchema,
+                input.Settings);
+            if (plan.Status != NKikimrScheme::StatusSuccess) {
+                co_return MakeErrorOutcome(input, txId, plan.Status, plan.Error);
+            }
+
+            if (!plan.HasChanges) {
+                if (!alterCompletionConfirmed && (startedWithTxId || mayHaveProposedTxId)) {
+                    auto waitRes = co_await context.SchemeShard.NotifyTxCompletion(input.SchemeShardId, txId);
+                    const auto* completed = std::get_if<NKikimrScheme::TEvNotifyTxCompletionResult>(&waitRes);
+                    if (!completed) {
+                        co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                        break;
+                    }
+                    if (completed->GetTxId() != txId) {
+                        co_return MakeErrorOutcome(
+                            input,
+                            txId,
+                            NKikimrScheme::StatusSchemeError,
+                            "SchemeShard completed an unexpected transaction id");
+                    }
+                    alterCompletionConfirmed = true;
+                    continue;
+                }
+
+                Sort(plan.NotReplicatedIndexes);
+                co_return NGenerated::TDstSchemaChangerOutcome{
+                    .TxId = txId,
+                    .Status = NKikimrScheme::StatusSuccess,
+                    .NotReplicatedIndexes = std::move(plan.NotReplicatedIndexes),
+                };
+            }
+
+            if (alterCompletionConfirmed) {
+                co_return MakeErrorOutcome(
+                    input,
+                    txId,
+                    NKikimrScheme::StatusPreconditionFailed,
+                    TStringBuilder() << "destination schema differs after the DDL transaction completed: "
+                                     << plan.Error);
+            }
+
+            if (input.Settings.StopBeforeTableChange && plan.HasTableChanges) {
+                co_return NGenerated::TDstSchemaChangerOutcome{
+                    .TxId = txId,
+                    .Status = NKikimrScheme::StatusSuccess,
+                    .StoppedBeforeTableChange = true,
+                };
+            }
+
+            if (!txId) {
+                auto persistRes = co_await context.Parent.PersistTxId(allocatedTxId);
+                const auto* persistedTxId = std::get_if<ui64>(&persistRes);
+                if (!persistedTxId) {
+                    co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                    break;
+                }
+                txId = *persistedTxId;
+            }
+
+            mayHaveProposedTxId = true;
+            auto modifyRes = co_await context.SchemeShard.ModifyScheme(
+                input.SchemeShardId,
+                txId,
+                std::move(plan.Alter));
+
+            if (const auto* completed = std::get_if<NKikimrScheme::TEvNotifyTxCompletionResult>(&modifyRes)) {
+                if (completed->GetTxId() != txId) {
+                    co_return MakeErrorOutcome(
+                        input,
+                        txId,
+                        NKikimrScheme::StatusSchemeError,
+                        "SchemeShard completed an unexpected transaction id");
+                }
+                alterCompletionConfirmed = true;
+                continue;
+            }
+
+            const auto* proposed = std::get_if<NKikimrScheme::TEvModifySchemeTransactionResult>(&modifyRes);
+            if (!proposed) {
+                co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                break;
+            }
+
+            bool reallocate = false;
+            switch (proposed->GetStatus()) {
+                case NKikimrScheme::StatusAccepted: {
+                    if (proposed->GetTxId() != txId) {
+                        co_return MakeErrorOutcome(
+                            input,
+                            txId,
+                            NKikimrScheme::StatusSchemeError,
+                            "SchemeShard returned an unexpected transaction id");
+                    }
+                    auto waitRes = co_await context.SchemeShard.NotifyTxCompletion(input.SchemeShardId, txId);
+                    const auto* completed = std::get_if<NKikimrScheme::TEvNotifyTxCompletionResult>(&waitRes);
+                    if (!completed) {
+                        co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                        reallocate = true;
+                        break;
+                    }
+                    if (completed->GetTxId() != txId) {
+                        co_return MakeErrorOutcome(
+                            input,
+                            txId,
+                            NKikimrScheme::StatusSchemeError,
+                            "SchemeShard completed an unexpected transaction id");
+                    }
+                    alterCompletionConfirmed = true;
+                    break;
+                }
+                case NKikimrScheme::StatusMultipleModifications:
+                case NKikimrScheme::StatusResourceExhausted:
+                    co_await NAsyncRpc::SleepOrWakeup(retryInterval);
+                    reallocate = true;
+                    break;
+                case NKikimrScheme::StatusAlreadyExists:
+                    mayHaveProposedTxId = true;
+                    break;
+                default:
+                    co_return MakeErrorOutcome(
+                        input,
+                        txId,
+                        proposed->GetStatus(),
+                        EnrichPoolErrorReason(proposed->GetReason(), input.DesiredSchema));
+            }
+
+            if (reallocate) {
+                break;
+            }
         }
     }
-
-private:
-    const TActorId Parent;
-    const ui64 SchemeShardId;
-    const ui64 ReplicationId;
-    const ui64 TargetId;
-    const TReplication::ETargetKind Kind;
-    const TPathId DstPathId;
-    const NKikimrReplication::TSchemaChange DesiredSchema;
-    NActors::NStructuredLog::TStructuredMessage LogPrefix;
-
-    ui64 TxId = 0;
-    ui64 AllocatedTxId = 0;
-    const bool StopBeforeTableChange;
-    const bool GlobalConsistency;
-    const TString ReadyIndex;
-    const ui64 SnapshotTxId;
-    const bool CancelIndex;
-    const THashSet<TString> CancelledIndexes;
-    const bool StartedWithTxId;
-    bool MayHaveProposedTxId = false;
-    bool AlterCompletionConfirmed = false;
-    TVector<TString> NotReplicatedIndexes;
-    TActorId PipeCache;
-    NKikimrSchemeOp::TModifyScheme Alter;
-    static constexpr auto RetryInterval = TDuration::Seconds(10);
-};
+}
 
 IActor* CreateSchemaChangeDstAlterer(
-        const TActorId& parent,
-        ui64 schemeShardId,
-        ui64 rid,
-        ui64 tid,
-        TReplication::ETargetKind kind,
-        const TPathId& dstPathId,
-        const NKikimrReplication::TSchemaChange& desiredSchema,
-        const TSchemaChangeDstAlterSettings& settings)
+    const TActorId& parent,
+    ui64 schemeShardId,
+    ui64 rid,
+    ui64 tid,
+    TReplication::ETargetKind kind,
+    const TPathId& dstPathId,
+    const NKikimrReplication::TSchemaChange& desiredSchema,
+    const TSchemaChangeDstAlterSettings& settings)
 {
-    return new TSchemaChangeDstAlterer(parent, schemeShardId, rid, tid, kind, dstPathId, desiredSchema, settings);
+    TDstSchemaChangerInput input{
+        .SchemeShardId = schemeShardId,
+        .ReplicationId = rid,
+        .TargetId = tid,
+        .Kind = kind,
+        .DstPathId = dstPathId,
+        .DesiredSchema = desiredSchema,
+        .Settings = settings,
+    };
+
+    return new NGenerated::TDstSchemaChangerActor(
+        parent,
+        schemeShardId,
+        rid,
+        tid,
+        [input = std::move(input)](NGenerated::TDstSchemaChangerContext& context) {
+            return RunDstSchemaChanger(input, context);
+        });
 }
 
 }

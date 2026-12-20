@@ -1,0 +1,16 @@
+service: schemeshard
+transport: pipe_cache
+
+rpc:
+  DescribeScheme:
+    request: NKikimrSchemeOp.TDescribePath
+    reply: NKikimrScheme.TEvDescribeSchemeResult
+
+  ModifyScheme:
+    request: NKikimrScheme.TEvModifySchemeTransaction
+    reply: NKikimrScheme.TEvModifySchemeTransactionResult
+    direct_completion_reply: NKikimrScheme.TEvNotifyTxCompletionResult
+
+  NotifyTxCompletion:
+    request: NKikimrScheme.TEvNotifyTxCompletion
+    reply: NKikimrScheme.TEvNotifyTxCompletionResult

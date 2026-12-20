@@ -22,6 +22,7 @@ PEERDIR(
     ydb/core/tx/tx_allocator_client
     ydb/core/util
     ydb/core/ydb_convert
+    ydb/library/actors/async
     ydb/library/naming_conventions
     ydb/library/yql/public/ydb_issue
     ydb/public/api/protos
@@ -103,6 +104,7 @@ END()
 RECURSE_FOR_TESTS(
     ut_assign_tx_id
     ut_dst_creator
+    ut_dst_schema_changer
     ut_replication
     ut_schema_change
     ut_schema_sync

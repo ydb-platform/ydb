@@ -1,0 +1,7 @@
+service: tx_proxy
+transport: local_actor
+
+rpc:
+  AllocateTxId:
+    request: TEvAllocateTxId
+    reply: TEvAllocateTxIdResult

@@ -96,16 +96,21 @@ protected:
     }
 
     void HeadObject(const TString& key, bool autoAddEncSuffix = true) {
-        auto request = Model::HeadObjectRequest()
-            .WithKey(GetKey(key, autoAddEncSuffix));
+        CurrentRequestKey = GetKey(key, autoAddEncSuffix);
+        auto request = Model::HeadObjectRequest().WithKey(CurrentRequestKey);
 
         this->Send(Client, new TEvExternalStorage::TEvHeadObjectRequest(request));
     }
 
-    void GetObject(const TString& key, const std::pair<ui64, ui64>& range, bool autoAddEncSuffix = true) {
-        auto request = Model::GetObjectRequest()
-            .WithKey(GetKey(key, autoAddEncSuffix))
-            .WithRange(TStringBuilder() << "bytes=" << range.first << "-" << range.second);
+    void GetObject(
+        const TString& key,
+        const std::pair<ui64, ui64>& range,
+        bool autoAddEncSuffix = true) {
+        CurrentRequestKey = GetKey(key, autoAddEncSuffix);
+        auto request =
+            Model::GetObjectRequest()
+                .WithKey(CurrentRequestKey)
+                .WithRange(TStringBuilder() << "bytes=" << range.first << "-" << range.second);
 
         this->Send(Client, new TEvExternalStorage::TEvGetObjectRequest(request));
     }
@@ -115,8 +120,8 @@ protected:
     }
 
     void ListObjects(const TString& prefix) {
-        auto request = Model::ListObjectsRequest()
-            .WithPrefix(prefix);
+        CurrentRequestKey = prefix;
+        auto request = Model::ListObjectsRequest().WithPrefix(prefix);
 
         this->Send(Client, new TEvExternalStorage::TEvListObjectsRequest(request));
     }
@@ -151,9 +156,14 @@ protected:
             return true;
         }
 
-        LOG_E("Error at '" << marker << "'"
-            << ": self# " << this->SelfId()
-            << ", error# " << result);
+        LOG_E(
+            "Error at '"
+            << marker
+            << "'"
+            << ": self# "
+            << this->SelfId()
+            << ", error# "
+            << result);
         MaybeRetry(result.GetError());
 
         return false;
@@ -165,7 +175,8 @@ protected:
             Delay = Min(Delay * ++Attempt, MaxDelay);
             this->Schedule(Delay, new TEvents::TEvWakeup());
         } else {
-            Reply(shouldRetry ? Ydb::StatusIds::EXTERNAL_ERROR : Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << StoragePrefix << " error: " << error);
+            Reply(shouldRetry ? Ydb::StatusIds::EXTERNAL_ERROR : Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << CurrentRequestKey << ": " << StoragePrefix << " error: " << error);
         }
     }
 
@@ -300,6 +311,7 @@ protected:
 
     TString CurrentObjectChecksum;
     TString CurrentObjectKey;
+    TString CurrentRequestKey;
     std::function<void()> ChecksumValidatedCallback;
 
     const TStringBuf StoragePrefix;
@@ -350,6 +362,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     static TString TopicDescriptionKeyFromSettings(const TImportInfo& importInfo, ui32 itemIdx, const TString& changefeedPrefix) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         return TStringBuilder() << GetItemSource(importInfo, itemIdx) << "/" << changefeedPrefix << "/topic_description.pb";
+    }
+
+    TString CurrentMaterializedIndexSchemeKey() const {
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        return MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
+            IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix);
     }
 
     static bool IsView(TStringBuf schemeKey) {
@@ -518,9 +536,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        GetObject(MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
-            IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix), result.GetResult().GetContentLength());
+        GetObject(CurrentMaterializedIndexSchemeKey(), result.GetResult().GetContentLength());
     }
 
     void HandleChangefeed(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
@@ -579,7 +595,16 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         try {
             item.Metadata = NBackup::TMetadata::Deserialize(content);
         } catch (const std::exception& e) {
-            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed to parse metadata: " << e.what());
+            return Reply(Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << MetadataKey << ": failed to parse metadata: " << e.what());
+        }
+
+        const auto& checksumParseError = item.Metadata.GetTableChecksumParseError();
+        if (ImportInfo->ShouldValidateTableChecksum() && checksumParseError) {
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder()
+                    << MetadataKey << ": failed to parse metadata: " << checksumParseError);
         }
 
         if (item.Metadata.HasVersion() && item.Metadata.GetVersion() == 0) {
@@ -661,10 +686,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         auto nextStep = [this]() {
-            if (NeedDownloadPermissions) {
-                StartDownloadingPermissions();
+            const auto& item = ImportInfo->Items.at(ItemIdx);
+            if (item.ParentIdx == Max<ui32>()
+                && item.Table
+                && item.Table->store_type() != Ydb::Table::STORE_TYPE_COLUMN
+                && ImportInfo->ShouldValidateTableChecksum()
+                && item.Metadata.IsTableChecksumEnabled()) {
+                StartDownloadingTableChecksum();
             } else {
-                StartDownloadingAdditionalObjects();
+                ContinueAfterScheme();
             }
         };
 
@@ -672,6 +702,67 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             StartValidatingChecksum(SchemeKey, content, nextStep);
         } else {
             nextStep();
+        }
+    }
+
+    void ContinueAfterScheme() {
+        if (NeedDownloadPermissions) {
+            StartDownloadingPermissions();
+        } else {
+            StartDownloadingAdditionalObjects();
+        }
+    }
+
+    void DownloadTableChecksum() {
+        if (TableChecksumSize) {
+            GetObject(TableChecksumKey, *TableChecksumSize);
+        } else {
+            HeadObject(TableChecksumKey);
+        }
+    }
+
+    void HandleTableChecksum(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
+        constexpr i64 MaxTableChecksumSize = 1024;
+
+        const auto& result = ev->Get()->Result;
+        if (IsNoSuchKeyError(result)) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TableChecksumKey + ": missing table checksum file");
+        }
+        if (!CheckResult(result, "HeadObject")) {
+            return;
+        }
+        const auto size = result.GetResult().GetContentLength();
+        if (size <= 0) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TableChecksumKey + ": empty table checksum file");
+        }
+        if (size > MaxTableChecksumSize) {
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TableChecksumKey + ": table checksum file is too large");
+        }
+        TableChecksumSize = size;
+        DownloadTableChecksum();
+    }
+
+    void HandleTableChecksum(TEvExternalStorage::TEvGetObjectResponse::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        if (!CheckResult(msg.Result, "GetObject")) {
+            return;
+        }
+        TString content;
+        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableChecksum)) {
+            return;
+        }
+        auto& metadata = ImportInfo->Items.at(ItemIdx).Metadata;
+        try {
+            metadata.SetTableChecksum(NBackup::ParseTableChecksumFile(content));
+        } catch (const std::exception& e) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << TableChecksumKey << ": " << e.what());
+        }
+        if (NeedValidateChecksums) {
+            StartValidatingChecksum(TableChecksumKey, content, [this] { ContinueAfterScheme(); });
+        } else {
+            ContinueAfterScheme();
         }
     }
 
@@ -869,9 +960,8 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return Reply(Ydb::StatusIds::BAD_REQUEST, "Cannot parse index");
         }
 
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
-        item.MaterializedIndexes.emplace_back(indexImplTablePrefix, std::move(request));
+        const auto& index = IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable);
+        item.MaterializedIndexes.emplace_back(index, std::move(request));
 
         auto nextStep = [this]() {
             ++IndexCheckedMaterializedIndexImplTable;
@@ -880,8 +970,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         };
 
         if (NeedValidateChecksums) {
-            StartValidatingChecksum(MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
-                IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix), content, nextStep);
+            StartValidatingChecksum(CurrentMaterializedIndexSchemeKey(), content, nextStep);
         } else {
             nextStep();
         }
@@ -1139,8 +1228,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             ++IndexCheckedMaterializedIndexImplTable;
         }
         if (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
-            HeadObject(MaterializedIndexSchemeKeyFromSettings(*ImportInfo, ItemIdx,
-                IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ExportPrefix));
+            HeadObject(CurrentMaterializedIndexSchemeKey());
         } else {
             StartDownloadingChangefeeds();
         }
@@ -1176,6 +1264,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         } else {
             Reply();
         }
+    }
+
+    void StartDownloadingTableChecksum() {
+        ResetRetries();
+        Become(&TThis::StateDownloadTableChecksum);
+        DownloadTableChecksum();
     }
 
     void StartDownloadingScheme() {
@@ -1222,6 +1316,7 @@ public:
         , ReplyTo(replyTo)
         , ItemIdx(itemIdx)
         , MetadataKey(MetadataKeyFromSettings(*ImportInfo, itemIdx))
+        , TableChecksumKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, NBackup::TableChecksumFileName))
         , SchemeKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, "scheme.pb"))
         , PermissionsKey(PermissionsKeyFromSettings(*ImportInfo, itemIdx))
         , IndexPopulationMode(ImportInfo->GetIndexPopulationMode())
@@ -1251,6 +1346,15 @@ public:
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleScheme);
 
             sFunc(TEvents::TEvWakeup, DownloadScheme);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateDownloadTableChecksum) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvExternalStorage::TEvHeadObjectResponse, HandleTableChecksum);
+            hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleTableChecksum);
+            sFunc(TEvents::TEvWakeup, DownloadTableChecksum);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }
@@ -1312,6 +1416,8 @@ private:
     const ui32 ItemIdx;
 
     const TString MetadataKey;
+    const TString TableChecksumKey;
+    TMaybe<ui64> TableChecksumSize;
     TString SchemeKey;
     NBackup::EBackupFileType SchemeFileType = NBackup::EBackupFileType::TableSchema;
     const TString PermissionsKey;

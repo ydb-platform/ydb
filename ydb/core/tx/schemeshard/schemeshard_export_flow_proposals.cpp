@@ -147,19 +147,19 @@ static TString ComputeIndexItemSuffix(
 }
 
 template <typename TSettings>
-TString ComputeIndexItemPath(
+TString ExportItemDestinationPrefix(
     TSchemeShard* ss,
-    const TExportInfo::TItem& item,
-    ui32 itemIdx, const TExportInfo& exportInfo,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
     const TSettings& exportSettings)
 {
-    TString itemPath;
-    if (item.ParentIdx == Max<ui32>()) {
-        Y_ABORT_UNLESS(itemIdx < (ui32)exportSettings.items().size());
-        itemPath = NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(itemIdx));
-    } else {
-        Y_ABORT_UNLESS(item.ParentIdx < (ui32)exportSettings.items().size());
-        itemPath = NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(item.ParentIdx));
+    const auto& item = exportInfo.Items.at(itemIdx);
+    const bool isIndex = item.ParentIdx != Max<ui32>();
+    const ui32 settingsItemIdx = isIndex ? item.ParentIdx : itemIdx;
+    Y_ABORT_UNLESS(settingsItemIdx < (ui32)exportSettings.items().size());
+    TString itemPath =
+        NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(settingsItemIdx));
+    if (isIndex) {
         if (!itemPath.empty() && itemPath.back() != '/') {
             itemPath += '/';
         }
@@ -169,10 +169,74 @@ TString ComputeIndexItemPath(
     return itemPath;
 }
 
-TString ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
-    Ydb::Export::ExportToS3Settings settings;
-    Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
-    return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
+template TString ExportItemDestinationPrefix<Ydb::Export::ExportToS3Settings>(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const Ydb::Export::ExportToS3Settings& exportSettings);
+
+template TString ExportItemDestinationPrefix<Ydb::Export::ExportToFsSettings>(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const Ydb::Export::ExportToFsSettings& exportSettings);
+
+TTableInfo*
+FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
+    if (!exportInfo.ShouldComputeTableChecksum(itemIdx)
+        || exportInfo.Items.at(itemIdx).WaitTxId == InvalidTxId) {
+        return nullptr;
+    }
+    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+    if (!path.IsResolved()) {
+        return nullptr;
+    }
+    return ss->Tables.Value(path.Base()->PathId, nullptr).Get();
+}
+
+TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
+    if (itemIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
+        return {};
+    }
+    return exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV();
+}
+
+template <typename TSettings>
+TString RestoreExportBackupEncoding(
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    NKikimrSchemeOp::TBackupTask& task) {
+    TSettings settings;
+    if (!settings.ParseFromString(exportInfo.Settings)) {
+        return "malformed saved export settings";
+    }
+    if (const auto& compression = settings.compression();
+        compression && !FillCompression(*task.MutableCompression(), compression)) {
+        return "unsupported compression in saved export settings";
+    }
+    if (settings.has_encryption_settings()) {
+        if (!settings.encryption_settings().has_symmetric_key()) {
+            return "missing symmetric encryption key in saved export settings";
+        }
+        const auto iv = GetExportItemIV(exportInfo, itemIdx);
+        if (iv.empty()) {
+            return "missing per-item encryption mapping in saved export metadata";
+        }
+        auto& encryption = *task.MutableEncryptionSettings();
+        encryption.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
+        encryption.SetIV(iv);
+        *encryption.MutableSymmetricKey() = settings.encryption_settings().symmetric_key();
+    }
+    return {};
+}
+
+TString RestoreExportBackupEncoding(
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    NKikimrSchemeOp::TBackupTask& task) {
+    return task.HasS3Settings()
+        ? RestoreExportBackupEncoding<Ydb::Export::ExportToS3Settings>(exportInfo, itemIdx, task)
+        : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
 }
 
 void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description,
@@ -199,7 +263,10 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
     }
 }
 
-void FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc, const TPathId& exportItemPathId) {
+void FillPartitioning(
+    TSchemeShard* ss,
+    NKikimrSchemeOp::TTableDescription& desc,
+    const TPathId& exportItemPathId) {
     auto copiedPath = GetDescription(ss, exportItemPathId);
     const auto& copiedTable = copiedPath.GetTable();
 
@@ -207,7 +274,11 @@ void FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc
     *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
 }
 
-void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, const TPath& sourcePath, const TPath& exportItemPath) {
+void FillTableDescription(
+    TSchemeShard* ss,
+    NKikimrSchemeOp::TBackupTask& task,
+    const TPath& sourcePath,
+    const TPath& exportItemPath) {
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
         return;
     }
@@ -231,28 +302,12 @@ void FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, 
     task.MutableTable()->CopyFrom(sourceDescription);
 }
 
-template <typename TSettings>
-void FillEncryptionSettings(
-    NKikimrSchemeOp::TBackupTask& task,
-    const TSettings& exportSettings,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx)
-{
-    if (exportSettings.has_encryption_settings()) {
-        auto& encryptionSettings = *task.MutableEncryptionSettings();
-        encryptionSettings.SetEncryptionAlgorithm(exportInfo.ExportMetadata.GetEncryptionAlgorithm());
-        Y_ABORT_UNLESS(itemIdx < exportInfo.ExportMetadata.SchemaMappingSize());
-        encryptionSettings.SetIV(exportInfo.ExportMetadata.GetSchemaMapping(itemIdx).GetIV());
-        *encryptionSettings.MutableSymmetricKey() = exportSettings.encryption_settings().symmetric_key();
-    }
-}
-
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TExportInfo& exportInfo,
-    ui32 itemIdx
-) {
+    ui32 itemIdx,
+    TString& error) {
     Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
     const auto& item = exportInfo.Items[itemIdx];
 
@@ -270,7 +325,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         modifyScheme.SetWorkingDir(exportPath.PathString());
         task.SetTableName(ToString(itemIdx));
 
-        FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
+        FillTableDescription(
+            ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
     } else {
         auto parentPath = exportPath.Child(ToString(item.ParentIdx));
 
@@ -293,6 +349,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     task.SetNeedToBill(!exportInfo.UserSID || !ss->SystemBackupSIDs.contains(*exportInfo.UserSID));
     task.SetSnapshotStep(exportInfo.SnapshotStep);
     task.SetSnapshotTxId(exportInfo.SnapshotTxId);
+    if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
+        task.SetComputeTableChecksum(true);
+    }
 
     switch (exportInfo.Kind) {
     case TExportInfo::EKind::YT:
@@ -326,7 +385,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             backupSettings.SetStorageClass(exportSettings.storage_class());
             backupSettings.SetUseVirtualAddressing(!exportSettings.disable_virtual_addressing());
 
-            backupSettings.SetObjectKeyPattern(ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings));
+            backupSettings.SetObjectKeyPattern(
+                ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings));
 
             switch (exportSettings.scheme()) {
             case Ydb::Export::ExportToS3Settings::HTTP:
@@ -366,7 +426,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetEnableChecksums(exportInfo.EnableChecksums);
             task.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx);
+            if (const auto encodingError = RestoreExportBackupEncoding(exportInfo, itemIdx, task)) {
+                error = encodingError;
+                return nullptr;
+            }
         }
         break;
     case TExportInfo::EKind::FS:
@@ -377,8 +440,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetNumberOfRetries(exportSettings.number_of_retries());
             auto& backupSettings = *task.MutableFSSettings();
             backupSettings.SetBasePath(exportSettings.base_path());
-            backupSettings.SetPath(ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings));
-            
+            backupSettings.SetPath(
+                ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings));
+
             // TODO: Parquet format support for FS will be added after public API approval
 
             if (const auto compression = exportSettings.compression()) {
@@ -388,7 +452,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetEnableChecksums(exportInfo.EnableChecksums);
             task.SetEnablePermissions(exportInfo.EnablePermissions);
 
-            FillEncryptionSettings(task, exportSettings, exportInfo, itemIdx);
+            if (const auto encodingError = RestoreExportBackupEncoding(exportInfo, itemIdx, task)) {
+                error = encodingError;
+                return nullptr;
+            }
         }
         break;
     }

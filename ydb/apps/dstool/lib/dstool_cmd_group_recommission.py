@@ -1,7 +1,7 @@
 import ydb.apps.dstool.lib.common as common
 from ydb.apps.dstool.lib.table import TableOutput
 
-description = 'Restore fully decommitted groups to physical storage'
+description = 'Restore fully decommitted groups'
 
 output = TableOutput([
     'GroupId', 'Request', 'Status', 'GroupGeneration', 'Phase', 'CanCancel', 'DecommitStatus', 'BlobDepotId', 'ErrorReason',

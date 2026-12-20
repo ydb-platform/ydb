@@ -1027,6 +1027,58 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         CheckRecommissionConcurrentChanges(true);
     }
 
+    Y_UNIT_TEST_TWIN(RecommissionBusyGroup, insertBeforeEnd) {
+        std::unique_ptr<IEventHandle> held;
+        ui32 heldNode = 0;
+        bool closing = false;
+        ui32 step = 1;
+        TRecommissionFixture f;
+        f.Decommit();
+        if (insertBeforeEnd) {
+            // Leave an idle key beyond the first batch. New writes sort before it.
+            for (ui32 i = 2; i <= 65; ++i) {
+                auto& blob = f.Blobs.emplace_back(f.Test.DataGen(128), f.Tablet, i, 1, i == 65 ? 100 : 1);
+                VerifiedPut(f.Env, 2, f.Group, blob, f.State);
+            }
+        }
+        f.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                if (ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record.GetRecommissionSealToken()) {
+                    closing = true;
+                }
+            } else if (!closing && !held && ev->GetTypeRewrite() == TEvBlobStorage::EvPut) {
+                const auto& put = *ev->Get<TEvBlobStorage::TEvPut>();
+                if (put.WriteSource == TWriteSource::BlobDepotRestore && put.Id.TabletID() == f.Tablet &&
+                        put.Id.Step() == step) {
+                    held = std::move(ev);
+                    heldNode = node;
+                    return false;
+                }
+            }
+            return true;
+        };
+        f.Recommission();
+        for (;;) {
+            f.WaitFor([&](const auto&) { return closing || held; });
+            if (closing) {
+                break;
+            }
+            UNIT_ASSERT_C(step <= 8, "busy group never reached the final pass");
+            // Insert more than a batch ahead of the current cursor.
+            ++step;
+            for (ui32 i = 0; i < 65; ++i) {
+                auto& blob = f.Blobs.emplace_back(f.Test.DataGen(128), f.Tablet, i, 1, step);
+                VerifiedPut(f.Env, 2, f.Group, blob, f.State);
+                UNIT_ASSERT(blob.Status == TBlobInfo::WRITTEN);
+            }
+            f.Env.Runtime->Send(held.release(), heldNode);
+        }
+        f.Env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(step > 2);
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+    }
+
     Y_UNIT_TEST(RecommissionTwoCycles) {
         bool stale = false;
         bool rejected = false;

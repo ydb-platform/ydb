@@ -508,7 +508,13 @@ namespace NKikimr::NBlobDepot {
         void ReplyToS3EmptyChecks();
         ui32 RecommissionConfigGeneration = 0;
         bool DecommitCompleted = false;
-        std::vector<std::unique_ptr<IEventHandle>> PendingRecommissionChecks;
+        struct TRecommissionCheck {
+            std::unique_ptr<IEventHandle> Response;
+            std::optional<ui64> SealToken;
+        };
+        std::vector<TRecommissionCheck> PendingRecommissionChecks;
+        std::optional<ui64> RecommissionSealToken;
+        bool RecommissionSealApproved = false;
         void ReplyToRecommissionChecks();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -604,6 +610,7 @@ namespace NKikimr::NBlobDepot {
         TActorId RecommissionerId;
         ui64 RecommissionBytesCopied = 0;
         ui64 RecommissionBytesInFlight = 0;
+        ui32 RecommissionCatchUpPasses = 0;
         TString RecommissionError;
         TString RecommissionPhase;
         void StartRecommissioner();
@@ -615,6 +622,7 @@ namespace NKikimr::NBlobDepot {
         void OnRecommissionGcDrained();
         void TrackRecommissionBlock(ui64 tabletId);
         void TrackRecommissionBarrier(ui64 tabletId, ui8 channel);
+        NKikimrBlobDepot::ERecommissionAdmission RecommissionAdmission = NKikimrBlobDepot::RECOMMISSION_OPEN;
         bool RecommissionClosing = false;
         bool RecommissionSealed = false;
         bool RecommissionLeasesExpired = false;

@@ -704,6 +704,7 @@ document.addEventListener("DOMContentLoaded", ready);
                                 KEYVALUE_UP("Restore phase", "r.phase", GetRecommissionPhase());
                                 KEYVALUE_UP("Restored bytes on this boot", "r.copied", FormatByteSize(RecommissionBytesCopied));
                                 KEYVALUE_UP("Restore bytes in flight", "r.pending", FormatByteSize(RecommissionBytesInFlight));
+                                KEYVALUE_UP("Catch-up passes", "r.passes", RecommissionCatchUpPasses);
                                 KEYVALUE_UP("Pending changes", "r.changes", GetRecommissionChanges());
                                 KEYVALUE_UP("Restore error", "r.error", "");
                             }
@@ -992,6 +993,7 @@ document.addEventListener("DOMContentLoaded", ready);
                 data["r.phase"] = GetRecommissionPhase();
                 data["r.copied"] = formatSize(RecommissionBytesCopied);
                 data["r.pending"] = formatSize(RecommissionBytesInFlight);
+                data["r.passes"] = RecommissionCatchUpPasses;
                 data["r.changes"] = GetRecommissionChanges();
                 data["r.error"] = RecommissionError;
             }

@@ -55,6 +55,12 @@ namespace NKikimr::NBlobDepot {
         Y_ABORT();
     }
 
+    bool TBlobDepotAgent::CanReadWhileDraining(IEventHandle& ev) const {
+        // The worker reads logical blobs through this agent until the last batch is copied.
+        return RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_DRAINING &&
+            ev.GetTypeRewrite() == TEvBlobStorage::EvGet && !ev.Get<TEvBlobStorage::TEvGet>()->ForceBlockTabletData;
+    }
+
     void TBlobDepotAgent::HandleStorageProxy(TAutoPtr<IEventHandle> ev) {
         bool doForward = false;
         bool restore = false;
@@ -156,8 +162,12 @@ namespace NKikimr::NBlobDepot {
                 Y_ABORT();
         }
 
-        if (Mode != EMode::Connected || !PendingEventQ.empty()) {
-            if (size > MaxRequestBytes - RequestBytes) {
+        const bool defer = RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_OPEN
+            ? !PendingEventQ.empty() : !CanReadWhileDraining(*p);
+        if (Mode != EMode::Connected || defer) {
+            // Reserve room for restore reads while mutations are queued.
+            const size_t reserve = RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_DRAINING ? 1 << 20 : 0;
+            if (size + reserve > MaxRequestBytes - RequestBytes) {
                 ++*PendingEventQueueOverflows;
                 CreateQuery<0>(std::move(p), received)->EndWithError(NKikimrProto::ERROR, "pending event queue overflow");
                 return;
@@ -185,14 +195,19 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::HandlePendingEvent() {
         size_t processed = 0;
-        for (THPTimer timer; !PendingEventQ.empty(); ) {
-            if (PendingEventQ.front().ExpirationIt->first <= TActivationContext::Monotonic()) {
-                ExpirePendingEvent(PendingEventQ.begin());
+        auto it = PendingEventQ.begin();
+        for (THPTimer timer; it != PendingEventQ.end() && RecommissionAdmission != NKikimrBlobDepot::RECOMMISSION_SEALED; ) {
+            if (RecommissionAdmission != NKikimrBlobDepot::RECOMMISSION_OPEN && !CanReadWhileDraining(*it->Event)) {
+                ++it;
+                continue;
+            }
+            if (it->ExpirationIt->first <= TActivationContext::Monotonic()) {
+                ExpirePendingEvent(it++);
             } else {
-                auto item = ExtractPendingEvent(PendingEventQ.begin());
+                auto item = ExtractPendingEvent(it++);
                 ProcessStorageEvent(std::move(item.Event), item.Received, item.Size);
             }
-            if (!PendingEventQ.empty() && EventBudgetUsed(timer, ++processed)) {
+            if (it != PendingEventQ.end() && EventBudgetUsed(timer, ++processed)) {
                 if (!ProcessPendingEventInFlight) {
                     TActivationContext::Send(new IEventHandle(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
                     ProcessPendingEventInFlight = true;
@@ -230,6 +245,19 @@ namespace NKikimr::NBlobDepot {
             query->EndWithError(NKikimrProto::TIMEOUT, "request deadline exceeded");
         } else {
             query->EndWithError(NKikimrProto::ERROR, "pending event queue timeout");
+        }
+    }
+
+    void TBlobDepotAgent::ForwardPendingEvents() {
+        // Only unstarted requests still own their full payload and execution relay.
+        while (!PendingEventQ.empty()) {
+            if (PendingEventQ.front().ExpirationIt->first <= TActivationContext::Monotonic()) {
+                ExpirePendingEvent(PendingEventQ.begin());
+            } else {
+                auto item = ExtractPendingEvent(PendingEventQ.begin());
+                auto& ev = item.Event;
+                SendToBSProxy(ev->Sender, VirtualGroupId, ev->ReleaseBase().Release(), ev->Cookie, std::move(ev->TraceId));
+            }
         }
     }
 
@@ -618,6 +646,10 @@ namespace NKikimr::NBlobDepot {
         Destroyed = true;
         Agent.QueryWatchdogMap.erase(QueryWatchdogMapIter);
         TIntrusiveListItem<TQuery, TExecutingQueries>::Unlink();
+        if (Agent.PendingRecommissionAck && Agent.ExecutingQueries.Empty()) {
+            NTabletPipe::SendData(Agent.SelfId(), Agent.PipeId, Agent.PendingRecommissionAck.release(),
+                Agent.NextTabletRequestId++);
+        }
         TIntrusiveListItem<TQuery, TPendingBlockChecks>::Unlink();
         TIntrusiveListItem<TQuery, TPendingId>::Unlink();
         if (Agent.RemoveHotWriteCreditWaiter(this)) {

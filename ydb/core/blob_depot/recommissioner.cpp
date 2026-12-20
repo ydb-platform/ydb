@@ -40,10 +40,12 @@ namespace NKikimr::NBlobDepot {
 
         static constexpr size_t MaxBatch = 64;
         static constexpr ui64 MaxBytes = 16 << 20;
+        static constexpr ui32 MaxCatchUpPasses = 3;
         std::deque<TBlock> Blocks;
         std::deque<TBarrier> Barriers;
         std::optional<TLogoBlobID> Cursor;
         std::optional<TLogoBlobID> Last;
+        size_t ScanBudget = 0;
         std::vector<TBlob> Blobs;
         bool Bulk = true;
         bool Scanning = true;
@@ -52,6 +54,8 @@ namespace NKikimr::NBlobDepot {
         size_t NumBlocks = 0;
         size_t NumBarriers = 0;
         size_t Pending = 0;
+        ui64 DrainAttempt = 0;
+        size_t PendingAgents = 0;
         ui64 CopiedBytes = 0;
         TBackoffTimer Retry{50, 5000};
 
@@ -59,6 +63,7 @@ namespace NKikimr::NBlobDepot {
         enum {
             EvIssueBatch = EventSpaceBegin(TEvents::ES_PRIVATE),
             EvGcDrained,
+            EvAgentDrained,
         };
 
         static constexpr auto ActorActivityType() {
@@ -95,7 +100,8 @@ namespace NKikimr::NBlobDepot {
                 hFunc(TEvBlobStorage::TEvPutResult, Handle);
                 hFunc(TEvBlobStorage::TEvBlockResult, Handle);
                 hFunc(TEvBlobStorage::TEvCollectGarbageResult, Handle);
-                cFunc(TEvents::TSystem::Wakeup, NextBatch);
+                hFunc(TEvents::TEvWakeup, Handle);
+                fFunc(EvAgentDrained, OnAgentDrained);
                 cFunc(EvIssueBatch, IssueBatch);
                 cFunc(EvGcDrained, OnGcDrained);
                 cFunc(TEvents::TSystem::Poison, PassAway);
@@ -187,6 +193,23 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
+        bool ShouldClose() const {
+            // Aim for one final batch. If writers keep pace with the copy, stop
+            // admitting changes after a bounded number of passes and drain in batches.
+            if (Self->RecommissionCatchUpPasses >= MaxCatchUpPasses) {
+                return true;
+            }
+            const auto& dirty = Self->RecommissionDirtyBlobs;
+            if (Self->GetRecommissionChanges() > MaxBatch) {
+                return false;
+            }
+            ui64 bytes = 0;
+            for (const auto& [id, _] : dirty) {
+                bytes += id.BlobSize();
+            }
+            return bytes <= MaxBytes;
+        }
+
         void BeginPass() {
             Cursor.reset();
             Last.reset();
@@ -194,8 +217,9 @@ namespace NKikimr::NBlobDepot {
             const auto& blocks = Self->BlocksManager->Blocks;
             const auto& barriers = Self->BarrierServer->Barriers;
             const auto& dirty = Self->RecommissionDirtyBlobs;
-            // Each pass has a finite upper bound. Changes arriving behind the cursor
-            // remain pending. Only emit barriers covered by this pass and its Keep flags.
+            // A busy tablet can keep inserting keys ahead of the cursor and below Last.
+            // If that doubles the scan, close admission and finish it before issuing its barriers.
+            ScanBudget = 2 * (Bulk ? Self->Data->Data.size() : dirty.size()) + MaxBatch;
             if (Bulk) {
                 const auto& data = Self->Data->Data;
                 if (!data.empty()) {
@@ -218,13 +242,6 @@ namespace NKikimr::NBlobDepot {
                     if (const auto it = barriers.find(key); it != barriers.end()) {
                         SnapshotBarrier(key, it->second);
                     }
-                }
-                if (dirty.size() + Blocks.size() + Barriers.size() <= MaxBatch) {
-                    ui64 bytes = 0;
-                    for (const auto& [id, _] : dirty) {
-                        bytes += id.BlobSize();
-                    }
-                    Self->RecommissionClosing = bytes <= MaxBytes;
                 }
             }
             Self->RecommissionDirtyBlocks.clear();
@@ -273,7 +290,19 @@ namespace NKikimr::NBlobDepot {
                 }
             }
             Cursor = Blobs.back().Id;
+            ScanBudget -= Min(ScanBudget, Blobs.size());
             Blobs.clear();
+        }
+
+        void RequestClose(TCoroTx::TContextBase& tx) {
+            tx.FinishTx();
+            if (std::exchange(Self->RecommissionSealApproved, false)) {
+                NotifyAgents(NKikimrBlobDepot::RECOMMISSION_DRAINING);
+            } else {
+                Self->RecommissionPhase = "waiting for slots";
+                Self->RecommissionSealToken.emplace(0);
+                Self->ReplyToRecommissionChecks();
+            }
         }
 
         void NextBatch() {
@@ -294,10 +323,22 @@ namespace NKikimr::NBlobDepot {
                 }
                 Self->RecommissionError.clear();
                 if (Scanning) {
+                    if (!ScanBudget && !Self->RecommissionClosing && Cursor && Last && *Cursor < *Last) {
+                        return RequestClose(tx);
+                    }
                     ReadBatch();
                 }
                 if (!Scanning && Blocks.empty() && Barriers.empty()) {
                     Bulk = false;
+                    if (!Self->RecommissionClosing) {
+                        // Keep taking writes until the controller confirms readiness. Re-evaluate the
+                        // backlog after the round trip in case a disk took a long time to recover.
+                        if (ShouldClose()) {
+                            return RequestClose(tx);
+                        }
+                        Self->RecommissionSealApproved = false;
+                        ++Self->RecommissionCatchUpPasses;
+                    }
                     BeginPass();
                     ReadBatch();
                 }
@@ -305,6 +346,60 @@ namespace NKikimr::NBlobDepot {
                 tx.FinishTx();
                 TActivationContext::Send(new IEventHandle(EvIssueBatch, 0, SelfId(), {}, nullptr, 0));
             }));
+        }
+
+        // Quiesce mutations before closing admission, then reads before sealing. An agent can
+        // disconnect or stall. The tablet's admission checks remain authoritative in that case.
+        void NotifyAgents(NKikimrBlobDepot::ERecommissionAdmission admission) {
+            Self->RecommissionAdmission = admission;
+            ++DrainAttempt;
+            for (auto& [_, agent] : Self->Agents) {
+                if (const auto& connection = agent.Connection) {
+                    const ui64 id = ++agent.LastRequestId;
+                    auto ev = std::make_unique<TEvBlobDepot::TEvPushNotify>();
+                    ev->Record.SetRecommissionAdmission(admission);
+                    if (admission != NKikimrBlobDepot::RECOMMISSION_OPEN) {
+                        ++PendingAgents;
+                        agent.PushCallbacks.emplace(id, [worker = SelfId(), attempt = DrainAttempt](
+                                TEvBlobDepot::TEvPushNotifyResult::TPtr) {
+                            TActivationContext::Send(new IEventHandle(EvAgentDrained, 0, worker, {}, nullptr, attempt));
+                        });
+                    }
+                    TActivationContext::Send(new IEventHandle(connection->AgentId, connection->PipeServerId, ev.release(), 0, id));
+                }
+            }
+            if (PendingAgents) {
+                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(DrainAttempt));
+            } else if (admission != NKikimrBlobDepot::RECOMMISSION_OPEN) {
+                OnAgentsDrained();
+            }
+        }
+
+        void Handle(TEvents::TEvWakeup::TPtr ev) {
+            if (!ev->Get()->Tag) {
+                NextBatch();
+            } else if (PendingAgents && ev->Get()->Tag == DrainAttempt) {
+                PendingAgents = 0;
+                OnAgentsDrained();
+            }
+        }
+
+        void OnAgentDrained(const TAutoPtr<IEventHandle>& ev) {
+            if (PendingAgents && ev->Cookie == DrainAttempt && !--PendingAgents) {
+                OnAgentsDrained();
+            }
+        }
+
+        void OnAgentsDrained() {
+            if (Self->RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_DRAINING) {
+                Self->RecommissionClosing = true;
+                NextBatch();
+            } else {
+                Self->RecommissionPhase = "copied";
+                Self->RecommissionerId = {};
+                Self->OnRecommissionCopyComplete();
+                PassAway();
+            }
         }
 
         void OnGcDrained() {
@@ -355,10 +450,7 @@ namespace NKikimr::NBlobDepot {
                     !Self->RecommissionDirtyBlocks.empty() || !Self->RecommissionDirtyBarriers.empty()) {
                 return NextBatch();
             } else {
-                Self->RecommissionPhase = "copied";
-                Self->RecommissionerId = {};
-                Self->OnRecommissionCopyComplete();
-                return PassAway();
+                return NotifyAgents(NKikimrBlobDepot::RECOMMISSION_SEALED);
             }
             CheckBatch();
         }
@@ -435,7 +527,11 @@ namespace NKikimr::NBlobDepot {
                 Retry.Reset();
                 Send(SelfId(), new TEvents::TEvWakeup);
             } else {
-                Self->RecommissionClosing = false;
+                if (std::exchange(Self->RecommissionClosing, false)) {
+                    Self->RecommissionCatchUpPasses = 0;
+                    ScanBudget = MaxBatch;
+                    NotifyAgents(NKikimrBlobDepot::RECOMMISSION_OPEN);
+                }
                 Blobs.clear();
                 Schedule(Retry.Next(), new TEvents::TEvWakeup);
             }

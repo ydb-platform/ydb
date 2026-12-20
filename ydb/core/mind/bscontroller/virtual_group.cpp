@@ -796,9 +796,12 @@ namespace NKikimr::NBsController {
 
                 case NKikimrBlobStorage::EVirtualGroupState::WORKING:
                     if (group->NeedAlter.GetOrElse(false)) {
-                        if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
-                                !group->IsRecommissionTargetReady()) {
-                            return; // resumed by VSlotReadyUpdate
+                        if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                            // A restart may find the depot already sealed. Only a new close needs every slot ready.
+                            if (!group->CanPublishRecommissionTarget() ||
+                                    (RecommissionSealToken && !group->IsRecommissionTargetReady())) {
+                                return; // resumed by VSlotReadyUpdate
+                            }
                         }
                         return ConfigureBlobDepot();
                     }
@@ -879,6 +882,7 @@ namespace NKikimr::NBsController {
         TActorId TenantHivePipeId;
         TActorId BlobDepotPipeId;
         ui64 ApplyConfigTxId = 0;
+        ui64 RecommissionSealToken = 0;
         TString ConfigBeingApplied;
         ui64 RootHiveId = 0;
         bool TenantHiveInvalidated = false;
@@ -1265,11 +1269,11 @@ namespace NKikimr::NBsController {
             BlobDepotPipeId = Register(NTabletPipe::CreateClient(SelfId(), tabletId,
                 NTabletPipe::TClientRetryPolicy::WithRetries()));
             auto ev = std::make_unique<TEvBlobDepot::TEvApplyConfig>();
-            if (ConfigBeingApplied != *group->BlobDepotConfig || !ApplyConfigTxId) {
-                ConfigBeingApplied = *group->BlobDepotConfig;
-                ++ApplyConfigTxId;
+            ConfigBeingApplied = *group->BlobDepotConfig;
+            ev->Record.SetTxId(++ApplyConfigTxId);
+            if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                ev->Record.SetRecommissionSealToken(std::exchange(RecommissionSealToken, 0));
             }
-            ev->Record.SetTxId(ApplyConfigTxId);
             if (config.HasDetachedS3Route()) {
                 config.ClearDetachedS3Route();
                 ev->Record.SetCheckS3Empty(true);
@@ -1319,11 +1323,19 @@ namespace NKikimr::NBsController {
 
             NKikimrBlobDepot::TBlobDepotConfig appliedConfig;
             Y_ABORT_UNLESS(appliedConfig.ParseFromString(ConfigBeingApplied));
+            if (record.GetRecommissionSealToken() && appliedConfig.GetRecommissionGeneration() &&
+                    !appliedConfig.GetPrepareRecommission() && !appliedConfig.GetCancelRecommission() &&
+                    appliedConfig.GetTabletId() == record.GetTabletId() && GetGroup()->BlobDepotConfig == ConfigBeingApplied) {
+                RecommissionSealToken = record.GetRecommissionSealToken();
+                return Bootstrap();
+            }
             if (appliedConfig.GetRecommissionGeneration() &&
                     (appliedConfig.GetTabletId() != record.GetTabletId() ||
                      (appliedConfig.GetPrepareRecommission() ? !record.HasRecommissionBytes() :
                         record.GetRecommissionedGeneration() != appliedConfig.GetRecommissionGeneration()))) {
-                return PassAway(); // never advance a restore on a generic config acknowledgement
+                // An older depot can acknowledge the config without confirming the restore. Retry after an upgrade.
+                Schedule(TDuration::Minutes(1), new TEvents::TEvBootstrap);
+                return;
             }
 
             Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied),
@@ -1349,7 +1361,7 @@ namespace NKikimr::NBsController {
                     if (group.DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
                             group.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::WORKING &&
                             group.BlobDepotId == config.GetTabletId() && group.Generation == config.GetRecommissionGeneration() &&
-                            group.IsRecommissionTargetReady()) {
+                            group.CanPublishRecommissionTarget()) {
                         group.DecommitStatus = NKikimrBlobStorage::TGroupDecommitStatus::NONE;
                         group.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::DELETING;
                         group.BlobDepotId.Clear(); // HiveDelete uses the tablet ID retained in BlobDepotConfig

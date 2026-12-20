@@ -142,6 +142,8 @@ namespace NKikimr::NBlobDepot {
             record->SetDecommitGroupId(Config.GetVirtualGroupId());
             if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
                 record->SetRecommissioning(true);
+                record->SetRecommissionAdmission(RecommissionSealed ? NKikimrBlobDepot::RECOMMISSION_SEALED :
+                    RecommissionAdmission);
             }
         }
 

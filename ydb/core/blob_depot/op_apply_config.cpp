@@ -59,14 +59,32 @@ namespace NKikimr::NBlobDepot {
                 RecommissionConfigGeneration != Config.GetRecommissionGeneration()) {
             return;
         }
-        if (Config.GetPrepareRecommission() ? !RecommissionLeasesExpired :
-                !Config.GetCancelRecommission() && !RecommissionSealed) {
-            return;
+        if (Config.GetPrepareRecommission()) {
+            if (!RecommissionLeasesExpired) {
+                return;
+            }
+        } else if (!Config.GetCancelRecommission() && !RecommissionSealed) {
+            if (!RecommissionSealToken) {
+                return;
+            }
+            for (const auto& check : PendingRecommissionChecks) {
+                // A controller without the handshake has already checked readiness before starting the copy.
+                if (!check.SealToken || (*check.SealToken && check.SealToken == RecommissionSealToken)) {
+                    RecommissionSealToken.reset();
+                    RecommissionSealApproved = true;
+                    Send(RecommissionerId, new TEvents::TEvWakeup);
+                    return;
+                }
+            }
+            // Supersede any permission still in transit from a previous controller incarnation.
+            RecommissionSealToken = RandomNumber<ui64>() | 1;
         }
-        for (auto& response : PendingRecommissionChecks) {
+        for (auto& [response, _] : PendingRecommissionChecks) {
             auto& record = response->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
             if (Config.GetPrepareRecommission()) {
                 record.SetRecommissionBytes(Data->GetTotalStoredDataSize() + Data->GetTotalS3DataSize());
+            } else if (RecommissionSealToken) {
+                record.SetRecommissionSealToken(*RecommissionSealToken);
             } else {
                 record.SetRecommissionedGeneration(RecommissionConfigGeneration);
             }
@@ -87,6 +105,7 @@ namespace NKikimr::NBlobDepot {
             NKikimrBlobDepot::TBlobDepotConfig Next;
             TString ConfigProtobuf;
             const bool CheckS3Empty;
+            const std::optional<ui64> SealToken;
             bool RestartRequired = false;
 
         public:
@@ -98,6 +117,8 @@ namespace NKikimr::NBlobDepot {
                 , Response(std::move(response))
                 , Next(ev.Record.GetConfig())
                 , CheckS3Empty(ev.Record.GetCheckS3Empty())
+                , SealToken(ev.Record.HasRecommissionSealToken()
+                    ? std::make_optional(ev.Record.GetRecommissionSealToken()) : std::nullopt)
             {
                 if (interconnectSession) {
                     Response->Rewrite(TEvInterconnect::EvForward, interconnectSession);
@@ -183,7 +204,7 @@ namespace NKikimr::NBlobDepot {
                 } else if (Next.HasRecommissionGeneration()) {
                     // A changed config restarts the tablet. BSC retries on the new pipe.
                     if (Next.GetRecommissionGeneration() == Self->Config.GetRecommissionGeneration()) {
-                        Self->PendingRecommissionChecks.push_back(std::move(Response));
+                        Self->PendingRecommissionChecks.push_back({std::move(Response), SealToken});
                         Self->ReplyToRecommissionChecks();
                     }
                 } else if (CheckS3Empty) {

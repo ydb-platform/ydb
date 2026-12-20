@@ -32,8 +32,8 @@ Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
         const TLogoBlobID part(1, 1, 1, 0, data.size(), 0, 1);
         UNIT_ASSERT_VALUES_EQUAL(env.Put(part, data).GetStatus(), NKikimrProto::OK);
 
-        const TActorId edge = env.GetRuntime()->AllocateEdgeActor(1);
         auto getBlob = [&](const TLogoBlobID& id, bool needData) {
+            const TActorId edge = env.GetRuntime()->AllocateEdgeActor(1);
             auto request = std::make_unique<TEvGetLogoBlobRequest>();
             if (needData) {
                 request->Record.set_need_data(true);

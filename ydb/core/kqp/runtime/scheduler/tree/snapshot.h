@@ -35,17 +35,18 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 GetChildrenCpuGuarantee() const;
 
         virtual void AccountSnapshotDuration(TDuration period);
+        virtual void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period);
+        void UpdateCpuTopDown();
         // Returns unclamped memory demand of the subtree (including default pools).
-        virtual ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period);
-        TQueriesToResume UpdateTopDown();
+        virtual ui64 UpdateMemoryBottomUp();
+        void UpdateMemoryTopDown();
+        void PublishQuerySnapshots(TQueriesToResume& queriesToResume);
 
     protected:
         virtual void PublishMemoryFairShare();
         virtual void DistributeMemoryFairShare();
 
     private:
-        void UpdateMemoryTopDown();
-        void UpdateCpuTopDown(TQueriesToResume& queriesToResume);
         void DistributeFairShare();
     };
 
@@ -53,7 +54,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     public:
         explicit TQuery(const NDynamic::TQueryPtr& origin);
 
-        ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
+        void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
+        ui64 UpdateMemoryBottomUp() override;
         NDynamic::TQueryPtr PublishSnapshot();
 
         bool IsDetached() const {
@@ -66,7 +68,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 CpuThrottle = 0;
 
         // The actual demand before smoothing, in micro-cores - PreciseCpuActualDemand is the max of these two.
-        ui64 RawCpuActualDemand = 0;     // measured over the latest period by UpdateBottomUp(), read by the next snapshot
+        ui64 RawCpuActualDemand = 0;     // measured over the latest period by UpdateCpuBottomUp(), read by the next snapshot
         ui64 PrevRawCpuActualDemand = 0; // copied from the previous snapshot by NDynamic::TQuery::TakeSnapshot()
 
     private:
@@ -87,7 +89,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
-        ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
+        void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
+        ui64 UpdateMemoryBottomUp() override;
     };
 
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.
@@ -95,7 +98,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     public:
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
 
-        ui64 UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
+        ui64 UpdateMemoryBottomUp() override;
 
     protected:
         void PublishMemoryFairShare() override {}

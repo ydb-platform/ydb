@@ -9,6 +9,8 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
@@ -1170,9 +1172,10 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
     }
 
-<<<<<<< HEAD
-=======
     if (op.TopicPartitionBoundariesSize()) {
+        const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+            return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+        });
         if (!tx.GetInternal() || isAsyncReplication) {
             return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
                 "Explicit CDC topic boundaries require an internal request without async replication")};
@@ -1189,17 +1192,6 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         }
     }
 
-    // Validate the uint64 request before DoCreatePqPart narrows it to an int32 lifetime.
-    const ui64 retentionPeriodSeconds = op.GetRetentionPeriodSeconds();
-    if (retentionPeriodSeconds == 0 || retentionPeriodSeconds > TSchemeShard::MaxPQLifetimeSeconds) {
-        return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, TStringBuilder()
-            << "Invalid retention period"
-            << ": specified: " << retentionPeriodSeconds << "s"
-            << ", min: " << 1 << "s"
-            << ", max: " << TSchemeShard::MaxPQLifetimeSeconds << "s")};
-    }
-
->>>>>>> 14caae984af (Preserve static CDC partition counts on S3 import (#62630))
     TVector<ISubOperation::TPtr> result;
 
     if (initialScan) {

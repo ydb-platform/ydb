@@ -51,7 +51,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> ElasticMemoryUsage = 0;
         std::atomic<ui64> AllMemoryDemand = 0;
         std::atomic<ui64> ElasticMemoryDemand = 0;
-        std::atomic<ui64> MemoryFairShare = Infinity();
+        std::atomic<ui64> AllMemoryFairShare = Infinity();
 
         // TODO: implement Read resource - for now it's only per datashard.
 
@@ -172,7 +172,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         }
 
         void SetStaticTree(NStatic::TRootPtr tree) {
-            MemoryFairShare = Min<ui64>(tree->TotalMemoryLimit, tree->GetMemoryLimit());
+            AllMemoryFairShare = Min<ui64>(tree->TotalMemoryLimit, tree->GetMemoryLimit());
             std::atomic_store(&StaticTree, std::move(tree));
         }
 

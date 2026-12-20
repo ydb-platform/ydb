@@ -8,7 +8,7 @@
 namespace NKikimr::NKqp::NScheduler {
 
 // The proxy-object between the memory consumers of a tx and the scheduler - like TSchedulableTask for the CPU.
-// The usage is accounted and checked against MemoryFairShare at the leaf and every ancestor up to the root. Thread safe.
+// The usage is accounted and checked against AllMemoryFairShare at the leaf and every ancestor up to the root. Thread safe.
 
 class TSchedulableMemory {
 public:

@@ -21,8 +21,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 CpuBurstUsage = 0;
         ui64 CpuBurstThrottle = 0;
 
-        ui64 MemoryFairShare = 0;
-        ui64 MemoryStartShare = 0; // fallback weighted share for cold-starting a query when MemoryFairShare is 0
+        ui64 AllMemoryFairShare = 0;
+        ui64 AllMemoryStartShare = 0; // fallback weighted share for cold-starting a query when AllMemoryFairShare is 0
         ui64 AllMemoryDemand = 0;
         ui64 ElasticMemoryDemand = 0;
         ui64 AllMemoryUsage = 0;
@@ -123,8 +123,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TQueriesToResume Update(const TRootPtr& previous);
 
     protected:
-        // NDynamic::TRoot::MemoryFairShare holds the node total limit directly (updated by SetStaticTree),
-        // whereas snapshot MemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
+        // NDynamic::TRoot::AllMemoryFairShare holds the node total limit directly (updated by SetStaticTree),
+        // whereas snapshot AllMemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
         void PublishMemoryFairShare() override {}
 
     public:

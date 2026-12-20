@@ -3599,7 +3599,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
     auto scheduler = MakeComputeScheduler();
     auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1);
     scheduler->UpdateFairShare();
-    UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->MemoryFairShare, POOL_MEMORY_LIMIT);
+    UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->AllMemoryFairShare, POOL_MEMORY_LIMIT);
 
     {
         auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);

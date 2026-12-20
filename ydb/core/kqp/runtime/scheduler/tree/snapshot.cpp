@@ -227,8 +227,8 @@ void TTreeElement::UpdateMemoryTopDown() {
 
 void TTreeElement::PublishMemoryFairShare() {
     if (const auto origin = Origin.lock()) {
-        // MemoryStartShare equals MemoryFairShare when positive and holds the weighted cold-start share otherwise.
-        origin->MemoryFairShare = MemoryStartShare;
+        // AllMemoryStartShare equals AllMemoryFairShare when positive and holds the weighted cold-start share otherwise.
+        origin->AllMemoryFairShare = AllMemoryStartShare;
     }
 }
 
@@ -254,77 +254,77 @@ void TTreeElement::DistributeMemoryFairShare() {
     if (children.empty()) {
         return;
     }
-    if (MemoryFairShare == Infinity()) {
+    if (AllMemoryFairShare == Infinity()) {
         for (auto* child : children) {
-            child->MemoryFairShare = child->GetMemoryLimit();
-            child->MemoryStartShare = child->MemoryFairShare;
+            child->AllMemoryFairShare = child->GetMemoryLimit();
+            child->AllMemoryStartShare = child->AllMemoryFairShare;
         }
         return;
     }
 
     // Reserve memory still held by closing queries before splitting the remaining pool fair-share
     // among live child queries.
-    const ui64 closingReserved = Min(closingUsage, MemoryFairShare);
-    const ui64 distributableShare = MemoryFairShare - closingReserved;
+    const ui64 closingReserved = Min(closingUsage, AllMemoryFairShare);
+    const ui64 distributableShare = AllMemoryFairShare - closingReserved;
 
     std::vector<ui64> unsatisfiedDemand;
     unsatisfiedDemand.reserve(children.size());
     for (auto* child : children) {
-        child->MemoryFairShare = 0;
+        child->AllMemoryFairShare = 0;
         unsatisfiedDemand.push_back(Min(child->AllMemoryDemand, child->GetMemoryLimit()));
     }
     // 1st pass: satisfy declared and live memory demand first.
-    ui64 left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, distributableShare);
+    ui64 left = FillDemand<&TTreeElement::AllMemoryFairShare>(children, unsatisfiedDemand, distributableShare);
     if (left) {
         // 2nd pass: give headroom to active consumers first so idle pools don't lock up free memory.
         for (size_t i = 0; i < children.size(); ++i) {
             const auto* child = children[i];
             unsatisfiedDemand[i] = child->HasActiveMemoryConsumer
-                ? Min(child->GetMemoryLimit() - child->MemoryFairShare, left)
+                ? Min(child->GetMemoryLimit() - child->AllMemoryFairShare, left)
                 : 0;
         }
-        left = FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, left);
+        left = FillDemand<&TTreeElement::AllMemoryFairShare>(children, unsatisfiedDemand, left);
     }
     if (left) {
         // 3rd pass: split any leftover budget across idle children up to each child's limit.
         for (size_t i = 0; i < children.size(); ++i) {
             const auto* child = children[i];
-            unsatisfiedDemand[i] = Min(child->GetMemoryLimit() - child->MemoryFairShare, left);
+            unsatisfiedDemand[i] = Min(child->GetMemoryLimit() - child->AllMemoryFairShare, left);
         }
-        FillDemand<&TTreeElement::MemoryFairShare>(children, unsatisfiedDemand, left);
+        FillDemand<&TTreeElement::AllMemoryFairShare>(children, unsatisfiedDemand, left);
     }
 
-    // Precompute a weighted cold-start share for children left with MemoryFairShare == 0
+    // Precompute a weighted cold-start share for children left with AllMemoryFairShare == 0
     // (idle or out-demanded) so newly arriving queries can start before the next snapshot
     // while still respecting weights and configured MemoryLimit.
-    ui64 startBudget = MemoryFairShare > 0 ? distributableShare : MemoryStartShare;
-    if (MemoryFairShare == 0 && startBudget != Infinity()) {
+    ui64 startBudget = AllMemoryFairShare > 0 ? distributableShare : AllMemoryStartShare;
+    if (AllMemoryFairShare == 0 && startBudget != Infinity()) {
         startBudget -= Min(closingUsage, startBudget);
     }
     double activeWeightSum = 0;
     for (const auto* child : children) {
-        if (child->MemoryFairShare > 0) {
+        if (child->AllMemoryFairShare > 0) {
             activeWeightSum += child->GetWeight();
         }
     }
     for (auto* child : children) {
-        if (child->MemoryFairShare > 0) {
-            child->MemoryStartShare = child->MemoryFairShare;
+        if (child->AllMemoryFairShare > 0) {
+            child->AllMemoryStartShare = child->AllMemoryFairShare;
             continue;
         }
         const ui64 limit = child->GetMemoryLimit();
         if (limit == 0 || startBudget == 0) {
-            child->MemoryStartShare = 0;
+            child->AllMemoryStartShare = 0;
             continue;
         }
         if (startBudget == Infinity()) {
-            child->MemoryStartShare = limit;
+            child->AllMemoryStartShare = limit;
             continue;
         }
         const double weight = child->GetWeight();
         const long double raw = static_cast<long double>(startBudget) * weight / (activeWeightSum + weight);
         const ui64 share = raw >= static_cast<long double>(limit) ? limit : static_cast<ui64>(raw);
-        child->MemoryStartShare = Max<ui64>(share, 1);
+        child->AllMemoryStartShare = Max<ui64>(share, 1);
     }
 }
 
@@ -506,7 +506,7 @@ void TPool::AccountSnapshotDuration(TDuration period) {
         Counters->AdjustedSatisfaction->Add(adjustedSatisfaction * period.MicroSeconds());
 
         Counters->MemoryDemand->Set(AllMemoryDemand);
-        Counters->MemoryFairShare->Set(MemoryFairShare);
+        Counters->MemoryFairShare->Set(AllMemoryFairShare);
     }
     TTreeElement::AccountSnapshotDuration(period);
 }
@@ -588,11 +588,11 @@ ui64 TDefaultPool::UpdateBottomUp(ui64 totalCpuLimit, TDuration period) {
 
 void TDefaultPool::DistributeMemoryFairShare() {
     // Queries in the default pool are not isolated from each other by memory - each is limited
-    // only by the node budget already stored in MemoryFairShare.
+    // only by the node budget already stored in AllMemoryFairShare.
     ForEachChild<TQuery>([&](TQuery* query, size_t) {
         if (!query->IsClosing() && query->GetMemoryLimit() > 0) {
-            query->MemoryFairShare = MemoryFairShare;
-            query->MemoryStartShare = MemoryFairShare;
+            query->AllMemoryFairShare = AllMemoryFairShare;
+            query->AllMemoryStartShare = AllMemoryFairShare;
         }
     });
 }
@@ -647,15 +647,15 @@ TQueriesToResume TRoot::Update(const TRootPtr& previous) {
     ForEachChild<TDatabase>([&](TDatabase* database, size_t) {
         database->ForEachChild<TPool>([&](TPool* pool, size_t) {
             if (dynamic_cast<TDefaultPool*>(pool)) {
-                pool->MemoryFairShare = memoryLimit;
-                pool->MemoryStartShare = memoryLimit;
+                pool->AllMemoryFairShare = memoryLimit;
+                pool->AllMemoryStartShare = memoryLimit;
                 defaultPoolsUsage += Min(pool->AllMemoryUsage, Infinity() - defaultPoolsUsage);
             }
         });
     });
 
-    MemoryFairShare = memoryLimit == Infinity() ? Infinity() : memoryLimit - Min(memoryLimit, defaultPoolsUsage);
-    MemoryStartShare = MemoryFairShare;
+    AllMemoryFairShare = memoryLimit == Infinity() ? Infinity() : memoryLimit - Min(memoryLimit, defaultPoolsUsage);
+    AllMemoryStartShare = AllMemoryFairShare;
     auto queriesToResume = UpdateTopDown();
 
     if (period) {

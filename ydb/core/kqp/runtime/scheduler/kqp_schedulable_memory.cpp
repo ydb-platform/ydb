@@ -120,12 +120,12 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
             SetElasticMemoryDemand(bytes);
             return false;
         }
-        if (!TryIncrease(leaf->AllMemoryUsage, bytes, GetElasticPart(leaf->MemoryFairShare, ElasticMemoryPercent))) {
+        if (!TryIncrease(leaf->AllMemoryUsage, bytes, GetElasticPart(leaf->AllMemoryFairShare, ElasticMemoryPercent))) {
             SetElasticMemoryDemand(bytes);
             return false;
         }
         for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
-            if (!TryIncrease(node->AllMemoryUsage, bytes, node->MemoryFairShare)) {
+            if (!TryIncrease(node->AllMemoryUsage, bytes, node->AllMemoryFairShare)) {
                 failed = node;
                 break;
             }
@@ -133,7 +133,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     } else {
         const double elasticPercent = optional ? ElasticMemoryPercent : 100;
         for (TTreeElement* node = leaf; node; node = NextParent(node)) {
-            if (!TryIncrease(node->AllMemoryUsage, bytes, GetElasticPart(node->MemoryFairShare, elasticPercent))) {
+            if (!TryIncrease(node->AllMemoryUsage, bytes, GetElasticPart(node->AllMemoryFairShare, elasticPercent))) {
                 failed = node;
                 break;
             }
@@ -244,25 +244,25 @@ i64 TSchedulableMemory::GetAvailability() const {
         i64 availability = std::numeric_limits<i64>::max();
         for (const TTreeElement* node = boundedChild; node; node = NextParent(node)) {
             availability = Min(availability, CalculateAvailability(
-                node->AllMemoryUsage, GetElasticPart(node->MemoryFairShare, ElasticMemoryPercent)));
+                node->AllMemoryUsage, GetElasticPart(node->AllMemoryFairShare, ElasticMemoryPercent)));
         }
         return availability;
     }
 
     i64 availability = CalculateAvailability(
-        boundedChild->AllMemoryUsage, GetElasticPart(boundedChild->MemoryFairShare, ElasticMemoryPercent));
+        boundedChild->AllMemoryUsage, GetElasticPart(boundedChild->AllMemoryFairShare, ElasticMemoryPercent));
     for (const TTreeElement* node = boundedChild; ; ) {
         const TTreeElement* parent = NextParent(node);
         if (!parent) {
             break;
         }
-        const ui64 parentShare = parent->MemoryFairShare;
+        const ui64 parentShare = parent->AllMemoryFairShare;
         if (parentShare != NHdrf::Infinity()) {
             const ui64 childUsage = boundedChild->AllMemoryUsage;
             const ui64 parentUsage = parent->AllMemoryUsage;
             const ui64 siblingsUsage = parentUsage > childUsage ? parentUsage - childUsage : 0;
             const ui64 childReachable = parentShare > siblingsUsage ? parentShare - siblingsUsage : 0;
-            if (childReachable < boundedChild->MemoryFairShare) {
+            if (childReachable < boundedChild->AllMemoryFairShare) {
                 availability = Min(availability, CalculateAvailability(
                     childUsage, GetElasticPart(childReachable, ElasticMemoryPercent)));
             }

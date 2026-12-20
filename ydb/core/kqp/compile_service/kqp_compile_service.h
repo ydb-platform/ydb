@@ -42,8 +42,8 @@ enum class EWarmupAttributionMode {
     Warmup,  // mark uid on hit (validation), nothing else
 };
 
-// Metadata retained for a resumable query, independently of its optimizer graph.
-struct TPreCboCacheEntryInfo {
+// Metadata of a query that its UID compiles again on every lookup.
+struct TQuerySourceInfo {
     TString Uid;
     TKqpQueryId Query;
     TInstant CompiledAt;
@@ -53,44 +53,49 @@ struct TPreCboCacheEntryInfo {
     TVector<TString> TablePaths = {};
 };
 
-struct TPreCboCacheEntry {
-    std::shared_ptr<const TPreCboCacheEntryInfo> Info;
-    // Null for a query kept without a plan: a lookup compiles it from text.
-    TPreCboGraphPtr PreCboGraph;
+// What a UID without a plan compiles from: the pre-CBO graph the optimizer resumes from, or the text
+// alone when the plan is uncacheable.
+struct TQuerySource {
+    std::shared_ptr<const TQuerySourceInfo> Info;
+    TPreCboGraphPtr PreCboGraph;  // null: compile from text
 };
 
 class TQueryCacheRecord {
 public:
     TQueryCacheRecord() = default;
     TQueryCacheRecord(TKqpCompileResult::TConstPtr plan) : Body(std::move(plan)) {}
-    TQueryCacheRecord(TPreCboCacheEntry source) : Body(std::move(source)) {}
+    TQueryCacheRecord(TQuerySource source) : Body(std::move(source)) {}
 
     TKqpCompileResult::TConstPtr GetPlan() const {
         auto* plan = std::get_if<TKqpCompileResult::TConstPtr>(&Body);
         return plan ? *plan : nullptr;
     }
 
-    const TPreCboCacheEntry* GetPreCboEntry() const {
-        return std::get_if<TPreCboCacheEntry>(&Body);
+    const TQuerySource* GetSource() const {
+        return std::get_if<TQuerySource>(&Body);
     }
 
-    bool MatchesSource(const TQueryCacheEntryToken& token) const {
-        const auto* source = GetPreCboEntry();
-        return source && source->Info == token.lock();
+    // Whether the token names this very publication: the plan, or the metadata of the source.
+    bool Matches(const TQueryCacheEntryToken& token) const {
+        const auto current = token.lock();
+        if (const auto* source = GetSource()) {
+            return source->Info == current;
+        }
+        return current && GetPlan() == current;
     }
 
     bool HasTempTablesNameClashes(const TKqpTempTablesState::TConstPtr& tables) const;
 
-    explicit operator bool() const { return GetPreCboEntry() || GetPlan(); }
+    explicit operator bool() const { return GetSource() || GetPlan(); }
     const TKqpQueryId& GetQuery() const {
-        if (auto* source = GetPreCboEntry()) {
+        if (auto* source = GetSource()) {
             return source->Info->Query;
         }
         return *std::get<TKqpCompileResult::TConstPtr>(Body)->Query;
     }
 
 private:
-    std::variant<TKqpCompileResult::TConstPtr, TPreCboCacheEntry> Body;
+    std::variant<TKqpCompileResult::TConstPtr, TQuerySource> Body;
 };
 
 // A UID selects a prepared query. Otherwise the normalized query is the lookup key.
@@ -158,7 +163,7 @@ struct TQueryCachePublication {
 class TQueryCacheView {
 public:
     struct TEntry {
-        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TPreCboCacheEntryInfo>> Info;
+        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TQuerySourceInfo>> Info;
         TInstant LastTouched;
         std::optional<ui64> AccessCount = {};
 

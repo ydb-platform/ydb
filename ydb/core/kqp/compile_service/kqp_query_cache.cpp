@@ -31,7 +31,7 @@ struct TQueryCacheEntryV2 {
     TBlob Uid = {};
 
     ui64 Size() const { return BodyBytes + ReplayMessage.size(); }
-    ui64 PreCboGraphBytes() const { return Record.GetPreCboEntry() ? BodyBytes : 0; }
+    ui64 PreCboGraphBytes() const { return Record.GetSource() ? BodyBytes : 0; }
 };
 
 using TQueryCacheKey = std::variant<TStringBuf, TGenericPlanKey>;
@@ -64,9 +64,9 @@ public:
         if (write.PreCboGraph) {
             // The optimizer returned the graph it resumed from: keep the published metadata and token.
             auto kept = CountDeliveries(result->Uid, write.Deliveries, [&](const TQueryCacheEntryV2& entry) {
-                const auto* previous = entry.Record.GetPreCboEntry();
+                const auto* previous = entry.Record.GetSource();
                 return previous && previous->PreCboGraph == write.PreCboGraph && previous->Info->Query == *result->Query
-                    && (!write.ExpectedSource || entry.Record.MatchesSource(*write.ExpectedSource));
+                    && (!write.ExpectedSource || entry.Record.Matches(*write.ExpectedSource));
             });
             if (kept) {
                 return {.Record = std::move(*kept)};
@@ -84,7 +84,7 @@ public:
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
         const auto matchesSource = [&](const TQueryCacheEntryV2& entry) {
-            return !write.ExpectedSource || entry.Record.MatchesSource(*write.ExpectedSource);
+            return !write.ExpectedSource || entry.Record.Matches(*write.ExpectedSource);
         };
         auto* entry = FindEntryLocked(result->Uid, matchesSource, now, dropped);
         if (write.ExpectedSource && (!entry || !matchesSource(*entry))) {
@@ -196,7 +196,7 @@ public:
     void CountSourceAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
         if (deliveries.Count) {
             CountDeliveries(uid, deliveries, [&](const TQueryCacheEntryV2& entry) {
-                return entry.Record.MatchesSource(source);
+                return entry.Record.Matches(source);
             });
         }
     }
@@ -312,9 +312,7 @@ public:
         if (!entry) {
             return false;
         }
-        const bool current = entry->Record.GetPreCboEntry() ? entry->Record.MatchesSource(expected)
-            : entry->Record.GetPlan() == expected.lock();
-        return current && EraseLocked(uid, dropped);
+        return entry->Record.Matches(expected) && EraseLocked(uid, dropped);
     }
 
     bool EraseByUid(const TString& uid) override {
@@ -336,13 +334,9 @@ public:
         TGuard<TAdaptiveLock> guard(Lock);
         TVector<TQueryCacheView::TEntry> out;
         out.reserve(SizeLocked());
-        ForEachLocked([&](const TQueryCacheKey&, const TCacheEntry& value, TInstant touchedAt) {
-            const auto* entry = std::get_if<TQueryCacheEntryV2>(&value);
-            if (!entry) {
-                return;
-            }
-            if (auto* source = entry->Record.GetPreCboEntry()) {
-                out.push_back({source->Info, touchedAt, entry->AccessCount});
+        ForEachLocked([&](const TString&, const TQueryCacheEntryV2& entry, TInstant touchedAt) {
+            if (auto* source = entry.Record.GetSource()) {
+                out.push_back({source->Info, touchedAt, entry.AccessCount});
             } else {
                 out.push_back({entry->Record.GetPlan(), touchedAt, entry->AccessCount});
             }
@@ -426,13 +420,13 @@ private:
     static TQueryCacheEntryV2 MakeEntry(const TKqpCompileResult::TConstPtr& compileResult,
         const TPreCboGraphPtr& graph, ui64 accesses, bool queryOnly) {
         if (graph || queryOnly) {
-            auto info = std::make_shared<TPreCboCacheEntryInfo>(compileResult->Uid, *compileResult->Query,
+            auto info = std::make_shared<TQuerySourceInfo>(compileResult->Uid, *compileResult->Query,
                 compileResult->CompiledAt, compileResult->CompilationDuration, compileResult->Issues, compileResult->CompileMeta);
             for (const auto& table : compileResult->PreparedQuery->GetQueryTables()) {
                 info->TablePaths.push_back(table.Path);
             }
             return TQueryCacheEntryV2{
-                .Record = TPreCboCacheEntry{std::move(info), queryOnly ? nullptr : graph},
+                .Record = TQuerySource{std::move(info), queryOnly ? nullptr : graph},
                 .AccessCount = accesses,
                 .BodyBytes = queryOnly ? 0 : graph->ByteSize(),
             };
@@ -454,8 +448,8 @@ private:
 
     TQueryCacheEntryV2* FindByUidImpl(const TString& uid, bool promote, TInstant now, TDropped& dropped, std::optional<bool> mode = {}) {
         // A graph lookup only starts a compilation. Refresh its TTL on successful delivery.
-        auto* entry = FindQueryLocked(uid, [promote, mode](const TQueryCacheEntryV2& entry) {
-            return promote && !entry.Record.GetPreCboEntry() && (!mode || entry.Record.GetQuery().DisablePgCompatibility() == *mode);
+        auto* entry = FindEntryLocked(uid, [promote, mode](const TQueryCacheEntryV2& entry) {
+            return promote && !entry.Record.GetSource() && (!mode || entry.Record.GetQuery().DisablePgCompatibility() == *mode);
         }, now, dropped);
         return entry && (!mode || entry->Record.GetQuery().DisablePgCompatibility() == *mode) ? entry : nullptr;
     }

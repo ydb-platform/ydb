@@ -300,7 +300,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReadIndexTableOwner(), newOwner);
     }
 
-    Y_UNIT_TEST(RebuildKeepsChangefeedSchema) {
+    Y_UNIT_TEST_TWIN(RebuildKeepsChangefeedSchema, RejectMove) {
         TRebuildFixture test(ChangefeedSettings());
         auto& runtime = test.Runtime();
         test.Execute(CreateIndexedTable);
@@ -311,7 +311,25 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         TBlockEvents<TEvWriteRequest> schemaChange(runtime, HasSchemaChange);
         Y_DEFER { schemaChange.Stop().Unblock(); };
 
-        test.Execute(RebuildIndex);
+        auto rejectMove = runtime.AddObserver<TEvModifySchemeTransaction>([&](auto& ev) {
+            if (!RejectMove || !IsRebuildPublication(ev)) {
+                return;
+            }
+
+            auto* result = new TEvSchemeShard::TEvModifySchemeTransactionResult(
+                NKikimrScheme::StatusResourceExhausted, ev->Get()->Record.GetTxId(), Tests::SchemeRoot, "Injected move rejection");
+            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result, 0, ev->Cookie));
+            ev.Reset();
+        });
+
+        const auto result = test.RunQuery(RebuildIndex);
+        if (RejectMove) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Injected move rejection");
+        } else {
+            AssertSuccessResult(result);
+        }
+
         test.Execute("ALTER TABLE TestTable ADD COLUMN marker Uint64;");
         runtime.WaitFor("schema change after rebuild", [&] { return !schemaChange.empty(); });
 

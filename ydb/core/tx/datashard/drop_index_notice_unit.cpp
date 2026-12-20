@@ -68,7 +68,7 @@ public:
             DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, ctx);
         }
 
-        if (readyIndexDropped) {
+        if (readyIndexDropped && !params.GetSuppressCdcSchemaChange()) {
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 

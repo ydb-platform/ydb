@@ -1026,7 +1026,12 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto cached = f.Receive(true);
         UNIT_ASSERT_EQUAL(cached, CompileCacheV2 ? current : first);
 
+        const auto accesses = CompileCacheV2 ? f.Row(old->Uid).GetAccessCount() : 0;
         const auto second = uncacheableRecompile(cached);
+        if (CompileCacheV2) {
+            // The query replaces the rejected plan in place: the UID keeps the accesses counted so far.
+            UNIT_ASSERT_VALUES_EQUAL(f.Row(old->Uid).GetAccessCount(), accesses);
+        }
         f.SendByUid(old->Uid);
         if (CompileCacheV2) {
             // The rejected plan leaves its query under the UID: EXECUTE compiles it again, and a
@@ -1324,6 +1329,16 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, query);
         f.SendByUid(query);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, query);
+
+        // An EXECUTE kept in cache gets no query ID the cache does not keep: a client cache would
+        // execute a dead handle.
+        auto session = f.Runtime.WaitFuture(f.Kikimr.GetTableClient().CreateSession()).GetSession();
+        for (int i = 0; i < 2; ++i) {
+            const auto result = f.Runtime.WaitFuture(session.ExecuteDataQuery("SELECT id FROM `/Root/foo` WHERE id = 1;",
+                NYdb::NTable::TTxControl::BeginTx().CommitTx(), NYdb::NTable::TExecDataQuerySettings().KeepInQueryCache(true)));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(!result.GetQuery());
+        }
     }
 
     Y_UNIT_TEST(AbandonedQueuedPreparePreservesCachedUid) {

@@ -693,7 +693,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         if (Split) {
             SetSplitMergePartCountLimit(&runtime, -1);
-            // Isolate the retry's visibility guarantee from mediator state restoration.
+            // Neither mediator restoration nor a retry should be needed to establish visibility.
             TBlockEvents<TEvMediatorTimecast::TEvRegisterTabletResult> registrations(runtime);
             NKikimrMiniKQL::TValue splitAt;
             splitAt.SetInt32(5);
@@ -702,6 +702,15 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             TRetryableCommitTest child(runtime, server, sender, test.TableId);
             UNIT_ASSERT(child.Shard() != test.Shard());
             const auto version = TRowVersion::FromProto(stored.GetCommitVersion());
+            UNIT_ASSERT_VALUES_EQUAL(child.Shards.size(), 3u);
+            for (ui64 shardId : child.Shards) {
+                if (shardId == test.PeerShard) {
+                    continue;
+                }
+                auto& destination = child.DataShard(shardId);
+                UNIT_ASSERT(destination.GetSnapshotManager().GetCompleteEdge().Step >= version.Step);
+                UNIT_ASSERT(destination.GetMvccTxVersion(EMvccTxMode::ReadOnly) >= version);
+            }
             auto& shard = child.DataShard();
             const auto& snapshots = shard.GetSnapshotManager();
             UNIT_ASSERT(snapshots.GetImmediateWriteEdgeReplied() < version);
@@ -728,10 +737,11 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/retryable_commit"), "key = 1, value = 42\n");
     }
 
-    Y_UNIT_TEST(RetryableImmediateCommitWaitsForMediator) {
+    Y_UNIT_TEST_TWIN(RetryableImmediateCommitWaitsForMediator, Split) {
         using TReply = NEvents::TDataEvents::TEvWriteResult;
         TPortManager pm;
         auto [runtime, server, sender] = TestCreateServer(pm);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardLocksTransferOnSplit(Split);
         TRetryableCommitTest test(runtime, server, sender);
         TLockHandle owner(123, runtime.GetActorSystem(0));
         ExecSQL(server, sender, "UPSERT INTO `/Root/retryable_commit` (key, value) VALUES (2, 17);");
@@ -754,11 +764,37 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TReply>(sender, TDuration::MilliSeconds(100)));
         UNIT_ASSERT(shard.GetSnapshotManager().GetImmediateWriteEdgeReplied() < version);
 
+        TBlockEvents<TEvDataShard::TEvSplitTransferSnapshot> snapshots(runtime);
+        ui64 splitTxId = 0;
+        if (Split) {
+            SetSplitMergePartCountLimit(&runtime, -1);
+            NKikimrMiniKQL::TValue splitAt;
+            splitAt.SetInt32(5);
+            splitTxId = AsyncSplitTable(server, sender, "/Root/retryable_commit", test.Shard(), std::move(splitAt));
+            runtime.WaitFor("split waiting for the immediate write step", [&] {
+                return shard.GetState() == TShardState::SplitSrcWaitForNoTxInFlight;
+            }, TDuration::Seconds(10));
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            UNIT_ASSERT(snapshots.empty());
+            UNIT_ASSERT(shard.GetMaxObservedStep() < version.Step);
+        }
+
         updates.Stop().Unblock();
         granular.Stop().Unblock();
         for (ui64 cookie : {41, 42}) {
             const auto result = test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_COMPLETED, stored.GetTxId(), cookie);
             UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(result.GetCommitVersion()), version);
+        }
+        if (Split) {
+            runtime.WaitFor("both split snapshots", [&] { return snapshots.size() >= 2; }, TDuration::Seconds(10));
+            for (const auto& snapshot : snapshots) {
+                const auto& record = snapshot->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.CommitResultsSize(), 1);
+                UNIT_ASSERT(record.GetMvccCompleteEdgeStep() >= version.Step);
+            }
+            snapshots.Stop().Unblock();
+            WaitTxNotification(server, sender, splitTxId);
+            return;
         }
         UNIT_ASSERT(shard.GetSnapshotManager().GetImmediateWriteEdgeReplied() >= version);
 

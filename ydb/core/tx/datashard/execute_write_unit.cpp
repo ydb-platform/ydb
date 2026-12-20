@@ -664,10 +664,9 @@ public:
                 op.SetError(TResult::STATUS_INTERNAL_ERROR, "Unexpected non-fatal abort in CommitResults");
                 return std::nullopt;
             }
-            // After a split the distributed retry is planned above the inherited ImmediateWriteEdge.
-            // Even on a non-fatal abort, CompleteTx advances CompleteEdge to the retry's version
-            // before CompleteWrite sends history. Reads already include the original IMMEDIATE
-            // commit, so replaying its success needs no separate wait for the mediator.
+            // TTxStartSplit advances CompleteEdge.Step to at least the IMMEDIATE
+            // commit step on every destination. HEAD reads include that whole step,
+            // so replay needs no separate mediator wait.
             op.History = std::move(history);
             op.SetError(TResult::STATUS_ABORTED_NOT_FATAL, "A previous commit attempt has a recorded result");
         } else if (op.WriteRequest->Record.GetMayHaveCommittedBefore()

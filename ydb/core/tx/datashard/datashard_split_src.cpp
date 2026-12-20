@@ -195,12 +195,11 @@ public:
         for (const auto& [_, table] : Self->GetUserTables()) {
             hasCdcStreams |= !table->CdcStreams.empty();
         }
-        if (hasCdcStreams) {
-            // The source may keep publishing persisted CDC records after the
-            // snapshot is captured. A later source timecast update must not
-            // expose a write that the destination can still read past.
-            // Drain the future-write window before capturing the snapshot and
-            // transfer a persistent read floor, not just the write edge.
+        // The source may publish CDC after the split, and any destination may
+        // replay a successful IMMEDIATE commit. All destinations must be able to
+        // read those writes even if their own timecast is behind.
+        const bool ensureWriteVisibility = hasCdcStreams || !Self->CommitOwners.empty();
+        if (ensureWriteVisibility) {
             if (Self->MediatorStateWaiting) {
                 return true;
             }
@@ -410,7 +409,7 @@ public:
             }
         }
 
-        if (hasCdcStreams) {
+        if (ensureWriteVisibility) {
             // All page-faulting work is finished. Persist the floor in the same
             // transaction that captures it, so a retry cannot lose the update.
             // Preserve visibility of the transferred writes without closing the

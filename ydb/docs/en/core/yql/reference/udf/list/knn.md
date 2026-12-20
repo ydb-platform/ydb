@@ -461,7 +461,20 @@ LIMIT $K;
 
 ### Compute vector for a search phrase
 
-This query computes a vector for a search phrase and returns the ten closest facts by cosine distance. Use the same model, `text-embedding-3-small`, for the vectors stored in `Facts.embedding`. Each attempt to call the embedding service has a 30-second timeout and uses the token stored at `/Root/embedder_token`.
+This query computes a vector for a search phrase, allows 30 seconds for each attempt to call the service, and uses the token from the secret `/Root/embedder_token`.
+
+```yql
+$embedding = (SELECT Knn::ApplyRemoteEmbedder(
+    'Как сбросить пароль?', 'text-embedding-3-small',
+    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
+));
+
+SELECT id, fact, Knn::CosineDistance(embedding, $embedding.Embedding) AS distance
+FROM Facts
+ORDER BY distance ASC
+LIMIT 10;
+
+```
 
 ```yql
 $embedding = (SELECT Knn::ApplyRemoteEmbedder(

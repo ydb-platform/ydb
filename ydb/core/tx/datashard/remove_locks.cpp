@@ -120,7 +120,12 @@ bool TDataShard::CleanupCommit(ui64 commitId, TTransactionContext& txc) {
         origins.push_back(origin);
         // A participant without deltas has no entry in the lock-to-tx index.
         if (origin == TabletID() && VolatileTxManager.GetTxInFlight()) {
-            busy = VolatileTxManager.FindByTxId(results.GetValue<TResults::Result>().GetTxId()) != nullptr;
+            const auto result = results.GetValue<TResults::Result>();
+            // A successful IMMEDIATE has no plan step. Its decision is final even
+            // if a volatile predecessor still delays the physical commit.
+            const bool immediateSuccess = result.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED
+                && !result.HasStep();
+            busy = !immediateSuccess && VolatileTxManager.FindByTxId(result.GetTxId());
         }
         if (!results.Next()) {
             return false;

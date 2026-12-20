@@ -28,7 +28,7 @@ void KqpPrepareInReadsets(TInputOpData::TInReadSets& inReadSets,
 std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateLocks(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, const TInputOpData::TInReadSets& inReadSets,
-    bool allowAncestorLocks, bool requireReadOnlyLocks);
+    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit);
 std::tuple<EVolatileReadSetDecision, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, ui64 txId, ui64 planStep, ui64 commitId,
@@ -50,7 +50,7 @@ void KqpEraseLocks(
     const NKikimrDataEvents::TKqpLocks* kqpLocks, TSysLocks& sysLocks, bool allowAncestorLocks);
 TVector<ui64> KqpCommitLocks(
     const NKikimrDataEvents::TKqpLocks* kqpLocks, TSysLocks& sysLocks,
-    IDataShardUserDb& userDb, bool allowAncestorLocks, bool isRetryableCommit);
+    IDataShardUserDb& userDb, bool allowAncestorLocks, bool retainLocks);
 
 void KqpUpdateDataShardStatCounters(TDataShard& dataShard, const NMiniKQL::TEngineHostCounters& counters);
 

@@ -623,6 +623,23 @@ public:
             return EExecutionStatus::Restart;
         }
 
+        if (op.IsImmediate() && !history.empty()) {
+            // An immediate commit is final even when its deltas still depend on a volatile predecessor.
+            // Once KQP has proposed a distributed attempt it never retries in immediate mode.
+            Y_ENSURE(history.size() == 1);
+            auto reply = std::make_unique<NEvents::TDataEvents::TEvWriteResult>();
+            reply->Record = std::move(*history.front());
+            if (reply->IsComplete()) {
+                Y_ENSURE(!reply->Record.HasStep() && reply->Record.HasCommitVersion());
+                // FinishProposeWrite gates the reply on this version, not the retry's new one.
+                op.CachedMvccVersion = TRowVersion::FromProto(reply->Record.GetCommitVersion());
+            } else {
+                op.SetAbortedFlag();
+            }
+            op.SetWriteResult(std::move(reply));
+            return EExecutionStatus::ExecutedNoMoreRestarts;
+        }
+
         auto& manager = DataShard.GetVolatileTxManager();
         // Wait for all volatile transactions that appear in our commit history or own our locks.
         for (const auto& result : history) {
@@ -647,6 +664,10 @@ public:
                 op.SetError(TResult::STATUS_INTERNAL_ERROR, "Unexpected non-fatal abort in CommitResults");
                 return std::nullopt;
             }
+            // After a split the distributed retry is planned above the inherited ImmediateWriteEdge.
+            // Even on a non-fatal abort, CompleteTx advances CompleteEdge to the retry's version
+            // before CompleteWrite sends history. Reads already include the original IMMEDIATE
+            // commit, so replaying its success needs no separate wait for the mediator.
             op.History = std::move(history);
             op.SetError(TResult::STATUS_ABORTED_NOT_FATAL, "A previous commit attempt has a recorded result");
         } else if (op.WriteRequest->Record.GetMayHaveCommittedBefore()
@@ -724,10 +745,12 @@ public:
         }
 
         const ui64 txId = op->GetTxId();
+        const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
         const ui64 requestedCommitId = writeOp->GetCommitId();
+        const bool rollback = requestedCommitId && kqpLocks->GetOp() == NKikimrDataEvents::TKqpLocks::Rollback;
         // A rollback may precede the first local vote. Without saved state the
         // regular rollback path below still releases locks supplied by KQP.
-        if (op->IsImmediate() && requestedCommitId && DataShard.HasCommitState(requestedCommitId)) {
+        if (rollback && DataShard.HasCommitState(requestedCommitId)) {
             if (!DataShard.CleanupCommit(requestedCommitId, txc)) {
                 return EExecutionStatus::Restart;
             }
@@ -757,8 +780,7 @@ public:
         bool preparedOutReadSets = false;
         bool keepOutReadSets = writeOp->IsOutRSStored();
 
-        const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
-        const ui64 commitId = op->HasVolatilePrepareFlag() ? requestedCommitId : 0;
+        const ui64 commitId = rollback ? 0 : requestedCommitId;
         const ui32 ownerNodeId = writeOp->GetTarget().NodeId();
         NIceDb::TNiceDb db(txc.DB);
 
@@ -912,7 +934,7 @@ public:
                         op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks);
                 }
                 auto [validated, brokenLocks] = KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
-                    allowAncestorLocks, requireReadOnlyLocks);
+                    allowAncestorLocks, requireReadOnlyLocks, commitId != 0);
                 return std::tuple(validated ? EVolatileReadSetDecision::Commit : EVolatileReadSetDecision::Abort,
                     std::move(brokenLocks));
             }();
@@ -986,7 +1008,11 @@ public:
 
             const bool isArbiter = op->HasVolatilePrepareFlag() && KqpLocksIsArbiter(tabletId, kqpLocks);
 
-            auto retainedLocks = KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks, commitId != 0);
+            // Only a distributed vote needs to retain locks until the final decision.
+            // IMMEDIATE has already decided to commit, so ApplyLocks erases its locks below.
+            // The result stays available for retries until Rollback or loss of the CommitId handle.
+            const bool retryablePrepare = commitId && op->HasVolatilePrepareFlag();
+            auto retainedLocks = KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks, retryablePrepare);
 
             if (writeTx->HasOperations()) {
                 for (validatedOperationIndex = 0; validatedOperationIndex < writeTx->GetOperations().size(); ++validatedOperationIndex) {
@@ -1046,7 +1072,7 @@ public:
             // Such transactions would have no participants and become immediately committed
             auto commitTxIds = userDb.GetVolatileCommitTxIds();
             // A retryable lock-only participant still needs a final decision from its peers.
-            if (commitTxIds || isArbiter || commitId) {
+            if (commitTxIds || isArbiter || retryablePrepare) {
                 if (op->GetRemainReadSets()) {
                     for (const auto& [key, received] : inReadSets) {
                         if (received.empty()) {
@@ -1121,7 +1147,8 @@ public:
 
             StoreWriteSeqNumResult(writeOp, guardLocks, &locksDb);
             if (commitId) {
-                // The volatile state distinguishes a local vote from a final success.
+                // IMMEDIATE has released its locks. Any pending deltas belong to the
+                // volatile transaction, so result cleanup needs no links to those locks.
                 persistCommitResult();
             }
 

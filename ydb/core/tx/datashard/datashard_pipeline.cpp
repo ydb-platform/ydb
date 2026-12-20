@@ -1821,11 +1821,14 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
         const auto tabletId = Self->TabletID();
         const auto& locks = rec.GetLocks();
         const bool rollback = writeOp->IsImmediate() && locks.GetOp() == NKikimrDataEvents::TKqpLocks::Rollback;
-        const bool prepare = writeOp->HasVolatilePrepareFlag() && locks.GetOp() == NKikimrDataEvents::TKqpLocks::Commit
-            && locks.LocksSize() && IsIn(locks.GetSendingShards(), tabletId) && IsIn(locks.GetReceivingShards(), tabletId);
-        if (rec.OperationsSize() || rec.GetLockTxId() || (!rollback && !prepare)) {
+        const bool prepare = writeOp->HasVolatilePrepareFlag()
+            && IsIn(locks.GetSendingShards(), tabletId) && IsIn(locks.GetReceivingShards(), tabletId);
+        const bool commit = locks.GetOp() == NKikimrDataEvents::TKqpLocks::Commit && locks.LocksSize()
+            && (writeOp->IsImmediate() || prepare);
+        if (rec.OperationsSize() || rec.GetLockTxId() || (!rollback && !commit)) {
             badRequest(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
-                "CommitId requires an immediate rollback or a volatile commit of existing locks with the shard participating in both directions");
+                "CommitId requires an immediate rollback or a lock-only commit in immediate or volatile prepare mode. "
+                "Volatile prepare requires the shard in both SendingShards and ReceivingShards");
             return writeOp;
         }
     }
@@ -1917,7 +1920,7 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
         writeOp->SetGlobalWriterFlag();
     }
 
-    // Rollback(CommitId) is local cleanup. KQP never schedules a plan step for it.
+    // KQP never schedules a plan step for an immediate commit or rollback with CommitId.
     if (writeOp->IsImmediate() && !rec.GetCommitId()) {
         if (Config.NoImmediate() || (Config.ForceOnlineRW())) {
             YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Force immediate writeOp to online according to config",

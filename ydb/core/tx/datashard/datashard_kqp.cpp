@@ -283,13 +283,13 @@ void KqpSetTxLocksKeys(
 std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateLocks(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, const TInputOpData::TInReadSets& inReadSets,
-    bool allowAncestorLocks, bool requireReadOnlyLocks)
+    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit)
 {
     if (kqpLocks == nullptr || !NeedValidateLocks(kqpLocks->GetOp())) {
         return {true, {}};
     }
 
-    auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks);
+    auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks, isRetryableCommit);
 
     if (!brokenLocks.empty()) {
         return {false, std::move(brokenLocks)};
@@ -592,7 +592,7 @@ void KqpEraseLocks(
 
 TVector<ui64> KqpCommitLocks(
     const NKikimrDataEvents::TKqpLocks* kqpLocks, TSysLocks& sysLocks,
-    IDataShardUserDb& userDb, bool allowAncestorLocks, bool isRetryableCommit)
+    IDataShardUserDb& userDb, bool allowAncestorLocks, bool retainLocks)
 {
     if (kqpLocks == nullptr) {
         return {};
@@ -616,8 +616,8 @@ TVector<ui64> KqpCommitLocks(
                 {"lockProto", lockProto.ShortDebugString()});
 
             const ui64 lockId = lockProto.GetLockId();
-            sysLocks.CommitLock(lockId, isRetryableCommit);
-            if (isRetryableCommit) {
+            sysLocks.CommitLock(lockId, retainLocks);
+            if (retainLocks) {
                 retainedLocks.push_back(lockId);
             }
 
@@ -625,7 +625,7 @@ TVector<ui64> KqpCommitLocks(
             userDb.CommitChanges(tableId, lockId);
         }
     } else {
-        Y_ENSURE(!isRetryableCommit);
+        Y_ENSURE(!retainLocks);
         KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
     }
     return retainedLocks;

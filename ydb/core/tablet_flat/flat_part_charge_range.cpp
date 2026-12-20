@@ -5,7 +5,7 @@ namespace NKikimr::NTable {
 
 TPrechargeResult ChargeRange(IPages *env, const TCells key1, const TCells key2,
             const TRun &run, const TKeyCellDefaults &keyDefaults, TTagsRef tags,
-            ui64 items, ui64 bytes, bool includeHistory)
+            ui64 items, ui64 bytes, bool includeHistory, ui64 flags)
 {
     TPrechargeResult result = {
         .Ready = true,
@@ -13,13 +13,13 @@ TPrechargeResult ChargeRange(IPages *env, const TCells key1, const TCells key2,
         .BytesPrecharged = 0
     };
 
-    auto pos = run.LowerBound(key1);
+    auto pos = (flags & EHint::ExclusiveStart) && key1 ? run.UpperBound(key1) : run.LowerBound(key1);
 
     if (pos == run.end())
         return result;
 
-    // key1 <= FirstKey
-    bool chargeFromSliceFirstRow = TSlice::CompareSearchKeyFirstKey(key1, pos->Slice, keyDefaults) <= 0;
+    const int startCmp = TSlice::CompareSearchKeyFirstKey(key1, pos->Slice, keyDefaults);
+    bool chargeFromSliceFirstRow = startCmp < 0 || (startCmp == 0 && !(flags & EHint::ExclusiveStart));
 
     while (pos != run.end()) {
         TRowId row1 = pos->Slice.BeginRowId();
@@ -37,11 +37,15 @@ TPrechargeResult ChargeRange(IPages *env, const TCells key1, const TCells key2,
             key2r = key2;
         }
 
-        auto r = CreateCharge(env, *pos->Part, tags, includeHistory)->Do(key1r, key2r, row1, row2, keyDefaults, items, bytes);
+        auto r = CreateCharge(env, *pos->Part, tags, includeHistory, flags)->Do(key1r, key2r, row1, row2, keyDefaults, items, bytes);
 
         result.Ready &= r.Ready;
         result.ItemsPrecharged += r.ItemsPrecharged;
         result.BytesPrecharged += r.BytesPrecharged;
+
+        if (flags & EHint::FirstSliceOnly) {
+            break;
+        }
 
         if (cmp >= 0) {
             // key2 <= LastKey
@@ -75,7 +79,7 @@ TPrechargeResult ChargeRange(IPages *env, const TCells key1, const TCells key2,
 
 TPrechargeResult ChargeRangeReverse(IPages *env, const TCells key1, const TCells key2,
             const TRun &run, const TKeyCellDefaults &keyDefaults, TTagsRef tags,
-            ui64 items, ui64 bytes, bool includeHistory)
+            ui64 items, ui64 bytes, bool includeHistory, ui64 flags)
 {
     TPrechargeResult result = {
         .Ready = true,
@@ -83,13 +87,13 @@ TPrechargeResult ChargeRangeReverse(IPages *env, const TCells key1, const TCells
         .BytesPrecharged = 0
     };
 
-    auto pos = run.LowerBoundReverse(key1);
+    auto pos = (flags & EHint::ExclusiveStart) && key1 ? run.UpperBoundReverse(key1) : run.LowerBoundReverse(key1);
 
     if (pos == run.end())
         return result;
 
-    // LastKey <= key1
-    bool chargeFromSliceLastRow = TSlice::CompareLastKeySearchKey(pos->Slice, key1, keyDefaults) <= 0;
+    const int startCmp = TSlice::CompareLastKeySearchKey(pos->Slice, key1, keyDefaults);
+    bool chargeFromSliceLastRow = startCmp < 0 || (startCmp == 0 && !(flags & EHint::ExclusiveStart));
 
     for (;;) {
         TRowId row1 = pos->Slice.EndRowId() - 1;
@@ -108,11 +112,15 @@ TPrechargeResult ChargeRangeReverse(IPages *env, const TCells key1, const TCells
             key2r = key2;
         }
 
-        auto r = CreateCharge(env, *pos->Part, tags, includeHistory)->DoReverse(key1r, key2r, row1, row2, keyDefaults, items, bytes);
+        auto r = CreateCharge(env, *pos->Part, tags, includeHistory, flags)->DoReverse(key1r, key2r, row1, row2, keyDefaults, items, bytes);
 
         result.Ready &= r.Ready;
         result.ItemsPrecharged += r.ItemsPrecharged;
         result.BytesPrecharged += r.BytesPrecharged;
+
+        if (flags & EHint::FirstSliceOnly) {
+            break;
+        }
 
         if (pos == run.begin()) {
             break;

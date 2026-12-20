@@ -15,6 +15,7 @@
 #include <yql/essentials/core/yql_opt_match_recognize.h>
 #include <yql/essentials/core/yql_join.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
+#include <yql/essentials/core/common_opt/yql_co_ifpresent.h>
 #include <yql/essentials/core/common_opt/yql_co_transformer.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_expr_csee.h>
@@ -9509,7 +9510,6 @@ struct TPeepHoleRules {
         {"OptionalIf", &ExpandContainerIf<false, false>},
         {"FlatListIf", &ExpandContainerIf<true, true>},
         {"FlatOptionalIf", &ExpandContainerIf<true, false>},
-        {"IfPresent", &OptimizeIfPresent<false>},
         {"FlatMap", &ExpandFlatMap<false>},
         {"OrderedFlatMap", &ExpandFlatMap<true>},
         {"Map", &OptimizeMap<false>},
@@ -9517,6 +9517,9 @@ struct TPeepHoleRules {
     };
 
     const TExtPeepHoleOptimizerMap SimplifyStageExtRules = {
+        {"IfPresent", [](const TExprNode::TPtr& node, TExprContext& ctx, TTypeAnnotationContext& types) {
+            return OptimizeIfPresent<EIfPresentFinalRewrite::PullUpIndependentInputs>(node, ctx, types);
+        }},
     };
 
     const TPeepHoleOptimizerMap FinalStageRules = {

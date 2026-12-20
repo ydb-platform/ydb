@@ -128,6 +128,7 @@ struct TS3ExportBufferSettings {
     ui64 MaxRows = 0;
     ui64 MinBytes = 0;
     ui64 MaxBytes = 0;
+    bool ComputeDataDigest = false;
 
     // Data processing
     TMaybe<TChecksumSettings> ChecksumSettings;

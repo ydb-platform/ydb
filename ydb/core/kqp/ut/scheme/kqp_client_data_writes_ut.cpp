@@ -585,7 +585,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
 
         upload.Unblock();
         runtime.WaitFor("ImportData schema mismatch", [&] { return !responses.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
+        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::SCHEME_CHANGED));
         if constexpr (StaleDeliveryProblem) {
             // Disconnect the first pipe after it has delivered the request, while the
             // mismatch response and resulting delivery problem are both blocked.
@@ -595,7 +595,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         pipeClient = {};
         responses.Unblock(1);
         runtime.WaitFor("ImportData retry committed", [&] { return !responses.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.GetStatus(), NKikimrTxDataShard::TError::OK);
+        UNIT_ASSERT_VALUES_EQUAL(responses.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
         UNIT_ASSERT(pipeClient);
         if constexpr (!StaleDeliveryProblem) {
             disconnect();

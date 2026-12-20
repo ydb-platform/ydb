@@ -1278,6 +1278,13 @@ private:
                 ctx);
         }
 
+        const auto& partitions = GetKeyRange()->GetPartitions();
+        if (ColumnBuild && ColumnBuild->SourceTabletId &&
+            (partitions.size() != 1 || partitions.front().ShardId != ColumnBuild->SourceTabletId))
+        {
+            return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Generated-column build source partition changed", ctx);
+        }
+
         auto getShardsString = [] (const TVector<TKeyDesc::TPartitionInfo>& partitions) {
             TVector<ui64> shards;
             shards.reserve(partitions.size());

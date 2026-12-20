@@ -70,7 +70,7 @@ class TestS3ParquetPushdown:
         filename = 'uuid_pragma.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
         sql = f'''
-            PRAGMA s3.UsePredicatePushdown = "true";
+            PRAGMA s3.UsePredicatePushdown = "false";
             PRAGMA s3.UseUuidPredicatePushdown = "{str(enabled).lower()}";
             SELECT event_id
             FROM `{conn}`.`/{filename}`
@@ -99,14 +99,60 @@ class TestS3ParquetPushdown:
             WHERE event_id = Uuid("{uuid}") AND event_time >= Timestamp("1970-01-02T00:00:00Z");
             '''
 
-        for global_setting, uuid_setting in (('true', None), ('true', 'false'), ('true', 'true'), ('false', 'true')):
+        for global_setting, uuid_setting in (
+            ('true', None),
+            ('true', 'false'),
+            ('true', 'true'),
+            ('false', 'true'),
+            ('false', 'false'),
+        ):
             pragmas = f'PRAGMA s3.UsePredicatePushdown = "{global_setting}";\n'
             if uuid_setting is not None:
                 pragmas += f'PRAGMA s3.UseUuidPredicatePushdown = "{uuid_setting}";\n'
             source = self._explain_s3_source(client, pragmas + sql)
             pushed_filter = source.get("Filter", "")
             assert ("event_time" in pushed_filter) == (global_setting == 'true'), source
-            assert ("event_id" in pushed_filter) == (global_setting == 'true' and uuid_setting == 'true'), source
+            assert ("event_id" in pushed_filter) == (uuid_setting == 'true'), source
+
+        uuid_only_pragmas = (
+            'PRAGMA s3.UsePredicatePushdown = "false";\n'
+            'PRAGMA s3.UseUuidPredicatePushdown = "true";\n'
+        )
+        source = self._explain_s3_source(client, uuid_only_pragmas + sql.replace(' AND ', ' OR '))
+        assert "Filter" not in source, source
+
+        timestamp_only_sql = f'''
+            SELECT event_time
+            FROM `{conn}`.`/{filename}`
+            WITH (FORMAT="parquet", SCHEMA=(event_time Timestamp NOT NULL))
+            WHERE event_time >= Timestamp("1970-01-02T00:00:00Z");
+            '''
+        source = self._explain_s3_source(client, uuid_only_pragmas + timestamp_only_sql)
+        assert "Filter" not in source, source
+
+    def test_s3_push_down_parquet_uuid_nullable(self, s3, client, unique_prefix):
+        table = pa.table({
+            'event_id': pa.array([None, bytes(16)], type=pa.binary(16)),
+            'attempt': pa.array([1, 2], type=pa.int32()),
+        })
+        filename = 'uuid_nullable.parquet'
+        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        # Neither IS NULL nor an integer comparison requires a UUID literal.
+        sql = f'''
+            SELECT *
+            FROM `{conn}`.`/{filename}`
+            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid, attempt Int32 NOT NULL))
+            WHERE event_id IS NULL AND attempt = 1;
+            '''
+
+        for general, uuid in (('true', 'false'), ('false', 'true')):
+            pragmas = (
+                f'PRAGMA s3.UsePredicatePushdown = "{general}";\n'
+                f'PRAGMA s3.UseUuidPredicatePushdown = "{uuid}";\n'
+            )
+            source = self._explain_s3_source(client, pragmas + sql)
+            assert ("event_id" in source["Filter"]) == (uuid == 'true'), source
+            assert ("attempt" in source["Filter"]) == (general == 'true'), source
 
     def test_s3_push_down_parquet_uuid(self, kikimr, s3, client, unique_prefix):
         """Test UUID column pushdown with EQ operator."""
@@ -254,6 +300,7 @@ class TestS3ParquetPushdown:
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
 
         sql = f'''
+            PRAGMA s3.UseUuidPredicatePushdown = "true";
             PRAGMA s3.ArrowParallelRowGroupCount = "5";
             PRAGMA s3.ArrowRowGroupReordering = "true";
             SELECT fruit

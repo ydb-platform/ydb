@@ -21,6 +21,7 @@ TTieringProcessContext::TTieringProcessContext(const ui64 memoryUsageLimit, cons
 
 TTieringProcessContext::EAddPortionResult TTieringProcessContext::AddPortion(
     const std::shared_ptr<const TPortionInfo>& info, TPortionEvictionFeatures&& features, const std::optional<TDuration> dWait) {
+    YDB_LOG_ENSURE(!info->HasRemoveSnapshot());
     if (!UsedPortions.emplace(info->GetAddress()).second) {
         return EAddPortionResult::PORTION_LOCKED;
     }

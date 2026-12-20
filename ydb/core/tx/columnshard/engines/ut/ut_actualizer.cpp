@@ -211,6 +211,19 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().begin()->first, env.MakeAddress(Tier2));
     }
 
+    Y_UNIT_TEST(EvictionCanRecordAnInputRemovedAfterSelection) {
+        TTestEnv env;
+        auto portion = env.MakePortion(TDuration::Zero());
+        auto context = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(
+            context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()), TTieringProcessContext::EAddPortionResult::SUCCESS);
+        const auto& task = context.GetTasks().begin()->second.front().GetTask();
+
+        portion->SetRemoveSnapshot(TSnapshot(2, 1));
+        task->AddPortionToRemove(portion, /*addIntoDataAccessRequest=*/false);
+        UNIT_ASSERT(task->GetPortionsToRemove().GetPortions().contains(portion->GetAddress()));
+    }
+
     Y_UNIT_TEST(RWProgressCountsDataLocksOnly) {
         TTestEnv env;
         const auto skipped = env.GetCounters().GetDeriviative("Actualization/Skip/RWProgress/Count");

@@ -15,6 +15,7 @@
 #include <ydb/core/tx/columnshard/test_helper/inflight_test_enums.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/data_events/events.h>
+#include <ydb/core/tx/datashard/backup_restore_traits.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/wrappers/fake_storage.h>
 
@@ -22,6 +23,7 @@
 #include <ydb/library/formats/arrow/simple_builder/array.h>
 #include <ydb/library/formats/arrow/simple_builder/batch.h>
 #include <ydb/library/formats/arrow/simple_builder/filler.h>
+#include <ydb/library/testlib/backup_test_enums/backup_test_enums.h>
 #include <ydb/library/testlib/s3_recipe_helper/s3_recipe_helper.h>
 
 #include <contrib/libs/aws-sdk-cpp/aws-cpp-sdk-core/include/aws/core/Aws.h>
@@ -183,8 +185,11 @@ void FillRestoreDescription(NKikimrSchemeOp::TTableDescription& description) {
     }
 }
 
-NKikimrTxColumnShard::TBackupTxBody MakeBackupTxBody(
-    const ui64 tableId, const NOlap::TSnapshot& snapshot, const TString& bucket, const std::optional<ui64> bytesBatchSize = {}) {
+using EDataFormat = NDataShard::NBackupRestoreTraits::EDataFormat;
+
+NKikimrTxColumnShard::TBackupTxBody MakeBackupTxBody(const ui64 tableId, const NOlap::TSnapshot& snapshot, const TString& bucket,
+    const std::optional<ui64> bytesBatchSize = {}, EDataFormat dataFormat = EDataFormat::YdbDump)
+{
     NKikimrTxColumnShard::TBackupTxBody txBody;
     auto& backupTask = *txBody.MutableBackupTask();
     backupTask.SetTableName("abcde");
@@ -194,7 +199,11 @@ NKikimrTxColumnShard::TBackupTxBody MakeBackupTxBody(
     auto& s3Settings = *backupTask.MutableS3Settings();
     s3Settings.SetEndpoint(GetEnv("S3_ENDPOINT"));
     s3Settings.SetBucket(bucket);
-    s3Settings.MutableExportDataSettings()->MutableYdbDump();
+    if (dataFormat == EDataFormat::Parquet) {
+        s3Settings.MutableExportDataSettings()->MutableParquet();
+    } else {
+        s3Settings.MutableExportDataSettings()->MutableYdbDump();
+    }
     if (bytesBatchSize) {
         backupTask.MutableScanSettings()->SetBytesBatchSize(*bytesBatchSize);
     }
@@ -299,8 +308,10 @@ Y_UNIT_TEST_SUITE(Restore) {
         PlanCommit(runtime, sender, planStep, txId);
     }
 
-    Y_UNIT_TEST(ProposeRestore) {
-        const TString bucketName = "test-csv";
+    void ProposeRestore(EDataFormat dataFormat) {
+        UNIT_ASSERT(dataFormat == EDataFormat::YdbDump || dataFormat == EDataFormat::Parquet);
+
+        const TString bucketName = dataFormat == EDataFormat::Parquet ? "test-parquet" : "test-csv";
         Aws::S3::S3Client s3Client = NTestUtils::MakeS3Client();
         NTestUtils::CreateBucket(bucketName, s3Client);
         const auto schema = MakeRestoreSchema();
@@ -310,6 +321,7 @@ Y_UNIT_TEST_SUITE(Restore) {
             TTestBasicRuntime runtime;
             TTester::Setup(runtime);
             DisableWritingBuffer(runtime);
+            runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
 
             auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
             auto planStep = PrepareTablet(runtime, tableId, schema, 2);
@@ -325,7 +337,7 @@ Y_UNIT_TEST_SUITE(Restore) {
             }, TDuration::Seconds(1000));
 
             RunCountedTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP,
-                MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId), bucketName).SerializeAsString(), txId, [&]() {
+                MakeBackupTxBody(tableId, NOlap::TSnapshot(planStep.Val(), txId), bucketName, {}, dataFormat).SerializeAsString(), txId, [&]() {
                     return csControllerGuard->GetFinishedExportsCount();
                 });
             TestWaitCondition(runtime, "export", [&]() {
@@ -338,6 +350,7 @@ Y_UNIT_TEST_SUITE(Restore) {
             TTestBasicRuntime runtime;
             TTester::Setup(runtime);
             DisableWritingBuffer(runtime);
+            runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
 
             auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
             Y_UNUSED(PrepareTablet(runtime, tableId, schema, 2));
@@ -691,6 +704,10 @@ Y_UNIT_TEST_SUITE(Restore) {
             UNIT_ASSERT_VALUES_EQUAL(key1->Value(kOversizedBatchRows - 1), kOversizedBatchRows - 1);
             UNIT_ASSERT_VALUES_EQUAL(key2->Value(kOversizedBatchRows - 1), kOversizedBatchRows - 1);
         }
+    }
+
+    Y_UNIT_TEST(ProposeRestore, EBackupTestDataFormat) {
+        ProposeRestore(ToDataFormat(Arg<0>()));
     }
 }
 

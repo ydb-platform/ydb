@@ -534,6 +534,7 @@ namespace NKikimr::NBlobDepot {
             bool CheckLocalBridgeGeneration();
             void IssueGenerationCheck();
             void SendSuccess(std::unique_ptr<IEventBase> response);
+            void ReleaseCharge(size_t bytes);
             ui32 BlockChecksRemain = 3;
             NWilson::TSpan Span;
 

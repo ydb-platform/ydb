@@ -225,7 +225,7 @@ namespace NKikimr::NBlobDepot {
             query->EndWithError(NKikimrProto::ERROR, "group is in error state");
         } else if (!query->CheckDeadline(TActivationContext::Monotonic())) {
             if (!query->TryCharge(size)) {
-                return query->EndWithError(NKikimrProto::TRYLATER_SIZE, "agent request size limit exceeded");
+                return query->EndWithError(NKikimrProto::ERROR, "agent request size limit exceeded");
             }
             query->Start();
         }
@@ -383,8 +383,7 @@ namespace NKikimr::NBlobDepot {
     }
 
     TBlobDepotAgent::TQuery::~TQuery() {
-        Y_DEBUG_ABORT_UNLESS(ChargedBytes <= Agent.RequestBytes);
-        Agent.RequestBytes -= ChargedBytes;
+        ReleaseCharge(ChargedBytes);
         if (!Destroyed) {
             Agent.QueryWatchdogMap.erase(QueryWatchdogMapIter);
         }
@@ -398,6 +397,12 @@ namespace NKikimr::NBlobDepot {
         Agent.RequestBytes += bytes;
         ChargedBytes += bytes;
         return true;
+    }
+
+    void TBlobDepotAgent::TQuery::ReleaseCharge(size_t bytes) {
+        Y_DEBUG_ABORT_UNLESS(bytes <= ChargedBytes && ChargedBytes <= Agent.RequestBytes);
+        ChargedBytes -= bytes;
+        Agent.RequestBytes -= bytes;
     }
 
     void TBlobDepotAgent::TQuery::CheckQueryExecutionTime(TMonotonic now) {

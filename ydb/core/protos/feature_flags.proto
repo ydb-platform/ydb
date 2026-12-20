@@ -485,4 +485,7 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+    // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
+    // Existing TTL settings continue to execute when the flag is disabled.
+    optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
 }

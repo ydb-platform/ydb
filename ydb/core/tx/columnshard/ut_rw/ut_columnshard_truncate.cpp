@@ -3,6 +3,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 
 #include <algorithm>
@@ -14,6 +15,17 @@ using namespace NTxUT;
 using namespace NTxUT::NPortionTests;
 
 namespace {
+
+class TObservedCleanup: public NOlap::TCleanupPortionsColumnEngineChanges {
+    void DoWriteIndexOnExecute(TColumnShard* self, NOlap::TWriteIndexContext& context) override {
+        TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(self, context);
+        LastTruncateOnExecute = context.EngineLogs.GetTables().begin()->second->GetLastTruncate();
+    }
+
+public:
+    using TCleanupPortionsColumnEngineChanges::TCleanupPortionsColumnEngineChanges;
+    std::optional<NOlap::TSnapshot> LastTruncateOnExecute;
+};
 
 class TTruncateShard: public TShardWithPortionsBase<> {
 public:
@@ -53,6 +65,35 @@ public:
         Runtime.WaitFor("truncate markers persisted", [&] {
             return done;
         }, TDuration::Seconds(10));
+    }
+
+    NOlap::TSnapshot BeforeFirstWrite() {
+        auto first = Snapshot;
+        for (const auto& [_, portion] : Engine().GetTables().begin()->second->GetPortions()) {
+            first = std::min(first, portion->GetAppearanceSnapshotVerified());
+        }
+        return first.GetPreviousSnapshot();
+    }
+
+    std::shared_ptr<TObservedCleanup> RunMarkerCleanup(const NOlap::TSnapshot& truncate, NKikimrProto::EReplyStatus status) {
+        const auto tabletId = Controller->GetTheOnlyShard()->SelfId();
+        auto* tablet = dynamic_cast<TColumnShard*>(Runtime.FindActor(tabletId));
+        UNIT_ASSERT(tablet);
+        const auto finished = Controller->GetCleaningFinishedCounter().Val();
+        const auto cleanup = Runtime.RunCall([&] {
+            auto task = std::make_shared<TObservedCleanup>(tablet->GetStoragesManager());
+            task->SetTruncatesToDrop({ { Engine().GetTables().begin()->first, truncate } });
+            task->SetMinSnapshotForNewReads(Snapshot);
+            task->Start(*tablet);
+            return task;
+        });
+        auto event = std::make_unique<TEvPrivate::TEvWriteIndex>(cleanup, false);
+        event->SetPutStatus(status);
+        Runtime.Send(tabletId, Sender, event.release());
+        Runtime.WaitFor("marker cleanup finished", [&] {
+            return Controller->GetCleaningFinishedCounter().Val() > finished;
+        }, TDuration::Seconds(10));
+        return cleanup;
     }
 };
 
@@ -161,6 +202,83 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         }
         UNIT_ASSERT_VALUES_EQUAL(keptBlobs(), keptBefore);
         UNIT_ASSERT_VALUES_EQUAL(tablet->GetTabletCounters().GetValue(COUNTER_WRITE_SUCCESS), writesBefore);
+    }
+
+    Y_UNIT_TEST(MarkerOnlyCleanupErasesSelectedTruncateOnExecute) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        const auto truncate = shard.BeforeFirstWrite();
+        const auto earlier = truncate.GetPreviousSnapshot();
+        shard.PersistTruncates({ earlier, truncate });
+        shard.Reboot();
+
+        const auto cleanup = shard.RunMarkerCleanup(truncate, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(cleanup->LastTruncateOnExecute.value(), earlier);
+        shard.Reboot();
+        UNIT_ASSERT_VALUES_EQUAL(shard.Engine().GetTables().begin()->second->GetLastTruncate().value(), earlier);
+    }
+
+    Y_UNIT_TEST(MarkerOnlyCleanupPersistsReadBoundary) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        shard.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
+        shard.Controller->SetOverrideMaxReadStaleness(TDuration::Max());
+        const auto truncate = shard.BeforeFirstWrite();
+        shard.PersistTruncates({ truncate });
+        shard.Reboot();
+        shard.RunMarkerCleanup(truncate, NKikimrProto::OK);
+        shard.Reboot();
+
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, shard.Snapshot.GetPreviousSnapshot());
+        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
+        reader.ReadAll();
+        UNIT_ASSERT(reader.IsError());
+        UNIT_ASSERT(!reader.GetErrors().empty());
+        UNIT_ASSERT_STRING_CONTAINS(reader.GetErrors().front().message(), "Snapshot too old");
+    }
+
+    Y_UNIT_TEST(AbortedCleanupKeepsTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        const auto truncate = shard.BeforeFirstWrite();
+        shard.PersistTruncates({ truncate });
+        shard.Reboot();
+
+        UNIT_ASSERT(shard.RunMarkerCleanup(truncate, NKikimrProto::ERROR)->IsAborted());
+        UNIT_ASSERT_VALUES_EQUAL(shard.Engine().GetTables().begin()->second->GetLastTruncate().value(), truncate);
+        shard.Reboot();
+        UNIT_ASSERT_VALUES_EQUAL(shard.Engine().GetTables().begin()->second->GetLastTruncate().value(), truncate);
+    }
+
+    Y_UNIT_TEST(CleanupDropsPortionsAndTruncateTogether) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        shard.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
+        shard.Controller->SetOverrideMaxReadStaleness(TDuration::Zero());
+        const auto earlier = shard.BeforeFirstWrite();
+        shard.PersistTruncates({ earlier, shard.Snapshot });
+        shard.Reboot();
+
+        TBlockEvents<TEvPrivate::TEvWriteIndex> events(shard.Runtime, [](const auto& ev) {
+            return dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(ev->Get()->IndexChanges.get());
+        });
+        shard.Controller->EnableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        AdvanceMediatorTime(shard.Runtime, shard.Sender, shard.Snapshot.GetPlanStep() + 1);
+        shard.SendPeriodicWakeup();
+        shard.Runtime.WaitFor("portion cleanup ready", [&] {
+            return !events.empty();
+        }, TDuration::Seconds(10));
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        const auto& granule = *shard.Engine().GetTables().begin()->second;
+        auto cleanup = std::static_pointer_cast<NOlap::TCleanupPortionsColumnEngineChanges>(events.front()->Get()->IndexChanges);
+        UNIT_ASSERT(!cleanup->GetPortionsToDrop().empty());
+        cleanup->SetTruncatesToDrop({ { granule.GetPathId(), earlier } });
+        events.Stop().Unblock();
+        shard.Runtime.WaitFor("portions erased", [&] {
+            return granule.GetPortions().empty();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(!granule.GetTruncates().contains(earlier));
+        UNIT_ASSERT(granule.GetTruncates().contains(shard.Snapshot));
     }
 
     Y_UNIT_TEST(FinalDropErasesTruncateMarkers) {

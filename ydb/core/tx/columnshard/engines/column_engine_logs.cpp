@@ -12,6 +12,7 @@
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
+#include <ydb/core/tx/columnshard/counters/tablet_counters.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
 #include <ydb/core/tx/columnshard/engines/reader/common/description.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/probes.h>
@@ -797,6 +798,19 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionDataAcces
     granule->AppendPortion(portionInfo);
     RegisterPortion(portionInfo->GetPortionInfoPtr());
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
+}
+
+void TColumnEngineForLogs::DeactivatePortionOnComplete(
+    const TPortionInfo::TConstPtr& portion, const TSnapshot& snapshot, const NColumnShard::TTabletCountersHandle* counters) {
+    if (counters) {
+        counters->IncCounter(NColumnShard::COUNTER_PORTIONS_DEACTIVATED);
+        counters->IncCounter(NColumnShard::COUNTER_BYTES_DEACTIVATED, portion->GetTotalBlobBytes());
+        counters->IncCounter(NColumnShard::COUNTER_RAW_BYTES_DEACTIVATED, portion->GetTotalRawBytes());
+    }
+    ModifyPortionOnComplete(portion, [&](const TPortionInfo::TPtr& info) {
+        info->SetRemoveSnapshot(snapshot);
+    });
+    AddCleanupPortion(portion);
 }
 
 bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {

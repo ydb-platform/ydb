@@ -278,6 +278,9 @@ public:
         VersionedSchemas.MutableDefaultVersionedIndex().AddShardingInfo(shardingInfo);
     }
 
+    void DeactivatePortionOnComplete(
+        const TPortionInfo::TConstPtr& portion, const TSnapshot& snapshot, const NColumnShard::TTabletCountersHandle* counters);
+
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
         YDB_LOG_VERIFY(portion);

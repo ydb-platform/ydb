@@ -424,6 +424,15 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         FillReplicationConfig(*desc->MutableReplicationConfig());
         if (scheme.indexes_size()) {
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
+                // Older SchemeShards need both representations in the create request.
+                if ((InitialScan || CreatePlaceholder) && Kind == TReplication::ETargetKind::Table
+                        && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                    const double fpp = NTable::GetBloomFilterFpp(index.GetBloomFilterDescription());
+                    index.MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
+                    auto* prefix = desc->MutablePartitionConfig()->AddByKeyFilterPrefixes();
+                    prefix->SetPrefixLength(index.KeyColumnNamesSize());
+                    prefix->SetFalsePositiveProbability(fpp);
+                }
                 // Local indexes live inside the table and have no impl tables to replicate.
                 // Async indexes are maintained by the destination's own change exchange.
                 // Other index tables have independent replication targets.
@@ -595,6 +604,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             break;
         case NKikimrScheme::StatusAlreadyExists:
             return DescribeDstPath();
+        case NKikimrScheme::StatusInvalidParameter:
+            // During a rolling upgrade the old SchemeShard rejects this combination.
+            // Retry the same create after upgrade without losing the explicit full-key setting.
+            if (!RestoreBloomPrefixes && (InitialScan || CreatePlaceholder) && TxBody.HasCreateIndexedTable()
+                    && record.GetReason() == "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation") {
+                return Retry();
+            }
+            return Error(record.GetStatus(), record.GetReason());
         case NKikimrScheme::StatusPreconditionFailed:
         case NKikimrScheme::StatusPathDoesNotExist:
             if (SwitchoverTx.HasAlterTable()) {

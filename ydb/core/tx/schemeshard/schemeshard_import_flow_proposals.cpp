@@ -260,6 +260,20 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         }
 
         const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+        const auto dstPath = TPath::Resolve(item.DstPathName, ss);
+        if (item.ReplicationConfig) {
+            // Check the final schema before dropping the placeholder, including deferred builds.
+            const ui64 count = CountIf(item.Table->indexes(), [physicalBloomOnly](const auto& index) {
+                return !NTableIndex::IsLocalTableIndex(index.type_case())
+                    || (!physicalBloomOnly && index.has_local_bloom_filter_index());
+            });
+            const auto limit = dstPath.DomainInfo()->GetSchemeLimits().MaxTableIndices;
+            if (count > limit) {
+                error = TStringBuilder() << "Table index count " << count << " exceeds the limit of " << limit;
+                return nullptr;
+            }
+        }
+
         const bool buildIndexes = NeedToBuildIndexes(importInfo, itemIdx);
         if (!buildIndexes || !physicalBloomOnly) {
             const auto filter = buildIndexes ? EIndexDescriptionFilter::OnlyLocalBloom
@@ -280,12 +294,17 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                     continue;
                 }
                 const auto& name = index.GetName();
-                if (!TPath::Resolve(item.DstPathName, ss).Child(name).IsValidLeafName(nullptr, error)) {
+                if (!dstPath.Child(name).IsValidLeafName(nullptr, error)) {
                     return nullptr;
                 }
                 if (CountIf(item.Table->indexes(), [&](const auto& idx) { return idx.name() == name; }) > 1
                         || AnyOf(item.Table->columns(), [&](const auto& col) { return col.from_sequence().name() == name; })) {
                     error = TStringBuilder() << "Duplicate index name: " << name;
+                    return nullptr;
+                }
+                if (AppData()->FeatureFlags.GetEnableChangefeedsImport()
+                        && AnyOf(item.Changefeeds.GetChangefeeds(), [&](const auto& feed) { return feed.GetChangefeed().name() == name; })) {
+                    error = TStringBuilder() << "Bloom index name conflicts with changefeed: " << name;
                     return nullptr;
                 }
                 if (!NTableIndex::ApplyBloomFilterIndex(tableDesc, index, bloomPrefixes, error)) {
@@ -298,7 +317,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
         // not created materialized here. Instead they are left out of the create request and built
         // from the restored table data afterwards (see PrepareNextBuildableIndex).
-        if (!buildIndexes && indexedTable.IndexDescriptionSize()) {
+        if (!buildIndexes) {
             const auto& baseTable = indexedTable.GetTableDescription();
 
             // An index is materialized if the backup has impl tables for it. Before the impl-table
@@ -323,6 +342,16 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                 for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
                     auto pos = metadata.ImplTablePrefix.find('/');
                     materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
+                }
+            }
+
+            // Every imported child must belong to an index that can have implementation tables.
+            for (const auto& name : materializedIndexes) {
+                if (!AnyOf(indexedTable.GetIndexDescription(), [&](const auto& index) {
+                        return index.GetName() == name && !TTableIndexInfo::IsLocalIndex(NTableIndex::GetIndexType(index));
+                    })) {
+                    error = TStringBuilder() << "Unexpected materialized index data for '" << name << "'";
+                    return nullptr;
                 }
             }
 

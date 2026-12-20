@@ -1545,6 +1545,25 @@ column_families {
         UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(1).GetPrefixLength(), 2);
     }
 
+    Y_UNIT_TEST_TWIN(BloomFilterNamesWithChangefeeds, SchemeObjects) {
+        NKikimrSchemeOp::TTableDescription table;
+        table.AddKeyColumnNames("k1");
+        table.AddCdcStreams()->SetName("idx_bloom_1");
+        table.MutablePartitionConfig()->AddByKeyFilterPrefixes()->SetPrefixLength(1);
+        if (SchemeObjects) {
+            // A real name that looks generated must survive export unchanged.
+            auto* index = table.AddTableIndexes();
+            index->SetName("idx_bloom_1_7");
+            index->SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+            index->AddKeyColumnNames("k1");
+        }
+
+        Ydb::Table::CreateTableRequest exported;
+        FillIndexDescription(exported, table, !SchemeObjects);
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes(0).name(), SchemeObjects ? "idx_bloom_1_7" : "idx_bloom_1_1");
+    }
+
     Y_UNIT_TEST(IndexDescriptionLocalBloomFilter) {
         Test<NKikimrSchemeOp::TTableDescription, Ydb::Table::DescribeTableResult>(
             static_cast<TFillIndexDescFn>(&FillIndexDescription), R"(

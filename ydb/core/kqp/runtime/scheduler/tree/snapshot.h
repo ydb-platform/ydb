@@ -91,6 +91,9 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         void AccountSnapshotDuration(TDuration period) override;
         void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
         ui64 UpdateMemoryBottomUp() override;
+
+    protected:
+        void DistributeMemoryFairShare() override;
     };
 
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.

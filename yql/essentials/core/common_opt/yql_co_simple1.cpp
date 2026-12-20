@@ -1,4 +1,5 @@
 #include "yql_co.h"
+#include "yql_co_ifpresent.h"
 #include "yql_co_sqlin.h"
 #include "yql_co_pgselect.h"
 #include "yql_co_sqlselect.h"
@@ -5744,7 +5745,15 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         return node;
     };
 
-    map["IfPresent"] = std::bind(&OptimizeIfPresent<true>, _1, _2);
+    map["IfPresent"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
+        if (IsIfPresentFixMultiusageEnabled(optCtx.Types)) {
+            // Defer conversion to FlatMap so flow1 can try IfPresent fusion first.
+            // FlatMap fusion skips outer lambdas whose argument is used in DependsOn.
+            return OptimizeIfPresent<EIfPresentFinalRewrite::None>(node, ctx, *optCtx.Types);
+        }
+
+        return OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, ctx, *optCtx.Types);
+    };
 
     map["Optional"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& /*optCtx*/) {
         YQL_CLOG(DEBUG, Core) << node->Content();

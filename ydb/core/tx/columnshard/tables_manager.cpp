@@ -702,10 +702,6 @@ bool TTablesManager::TryFinalizeDropPathOnExecute(NTable::TDatabase& dbTable, co
     for (auto&& tableVersion : itTable->second.GetVersions()) {
         NColumnShard::Schema::EraseTableVersionInfo(db, pathId, tableVersion);
     }
-    const auto& granule = GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetGranuleVerified(pathId);
-    for (const auto& snapshot : granule.GetTruncates()) {
-        Schema::EraseTableTruncate(db, pathId, snapshot);
-    }
     return true;
 }
 

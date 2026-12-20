@@ -80,6 +80,10 @@ public:
         TruncatesToDrop = std::move(truncates);
     }
 
+    const std::vector<std::pair<TInternalPathId, TSnapshot>>& GetTruncatesToDrop() const {
+        return TruncatesToDrop;
+    }
+
     void AddPortionToDrop(const TPortionInfo::TConstPtr& portion) {
         PortionsToDrop.emplace_back(portion);
         PortionsToAccess.emplace_back(portion);

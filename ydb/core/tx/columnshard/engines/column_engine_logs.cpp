@@ -587,9 +587,10 @@ std::shared_ptr<TCleanupTablesColumnEngineChanges> TColumnEngineForLogs::StartCl
 
 std::vector<std::pair<TInternalPathId, TSnapshot>> TColumnEngineForLogs::CollectTruncatesForCleanup(
     const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const {
+    constexpr ui32 maxTruncatesCount = 1000;
     std::vector<std::pair<TInternalPathId, TSnapshot>> result;
     for (const auto& [pathId, granule] : GetTables()) {
-        if (!granule->GetLoadedKeyRanges().CoversAll()) {
+        if (granule->GetTruncates().empty() || !granule->GetLoadedKeyRanges().CoversAll()) {
             continue;
         }
         for (const auto& truncate : granule->GetTruncates()) {
@@ -600,19 +601,22 @@ std::vector<std::pair<TInternalPathId, TSnapshot>> TColumnEngineForLogs::Collect
                 continue;
             }
             result.emplace_back(pathId, truncate);
+            if (result.size() == maxTruncatesCount) {
+                return result;
+            }
         }
     }
     return result;
 }
 
 std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
-    const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
+    const TSnapshot& lastCompletedTx, const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
+    const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
     YDB_LOG_VERIFY(dataLocksManager);
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
         {"event", "StartCleanup"},
         {"portionsCount", CleanupPortions.size()});
     std::shared_ptr<TCleanupPortionsColumnEngineChanges> changes = std::make_shared<TCleanupPortionsColumnEngineChanges>(StoragesManager);
-    // Add all portions from dropped paths
     ui64 portionsCount = 0;
     ui64 chunksCount = 0;
     ui32 skipLocked = 0;
@@ -623,6 +627,7 @@ std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::Start
     const auto minSnapshotForNewReads = snapshotHolders.GetMinSnapshotForNewReads();
     const TInstant minPlanStepForNewReads = minSnapshotForNewReads.GetPlanInstant();
     changes->SetMinSnapshotForNewReads(minSnapshotForNewReads);
+    changes->SetTruncatesToDrop(CollectTruncatesForCleanup(snapshotHolders, lastCompletedTx));
     for (auto it = CleanupPortions.begin(); !limitExceeded && it != CleanupPortions.end();) {
         auto& [removePlanStep, portions] = *it;
         if (minPlanStepForNewReads < removePlanStep) {
@@ -724,7 +729,7 @@ std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::Start
             skipLocked, portionsCount, chunksCount, limitExceeded, maxPortionsCount, maxChunksCount);
     }
 
-    if (changes->GetPortionsToAccess().empty()) {
+    if (changes->GetPortionsToAccess().empty() && changes->GetTruncatesToDrop().empty()) {
         return nullptr;
     }
 

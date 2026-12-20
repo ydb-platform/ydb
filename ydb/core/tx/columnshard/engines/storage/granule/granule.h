@@ -250,7 +250,7 @@ public:
     }
 
     bool IsErasable() const {
-        return Portions.empty() && InsertedPortions.empty() && LoadedKeyRanges.CoversAll();
+        return Portions.empty() && InsertedPortions.empty() && Truncates.empty() && LoadedKeyRanges.CoversAll();
     }
 
     void OnCompactionStarted();

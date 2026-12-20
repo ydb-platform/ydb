@@ -2,6 +2,7 @@
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
+#include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
@@ -135,6 +136,51 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
         });
         UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
         UNIT_ASSERT(result.front() == std::make_pair(PathId, later));
+    }
+
+    Y_UNIT_TEST(FinalPortionBatchLeavesMarkerForNextPass) {
+        const auto [portions, markers] = WithEngine([](TColumnEngineForLogs& engine) {
+            engine.RegisterTableToLoad(PathId);
+            engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
+            auto portion = MakeTestCompactedPortion(PathId, 1, 1, 10, 10, TSnapshot(5, 1), std::nullopt);
+            engine.AddPortionsLoadedInBatch(PathId, { portion }, TLoadedKeyRanges::BuildEverything());
+            const auto changes = engine.StartCleanupPortions(NoReaders, Truncate, {}, std::make_shared<NDataLocks::TManager>());
+            UNIT_ASSERT(changes);
+            return std::make_pair(changes->GetPortionsToDrop().size(), changes->GetTruncatesToDrop().size());
+        });
+        UNIT_ASSERT_VALUES_EQUAL(portions, 1);
+        UNIT_ASSERT_VALUES_EQUAL(markers, 0);
+    }
+
+    Y_UNIT_TEST(TableCleanupWaitsForLastTruncate) {
+        const auto [before, after] = WithEngine([](TColumnEngineForLogs& engine) {
+            engine.RegisterTable(PathId);
+            auto& granule = engine.MutableGranuleVerified(PathId);
+            granule.AddTruncate(Truncate);
+            auto locks = std::make_shared<NDataLocks::TManager>();
+            const bool before = !!engine.StartCleanupTables({ PathId }, locks);
+            granule.EraseTruncate(Truncate);
+            return std::make_pair(before, !!engine.StartCleanupTables({ PathId }, locks));
+        });
+        UNIT_ASSERT(!before);
+        UNIT_ASSERT(after);
+    }
+
+    Y_UNIT_TEST(MarkerLimitIsIndependentOfPortions) {
+        const auto [portions, markers] = WithEngine([](TColumnEngineForLogs& engine) {
+            engine.RegisterTableToLoad(PathId);
+            auto& granule = engine.MutableGranuleVerified(PathId);
+            for (ui64 txId = 1; txId <= 1001; ++txId) {
+                granule.AddTruncate(TSnapshot(10, txId));
+            }
+            auto portion = MakeTestCompactedPortion(PathId, 1, 1, 10, 10, TSnapshot(5, 1), TSnapshot(8, 1));
+            engine.AddPortionsLoadedInBatch(PathId, { portion }, TLoadedKeyRanges::BuildEverything());
+            const auto changes = engine.StartCleanupPortions(NoReaders, TSnapshot(10, 1001), {}, std::make_shared<NDataLocks::TManager>());
+            UNIT_ASSERT(changes);
+            return std::make_pair(changes->GetPortionsToDrop().size(), changes->GetTruncatesToDrop().size());
+        });
+        UNIT_ASSERT_VALUES_EQUAL(markers, 1000);
+        UNIT_ASSERT_VALUES_EQUAL(portions, 1);
     }
 }
 

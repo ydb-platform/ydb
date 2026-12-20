@@ -917,7 +917,12 @@ void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotH
     }
 
     const auto& pathsToDrop = TablesManager.GetPathsToDrop();
-    auto changes = TablesManager.MutablePrimaryIndex().StartCleanupPortions(snapshotHolders, pathsToDrop, DataLocksManager);
+    auto changes = TablesManager.MutablePrimaryIndex().StartCleanupPortions(
+        snapshotHolders, SnapshotOrdering.GetLastCompletedTx(), pathsToDrop, DataLocksManager);
+    DispatchCleanup(changes);
+}
+
+void TColumnShard::DispatchCleanup(const std::shared_ptr<NOlap::TColumnEngineChanges>& changes) {
     if (!changes) {
         YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, skipReason",
             {"background", "cleanup"},
@@ -925,6 +930,15 @@ void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotH
         return;
     }
     changes->Start(*this);
+    if (changes->GetPortionsToAccess().empty()) {
+        YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, changesInfo",
+            {"background", "cleanup"},
+            {"changesInfo", changes->DebugString()});
+        auto ev = std::make_unique<TEvPrivate::TEvWriteIndex>(changes, false);
+        ev->SetPutStatus(NKikimrProto::OK);
+        Send(SelfId(), ev.release());
+        return;
+    }
     const ui64 cleanupPortionsStageMemoryLimit =
         HasAppData() ? AppDataVerified().ColumnShardConfig.GetCleanupPortionsStageMemoryLimit() : 1000000000;
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
@@ -967,23 +981,7 @@ void TColumnShard::SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHol
     }
 
     auto changes = TablesManager.MutablePrimaryIndex().StartCleanupTables(pathIdsToCleanup, DataLocksManager);
-    if (!changes) {
-        YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, skipReason",
-            {"background", "cleanup"},
-            {"skipReason", "no_changes"});
-        return;
-    }
-
-    YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, changesInfo",
-        {"background", "cleanup"},
-        {"changesInfo", changes->DebugString()});
-    auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
-    auto ev = std::make_unique<TEvPrivate::TEvWriteIndex>(changes, false);
-    ev->SetPutStatus(NKikimrProto::OK);   // No new blobs to write
-
-    changes->Start(*this);
-
-    Send(SelfId(), ev.release());
+    DispatchCleanup(changes);
 }
 
 class TTxCleanupSchemasWithnoData: public TTransactionBase<TColumnShard> {

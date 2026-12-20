@@ -250,6 +250,24 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(shard.Engine().GetTables().begin()->second->GetLastTruncate().value(), truncate);
     }
 
+    Y_UNIT_TEST(ScheduledCleanupRetiresMarkerWithoutPortionsToDrop) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        shard.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
+        shard.Controller->SetOverrideMaxReadStaleness(TDuration::Zero());
+        const auto truncate = shard.BeforeFirstWrite();
+        shard.PersistTruncates({ truncate });
+        shard.Reboot();
+
+        const auto& granule = *shard.Engine().GetTables().begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetLastTruncate().value(), truncate);
+        shard.Controller->EnableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        shard.SendPeriodicWakeup();
+        shard.Runtime.WaitFor("marker cleanup finished", [&] {
+            return !granule.GetLastTruncate();
+        }, TDuration::Seconds(10));
+    }
+
     Y_UNIT_TEST(CleanupDropsPortionsAndTruncateTogether) {
         TTruncateShard shard({ .DeferredLoading = false });
         shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
@@ -272,7 +290,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         const auto& granule = *shard.Engine().GetTables().begin()->second;
         auto cleanup = std::static_pointer_cast<NOlap::TCleanupPortionsColumnEngineChanges>(events.front()->Get()->IndexChanges);
         UNIT_ASSERT(!cleanup->GetPortionsToDrop().empty());
-        cleanup->SetTruncatesToDrop({ { granule.GetPathId(), earlier } });
+        UNIT_ASSERT_VALUES_EQUAL(cleanup->GetTruncatesToDrop().size(), 1);
+        UNIT_ASSERT(cleanup->GetTruncatesToDrop().front() == std::make_pair(granule.GetPathId(), earlier));
         events.Stop().Unblock();
         shard.Runtime.WaitFor("portions erased", [&] {
             return granule.GetPortions().empty();
@@ -281,7 +300,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         UNIT_ASSERT(granule.GetTruncates().contains(shard.Snapshot));
     }
 
-    Y_UNIT_TEST(FinalDropErasesTruncateMarkers) {
+    Y_UNIT_TEST(DroppedTableLeavesNoTruncateMarkers) {
         TTruncateShard shard({ .DeferredLoading = false });
         shard.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
         shard.Controller->SetOverrideMaxReadStaleness(TDuration::Seconds(1));

@@ -189,7 +189,7 @@ public:
     std::vector<std::pair<TInternalPathId, TSnapshot>> CollectTruncatesForCleanup(
         const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const;
     std::shared_ptr<TCleanupPortionsColumnEngineChanges> StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
-        const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
+        const TSnapshot& lastCompletedTx, const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
     std::shared_ptr<TCleanupTablesColumnEngineChanges> StartCleanupTables(
         const THashSet<TInternalPathId>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;

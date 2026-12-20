@@ -70,7 +70,13 @@ ui64 PlanBytes(const TKqpCompileResult::TConstPtr& result) {
 
 TGenericPlanPtr MakeGenericPlan(const TString& text, TVector<TGenericPlanTableStats> sizes = {}, ui64 generation = 0) {
     return std::make_shared<TGenericPlan>(TGenericPlan{
-        TGenericPlanKey("context", false, generation, text), std::move(sizes)});
+        .Key = TGenericPlanKey("context", false, generation, text),
+        .Sizes = std::move(sizes),
+        .PreparedQuery = {},
+        .FixedTables = {},
+        .AllowCache = false,
+        .CommandTagName = {},
+    });
 }
 
 TVector<TString> ListedUids(const TKqpQueryCache& cache) {

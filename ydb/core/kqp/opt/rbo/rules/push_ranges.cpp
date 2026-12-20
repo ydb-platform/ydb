@@ -1027,7 +1027,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         if (!lookupConjuncts.empty() && top.Sort && kqpCtx.Config->OrderPreservingLookupJoinEnabled()
             && CanEvaluateRowReadLimit(*top.Sort->LimitCond) && rangeInfo && rangeInfo->ExpectedMaxRanges
             && *rangeInfo->ExpectedMaxRanges == 1) {
-    
+
             const auto ascending = GetKeyReadDirection(top.Sort->GetSortElements());
             const auto count = MatchSortToKey(sortColumns, winner.KeyColumns, rangeInfo->PointPrefixLen);
             if (ascending && count && (*ascending || !kqpCtx.IsScanQuery())) {
@@ -1204,16 +1204,21 @@ bool TSelectIndexForTopSortRule::QuickMatch(const TIntrusivePtr<IOperator>& inpu
 // which takes the sort into account as well. A read of the index named by VIEW reads that index.
 TIntrusivePtr<IOperator> TSelectIndexForTopSortRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {
     const auto sort = CastOperator<TOpSort>(input);
+    if (sort->InputOrdered) {
+        return input;
+    }
     {
-        // The range pushdown built an ordered lookup stream for this sort: keep only its limit.
+        // The range pushdown built an ordered lookup stream for this sort. The sort stays, so that its propagation
+        // through the stages installs a merge connection over the tasks, and then becomes a limit in each task.
         auto current = sort->GetInput();
         while (current->Kind == EOperator::Map && current->Parents.size() == 1) {
             current = current->GetChild(0);
         }
 
         if (current->Kind == EOperator::IndexLookupJoin && CastOperator<TOpIndexLookupJoin>(current)->SatisfiesTopSort == sort.Get()) {
-            YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream becomes a limit";
-            return MakeIntrusive<TOpLimit>(sort->GetInput(), sort->Pos, *sort->LimitCond, EOpPhase::Undefined);
+            YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream";
+            sort->InputOrdered = true;
+            return input;
         }
     }
     const auto direction = GetKeyReadDirection(sort->GetSortElements());

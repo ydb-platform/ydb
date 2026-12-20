@@ -2382,6 +2382,93 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    // A top sort over an ordered index lookup with a residual filter: each lookup task applies the limit and a merge
+    // connection orders the tasks. The index range spans three index shards, in both directions.
+    Y_UNIT_TEST(OrderedIndexLookupMergesShards) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto splitPoint = [](i64 doc, i64 line) {
+            return TValueBuilder().BeginTuple()
+                .AddElement().OptionalInt64(doc)
+                .AddElement().OptionalInt64(line)
+            .EndTuple().Build();
+        };
+        TGlobalIndexSettings indexSettings;
+        indexSettings.Partitions = TExplicitPartitions{}.AppendSplitPoints(splitPoint(1, 20)).AppendSplitPoints(splitPoint(1, 40));
+        auto table = TTableBuilder()
+            .AddNonNullableColumn("id", EPrimitiveType::Int64)
+            .AddNullableColumn("doc", EPrimitiveType::Int64)
+            .AddNullableColumn("line", EPrimitiveType::Int64)
+            .AddNullableColumn("flag", EPrimitiveType::Int64)
+            .AddNullableColumn("payload", EPrimitiveType::String)
+            .SetPrimaryKeyColumn("id")
+            .AddSecondaryIndex(NYdb::NTable::TIndexDescription("idx_doc_line", EIndexType::GlobalSync, {"doc", "line"}, {}, {indexSettings}))
+            .Build();
+        auto createResult = session.CreateTable("/Root/moves", std::move(table)).GetValueSync();
+        UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
+
+        // Document 1 has lines 1..60, every third line has flag 1. The primary key does not follow the line order.
+        // BulkUpsert does not accept tables with a synchronous index.
+        TStringBuilder upsert;
+        upsert << "UPSERT INTO `/Root/moves` (id, doc, line, flag, payload) VALUES ";
+        for (i64 line = 1; line <= 60; ++line) {
+            upsert << (line > 1 ? ", " : "") << "(" << (line * 37) % 61 << ", 1, " << line << ", " << (line % 3 == 0 ? 1 : 0)
+                << ", \"p" << line << "\")";
+        }
+        auto upsertSession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto rowsResult = upsertSession.ExecuteQuery(upsert, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(rowsResult.IsSuccess(), rowsResult.GetIssues().ToString());
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            bool Ascending;
+        };
+        const std::vector<TCase> cases = {
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 1 and line > 10 and flag = 1 order by line limit 5",
+             "[[[12];[\"p12\"]];[[15];[\"p15\"]];[[18];[\"p18\"]];[[21];[\"p21\"]];[[24];[\"p24\"]]]", true},
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 1 and line < 50 and flag = 1 order by line desc limit 5",
+             "[[[48];[\"p48\"]];[[45];[\"p45\"]];[[42];[\"p42\"]];[[39];[\"p39\"]];[[36];[\"p36\"]]]", false},
+        };
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& testCase : cases) {
+            for (const bool ordered : {false, true}) {
+                const TString query = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
+                    << "PRAGMA ydb.EnableOrderPreservingLookupJoin = \"" << (ordered ? "true" : "false") << "\"; "
+                    << testCase.Query << ";";
+                const auto plan = ExecuteExplain(querySession, query);
+                NJson::TJsonValue planJson;
+                UNIT_ASSERT_C(NJson::ReadJsonTree(plan, &planJson, true), plan);
+                if (ordered) {
+                    const auto* merge = FindConnectionNode(planJson, "Merge");
+                    UNIT_ASSERT_C(merge, query << ": expected a merge connection, plan: " << plan);
+                    const auto& sortColumns = (*merge)["SortColumns"].GetArraySafe();
+                    UNIT_ASSERT_VALUES_EQUAL_C(sortColumns.size(), 1, plan);
+                    UNIT_ASSERT_VALUES_EQUAL_C(sortColumns[0]["Ascending"].GetBooleanSafe(), testCase.Ascending, plan);
+                    UNIT_ASSERT_C(!plan.Contains("\"TopSort\""), query << ": expected no top sort, plan: " << plan);
+                    UNIT_ASSERT_C(plan.Contains("IndexLookupJoin"), query << ": expected an index lookup join, plan: " << plan);
+                }
+
+                auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+                if (ordered) {
+                    // One lookup task per index shard, so the merge connection really orders several streams.
+                    const TString statsPlan{*result.GetStats()->GetPlan()};
+                    UNIT_ASSERT_C(statsPlan.Contains("\"Tasks\":3"), query << ": expected three lookup tasks, plan: " << statsPlan);
+                }
+            }
+        }
+    }
+
 }
 
 } // namespace NKikimr::NKqp

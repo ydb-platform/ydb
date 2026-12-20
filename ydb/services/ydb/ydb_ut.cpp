@@ -4304,9 +4304,9 @@ void CreateTableComplexKey(TKikimrWithGrpcAndRootSchema &server,
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TTableProfileTests) {
-    Y_UNIT_TEST(CreateTableWithPhysicalBloomFilter) {
+    Y_UNIT_TEST_TWIN(CreateTableWithPhysicalBloomFilter, SchemeObjects) {
         NKikimrConfig::TAppConfig config;
-        config.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(false);
+        config.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(SchemeObjects);
         TKikimrWithGrpcAndRootSchema server(config);
         InitConfigs(server);
 
@@ -4330,7 +4330,17 @@ Y_UNIT_TEST_SUITE(TTableProfileTests) {
 
             const auto schema = client.Ls(path);
             const auto& table = schema->Record.GetPathDescription().GetTable();
-            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), SchemeObjects ? 1 : 0);
+            if (SchemeObjects) {
+                const auto& named = table.GetTableIndexes(0);
+                UNIT_ASSERT_VALUES_EQUAL(named.GetName(), "by_key");
+                UNIT_ASSERT_VALUES_EQUAL(named.GetType(), NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+                UNIT_ASSERT_VALUES_EQUAL(named.GetState(), NKikimrSchemeOp::EIndexStateReady);
+                UNIT_ASSERT_VALUES_EQUAL(named.KeyColumnNamesSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(named.GetKeyColumnNames(0), "key1");
+                UNIT_ASSERT_VALUES_EQUAL(named.GetKeyColumnNames(1), "key2");
+                UNIT_ASSERT_VALUES_EQUAL(named.GetBloomFilterDescription().GetFalsePositiveProbability(), fpp);
+            }
             const auto& partition = table.GetPartitionConfig();
             UNIT_ASSERT(partition.HasEnableFilterByKey() && !partition.GetEnableFilterByKey());
             UNIT_ASSERT_VALUES_EQUAL(partition.ByKeyFilterPrefixesSize(), 1);
@@ -4356,6 +4366,12 @@ Y_UNIT_TEST_SUITE(TTableProfileTests) {
         index->mutable_local_bloom_filter_index()->set_false_positive_probability(fpp);
         index->set_index_columns(1, "key3");
         CreateTableComplexKey(server, "/Root/invalid_prefix", request, Ydb::StatusIds::BAD_REQUEST);
+        index->set_index_columns(1, "key2");
+        index->add_data_columns("key3");
+        CreateTableComplexKey(server, "/Root/with_data", request, Ydb::StatusIds::BAD_REQUEST);
+        index->clear_data_columns();
+        index->clear_index_columns();
+        CreateTableComplexKey(server, "/Root/empty_prefix", request, Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(CreateTableWithConflictingBloomFilterName) {

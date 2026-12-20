@@ -260,20 +260,45 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         }
 
         const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
-        if (!NeedToBuildIndexes(importInfo, itemIdx) && !FillIndexDescription(indexedTable, *item.Table,
-                ss->EnableCompactFulltextIndex, status, error, physicalBloomOnly)) {
-            return nullptr;
+        const bool buildIndexes = NeedToBuildIndexes(importInfo, itemIdx);
+        if (!buildIndexes || !physicalBloomOnly) {
+            const auto filter = buildIndexes ? EIndexDescriptionFilter::OnlyLocalBloom
+                : physicalBloomOnly ? EIndexDescriptionFilter::SkipLocalBloom : EIndexDescriptionFilter::All;
+            if (!FillIndexDescription(indexedTable, *item.Table, ss->EnableCompactFulltextIndex, status, error, filter)) {
+                return nullptr;
+            }
         }
 
         if (physicalBloomOnly) {
             RestoreRowTableBloomFilterSettings(tableDesc, *item.Table);
+        } else {
+            // Validate before persisting the scheme or dropping a replica placeholder.
+            // A global index left for a later build still needs a distinct name.
+            THashSet<ui32> bloomPrefixes;
+            for (auto& index : *indexedTable.MutableIndexDescription()) {
+                if (index.GetType() != NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                    continue;
+                }
+                const auto& name = index.GetName();
+                if (!TPath::Resolve(item.DstPathName, ss).Child(name).IsValidLeafName(nullptr, error)) {
+                    return nullptr;
+                }
+                if (CountIf(item.Table->indexes(), [&](const auto& idx) { return idx.name() == name; }) > 1
+                        || AnyOf(item.Table->columns(), [&](const auto& col) { return col.from_sequence().name() == name; })) {
+                    error = TStringBuilder() << "Duplicate index name: " << name;
+                    return nullptr;
+                }
+                if (!NTableIndex::ApplyBloomFilterIndex(tableDesc, index, bloomPrefixes, error)) {
+                    return nullptr;
+                }
+            }
         }
 
         // Indexes whose materialized data in the backup does not fit the layout created in this
         // database (e.g. a compact fulltext index restored with EnableCompactFulltextIndex off) are
         // not created materialized here. Instead they are left out of the create request and built
         // from the restored table data afterwards (see PrepareNextBuildableIndex).
-        if (indexedTable.IndexDescriptionSize()) {
+        if (!buildIndexes && indexedTable.IndexDescriptionSize()) {
             const auto& baseTable = indexedTable.GetTableDescription();
 
             // An index is materialized if the backup has impl tables for it. Before the impl-table
@@ -304,6 +329,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             std::vector<NKikimrSchemeOp::TIndexCreationConfig> compatible;
             compatible.reserve(indexedTable.IndexDescriptionSize());
             for (const auto& indexDesc : indexedTable.GetIndexDescription()) {
+                // A local Bloom filter lives in the base table and has no materialized data.
+                if (indexDesc.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                    compatible.push_back(indexDesc);
+                    continue;
+                }
                 TString indexError;
                 bool ok = materializedIndexes.contains(indexDesc.GetName());
                 if (ok && !item.MaterializedIndexes.empty()) {

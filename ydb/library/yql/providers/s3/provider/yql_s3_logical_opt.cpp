@@ -25,12 +25,13 @@ using namespace NNodes;
 namespace {
 
 struct TPushdownSettings: public NPushdown::TSettings {
-    TPushdownSettings()
+    explicit TPushdownSettings(bool useUuidPredicatePushdown)
         : NPushdown::TSettings(NLog::EComponent::ProviderS3)
     {
         using EFlag = NPushdown::TSettings::EFeatureFlag;
         Enable(EFlag::ExpressionAsPredicate | EFlag::ArithmeticalExpressions | EFlag::ImplicitConversionToInt64 | EFlag::DateTimeTypes |
-               EFlag::TimestampCtor | EFlag::UuidType);
+               EFlag::TimestampCtor);
+        Enable(EFlag::UuidType, useUuidPredicatePushdown);
     }
 };
 
@@ -313,8 +314,8 @@ public:
 
         TCoOptionalIf optionalIf = maybeOptionalIf.Cast();
         NPushdown::TPredicateNode predicateTree(optionalIf.Predicate());
-        NPushdown::CollectPredicates(
-            ctx, optionalIf.Predicate(), predicateTree, TExprBase(lambdaArg), TExprBase(lambdaArg), TPushdownSettings());
+        const TPushdownSettings settings(State_->Configuration->UseUuidPredicatePushdown.GetOrDefault());
+        NPushdown::CollectPredicates(ctx, optionalIf.Predicate(), predicateTree, TExprBase(lambdaArg), TExprBase(lambdaArg), settings);
         YQL_ENSURE(predicateTree.IsValid(), "Collected filter predicates are invalid");
 
         NPushdown::TPredicateNode predicateToPush = SplitForPartialPushdown(predicateTree, ctx, pos);

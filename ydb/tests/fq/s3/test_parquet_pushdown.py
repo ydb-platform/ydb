@@ -10,6 +10,7 @@ import struct
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 import yatest
 
@@ -47,9 +48,65 @@ class TestS3ParquetPushdown:
         rows_with = [tuple(row[i] for i in range(len(row))) for row in data.rows]
         assert sorted(rows_with) == sorted(expected_rows), f"With pushdown: {rows_with}"
 
+    def _explain_s3_source(self, client, sql):
+        plan = client.execute(sql, explain=True).check().statistics
+        source_ops = []
+        nodes = [plan["Plan"]]
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.get("Plans", []))
+            source_ops.extend(op for op in node.get("Operators", []) if op.get("SourceType") == "s3")
+        assert len(source_ops) == 1, plan
+        return source_ops[0]
+
     # =========================================================================
     # UUID pushdown tests
     # =========================================================================
+
+    @pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
+    def test_s3_push_down_parquet_uuid_pragma(self, s3, client, unique_prefix, enabled):
+        uuid = "11111111-1111-4111-8111-111111111111"
+        table = pa.table({'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16))})
+        filename = 'uuid_pragma.parquet'
+        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        sql = f'''
+            PRAGMA s3.UsePredicatePushdown = "true";
+            PRAGMA s3.UseUuidPredicatePushdown = "{str(enabled).lower()}";
+            SELECT event_id
+            FROM `{conn}`.`/{filename}`
+            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid NOT NULL))
+            WHERE event_id = Uuid("{uuid}");
+            '''
+
+        source = self._explain_s3_source(client, sql)
+        if enabled:
+            assert "event_id" in source["Filter"], source
+        else:
+            assert "Filter" not in source, source
+
+    def test_s3_push_down_parquet_uuid_pragma_with_timestamp(self, s3, client, unique_prefix):
+        uuid = "11111111-1111-4111-8111-111111111111"
+        table = pa.table({
+            'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16)),
+            'event_time': pa.array([86_400_000], type=pa.timestamp('ms')),
+        })
+        filename = 'uuid_pragma_with_timestamp.parquet'
+        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        sql = f'''
+            SELECT *
+            FROM `{conn}`.`/{filename}`
+            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid NOT NULL, event_time Timestamp NOT NULL))
+            WHERE event_id = Uuid("{uuid}") AND event_time >= Timestamp("1970-01-02T00:00:00Z");
+            '''
+
+        for global_setting, uuid_setting in (('true', None), ('true', 'false'), ('true', 'true'), ('false', 'true')):
+            pragmas = f'PRAGMA s3.UsePredicatePushdown = "{global_setting}";\n'
+            if uuid_setting is not None:
+                pragmas += f'PRAGMA s3.UseUuidPredicatePushdown = "{uuid_setting}";\n'
+            source = self._explain_s3_source(client, pragmas + sql)
+            pushed_filter = source.get("Filter", "")
+            assert ("event_time" in pushed_filter) == (global_setting == 'true'), source
+            assert ("event_id" in pushed_filter) == (global_setting == 'true' and uuid_setting == 'true'), source
 
     def test_s3_push_down_parquet_uuid(self, kikimr, s3, client, unique_prefix):
         """Test UUID column pushdown with EQ operator."""
@@ -75,6 +132,7 @@ class TestS3ParquetPushdown:
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
 
         sql = f'''
+            PRAGMA s3.UseUuidPredicatePushdown = "true";
             SELECT
                 `fruit`, CAST(`id` as Utf8)
             FROM
@@ -131,7 +189,11 @@ class TestS3ParquetPushdown:
         assert len(data.rows) == 0
 
         # With pushdown - should also return 0 rows
-        query = client.execute('pragma s3.UsePredicatePushdown = "true";\n' + sql)
+        query = client.execute(
+            'PRAGMA s3.UsePredicatePushdown = "true";\n'
+            'PRAGMA s3.UseUuidPredicatePushdown = "true";\n'
+            + sql
+        )
         query.check()
         data = query.result_set(index=0, limit=1000)
         assert len(data.rows) == 0
@@ -160,6 +222,7 @@ class TestS3ParquetPushdown:
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
 
         sql = f'''
+            PRAGMA s3.UseUuidPredicatePushdown = "true";
             SELECT
                 `fruit`, CAST(`id` as Utf8)
             FROM

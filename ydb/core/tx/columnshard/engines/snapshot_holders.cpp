@@ -69,4 +69,8 @@ bool TRegistrySnapshotHolders::CouldUseTable(const TInternalPathId& pathId, cons
     return GetHoldersByPathId(pathId).CouldUseTable(dropSnapshot);
 }
 
+bool TRegistrySnapshotHolders::CouldUseTruncate(const TInternalPathId& pathId, const TSnapshot& truncateSnapshot) const {
+    return GetHoldersByPathId(pathId).CouldUseTruncate(truncateSnapshot);
+}
+
 }   // namespace NKikimr::NOlap

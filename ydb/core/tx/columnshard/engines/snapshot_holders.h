@@ -28,6 +28,10 @@ class TSnapshotHoldersPerTable {
     // Sorted from older to younger
     const std::vector<TSnapshot> TxInFlight;
 
+    const TSnapshot& GetOldestSnapshot() const {
+        return TxInFlight.empty() ? MinSnapshotForNewReads : TxInFlight.front();
+    }
+
 public:
     TSnapshotHoldersPerTable(TSnapshot minSnapshotForNewReads, std::vector<TSnapshot> txInFlight)
         : MinSnapshotForNewReads(std::move(minSnapshotForNewReads))
@@ -66,10 +70,11 @@ public:
     }
 
     bool CouldUseTable(const TSnapshot& dropSnapshot) const {
-        if (MinSnapshotForNewReads < dropSnapshot) {
-            return true;
-        }
-        return !TxInFlight.empty() && TxInFlight.front() < dropSnapshot;
+        return GetOldestSnapshot() < dropSnapshot;
+    }
+
+    bool CouldUseTruncate(const TSnapshot& truncateSnapshot) const {
+        return GetOldestSnapshot() <= truncateSnapshot;
     }
 };
 
@@ -79,6 +84,7 @@ public:
     virtual TSnapshot GetMinSnapshotForNewReads() const = 0;
     virtual bool CouldUsePortion(const TPortionInfo::TConstPtr& portion) const = 0;
     virtual bool CouldUseTable(const TInternalPathId& pathId, const TSnapshot& dropSnapshot) const = 0;
+    virtual bool CouldUseTruncate(const TInternalPathId& pathId, const TSnapshot& truncateSnapshot) const = 0;
 };
 
 class TLegacySnapshotHolders: public ISnapshotHolders {
@@ -100,6 +106,10 @@ public:
 
     bool CouldUseTable(const TInternalPathId& /*pathId*/, const TSnapshot& dropSnapshot) const override {
         return impl.CouldUseTable(dropSnapshot);
+    }
+
+    bool CouldUseTruncate(const TInternalPathId& /*pathId*/, const TSnapshot& truncateSnapshot) const override {
+        return impl.CouldUseTruncate(truncateSnapshot);
     }
 };
 
@@ -133,6 +143,7 @@ public:
 
     bool CouldUsePortion(const TPortionInfo::TConstPtr& portion) const override;
     bool CouldUseTable(const TInternalPathId& pathId, const TSnapshot& dropSnapshot) const override;
+    bool CouldUseTruncate(const TInternalPathId& pathId, const TSnapshot& truncateSnapshot) const override;
 };
 
 }   // namespace NKikimr::NOlap

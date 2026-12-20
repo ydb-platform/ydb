@@ -179,11 +179,11 @@ Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
         auto status = stub->ListEndpoints(&context, {}, &response);
         server.Stop();
 
-        UNIT_ASSERT_VALUES_EQUAL(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+        UNIT_ASSERT(status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED);
         UNIT_ASSERT_VALUES_EQUAL(status.error_message(), "no resource");
         google::rpc::Status details;
         UNIT_ASSERT(details.ParseFromString(status.error_details()));
-        UNIT_ASSERT_VALUES_EQUAL(details.code(), status.error_code());
+        UNIT_ASSERT(details.code() == status.error_code());
         UNIT_ASSERT_VALUES_EQUAL(details.message(), status.error_message());
         UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 1);
         google::rpc::RetryInfo retryInfo;

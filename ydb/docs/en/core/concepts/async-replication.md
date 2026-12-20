@@ -70,7 +70,7 @@ The user account that is used to connect to the source database must have the fo
 
 Replica objects are created or attached using the account that created the asynchronous replication instance.
 
-When replica objects are created automatically (`INITIAL_SCAN = TRUE`), access rights are not copied from the source to the target. When initial synchronization uses backup and restore, access rights may be restored from the backup, depending on its contents and the import settings. For more information about access rights, see the [reference](../security/short-access-control-notation.md#access-rights).
+When replica objects are created automatically (`INITIAL_SCAN = TRUE`), access rights are not copied from the source to the target. When initial synchronization uses backup and restore, access rights and table ownership may be restored from the backup, depending on its contents and the import settings. For more information about access rights, see the [reference](../security/short-access-control-notation.md#access-rights).
 
 {% endnote %}
 
@@ -90,7 +90,7 @@ You can get the progress of the initial table scan from the [description](../ref
 
 With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../reference/ydb-cli/export-import/export-s3.md) and [restore from S3](../reference/ydb-cli/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
 
-Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not attached to replication at this stage.
+Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. Replication creates empty target tables in the `WAITING_IMPORT` state for the import. The target starts applying changes only after the import and the switch to `STANDBY`.
 
 After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables become read-only.
 
@@ -147,6 +147,8 @@ With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#
 <!-- restrictions is linked from the initial synchronization guide.
 replication-scope preserves the original section address and is linked from the migration recipe prerequisites. -->
 ## Restrictions {#restrictions} {#replication-scope}
+
+For recommendations on grouping tables by application and consistency requirements, see [Choosing tables to replicate](../recipes/async-replication/index.md#replication-scope).
 
 * The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
 * {{ ydb-short-name }} supports the following types of replicated objects:

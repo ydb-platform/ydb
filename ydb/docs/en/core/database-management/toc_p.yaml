@@ -38,6 +38,7 @@ items:
     - name: "Pausing, resuming, completing, and dropping replication"
       href: ../concepts/async-replication-management.md
   - name: Related scenarios and references
+    when: feature_async_replication
     items:
     - name: CREATE ASYNC REPLICATION
       href: ../yql/reference/syntax/create-async-replication.md

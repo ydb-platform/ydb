@@ -45,7 +45,9 @@ struct TYqlJoin {
     TVector<TYqlJoinConstraint> Constraints;
 };
 
-struct TPlainAsterisk {};
+struct TPlainAsterisk {
+    TPosition Position;
+};
 
 using TProjection = std::variant<
     TVector<TNodePtr>,

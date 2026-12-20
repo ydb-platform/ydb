@@ -773,13 +773,13 @@ private:
         TVector<TNodePtr> terms;
 
         if (auto result = Build(rule.GetRule_result_column5())) {
-            if (std::holds_alternative<TPlainAsterisk>(*result)) {
+            if (const auto* asterisk = std::get_if<TPlainAsterisk>(&*result)) {
                 if (!rule.GetBlock6().empty()) {
                     Error() << "Unable to use plain '*' with other projection items";
                     return std::unexpected(ESQLError::Basic);
                 }
 
-                return TPlainAsterisk();
+                return *asterisk;
             }
 
             terms.emplace_back(std::move(std::get<TNodePtr>(*result)));
@@ -819,7 +819,8 @@ private:
             return Unsupported("an_id DOT ASTERISK");
         }
 
-        return TPlainAsterisk();
+        Token(alt.GetToken2());
+        return TPlainAsterisk{Ctx_.Pos()};
     }
 
     TNodeResult Build(const TRule_result_column::TAlt2& alt) {

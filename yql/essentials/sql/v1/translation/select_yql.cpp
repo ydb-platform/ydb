@@ -590,8 +590,10 @@ private:
     }
 
     TNodePtr BuildYqlResultItems(const TVector<TProjectionItem>& projection, TContext& ctx) const {
-        if (projection.empty()) {
-            return BuildYqlResultItems(TPlainAsterisk(), ctx);
+        if (const auto* asterisk = std::get_if<TPlainAsterisk>(&Projection)) {
+            TNodePtr star = new TAstListNodeImpl(asterisk->Position);
+            star->Add("YqlStar");
+            return Y(BuildYqlResultItem(/*isSynthetic=*/false, std::move(star), ctx));
         }
 
         TNodePtr items = Y();
@@ -599,10 +601,6 @@ private:
             items->Add(BuildYqlResultItem(isSynthetic, term, ctx));
         }
         return items;
-    }
-
-    TNodePtr BuildYqlResultItems(const TPlainAsterisk&, TContext& ctx) const {
-        return Y(BuildYqlResultItem(/*isSynthetic=*/false, Y("YqlStar"), ctx));
     }
 
     TNodePtr BuildYqlResultItem(bool isSynthetic, TNodePtr term, TContext& ctx) const {
@@ -1297,7 +1295,7 @@ TSourcePtr ToTableExpression(TYqlSource source) {
     TYqlSelectArgs select = {
         .SetItems = {{
             .Position = position,
-            .Projection = TPlainAsterisk{},
+            .Projection = TPlainAsterisk{position},
             .Source = TYqlJoin{
                 .Sources = {std::move(source)},
             },

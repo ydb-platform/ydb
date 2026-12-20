@@ -1632,6 +1632,7 @@ message TEvControllerSubscribeDatabaseSpace {
 message TEvControllerDatabaseSpaceState {
     optional NKikimrProto.TPathID Scope = 1;
     optional bool Exhausted = 2; // any of database's storage pools is exhausted
+    optional bool SeparateStorageSpaceErrors = 3; // set only when exhausted and separate reporting is enabled
 }
 
 message TEvNodeWardenQueryGroupInfo {

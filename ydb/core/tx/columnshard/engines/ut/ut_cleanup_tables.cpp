@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
+#include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -45,17 +46,23 @@ NKikimrTxColumnShard::TSchemaPresetVersionInfo MakeVersionInfo() {
     return info;
 }
 
+auto WithEngine(auto test) {
+    TTestBasicRuntime runtime;
+    runtime.Initialize(TAppPrepare().Unwrap());
+    return runtime.RunCall([&] {
+        const auto versionInfo = MakeVersionInfo();
+        TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), std::make_shared<TNoDataAccessorsManager>(),
+            TTestStoragesManager::GetInstance(), TSnapshot(1, 1), 1, IColumnEngine::TSchemaVersionView(versionInfo),
+            std::make_shared<NColumnShard::TShardDataStats>(TTestStoragesManager::GetInstance(), 0));
+        return test(engine);
+    });
+}
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnEngineCleanupTables) {
     Y_UNIT_TEST(EmptyTableIsNotDroppedUntilEverythingIsLoaded) {
-        TTestBasicRuntime runtime;
-        runtime.Initialize(TAppPrepare().Unwrap());
-        const auto [droppedWhileLoading, droppedAfterLoading] = runtime.RunCall([] {
-            const auto versionInfo = MakeVersionInfo();
-            TColumnEngineForLogs engine(0, std::make_shared<TSchemaObjectsCache>(), std::make_shared<TNoDataAccessorsManager>(),
-                TTestStoragesManager::GetInstance(), TSnapshot(1, 1), 1, IColumnEngine::TSchemaVersionView(versionInfo),
-                std::make_shared<NColumnShard::TShardDataStats>(TTestStoragesManager::GetInstance(), 0));
+        const auto [droppedWhileLoading, droppedAfterLoading] = WithEngine([](TColumnEngineForLogs& engine) {
             const auto dataLocksManager = std::make_shared<NDataLocks::TManager>();
             const auto pathId = TInternalPathId::FromRawValue(1);
             engine.RegisterTableToLoad(pathId);
@@ -65,6 +72,69 @@ Y_UNIT_TEST_SUITE(TColumnEngineCleanupTables) {
         });
         UNIT_ASSERT(!droppedWhileLoading);
         UNIT_ASSERT(droppedAfterLoading);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
+    const auto PathId = TInternalPathId::FromRawValue(1);
+    constexpr TSnapshot Truncate(10, 2);
+    const TLegacySnapshotHolders NoReaders(TSnapshot(20, 1), {});
+
+    auto CollectForEmptyTable(const TSnapshot& lastCompletedTx, const ISnapshotHolders& holders = NoReaders) {
+        return WithEngine([&](TColumnEngineForLogs& engine) {
+            engine.RegisterTable(PathId);
+            engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
+            return engine.CollectTruncatesForCleanup(holders, lastCompletedTx);
+        });
+    }
+
+    Y_UNIT_TEST(EmptyTableAtLastCompletedTx) {
+        const auto result = CollectForEmptyTable(Truncate);
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
+        UNIT_ASSERT(result.front() == std::make_pair(PathId, Truncate));
+    }
+
+    Y_UNIT_TEST(WaitsForTruncateComplete) {
+        UNIT_ASSERT(CollectForEmptyTable(TSnapshot(10, 1)).empty());
+    }
+
+    Y_UNIT_TEST(WaitsForTableLoading) {
+        const auto result = WithEngine([](TColumnEngineForLogs& engine) {
+            engine.RegisterTableToLoad(PathId);
+            engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
+            return engine.CollectTruncatesForCleanup(NoReaders, Truncate);
+        });
+        UNIT_ASSERT(result.empty());
+    }
+
+    Y_UNIT_TEST(HeldSnapshotKeepsTruncate) {
+        const TLegacySnapshotHolders holders(TSnapshot(20, 1), { Truncate });
+        UNIT_ASSERT(CollectForEmptyTable(Truncate, holders).empty());
+    }
+
+    Y_UNIT_TEST(LoadedPortionKeepsItsTruncate) {
+        const auto result = WithEngine([](TColumnEngineForLogs& engine) {
+            engine.RegisterTableToLoad(PathId);
+            engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
+            auto portion = MakeTestCompactedPortion(PathId, 1, 1, 10, 10, TSnapshot(5, 1), std::nullopt);
+            engine.AddPortionsLoadedInBatch(PathId, { portion }, TLoadedKeyRanges::BuildEverything());
+            return engine.CollectTruncatesForCleanup(NoReaders, Truncate);
+        });
+        UNIT_ASSERT(result.empty());
+    }
+
+    Y_UNIT_TEST(OccupiedPlanStepDoesNotBlockLaterTruncates) {
+        constexpr TSnapshot later(11, 1);
+        const auto result = WithEngine([&](TColumnEngineForLogs& engine) {
+            engine.RegisterTable(PathId);
+            auto& granule = engine.MutableGranuleVerified(PathId);
+            granule.AddTruncate(Truncate);
+            granule.AddTruncate(later);
+            engine.AddCleanupPortion(MakeTestCompactedPortion(PathId, 1, 1, 10, 10, TSnapshot(5, 1), TSnapshot(10, 1)));
+            return engine.CollectTruncatesForCleanup(NoReaders, later);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
+        UNIT_ASSERT(result.front() == std::make_pair(PathId, later));
     }
 }
 

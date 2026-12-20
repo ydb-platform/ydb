@@ -585,6 +585,26 @@ std::shared_ptr<TCleanupTablesColumnEngineChanges> TColumnEngineForLogs::StartCl
     return changes;
 }
 
+std::vector<std::pair<TInternalPathId, TSnapshot>> TColumnEngineForLogs::CollectTruncatesForCleanup(
+    const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const {
+    std::vector<std::pair<TInternalPathId, TSnapshot>> result;
+    for (const auto& [pathId, granule] : GetTables()) {
+        if (!granule->GetLoadedKeyRanges().CoversAll()) {
+            continue;
+        }
+        for (const auto& truncate : granule->GetTruncates()) {
+            if (truncate > lastCompletedTx) {
+                break;
+            }
+            if (CleanupPortions.contains(truncate.GetPlanInstant()) || snapshotHolders.CouldUseTruncate(pathId, truncate)) {
+                continue;
+            }
+            result.emplace_back(pathId, truncate);
+        }
+    }
+    return result;
+}
+
 std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
     const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
     YDB_LOG_VERIFY(dataLocksManager);

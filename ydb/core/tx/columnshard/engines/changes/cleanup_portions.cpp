@@ -77,6 +77,12 @@ void TCleanupPortionsColumnEngineChanges::DoStart(NColumnShard::TColumnShard& se
 }
 
 void TCleanupPortionsColumnEngineChanges::DoOnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& /*context*/) {
+    if (IsAborted()) {
+        auto& engine = self.MutableIndexAs<TColumnEngineForLogs>();
+        for (const auto& portion : PortionsToDrop) {
+            engine.AddCleanupPortion(portion);
+        }
+    }
     self.BackgroundController.FinishCleanupPortions();
 }
 

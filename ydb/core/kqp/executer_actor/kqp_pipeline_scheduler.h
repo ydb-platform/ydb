@@ -2,6 +2,8 @@
 
 #include <util/generic/vector.h>
 
+#include <optional>
+
 namespace NKikimr::NKqp {
 
 class TKqpTasksGraph;
@@ -20,15 +22,19 @@ private:
         size_t Continuation = 0;
         size_t Dependencies = 0;
         bool WaitingForInputTask = false;
+        std::optional<size_t> Probe; // Build pipelines of the same join share the probe scans.
         TVector<ui64> Tasks;
     };
 
     struct TTask {
-        size_t Start = 0;
         size_t Finish = 0; // Zero means this task cannot release a continuation.
+        bool Ready = false;
     };
 
+    void Activate(size_t pipeline, TVector<ui64>* newlyReady = nullptr);
+
     TVector<TPipeline> Pipelines;
+    TVector<TVector<ui64>> ProbeScans;
     TVector<TTask> Tasks;
 };
 

@@ -77,7 +77,7 @@ public:
         return Proto->GetEnableShuffleElimination();
     }
 
-    bool EnablePartialQueryExecution() const {
+    NKqpProto::TPartialQueryExecution::EMode GetPartialQueryExecutionMode() const {
         return Proto->GetEnablePartialQueryExecution();
     }
 

@@ -4,6 +4,20 @@ option cc_enable_arenas = true;
 package NKqpProto;
 option java_package = "ru.yandex.kikimr.proto";
 
+// Shared by the table service configuration and compiled physical transactions.
+message TPartialQueryExecution {
+    enum EMode {
+        option allow_alias = true;
+        DEFAULT = 0;    // Start all tasks together.
+        PIPELINED = 1;  // Release each pipeline on its build or aggregation barriers.
+        LOOKAHEAD = 2;  // Allow probe scans to run one pipeline ahead.
+
+        // The YAML configuration loader maps boolean values to these names.
+        VALUE_FALSE = 0;
+        VALUE_TRUE = 1;
+    }
+}
+
 message TKqpPhyTableId {
     string Path = 1;
     uint64 OwnerId = 2;

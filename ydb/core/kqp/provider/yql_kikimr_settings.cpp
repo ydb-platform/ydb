@@ -127,7 +127,23 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
-    REGISTER_SETTING(*this, EnablePartialQueryExecution);
+    REGISTER_SETTING(*this, EnablePartialQueryExecution)
+        .Parser([](const TString& value) {
+            using TExecution = NKqpProto::TPartialQueryExecution;
+            // Preserve boolean and bare pragmas from the original setting.
+            bool enabled = true;
+            if (value.empty() || TryFromString<bool>(value, enabled)) {
+                return enabled ? TExecution::PIPELINED : TExecution::DEFAULT;
+            }
+            TExecution::EMode mode;
+            if (!TExecution::EMode_Parse(to_upper(value), &mode)) {
+                throw yexception() << "Expected default, pipelined or lookahead for EnablePartialQueryExecution";
+            }
+            return mode;
+        })
+        .Serializer([](NKqpProto::TPartialQueryExecution::EMode mode) {
+            return TString(NKqpProto::TPartialQueryExecution::EMode_Name(mode));
+        });
     REGISTER_SETTING(*this, DqChannelVersion);
 
     REGISTER_SETTING(*this, DisableBlockExecution);

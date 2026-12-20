@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/control.h>
 #include <ydb/core/kqp/common/simple/current_query_stats.h>
@@ -9,7 +10,9 @@
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
@@ -184,9 +187,10 @@ void TestLateRemoteTaskStart(ui32 channelVersion, ELateRemoteTaskStart outcome) 
 }
 
 void TestPartialQueryExecution(ui32 channelVersion, bool fixedBuildSide) {
+    using TMode = NKqpProto::TPartialQueryExecution;
     auto settings = RemoteTaskSettings(channelVersion);
     auto* config = settings.AppConfig.MutableTableServiceConfig();
-    config->SetEnablePartialQueryExecution(fixedBuildSide);
+    config->SetEnablePartialQueryExecution(fixedBuildSide ? TMode::PIPELINED : TMode::DEFAULT);
     config->SetUseBlockHashJoin(fixedBuildSide);
     config->SetUseScalarHashJoin(fixedBuildSide && channelVersion == 1);
     config->SetEnableNewRBO(false);
@@ -211,6 +215,7 @@ void TestPartialQueryExecution(ui32 channelVersion, bool fixedBuildSide) {
 
     const TString enable = "PRAGMA ydb.EnablePartialQueryExecution = 'true';";
     const TString disable = "PRAGMA ydb.EnablePartialQueryExecution = 'false';";
+    const TString lookahead = "PRAGMA ydb.EnablePartialQueryExecution = 'lookahead';";
     const TString join = R"(
         PRAGMA ydb.CostBasedOptimizationLevel = '0';
         PRAGMA ydb.HashJoinMode = 'grace';
@@ -218,8 +223,12 @@ void TestPartialQueryExecution(ui32 channelVersion, bool fixedBuildSide) {
         INNER JOIN TwoShard AS b ON a.Data = b.Value2 ORDER BY x, y;
     )";
     const auto expected = run(disable, join, false);
+    UNIT_ASSERT_VALUES_EQUAL(run("PRAGMA ydb.EnablePartialQueryExecution = 'default';", join, false), expected);
     UNIT_ASSERT_VALUES_EQUAL(run(enable, join, fixedBuildSide), expected);
     UNIT_ASSERT_VALUES_EQUAL(run("", join, fixedBuildSide), expected);
+    if (!fixedBuildSide) {
+        UNIT_ASSERT_VALUES_EQUAL(run(lookahead, join, false), expected);
+    }
 
     const TString emptyBuild = R"(
         PRAGMA ydb.CostBasedOptimizationLevel = '0';
@@ -243,7 +252,15 @@ void TestPartialQueryExecution(ui32 channelVersion, bool fixedBuildSide) {
     const TString aggregate = "SELECT Data, SUM(Key) AS Total FROM EightShard GROUP BY Data ORDER BY Data;";
     const auto totals = run(disable, aggregate, false);
     UNIT_ASSERT_VALUES_EQUAL(run(enable, aggregate, true), totals);
+    UNIT_ASSERT_VALUES_EQUAL(run(lookahead, aggregate, true), totals);
     UNIT_ASSERT_VALUES_EQUAL(run("", aggregate, fixedBuildSide), totals);
+
+    const auto invalid = kikimr.RunCall([&] {
+        return db.ExecuteQuery("PRAGMA ydb.EnablePartialQueryExecution = 'bogus'; SELECT 1;",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+    });
+    UNIT_ASSERT(!invalid.IsSuccess());
+    UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Expected default, pipelined or lookahead");
 }
 
 } // namespace
@@ -251,12 +268,15 @@ void TestPartialQueryExecution(ui32 channelVersion, bool fixedBuildSide) {
 Y_UNIT_TEST_SUITE(KqpExecuter) {
     Y_UNIT_TEST_TWIN(PartialQueryExecutionColumnScan, Separated) {
         using NScanPrivate::TEvScanExchange;
+        using TMode = NKqpProto::TPartialQueryExecution;
         auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
         settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(Separated);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(false);
         config->SetAllowOlapDataQuery(true);
         config->SetUseBlockHashJoin(true);
+        config->SetUseScalarHashJoinForMap(false);
+        config->SetEnablePartialQueryExecution(Separated ? TMode::LOOKAHEAD : TMode::DEFAULT);
         TKikimrRunner kikimr(settings);
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
@@ -265,7 +285,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             return result;
         };
-        for (const TString& table : {TString("ScanLeft"), TString("ScanRight")}) {
+        for (const TString& table : {TString("ScanLeft"), TString("ScanRight"), TString("ScanBroadcast")}) {
             execute("CREATE TABLE " + table + " (k Uint64 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k)) "
                 "PARTITION BY HASH(k) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);",
                 NYdb::NQuery::TTxControl::NoTx());
@@ -277,6 +297,10 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         THashSet<TActorId> suspendedFetchers;
         THashSet<TActorId> readyFetchers;
         THashMap<TActorId, bool> readyAtFirstScan;
+        std::shared_ptr<const TPreparedQueryHolder> plan;
+        const auto compile = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            plan = ev->Get()->CompileResult->PreparedQuery;
+        });
         const auto runs = runtime.AddObserver<NYql::NDq::TEvDqCompute::TEvRun>([&](auto& ev) {
             resumed.insert(ev->GetRecipientRewrite());
         });
@@ -293,19 +317,109 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
                 readyAtFirstScan.try_emplace(ev->Sender, readyFetchers.contains(ev->Sender));
             }
         });
-        const auto result = execute(R"(
-            PRAGMA ydb.EnablePartialQueryExecution = 'true';
+        const TString join = R"(
             PRAGMA ydb.CostBasedOptimizationLevel = '0';
             PRAGMA ydb.HashJoinMode = 'grace';
             SELECT a.k AS x, b.k AS y FROM ScanLeft AS a
             INNER JOIN ScanRight AS b ON a.v = b.v ORDER BY x, y;
-        )", NYdb::NQuery::TTxControl::BeginTx().CommitTx());
+        )";
+        const auto result = execute("PRAGMA ydb.EnablePartialQueryExecution = 'pipelined';" + join,
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx());
+        UNIT_ASSERT(plan);
+        UNIT_ASSERT_VALUES_EQUAL(plan->GetPhysicalQuery().TransactionsSize(), 1);
+        UNIT_ASSERT(plan->GetPhysicalQuery().GetTransactions(0).GetEnablePartialQueryExecution() == TMode::PIPELINED);
         UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 2);
         UNIT_ASSERT(!suspendedFetchers.empty());
         for (const auto& fetcher : suspendedFetchers) {
             UNIT_ASSERT(readyAtFirstScan.contains(fetcher));
             UNIT_ASSERT(readyAtFirstScan.at(fetcher));
         }
+
+        // With lookahead both scans must start before either can finish.
+        plan.reset();
+        suspendedFetchers.clear();
+        THashSet<ui64> scanTables;
+        TBlockEvents<TEvPipeCache::TEvForward> blocked(runtime, [&](const auto& ev) {
+            if (const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(ev->Get()->Ev.get())) {
+                scanTables.insert(scan->Record.GetLocalPathId());
+                return true;
+            }
+            return false;
+        });
+        auto ahead = kikimr.RunInThreadPool([&] {
+            const TString sql = Separated ? join : "PRAGMA ydb.EnablePartialQueryExecution = 'lookahead';" + join;
+            return db.ExecuteQuery(sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        runtime.WaitFor("both lookahead scans", [&] {
+            return scanTables.size() == 2 || ahead.HasValue() || ahead.HasException();
+        }, TDuration::Seconds(10));
+        blocked.Stop().Unblock();
+        const auto concurrent = runtime.WaitFuture(ahead, TDuration::Seconds(30));
+        UNIT_ASSERT_C(concurrent.IsSuccess(), concurrent.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(scanTables.size(), 2);
+        UNIT_ASSERT(suspendedFetchers.empty());
+        UNIT_ASSERT(plan);
+        UNIT_ASSERT_VALUES_EQUAL(plan->GetPhysicalQuery().TransactionsSize(), 1);
+        UNIT_ASSERT(plan->GetPhysicalQuery().GetTransactions(0).GetEnablePartialQueryExecution() == TMode::LOOKAHEAD);
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(concurrent.GetResultSet(0)),
+            NYdb::FormatResultSetYson(result.GetResultSet(0)));
+
+        auto checkMapJoin = [&](const TString& sql, TStringBuf expected, size_t inputCount) {
+            plan.reset();
+            resumed.clear();
+            const auto joined = execute("PRAGMA ydb.EnablePartialQueryExecution = 'true';" + sql,
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(joined.GetResultSet(0)), expected);
+            UNIT_ASSERT(plan);
+            const auto& query = plan->GetPhysicalQuery();
+            UNIT_ASSERT_VALUES_EQUAL(query.TransactionsSize(), 1);
+            UNIT_ASSERT(query.GetTransactions(0).GetEnablePartialQueryExecution() == TMode::PIPELINED);
+            const auto& stages = query.GetTransactions(0).GetStages();
+            const auto it = FindIf(stages, [](const auto& stage) {
+                return TStringBuf(stage.GetProgramAst()).Contains("MapJoinCore");
+            });
+            UNIT_ASSERT_C(it != stages.end(), query.GetQueryAst());
+            UNIT_ASSERT_VALUES_EQUAL_C(it->InputsSize(), inputCount, query.GetQueryAst());
+            UNIT_ASSERT(it->GetPipelineBreaker() == NKqpProto::TKqpPhyStage::JOIN_BUILD);
+            if (inputCount == 3) {
+                UNIT_ASSERT_STRING_CONTAINS(it->GetProgramAst(), "BlockHashJoinCore");
+                UNIT_ASSERT_VALUES_EQUAL(it->BuildInputIndicesSize(), 2);
+                UNIT_ASSERT_UNEQUAL(it->GetBuildInputIndices(0), it->GetBuildInputIndices(1));
+                for (auto index : it->GetBuildInputIndices()) {
+                    UNIT_ASSERT(index == 1 || index == 2);
+                }
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(it->BuildInputIndicesSize(), 1);
+                UNIT_ASSERT(it->GetInputs(it->GetBuildInputIndices(0)).HasBroadcast());
+            }
+            UNIT_ASSERT_C(!resumed.empty(), query.GetQueryAst());
+        };
+
+        // The probe read and the join can share a compute actor.
+        checkMapJoin(R"(
+            PRAGMA ydb.CostBasedOptimizationLevel = '0';
+            PRAGMA ydb.HashJoinMode = 'map';
+            SELECT a.k AS x, b.k AS y FROM ScanLeft AS a
+            INNER JOIN ScanBroadcast AS b ON a.v = b.v ORDER BY x, y;
+        )", "[[1u;1u];[2u;2u]]", 1);
+
+        // LIMIT keeps the probe scan in a separate stage from MapJoin.
+        checkMapJoin(R"(
+            PRAGMA ydb.CostBasedOptimizationLevel = '0';
+            PRAGMA ydb.HashJoinMode = 'map';
+            SELECT a.k AS x, b.k AS y FROM (SELECT * FROM ScanLeft ORDER BY k LIMIT 1) AS a
+            INNER JOIN ScanBroadcast AS b ON a.v = b.v ORDER BY x, y;
+        )", "[[1u;1u]]", 2);
+
+        // The shuffled and broadcast builds share a probe in the same stage.
+        checkMapJoin(R"(
+            PRAGMA ydb.CostBasedOptimizationLevel = '4';
+            PRAGMA ydb.HashJoinMode = 'grace';
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Broadcast) JoinOrder((a b) c)';
+            SELECT a.k AS x, b.k AS y, c.k AS z FROM ScanLeft AS a
+            INNER JOIN ScanRight AS b ON a.v = b.v
+            INNER JOIN ScanBroadcast AS c ON a.k = c.k ORDER BY x, y, z;
+        )", "[[1u;1u;1u];[2u;2u;2u]]", 3);
     }
 
 

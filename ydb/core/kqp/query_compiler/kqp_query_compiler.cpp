@@ -38,6 +38,7 @@
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/bitmap.h>
 
 namespace NKikimr::NKqp {
@@ -48,17 +49,102 @@ using namespace NYql::NNodes;
 
 namespace {
 
-// Only mark boundaries that can consume their input while the continuation is suspended.
+bool IsPipelineJoin(const TExprNode::TPtr& node) {
+    return node->IsCallable({"ScalarHashJoinCore", "BlockHashJoinCore", "MapJoinCore"});
+}
+
+ui32 GetJoinBuildSide(const TExprNode::TPtr& join) {
+    // MapJoinCore always builds the right dictionary. Hash joins can swap sides.
+    if (join->IsCallable("MapJoinCore")) {
+        return 1;
+    }
+    const auto settings = join->IsCallable("ScalarHashJoinCore")
+        ? TDqScalarHashJoinCore(join).Settings()
+        : TDqBlockHashJoinCore(join).Settings();
+    for (const auto& setting : settings.Ref().Children()) {
+        if (setting->Head().Content() == "BuildSide" && setting->Child(1)->Content() == "Left") {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A fused stage can run independent builds together if all joins lie on one
+// probe path. Each build must consume exactly one distinct stage argument.
+bool CollectJoinBuildInputs(const TDqPhyStage& stage, const TNodeOnNodeOwnedMap& dictionaries,
+    size_t joinCount, TVector<ui32>& builds)
+{
+    const auto program = stage.Program();
+    TNodeMap<ui32> inputs;
+    for (ui32 i = 0; i < program.Args().Size(); ++i) {
+        inputs.emplace(program.Args().Arg(i).Raw(), i);
+    }
+    const auto isInput = [&](const TExprNode::TPtr& node) {
+        return inputs.contains(node.Get());
+    };
+
+    auto probe = program.Body().Ptr();
+    while (auto join = FindNode(probe, IsPipelineJoin)) {
+        const ui32 side = GetJoinBuildSide(join);
+        auto build = join->ChildPtr(side);
+        if (auto it = dictionaries.find(build.Get()); it != dictionaries.end()) {
+            build = it->second;
+        }
+        probe = join->ChildPtr(1 - side);
+        const auto args = FindNodes(build, isInput);
+        if (args.size() != 1) {
+            return false;
+        }
+        const ui32 index = inputs.at(args.front().Get());
+        const auto usesBuildInput = [&](const TExprNode::TPtr& node) {
+            return node == args.front();
+        };
+        if (Find(builds, index) != builds.end() || FindNode(probe, usesBuildInput)) {
+            return false;
+        }
+        builds.push_back(index);
+    }
+    // A join on a build branch or in an unrelated expression cannot be
+    // scheduled independently by the same consumer.
+    if (builds.size() != joinCount) {
+        return false;
+    }
+
+    const auto probeArgs = FindNodes(probe, isInput);
+    if (probeArgs.size() == 1) {
+        return builds.size() + 1 == inputs.size();
+    }
+    // The probe can also be a local table read. Its actor must run while
+    // the dictionary is being built to drain the broadcast channel.
+    return probeArgs.empty() && builds.size() == inputs.size() &&
+        FindNode(probe, [](const TExprNode::TPtr& node) {
+            return node->IsCallable({"KqpWideReadTable", "KqpWideReadTableRanges",
+                "KqpWideReadOlapTableRanges", "KqpBlockReadOlapTableRanges"});
+        });
+}
+
 void ClassifyPipelineStage(const TDqPhyStage& stage, NKqpProto::TKqpPhyStage& proto) {
     using TStage = NKqpProto::TKqpPhyStage;
-    const auto program = stage.Program();
-    VisitExpr(program.Body().Ptr(), [&](const TExprNode::TPtr& node) {
+    size_t joinCount = 0;
+    TNodeOnNodeOwnedMap dictionaries;
+    VisitExpr(stage.Program().Body().Ptr(), [&](const TExprNode::TPtr& node) {
         if (proto.GetPipelineBreaker() == TStage::UNSUPPORTED) {
             return false;
         }
         if (node->IsCallable({"GraceJoinCore", "GraceSelfJoinCore", "DqPhyGraceJoin"})) {
             proto.SetPipelineBreaker(TStage::UNSUPPORTED);
             return false;
+        }
+        if (IsPipelineJoin(node)) {
+            ++joinCount;
+        } else if (auto maybeFlatMap = TExprBase(node).Maybe<TCoFlatMapBase>()) {
+            // MapJoinCore refers to the dictionary by the enclosing FlatMap's
+            // lambda argument. Follow that binding back to the build stream.
+            const auto flatMap = maybeFlatMap.Cast();
+            if (flatMap.Lambda().Args().Size() == 1 &&
+                flatMap.Input().Ref().IsCallable({"NarrowSqueezeToDict", "SqueezeToDict"})) {
+                dictionaries.emplace(flatMap.Lambda().Args().Arg(0).Raw(), flatMap.Input().Ptr());
+            }
         }
 
         // Match the WideCombiner and DqPhyHashCombine lowering rules. A numeric
@@ -67,55 +153,25 @@ void ClassifyPipelineStage(const TDqPhyStage& stage, NKqpProto::TKqpPhyStage& pr
         const bool finalAggregate = node->IsCallable("BlockMergeFinalizeHashed") ||
             (node->IsCallable({"WideCombiner", "DqPhyHashCombine"}) &&
                 !TryFromString<i64>(node->Child(1)->Content(), limit));
-        const bool hashJoin = node->IsCallable({"ScalarHashJoinCore", "BlockHashJoinCore"});
-        if (!finalAggregate && !hashJoin && !node->IsCallable("MapJoinCore")) {
-            return true;
+        if (finalAggregate && stage.Inputs().Size() == 1 && proto.InputsSize() == 1) {
+            proto.SetPipelineBreaker(proto.GetPipelineBreaker() == TStage::NONE
+                ? TStage::FINAL_AGGREGATION : TStage::UNSUPPORTED);
         }
-        if (proto.GetPipelineBreaker() != TStage::NONE) {
-            // Multiple boundaries within one actor cannot be scheduled separately.
-            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
-            return false;
-        }
-        if (finalAggregate) {
-            if (stage.Inputs().Size() == 1 && proto.InputsSize() == 1) {
-                proto.SetPipelineBreaker(TStage::FINAL_AGGREGATION);
-            }
-            return true;
-        }
-
-        if (stage.Inputs().Size() != 2 || proto.InputsSize() != 2) {
-            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
-            return false;
-        }
-        // MapJoinCore builds its right dictionary. Hash joins default to right
-        // and can swap sides independently of the order of stage arguments.
-        ui32 build = 1;
-        if (hashJoin) {
-            const auto settings = node->IsCallable("ScalarHashJoinCore")
-                ? TDqScalarHashJoinCore(node).Settings()
-                : TDqBlockHashJoinCore(node).Settings();
-            for (const auto& setting : settings.Ref().Children()) {
-                if (setting->Head().Content() == "BuildSide" && setting->Child(1)->Content() == "Left") {
-                    build = 0;
-                }
-            }
-        }
-        auto uses = [&](ui32 side, ui32 arg) {
-            const auto* input = program.Args().Arg(arg).Ptr().Get();
-            return !!FindNode(node->ChildPtr(side), [&](const TExprNode::TPtr& n) {
-                return n.Get() == input;
-            });
-        };
-        const ui32 index = uses(build, 0) ? 0 : 1;
-        if (!uses(build, index) || uses(build, 1 - index) ||
-            uses(1 - build, index) || !uses(1 - build, 1 - index)) {
-            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
-            return false;
-        }
-        proto.SetPipelineBreaker(TStage::JOIN_BUILD);
-        proto.SetBuildInputIndex(index);
         return true;
     });
+
+    if (joinCount && proto.GetPipelineBreaker() != TStage::UNSUPPORTED) {
+        TVector<ui32> builds;
+        if (proto.GetPipelineBreaker() != TStage::NONE || stage.Inputs().Size() != proto.InputsSize() ||
+            !CollectJoinBuildInputs(stage, dictionaries, joinCount, builds)) {
+            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
+            return;
+        }
+        proto.SetPipelineBreaker(TStage::JOIN_BUILD);
+        for (ui32 index : builds) {
+            proto.AddBuildInputIndices(index);
+        }
+    }
 }
 
 TString WrapRemoteEmbedderProgram(TStringBuf bytecode, const TTypeEnvironment& env) {
@@ -1339,7 +1395,7 @@ private:
         for (const auto& stage : tx.Stages()) {
             physicalStageByID[stage.Ref().UniqueId()] = txProto.AddStages();
             CompileStage(stage, *physicalStageByID[stage.Ref().UniqueId()], ctx, stagesMap, rPredictor, tablesMap, physicalStageByID);
-            if (txProto.GetEnablePartialQueryExecution()) {
+            if (txProto.GetEnablePartialQueryExecution() != NKqpProto::TPartialQueryExecution::DEFAULT) {
                 ClassifyPipelineStage(stage, *physicalStageByID.at(stage.Ref().UniqueId()));
             }
             hasEffectStage |= physicalStageByID[stage.Ref().UniqueId()]->GetIsEffectsStage();

@@ -42,6 +42,7 @@ SRCS(
     ut_columnshard_mediator_time.cpp
     ut_columnshard_prepare_deferred_portion_loading.cpp
     ut_columnshard_read_write.cpp
+    ut_columnshard_truncate.cpp
     ut_not_proposed_transactions.cpp
     ut_read_locks.cpp
     ut_snapshot_ordering.cpp

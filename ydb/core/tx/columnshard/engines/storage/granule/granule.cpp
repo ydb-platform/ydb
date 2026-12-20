@@ -7,6 +7,7 @@
 #include <ydb/core/tx/columnshard/data_accessor/local_db/manager.h>
 #include <ydb/core/tx/columnshard/engines/changes/actualization/construction/context.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/portions/compacted.h>
 #include <ydb/core/tx/columnshard/tx_reader/composite.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -176,6 +177,15 @@ void TGranuleMeta::UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& port
         YDB_LOG_VERIFY(!Portions.contains(portion->GetPortionId()));
         AddInsertedPortion(std::static_pointer_cast<TWrittenPortionInfo>(portion), /*onLoad=*/true);
     } else {
+        if (!Truncates.empty() && !portion->HasRemoveSnapshot()) {
+            const auto& appearance = portion->GetPortionType() == EPortionType::Written
+                                         ? static_cast<const TWrittenPortionInfo&>(*portion).GetCommitSnapshotVerified()
+                                         : static_cast<const TCompactedPortionInfo&>(*portion).GetAppeared();
+            const auto truncate = Truncates.lower_bound(appearance);
+            if (truncate != Truncates.end()) {
+                portion->SetRemoveSnapshot(*truncate);
+            }
+        }
         auto portionId = portion->GetPortionId();
         YDB_LOG_VERIFY(Portions.emplace(portionId, portion).second);
         if (IntervalTree) {

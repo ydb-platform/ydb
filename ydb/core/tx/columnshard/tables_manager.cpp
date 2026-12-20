@@ -435,6 +435,20 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
     for (auto&& i : Tables) {
         PrimaryIndex->RegisterTableToLoad(i.first);
     }
+
+    using TTruncates = Schema::TableTruncates;
+    auto truncates = db.Table<TTruncates>().Select();
+    if (!truncates.IsReady()) {
+        return false;
+    }
+    while (!truncates.EndOfSet()) {
+        const auto pathId = TInternalPathId::FromRawValue(truncates.GetValue<TTruncates::InternalPathId>());
+        auto& granule = MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(pathId);
+        granule.AddTruncate({ truncates.GetValue<TTruncates::PlanStep>(), truncates.GetValue<TTruncates::TxId>() });
+        if (!truncates.Next()) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -687,6 +701,10 @@ bool TTablesManager::TryFinalizeDropPathOnExecute(NTable::TDatabase& dbTable, co
     }
     for (auto&& tableVersion : itTable->second.GetVersions()) {
         NColumnShard::Schema::EraseTableVersionInfo(db, pathId, tableVersion);
+    }
+    const auto& granule = GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetGranuleVerified(pathId);
+    for (const auto& snapshot : granule.GetTruncates()) {
+        Schema::EraseTableTruncate(db, pathId, snapshot);
     }
     return true;
 }

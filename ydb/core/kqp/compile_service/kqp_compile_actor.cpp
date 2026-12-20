@@ -810,7 +810,7 @@ private:
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {
-        return EnableNewRBO && status == Ydb::StatusIds::SUCCESS;
+        return EnableNewRBO && !GenericPlanResult.Reused && status == Ydb::StatusIds::SUCCESS;
     }
 
     bool IsSuitableToReportFailOnNewRBO(Ydb::StatusIds::StatusCode status) {

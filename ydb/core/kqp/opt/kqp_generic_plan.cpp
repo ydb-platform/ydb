@@ -354,17 +354,12 @@ public:
         if (Prepared) {
             return Prepared->Continue();
         }
-        std::optional<NThreading::TFuture<bool>> next;
         try {
-            next = Step();
+            if (auto next = Step()) {
+                return *next;
+            }
         } catch (const std::exception& e) {
             YQL_CLOG(DEBUG, ProviderKqp) << "Generic plan reuse failed: " << e.what();
-        }
-        if (next) {
-            return *next;
-        }
-        if (Plan && !Done) {
-            Planner->Settings->Reject(*Plan);
         }
         Prepared = Prepare();
         return Prepared->Continue();
@@ -443,15 +438,21 @@ private:
             case EState::Fixed: {
                 for (size_t i = 0; i < FixedLoads.size(); ++i) {
                     const auto& result = FixedLoads[i].GetValue();
+                    if (!result.Success() || !result.Metadata) {
+                        // A failed lookup says nothing about the validity of the cached plan.
+                        return std::nullopt;
+                    }
                     const auto& table = Plan->FixedTables[i];
-                    if (!result.Success() || !result.Metadata || !result.Metadata->DoesExist
+                    if (!result.Metadata->DoesExist
                         || result.Metadata->PathId.OwnerId() != table.OwnerId || result.Metadata->PathId.TableId() != table.TableId
                         || result.Metadata->SchemaVersion != table.SchemaVersion) {
+                        settings.Reject(*Plan);
                         return std::nullopt;
                     }
                 }
                 auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>();
                 if (!prepared->ParseFromString(Plan->PreparedQuery) || !BindTables(*prepared->MutablePhysicalQuery(), Tables)) {
+                    settings.Reject(*Plan);
                     return std::nullopt;
                 }
                 auto& physical = *prepared->MutablePhysicalQuery();

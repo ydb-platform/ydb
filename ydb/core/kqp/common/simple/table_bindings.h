@@ -19,6 +19,8 @@ namespace NKikimr::NKqp {
 // an error, so that a typo does not pass silently. A logical name is `__ydb_bind/` followed by letters,
 // digits, underscores or hyphens (the schema uses unpadded Base64URL).
 // A physical path replaces the whole translated path, including TablePathPrefix.
+// For generic plan reuse, declare exactly the slots used by the query. Unused bindings are valid
+// but the compiler lacks their table metadata when it captures the plan.
 class TTableBindings {
 public:
     static constexpr TStringBuf Prefix = "__ydb_bind/";

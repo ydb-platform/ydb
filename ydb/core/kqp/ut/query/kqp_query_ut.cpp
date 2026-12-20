@@ -12,6 +12,7 @@
 #include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -481,6 +482,50 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
     }
 
+    Y_UNIT_TEST_TWIN(GenericPlanSurvivesMetadataFailure, CompileCacheV2) {
+        TKikimrSettings settings;
+        settings.SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient(NQuery::TClientSettings()
+            .RetrySettings(NQuery::TRetryOperationSettings().MaxRetries(0)));
+        const TString sql = BindTables({"/Root/KeyValue2"}) + "SELECT a.Key FROM " + BoundTable(0)
+            + " AS a JOIN `/Root/KeyValue` AS b ON a.Value = b.Value";
+        auto read = [&] {
+            return runtime.WaitFuture(client.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)));
+        };
+        auto check = [&](bool hit) {
+            const auto result = read();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
+        };
+        check(false);
+        check(true);
+        {
+            // Fail both the lookup and the fallback compilation so it cannot publish a replacement.
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            bool injected = false;
+            auto failMetadata = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+                auto& result = *ev->Get()->Request;
+                for (auto& entry : result.ResultSet) {
+                    if (entry.Status == TNavigate::EStatus::Ok && entry.Path == SplitPath("/Root/KeyValue")) {
+                        entry.Status = TNavigate::EStatus::LookupError;
+                        ++result.ErrorCount;
+                        injected = true;
+                    }
+                }
+            });
+            const auto failed = read();
+            UNIT_ASSERT_VALUES_EQUAL_C(failed.GetStatus(), NYdb::EStatus::UNAVAILABLE, failed.GetIssues().ToString());
+            UNIT_ASSERT(injected);
+        }
+        check(true);
+    }
+
     Y_UNIT_TEST_TWIN(GenericPlanJoinWithTableStatistics, NewRbo) {
         NStat::TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
             settings.FeatureFlags.SetEnableFdwTempTableCache(true);
@@ -710,6 +755,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         checkQuery(single("regular_a"), EHit::Miss, "[[11u]]", {"regular_a"});
         checkQuery(single("regular_a"), EHit::Exact, "[[11u]]", {"regular_a"});
         checkQuery(single("tmp_1"), EHit::Miss, "[[11u]]", {"tmp_1"});
+        // A declared but unused slot allows execution, but prevents caching the plan.
+        const TString unused = BindTables({"/Root/_temp/tmp_1", "/Root/_temp/tmp_2"}) + prelude
+            + "\nSELECT t.v FROM " + BoundTable(0) + " AS t";
+        checkQuery(unused, EHit::Miss, "[[11u]]", {"tmp_1"});
+        checkQuery(unused, EHit::Miss, "[[11u]]", {"tmp_1"});
         // Moving the SELECT gives it a new source position. Other bound tables
         // can reuse either layout, including the one with a large leading comment.
         const TString padding = TStringBuilder() << "/*" << TString(70 * 1024, 'x') << "*/ ";
@@ -1075,11 +1125,16 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         // One exact query and one generic plan fit in two slots, regardless of binding count.
         plain(false);
+        TKqpCounters counters(kikimr.GetTestServer().GetRuntime()->GetAppData().Counters);
+        const auto rboSuccess = counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Success");
+        const auto before = rboSuccess->Val();
         select("tmp_1", 0);
+        UNIT_ASSERT_VALUES_EQUAL(rboSuccess->Val() - before, NewRbo ? 1 : 0);
         select("tmp_1", 1);
         select("tmp_2", 1);
         select("tmp_2", 1);
         select("tmp_3", 1);
+        UNIT_ASSERT_VALUES_EQUAL(rboSuccess->Val() - before, NewRbo ? 1 : 0);
         plain(true);
 
         // A prepared handle still owns an executable plan addressed by UID.

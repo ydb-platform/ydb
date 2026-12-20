@@ -164,6 +164,7 @@ class StressUtilResult:
     def __init__(self) -> None:
         """Initialize StressUtilResult with empty collections."""
         self.node_runs = dict()
+        self.preparation_failures: dict[str, str] = {}
         self.execution_args = []
 
     def __repr__(self):
@@ -191,7 +192,8 @@ class StressUtilResult:
         Returns:
             bool: True if all runs succeeded, False otherwise
         """
-        return self.get_total_runs() == self.get_successful_runs()
+        total = self.get_total_runs()
+        return not self.preparation_failures and total > 0 and total == self.get_successful_runs()
 
 
 class StressUtilDeployResult:

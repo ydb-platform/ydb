@@ -230,6 +230,7 @@ Y_UNIT_TEST_SUITE(KqpPreCboPlanIntegration) {
             "SELECT CASE WHEN v > 2 THEN 1 WHEN v > 1 THEN 2 WHEN v > 0 THEN 3 ELSE 4 END FROM `/Root/t`;",
             "SELECT CASE v WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END FROM `/Root/t`;",
             "SELECT k, SUM(v) AS total FROM `/Root/t` GROUP BY k;",
+            "SELECT k, v, a, z, COUNT(*) AS n FROM `/Root/t` GROUP BY v + 1 AS z, v, k + 1 AS a, k;",
             "SELECT * FROM `/Root/t`;",
             "SELECT DISTINCT k AS x FROM `/Root/t` INTERSECT SELECT UNWRAP(CAST(k AS Int32)) AS x FROM `/Root/t`;",
             "PRAGMA YqlSelectAllowUnnamedGroupByExpr; SELECT k, k - 1, k - 2, COUNT(*) AS c FROM `/Root/t` GROUP BY k, k - 1, k - 2 ORDER BY c DESC LIMIT 10;",

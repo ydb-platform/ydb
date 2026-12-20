@@ -28,7 +28,7 @@ struct TWithoutScope {
     }
 
     void AddOuter(TStringBuf member, const TInputColumn& input) {
-        Available[Key(input.Source->Alias, input.LogicalName, /*external=*/true)].push_back(member);
+        Available[Key(input.SourceAlias, input.LogicalName, /*external=*/true)].push_back(member);
 
         const auto [it, inserted] = OuterByName.try_emplace(Normalize(input.LogicalName), member);
         if (!inserted && it->second && *it->second != member) {
@@ -56,8 +56,8 @@ struct TWithoutScope {
 TWithoutScope CollectWithoutScope(const TProjectionInputs& inputs, const TVector<TStarProjection>& stars, bool caseSensitive) {
     TWithoutScope scope{.Inputs = inputs, .CaseSensitive = caseSensitive, .Available = {}, .OuterByName = {}};
     for (const auto& [member, input] : inputs.Columns) {
-        if (input.Source->Priority == TInput::Current) {
-            scope.Available[scope.Key(input.Source->Alias, input.LogicalName, /*external=*/false)].push_back(member);
+        if (input.Priority == TInput::Current) {
+            scope.Available[scope.Key(input.SourceAlias, input.LogicalName, /*external=*/false)].push_back(member);
         }
     }
 

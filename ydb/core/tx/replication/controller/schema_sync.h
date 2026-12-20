@@ -3,6 +3,8 @@
 #include "replication.h"
 
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -58,10 +60,14 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
+    ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
+    THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
+    THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
+    THashMap<ui64, TString> CollectTopicIssues() const;
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 
@@ -75,6 +81,13 @@ void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
 bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables);
 // A failed drop of our destination or of the source stream, with no stream work left.
 bool IsFailedTargetRemoval(const TReplication::ITarget& target);
+
+ui64 CountFailedTargets(const TReplication& replication); // destination or source stream in error, not while dropping the stream
+
+// A federated source lists a topic consumer by its public name, e.g. shared/<name>; that form counts only when marked as replication's.
+bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer);
+// Listed only by its public name, not marked: a federated source after the marker was cleared, or an unrelated consumer.
+bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

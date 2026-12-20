@@ -28,7 +28,7 @@ def test_database_config_dry_run_requires_confirmation(tmp_path):
     assert child.exitstatus == 1
 
 
-def test_shell_completion_for_topic_and_bridge_commands(tmp_path):
+def test_shell_completion_for_cli_commands(tmp_path):
     bash_completion = tmp_path / "ydb.bash"
     bash = yatest.common.execute([ydb_bin(), "config", "completion", "bash"])
     bash_completion.write_bytes(bash.std_out)
@@ -55,6 +55,8 @@ def test_shell_completion_for_topic_and_bridge_commands(tmp_path):
         (["topic", "co"], {"consumer"}),
         (["topic", "read", "--format", "json-"], {"json-array", "json-stream-concat"}),
         (["topic", "create", "--retention-period", "24h", "--retention-"], {"--retention-storage-mb"}),
+        (["admin", "tablet", "execute", "123", "--fi"], {"--file"}),
+        (["admin", "tablet", "execute", "123", "--program", "example", "--fi"], set()),
         (["admin", "cluster", "bridge", "list", "--columns", "Group"], set()),
         (["admin", "cluster", "bridge", "list", "groups", "--columns", "Gr"], {"GroupId"}),
         (["admin", "cluster", "bridge", "list", "piles", "--columns", "Pile,Current"], {"Pile,CurrentOperation"}),
@@ -68,6 +70,10 @@ def test_shell_completion_for_topic_and_bridge_commands(tmp_path):
         # COMPREPLY contains shell-quoted words ready to insert into the command line.
         candidates = shlex.split(result.std_out.decode("utf-8"))
         assert set(candidates) == expected, words
+
+    graph = json.loads(yatest.common.execute([ydb_bin(), "config", "completion", "json"]).std_out)
+    tablet = graph["handlers"]["admin"]["handlers"]["tablet"]
+    assert tablet["handlers"]["execute"]["options"]["--file"] == "file"
 
     zsh = yatest.common.execute([ydb_bin(), "config", "completion", "zsh"])
     script = zsh.std_out.decode("utf-8")

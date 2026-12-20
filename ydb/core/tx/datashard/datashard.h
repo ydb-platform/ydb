@@ -567,6 +567,22 @@ namespace TEvDataShard {
             Record.MutableProcessingParams()->CopyFrom(processingParams);
         }
 
+        // Same envelope without a TxBody: for callers that compose the body
+        // separately (e.g. staged pipe-message fragments appending serialized
+        // pieces after the envelope).
+        TEvProposeTransaction(NKikimrTxDataShard::ETransactionKind txKind, ui64 ssId, const TActorId& source, ui64 txId,
+            const NKikimrSubDomains::TProcessingParams &processingParams, ui32 flags = NDataShard::TTxFlags::Default)
+        {
+            Y_ENSURE(txKind == NKikimrTxDataShard::TX_KIND_SCHEME);
+            Record.SetTxKind(txKind);
+            ActorIdToProto(source, Record.MutableSourceDeprecated());
+            Record.SetTxId(txId);
+            Record.SetExecLevel(0);
+            Record.SetFlags(flags);
+            Record.SetSchemeShardId(ssId);
+            Record.MutableProcessingParams()->CopyFrom(processingParams);
+        }
+
         TEvProposeTransaction(NKikimrTxDataShard::ETransactionKind txKind, ui64 ssId, ui64 subDomainPathId, const TActorId& source, ui64 txId,
             const TStringBuf& txBody, const NKikimrSubDomains::TProcessingParams &processingParams, ui32 flags = NDataShard::TTxFlags::Default)
             : TEvProposeTransaction(txKind, ssId, source, txId, txBody, processingParams, flags)

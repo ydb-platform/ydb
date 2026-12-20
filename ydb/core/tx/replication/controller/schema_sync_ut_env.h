@@ -153,7 +153,8 @@ public:
     explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags(),
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
-            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0)
+            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
+            ui32 pollIntervalSeconds = 1)
         : Source(flags)
         , Destination(flags)
     {
@@ -164,7 +165,7 @@ public:
             Exec(Source, query);
         }
         auto& runtime = Destination.GetRuntime();
-        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(pollIntervalSeconds);
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncMinVersionWalkIntervalSeconds(minVersionWalkIntervalSeconds);
         const auto service = runtime.Register(CreateReplicationService());
         ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld, StoppedWorkers));
@@ -271,6 +272,20 @@ public:
         return record;
     }
 
+    // Simple and cumulative controller counters by name, without the tablet type prefix.
+    THashMap<TString, ui64> Counters() {
+        const auto response = Destination.Send<TEvTablet::TEvGetCountersResponse>(ControllerId, new TEvTablet::TEvGetCounters());
+        const auto& app = response->Get()->Record.GetTabletCounters().GetAppCounters();
+        THashMap<TString, ui64> counters;
+        for (const auto& counter : app.GetSimpleCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        for (const auto& counter : app.GetCumulativeCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        return counters;
+    }
+
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
         RebootDestinationTablet(ControllerId);
@@ -331,6 +346,11 @@ public:
 
     void PokeCreateStreamQueue() {
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+    }
+
+    // Another replication into /Root/dst, without schema sync.
+    void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
+        CreateReplication(false, srcRoot, Source.GetEndpoint(), "root@builtin", name, ++NextTxId);
     }
 
     // Schema barrier replies to workers wait at the service while held.
@@ -473,16 +493,16 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token) {
+    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token,
+            const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
-        const ui64 txId = 281474976715000;
         auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
         auto& tx = *request->Record.AddTransaction();
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
-        desc.SetName("replication");
+        desc.SetName(name);
         *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
 
         auto& runtime = Destination.GetRuntime();

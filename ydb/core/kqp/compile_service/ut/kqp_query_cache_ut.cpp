@@ -496,7 +496,8 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
 
     Y_UNIT_TEST(GenericPlanAndPreCboShareCapacity) {
         TClockFixture clock;
-        auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero());
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+        auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero(), counters);
         const auto result = MakeResult("a", "SELECT 1");
         const auto plan = MakeGenericPlan("SELECT 1");
         const TQueryCacheWrite write{.PreCboGraph = MakePreCboGraph(100), .OnMiss = ECacheMissPolicy::Insert};
@@ -505,9 +506,14 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(!cache->LookupByQuery(*result->Query, false));
         UNIT_ASSERT(cache->ListEntries().empty());
         UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), plan->ByteSize());
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheBytes->Val(), plan->ByteSize());
+        UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphs->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphBytes->Val(), 0);
         UNIT_ASSERT(cache->Publish(result, write).Evicted);
         UNIT_ASSERT(cache->LookupByUid("a", false).GetPreCboEntry());
         UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheBytes->Val(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphs->Val(), 1);
     }
 
     // A graph record keeps the query and the sys view fields, never a plan; plan lookups skip it.
@@ -686,6 +692,38 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(lookup.Counters->WarmupMissesInWindow->Val(), 1);
     }
 
+    Y_UNIT_TEST(GraphGaugesFollowCacheMutations) {
+        TClockFixture clock;
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+        auto cache = CreateKqpQueryCache(true, 2, TDuration::Seconds(10), counters);
+        auto check = [&](size_t count, ui64 bytes) {
+            UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphs->Val(), count);
+            UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphBytes->Val(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheSize->Val(), cache->Size());
+            UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheBytes->Val(), cache->Bytes());
+        };
+
+        auto a = MakeResult("a", "SELECT 1");
+        auto b = MakeResult("b", "SELECT 2");
+        cache->Publish(a, {.PreCboGraph = MakePreCboGraph(40), .OnMiss = ECacheMissPolicy::Insert});
+        cache->AttachReplayMessage("a", "replay");
+        check(1, 40);
+        cache->Publish(a, {.PreCboGraph = MakePreCboGraph(20)});
+        cache->Publish(b, {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        check(2, 30);
+        cache->Publish(a, {});
+        check(1, 10);
+        clock.Clock->Advance(TDuration::Seconds(10));
+        UNIT_ASSERT(!cache->LookupByUid("b", false)); // lazy expiry
+        check(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 2);
+        check(0, 0);
+        cache->Publish(b, {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        check(1, 10);
+        cache->Clear();
+        check(0, 0);
+    }
+
     // Snapshots have their own byte budget: one that does not fit is stored as its plan.
     Y_UNIT_TEST(SnapshotBudget) {
         TClockFixture clock;
@@ -696,6 +734,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(cache.LookupByUid("a", false).GetPreCboEntry());
         auto fallback = cache.Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(fallback.Inserted);
+        UNIT_ASSERT(fallback.BudgetRejected);
         UNIT_ASSERT(fallback.Record.GetPlan());
         UNIT_ASSERT_EQUAL(fallback.Record.GetPlan(), cache.LookupByUid("b", false).GetPlan());
 
@@ -710,7 +749,9 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
 
         auto one = CreateKqpQueryCache(true, 1, TDuration::Zero());
         one->Publish(MakeResult("a", "SELECT 1"), {.PreCboGraph = MakePreCboGraph(60_MB), .OnMiss = ECacheMissPolicy::Insert});
-        UNIT_ASSERT(one->Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        auto published = one->Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT_VALUES_EQUAL(published.Evicted, 1);
+        UNIT_ASSERT(!published.BudgetRejected);
         UNIT_ASSERT(one->LookupByUid("b", false).GetPreCboEntry());
         UNIT_ASSERT_VALUES_EQUAL(one->Bytes(), 8_MB);
     }

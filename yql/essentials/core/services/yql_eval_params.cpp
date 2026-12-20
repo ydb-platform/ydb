@@ -5,6 +5,8 @@
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yql/essentials/providers/common/mkql/yql_type_mkql.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_type_ops.h>
 #include <util/string/builder.h>
 
 namespace NYql {
@@ -14,9 +16,9 @@ using namespace NKikimr::NMiniKQL;
 
 namespace {
 
-bool BuildParameterValuesAsNodes(const THashMap<TStringBuf, const TTypeAnnotationNode*>& paramTypes,
-                                 const NYT::TNode& paramData, TExprContext& ctx, const IFunctionRegistry& functionRegistry,
-                                 THashMap<TStringBuf, TExprNode::TPtr>& paramValues) {
+bool DecodeParameterValues(const THashMap<TStringBuf, const TTypeAnnotationNode*>& paramTypes,
+                           const NYT::TNode& paramData, TExprContext& ctx, const IFunctionRegistry& functionRegistry,
+                           THashMap<TStringBuf, TExprNode::TPtr>* paramValues) {
     if (!paramData.IsMap()) {
         ctx.AddError(TIssue({}, TStringBuilder() << "ParamData is not a map"));
         return false;
@@ -61,7 +63,16 @@ bool BuildParameterValuesAsNodes(const THashMap<TStringBuf, const TTypeAnnotatio
             continue;
         }
 
-        paramValues[name] = NCommon::ValueToExprLiteral(p.second, *value, ctx);
+        if (paramValues) {
+            (*paramValues)[name] = NCommon::ValueToExprLiteral(p.second, *value, ctx);
+        } else if (p.second->GetKind() == ETypeAnnotationKind::Data) {
+            const auto slot = p.second->Cast<TDataExprType>()->GetSlot();
+            if (!IsValidValue(slot, *value)) {
+                ctx.AddError(TIssue({}, TStringBuilder() << "Failed to parse data for parameter: " << name
+                                                         << ", reason: Invalid " << NUdf::GetDataTypeInfo(slot).Name << " value"));
+                isOk = false;
+            }
+        }
     }
 
     return isOk;
@@ -114,6 +125,24 @@ bool ExtractParameterTypes(const TExprNode::TPtr& input, TTypeAnnotationContext&
 
 } // namespace
 
+bool ValidateProjectParameterDefaults(const NYT::TNode& parameters, TExprContext& ctx, const IFunctionRegistry& functionRegistry) {
+    THashMap<TStringBuf, const TTypeAnnotationNode*> types;
+    for (const auto& [name, parameter] : parameters.AsMap()) {
+        try {
+            const auto* type = NCommon::ParseTypeFromYson(parameter["Type"], ctx);
+            if (!type) {
+                ctx.AddError(TIssue({}, TStringBuilder() << "Invalid type for project parameter: " << name));
+                return false;
+            }
+            types.emplace(name, type);
+        } catch (const std::exception& error) {
+            ctx.AddError(TIssue({}, TStringBuilder() << "Invalid type for project parameter: " << name << ": " << error.what()));
+            return false;
+        }
+    }
+    return DecodeParameterValues(types, parameters, ctx, functionRegistry, nullptr);
+}
+
 bool ExtractParametersMetaAsYson(const TExprNode::TPtr& input, TTypeAnnotationContext& types,
                                  TExprContext& ctx, NYT::TNode& paramsMetaMap) {
     THashMap<TStringBuf, const TTypeAnnotationNode*> params;
@@ -147,7 +176,7 @@ IGraphTransformer::TStatus EvaluateParameters(const TExprNode::TPtr& input, TExp
     const auto emptyMapNode = NYT::TNode::CreateMap();
     const auto& paramData = types.OperationOptions.ParametersYson.GetOrElse(emptyMapNode);
     THashMap<TStringBuf, TExprNode::TPtr> paramValues;
-    if (!BuildParameterValuesAsNodes(paramTypes, paramData, ctx, functionRegistry, paramValues)) {
+    if (!DecodeParameterValues(paramTypes, paramData, ctx, functionRegistry, &paramValues)) {
         return IGraphTransformer::TStatus::Error;
     }
 

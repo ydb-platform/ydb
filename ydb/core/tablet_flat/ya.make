@@ -139,6 +139,7 @@ PEERDIR(
     library/cpp/lwtrace
     library/cpp/lwtrace/mon
     library/cpp/openssl/crypto
+    library/cpp/string_utils/base64
     ydb/core/base
     ydb/core/control/lib
     ydb/core/protos

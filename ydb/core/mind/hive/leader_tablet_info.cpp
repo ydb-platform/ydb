@@ -226,7 +226,7 @@ void TLeaderTabletInfo::RestoreLockedTabletMetrics() {
 void TLeaderTabletInfo::AcquireAllocationUnits() {
     for (const auto& channel : TabletStorageInfo->Channels) {
         if (!channel.History.empty()) {
-            TStoragePoolInfo& storagePool = Hive.GetStoragePool(channel.StoragePool);
+            TStoragePoolInfo& storagePool = Hive.GetStoragePool(GetChannelStoragePoolName(channel));
             storagePool.AcquireAllocationUnit(this, channel.Channel, channel.History.back().GroupID);
         }
     }
@@ -369,15 +369,15 @@ const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::Fi
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(const TTabletChannelInfo& channel) const {
-    return channel.StoragePool.empty() ? DEFAULT_STORAGE_POOL_NAME : channel.StoragePool;
+    return NormalizeStoragePoolName(channel.StoragePool);
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const {
-    return channel.PoolKind.empty() ? DEFAULT_STORAGE_POOL_NAME : channel.PoolKind;
+    return NormalizeStoragePoolName(channel.PoolKind);
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(ui32 channelId) const {
-    if (BoundChannels.size() > channelId) {
+    if (BoundChannels.size() > channelId && !BoundChannels[channelId].GetStoragePoolName().empty()) {
         return BoundChannels[channelId].GetStoragePoolName();
     }
     if (TabletStorageInfo && TabletStorageInfo->Channels.size() > channelId) {
@@ -396,6 +396,18 @@ void TLeaderTabletInfo::ActualizeTabletStatistics(TInstant now) {
     for (TTabletInfo& follower : Followers) {
         follower.ActualizeTabletStatistics(now);
     }
+}
+
+void TLeaderTabletInfo::NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects) {
+    if (ActorsToNotify.empty()) {
+        return;
+    }
+    for (const TActorId& actor : ActorsToNotify) {
+        sideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, Id));
+    }
+    ActorsToNotify.clear();
+    NIceDb::TNiceDb db(txc.DB);
+    db.Table<Schema::Tablet>().Key(Id).UpdateToNull<Schema::Tablet::ActorsToNotify, Schema::Tablet::ActorToNotify>();
 }
 
 void TLeaderTabletInfo::RestoreDeletedHistory(TTransactionContext& txc) {

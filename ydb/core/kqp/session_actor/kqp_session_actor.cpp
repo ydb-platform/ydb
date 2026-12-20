@@ -784,7 +784,15 @@ public:
         if (admissionResult == EAdmissionResult::Reject) {
             google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage> issues;
             NYql::IssuesToMessage(std::move(ev->Get()->Issues), &issues);
-            ReplyQueryError(ev->Get()->Status, TStringBuilder() << "Query failed during adding/waiting in workload pool " << poolId, issues);
+            const auto status = ev->Get()->Status;
+            TString message;
+            if (issues.empty() || (status != Ydb::StatusIds::NOT_FOUND && status != Ydb::StatusIds::UNAUTHORIZED)) {
+                message = "Query failed during resource pool admission";
+                if (poolId) {
+                    message += " for \"" + poolId + "\"";
+                }
+            }
+            ReplyQueryError(status, message, std::move(issues));
             return;
         }
 

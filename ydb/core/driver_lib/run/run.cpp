@@ -6,6 +6,7 @@
 
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
+#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
@@ -2356,6 +2357,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
             CreateWorkloadManagerServiceInitializer,
             CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
             CreateKqpServiceInitializer,
+            CreateHttpProxyServiceInitializer,
         };
     }
 
@@ -2407,10 +2409,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableSqs) {
         sil->AddServiceInitializer(new TSqsServiceInitializer(runConfig, ModuleFactories));
-    }
-
-    if (serviceMask.EnableHttpProxy) {
-        sil->AddServiceInitializer(new THttpProxyServiceInitializer(runConfig, ModuleFactories));
     }
 
     if (serviceMask.EnableConfigsDispatcher) {

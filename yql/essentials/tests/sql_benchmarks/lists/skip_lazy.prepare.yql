@@ -1,0 +1,6 @@
+SELECT
+    index AS first_value,
+    index + 8L AS end_value
+FROM
+    Input
+;

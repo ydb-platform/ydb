@@ -10,6 +10,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 class TColumnFilter;
@@ -44,7 +45,7 @@ private:
             , Size(size)
             , IsDefault(defaultFlag)
         {
-            YDB_LOG_VERIFY(Size);
+            YDB_LOG_VERIFY_OR_THROW(Size);
         }
 
         bool operator<(const TInternalChunkInfo& item) const {
@@ -58,12 +59,12 @@ private:
     TSparsedArrayChunk(const ui32 recordsCount, const TSparsedArrayChunk& original)
         : TSparsedArrayChunk(original)
     {
-        YDB_LOG_VERIFY(!original.GetNotDefaultRecordsCount());
+        YDB_LOG_VERIFY_OR_THROW(!original.GetNotDefaultRecordsCount());
         RecordsCount = recordsCount;
-        YDB_LOG_VERIFY(RemapExternalToInternal.size() == 1);
-        YDB_LOG_VERIFY(RemapExternalToInternal[0].GetStartExt() == 0);
-        YDB_LOG_VERIFY(RemapExternalToInternal[0].GetStartInt() == 0);
-        YDB_LOG_VERIFY(RemapExternalToInternal[0].GetIsDefault());
+        YDB_LOG_VERIFY_OR_THROW(RemapExternalToInternal.size() == 1);
+        YDB_LOG_VERIFY_OR_THROW(RemapExternalToInternal[0].GetStartExt() == 0);
+        YDB_LOG_VERIFY_OR_THROW(RemapExternalToInternal[0].GetStartInt() == 0);
+        YDB_LOG_VERIFY_OR_THROW(RemapExternalToInternal[0].GetIsDefault());
         RemapExternalToInternal[0] = TInternalChunkInfo(0, 0, recordsCount, true);
     }
 
@@ -124,7 +125,7 @@ public:
         if (!!DefaultValue) {
             return ColValue->null_count();
         } else {
-            YDB_LOG_VERIFY(GetNotDefaultRecordsCount() <= GetRecordsCount());
+            YDB_LOG_VERIFY_OR_THROW(GetNotDefaultRecordsCount() <= GetRecordsCount());
             return GetRecordsCount() - GetNotDefaultRecordsCount();
         }
     }
@@ -216,7 +217,7 @@ protected:
             result = schemaResult;
             return true;
         });
-        YDB_LOG_VERIFY(result);
+        YDB_LOG_VERIFY_OR_THROW(result);
         return result;
     }
 
@@ -254,7 +255,7 @@ public:
     }
 
     const TSparsedArrayChunk& GetSparsedChunk(const ui64 position) const {
-        YDB_LOG_VERIFY(position < Record.GetRecordsCount());
+        YDB_LOG_VERIFY_OR_THROW(position < Record.GetRecordsCount());
         return Record;
     }
 
@@ -280,7 +281,7 @@ public:
 
         void AdvanceRecordIndex(const ui32 recordIndex) {
             if (LastRecordIndex) {
-                YDB_LOG_VERIFY(*LastRecordIndex < recordIndex,
+                YDB_LOG_VERIFY_OR_THROW(*LastRecordIndex < recordIndex,
                     {"last", LastRecordIndex},
                     {"index", recordIndex});
             }
@@ -295,7 +296,7 @@ public:
         template <class TAppender>
         void AddAt(const ui32 recordIndex, const TAppender& append) {
             AdvanceRecordIndex(recordIndex);
-            YDB_LOG_VERIFY(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
             append(*ValueBuilder);
         }
 
@@ -307,14 +308,14 @@ public:
             , ValueType(valueType)
             , DefaultValue(defaultValue)
         {
-            YDB_LOG_VERIFY(!!ValueBuilder);
+            YDB_LOG_VERIFY_OR_THROW(!!ValueBuilder);
         }
 
         void AddNull(const ui32 recordIndex) {
             AdvanceRecordIndex(recordIndex);
             if (!!DefaultValue && DefaultValue->type->id() != arrow::null()->id()) {
-                YDB_LOG_VERIFY(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
-                TStatusValidator::Validate(ValueBuilder->AppendNull());
+                YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::UInt32Type>(*IndexBuilder, recordIndex));
+                TStatusValidator::ValidateOrThrow(ValueBuilder->AppendNull());
             }
         }
 
@@ -335,7 +336,7 @@ public:
 
         void AddRecord(const ui32 recordIndex, const std::string_view value) {
             AddAt(recordIndex, [&](arrow::ArrayBuilder& builder) {
-                YDB_LOG_VERIFY(NArrow::Append<TDataType>(builder, arrow::util::string_view(value.data(), value.size())));
+                YDB_LOG_VERIFY_OR_THROW(NArrow::Append<TDataType>(builder, arrow::util::string_view(value.data(), value.size())));
             });
         }
     };
@@ -367,11 +368,11 @@ public:
         void AddChunk(TSparsedArrayChunk&& chunk) {
             RecordsCount += chunk.GetRecordsCount();
             Chunks.emplace_back(std::move(chunk));
-            YDB_LOG_VERIFY(Chunks.size() == 1);
+            YDB_LOG_VERIFY_OR_THROW(Chunks.size() == 1);
         }
 
         std::shared_ptr<TSparsedArray> Finish() {
-            YDB_LOG_VERIFY(Chunks.size() == 1);
+            YDB_LOG_VERIFY_OR_THROW(Chunks.size() == 1);
             return std::shared_ptr<TSparsedArray>(new TSparsedArray(std::move(Chunks.front()), DefaultValue, Type));
         }
     };

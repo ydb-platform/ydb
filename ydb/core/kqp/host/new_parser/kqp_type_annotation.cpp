@@ -1185,11 +1185,22 @@ private:
             }
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             const auto* type = Expression(*expression->Expression, {}, EUse::Value);
-            if (type->GetKind() != ETypeAnnotationKind::List
-                || type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
+            if (type->GetKind() != ETypeAnnotationKind::List) {
+                // Computed inputs can retain optional/empty-list wrappers.
+                // Leave their ToList conversion to the legacy frontend.
+                Unsupported(source.Range, "AS_TABLE sources without a list type");
+            }
+            if (type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
                 Error(source.Range, "AS_TABLE expects a list of structs");
             }
             const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+            for (const auto* field : row->GetItems()) {
+                // FIXME: support untyped NULL fields in native AS_TABLE sources.
+                // Typed nullable fields already have a concrete item type.
+                if (field->GetItemType()->GetKind() == ETypeAnnotationKind::Null) {
+                    Unsupported(source.Range, "AS_TABLE fields with Null type");
+                }
+            }
             for (const auto id : SourceColumns[&source]) {
                 const auto& column = Names.Columns[id];
                 auto field = column.Input ? Column(*column.Input) : row->FindItemType(column.Name);

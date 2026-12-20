@@ -61,7 +61,15 @@ std::shared_ptr<IBlobsGCAction> TOperator::DoCreateGCAction(const std::shared_pt
 void TOperator::DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const {
     auto gcTask = dynamic_pointer_cast<TGCTask>(action);
     YDB_LOG_VERIFY(!!gcTask);
-    TActorContext::AsActorContext().Register(new TGarbageCollectionActor(gcTask, TabletActorId, GetSelfTabletId()));
+    LastGCActor = TActorContext::AsActorContext().Register(new TGarbageCollectionActor(gcTask, TabletActorId, GetSelfTabletId()));
+}
+
+bool TOperator::DoStop() {
+    if (LastGCActor) {
+        TActorContext::AsActorContext().Send(*LastGCActor, new NActors::TEvents::TEvPoisonPill());
+        LastGCActor.reset();
+    }
+    return true;
 }
 
 void TOperator::InitNewExternalOperator(const NColumnShard::NTiers::TManager* tierManager) {

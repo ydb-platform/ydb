@@ -19,7 +19,7 @@ private:
     const NActors::TActorId TabletActorId;
     const ui64 Generation;
     std::shared_ptr<TGCInfo> GCInfo = std::make_shared<TGCInfo>();
-    std::optional<TActorId> LastGCActor;
+    mutable std::optional<TActorId> LastGCActor;
     std::optional<NKikimrSchemeOp::TS3Settings> CurrentS3Settings;
     NWrappers::NExternalStorage::IExternalStorageConfig::TPtr InitializationConfig;
     NWrappers::NExternalStorage::IExternalStorageConfig::TPtr ExternalStorageConfig;
@@ -45,6 +45,7 @@ protected:
     virtual std::shared_ptr<IBlobsGCAction> DoCreateGCAction(const std::shared_ptr<TRemoveGCCounters>& counters) const override;
     virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const override;
     virtual bool DoLoad(IBlobManagerDb& dbBlobs) override;
+    virtual bool DoStop() override;
     virtual void DoOnTieringModified(const std::shared_ptr<NColumnShard::ITiersManager>& tiers) override;
 
 public:

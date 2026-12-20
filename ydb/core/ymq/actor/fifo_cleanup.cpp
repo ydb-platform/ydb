@@ -58,7 +58,8 @@ void TCleanupActor::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
             Schedule(RandomCleanupPeriod(), new TEvWakeup());
         }
     } else {
-        RLOG_SQS_ERROR("Cleanup query failed. Queue: " << TLogQueueName(QueuePath_));
+        RLOG_SQS_ERROR("Cleanup query failed",
+            {"queue", TLogQueueName(QueuePath_)});
         Schedule(RandomCleanupPeriod(), new TEvWakeup());
     }
 }

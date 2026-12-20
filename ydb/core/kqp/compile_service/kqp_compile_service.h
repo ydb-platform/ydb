@@ -105,8 +105,9 @@ struct TQueryCacheReadOptions {
 
 struct TQueryCacheRead {
     TQueryCacheRecord Record;
-    size_t Entries;
-    ui64 Bytes;
+    // V1 reports size on lookup. V2 publishes its gauges under the cache lock on mutation.
+    std::optional<size_t> Entries;
+    ui64 Bytes = 0;
     bool CountWarmup = false;
 };
 
@@ -144,7 +145,8 @@ struct TQueryCacheWrite {
 struct TQueryCachePublication {
     TQueryCacheRecord Record;
     bool Inserted = false;
-    bool Evicted = false;
+    size_t Evicted = 0;
+    bool BudgetRejected = false;
 };
 
 class TQueryCacheView {
@@ -389,7 +391,7 @@ TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>
 
 // `compileCacheV2` selects the implementation (the EnableCompileCacheV2 feature flag, read once at
 // node start); `size` is a number of entries, `ttl == Zero` disables expiry.
-TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl);
+TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl, TIntrusivePtr<TKqpCounters> counters = {});
 
 bool HasTempTablesNameClashes(
     TKqpCompileResult::TConstPtr compileResult,

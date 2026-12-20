@@ -19,13 +19,8 @@
 
 #include <google/protobuf/util/time_util.h>
 
-<<<<<<< HEAD
-=======
 #include <util/generic/algorithm.h>
 
-#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
-
->>>>>>> 14caae984af (Preserve static CDC partition counts on S3 import (#62630))
 namespace NKikimr {
 namespace NSchemeShard {
 

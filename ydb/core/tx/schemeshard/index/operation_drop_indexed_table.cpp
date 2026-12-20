@@ -425,7 +425,9 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
                     .IsTable()
                     .NotUnderDeleting()
                     .NotUnderOperation();
-                if (!table.Parent()->IsTableIndex() || !NTableIndex::IsBuildImplTable(table.LeafName())) {
+                const bool indexImplTableDrop = table.Parent()->IsTableIndex()
+                    && (tx.GetInternal() || NTableIndex::IsBuildImplTable(table.LeafName()));
+                if (!indexImplTableDrop) {
                     checks.IsCommonSensePath();
                 }
             }

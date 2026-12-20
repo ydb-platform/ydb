@@ -534,9 +534,8 @@ public:
                     checks
                         .IsTableIndex()
                         .IsInsideTableIndexPath();
-                    // Not build index impl tables can be dropped only as part of drop index
-                    // build index impl tables dropped multiple times during index construction
-                    if (!NTableIndex::IsBuildImplTable(name)) {
+                    // Internal rebuilds and index construction can drop implementation tables independently
+                    if (!NTableIndex::IsBuildImplTable(name) && !Transaction.GetInternal()) {
                         checks
                             .IsUnderDeleting()
                             .IsUnderTheSameOperation(OperationId.GetTxId());

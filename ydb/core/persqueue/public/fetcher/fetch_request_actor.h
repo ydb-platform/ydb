@@ -35,7 +35,7 @@ struct TFetchRequestSettings {
     ui64 TotalMaxBytes = 0;
 
     bool RuPerRequest = false;
-    THashSet<i32> SupportedBatchCodecs;
+    THashSet<i32> SupportedBatchCodecs = {};
     ui64 RequestId = 0;
 
     TRlContext RlCtx = {};

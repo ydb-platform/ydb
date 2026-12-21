@@ -5333,19 +5333,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Ydb::Operations::Operation RunTableRpcWithoutValidation(NActors::TTestActorRuntime& runtime, typename TRpc::TRequest request) {
         TBlockEvents<TValidationRequest> requests(runtime);
         Y_DEFER { requests.Stop().Unblock(); };
-        size_t preparedCount = 0;
-        auto prepared = runtime.AddObserver<NGRpcService::TEvTableExpressionsPrepared>([&](const auto&) { ++preparedCount; });
 
         auto future = StartTableRpc<TRpc>(runtime, std::move(request));
         runtime.WaitFor("table RPC without expression validation", [&] { return future.HasValue() || !requests.empty(); }, TableRpcWait);
         UNIT_ASSERT(requests.empty());
-        auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
-        UNIT_ASSERT_VALUES_EQUAL(preparedCount, 0u);
-        return operation;
+        return runtime.WaitFuture(future, TableRpcWait).operation();
     }
 
     template <class TRpc>
     void RunOrdinaryTableRpc(NActors::TTestActorRuntime& runtime, typename TRpc::TRequest request) {
+        size_t preparedCount = 0;
+        auto prepared = runtime.AddObserver<NGRpcService::TEvTableExpressionsPrepared>([&](const auto&) { ++preparedCount; });
+
         size_t navigates = 0;
         const auto path = SplitPath(request.path());
         auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
@@ -5358,6 +5357,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         });
 
         const auto operation = RunTableRpcWithoutValidation<TRpc>(runtime, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL(preparedCount, 0u);
         UNIT_ASSERT_VALUES_EQUAL(navigates, 0u);
         CheckRpcStatus(operation, StatusIds::SUCCESS);
     }

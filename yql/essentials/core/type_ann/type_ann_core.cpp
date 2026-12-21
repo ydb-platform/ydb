@@ -16509,7 +16509,7 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["AggregationTraits"] = &AggregationTraitsWrapper;
     ExtFunctions["MultiAggregate"] = &MultiAggregateWrapper;
     Functions["AggOverState"] = &AggOverStateWrapper;
-    Functions["SqlAggregateAll"] = &SqlAggregateAllWrapper;
+    ExtFunctions["SqlAggregateAll"] = &SqlAggregateAllWrapper;
     Functions["CountedAggregateAll"] = &CountedAggregateAllWrapper;
     Functions["AggApply"] = &AggApplyWrapper;
     Functions["AggApplyState"] = &AggApplyWrapper;

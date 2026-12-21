@@ -5931,6 +5931,10 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         }
     }
 
+    if (HasSetting(options, "distinct_all") && !EnsureDistinctRowType(input->Pos(), *outputRowType, ctx)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+
     input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(outputRowType));
     return IGraphTransformer::TStatus::Ok;
 }

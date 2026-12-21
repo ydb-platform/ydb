@@ -4966,7 +4966,7 @@
         {
             "checksum": "f1fb6e71eb00bc5946e9e0262e4f3155",
             "size": 5378,
-            "uri": "https://storage.yandex-team.ru/get-devtools/1775319/a3ce131d1b16fb682279690916457f6c1b0f3c3e/resource.tar.gz#test_sql2yql.test_expr-spark_array_lambdas_/sql.yql"
+            "uri": "https://{canondata_backend}/1775319/a3ce131d1b16fb682279690916457f6c1b0f3c3e/resource.tar.gz#test_sql2yql.test_expr-spark_array_lambdas_/sql.yql"
         }
     ],
     "test_sql2yql.test[expr-spark_func]": [
@@ -9918,6 +9918,34 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_select-digits_/sql.yql"
         }
     ],
+    "test_sql2yql.test[select-distinct_empty_struct]": [
+        {
+            "checksum": "4f7ef22e99f86447e88d4c02afe658c1",
+            "size": 8629,
+            "uri": "https://{canondata_backend}/21537087/5489340037b2386ae638e313d4dcd1d14e2d32ad/resource.tar.gz#test_sql2yql.test_select-distinct_empty_struct_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select-distinct_empty_struct_fail]": [
+        {
+            "checksum": "e64cbf1698fdcce0f862f04535feb1c6",
+            "size": 1185,
+            "uri": "https://{canondata_backend}/1936947/0143c1373e80a0bc2f0d7b1012332dfbc54beeda/resource.tar.gz#test_sql2yql.test_select-distinct_empty_struct_fail_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select-distinct_empty_struct_fail_regular]": [
+        {
+            "checksum": "4015ac473b3a443d9150a209fc88e492",
+            "size": 2307,
+            "uri": "https://{canondata_backend}/1936947/0143c1373e80a0bc2f0d7b1012332dfbc54beeda/resource.tar.gz#test_sql2yql.test_select-distinct_empty_struct_fail_regular_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select-distinct_empty_struct_legacy_pragma]": [
+        {
+            "checksum": "802a86484a527c56826846948e252dcb",
+            "size": 1992,
+            "uri": "https://{canondata_backend}/1925842/99ce3e8d388136c41d673683aa3e1671c96e00a1/resource.tar.gz#test_sql2yql.test_select-distinct_empty_struct_legacy_pragma_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[select-double_at_ids]": [
         {
             "checksum": "f74fcaed8133e2e3707b4d88b715560c",
@@ -10266,6 +10294,13 @@
             "checksum": "796de4d8611bbd2ee44f5256514fdb1a",
             "size": 1685,
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-correlated_where_unique_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-distinct_empty_struct_fail]": [
+        {
+            "checksum": "4d9d26c4b896d36e8ca9a8e67ad58479",
+            "size": 973,
+            "uri": "https://{canondata_backend}/1917492/26237b0a1d20d850b3d6c5da9c7f8032c0d3fda7/resource.tar.gz#test_sql2yql.test_select_yql-distinct_empty_struct_fail_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-evaluate_expr_column_type]": [
@@ -12982,6 +13017,13 @@
             "checksum": "7173a52302ba0a2e88761d1d44cbe14d",
             "size": 3567,
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_udf-wrong_args_fail_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[union-distinct_empty_struct_fail]": [
+        {
+            "checksum": "eb09f6b497395613f80d9030a3f0737a",
+            "size": 1597,
+            "uri": "https://{canondata_backend}/1917492/26237b0a1d20d850b3d6c5da9c7f8032c0d3fda7/resource.tar.gz#test_sql2yql.test_union-distinct_empty_struct_fail_/sql.yql"
         }
     ],
     "test_sql2yql.test[union-unhashed_column]": [
@@ -19889,6 +19931,26 @@
             "uri": "file://test_sql_format.test_select-digits_/formatted.sql"
         }
     ],
+    "test_sql_format.test[select-distinct_empty_struct]": [
+        {
+            "uri": "file://test_sql_format.test_select-distinct_empty_struct_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select-distinct_empty_struct_fail]": [
+        {
+            "uri": "file://test_sql_format.test_select-distinct_empty_struct_fail_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select-distinct_empty_struct_fail_regular]": [
+        {
+            "uri": "file://test_sql_format.test_select-distinct_empty_struct_fail_regular_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select-distinct_empty_struct_legacy_pragma]": [
+        {
+            "uri": "file://test_sql_format.test_select-distinct_empty_struct_legacy_pragma_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[select-double_at_ids]": [
         {
             "uri": "file://test_sql_format.test_select-double_at_ids_/formatted.sql"
@@ -20127,6 +20189,11 @@
     "test_sql_format.test[select_yql-correlated_where_unique]": [
         {
             "uri": "file://test_sql_format.test_select_yql-correlated_where_unique_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-distinct_empty_struct_fail]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-distinct_empty_struct_fail_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-evaluate_expr_column_type]": [
@@ -22062,6 +22129,11 @@
     "test_sql_format.test[udf-wrong_args_fail]": [
         {
             "uri": "file://test_sql_format.test_udf-wrong_args_fail_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[union-distinct_empty_struct_fail]": [
+        {
+            "uri": "file://test_sql_format.test_union-distinct_empty_struct_fail_/formatted.sql"
         }
     ],
     "test_sql_format.test[union-unhashed_column]": [

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import base64
 import json
 import logging
 from contextlib import ExitStack
@@ -680,17 +681,39 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
             response.raise_for_status()
             return response.json()
 
-        def converged(active):
+        def converged(active, expected=None):
             def ready():
                 try:
-                    statuses = [state(node) for node in active]
-                    return (sum(s["scepter"] is not None for s in statuses) == 1
-                            and all(n.get_config_version() == current["metadata"]["version"] for n in active)
-                            and yaml.safe_load(fetch_config(self.cluster.config_client)) == current)
-                except (requests.RequestException, OSError, AssertionError, ValueError):
-                    return False
+                    statuses = {node.node_id: state(node) for node in active}
+                    roots = [node_id for node_id, status in statuses.items() if status["scepter"] is not None]
+                    assert len(roots) == 1, roots
+                    committed = statuses[roots[0]]["configs"]["committed"]
+                    assert committed, statuses[roots[0]]["configs"]
+                    if expected is not None:
+                        assert committed == expected, (roots[0], committed, expected)
+                    for node in active:
+                        status = statuses[node.node_id]
+                        assert status["configs"]["local_committed"] == committed, (node.node_id, status["configs"], committed)
+                        if node.binary_path == binary:
+                            assert not status["metadata_writes_pending"], f"node {node.node_id} still writing {committed}"
+                        version = node.get_config_version()
+                        assert version == current["metadata"]["version"], (node.node_id, version, current["metadata"]["version"])
+                    assert yaml.safe_load(fetch_config(self.cluster.config_client)) == current
+                    return committed
+                except (requests.RequestException, OSError, ValueError) as error:
+                    raise AssertionError(str(error)) from error
 
-            assert wait_for(ready, timeout_seconds=90)
+            return retry_assertions(ready, timeout_seconds=90)
+
+        def verify_disk(node, expected):
+            path = paths[node.node_id]
+            result = yatest.common.execute([binary, "admin", "blobstorage", "disk", "metadata", "read", path, "--json"])
+            record = json.loads(result.std_out)
+            leftovers = {"AcceptedBallot", "PromisedBallot", "CommitPendingFingerprint", "ProposedStorageConfig"}.intersection(record)
+            assert not leftovers, (node.node_id, path, leftovers)
+            committed = record.get("CommittedStorageConfig", {})
+            actual = (int(committed.get("Generation", 0)), base64.b64decode(committed.get("Fingerprint", "")).hex())
+            assert actual == (expected["generation"], expected["fingerprint"].lower()), (node.node_id, path, actual, expected)
 
         def replace():
             bump_config_version(current)
@@ -704,32 +727,29 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         converged(nodes)
         late = next(n for n in reversed(nodes) if n.node_id not in (1, self.console_node) and not state(n)["scepter"])
         online = [n for n in nodes if n is not late]
-        path = self.swagger_client.pdisk_info(late.node_id)["PDiskStateInfo"][0]["Path"]
+        paths = {n.node_id: self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0]["Path"] for n in nodes}
         late.stop()
         del policy["enable_distconf_commit_barrier"]
         replace()
-        converged(online)
+        disabled = converged(online)
         for node in online:
             node.force_stop()
         for node in online:
+            verify_disk(node, disabled)
             node.binary_path = previous
             node.start()
-        converged(online)
+        converged(online, disabled)
         policy["automatic_state_storage_management"] = True
         replace()
-        converged(online)
+        expected = converged(online)
 
         late.start()
-        converged(nodes)
-        expected = state(nodes[0])["configs"]["committed"]["generation"]
+        converged(nodes, expected)
         late.stop()
-        result = yatest.common.execute([binary, "admin", "blobstorage", "disk", "metadata", "read", path, "--json"])
-        record = json.loads(result.std_out)
-        assert not {"AcceptedBallot", "PromisedBallot", "CommitPendingFingerprint", "ProposedStorageConfig"}.intersection(record)
-        assert int(record["CommittedStorageConfig"]["Generation"]) == expected
+        verify_disk(late, expected)
         late.binary_path = previous
         late.start()
-        converged(nodes)
+        converged(nodes, expected)
         policy["automatic_state_storage_management"] = False
         replace()
         converged(nodes)

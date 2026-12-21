@@ -583,6 +583,22 @@ namespace NKikimr::NStorage {
         Finish(status, reason, {}, !retry);
     }
 
+    std::vector<TSuccessfulDisk> TInvokeRequestHandlerActor::GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
+            const TStorageConfigMeta& expected, bool includeOlder) {
+        std::vector<TSuccessfulDisk> disks;
+        for (const auto& item : collected.GetCommittedConfigs()) {
+            const auto& config = item.GetConfig();
+            if (TStorageConfigMeta(config) == expected || (includeOlder && config.GetGeneration()
+                    && config.GetGeneration() < expected.GetGeneration())) {
+                for (const auto& disk : item.GetDisks()) {
+                    disks.emplace_back(disk.GetNodeId(), disk.GetPath(),
+                        disk.HasGuid() ? std::make_optional(disk.GetGuid()) : std::nullopt);
+                }
+            }
+        }
+        return disks;
+    }
+
     void TInvokeRequestHandlerActor::CollectCommittedConfig() {
         auto needsRecovery = [this] {
             return !Self->IsBridged() && (Self->ConfigRecoveryRequired
@@ -654,15 +670,7 @@ namespace NKikimr::NStorage {
             if (recoveryGeneration != Self->ConfigRecoveryGeneration || (metadataOnly && op.FullCommitConfirmationNeeded)) {
                 return;
             }
-            std::vector<TSuccessfulDisk> successfulDisks;
-            for (const auto& item : committedConfigs) {
-                if (item.GetConfig().GetGeneration() == expected.GetGeneration()) {
-                    for (const auto& disk : item.GetDisks()) {
-                        successfulDisks.emplace_back(disk.GetNodeId(), disk.GetPath(),
-                            disk.HasGuid() ? std::make_optional(disk.GetGuid()) : std::nullopt);
-                    }
-                }
-            }
+            auto successfulDisks = GetCommittedDisks(res->GetCollectConfigs(), expected);
             const auto& config = *ConfigAwaitingCommit;
             const bool committedQuorum = HasConfigQuorum(config, successfulDisks, TBridgePileId(), *Self->Cfg)
                 && (!IsVotingExit(config) || HasCommitQuorum(config, GetConfigVoters(config), successfulDisks, *Self->Cfg));

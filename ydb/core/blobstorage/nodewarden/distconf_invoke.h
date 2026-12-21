@@ -211,6 +211,8 @@ namespace NKikimr::NStorage {
         void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
         void ReplaceStorageConfigExecute();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
+        static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
+            const TStorageConfigMeta& expected, bool includeOlder = false);
         void RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason);
         void FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed);
         void CollectCommittedConfig();

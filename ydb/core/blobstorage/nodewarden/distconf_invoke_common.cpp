@@ -789,23 +789,35 @@ namespace NKikimr::NStorage {
                     *check.MutableVotingLayout()->AddDisks() = disk;
                 }
             }
-            if (check.HasVotingLayout()) {
+            const bool exit = !config->GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+            if (exit || check.HasVotingLayout()) {
                 check.MutableCollectConfigs()->SetMetadataOnly(true);
-                const auto& disk = check.GetVotingLayout().GetDisks(0);
+                const auto spare = check.HasVotingLayout() ? std::make_optional(check.GetVotingLayout().GetDisks(0)) : std::nullopt;
                 const TStorageConfigMeta base(*Self->StorageConfig);
                 auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
-                return IssueScatterTask(std::move(check), [this, disk, base, config = *config, mindPrev,
+                return IssueScatterTask(std::move(check), [this, spare, base, config = *config, mindPrev,
                         savedBase = std::move(savedBase), fromBootstrap](TEvGather* res) mutable {
                     if (base != TStorageConfigMeta(*Self->StorageConfig) || !Self->HasPreparedBallot()) {
-                        throw TExRace() << "Configuration changed while checking the new voter";
+                        throw TExRace() << "Configuration changed while checking configuration disks";
                     }
-                    for (const auto& group : res->GetCollectConfigs().GetCommittedConfigs()) {
-                        if (TStorageConfigMeta(group.GetConfig()) == base && std::ranges::any_of(group.GetDisks(),
-                                [&](const auto& candidate) { return candidate.HasGuid() && SameConfigVoter(candidate, disk); })) {
-                            return StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap);
+                    const auto& collected = res->GetCollectConfigs();
+                    if (spare) {
+                        const bool ready = std::ranges::any_of(collected.GetCommittedConfigs(), [&](const auto& group) {
+                            return TStorageConfigMeta(group.GetConfig()) == base && std::ranges::any_of(group.GetDisks(),
+                                [&](const auto& disk) { return disk.HasGuid() && SameConfigVoter(disk, *spare); });
+                        });
+                        if (!ready) {
+                            throw TExNoQuorum() << "New voter must first persist the current configuration as a spare";
+                        }
+                    } else {
+                        // Empty disks need RequireFresh to install the exit. Once voting stops,
+                        // RequireFresh itself needs a legacy quorum of nonempty disks.
+                        auto disks = GetCommittedDisks(collected, base, /*includeOlder=*/true);
+                        if (!HasConfigQuorum(config, disks, TBridgePileId(), *Self->Cfg)) {
+                            throw TExNoQuorum() << "No legacy quorum of nonempty disks to disable configuration voting";
                         }
                     }
-                    throw TExNoQuorum() << "New voter must first persist the current configuration as a spare";
+                    StartPropositionImpl(&config, mindPrev, savedBase ? &*savedBase : nullptr, fromBootstrap);
                 });
             }
         }

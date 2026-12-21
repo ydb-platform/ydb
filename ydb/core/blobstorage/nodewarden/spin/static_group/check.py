@@ -49,6 +49,8 @@ CASES = {
     "rollback_with_promise": ("rollback", "KEEP_PROMISE", "observed promises"),
     "rollback_prepare_only": ("rollback", "PREPARE_ONLY", "installed"),
     "rollback_late_write": ("rollback", "LATE_WRITE", "observed installed"),
+    "rollback_after_expand": ("exit_after_expand", "", None),
+    "rollback_without_exit_check": ("exit_after_expand", "SKIP_EXIT_CHECK", "installed>"),
     "rollback_catchup": ("catchup", "", None),
     "rollback_without_fresh": ("catchup", "SKIP_FRESH", "target==5"),
     "rollback_without_cas": ("catchup", "SKIP_CAS", "accepted==7"),

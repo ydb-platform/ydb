@@ -106,6 +106,13 @@ namespace NKikimr::NStorage {
         return record.HasPromisedBallot() || record.HasAcceptedBallot();
     }
 
+    inline bool ShouldStageLegacyCheckpoint(const TEvNodeWardenWriteMetadata& write,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& current) {
+        const auto& published = write.Record.GetCommittedStorageConfig();
+        return write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
+            || IsVotingConfig(current.GetCommittedStorageConfig()) || (!HasConfigBallot(current) && HasConfigBallot(write.Record)));
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
     inline auto ConfigBallotOrder(const NKikimrBlobStorage::TConfigBallot& ballot) {
         return std::pair{ballot.GetRound(), ActorIdFromProto(ballot.GetRootId())};

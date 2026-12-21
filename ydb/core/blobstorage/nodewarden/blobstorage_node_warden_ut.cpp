@@ -2791,11 +2791,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
         const TString original = previous.SerializeAsString();
         enum class EReply { Unavailable, NotFresh, Newer, Advance, Confirmed };
-        bool restarted = false;
-        for (auto reply : {EReply::Unavailable, EReply::NotFresh, EReply::Newer, EReply::Advance, EReply::Advance, EReply::Confirmed}) {
-            if (!voter && reply == EReply::Advance) {
-                continue;
-            }
+        const auto attempt = [&](EReply reply) {
             const auto client = runtime.AllocateEdgeActor(1);
             runtime.Send(new IEventHandle(warden, client, new TWrite(path, checkpoint, true)), 1);
             if (state == EReplicaState::MissedVotingExit) {
@@ -2873,13 +2869,19 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     config->SetGeneration(parent.GetGeneration() + 1);
                     NStorage::SetStorageConfigParent(*config, parent);
                     NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
-                    if (!std::exchange(restarted, true)) {
-                        pdisk = runtime.AllocateEdgeActor(1);
-                        runtime.RegisterService(MakeBlobStoragePDiskID(1, id), pdisk);
-                    }
                 }
             }
+        };
+        attempt(EReply::Unavailable);
+        attempt(EReply::NotFresh);
+        attempt(EReply::Newer);
+        if (voter) {
+            attempt(EReply::Advance);
+            pdisk = runtime.AllocateEdgeActor(1);
+            runtime.RegisterService(MakeBlobStoragePDiskID(1, id), pdisk);
+            attempt(EReply::Advance);
         }
+        attempt(EReply::Confirmed);
     }
 
     CUSTOM_UNIT_TEST(EmptyReplicaRequiresFreshPublicationBeforeCAS) {

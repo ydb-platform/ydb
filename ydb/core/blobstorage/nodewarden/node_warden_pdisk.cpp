@@ -1160,8 +1160,7 @@ namespace NKikimr::NStorage {
                         return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::OK, false,
                             ECheckpointRetry::Uncertain, existingPromise ? vote.Ballot.GetRound() : 0);
                     }
-                } else if (write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
-                        || IsVotingConfig(record.GetCommittedStorageConfig()) || (!HasConfigBallot(record) && HasConfigBallot(write.Record)))) {
+                } else if (ShouldStageLegacyCheckpoint(write, record)) {
                     if (TStorageConfigMeta(record.GetCommittedStorageConfig()) == TStorageConfigMeta(published)
                             && !HasConfigBallot(record) && !record.HasProposedStorageConfig() && record.GetCommitPendingFingerprint().empty()
                             && TDistributedConfigKeeper::CheckFingerprint(record.GetCommittedStorageConfig())) {

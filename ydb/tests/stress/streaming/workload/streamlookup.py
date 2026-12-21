@@ -111,7 +111,6 @@ def validate_result(
 class StreamLookupWorkload:
     def __init__(self, workload: Workload, monitoring_endpoints: Iterable[str] = (), seed: int = 0):
         self.workload = workload
-        self.pool = workload.pool
         self.driver = workload.driver
         self.prefix = workload.prefix
         self.database = workload.database
@@ -128,7 +127,6 @@ class StreamLookupWorkload:
         self.batch_history: dict[int, tuple[Mapping[int, Event], tuple[Rows, ...], str | None]] = {}
         self.reader: TopicReader | None = None
         self.writers: list[TopicWriter] = []
-        self.created: dict[str, list[str]] = {"STREAMING QUERY": [], "TOPIC": [], "TABLE": []}
         self.offsets: dict[int, int] = {}
         self.sensor_peaks: dict[str, dict[str, Counter[str]]] = {
             s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS
@@ -143,15 +141,15 @@ class StreamLookupWorkload:
 
     def create_table(self, scenario: Scenario) -> None:
         store = " WITH (STORE=COLUMN)" if scenario.store == "column" else ""
-        self.pool.execute_with_retries(f"""
-            CREATE TABLE `{self.table_path(scenario)}` (
+        self.workload.create_object(
+            "TABLE",
+            self.table_path(scenario),
+            f"""(
                 tenant Uint32 NOT NULL, id Uint32 NOT NULL,
                 grp Uint32, payload Utf8, PRIMARY KEY (tenant, id)
             ){store};
-        """)
-        path = self.table_path(scenario)
-        if path not in self.created["TABLE"]:
-            self.created["TABLE"].append(path)
+        """,
+        )
         self.upsert_rows(scenario, self.rows)
 
     def table_scenarios(self) -> tuple[Scenario, ...]:
@@ -163,7 +161,7 @@ class StreamLookupWorkload:
             value = "NULL" if payload is None else json.dumps(payload)
             values.append(f"({tenant}, {key}, {group}, {value})")
         if values:
-            self.pool.execute_with_retries(f"""
+            self.workload.execute(f"""
                 UPSERT INTO `{self.table_path(scenario)}` (tenant, id, grp, payload)
                 VALUES {', '.join(values)};
             """)
@@ -173,17 +171,16 @@ class StreamLookupWorkload:
             (self.input_topic, f"WITH (min_active_partitions = {self.workload.partitions_count})"),
             (self.output_topic, f"(CONSUMER {self.consumer})"),
         ):
-            self.pool.execute_with_retries(f"CREATE TOPIC `{path}` {options};")
-            self.created["TOPIC"].append(path)
+            self.workload.create_object("TOPIC", path, f"{options};")
         for scenario in self.table_scenarios():
             self.create_table(scenario)
         for scenario in SCENARIOS:
             condition = "i.key = r.grp" if scenario.multi_match else "i.tenant = r.tenant AND i.key = r.id"
             path = f"{self.prefix}/slj_{scenario.name}"
-            if self.workload.cleanup_prefix:
-                self.created["STREAMING QUERY"].append(path)
-            self.pool.execute_with_retries(f"""
-                CREATE STREAMING QUERY `{path}` AS DO BEGIN
+            self.workload.create_object(
+                "STREAMING QUERY",
+                path,
+                f"""AS DO BEGIN
                     $input = SELECT * FROM `{self.input_topic}` WITH (
                         FORMAT='json_each_row',
                         SCHEMA (seq Uint64 NOT NULL, batch Uint64 NOT NULL,
@@ -197,9 +194,8 @@ class StreamLookupWorkload:
                     INSERT INTO `{self.output_topic}`
                     SELECT Unwrap(Yson::SerializeJson(Yson::From(TableRow()))) FROM $joined;
                 END DO;
-            """)
-            if not self.workload.cleanup_prefix:
-                self.created["STREAMING QUERY"].append(path)
+            """,
+            )
         self.reader = self.driver.topic_client.reader(self.output_topic, self.consumer)
         for i in range(self.workload.partitions_count):
             self.writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
@@ -223,8 +219,8 @@ class StreamLookupWorkload:
             messages[event["seq"] % len(messages)].append(json.dumps(event))
         for writer, batch in zip(self.writers, messages):
             if batch:
-                writer.write(batch, timeout=PROBE_TIMEOUT)
-                writer.flush(timeout=PROBE_TIMEOUT)
+                writer.write(batch, timeout=self.workload.work_timeout(PROBE_TIMEOUT))
+                writer.flush(timeout=self.workload.work_timeout(PROBE_TIMEOUT))
         return events
 
     def read_result(self) -> Result:
@@ -244,7 +240,7 @@ class StreamLookupWorkload:
         remaining = {
             (s.name, seq): expected_rows(s, event, self.rows) for s in SCENARIOS for seq, event in events.items()
         }
-        deadline = time.monotonic() + PROBE_TIMEOUT
+        deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
         while remaining and time.monotonic() < deadline:
             try:
                 result = self.read_result()
@@ -326,7 +322,7 @@ class StreamLookupWorkload:
         updated[TABLE_ROWS] = (0, TABLE_ROWS // 2, "inserted-128")
         for scenario in self.table_scenarios():
             self.upsert_rows(scenario, {1: updated[1], TABLE_ROWS: updated[TABLE_ROWS]})
-            self.pool.execute_with_retries(f"DELETE FROM `{self.table_path(scenario)}` WHERE tenant=0 AND id=2;")
+            self.workload.execute(f"DELETE FROM `{self.table_path(scenario)}` WHERE tenant=0 AND id=2;")
         self.rows = updated
         self.wait_for_refresh()
         self.probe()
@@ -337,7 +333,7 @@ class StreamLookupWorkload:
         old_rows = table_rows()
         scenarios = {s.name: s for s in SCENARIOS}
         stable_since = None
-        deadline = time.monotonic() + PROBE_TIMEOUT
+        deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
         while time.monotonic() < deadline:
             events = self.send_batch()
             self.remember_batch(events, (old_rows, self.rows))
@@ -390,14 +386,14 @@ class StreamLookupWorkload:
         path = self.query_path(scenario)
 
         def state():
-            rows = self.pool.execute_with_retries(
+            rows = self.workload.execute(
                 f"SELECT RetryCount, Issues FROM `.sys/streaming_queries` WHERE Path='{path}'"
             )[0].rows
             assert len(rows) == 1, rows
             return rows[0]
 
         before = state()
-        self.pool.execute_with_retries(f"DROP TABLE `{self.table_path(scenario)}`;")
+        self.workload.execute(f"DROP TABLE `{self.table_path(scenario)}`;")
         # Consumed output does not imply checkpointed input. Recovery may
         # replay any earlier batch during the CREATE/UPSERT gap, and its output
         # may arrive after the table has been populated again. Scope this
@@ -406,7 +402,8 @@ class StreamLookupWorkload:
             self.batch_history[batch] = (events, versions, scenario.name)
         try:
             events = self.send_batch()
-            deadline = time.monotonic() + PROBE_TIMEOUT
+            deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
+            after = before
             while time.monotonic() < deadline:
                 after = state()
                 table_error = any(
@@ -428,7 +425,9 @@ class StreamLookupWorkload:
         counts: Counter[str] = Counter()
         paths = {self.query_path(s): s.name for s in SCENARIOS}
         for endpoint in self.monitoring_endpoints:
-            with urlopen(endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=10) as response:
+            with urlopen(
+                endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=self.workload.work_timeout(10)
+            ) as response:
                 data = json.load(response)
             for metric in data.get("metrics", data.get("sensors", [])):
                 labels = metric["labels"]
@@ -442,7 +441,7 @@ class StreamLookupWorkload:
         return counts
 
     def retry_counts(self) -> dict[str, int]:
-        rows = self.pool.execute_with_retries(
+        rows = self.workload.execute(
             f"SELECT Path, RetryCount FROM `.sys/streaming_queries` "
             f"WHERE Path LIKE '{self.database}/{self.prefix}/slj_%'"
         )[0].rows
@@ -456,7 +455,7 @@ class StreamLookupWorkload:
         initial = self.completed_checkpoints()
         retries = self.retry_counts()
         assert len(retries) == len(SCENARIOS), retries
-        deadline = time.monotonic() + PROBE_TIMEOUT
+        deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
         while True:
             current = self.completed_checkpoints()
             current_retries = self.retry_counts()
@@ -496,7 +495,9 @@ class StreamLookupWorkload:
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}
         paths = {self.query_path(s): s.name for s in SCENARIOS}
         for endpoint in self.monitoring_endpoints:
-            with urlopen(endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=10) as response:
+            with urlopen(
+                endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=self.workload.work_timeout(10)
+            ) as response:
                 data = json.load(response)
             for metric in data.get("metrics", data.get("sensors", [])):
                 labels = metric["labels"]
@@ -543,12 +544,5 @@ class StreamLookupWorkload:
             except Exception as error:
                 logger.exception("SLJ handle cleanup failed")
                 errors.append(error)
-        for kind, paths in self.created.items():
-            for path in reversed(paths):
-                try:
-                    self.workload.execute_drop(f"DROP {kind} IF EXISTS `{path}`;")
-                except Exception as error:
-                    logger.exception("SLJ cleanup failed for %s %s", kind, path)
-                    errors.append(error)
         if errors:
             raise errors[0]

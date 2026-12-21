@@ -3,15 +3,21 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 
 import ydb
-from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
+from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool, maybe_extended_retry_settings
 import time
 import random
 import logging
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .streamlookup import StreamLookupWorkload
 
 logger = logging.getLogger(__name__)
+
+
+# The runner starts its timer before the process starts. Leave time for startup
+# and driver shutdown as well as a separate window for schema cleanup.
+SHUTDOWN_RESERVE = 10
+CLEANUP_RESERVE = 45
 
 
 class Workload:
@@ -27,11 +33,15 @@ class Workload:
         streamlookup: bool = False,
         row_only_joins: bool = False,
         cleanup_prefix: bool = False,
+        runner_grace_seconds: Optional[int] = None,
     ):
-        self.drop_statements = []
+        self.created = {"STREAMING QUERY": [], "TABLE": [], "EXTERNAL DATA SOURCE": [], "TOPIC": []}
         self.cleanup_prefix = cleanup_prefix
-        # Reserve time for pool and driver shutdown within the runner's 180s grace period.
-        self.cleanup_deadline = time.monotonic() + duration + 150
+        self.runner_managed = runner_grace_seconds is not None
+        self.cleanup_deadline = float("inf")
+        if self.runner_managed:
+            self.cleanup_deadline = time.monotonic() + duration + runner_grace_seconds - SHUTDOWN_RESERVE
+        self.work_deadline = self.cleanup_deadline - CLEANUP_RESERVE
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -49,82 +59,132 @@ class Workload:
         self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed) if streamlookup else None
         logger.info("Workload::init")
 
+    def work_timeout(self, limit=float("inf")):
+        remaining = self.work_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Streaming workload deadline reached, reserving time for cleanup")
+        return min(limit, remaining)
+
+    def execute(self, sql):
+        if not self.runner_managed:
+            return self.pool.execute_with_retries(sql)
+
+        # Preserve the stress retry policy while there is room for another
+        # backoff, session checkout and RPC. The SDK calls this hook before sleep.
+        retries = maybe_extended_retry_settings() or ydb.RetrySettings()
+        timeout = self.work_timeout(60) / 2
+        retries.max_session_acquire_timeout = min(5, timeout)
+        attempt = 0
+
+        def check_retry(error):
+            nonlocal attempt
+            backoff = max(
+                policy.slot_duration * (1 << min(attempt, policy.ceiling))
+                for policy in (retries.fast_backoff, retries.slow_backoff)
+            )
+            attempt += 1
+            if time.monotonic() + backoff + retries.max_session_acquire_timeout + timeout >= self.work_deadline:
+                raise error
+
+        retries.on_ydb_error_callback = check_retry
+        return self.pool.execute_with_retries(
+            sql, retry_settings=retries, settings=ydb.BaseRequestSettings().with_timeout(timeout)
+        )
+
+    def create_object(self, kind, path, definition):
+        # CREATE may persist the object even if the acknowledgement is lost.
+        # In a shared directory only a successful CREATE establishes ownership.
+        paths = self.created[kind]
+        if self.cleanup_prefix and path not in paths:
+            paths.append(path)
+        self.execute(f"CREATE {kind} `{path}` {definition}")
+        if not self.cleanup_prefix and path not in paths:
+            paths.append(path)
+
     def create_topics(self):
         logger.info("Workload::create_topics")
-        self.pool.execute_with_retries(f"""
-                CREATE TOPIC `{self.input_topic}` WITH (min_active_partitions = {self.partitions_count}, retention_period = Interval('PT1H'));
-            """)
-        self.drop_statements.append(f"DROP TOPIC IF EXISTS `{self.input_topic}`;")
-        self.pool.execute_with_retries(f"""
-                CREATE TOPIC `{self.output_topic}` (CONSUMER {self.consumer_name}) WITH (retention_period = Interval('PT12H'));
-            """)
-        self.drop_statements.append(f"DROP TOPIC IF EXISTS `{self.output_topic}`;")
+        self.create_object(
+            "TOPIC",
+            self.input_topic,
+            f"WITH (min_active_partitions = {self.partitions_count}, retention_period = Interval('PT1H'));",
+        )
+        self.create_object(
+            "TOPIC", self.output_topic, f"(CONSUMER {self.consumer_name}) WITH (retention_period = Interval('PT12H'));"
+        )
 
     def create_external_data_source(self):
         logger.info("Workload::create_external_data_source")
-        self.pool.execute_with_retries(f"""
-                CREATE EXTERNAL DATA SOURCE `{self.prefix}/source_name` WITH (
+        self.create_object(
+            "EXTERNAL DATA SOURCE",
+            f"{self.prefix}/source_name",
+            f"""WITH (
                     SOURCE_TYPE="Ydb",
                     LOCATION="{self.endpoint}",
                     DATABASE_NAME="{self.database}",
                     AUTH_METHOD="NONE");
-            """)
-
-        self.drop_statements.append(f"DROP EXTERNAL DATA SOURCE IF EXISTS `{self.prefix}/source_name`;")
+            """,
+        )
 
     def create_table(self):
         logger.info("Workload::create_table")
-        self.pool.execute_with_retries(f"""
-                CREATE TABLE `{self.prefix}/table_name` (
+        self.create_object(
+            "TABLE",
+            f"{self.prefix}/table_name",
+            """(
                     key Utf8,
                     value Utf8,
                     PRIMARY KEY (key)
                 );
-            """)
-        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/table_name`;")
-        self.pool.execute_with_retries(f"""
+            """,
+        )
+        self.execute(f"""
                 UPSERT INTO `{self.prefix}/table_name` (key, value) VALUES ('key1', 'value1');
             """)
 
     def create_join_tables(self):
         logger.info("Workload::create_join_tables")
-        self.pool.execute_with_retries(f"""
-                CREATE TABLE `{self.prefix}/join_row_table` (
+        self.create_object(
+            "TABLE",
+            f"{self.prefix}/join_row_table",
+            """(
                     level Utf8,
                     descr Utf8,
                     PRIMARY KEY (level)
                 );
-            """)
-        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/join_row_table`;")
-        self.pool.execute_with_retries(f"""
-                CREATE TABLE `{self.lookup_table}` (
+            """,
+        )
+        self.create_object(
+            "TABLE",
+            self.lookup_table,
+            f"""(
                     level Utf8 NOT NULL,
                     descr Utf8,
                     PRIMARY KEY (level)
                 ) WITH (
                     STORE = {self.lookup_store}
                 );
-            """)
-        self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.lookup_table}`;")
-        self.pool.execute_with_retries(f"""
+            """,
+        )
+        self.execute(f"""
                 UPSERT INTO `{self.prefix}/join_row_table` (level, descr) VALUES ('error', 'row-descr');
             """)
-        self.pool.execute_with_retries(f"""
+        self.execute(f"""
                 UPSERT INTO `{self.lookup_table}` (level, descr) VALUES ('error', 'col-descr');
             """)
 
     def create_output_tables(self):
         logger.info("Workload::create_output_tables")
         for suffix in ('ext', 'loc'):
-            self.pool.execute_with_retries(f"""
-                    CREATE TABLE `{self.prefix}/output_table_{suffix}` (
+            self.create_object(
+                "TABLE",
+                f"{self.prefix}/output_table_{suffix}",
+                """(
                         ts Utf8 NOT NULL,
                         error_count Uint64,
                         PRIMARY KEY (ts)
                     );
-                """)
-
-            self.drop_statements.append(f"DROP TABLE IF EXISTS `{self.prefix}/output_table_{suffix}`;")
+                """,
+            )
 
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")
@@ -132,12 +192,10 @@ class Workload:
         suffix = 'ext' if external else 'loc'
         output_table = f"{self.prefix}/output_table_{suffix}"
         query_name = f"{self.prefix}/query_name_{suffix}"
-        drop_query = f"DROP STREAMING QUERY IF EXISTS `{query_name}`;"
-        # A failed CREATE can still persist the query. Only pre-register a drop in our own directory.
-        if self.cleanup_prefix:
-            self.drop_statements.append(drop_query)
-        self.pool.execute_with_retries(f"""
-                CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
+        self.create_object(
+            "STREAMING QUERY",
+            query_name,
+            f"""AS DO BEGIN
                 $precompute_data = SELECT value FROM `{self.prefix}/table_name` LIMIT 1;
 
                 $input = (
@@ -175,13 +233,11 @@ class Workload:
                 UPSERT INTO `{output_table}`
                 SELECT Unwrap(CAST(ts || "{suffix}" AS Utf8)) AS ts, error_count FROM $number_errors;
                 END DO;
-            """)
-
-        if not self.cleanup_prefix:
-            self.drop_statements.append(drop_query)
+            """,
+        )
 
     def check_status(self):
-        result_sets = self.pool.execute_with_retries(
+        result_sets = self.execute(
             f"SELECT Status FROM `.sys/streaming_queries` WHERE Path LIKE '{self.database}/{self.prefix}/query_name%'"
         )
         assert len(result_sets) == 1
@@ -194,6 +250,8 @@ class Workload:
 
     def write_to_input_topic(self) -> None:
         deadline = time.monotonic() + self.duration
+        if deadline > self.work_deadline:
+            raise TimeoutError("Streaming setup left insufficient time for traffic and cleanup")
         if self.slj is None:
             self.produce_input(deadline)
             return
@@ -222,6 +280,7 @@ class Workload:
 
         try:
             while time.monotonic() < deadline:
+                self.work_timeout()
                 if lookup is not None and lookup.done():
                     lookup.result()
                 for writer in writers:
@@ -231,21 +290,21 @@ class Workload:
                         messages.append(f'{{"time": {int(time.time() * 1000000)}, "level": "{level}"}}')
                     try:
                         writer.write(messages, timeout=0.5)
-                        writer.flush()
+                        writer.flush(timeout=self.work_timeout() if self.runner_managed else None)
                     except Exception:
                         pass
 
                 direct_level = "error" if random.choice([True, False]) else "warn"
                 direct_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{direct_level}"}}'
                 try:
-                    self.pool.execute_with_retries(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
+                    self.execute(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
                 except Exception as e:
                     logger.error(f"Failed to write into local topic: {e}")
 
                 external_level = "error" if random.choice([True, False]) else "warn"
                 external_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{external_level}"}}'
                 try:
-                    self.pool.execute_with_retries(
+                    self.execute(
                         f"INSERT INTO `{self.prefix}/source_name`.`{self.input_topic}` SELECT @@{external_message}@@;"
                     )
                 except Exception as e:
@@ -253,7 +312,7 @@ class Workload:
 
         finally:
             for writer in writers:
-                writer.close(flush=False)
+                writer.close(flush=False, timeout=2 if self.runner_managed else None)
 
         logger.info("Workload::write_to_input_topic end")
 
@@ -262,8 +321,9 @@ class Workload:
         count = 0
         with self.driver.topic_client.reader(self.output_topic, self.consumer_name) as reader:
             while True:
+                timeout = self.work_timeout(self.receive_message_timeout_sec)
                 try:
-                    reader.receive_message(timeout=self.receive_message_timeout_sec)
+                    reader.receive_message(timeout=timeout)
                     count += 1
                 except TimeoutError:
                     break
@@ -274,9 +334,7 @@ class Workload:
     def check_output_tables(self):
         logger.info("Workload::check_output_tables")
         for suffix in ('ext', 'loc'):
-            result_sets = self.pool.execute_with_retries(
-                f"SELECT COUNT(*) AS cnt FROM `{self.prefix}/output_table_{suffix}`"
-            )
+            result_sets = self.execute(f"SELECT COUNT(*) AS cnt FROM `{self.prefix}/output_table_{suffix}`")
             count = result_sets[0].rows[0].cnt
             expected = self.duration - 30  # Group by HOP 1s - checkpoint duration
             if count < expected * 0.7:
@@ -294,12 +352,15 @@ class Workload:
         if self.slj is not None:
             self.slj.setup()
         self.write_to_input_topic()
+        self.work_timeout()
         if self.slj is not None:
             self.slj.check_lookup_error()
             self.slj.finish()
+            self.work_timeout()
             self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()
+        self.work_timeout()
 
     def cleanup_timeout(self, limit):
         remaining = self.cleanup_deadline - time.monotonic()
@@ -322,18 +383,20 @@ class Workload:
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
             first_error = None
-            if self.slj is not None:
-                try:
-                    self.slj.close()
-                except Exception as error:
-                    first_error = error
-            for statement in reversed(self.drop_statements):
-                try:
-                    self.execute_drop(statement)
-                except Exception as error:
-                    logger.exception("Cleanup failed for %s", statement)
-                    if first_error is None:
-                        first_error = error
+            # Stop all queries (including SLJ) before spending time on handles or data.
+            for kind, paths in self.created.items():
+                for path in reversed(paths):
+                    statement = f"DROP {kind} IF EXISTS `{path}`;"
+                    try:
+                        self.execute_drop(statement)
+                    except Exception as error:
+                        logger.exception("Cleanup failed for %s", statement)
+                        first_error = first_error or error
+                if kind == "STREAMING QUERY" and self.slj is not None:
+                    try:
+                        self.slj.close()
+                    except Exception as error:
+                        first_error = first_error or error
             if self.cleanup_prefix:
                 try:
                     self.driver.scheme_client.remove_directory(

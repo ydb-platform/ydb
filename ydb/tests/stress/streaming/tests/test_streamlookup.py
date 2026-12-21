@@ -34,6 +34,7 @@ def test_validator_rejects_incorrect_results(right_id: int | None, payload: str 
 
 def make_workload(results: Iterable[slj.Result]) -> slj.StreamLookupWorkload:
     workload = object.__new__(slj.StreamLookupWorkload)
+    workload.workload = SimpleNamespace(work_deadline=float("inf"), work_timeout=lambda limit: limit)
     workload.rows: slj.Rows = slj.table_rows()
     workload.batch = 0
     workload.batch_history = {}
@@ -292,26 +293,22 @@ def test_final_probe_accepts_one_any_match(monkeypatch: pytest.MonkeyPatch):
     final_workload(monkeypatch, []).finish()
 
 
-def test_partial_setup_cleanup_continues_after_drop_failure():
-    workload = make_workload([])
-    workload.writers = []
-    workload.reader = None
-    workload.created = {"STREAMING QUERY": ["query"], "TOPIC": ["topic"], "TABLE": ["table"]}
-    dropped = []
+def test_final_checkpoints_respect_workload_deadline(monkeypatch: pytest.MonkeyPatch):
+    workload = final_workload(monkeypatch, [])
+    workload.workload.work_deadline = 2
+    now = [0]
+    monkeypatch.setattr(slj.time, "monotonic", lambda: now[0])
+    workload.completed_checkpoints = lambda: slj.Counter(any=1)
 
-    def drop(sql: str) -> None:
-        dropped.append(sql)
-        if "QUERY" in sql:
-            raise RuntimeError("drop failed")
+    def wait():
+        now[0] += 1
+        raise TimeoutError
 
-    workload.workload = SimpleNamespace(execute_drop=drop)
-    with pytest.raises(RuntimeError, match="drop failed"):
-        workload.close()
-    assert dropped == [
-        "DROP STREAMING QUERY IF EXISTS `query`;",
-        "DROP TOPIC IF EXISTS `topic`;",
-        "DROP TABLE IF EXISTS `table`;",
-    ]
+    workload.probe = lambda: None
+    workload.read_result = wait
+    with pytest.raises(AssertionError, match="final checkpoints stalled"):
+        workload.finish()
+    assert now[0] == 2
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -364,9 +361,7 @@ def test_recovery_allows_empty_table_for_older_batches_only_in_error_query(monke
     workload.batch_history[0] = ({1: {"key": 1, "tenant": 1}}, (workload.rows,), None)
     workload.batch = 1
     states = iter([SimpleNamespace(RetryCount=0, Issues=""), SimpleNamespace(RetryCount=1, Issues="table missing")])
-    workload.pool = SimpleNamespace(
-        execute_with_retries=lambda sql: [SimpleNamespace(rows=[next(states)])] if sql.startswith("SELECT") else None
-    )
+    workload.workload.execute = lambda sql: [SimpleNamespace(rows=[next(states)])] if sql.startswith("SELECT") else None
     workload.send_batch = lambda: {}
     workload.create_table = lambda scenario: None
     workload.receive_batch = lambda events, restoring: None

@@ -44,6 +44,11 @@ if __name__ == '__main__':
         action='store_true',
         help='The prefix belongs exclusively to this attempt. Remove it on exit.',
     )
+    parser.add_argument(
+        '--runner-grace-seconds',
+        type=int,
+        help='Extra time allowed by the external runner for setup, validation and cleanup',
+    )
     args = parser.parse_args()
 
     with Workload(
@@ -57,5 +62,6 @@ if __name__ == '__main__':
         streamlookup=args.streamlookup,
         row_only_joins=args.row_only_joins,
         cleanup_prefix=args.cleanup_prefix,
+        runner_grace_seconds=args.runner_grace_seconds,
     ) as workload:
         workload.loop()

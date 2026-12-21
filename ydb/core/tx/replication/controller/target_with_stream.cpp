@@ -278,8 +278,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         return;
     }
 
-    const bool sourceUnverified = IsSchemaSync(replication->GetConfig()) && !replication->IsSourceVerified()
-        && replication->GetDesiredState() != TReplication::EState::Done;
+    const bool sourceUnverified = IsSchemaSync(replication->GetConfig()) && !replication->IsSourceVerified();
     if (GetStreamState() == EStreamState::Creating && sourceUnverified) {
         // A queued or retrying create must not reach a source no round has checked on this connection.
         Reset(StreamCreator);
@@ -306,12 +305,12 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
             return;
         }
 
-        if (!StreamCreator && (!replication->GetYdbProxy() || !replication->IsSourceVerified())
+        if (!StreamCreator && (!replication->GetYdbProxy() || (sourceUnverified && replication->IsSourceCheckFailed()))
             && IsSchemaSync(replication->GetConfig())
             && replication->GetDesiredState() == TReplication::EState::Done
             && replication->GetState() != TReplication::EState::Removing)
         {
-            // DONE runs no rounds, so a create no round has verified on this connection is cancelled.
+            // DONE waits for the source check; without a connection, or when the check fails, the create is cancelled.
             if (!CreateCanceller) {
                 YDB_LOG_WARN_CTX(ctx, "Source stream create cancelled: DONE has no verified source connection",
                     {"rid", replication->GetId()},

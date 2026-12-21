@@ -56,6 +56,9 @@ public:
         if (result.SourceMismatch) {
             Replication->RevokeSourceVerified();
         }
+        if (!result.Success && Replication->GetDesiredState() == TReplication::EState::Done) {
+            Replication->SetSourceCheckFailed();
+        }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)

@@ -638,9 +638,12 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
     }
 
     // A parked table defers DONE until its index target leaves; that target's stream create result arrives after DONE.
-    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTable) {
+    void DoneWaitsForIndexStreamCreate(bool reboot) {
         TSchemaSyncEnv env;
         ParkIndexTargetWithStreamCreate(env);
+        if (reboot) {
+            env.RebootController(); // DONE checks the source before the create goes on
+        }
         Sleep(TDuration::Seconds(3));
         auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
@@ -658,8 +661,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
-    // DONE runs no rounds: after a restart the pending create is cancelled, not sent to an unverified source.
-    Y_UNIT_TEST(DoneAfterRebootCancelsUnverifiedIndexStreamCreate) {
+    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTable) {
+        DoneWaitsForIndexStreamCreate(false);
+    }
+
+    Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot) {
+        DoneWaitsForIndexStreamCreate(true);
+    }
+
+    // After a restart DONE checks the source: another database fails the check and the pending create is cancelled.
+    Y_UNIT_TEST(DoneAfterRebootOnAnotherSourceCancelsIndexStreamCreate) {
         TSchemaSyncEnv env;
         ParkIndexTargetWithStreamCreate(env);
         // The endpoint now reaches another database with the same paths.
@@ -688,6 +699,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
+    }
+
+    size_t CreatingStreams(TSchemaSyncEnv& env) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SrcStreams range '('State) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        size_t creating = 0;
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            creating += rows.GetList(i).GetStruct(0).GetOptional().GetUint32()
+                == static_cast<ui8>(TReplication::EStreamState::Creating);
+        }
+        return creating;
+    }
+
+    // A source that does not answer fails DONE's check: the create is cancelled, never sent to it.
+    Y_UNIT_TEST(DoneWithUnreachableSourceCancelsIndexStreamCreate) {
+        TSchemaSyncEnv env;
+        ParkIndexTargetWithStreamCreate(env);
+        UNIT_ASSERT_VALUES_EQUAL(CreatingStreams(env), 1);
+        SetSourceEndpoint(env, TSchemaSyncEnv::UnreachableEndpoint);
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return CreatingStreams(env) == 0;
+        }, "create cancelled", TDuration::Seconds(120));
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "TRANSPORT_UNAVAILABLE");
+
+        // The stream drop after it still waits for the source, as before; once it answers, DONE completes.
+        SetSourceEndpoint(env, env.Source.GetEndpoint());
+        env.RebootController();
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            env.PokeDropStreamQueue();
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 

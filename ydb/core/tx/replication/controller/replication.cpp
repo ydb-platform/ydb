@@ -248,16 +248,19 @@ class TReplication::TImpl: public TLagProvider {
     }
 
     void ProgressSchemaSync(const TActorContext& ctx) {
-        if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
+        if (SchemaPoller || !YdbProxy) {
             return;
         }
         bool verifyOnly = false;
-        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
-            // A paused replication runs no walks, but a stream create still needs its source checked.
+        const bool done = DesiredState == EState::Done;
+        if (done || (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused))) {
+            // PAUSED and DONE run no walks, but a stream create still needs its source checked.
             const bool createWaits = AnyOf(Targets, [](const auto& target) {
                 return target.second->GetStreamState() == EStreamState::Creating;
             });
-            if (SourceVerifiedRevision == CredentialsRevision || !createWaits) {
+            if (SourceVerifiedRevision == CredentialsRevision || !createWaits
+                || (done && SourceCheckFailedRevision == CredentialsRevision))
+            {
                 return;
             }
             verifyOnly = true;
@@ -440,6 +443,9 @@ public:
                 if (auto ydbProxy = MakeYdbProxyWithoutResolving()) {
                     YdbProxy = ctx.Register(ydbProxy.Release());
                 }
+            }
+            if (IsSchemaSync(Config)) {
+                ProgressSchemaSync(ctx); // a check-only round for a pending stream create
             }
             return ProgressTargets(ctx);
         }
@@ -696,6 +702,7 @@ private:
     TActorId SchemaPoller;
     ui64 SchemaPollerRevision = 0;
     std::optional<ui64> SourceVerifiedRevision;
+    std::optional<ui64> SourceCheckFailedRevision;
     ui64 SchemaRoundId = 0;
     TMonotonic NextSchemaRound;
     bool SchemaRoundScheduled = false;
@@ -1023,6 +1030,14 @@ void TReplication::RevokeSourceVerified() {
 
 bool TReplication::IsSourceVerified() const {
     return Impl->SourceVerifiedRevision == Impl->CredentialsRevision;
+}
+
+void TReplication::SetSourceCheckFailed() {
+    Impl->SourceCheckFailedRevision = Impl->SchemaPollerRevision;
+}
+
+bool TReplication::IsSourceCheckFailed() const {
+    return Impl->SourceCheckFailedRevision == Impl->CredentialsRevision;
 }
 
 void TReplication::RequestSchemaRound() {

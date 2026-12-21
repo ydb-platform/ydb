@@ -235,6 +235,7 @@ void TColumnShard::RunSchemaTx(
         case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
             const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(body.GetTruncateTable());
             TablesManager.TruncateTableOnExecute(txc.DB, version, schemeShardLocalPathId);
+            OperationsManager->BreakReadLocksForTable(schemeShardLocalPathId);
             PublishShardCounters();
             return;
         }

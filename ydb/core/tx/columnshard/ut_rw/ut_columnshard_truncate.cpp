@@ -57,6 +57,34 @@ public:
         return reader.GetRecordsCount();
     }
 
+    const TLockFeatures& GetLock(ui64 lockId) {
+        return Controller->GetTheOnlyShard()->GetOperationsManager().GetLockVerified(lockId);
+    }
+
+    std::unique_ptr<TShardReader> StartLockingScan(ui64 lockId, ui64 tableId = TableId) {
+        auto reader = std::make_unique<TShardReader>(Runtime, TTestTxConfig::TxTablet0, tableId, Snapshot);
+        reader->SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
+        reader->AddRange(MakeTestRange({ 1, 1 }, true, true, Table.Pk));
+        const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId](const auto& ev) {
+            ev->Get()->Record.SetTxId(lockId);
+            ev->Get()->Record.SetScanId(1);
+            ev->Get()->Record.SetLockTxId(lockId);
+        });
+        reader->StartScanner();
+        UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
+        UNIT_ASSERT(!reader->IsError());
+        UNIT_ASSERT(GetLock(lockId).HasReadLockForTable(TSchemeShardLocalPathId::FromRawValue(tableId)));
+        UNIT_ASSERT(!GetLock(lockId).IsBroken());
+        return reader;
+    }
+
+    void WriteUnderLock(ui64 lockId) {
+        UNIT_ASSERT(WriteData(Runtime, Sender, TxId++, TableId, MakeTestBlob({ 600, 610 }, Table.Schema), Table.Schema, true, nullptr,
+            NEvWrite::EModificationType::Replace, lockId));
+        UNIT_ASSERT(!GetLock(lockId).GetWriteOperations().empty());
+        UNIT_ASSERT(!GetLock(lockId).IsBroken());
+    }
+
     TEvPrivate::TEvWriteIndex::TPtr TakeCompaction() {
         WriteAndCommit(TableId, { 0, 100 });
         TBlockEvents<TEvPrivate::TEvWriteIndex> publication(Runtime, [](const auto& ev) {
@@ -184,6 +212,63 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         const auto truncate = shard.Truncate();
         UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(truncate), 0);
         UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 300);
+    }
+
+    Y_UNIT_TEST(TruncateBreaksRunningReadLockOnExecute) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        auto reader = shard.StartLockingScan(lockId);
+        const auto truncate = shard.ProposeTruncate();
+        UNIT_ASSERT(!shard.GetLock(lockId).IsBroken());
+
+        auto commits = shard.BlockCommitCompletion();
+        shard.ExecutePlannedTruncate(truncate);
+        UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
+        commits.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 1);
+    }
+
+    Y_UNIT_TEST(TruncateBreaksLockAfterScanFinishes) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId));
+        shard.Truncate();
+        UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
+    }
+
+    Y_UNIT_TEST(TruncateBreaksReadWriteLock) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId));
+        shard.WriteUnderLock(lockId);
+        shard.Truncate();
+        UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
+    }
+
+    Y_UNIT_TEST(TruncatePreservesWriteOnlyLock) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.WriteUnderLock(lockId);
+        shard.Truncate();
+        UNIT_ASSERT(!shard.GetLock(lockId).IsBroken());
+    }
+
+    Y_UNIT_TEST(TruncatePreservesReadLockOnAnotherTable) {
+        TTruncateShard shard({ .TableCount = 2, .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId, TableId + 1));
+        shard.Truncate();
+        UNIT_ASSERT(!shard.GetLock(lockId).IsBroken());
+    }
+
+    Y_UNIT_TEST(TruncatePreservesReadLockOnCopy) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const ui64 copyId = TableId + 1;
+        Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, TTestSchema::CopyTableTxBody(TableId, copyId, 2), shard.TxId++));
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId, copyId));
+        shard.Truncate(3);
+        UNIT_ASSERT(!shard.GetLock(lockId).IsBroken());
     }
 
     Y_UNIT_TEST(FullLoadRestoresVisibilityBetweenTruncates) {

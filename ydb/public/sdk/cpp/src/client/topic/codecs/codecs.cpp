@@ -35,6 +35,8 @@ public:
 
 namespace {
 
+constexpr std::string_view MESSAGE_ATTRIBUTE_KEY = "__key";
+
 std::string DecompressGzipData(const std::string& data) {
     TMemoryInput input(data.data(), data.size());
     TString result;
@@ -137,6 +139,13 @@ TDecompressionResult TKafkaBatchCodec::DecompressData(const std::string& data) c
             .Data = KafkaBytesToString(record.Value),
             .Meta = std::move(meta),
         });
+        auto& messageMeta = result.Messages.back().MessageMeta;
+        for (const auto& header : record.Headers) {
+            messageMeta.emplace_back(KafkaBytesToString(header.Key), KafkaBytesToString(header.Value));
+        }
+        if (record.Key) {
+            messageMeta.emplace_back(MESSAGE_ATTRIBUTE_KEY, KafkaBytesToString(record.Key));
+        }
     }
 
     return result;
@@ -173,6 +182,7 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
 
     Y_ABORT_UNLESS(ctx.Payloads.size() == ctx.CreatedAt.size());
     Y_ABORT_UNLESS(ctx.Payloads.size() == ctx.MessageKeys.size());
+    Y_ABORT_UNLESS(ctx.MessageMetadata.empty() || ctx.Payloads.size() == ctx.MessageMetadata.size());
     Y_ABORT_UNLESS(!ctx.Payloads.empty());
 
     TKafkaRecordBatch kafkaBatch;
@@ -195,6 +205,13 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
         kafkaBatch.MaxTimestamp = Max<i64>(kafkaBatch.MaxTimestamp, static_cast<i64>(ctx.CreatedAt[i].MilliSeconds()));
         if (ctx.MessageKeys[i]) {
             record.SetKey(TString{ctx.MessageKeys[i]->data(), ctx.MessageKeys[i]->size()});
+        }
+        if (!ctx.MessageMetadata.empty()) {
+            for (const auto& [key, value] : ctx.MessageMetadata[i]) {
+                if (key != MESSAGE_ATTRIBUTE_KEY) {
+                    record.AddHeader(TString{key}, TString{value});
+                }
+            }
         }
         record.Value = TKafkaRawBytes(ctx.Payloads[i].data(), ctx.Payloads[i].size());
         record.Length = record.Size(2) - NKafka::NPrivate::SizeOfVarint<TKafkaRecord::LengthMeta::Type>(0);

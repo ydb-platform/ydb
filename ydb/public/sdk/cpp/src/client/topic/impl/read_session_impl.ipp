@@ -3470,7 +3470,6 @@ requires (!UseMigrationProtocol)
     const ui64 startOffset = encodedBatch.offsets().start();
     const i64 createdAtMs = ::google::protobuf::util::TimeUtil::TimestampToMilliseconds(encodedBatch.created_at());
     const auto createTime = TInstant::MilliSeconds(createdAtMs);
-    const auto messageMeta = MakeIntrusive<TMessageMeta>();
     const auto error = GetDecompressionError(batchIndex, messageIndex);
     result.MessagesTaken = encodedBatch.messages_count();
 
@@ -3491,6 +3490,8 @@ requires (!UseMigrationProtocol)
                 continue;
             }
 
+            const auto messageMeta = MakeIntrusive<TMessageMeta>();
+            messageMeta->Fields = decompressedMsg.MessageMeta;
             TReadSessionEvent::TDataReceivedEvent::TMessageInformation messageInfo(
                 offset, batch.producer_id(), seqNo, recordCreateTime, batchWriteTimestamp,
                 meta, messageMeta, decompressedMsg.Data.size(), batch.producer_id());
@@ -3510,7 +3511,7 @@ requires (!UseMigrationProtocol)
 
         TReadSessionEvent::TDataReceivedEvent::TMessageInformation messageInfo(
             startOffset, batch.producer_id(), seqNo, createTime, batchWriteTimestamp,
-            meta, messageMeta, encodedBatch.uncompressed_size(), batch.producer_id(), encodedBatch.messages_count());
+            meta, MakeIntrusive<TMessageMeta>(), encodedBatch.uncompressed_size(), batch.producer_id(), encodedBatch.messages_count());
         messageInfo.CommitOffset = Max(startOffset, CommittedOffset);
         if (GetDoDecompress()) {
             result.Messages.emplace_back(encodedBatch.data(), error, std::move(messageInfo), partitionStream);

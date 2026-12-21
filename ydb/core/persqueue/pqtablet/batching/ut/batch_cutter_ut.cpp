@@ -66,6 +66,11 @@ TString MakeKafkaBatchPayload(NKafka::ECompressionType compression = NKafka::ECo
     batch.BaseSequence = 10;
     batch.Records.push_back(MakeKafkaRecord(5, 0, "k0", "value0"));
     batch.Records.push_back(MakeKafkaRecord(7, 1, "k1", "value1"));
+    auto& firstRecord = batch.Records.front();
+    firstRecord.AddHeader("custom", "first");
+    firstRecord.AddHeader("custom", "duplicate");
+    firstRecord.Length = firstRecord.Size(2)
+        - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(firstRecord.Length);
     batch.BatchLength = batch.Size(2)
         - sizeof(NKafka::TKafkaRecordBatch::BaseOffsetMeta::Type)
         - sizeof(NKafka::TKafkaRecordBatch::BatchLengthMeta::Type);
@@ -257,6 +262,16 @@ void AssertKafkaBatchCut(
     UNIT_ASSERT_VALUES_EQUAL(chunk1.GetSeqNo(), 11u);
     UNIT_ASSERT_VALUES_EQUAL(DecompressPayload(chunk0.GetData(), expectedCodec), "value0");
     UNIT_ASSERT_VALUES_EQUAL(DecompressPayload(chunk1.GetData(), expectedCodec), "value1");
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.MessageMetaSize(), 3u);
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.GetMessageMeta(0).key(), "custom");
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.GetMessageMeta(0).value(), "first");
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.GetMessageMeta(1).key(), "custom");
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.GetMessageMeta(1).value(), "duplicate");
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.GetMessageMeta(2).key(), "__key");
+    UNIT_ASSERT_VALUES_EQUAL(chunk0.GetMessageMeta(2).value(), "k0");
+    UNIT_ASSERT_VALUES_EQUAL(chunk1.MessageMetaSize(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(chunk1.GetMessageMeta(0).key(), "__key");
+    UNIT_ASSERT_VALUES_EQUAL(chunk1.GetMessageMeta(0).value(), "k1");
 }
 
 void AssertCutFailed(const std::expected<TVector<TReadResult>, TString>& cut) {

@@ -11,8 +11,10 @@
 #include <util/system/types.h>
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <unordered_map>
@@ -62,6 +64,8 @@ struct TWriteBlockCompression {
     i64 BaseSequence = 0;
     std::optional<ECodec> BatchInnerCodec;
     int CompressionLevel = 0;
+    //! Application metadata for each payload, in payload order.
+    std::span<const std::vector<std::pair<std::string, std::string>>> MessageMetadata = {};
 };
 
 //! Per-record metadata extracted from codec payload (e.g. Kafka record batch).
@@ -76,6 +80,7 @@ struct TDecompressedMessageMeta {
 struct TDecompressedMessage {
     std::string Data;
     std::optional<TDecompressedMessageMeta> Meta;
+    std::vector<std::pair<std::string, std::string>> MessageMeta = {};
 };
 
 //! Decoded records and optional base metadata from an encoded batch.

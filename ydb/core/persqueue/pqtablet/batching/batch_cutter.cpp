@@ -1,6 +1,7 @@
 #include "batch_cutter.h"
 
 #include <ydb/core/persqueue/public/codecs/kafka.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/public/api/protos/draft/persqueue_common.pb.h>
 
@@ -135,6 +136,21 @@ std::expected<TVector<TReadResult>, TString> TKafkaBatchCutter::Cut(const TBatch
                 itemChunk.SetData(CompressPayload(TStringBuf(record.Value->data(), record.Value->size()), codec));
             } else {
                 itemChunk.ClearData();
+            }
+            itemChunk.ClearMessageMeta();
+            for (const auto& header : record.Headers) {
+                auto* meta = itemChunk.AddMessageMeta();
+                if (header.Key) {
+                    meta->set_key(header.Key->data(), header.Key->size());
+                }
+                if (header.Value) {
+                    meta->set_value(header.Value->data(), header.Value->size());
+                }
+            }
+            if (record.Key) {
+                auto* meta = itemChunk.AddMessageMeta();
+                meta->set_key(MESSAGE_ATTRIBUTE_KEY);
+                meta->set_value(record.Key->data(), record.Key->size());
             }
             TString serializedChunk;
             Y_PROTOBUF_SUPPRESS_NODISCARD itemChunk.SerializeToString(&serializedChunk);

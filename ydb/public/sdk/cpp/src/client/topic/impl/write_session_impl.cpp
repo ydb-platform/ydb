@@ -1737,6 +1737,7 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                 .BaseSequence = baseSequence,
                 .BatchInnerCodec = batchInnerCodec,
                 .CompressionLevel = level,
+                .MessageMetadata = blockPtr->MessageMetadata,
             };
             if (timing) {
                 timing->OnStarted();
@@ -1746,6 +1747,7 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                 timing->OnFinished();
             }
         }
+        blockPtr->MessageMetadata.clear();
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
             if (timing) {
@@ -1924,6 +1926,7 @@ size_t TWriteSessionImpl::WriteBatchImpl() {
             block.CreatedAt.emplace_back(createTs);
             block.MessageKeys.emplace_back(GetMessageKey(currMessage.MessageMeta));
             if (IsBatchCodec(Settings.Codec_)) {
+                block.MessageMetadata.push_back(currMessage.MessageMeta);
                 for (const auto& [key, value] : currMessage.MessageMeta) {
                     if (key == NWriteSessionGrpc::PARTITION_KEY_META_KEY) {
                         NWriteSessionGrpc::AddPartitionKeySample(block.PartitionKeysSample, seenPartitionKeys, value);

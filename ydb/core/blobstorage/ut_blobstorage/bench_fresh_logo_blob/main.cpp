@@ -51,7 +51,7 @@ namespace {
         TEnvironmentSetup env(true, GetErasureTypeByString("none"));
         const auto test = InitTest(env);
         const auto disk = test.Info->GetVDiskId(0);
-        const auto service = test.Info->GetActorId(0);
+        const auto queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0);
         const TString payload(PayloadBytes, 'x');
         const auto put = [&](ui64 first) {
             auto request = std::make_unique<TEvBlobStorage::TEvVMultiPut>(
@@ -60,13 +60,13 @@ namespace {
                 const TLogoBlobID id(1000, 1, first + i + 1, 0, PayloadBytes, 0, 1);
                 request->AddVPut(id, TRcBuf(payload), nullptr, false, false, false, nullptr, {}, false);
             }
-            env.Runtime->Send(IEventHandle::Create(service, test.Edge, request.release()), test.Edge.NodeId());
+            env.Runtime->Send(IEventHandle::Create(queue, test.Edge, request.release()), queue.NodeId());
             auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(
                 test.Edge, false, env.Runtime->GetClock() + TDuration::Seconds(10));
             Y_ABORT_UNLESS(reply);
             const auto& record = reply->Get()->Record;
             Y_ABORT_UNLESS(record.GetStatus() == NKikimrProto::OK && record.HasCookie()
-                && record.GetCookie() == first && record.ItemsSize() == batchSize);
+                && record.GetCookie() == first && record.ItemsSize() == batchSize, "%s", record.ShortDebugString().c_str());
             for (const auto& item : record.GetItems()) {
                 Y_ABORT_UNLESS(item.GetStatus() == NKikimrProto::OK);
             }

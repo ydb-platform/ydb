@@ -61,7 +61,7 @@ public:
                 return CoversState(lhs, rhs);
             }
             return (!UseFDs || (lhs.GetFDs() & rhs.GetFDs()) == rhs.GetFDs()) &&
-                (!Partitioned || Compatible(lhs) == Compatible(rhs));
+                (!Partitioned || !Compatible(rhs) || (Compatible(lhs) && (!Preserve || CoversState(lhs, rhs))));
         }
     };
 
@@ -70,36 +70,51 @@ public:
         TInput Right;
         const TOrderingsStateMachine& FSM;
         TFDSet FDs;
+        bool Reversed;
         bool AllowBothSides;
 
-        void Enforce(TJoinActions& actions, const TStats& left, const TStats& right) const {
-            if (!Left.Partitioned) {
-                return;
+        TStackVec<TJoinActions, 2> Choices(const TStats& left, const TStats& right, TJoinActions actions) const {
+            TStackVec<TJoinActions, 2> result;
+            if (Left.Partitioned) {
+                actions.HasShuffleDecision = true;
+                if (!Left.Compatible(left.LogicalOrderings)) {
+                    actions.ShuffleLeft = Left.Key;
+                }
+                if (!Right.Compatible(right.LogicalOrderings)) {
+                    actions.ShuffleRight = Right.Key;
+                }
+                // Some execution paths require an exchange even when both inputs match.
+                // Keep the byte heuristic first for ties and the post-pass.
+                // Either side may be cheaper according to the provider.
+                if (!AllowBothSides && !actions.ShuffleLeft && !actions.ShuffleRight) {
+                    auto other = actions;
+                    actions.ShuffleLeft = Left.Key;
+                    other.ShuffleRight = Right.Key;
+                    if (left.ByteSize < right.ByteSize) {
+                        std::swap(actions, other);
+                    }
+                    result.push_back(other);
+                }
             }
-            actions.HasShuffleDecision = true;
-            bool reuseLeft = Left.Compatible(left.LogicalOrderings);
-            bool reuseRight = Right.Compatible(right.LogicalOrderings);
-            // If execution requires at least one exchange, shuffle the smaller input.
-            if (!AllowBothSides && reuseLeft && reuseRight) {
-                reuseLeft = left.ByteSize >= right.ByteSize;
-                reuseRight = !reuseLeft;
-            }
-            if (!reuseLeft) {
-                actions.ShuffleLeft = Left.Key;
-            }
-            if (!reuseRight) {
-                actions.ShuffleRight = Right.Key;
-            }
+            result.push_back(actions);
+            return result;
         }
 
-        void Deliver(TStats& out, const TStats& left, const TStats& right, const TJoinActions&) const {
+        void Deliver(TStats& out, const TStats& left, const TStats& right, const TJoinActions& actions) const {
             auto state = FSM.CreateState();
             auto lhs = left.LogicalOrderings;
             auto rhs = right.LogicalOrderings;
-            if (Left.Preserve) {
-                state = Left.Partitioned ? FSM.CreateState(Left.Key) : lhs;
+            // On inner joins either side describes the same partition. Retain
+            // the actual input state when reusing one. For two exchanges use
+            // the graph's original key, independent of physical orientation.
+            if (Left.Preserve && !actions.ShuffleLeft) {
+                state = lhs;
+            } else if (Right.Preserve && !actions.ShuffleRight) {
+                state = rhs;
+            } else if (Left.Preserve && (!Right.Preserve || !Reversed)) {
+                state.SetOrdering(Left.Key);
             } else if (Right.Preserve) {
-                state = Right.Partitioned ? FSM.CreateState(Right.Key) : rhs;
+                state.SetOrdering(Right.Key);
             }
             auto fds = FDs;
             if (Left.UseFDs) {
@@ -130,9 +145,9 @@ public:
             .UseFDs = !full && !right};
         TInput rhs{.Key = edge.RightJoinKeysShuffleOrderingIdx, .Arity = static_cast<i64>(edge.RightJoinKeys.size()),
             .Partitioned = partitioned,
-            .Preserve = (right && partitioned) || ((right || both) && probeRight),
+            .Preserve = ((right || kind == InnerJoin) && partitioned) || ((right || both) && probeRight),
             .UseFDs = right || both};
-        return {lhs, rhs, FSM_, kind == InnerJoin ? edge.FDs | FDs_ : TFDSet{}, AllowBothSides_};
+        return {lhs, rhs, FSM_, kind == InnerJoin ? edge.FDs | FDs_ : TFDSet{}, edge.IsReversed, AllowBothSides_};
     }
 
 private:

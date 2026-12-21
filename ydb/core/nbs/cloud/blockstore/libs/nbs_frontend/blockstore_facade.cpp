@@ -6,6 +6,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/service/device_handler.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/log_prefix.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/mount_validation.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/session/partition_session.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/session/partition_session_control.h>
 
@@ -24,44 +25,6 @@ namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
 using namespace NStorage::NPartitionDirect;
 
 namespace {
-
-NProto::TError ValidateMountParameters(
-    const NCompatProto::TMountVolumeRequest& request)
-{
-    if (request.GetVolumeAccessMode() !=
-            NCompatProto::VOLUME_ACCESS_READ_WRITE ||
-        (request.GetVolumeMountMode() != NCompatProto::VOLUME_MOUNT_LOCAL &&
-         request.GetVolumeMountMode() != NCompatProto::VOLUME_MOUNT_REMOTE))
-    {
-        return MakeError(E_NOT_IMPLEMENTED, "Unsupported NBS2 mount mode");
-    }
-
-    // TODO: Implement mount/writer generation and fencing, as well as disk fill
-    // sequence/generation checks, before accepting nonzero generation values.
-    if (request.GetMountSeqNumber() || request.GetFillSeqNumber() ||
-        request.GetFillGeneration())
-    {
-        return MakeError(
-            E_NOT_IMPLEMENTED,
-            "NBS2 mount generations are not implemented");
-    }
-
-    const auto& encryption = request.GetEncryptionSpec();
-    if (request.GetMountFlags() || request.GetThrottlingDisabled() ||
-        !request.GetToken().empty() || request.GetForceDisableEncryption() ||
-        encryption.GetMode() != NCompatProto::NO_ENCRYPTION ||
-        encryption.HasKeyPath() || encryption.HasKeyHash())
-    {
-        return MakeError(
-            E_NOT_IMPLEMENTED,
-            "Unsupported NBS2 mount parameters");
-    }
-    // MVP simplification: for a given disk, only ClientId identifies the
-    // session owner. InstanceId, IPC/version information and ForceRemoteBinding
-    // are ignored; revisit their role with the full session/access contract.
-    // RequestId and tracing headers describe individual requests, not sessions.
-    return {};
-}
 
 NProto::TError ValidateIoMode(ui32 flags, const NCompatProto::THeaders& headers)
 {

@@ -405,6 +405,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
+        auto& topic = Result->Objects[req->ObjectIdx];
+        const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
+        const bool newTopic = !known && !Request.LegacyTopics.contains(topic.SrcPath);
         auto error = CheckTopic(Request.RowConsistency, description);
         const auto& partitions = description.GetPartitions();
         // Only roots are provisioned by the controller. The mirror recreates children by replaying splits.
@@ -428,9 +431,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
-            auto& topic = Result->Objects[req->ObjectIdx];
-            const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
-            if (!known && !Request.LegacyTopics.contains(topic.SrcPath)) {
+            if (newTopic) {
                 if (KnownKinds.contains(topic.SrcPath)) {
                     // A replacement of a known object: the known one is gone, whatever now stands at its path.
                     ReplacedPaths.insert(topic.SrcPath);
@@ -448,8 +449,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // A legacy mirror: described in full so that adoption can classify it.
         }
 
-        auto& topic = Result->Objects[req->ObjectIdx];
         topic.PartitionCount = rootPartitions;
+        // Active and legacy targets may already own the consumer. Only a new topic waits for a free name.
+        if (newTopic) {
+            topic.Issue = CheckTopicConsumer(description, Request.ConsumerName);
+            if (topic.Issue) {
+                return MaybeDone();
+            }
+        }
+
         topic.Streams.clear();
         for (const auto& consumer : description.GetConsumers()) {
             topic.Streams.emplace_back(consumer.GetConsumerName());

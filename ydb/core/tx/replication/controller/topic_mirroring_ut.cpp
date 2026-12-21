@@ -919,6 +919,137 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         }, "nested destination topic creation and mirroring setup");
     }
 
+    void CheckNamedConsumerLifecycle(const TString& requestedName, const TString& name) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.Start("localhost", false, requestedName);
+
+        const auto config = test.Config();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetMirrorFrom().GetConsumer(), name);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), name);
+        UNIT_ASSERT_VALUES_EQUAL(config.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetConsumers(0).GetName(), "application");
+
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        const auto* consumer = NPQ::GetConsumer(source, name);
+        UNIT_ASSERT(consumer);
+        UNIT_ASSERT(consumer->GetImportant());
+        UNIT_ASSERT(consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        test.WaitMirror(true);
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetConfig().GetConsumerName(), requestedName);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetPartitionConfig().GetMirrorFrom().GetConsumer(), name);
+        test.WriteAndReadBack("named-consumer", 0);
+
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto remaining = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(remaining.GetConsumers(0).GetName(), "application");
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, dashedName) {
+        const TString name = dashedName ? "replication-reader" : "replication_reader";
+        CheckNamedConsumerLifecycle(name, name);
+    }
+
+    Y_UNIT_TEST_TWIN(NormalizedConsumerLifecycle, nestedName) {
+        CheckNamedConsumerLifecycle(
+            nestedName ? "/shared/account/replication-reader/" : "/shared/replication_reader/",
+            nestedName ? "account@replication-reader" : "replication_reader");
+    }
+
+    Y_UNIT_TEST_TWIN(FederatedConsumerCleanup, nestedName) {
+        // The requested spelling differs from both the stored and public names.
+        // Cover shared consumers and account-scoped consumers (stored with '@').
+        const TString requestedName = nestedName ? "/shared/account/reader/" : "/shared/reader/";
+        const TString storedName = nestedName ? "account@reader" : "reader";
+        const TString publicName = nestedName ? "account/reader" : "shared/reader";
+        TTopicMirroringFixture test("localhost", false, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 1, true);
+        UNIT_ASSERT(!test.Source.GetRuntime().GetAppData().PQConfig.GetTopicsAreFirstClassCitizen());
+
+        test.Start("localhost", false, requestedName);
+        UNIT_ASSERT_VALUES_EQUAL(test.Config().GetPartitionConfig().GetMirrorFrom().GetConsumer(), storedName);
+
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetConsumers(0).GetName(), storedName);
+        UNIT_ASSERT(source.GetConsumers(0).GetImportant());
+        UNIT_ASSERT(source.GetConsumers(0).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+
+        // Verify the source really exposes federated names through the Topic API.
+        NYdb::NTopic::TTopicClient client(test.Source.GetDriver());
+        const auto described = client.DescribeTopic("/Root/src/topic").GetValueSync();
+        UNIT_ASSERT_C(described.IsSuccess(), described.GetIssues().ToString());
+        const auto& consumers = described.GetTopicDescription().GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumers[0].GetConsumerName(), publicName);
+
+        // Pausing preserves the source consumer; dropping the replication must remove it.
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        const auto paused = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(NPQ::GetConsumer(paused, storedName));
+
+        // A successful DROP alone is insufficient: cleanup treats NOT_FOUND as success.
+        // Inspect the source config to catch an important consumer left behind.
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto remaining = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.ConsumersSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(test.Destination.GetDescription("/Root/replication").GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST_TWIN(NamedConsumerRejectsExistingConsumer, normalizedName) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
+        const auto added = sourceClient.AlterTopic("/Root/src/topic", NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("reader").EndAddConsumer()).GetValueSync();
+        UNIT_ASSERT_C(added.IsSuccess(), added.GetIssues().ToString());
+        const auto before = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        const auto* originalConsumer = NPQ::GetConsumer(before, "reader");
+        UNIT_ASSERT(originalConsumer);
+
+        const TString requestedName = normalizedName ? "/shared/reader/" : "reader";
+        test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
+            WITH (ENDPOINT = '%s', DATABASE = '/Root', TOKEN = 'root@builtin',
+                CONSISTENCY_LEVEL = 'ROW', CONSUMER = '%s');)",
+            test.Source.GetEndpoint().c_str(), requestedName.c_str()));
+        NYdb::NReplication::TReplicationClient client(test.Destination.GetDriver());
+        TString error;
+        test.Wait([&] {
+            const auto result = test.Destination.RunCall([&] {
+                return client.DescribeReplication("/Root/replication").ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& description = result.GetReplicationDescription();
+            if (description.GetState() != NYdb::NReplication::TReplicationDescription::EState::Error) {
+                return false;
+            }
+            error = description.GetErrorState().GetIssues().ToString();
+            return true;
+        }, "consumer name conflict");
+        UNIT_ASSERT_STRING_CONTAINS(error, "already exists in the source topic");
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto source = test.Source.GetDescription("/Root/src/topic")
+            .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(source.ConsumersSize(), before.ConsumersSize());
+        const auto* remainingConsumer = NPQ::GetConsumer(source, "reader");
+        UNIT_ASSERT(remainingConsumer);
+        UNIT_ASSERT_VALUES_EQUAL(remainingConsumer->SerializeAsString(), originalConsumer->SerializeAsString());
+    }
+
     Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
         for (const auto* mode : {"unavailable", "prohibited"}) {
             TTopicMirroringFixture test("localhost", false, nullptr, mode);

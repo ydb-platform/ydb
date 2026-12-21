@@ -118,8 +118,9 @@ class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            const TString& srcRoot = "/Root/src")
-        : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds)
+            const TString& srcRoot = "/Root/src", const TString& consumerName = {})
+        : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds,
+            1, NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED, consumerName)
     {
     }
 
@@ -301,6 +302,35 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT(env.EndOffset(env.Destination, DstTopic) == 2u);
         mirrorReader.Resume();
         env.WaitMirrored({"first", "second", "third"});
+    }
+
+    Y_UNIT_TEST(LateTopicWaitsForNamedConsumer) {
+        TTopicSyncEnv env({}, TSchemaSyncEnv::TopicFlags(), "root@builtin", 0, "/Root/src", "reader");
+        env.WaitInitialRound();
+        env.Exec(env.Source, "CREATE TOPIC `/Root/src/topic` (CONSUMER reader);");
+        env.CreateTopic(env.Source, "/Root/src/other");
+        env.WriteTopic(env.Source, SrcTopic, {"before"});
+        env.WriteTopic(env.Source, "/Root/src/other", {"other"});
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetSchemaSync().ObjectsSize() == 1 && desc.GetSchemaSync().GetObjects(0).GetSrcPath() == SrcTopic
+                && env.EndOffset(env.Destination, "/Root/dst/other") == 1u;
+        }, "pending topic and other topic mirrored");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        const auto& object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_EQUAL(object.GetState(), NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING);
+        UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "CONSUMER 'reader' already exists");
+        UNIT_ASSERT(!env.DstExists(DstTopic));
+        UNIT_ASSERT_VALUES_EQUAL(env.Consumers(SrcTopic), (TVector<TString>{"reader"}));
+
+        env.Exec(env.Source, "ALTER TOPIC `/Root/src/topic` DROP CONSUMER reader;");
+        env.WaitMirrored({"before"});
+        UNIT_ASSERT_VALUES_EQUAL(env.MirrorConsumer(DstTopic), "reader");
+        const auto joined = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(joined.TargetsSize(), 2, joined.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(joined.GetSchemaSync().ObjectsSize(), 0, joined.ShortDebugString());
     }
 
     Y_UNIT_TEST(SourceDropDropsDestinationAndConsumer) {

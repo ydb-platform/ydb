@@ -184,7 +184,14 @@ public:
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
+<<<<<<< HEAD
             ui32 pollIntervalSeconds = 1)
+=======
+            ui32 pollIntervalSeconds = 1,
+            NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED,
+            const TString& consumerName = {})
+>>>>>>> e9e1a9483f5 (add consumer name option to async replication (#61549))
         : Source(flags)
         , Destination(flags)
     {
@@ -203,7 +210,18 @@ public:
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
+<<<<<<< HEAD
         CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
+=======
+        auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
+        if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
+            config.SetBootstrap(bootstrap);
+        }
+        if (consumerName) {
+            config.SetConsumerName(consumerName);
+        }
+        CreateReplication(std::move(config));
+>>>>>>> e9e1a9483f5 (add consumer name option to async replication (#61549))
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);

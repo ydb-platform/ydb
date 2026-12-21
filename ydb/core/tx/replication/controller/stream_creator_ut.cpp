@@ -526,6 +526,9 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> e9e1a9483f5 (add consumer name option to async replication (#61549))
         NKikimrReplication::TReplicationConfig replicationConfig;
         if (!configuredConsumer.empty()) {
             replicationConfig.SetConsumerName(configuredConsumer);
@@ -537,6 +540,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         target->SetStreamName("Stream");
         const auto consumerName = target->BuildStreamConsumerName();
 
+<<<<<<< HEAD
         env.GetRuntime().Register(CreateStreamCreator(
             env.GetSender(), env.GetYdbProxy(), 1 /* rid */, 1 /* tid */,
             targetConfig,
@@ -545,15 +549,17 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             enableOmitBackupAttribute, supportsKeyRangeAutopartitioning
         ));
 =======
+=======
+>>>>>>> e9e1a9483f5 (add consumer name option to async replication (#61549))
         env.GetRuntime().Register(CreateStreamCreator({
             .Parent = env.GetSender(),
             .Proxy = env.GetYdbProxy(),
             .ReplicationId = 1 /* rid */,
             .TargetId = 1 /* tid */,
-            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .Config = targetConfig,
             .StreamName = "Stream",
             .StreamPath = "/Root/Table/Stream",
-            .ConsumerName = "replicationConsumer",
+            .ConsumerName = consumerName,
             .RetentionPeriod = TDuration::Hours(1),
             .ResolvedTimestamps = resolvedTimestamps,
             .SupportsTopicAutopartitioning = false,
@@ -1038,7 +1044,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 .Config = config,
                 .StreamName = "Stream",
                 .StreamPath = streamPath,
-                .ConsumerName = "replicationConsumer",
+                .ConsumerName = consumerName,
                 .RetentionPeriod = TDuration::Days(1),
                 .ResolvedTimestamps = std::nullopt,
                 .SupportsTopicAutopartitioning = false,
@@ -1119,9 +1125,22 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(request->Cookie);
             setup.VerifyConsumer(false, TDuration::Days(1), streamPath, describedName);
             if (describedName == "other") {
+<<<<<<< HEAD
                 setup.Finish(NYdb::EStatus::SCHEME_ERROR);
                 UNIT_ASSERT(!setup.RetentionRequested);
                 continue;
+=======
+                // A stale describe can list an unrelated consumer. Retry with the original name.
+                UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
+                UNIT_ASSERT(!setup.RetentionRequested);
+                setup.Allow();
+                const auto retry = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+                const auto& consumers = TStreamSetup::Settings(retry).AddConsumers_;
+                UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(consumers[0].ConsumerName_, requestedName);
+                setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retry->Cookie);
+                setup.VerifyConsumer(false, TDuration::Days(1), streamPath, storedName);
+>>>>>>> e9e1a9483f5 (add consumer name option to async replication (#61549))
             }
             const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
             UNIT_ASSERT_VALUES_EQUAL(*TStreamSetup::Settings(retention).SetRetentionPeriod_, TDuration::Seconds(1));

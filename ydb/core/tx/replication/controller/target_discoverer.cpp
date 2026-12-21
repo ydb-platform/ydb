@@ -21,7 +21,11 @@
 =======
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+<<<<<<< HEAD
 >>>>>>> 8ec8e186694 (fix: defer schema sync join while a source index is building (#63135))
+=======
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
+>>>>>>> e9e1a9483f5 (add consumer name option to async replication (#61549))
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -131,6 +135,21 @@ TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& d
     }
     if (description.GetPartitions().empty()) {
         return "Source topic has no partitions";
+    }
+    return {};
+}
+
+TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, const TString& consumerName) {
+    if (consumerName.empty()) {
+        return {};
+    }
+    // Use the same canonical name as when assigning the stream name.
+    const auto name = NPersQueue::ConvertNewConsumerName(consumerName);
+    for (const auto& consumer : description.GetConsumers()) {
+        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
+            return TStringBuilder() << "CONSUMER '" << consumerName
+                << "' already exists in the source topic; replication must create its own consumer";
+        }
     }
     return {};
 }
@@ -313,6 +332,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 }
                 if (TopicMirrorError) {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
+                }
+                if (auto error = CheckTopicConsumer(result.GetTopicDescription(), Config.GetConsumerName())) {
+                    return RejectTarget(ev->Cookie, error);
                 }
 
                 if (Config.HasConsumerName()) {

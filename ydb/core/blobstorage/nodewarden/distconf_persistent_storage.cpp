@@ -208,21 +208,27 @@ namespace NKikimr::NStorage {
         return CalculateFingerprint(config) == config.GetFingerprint();
     }
 
-    bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
+    bool ApplyVotingConfig(NKikimrBlobStorage::TPDiskMetadataRecord& current,
             const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint) {
         const auto& base = current.GetCommittedStorageConfig();
         if (HasConfigBallot(update) || !base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(base)) {
             return false;
         }
         const auto& published = update.GetCommittedStorageConfig();
-        if (checkpoint) {
-            return TStorageConfigMeta(base) == TStorageConfigMeta(published) ||
-                (IsVotingConfig(published) && base.GetGeneration() < published.GetGeneration()
-                    && current.GetProposedStorageConfig().GetGeneration() <= published.GetGeneration()
-                    && base.GetSelfAssemblyUUID() == published.GetSelfAssemblyUUID() && base.GetClusterUUID() == published.GetClusterUUID());
+        if (TStorageConfigMeta(base) == TStorageConfigMeta(published)) {
+            if (checkpoint && current.HasRepairConfig()) {
+                return true; // An initial read failure may have hidden the request from the keeper.
+            }
+            if (!checkpoint && !MatchesConfigOrParent(update.GetProposedStorageConfig(), base)) {
+                return false;
+            }
+        } else if (!checkpoint || !IsVotingConfig(published) || base.GetGeneration() >= published.GetGeneration()
+                || current.GetProposedStorageConfig().GetGeneration() > published.GetGeneration()
+                || base.GetSelfAssemblyUUID() != published.GetSelfAssemblyUUID() || base.GetClusterUUID() != published.GetClusterUUID()) {
+            return false;
         }
-        return TStorageConfigMeta(base) == TStorageConfigMeta(published)
-            && MatchesConfigOrParent(update.GetProposedStorageConfig(), base);
+        current = update;
+        return true;
     }
 
     bool IsValidConfigBallot(const NKikimrBlobStorage::TConfigBallot& ballot) {
@@ -311,6 +317,7 @@ namespace NKikimr::NStorage {
             }
             record.MutablePromisedBallot()->CopyFrom(ballot);
             record.SetCommitPendingFingerprint(config->GetFingerprint());
+            record.ClearRepairConfig();
             return true;
         }
         if (!sameAccepted) {
@@ -330,6 +337,7 @@ namespace NKikimr::NStorage {
         // The Accept quorum may include a voter that missed Prepare.
         record.MutablePromisedBallot()->CopyFrom(ballot);
         record.MutableAcceptedBallot()->CopyFrom(ballot);
+        record.ClearRepairConfig();
         return true;
     }
 
@@ -351,6 +359,7 @@ namespace NKikimr::NStorage {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
+        record.ClearRepairConfig();
         record.ClearAcceptedBallot();
         record.ClearProposedStorageConfig();
         record.ClearCommitPendingFingerprint();
@@ -387,6 +396,7 @@ namespace NKikimr::NStorage {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
+        record.ClearRepairConfig();
         record.ClearPromisedBallot();
         record.ClearAcceptedBallot();
         record.ClearProposedStorageConfig();
@@ -418,6 +428,7 @@ namespace NKikimr::NStorage {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
+        record.ClearRepairConfig();
         record.ClearAcceptedBallot();
         record.ClearProposedStorageConfig();
         record.ClearCommitPendingFingerprint();
@@ -547,6 +558,66 @@ namespace NKikimr::NStorage {
         callback(result);
     }
 
+    class TDistributedConfigKeeper::TConfigRepairActor : public TActorBootstrapped<TConfigRepairActor> {
+        TDistributedConfigKeeper *const Keeper;
+        const std::weak_ptr<TLifetimeToken> Lifetime;
+        const TString Path;
+
+        void Submit() {
+            if (Lifetime.expired() || Keeper->Halted) {
+                return PassAway();
+            }
+            const auto it = Keeper->MetadataByPath.find(Path);
+            if (it == Keeper->MetadataByPath.end() || !it->second.HasRepairConfig()) {
+                return PassAway();
+            }
+            const auto& repair = it->second.GetRepairConfig();
+            if (!Keeper->UsesConfigBallot(*Keeper->StorageConfig)
+                    || TStorageConfigMeta(repair.GetPrevConfig()) != TStorageConfigMeta(*Keeper->StorageConfig)) {
+                return PassAway();
+            }
+            if (!Keeper->PartOfNodeQuorum()) {
+                return Retry();
+            }
+            auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
+            *request->Record.MutableRepairConfig()->MutableConfig() = repair;
+            Send(Keeper->SelfId(), request.release());
+        }
+
+        void Retry() {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+        }
+
+        void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
+            using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+            const auto& result = ev->Get()->Record;
+            if (result.GetStatus() == TResult::RACE || result.GetStatus() == TResult::NO_QUORUM) {
+                return Retry();
+            }
+            if (result.GetStatus() != TResult::OK) {
+                YDB_LOG_ERROR("Storage config repair rejected", {"path", Path}, {"reason", result.GetErrorReason()});
+            }
+            PassAway();
+        }
+
+        STRICT_STFUNC(StateFunc,
+            hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
+            cFunc(TEvents::TSystem::Wakeup, Submit);
+        )
+
+    public:
+        TConfigRepairActor(TDistributedConfigKeeper *keeper, const TString& path)
+            : Keeper(keeper)
+            , Lifetime(keeper->LifetimeToken)
+            , Path(path)
+        {}
+
+        void Bootstrap() {
+            Become(&TThis::StateFunc);
+            Submit();
+        }
+    };
+
     void TDistributedConfigKeeper::Handle(TEvPrivate::TEvStorageConfigStored::TPtr ev) {
         ui32 numOk = 0;
         ui32 numError = 0;
@@ -593,7 +664,11 @@ namespace NKikimr::NStorage {
                     auto disk = MetadataByPath.find(path);
                     if (disk != MetadataByPath.end() && TStorageConfigMeta(disk->second.GetCommittedStorageConfig())
                             == TStorageConfigMeta(result.Checkpoint->GetCommittedStorageConfig())) {
+                        const bool foundRepair = result.Checkpoint->HasRepairConfig() && !disk->second.HasRepairConfig();
                         disk->second = std::move(*result.Checkpoint);
+                        if (foundRepair) {
+                            RegisterWithSameMailbox(new TConfigRepairActor(this, path));
+                        }
                     }
                 }
             }
@@ -810,6 +885,9 @@ namespace NKikimr::NStorage {
                 }
                 for (const auto& [path, record] : MetadataByPath) {
                     ObservePendingCommit(record);
+                    if (record.HasRepairConfig() && UsesConfigBallot(*StorageConfig)) {
+                        RegisterWithSameMailbox(new TConfigRepairActor(this, path));
+                    }
                 }
 
                 if (LocalCommittedStorageConfig) { // write back committed configuration to all drives that do not have it
@@ -848,7 +926,9 @@ namespace NKikimr::NStorage {
                     drivesToWrite.erase(begin, end);
 
                     for (const TString& path : drivesToWrite) {
-                        MetadataByPath[path].MutableCommittedStorageConfig()->CopyFrom(*LocalCommittedStorageConfig);
+                        auto& metadata = MetadataByPath[path];
+                        metadata.MutableCommittedStorageConfig()->CopyFrom(*LocalCommittedStorageConfig);
+                        metadata.ClearRepairConfig();
                     }
 
                     if (!drivesToWrite.empty()) {

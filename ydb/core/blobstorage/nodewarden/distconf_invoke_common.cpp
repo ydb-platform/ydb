@@ -390,6 +390,18 @@ namespace NKikimr::NStorage {
                     case TQuery::kUpdateConfig:
                         return UpdateConfig(op.Command.MutableUpdateConfig());
 
+                    case TQuery::kRepairConfig: {
+                        const auto& repair = op.Command.GetRepairConfig().GetConfig();
+                        if (!Self->UsesConfigBallot(*Self->StorageConfig)
+                                || TStorageConfigMeta(repair.GetPrevConfig()) != TStorageConfigMeta(*Self->StorageConfig)) {
+                            throw TExRace() << "The configuration to repair is no longer current";
+                        }
+                        if (auto error = ValidateConfigRepair(*Self->StorageConfig, repair)) {
+                            throw TExError() << *error;
+                        }
+                        return UpdateConfig(op.Command.MutableRepairConfig());
+                    }
+
                     case TQuery::kQueryConfig:
                         return QueryConfig(op.Command.GetQueryConfig());
 

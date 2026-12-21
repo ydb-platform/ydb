@@ -95,7 +95,7 @@ namespace NKikimr::NStorage {
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
-    bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
+    bool ApplyVotingConfig(NKikimrBlobStorage::TPDiskMetadataRecord& current,
         const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint);
 
     inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
@@ -120,6 +120,8 @@ namespace NKikimr::NStorage {
 
     bool IsValidConfigBallot(const NKikimrBlobStorage::TConfigBallot& ballot);
     bool IsValidConfigBallotRecord(const NKikimrBlobStorage::TPDiskMetadataRecord& record);
+    std::optional<TString> ValidateConfigRepair(const NKikimrBlobStorage::TStorageConfig& base,
+        const NKikimrBlobStorage::TStorageConfig& repair);
     bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config, bool commit = false,
         const std::optional<TString>& votingCluster = {});
@@ -492,6 +494,7 @@ namespace NKikimr::NStorage {
         ui64 ConfigRecoveryGeneration = 0;
         bool ConfigRecoveryRequired = false;
         bool ConfigRecoveryScheduled = false;
+        class TConfigRepairActor;
         class TConfigRefillActor;
         TActorId ConfigRefillActorId;
         std::optional<NKikimrBlobStorage::TStorageConfig> PendingConfigRefill;

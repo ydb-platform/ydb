@@ -54,6 +54,7 @@ message TPDiskMetadataRecord {
     bytes CommitPendingFingerprint = 3; // durable commit of the matching proposal, awaiting publication
     TConfigBallot PromisedBallot = 4;
     TConfigBallot AcceptedBallot = 5; // ballot that accepted ProposedStorageConfig
+    TStorageConfig RepairConfig = 6; // local request from disk metadata write
 }
 
 message TConfigVoters {
@@ -501,6 +502,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
         TChangeDataCenterState ChangeDataCenterState = 34;
+        TUpdateConfig RepairConfig = 35;
     }
 }
 

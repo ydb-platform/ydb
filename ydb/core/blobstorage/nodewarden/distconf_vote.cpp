@@ -107,6 +107,7 @@ namespace NKikimr::NStorage {
             if (ok) {
                 TEvGather::TPrepareStorageConfig::TGroup group;
                 group.MutableRecord()->Swap(&*result.Record);
+                group.MutableRecord()->ClearRepairConfig();
                 auto *disk = group.AddDisks();
                 SelfNode.Serialize(disk->MutableNodeId());
                 SetDiskPathAndGuid(disk, result.VotePath, result.Guid);

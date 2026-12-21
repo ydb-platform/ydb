@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 from contextlib import ExitStack
+from copy import deepcopy
 import yaml
 import tempfile
 import os
@@ -668,42 +669,117 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         config["self_management_config"]["automatic_state_storage_management"] = False
         replace()
 
+    def _distconf_state(self, node):
+        response = requests.get(f"http://{node.host}:{node.mon_port}/actors/nodewarden",
+                                params={"page": "distconf", "json": ""}, timeout=3)
+        response.raise_for_status()
+        return response.json()
+
+    def _wait_for_voting_config(self, current, active, expected=None, *, binary=None):
+        def ready():
+            try:
+                statuses = {node.node_id: self._distconf_state(node) for node in active}
+                roots = [node_id for node_id, status in statuses.items() if status["scepter"] is not None]
+                assert len(roots) == 1, roots
+                committed = statuses[roots[0]]["configs"]["committed"]
+                assert committed, statuses[roots[0]]["configs"]
+                if expected is not None:
+                    assert committed == expected, (roots[0], committed, expected)
+                for node in active:
+                    status = statuses[node.node_id]
+                    assert status["configs"]["local_committed"] == committed, (node.node_id, status["configs"], committed)
+                    if binary is None or node.binary_path == binary:
+                        assert not status["metadata_writes_pending"], f"node {node.node_id} still writing {committed}"
+                    version = node.get_config_version()
+                    assert version == current["metadata"]["version"], (node.node_id, version, current["metadata"]["version"])
+                assert yaml.safe_load(fetch_config(self.cluster.config_client)) == current
+                return committed
+            except (requests.RequestException, OSError, ValueError) as error:
+                raise AssertionError(str(error)) from error
+
+        return retry_assertions(ready, timeout_seconds=90)
+
+    def _replace_config(self, current):
+        bump_config_version(current)
+        op = self.cluster.config_client.replace_config(yaml.dump(current)).operation
+        assert op.status == StatusIds.SUCCESS, op
+
+    def _enable_voting(self, nodes):
+        current = yaml.safe_load(fetch_config(self.cluster.config_client))
+        policy = current["config"]["self_management_config"]
+        policy["enable_distconf_commit_barrier"] = True
+        self._replace_config(current)
+        policy["automatic_state_storage_management"] = False
+        self._replace_config(current)
+        self._wait_for_voting_config(current, nodes)
+        follower = next(
+            n for n in reversed(nodes)
+            if n.node_id not in (1, self.console_node) and not self._distconf_state(n)["scepter"]
+        )
+        return current, follower
+
+    def test_voting_repair_from_one_disk(self, tmp_path):
+        nodes = list(self.cluster.nodes.values())
+        current, node = self._enable_voting(nodes)
+        policy = current["config"]["self_management_config"]
+        path = self.swagger_client.pdisk_info(node.node_id)["PDiskStateInfo"][0]["Path"]
+        cli = [node.binary_path, "admin", "blobstorage", "disk", "metadata"]
+
+        def read():
+            return json.loads(yatest.common.execute([*cli, "read", path, "--json"]).std_out)
+
+        node.stop()
+        before = read()
+        base = before["CommittedStorageConfig"]
+        generation = int(base["Generation"]) + 1
+        edited = deepcopy(before)
+        edited["CommittedStorageConfig"]["Generation"] = generation
+        edited["CommittedStorageConfig"]["SelfManagementConfig"]["AutomaticStateStorageManagement"] = True
+        metadata = tmp_path / "metadata.json"
+        metadata.write_text(json.dumps(edited))
+        policy["automatic_state_storage_management"] = True
+        bump_config_version(current)
+        config_path = tmp_path / "config.yaml"
+        write = [*cli, "write", path, "--from-json", str(metadata), "--committed-yaml", str(config_path),
+                 "--clear-proposed", "--validate-config"]
+        skipped = deepcopy(current)
+        bump_config_version(skipped)
+        config_path.write_text(yaml.safe_dump(skipped))
+        assert yatest.common.execute(write, check_exit_code=False).exit_code != 0
+        assert read() == before
+        config_path.write_text(yaml.safe_dump(current))
+        yatest.common.execute(write)
+
+        staged = read()
+        repair = staged.pop("RepairConfig")
+        assert staged == before
+        assert int(repair["Generation"]) == generation
+        assert repair["SelfManagementConfig"]["AutomaticStateStorageManagement"] is True
+        assert repair["PrevConfig"]["Generation"] == base["Generation"]
+        assert repair["PrevConfig"]["Fingerprint"] == base["Fingerprint"]
+        expected = {"generation": generation, "fingerprint": base64.b64decode(repair["Fingerprint"]).hex().upper()}
+        node.start()
+        self._wait_for_voting_config(current, nodes, expected)
+
+        node.stop()
+        result = read()
+        assert "RepairConfig" not in result
+        assert result["CommittedStorageConfig"] == repair
+        node.start()
+        self._wait_for_voting_config(current, nodes, expected)
+
+        policy["automatic_state_storage_management"] = False
+        self._replace_config(current)
+        updated = self._wait_for_voting_config(current, nodes)
+        assert updated["generation"] == generation + 1
+
     def test_voting_rollback_with_offline_node(self):
         nodes = list(self.cluster.nodes.values())
         binary = nodes[0].binary_path
         previous = yatest.common.get_param("distconf_prior", binary)
-        current = yaml.safe_load(fetch_config(self.cluster.config_client))
+        current, late = self._enable_voting(nodes)
         policy = current["config"]["self_management_config"]
-
-        def state(node):
-            response = requests.get(f"http://{node.host}:{node.mon_port}/actors/nodewarden",
-                                    params={"page": "distconf", "json": ""}, timeout=3)
-            response.raise_for_status()
-            return response.json()
-
-        def converged(active, expected=None):
-            def ready():
-                try:
-                    statuses = {node.node_id: state(node) for node in active}
-                    roots = [node_id for node_id, status in statuses.items() if status["scepter"] is not None]
-                    assert len(roots) == 1, roots
-                    committed = statuses[roots[0]]["configs"]["committed"]
-                    assert committed, statuses[roots[0]]["configs"]
-                    if expected is not None:
-                        assert committed == expected, (roots[0], committed, expected)
-                    for node in active:
-                        status = statuses[node.node_id]
-                        assert status["configs"]["local_committed"] == committed, (node.node_id, status["configs"], committed)
-                        if node.binary_path == binary:
-                            assert not status["metadata_writes_pending"], f"node {node.node_id} still writing {committed}"
-                        version = node.get_config_version()
-                        assert version == current["metadata"]["version"], (node.node_id, version, current["metadata"]["version"])
-                    assert yaml.safe_load(fetch_config(self.cluster.config_client)) == current
-                    return committed
-                except (requests.RequestException, OSError, ValueError) as error:
-                    raise AssertionError(str(error)) from error
-
-            return retry_assertions(ready, timeout_seconds=90)
+        converged = functools.partial(self._wait_for_voting_config, current, binary=binary)
 
         def verify_disk(node, expected):
             path = paths[node.node_id]
@@ -715,22 +791,11 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
             actual = (int(committed.get("Generation", 0)), base64.b64decode(committed.get("Fingerprint", "")).hex())
             assert actual == (expected["generation"], expected["fingerprint"].lower()), (node.node_id, path, actual, expected)
 
-        def replace():
-            bump_config_version(current)
-            op = self.cluster.config_client.replace_config(yaml.dump(current)).operation
-            assert op.status == StatusIds.SUCCESS, op
-
-        policy["enable_distconf_commit_barrier"] = True
-        replace()
-        policy["automatic_state_storage_management"] = False
-        replace()
-        converged(nodes)
-        late = next(n for n in reversed(nodes) if n.node_id not in (1, self.console_node) and not state(n)["scepter"])
         online = [n for n in nodes if n is not late]
         paths = {n.node_id: self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0]["Path"] for n in nodes}
         late.stop()
         del policy["enable_distconf_commit_barrier"]
-        replace()
+        self._replace_config(current)
         disabled = converged(online)
         for node in online:
             node.force_stop()
@@ -740,7 +805,7 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
             node.start()
         converged(online, disabled)
         policy["automatic_state_storage_management"] = True
-        replace()
+        self._replace_config(current)
         expected = converged(online)
 
         late.start()
@@ -751,7 +816,7 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         late.start()
         converged(nodes, expected)
         policy["automatic_state_storage_management"] = False
-        replace()
+        self._replace_config(current)
         converged(nodes)
 
     def test_replace_switches_voting_off_and_on(self):

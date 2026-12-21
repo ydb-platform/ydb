@@ -3,6 +3,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_actorsystem_creator.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <google/protobuf/util/message_differencer.h>
 #include <future>
 
 namespace NKikimr {
@@ -17,6 +18,7 @@ namespace {
     struct TMetadataReadResult {
         NPDisk::EPDiskMetadataOutcome Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
         NKikimrBlobStorage::TPDiskMetadataRecord Metadata;
+        TRcBuf Payload;
         TString Error;
     };
 
@@ -61,8 +63,7 @@ namespace {
 
 } // namespace
 
-std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
-        const TString& path, const NPDisk::TMainKey& mainKey) {
+static TMetadataReadResult ReadMetadata(const TString& path, const NPDisk::TMainKey& mainKey) {
     TActorSystemCreator creator;
     auto* sys = creator.GetActorSystem();
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
@@ -98,7 +99,8 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
             auto outcome = msg->Uncertain ? NPDisk::EPDiskMetadataOutcome::ERROR : msg->Outcome;
             switch (outcome) {
                 case NPDisk::EPDiskMetadataOutcome::OK: {
-                    TRope rope(std::move(msg->Metadata));
+                    Result.Payload = std::move(msg->Metadata);
+                    TRope rope(Result.Payload);
                     TRopeStream stream(rope.begin(), rope.size());
                     if (!Result.Metadata.ParseFromZeroCopyStream(&stream)) {
                         Result.Error = "PARSE_FAILED";
@@ -138,9 +140,8 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
     TMetadataReadResult result = fut.get();
     switch (result.Outcome) {
         case NPDisk::EPDiskMetadataOutcome::OK:
-            return std::move(result.Metadata);
         case NPDisk::EPDiskMetadataOutcome::NO_METADATA:
-            return std::nullopt;
+            return result;
         case NPDisk::EPDiskMetadataOutcome::ERROR:
             ythrow yexception()
                 << "PDisk metadata read failed: " << (!result.Error.empty() ? result.Error : TString("ERROR")) << "\n"
@@ -149,30 +150,21 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
     Y_UNREACHABLE();
 }
 
-void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const NPDisk::TMainKey& mainKey,
-        bool committedConfigModified) {
-    NKikimrBlobStorage::TPDiskMetadataRecord adjustedRecord(record);
-
-    const NPDisk::TMainKey effectiveMainKey = GetEffectiveMainKey(mainKey);
-
-    if (adjustedRecord.HasCommittedStorageConfig() && (committedConfigModified || !NStorage::HasConfigBallot(adjustedRecord))) {
-        auto* cfg = adjustedRecord.MutableCommittedStorageConfig();
-        if (cfg->HasPrevConfig()) {
-            cfg->MutablePrevConfig()->ClearPrevConfig();
-        } else {
-            std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> previous;
-            try {
-                previous = ReadPDiskMetadata(path, effectiveMainKey);
-            } catch (...) {
-                previous.reset();
-            }
-            if (previous && previous->HasCommittedStorageConfig()) {
-                NStorage::SetStorageConfigParent(*cfg, previous->GetCommittedStorageConfig());
-            }
-        }
-        NStorage::TDistributedConfigKeeper::UpdateFingerprint(cfg);
+std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
+        const TString& path, const NPDisk::TMainKey& mainKey) {
+    auto result = ReadMetadata(path, mainKey);
+    if (result.Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA) {
+        return std::nullopt;
     }
+    return std::move(result.Metadata);
+}
 
+static void StoreMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NPDisk::TMainKey& mainKey, std::optional<TRcBuf> expected) {
+    TString data;
+    if (!record.SerializeToString(&data)) {
+        ythrow yexception() << "Failed to serialize PDisk metadata";
+    }
     TActorSystemCreator creator;
     auto* sys = creator.GetActorSystem();
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
@@ -181,17 +173,16 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
 
     auto pdiskCfg = MakeMetadataPDiskConfig(path, kPDiskIdForMetadata, /*readOnly*/false, details);
 
-    const NActors::TActorId pdiskActorId = RegisterPDiskActor(sys, pdiskCfg, effectiveMainKey, counters);
+    const NActors::TActorId pdiskActorId = RegisterPDiskActor(sys, pdiskCfg, GetEffectiveMainKey(mainKey), counters);
 
     class TWriter : public NActors::TActorBootstrapped<TWriter> {
         const NActors::TActorId PDiskActorId;
-        NKikimrBlobStorage::TPDiskMetadataRecord Record;
+        std::unique_ptr<NPDisk::TEvWriteMetadata> Request;
         std::promise<bool> Done;
     public:
-        TWriter(NActors::TActorId pdiskActorId,
-                NKikimrBlobStorage::TPDiskMetadataRecord record)
+        TWriter(NActors::TActorId pdiskActorId, std::unique_ptr<NPDisk::TEvWriteMetadata> request)
             : PDiskActorId(pdiskActorId)
-            , Record(std::move(record))
+            , Request(std::move(request))
         {}
 
         std::future<bool> GetFuture() {
@@ -199,13 +190,7 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
         }
 
         void Bootstrap() {
-            TString data;
-            if (!Record.SerializeToString(&data)) {
-                Done.set_value(false);
-                PassAway();
-                return;
-            }
-            Send(PDiskActorId, new NPDisk::TEvWriteMetadata(TRcBuf(std::move(data))));
+            Send(PDiskActorId, Request.release());
             Become(&TThis::StateFunc, TDuration::Seconds(kMetaTimeoutSeconds), new TEvents::TEvWakeup);
         }
 
@@ -226,7 +211,8 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
         )
     };
 
-    auto* writer = new TWriter(pdiskActorId, std::move(adjustedRecord));
+    auto request = std::make_unique<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data)), std::move(expected));
+    auto* writer = new TWriter(pdiskActorId, std::move(request));
     auto fut = writer->GetFuture();
     sys->Register(writer);
 
@@ -236,6 +222,60 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
             << "PDisk metadata write failed\n"
             << "Details: " << details.Str();
     }
+}
+
+void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const NPDisk::TMainKey& mainKey,
+        bool committedConfigModified) {
+    auto previous = ReadMetadata(path, mainKey);
+    const auto& base = previous.Metadata.GetCommittedStorageConfig();
+    if (NStorage::IsVotingConfig(base)) {
+        if (google::protobuf::util::MessageDifferencer::Equals(previous.Metadata, record)) {
+            return;
+        }
+        if (previous.Metadata.HasAcceptedBallot() || record.HasAcceptedBallot()) {
+            ythrow yexception() << "Cannot repair a configuration with an accepted ballot";
+        }
+        if (!NStorage::IsValidConfigBallotRecord(previous.Metadata)) {
+            ythrow yexception() << "Cannot repair invalid voting metadata on disk";
+        }
+        const auto& edited = record.GetCommittedStorageConfig();
+        if (edited.GetFingerprint() != base.GetFingerprint() || edited.GetGeneration() != base.GetGeneration() + 1) {
+            ythrow yexception() << "Expected the next generation with the current committed fingerprint";
+        }
+        // Only the root can decide the repair. Keep the published checkpoint and votes from this disk.
+        auto* repair = previous.Metadata.MutableRepairConfig();
+        *repair = edited;
+        NStorage::SetStorageConfigParent(*repair, base);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(repair);
+        if (auto error = NStorage::ValidateConfigRepair(base, *repair)) {
+            ythrow yexception() << "Invalid configuration repair: " << *error;
+        }
+        return StoreMetadata(path, previous.Metadata, mainKey, std::move(previous.Payload));
+    }
+
+    if (NStorage::IsVotingConfig(record.GetCommittedStorageConfig())) {
+        if (previous.Outcome != EPDiskMetadataOutcome::NO_METADATA || committedConfigModified
+                || !NStorage::IsValidConfigBallotRecord(record) || record.HasRepairConfig()) {
+            ythrow yexception() << "A repair requires the original voting checkpoint on disk";
+        }
+        return StoreMetadata(path, record, mainKey, std::move(previous.Payload));
+    }
+
+    NKikimrBlobStorage::TPDiskMetadataRecord adjustedRecord(record);
+    if (adjustedRecord.HasCommittedStorageConfig() && (committedConfigModified || !NStorage::HasConfigBallot(adjustedRecord))) {
+        auto* cfg = adjustedRecord.MutableCommittedStorageConfig();
+        if (cfg->HasPrevConfig()) {
+            cfg->MutablePrevConfig()->ClearPrevConfig();
+        } else if (previous.Metadata.HasCommittedStorageConfig()) {
+            NStorage::SetStorageConfigParent(*cfg, base);
+        }
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(cfg);
+    }
+    StoreMetadata(path, adjustedRecord, mainKey, std::move(previous.Payload));
+}
+
+void CleanPDiskMetadata(const TString& path, const NPDisk::TMainKey& mainKey) {
+    StoreMetadata(path, {}, mainKey, std::nullopt);
 }
 
 } // NPDisk

@@ -993,9 +993,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         // check indexes
         THashMap<TStringBuf, const NKikimrSchemeOp::TIndexDescription*> indexes;
         for (const auto& index : got.GetTableIndexes()) {
-            if (ShouldDropVectorIndex(index)) {
-                continue;
-            }
             indexes.emplace(index.GetName(), &index);
         }
 

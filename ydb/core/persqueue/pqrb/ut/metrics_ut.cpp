@@ -212,6 +212,11 @@ Y_UNIT_TEST_TWIN(DisableMonitoringMetrics, initiallyDisabled) {
             for (int i = 0; i <= METRIC_TOTAL_COMMIT_MESSAGE_LAG; ++i) {
                 consumerCounters->AddValues(i == METRIC_TOTAL_COMMIT_MESSAGE_LAG ? round * 2 : 0);
             }
+            auto* mlpCounters = counters->AddMLPConsumerCounters();
+            mlpCounters->SetConsumer("ydb-sqs-consumer");
+            for (int i = 0; i <= EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT; ++i) {
+                mlpCounters->AddCountersValues(i == EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT ? round * 2 : 0);
+            }
             handler.Handle(std::move(status));
             handler.UpdateMetrics();
 

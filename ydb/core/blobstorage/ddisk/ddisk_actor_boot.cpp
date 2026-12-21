@@ -163,10 +163,10 @@ namespace NKikimr::NDDisk {
             Y_ABORT_UNLESS(success);
             const auto& ignoreHeadersThroughSequence = chunkMap.GetIgnoreHeadersThroughSequence();
             for (auto idx : chunkMap.GetChunkIdxs()) {
-                const auto it = ignoreHeadersThroughSequence.find(idx);
+                const auto cutoff = ignoreHeadersThroughSequence.find(idx);
                 PersistentBufferChunks.push_back({
                     .ChunkIdx = idx,
-                    .IgnoreHeadersThroughSequence = it != ignoreHeadersThroughSequence.end() ? it->second : 0,
+                    .IgnoreHeadersThroughSequence = cutoff != ignoreHeadersThroughSequence.end() ? cutoff->second : 0,
                 });
             }
             PersistentBufferUniqueId = chunkMap.GetUniqueId();

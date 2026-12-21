@@ -3982,6 +3982,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 txState.DataTotalSize = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::DataTotalSize>(0);
                 txState.Cancel = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::CancelBackup>(false);
                 txState.BuildIndexId =  txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::BuildIndexId>();
+                txState.BuildColumnId = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::BuildColumnId>();
 
                 txState.SourcePathId =  TPathId(txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::SourceOwnerId>(),
                                                 txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::SourceLocalPathId>());
@@ -5456,12 +5457,24 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     });
 
                     if (buildInfo->IsBuildColumns()) {
-                        if (!Self->PathsById.contains(buildInfo->TablePathId)) {
-                            buildInfo->IsBroken = true;
-                            buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
+                        if (Self->PathsById.contains(buildInfo->TablePathId)) {
+                            buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
+                        } else {
+                            const bool awaitingGuardedLock = buildInfo->ExpectedTableSchemaVersion
+                                && buildInfo->State == TIndexBuildInfo::EState::Locking
+                                && buildInfo->LockTxStatus == NKikimrScheme::StatusSuccess
+                                && !buildInfo->LockTxDone;
+                            // Guarded generated builds retain their source name at registration.
+                            // Terminal records still need their settings and shards for Get and Forget.
+                            const bool finishedGuardedBuild = buildInfo->ExpectedTableSchemaVersion
+                                && buildInfo->IsFinished() && !buildInfo->TargetName.empty();
+                            if (!awaitingGuardedLock && !finishedGuardedBuild) {
+                                buildInfo->IsBroken = true;
+                                buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
+                            }
+                            // Guarded builds without an accepted lock reject and forget themselves on progress.
+                            // Their persisted target name also supports Get until that happens.
                         }
-
-                        buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
                     }
 
                     // Note: broken build are also added to IndexBuilds

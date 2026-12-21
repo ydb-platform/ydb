@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
@@ -68,6 +69,25 @@ namespace {
         astNode.Ptr()->SetTypeAnn(ctx.MakeType<TUnitExprType>());
         astNode.Ptr()->SetState(TExprNode::EState::ConstrComplete);
         exec.Ptr()->ChildRef(TKiExecDataQuery::idx_Ast) = astNode.Ptr();
+    }
+
+    void FillGeneratedColumnBuild(const TGeneratedColumnConstraint& generated,
+        const NKikimrKqp::TKqpColumnMetadataProto& column, NKikimrIndexBuilder::TColumnBuildSetting& build)
+    {
+        build.SetColumnName(column.GetName());
+        build.SetGeneratedProgram(TString(generated.Program()));
+        const auto typeInfo = NKikimr::NScheme::TypeInfoModFromProtoColumnType(
+            column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
+        NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo, *build.mutable_default_from_literal()->mutable_type());
+
+        const auto& metadata = column.GetDefaultFromExpression();
+        auto& expression = *build.mutable_default_from_expression();
+        expression.SetExprText(metadata.GetExprText());
+        expression.SetStored(metadata.GetStored());
+        expression.SetExprTextVersion(metadata.GetExprTextVersion());
+        for (const auto& dependency : metadata.GetDependencies()) {
+            expression.AddDependencyColumnNames(dependency);
+        }
     }
 
     TModifyPermissionsSettings ParsePermissionsSettings(TKiModifyPermissions modifyPermissions) {
@@ -2121,21 +2141,28 @@ public:
                                             "Missing validated dependencies for the generated column"));
                                         return SyncError();
                                     }
-                                    if (value.IsStored()) {
-                                        ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                            "Adding STORED GENERATED columns is not supported"));
+                                    if (value.IsStored() && !value.HasProgram()) {
+                                        ctx.AddError(YqlIssue(ctx.GetPosition(constraint.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
+                                            "Missing compiled program for the generated column"));
                                         return SyncError();
                                     }
 
-                                    hasGeneratedColumns = true;
                                     add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto& generated = *add_column->MutableDefaultFromExpression();
                                     generated.SetExprText(TString(value.Expression()));
                                     generated.SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
-                                    generated.SetStored(false);
-                                    generated.SetWritable(false);
+                                    generated.SetStored(value.IsStored());
                                     for (const auto& dependency : value.Dependencies()) {
                                         generated.AddDependencies(TString(dependency->Content()));
+                                    }
+                                    if (value.IsStored()) {
+                                        if (columnBuild == nullptr) {
+                                            columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
+                                        }
+                                        FillGeneratedColumnBuild(value, *add_column, *columnBuild);
+                                    } else {
+                                        hasGeneratedColumns = true;
+                                        generated.SetWritable(false);
                                     }
                                 } else if (constraint.Name().Value() == "default") {
                                     if (IsYqlNullExprNode(constraint.Value().Cast())) {
@@ -2210,6 +2237,9 @@ public:
 
                         if (isGenerated) {
                             add_column->SetNotNull(hasNotNullConstraint || isNonOptionalType);
+                            if (columnBuild && columnBuild->has_default_from_expression()) {
+                                columnBuild->SetNotNull(add_column->GetNotNull());
+                            }
                         }
 
                         if (hasNotNullConstraint && !hasDefaultValue && !isGenerated) {

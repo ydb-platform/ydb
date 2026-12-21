@@ -337,6 +337,7 @@ struct TUserTable : public TThrRefBase {
         bool NotNull = false;
         bool SetNotNullInProgress = false;
         bool IsBuildInProgress = false;
+        bool IsStoredGenerated = false;
         ui64 BuildIndexId = 0;
         // Set when the column default is a sequence: the path as written in the DDL
         // (possibly relative to the table). The data shard resolves it against its own
@@ -643,7 +644,16 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
-    bool FinishColumnBuilding();
+    void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
+
+    enum class EColumnBuildOutcome {
+        Apply,
+        Cancel,
+    };
+
+    // Returns whether a column became visible and requires a CDC schema change.
+    bool FinishUnownedColumnBuilding();
+    bool FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;
@@ -677,7 +687,7 @@ private:
     ui64 TableSchemaVersion = 0;
 
     void CheckSpecialColumns();
-    void AlterSchema();
+    void AlterSchema(const NKikimrSchemeOp::TTableDescription* delta = nullptr);
     void ParseProto(const NKikimrSchemeOp::TTableDescription& descr);
 };
 

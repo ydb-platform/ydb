@@ -23,6 +23,7 @@ SRCS(
     kqp_constraints_ut.cpp
     kqp_default_expr_ut.cpp
     kqp_generated_columns_ut.cpp
+    kqp_generated_columns_transactions_ut.cpp
     kqp_scheme_ut.cpp
     kqp_scheme_tiers_ut.cpp
     kqp_secrets_ut.cpp
@@ -48,6 +49,7 @@ PEERDIR(
     ydb/library/yql/udfs/common/hybrid_search
     ydb/library/yql/udfs/common/knn
     ydb/library/yql/udfs/common/roaring
+    ydb/services/udf_store/wasm
     ydb/services/workload_manager/ut/common
     ydb/core/tx/columnshard/hooks/testing
     ydb/public/sdk/cpp/src/client/arrow

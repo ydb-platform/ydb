@@ -2308,6 +2308,7 @@ struct TEvBlobStorage {
         bool IgnoreBlock = false;
 
         bool Decommission = false;
+        ui64 DecommissionTabletId = 0; // bind cleanup to the depot that issued it
 
         const TWriteSource WriteSource;
 
@@ -2328,6 +2329,7 @@ struct TEvBlobStorage {
             , IsMonitored(origin.IsMonitored)
             , IgnoreBlock(origin.IgnoreBlock)
             , Decommission(origin.Decommission)
+            , DecommissionTabletId(origin.DecommissionTabletId)
             , WriteSource(origin.WriteSource)
         {}
 

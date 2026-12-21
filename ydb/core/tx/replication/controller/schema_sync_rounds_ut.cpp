@@ -1434,15 +1434,76 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "No stored source identity to verify");
         UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
 
-        // RESUME walks: the source holds every replicated object, so its identity is adopted and the create runs.
+        // RESUME walks, but a TxId match is cluster-local and the pending create proves nothing: still refused.
         NKikimrSchemeOp::TReplicationDescription resume;
         resume.MutableState()->MutableStandBy();
         UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: no replicated object was verified at the source"
+            " (/Root/src/t1 waits for its stream to be created)";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+            UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), issue);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+
+        // A create that ran before the upgrade left the stream: it is on the listed table, so the source is adopted.
+        const TString stream = env.Describe().GetTargets(0).GetSrcStreamName();
+        env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
+            << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+    }
+
+    // A pending create is no evidence: a foreign table with the same path and TxId gets no identity and no stream.
+    Y_UNIT_TEST(UpgradedCatalogPendingStreamIsNoEvidence) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+
+        // PAUSE does not end while the create waits: it only stops the walks before the catalog loses its identities.
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        // Another database holds t1 with the TxId the catalog stored, as a colliding one would.
+        env.Exec(env.Destination, CreateT1);
+        const ui64 txId = env.Destination.GetDescription("/Root/src/t1").GetPathDescription().GetSelf().GetCreateTxId();
+        UpdateStoredObject(env, "/Root/src/t1", Sprintf("'('SrcIdentity (String '\"%lu\"))", txId));
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        const auto rid = env.GetReplicationId();
+        env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))))
+        ))", rid, static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EState::Ready)));
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+
+        const TString issue = "Source identity not adopted: no replicated object was verified at the source"
+            " (/Root/src/t1 waits for its stream to be created)";
         env.WaitFor([&] {
             env.PokeCreateStreamQueue();
-            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
-        }, "stream created at the source");
-        UNIT_ASSERT(StoredDatabaseIdentity(env));
+            return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue);
+        }, issue);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetConnectionParams().GetEndpoint(), env.Destination.GetEndpoint());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
     }
 
     // YDBBUGS-1536: rounds that cannot describe the root keep the targets.

@@ -417,6 +417,7 @@ private:
         bool linked = false;
         bool verified = false;
         TString missing; // the stream name is not cluster-local: without it an object proves nothing
+        TString pending; // a stream create waits for a verified source, so it cannot be the evidence
         TString shared;
         for (const auto& [_, object] : state.Objects) {
             if (object.State != ESchemaObjectState::Active || !object.TargetId) {
@@ -424,7 +425,12 @@ private:
             }
             linked = true;
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
-            if (seen && seen->MissingStream && !missing) {
+            const auto* target = replication.FindTarget(object.TargetId);
+            if (target && target->GetStreamState() == TReplication::EStreamState::Creating) {
+                if (!IsStreamVerified(object, seen) && !pending) {
+                    pending = object.SrcPath;
+                }
+            } else if (seen && seen->MissingStream && !missing) {
                 missing = seen->MissingStream;
             }
             if (!object.SrcIdentity) {
@@ -444,9 +450,7 @@ private:
                 return TStringBuilder() << "Source identity not adopted: " << object.SrcPath
                     << " is another " << ObjectNoun(object) << " than the replicated one";
             }
-            // A stream not created yet leaves the TxId as the only check.
-            const auto* target = replication.FindTarget(object.TargetId);
-            verified |= seen->StreamVerified || (target && target->GetStreamState() == TReplication::EStreamState::Creating);
+            verified |= seen->StreamVerified;
             if (target && target->GetKind() == TReplication::ETargetKind::Topic
                 && target->GetStreamConsumerName() == ReplicationConsumerName)
             {
@@ -459,7 +463,9 @@ private:
         if (linked && !verified) {
             TStringBuilder issue;
             issue << "Source identity not adopted: no replicated object was verified at the source";
-            if (shared) {
+            if (pending) {
+                issue << " (" << pending << " waits for its stream to be created)";
+            } else if (shared) {
                 issue << " (" << shared << " reads through the shared consumer " << ReplicationConsumerName << ')';
             }
             return issue;

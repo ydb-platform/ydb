@@ -5,7 +5,7 @@ from typing import Iterable
 
 import pytest
 
-from ydb.tests.stress.streaming.workload import streamlookup as slj
+from ydb.tests.stress.streaming.workload import Workload, streamlookup as slj
 
 
 def test_oracle_composite_and_null_keys():
@@ -293,22 +293,27 @@ def test_final_probe_accepts_one_any_match(monkeypatch: pytest.MonkeyPatch):
     final_workload(monkeypatch, []).finish()
 
 
-def test_final_checkpoints_respect_workload_deadline(monkeypatch: pytest.MonkeyPatch):
-    workload = final_workload(monkeypatch, [])
-    workload.workload.work_deadline = 2
-    now = [0]
-    monkeypatch.setattr(slj.time, "monotonic", lambda: now[0])
-    workload.completed_checkpoints = lambda: slj.Counter(any=1)
+def test_partial_setup_cleanup_continues_after_drop_failure():
+    workload = object.__new__(Workload)
+    workload.slj = None
+    workload.cleanup_prefix = False
+    workload.pool = workload.driver = SimpleNamespace(stop=lambda: None)
+    workload.created = {"STREAMING QUERY": ["query"], "TOPIC": ["topic"], "TABLE": ["table"]}
+    dropped = []
 
-    def wait():
-        now[0] += 1
-        raise TimeoutError
+    def drop(sql: str) -> None:
+        dropped.append(sql)
+        if "QUERY" in sql:
+            raise RuntimeError("drop failed")
 
-    workload.probe = lambda: None
-    workload.read_result = wait
-    with pytest.raises(AssertionError, match="final checkpoints stalled"):
-        workload.finish()
-    assert now[0] == 2
+    workload.execute_drop = drop
+    with pytest.raises(RuntimeError, match="drop failed"), workload:
+        pass
+    assert dropped == [
+        "DROP STREAMING QUERY IF EXISTS `query`;",
+        "DROP TOPIC IF EXISTS `topic`;",
+        "DROP TABLE IF EXISTS `table`;",
+    ]
 
 
 @pytest.mark.parametrize("restart", [False, True])

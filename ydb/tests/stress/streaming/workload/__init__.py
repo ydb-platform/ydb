@@ -92,13 +92,13 @@ class Workload:
         )
 
     def create_object(self, kind, path, definition):
-        # CREATE may persist the object even if the acknowledgement is lost.
-        # In a shared directory only a successful CREATE establishes ownership.
+        # Only drop confirmed topics. In shared directories this applies to every object.
         paths = self.created[kind]
-        if self.cleanup_prefix and path not in paths:
+        register_before_create = self.cleanup_prefix and kind != "TOPIC"
+        if register_before_create and path not in paths:
             paths.append(path)
         self.execute(f"CREATE {kind} `{path}` {definition}")
-        if not self.cleanup_prefix and path not in paths:
+        if not register_before_create and path not in paths:
             paths.append(path)
 
     def create_topics(self):

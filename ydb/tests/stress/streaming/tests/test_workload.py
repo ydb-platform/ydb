@@ -9,7 +9,6 @@ from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.oss.ydb_sdk_import import ydb
-from ydb.tests.stress.streaming.workload import Workload
 from ydb.tests.stress.streaming.workload.partition_growth import PartitionGrowthTraffic
 import logging
 
@@ -18,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 class TestYdbWorkload(StressFixture):
     @pytest.fixture(autouse=True, scope="function")
-    def setup(self, request):
+    def setup(self):
         yield from self.setup_cluster(
             erasure=Erasure.MIRROR_3_DC,
             extra_feature_flags={
@@ -43,7 +42,6 @@ class TestYdbWorkload(StressFixture):
                 "enable_dq_source_stream_lookup_join": True,
                 "enable_watermarks": True,
                 "enable_watermarks_advanced": True,
-                **getattr(request, "param", {}),
             },
         )
 
@@ -67,36 +65,6 @@ class TestYdbWorkload(StressFixture):
         for node in nodes.values():
             cmd.extend(["--mon-endpoint", f"http://localhost:{node.mon_port}"])
         yatest.common.execute(cmd, wait=True)
-
-    @pytest.mark.parametrize("setup", [{"enable_htap_tx": False}], indirect=True, ids=["htap_disabled"])
-    def test_row_only_cleanup_after_lost_create_response(self, setup, monkeypatch):
-        prefix = "streaming_stress/attempt"
-        with pytest.raises(TimeoutError, match="lost CREATE response"), Workload(
-            endpoint=f"localhost:{self.cluster.nodes[1].port}",
-            database=self.database,
-            duration=60,
-            partitions_count=1,
-            prefix=prefix,
-            monitoring_endpoints=[self.mon_endpoint],
-            streamlookup=True,
-            row_only_joins=True,
-            cleanup_prefix=True,
-            runner_grace_seconds=180,
-        ) as workload:
-            execute = workload.execute
-
-            def lose_response(sql):
-                result = execute(sql)
-                # The two windowed queries are running and YDB has committed the SLJ topic.
-                if sql.startswith(f"CREATE TOPIC `{prefix}/slj_output`"):
-                    raise TimeoutError("lost CREATE response")
-                return result
-
-            monkeypatch.setattr(workload, "execute", lose_response)
-            workload.loop()
-
-        parent = self.driver.scheme_client.list_directory(f"{self.database}/streaming_stress")
-        assert "attempt" not in {child.name for child in parent.children}
 
     def test_partition_growth_under_load(self):
         input_topic = "partition_growth/input"

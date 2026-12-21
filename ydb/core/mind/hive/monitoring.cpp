@@ -1982,9 +1982,12 @@ public:
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_TABLET_AVAILABILITY; }
 
     static TTabletTypes::EType ParseTabletType(const TString& str) {
-        auto parsed = FromStringWithDefault<ui32>(str, TTabletTypes::TypeInvalid);
-        parsed = std::min<ui32>(parsed, TTabletTypes::TypeInvalid);
-        return TTabletTypes::EType(parsed);
+        int parsed;
+        if (!TryFromString(str, parsed) || !TTabletTypes::EType_IsValid(parsed)) {
+            return TTabletTypes::TypeInvalid;
+        }
+        const auto type = static_cast<TTabletTypes::EType>(parsed);
+        return IsValidTabletType(type) ? type : TTabletTypes::TypeInvalid;
     }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
@@ -2004,6 +2007,13 @@ public:
         auto changeType = ParseTabletType(cgi.Get("changetype"));
         auto maxCount = TryFromString<ui64>(cgi.Get("maxcount"));
         auto resetType = ParseTabletType(cgi.Get("resettype"));
+        if ((cgi.Has("changetype") && (changeType == TTabletTypes::TypeInvalid || !maxCount))
+            || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
+            || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
+        {
+            return true;
+        }
+
         TStringBuilder eventDetails;
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;

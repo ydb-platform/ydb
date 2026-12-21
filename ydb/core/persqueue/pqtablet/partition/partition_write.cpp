@@ -1354,7 +1354,7 @@ void TPartition::SendInfoToAutopartitioningManager(const TWriteMsg& p) {
 }
 
 bool TPartition::ValidateBatchMessage(const TActorContext& ctx, const TWriteMsg& p) {
-    if (p.Msg.LogicalMessageCount <= 1) {
+    if (!p.Msg.IsBatch && p.Msg.LogicalMessageCount <= 1) {
         return true;
     }
 
@@ -1457,7 +1457,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     if (!p.Msg.DisableDeduplication &&
         ((sourceId.SeqNo() && *sourceId.SeqNo() >= p.Msg.SeqNo) || (p.InitialSeqNo && p.InitialSeqNo.value() >= p.Msg.SeqNo))
     ) {
-        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo < *sourceId.SeqNo()
+        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo <= *sourceId.SeqNo()
             && *sourceId.SeqNo() < *p.Msg.MaxSeqNo) {
             CancelOneWriteOnWrite(ctx,
                                     TStringBuilder() << "Batch write for sourceId: " << EscapeC(p.Msg.SourceId)

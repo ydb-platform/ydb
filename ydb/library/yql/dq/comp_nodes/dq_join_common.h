@@ -307,17 +307,13 @@ template <typename Source> class TInMemoryHashJoin {
         , Table_(Layouts_.Build)
     {}
 
-    TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
-        return Layouts_.Build->Flatten(tuples);
-    }
-
     EFetchResult MatchRows([[maybe_unused]] TComputationContext& ctx,
                            JoinMatchFun<TSingleTuple> auto consumeOneOrTwoTuples, auto isFull) {
         while (!Sources_.Build.Finished()) {
             FetchResult<IBlockLayoutConverter::TPackResult> var = Sources_.Build.FetchRow();
             switch (AsStatus(var)) {
             case NYql::NUdf::EFetchStatus::Finish: {
-                Table_.BuildWith(Flatten(std::move(BuildChunks_)));
+                Table_.BuildWith(Flatten(*Layouts_.Build, std::exchange(BuildChunks_, {})));
                 break;
             }
             case NYql::NUdf::EFetchStatus::Yield: {
@@ -807,10 +803,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     struct Finish {};
 
-    TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
-        return Layouts_.Build->Flatten(tuples);
-    }
-
     FetchResult<TPackResult> FetchInput(Source& source, ESide side, std::predicate auto lowMemory) {
         if (!Any_.SelectSide(side)) {
             return source.FetchRow();
@@ -1002,7 +994,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 MKQL_ENSURE(table, "sanity check");
                 TBucket& buildBucket = state.Spiller.GetBuckets()[*smallestBucket];
 
-                table->BuildWith(Flatten(buildBucket.ReleaseInMemoryPages()));
+                table->BuildWith(Flatten(*Layouts_.Build, buildBucket.ReleaseInMemoryPages()));
                 MKQL_ENSURE(state.Spiller.GetBuckets()[*smallestBucket].Empty(), "this bucket should be empty now");
             }
 
@@ -1167,7 +1159,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                             vec.push_back(GetPage(std::move(future), ESide::Build));
                         }
                         NJoinTable::TNeumannJoinTable table{Layouts_.Build, PreservedRowsInBuildTable()};
-                        table.BuildWith(Flatten(std::move(vec)));
+                        table.BuildWith(Flatten(*Layouts_.Build, vec));
                         state.SelectedPair->Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
                     } else {
                         return WaitWhileSpilling();

@@ -2,7 +2,6 @@
 
 #include <deque>
 #include <utility>
-#include <util/generic/array_ref.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/layout_converter_common.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include "better_mkql_ensure.h"
@@ -81,29 +80,13 @@ template <typename Container> std::optional<typename Container::value_type> GetB
 }
 
 struct TBucket {
-    TBucket() = default;
-
-    TBucket(TBucket&& other) {
-        *this = std::move(other);
-    }
-
-    TBucket& operator=(TBucket&& other) {
-        if (this != &other) {
-            BuildingPage = std::move(other.BuildingPage);
-            SpilledPages = std::move(other.SpilledPages);
-            InMemoryPages_ = std::move(other.InMemoryPages_);
-            FirstInMemoryPage_ = std::exchange(other.FirstInMemoryPage_, 0);
-        }
-        return *this;
-    }
-
     bool IsSpilled() const {
         return SpilledPages.has_value();
     }
 
     bool Empty() const {
         bool inMemoryPagesEmpty = true;
-        for (const auto& page : InMemoryPages()) {
+        for (auto& page : InMemoryPages_) {
             inMemoryPagesEmpty &= page.Empty();
         }
         return inMemoryPagesEmpty && (!SpilledPages.has_value() || SpilledPages->empty()) && BuildingPage.Empty();
@@ -111,32 +94,24 @@ struct TBucket {
 
     TPackResult BuildingPage;
     std::optional<TMKQLVector<ISpiller::TKey>> SpilledPages;
-    TArrayRef<const TPackResult> InMemoryPages() const {
-        return TArrayRef<const TPackResult>(InMemoryPages_).subspan(FirstInMemoryPage_);
+    const TMKQLDeque<TPackResult>& InMemoryPages() const {
+        return InMemoryPages_;
     }
     // Spill the oldest page first, so that spilled pages always precede the ones left in memory.
     std::optional<TPackResult> ReleaseAtMostOnePage() {
-        if (FirstInMemoryPage_ == InMemoryPages_.size()) {
+        if (InMemoryPages_.empty()) {
             return std::nullopt;
         }
-        TPackResult page = std::move(InMemoryPages_[FirstInMemoryPage_++]);
-        // Move at most as many descriptors as have been released since the last compaction.
-        if (FirstInMemoryPage_ >= InMemoryPages_.size() - FirstInMemoryPage_) {
-            CompactInMemoryPages();
-        }
+        TPackResult page = std::move(InMemoryPages_.front());
+        InMemoryPages_.pop_front();
         return page;
     }
-    TMKQLVector<TPackResult> ReleaseInMemoryPages() {
-        CompactInMemoryPages();
+    TMKQLDeque<TPackResult> ReleaseInMemoryPages() {
         return std::exchange(InMemoryPages_, {});
     }
 
     bool DetatchBuildingPage() {
         return DetatchBuildingPageIfLimitReached<0>();
-    }
-
-    TMKQLVector<TPackResult> DetatchPages() {
-        return ReleaseInMemoryPages();
     }
 
 
@@ -152,15 +127,7 @@ struct TBucket {
         return false;
     }
 private:
-    void CompactInMemoryPages() {
-        if (FirstInMemoryPage_) {
-            InMemoryPages_.erase(InMemoryPages_.begin(), InMemoryPages_.begin() + FirstInMemoryPage_);
-            FirstInMemoryPage_ = 0;
-        }
-    }
-
-    TMKQLVector<TPackResult> InMemoryPages_;
-    size_t FirstInMemoryPage_ = 0;
+    TMKQLDeque<TPackResult> InMemoryPages_;
 };
 
 using TBuckets = TMKQLVector<TBucket>;

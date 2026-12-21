@@ -3477,21 +3477,18 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             addPage(bucket, value);
         }
         checkNextPage(bucket, 0);
-        TBucket moved(std::move(bucket));
-        UNIT_ASSERT(bucket.InMemoryPages().empty());
-        UNIT_ASSERT_VALUES_EQUAL(moved.InMemoryPages().size(), 5);
-        checkNextPage(moved, 1);
-        checkNextPage(moved, 2); // Compacts the vector after releasing half of the pages.
-        checkNextPage(moved, 3);
-        addPage(moved, 6);
+        checkNextPage(bucket, 1);
+        checkNextPage(bucket, 2);
+        checkNextPage(bucket, 3);
+        addPage(bucket, 6);
 
-        auto remaining = moved.ReleaseInMemoryPages();
+        auto remaining = bucket.ReleaseInMemoryPages();
         UNIT_ASSERT_VALUES_EQUAL(remaining.size(), 3);
         for (size_t i = 0; i < remaining.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(remaining[i].PackedTuples.front(), static_cast<ui8>(i + 4));
         }
-        UNIT_ASSERT(moved.Empty());
-        UNIT_ASSERT(!moved.ReleaseAtMostOnePage());
+        UNIT_ASSERT(bucket.Empty());
+        UNIT_ASSERT(!bucket.ReleaseAtMostOnePage());
     }
 
     TVector<ui64> FirstKeys(ui64 count) {

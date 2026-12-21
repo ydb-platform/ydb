@@ -71,7 +71,6 @@ feature_flags:
 | `enable_backup_service` | [Backup collections](../../concepts/datamodel/backup-collection.md): full and incremental backups for row-oriented tables |
 | `enable_changefeeds_export`, `enable_changefeeds_import` | Support for changefeeds in backup and restore operations |
 | `enable_column_statistics` | Collecting [column statistics](../../yql/reference/syntax/analyze.md) with `ANALYZE` and using them in the [cost-based optimizer](../../concepts/query_execution/optimizer.md#statistics) to choose query plans |
-<<<<<<< HEAD
 | `enable_view_export`                                     | Support for views in backup and restore operations |
 | `enable_export_auto_dropping`                            | Automatic cleanup of temporary tables and directories during export to S3 |
 | `enable_followers_stats`                                 | System views with information about [history of overloaded partitions](../../dev/system-views.md#top-overload-partitions) |
@@ -82,25 +81,9 @@ feature_flags:
 | `enable_topic_compactification_by_key`                   | Enabling topic compactification in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |
 | `enable_kafka_transactions`                              | Enabling transactions in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |
 | `enable_external_data_sources`                           | Enabling [external data sources](../../concepts/datamodel/external_data_source.md) |
+| `enable_resource_pools`                           | Enabling [resource pools](../../dev/resource-consumption-management.md) in Workload Manager |
 | `enable_grpc_audit`                                      | Enabling [audit](../../security/audit-log.md) of gRPC connection state changes |
 | `enable_fs_backups`                                      | Enabling [backup and restore operations to a network file system](../../concepts/backup.md) |
-=======
-| `enable_analyze_sampling` | [Sampled statistics collection](../../yql/reference/syntax/analyze.md#sampling) with `ANALYZE ... SAMPLE` |
-| `enable_view_export` | Support for views (`VIEW`) in backup and restore operations |
-| `enable_export_auto_dropping` | Automatic deletion of temporary directories and tables when exporting to S3 |
-| `enable_followers_stats` | System views with information about the [history of overloaded partitions](../../dev/system-views.md#top-overload-partitions) |
-| `enable_strict_acl_check` | Prohibition on granting rights to non-existent users and on deleting users who have been granted rights |
-| `enable_strict_user_management` | Strict rules for administering local users (i.e., only a cluster or database administrator can administer local users) |
-| `enable_database_admin` | Adding the database administrator role |
-| `enable_kill_session` | Forced session termination with [KILL SESSION](../../yql/reference/syntax/kill-session.md) |
-| `enable_kafka_native_balancing` | Client-side balancing of partitions when reading via the [Kafka protocol](https://kafka.apache.org/documentation/#consumerconfigs_partition.assignment.strategy) |
-| `enable_topic_compactification_by_key` | Enabling topic compaction in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |
-| `enable_kafka_transactions` | Enabling transactions in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |
-| `enable_external_data_sources` | Enabling [external data sources](../../concepts/datamodel/external_data_source.md) |
-| `enable_resource_pools` | Enabling [resource pools](../../dev/resource-consumption-management.md) in Workload Manager |
-| `enable_grpc_audit` | Enabling [audit](../../security/audit-log.md#grpc-connection) of gRPC connection state changes |
-| `enable_fs_backups` | Enabling [backup and restore operations to a network file system](../../concepts/backup.md#nfs) |
->>>>>>> 8d7ab3df968 (Add enable_resource_pools to the feature flags table (#60836))
 | `switch_to_config_v2` | Switching from configuration V1 to [configuration V2](../../devops/configuration-management/migration/migration-to-v2.md) |
 | `enable_streaming_queries` | Enabling [streaming queries](../../concepts/streaming-query/streaming-query.md) |
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |

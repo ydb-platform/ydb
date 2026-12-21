@@ -82,17 +82,6 @@ struct TBalancerUpdate {
     absl::flat_hash_map<ui32, TVector<ui32>> ChildPartitionIds;
     ui32 NextPartitionId = 0;
     ui32 ReceiveAttemptIdPeriodMs = 0;
-<<<<<<< HEAD
-=======
-    TString Path;
-    TString Database;
-    TMaybe<NKikimrPQ::TMirrorPartitionConfig> MirrorFrom;
-    absl::flat_hash_map<TString, bool> ReplicateOffsets;
-    absl::flat_hash_map<ui32, NKikimrPQ::ETopicPartitionStatus> PartitionStatuses;
-    TMaybe<ui64> ReplicatedConfigVersion;
-    TMaybe<NKikimrPQ::TPQTabletConfig::TAfterReplicationConfig> AfterReplicationConfig;
-    TMaybe<NKikimrPQ::TPQTabletConfig::TTopicId> TopicId;
->>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
 };
 
 inline ui32 NextBalancerVersion() {
@@ -155,24 +144,6 @@ inline void SendBalancerUpdate(TTestContext& tc, TBalancerUpdate params) {
         strategy->SetMinPartitionCount(1);
         strategy->SetMaxPartitionCount(params.MaxPartitionCount);
     }
-<<<<<<< HEAD
-=======
-    if (params.Database) {
-        record.MutableTabletConfig()->SetYdbDatabasePath(params.Database);
-    }
-    if (params.TopicId) {
-        record.MutableTabletConfig()->MutableId()->CopyFrom(*params.TopicId);
-    }
-    if (params.ReplicatedConfigVersion) {
-        record.MutableTabletConfig()->SetReplicatedConfigVersion(*params.ReplicatedConfigVersion);
-    }
-    if (params.AfterReplicationConfig) {
-        record.MutableTabletConfig()->MutableAfterReplicationConfig()->CopyFrom(*params.AfterReplicationConfig);
-    }
-    if (params.MirrorFrom) {
-        record.MutableTabletConfig()->MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(*params.MirrorFrom);
-    }
->>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
 
     if (params.Consumers.empty()) {
         record.MutableTabletConfig()->AddConsumers()->SetName("client");

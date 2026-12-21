@@ -4119,11 +4119,7 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
     if (replicationSessionEstablished) {
         SendOffsetsToReplicationConsumer(ctx);
     } else if (!changedUsers.empty()) {
-<<<<<<< HEAD
         SendOffsetsToReplicationConsumer(ctx, changedUsers);
-=======
-        SendDataToReplicationConsumers(ctx, false, changedUsers);
->>>>>>> 9cc0d24dd98 (topic async replication minor fixes (#62679))
     }
     ChangeConfigActs.clear();
     AnswerCurrentReplies(ctx);

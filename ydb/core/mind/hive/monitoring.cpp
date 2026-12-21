@@ -3622,9 +3622,9 @@ function disableType(element, node, type) {
 function changeDefaultTabletLimit(button, val, tabletTypeName) {
     let text = '';
     if (val.split(':')[1] == '0') {
-        text = 'Prohibit starting tablets of type <b>' + tabletTypeName + '</b> on every node';
+        text = 'Prohibit starting tablets of type <b>' + tabletTypeName + '</b> by default. Per-node limits take precedence.';
     } else {
-        text = 'Remove the local limit for <b>' + tabletTypeName + '</b> on every node. The CMS limit will apply.';
+        text = 'Remove the Hive default override for <b>' + tabletTypeName + '</b>. The CMS default will apply. Per-node limits take precedence.';
     }
     applySetting(button, 'DefaultTabletLimit', val, text);
 }
@@ -3668,8 +3668,10 @@ function applySetting(button, name, val, text) {
                     var forbidden = result.tabletLimits[type] === '0';
                     var removing = val.split(':')[1] !== '0';
                     feedback(removing && forbidden
-                        ? 'Local override removed. CMS still prohibits this tablet type.'
-                        : forbidden ? 'This tablet type is prohibited on every node.' : 'The effective limit allows this tablet type.');
+                        ? 'Hive default override removed. The CMS default still prohibits this tablet type. Per-node limits take precedence.'
+                        : forbidden
+                            ? 'The default limit prohibits this tablet type. Per-node limits take precedence.'
+                            : 'The default limit does not prohibit this tablet type. Per-node limits take precedence.');
                     modal.data('completed', true);
                     modal.find('.confirm-btn').hide();
                     modal.find('.cancel-btn').text('Close');

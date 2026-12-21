@@ -509,7 +509,7 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
         meta.MarkType = TOptionalType::Create(TDataType::Create(NUdf::TDataType<bool>::Id, ctx.Env), ctx.Env);
     }
     const ESide preservedSide = PreservedSideForLeftBuild(leftIsBuild);
-    meta.UserTypes = MakeHashJoinUserTypes(meta.InputTypes, {joinKind, preservedSide}, ctx.Env);
+    meta.UserTypes = MakeHashJoinUserTypes(meta.InputTypes, joinKind, preservedSide, ctx.Env);
     for (ESide side : EachSide) {
         EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
     }

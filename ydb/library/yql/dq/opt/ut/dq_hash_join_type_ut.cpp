@@ -8,6 +8,15 @@
 namespace NYql::NDq {
 namespace {
 
+const TTypeAnnotationNode* MakeInputType(TExprContext& ctx, bool block) {
+    const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
+    if (block) {
+        return ctx.MakeType<TStreamExprType>(ctx.MakeType<TMultiExprType>(TTypeAnnotationNode::TListType{
+            ctx.MakeType<TBlockExprType>(key), ctx.MakeType<TScalarExprType>(key)}));
+    }
+    return ctx.MakeType<TFlowExprType>(ctx.MakeType<TMultiExprType>(TTypeAnnotationNode::TListType{key}));
+}
+
 TExprNode::TPtr MakeHashJoin(TExprContext& ctx, TStringBuf callable,
     const TTypeAnnotationNode* leftType, const TTypeAnnotationNode* rightType, TStringBuf kind = "Left", bool grid = false)
 {
@@ -46,14 +55,7 @@ Y_UNIT_TEST_SUITE(DqHashJoinInterface) {
             for (const bool withValue : {false, true}) {
                 TExprContext ctx;
                 const auto pos = ctx.AppendPosition({});
-                const auto* key = ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Uint64);
-                const TTypeAnnotationNode* inputType;
-                if (block) {
-                    inputType = ctx.MakeType<TStreamExprType>(ctx.MakeType<TMultiExprType>(TTypeAnnotationNode::TListType{
-                        ctx.MakeType<TBlockExprType>(key), ctx.MakeType<TScalarExprType>(key)}));
-                } else {
-                    inputType = ctx.MakeType<TFlowExprType>(ctx.MakeType<TMultiExprType>(TTypeAnnotationNode::TListType{key}));
-                }
+                const auto* inputType = MakeInputType(ctx, block);
                 const auto join = MakeHashJoin(ctx, block ? "BlockHashJoinCore" : "ScalarHashJoinCore", inputType, inputType);
                 TExprNode::TListType setting = {ctx.NewAtom(pos, "BuildSide")};
                 if (withValue) {
@@ -68,6 +70,21 @@ Y_UNIT_TEST_SUITE(DqHashJoinInterface) {
                     UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "Expected tuple size: 2, but got: 1");
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST(EmptyKeysAllowedForFullButRejectedForInner) {
+        for (const bool block : {false, true}) {
+            TExprContext ctx;
+            const auto* input = MakeInputType(ctx, block);
+            const auto callable = block ? "BlockHashJoinCore" : "ScalarHashJoinCore";
+            AnnotateHashJoin(ctx, callable, input, input, "Full", true);
+
+            const auto inner = MakeHashJoin(ctx, callable, input, input, "Inner", true);
+            TExprNode::TPtr output;
+            const auto status = CreateDqTypeAnnotationTransformer()->Transform(inner, output, ctx);
+            UNIT_ASSERT(status == IGraphTransformer::TStatus::Error);
+            UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "At least one key column must be specified");
         }
     }
 

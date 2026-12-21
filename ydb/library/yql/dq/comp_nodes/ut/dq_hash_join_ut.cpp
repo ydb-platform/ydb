@@ -706,6 +706,17 @@ TJoinTestData FullBehavesAsRightIfLeftEmptyTestData() {
     return td;
 }
 
+TJoinTestData FullBothEmptyTestData() {
+    TJoinTestData td;
+    td.Kind = EJoinKind::Full;
+    td.Left = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{}, TVector<TString>{});
+    td.Right = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{}, TVector<TString>{});
+    const TVector<std::optional<ui64>> keys;
+    const TVector<std::optional<TString>> values;
+    td.Result = ConvertVectorsToTuples(*td.Setup, keys, values, keys, values);
+    return td;
+}
+
 TJoinTestData FullTestData() {
     TJoinTestData td;
     auto& setup = *td.Setup;
@@ -2671,37 +2682,44 @@ TJoinTestData MakeCrossJoinSpillingTestData(const TCrossSpillSpec& spec) {
     return td;
 }
 
-TJoinTestData FullSpillingTestData(bool grid) {
+TJoinTestData FullSpillingTestData(bool grid, EBuildSide buildSide) {
     TJoinTestData td;
     auto& setup = *td.Setup;
     td.Kind = EJoinKind::Full;
+    td.JoinSettings.BuildSide = buildSide;
     if (grid) {
         AsKeylessJoin(td, td.Kind);
-        td.CommonFilter = RightGreaterThanLeftFilter(&setup, 0);
+        td.CommonFilter = buildSide == EBuildSide::Left ? LeftGreaterThanRightFilter(&setup, 0)
+                                                       : RightGreaterThanLeftFilter(&setup, 0);
     }
 
     // One-column rows are stored inline. In grid mode one probe row matches many
     // partitions, one matches just a single row, and one never matches.
     constexpr ui64 count = 20000;
-    TVector<ui64> right(count);
-    std::iota(right.begin(), right.end(), 0);
+    TVector<ui64> build(count);
+    std::iota(build.begin(), build.end(), 0);
     td.Left = ConvertVectorsToTuples(setup, TVector<ui64>{2, count - 2, count});
-    td.Right = ConvertVectorsToTuples(setup, right);
+    td.Right = ConvertVectorsToTuples(setup, build);
     td.Renames = {{0, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
-    TVector<std::optional<ui64>> expectedLeft(count + 1);
-    TVector<std::optional<ui64>> expectedRight(count + 1);
+    TVector<std::optional<ui64>> expectedProbe(count + 1);
+    TVector<std::optional<ui64>> expectedBuild(count + 1);
     for (ui64 i = 0; i < count; ++i) {
-        expectedRight[i] = i;
+        expectedBuild[i] = i;
         if (grid ? i > 2 : (i == 2 || i == count - 2)) {
-            expectedLeft[i] = grid ? 2 : i;
+            expectedProbe[i] = grid ? 2 : i;
         }
     }
-    expectedLeft.back() = count;
+    expectedProbe.back() = count;
     if (grid) {
-        expectedLeft.push_back(count - 2);
-        expectedRight.push_back(count - 1);
+        expectedProbe.push_back(count - 2);
+        expectedBuild.push_back(count - 1);
     }
-    td.Result = ConvertVectorsToTuples(setup, expectedLeft, expectedRight);
+    if (buildSide == EBuildSide::Left) {
+        std::swap(td.Left, td.Right);
+        td.Result = ConvertVectorsToTuples(setup, expectedBuild, expectedProbe);
+    } else {
+        td.Result = ConvertVectorsToTuples(setup, expectedProbe, expectedBuild);
+    }
     td.JoinMemoryConstraint = 64_KB;
     td.ExpectsSpilling = true;
     return td;
@@ -3809,12 +3827,17 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     Y_UNIT_TEST_TWIN(TestFullKind, BlockJoin) {
-        Test(FullTestData(), BlockJoin);
+        for (const auto side : {EBuildSide::Left, EBuildSide::Right}) {
+            auto td = FullTestData();
+            td.JoinSettings.BuildSide = side;
+            Test(std::move(td), BlockJoin);
+        }
     }
 
     Y_UNIT_TEST_TWIN(TestFullEmptySide, BlockJoin) {
         for (const bool grid : {false, true}) {
-            for (const auto makeData : {FullBehavesAsLeftIfRightEmptyTestData, FullBehavesAsRightIfLeftEmptyTestData}) {
+            for (const auto makeData : {FullBehavesAsLeftIfRightEmptyTestData, FullBehavesAsRightIfLeftEmptyTestData,
+                                        FullBothEmptyTestData}) {
                 auto td = makeData();
                 if (grid) {
                     AsKeylessJoin(td, EJoinKind::Full);
@@ -3870,12 +3893,16 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
 
     Y_UNIT_TEST_TWIN(TestFullSpilling, BlockJoin) {
         for (const bool grid : {false, true}) {
-            Test(FullSpillingTestData(grid), BlockJoin);
+            for (const auto side : {EBuildSide::Left, EBuildSide::Right}) {
+                Test(FullSpillingTestData(grid, side), BlockJoin);
+            }
         }
     }
 
     Y_UNIT_TEST_TWIN(TestFullGridSlowSpiller, BlockJoin) {
-        TestWithSlowSpiller(FullSpillingTestData(true), BlockJoin);
+        for (const auto side : {EBuildSide::Left, EBuildSide::Right}) {
+            TestWithSlowSpiller(FullSpillingTestData(true, side), BlockJoin);
+        }
     }
 
     Y_UNIT_TEST_TWIN(TestFullGridZeroWidth, BlockJoin) {

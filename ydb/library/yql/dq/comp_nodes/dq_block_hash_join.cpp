@@ -426,7 +426,7 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
         }
     }
     const ESide preservedSide = PreservedSideForLeftBuild(leftIsBuild);
-    meta.UserTypes = MakeHashJoinUserTypes(itemTypes, {joinKind, preservedSide}, ctx.Env);
+    meta.UserTypes = MakeHashJoinUserTypes(itemTypes, joinKind, preservedSide, ctx.Env);
     for (ESide side : EachSide) {
         EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
     }

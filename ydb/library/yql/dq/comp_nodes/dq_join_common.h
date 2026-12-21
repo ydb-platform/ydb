@@ -26,20 +26,20 @@
 
 namespace NKikimr::NMiniKQL {
 
+constexpr bool PadsWithNulls(EJoinKind kind, ESide preserved, ESide side) {
+    return kind == EJoinKind::Full || (kind == EJoinKind::Left && side != preserved);
+}
+
 // Preserved identifies the logical left input after the build-side swap. Full preserves both inputs.
 struct TPhysicalJoin {
     EJoinKind Kind;
-    ESide Preserved = ESide::Probe;
+    ESide Preserved;
     // empty equality keys turn the hash lookup into a cartesian scan
-    bool IsGrid = Kind == EJoinKind::Cross;
+    bool IsGrid;
     bool Mark = false;
 
     constexpr bool PreservesRows(ESide side) const {
         return Kind == EJoinKind::Full || (side == Preserved && (Kind == EJoinKind::Left || LeftSemiOrOnly(Kind)));
-    }
-
-    constexpr bool PadsWithNulls(ESide side) const {
-        return Kind == EJoinKind::Full || (Kind == EJoinKind::Left && side != Preserved);
     }
 
     constexpr bool OutputsPreservedSideOnly() const {
@@ -933,9 +933,12 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 } else if (const std::optional<EMarkValue> mark = Mark_->Unmatched(probeRow)) {
                     consume(probeRow, *mark);
                 }
+            } else if constexpr (PreservedRowsInProbeStream() && Join.Kind == EJoinKind::LeftSemi) {
+                if (found) {
+                    consume(probeRow, ESide::Probe);
+                }
             } else if constexpr (PreservedRowsInProbeStream()) {
-                // Semi emits matches. Outer and anti joins emit the rows with no accepted pair.
-                if (found == (Join.Kind == EJoinKind::LeftSemi)) {
+                if (!found) {
                     consume(probeRow, ESide::Probe);
                 }
             }
@@ -1768,12 +1771,12 @@ void ApplyKeyColumnPermutation(TSides<TKeyCols>& keyColumns, TSides<TInputTypes>
     }
 }
 
-inline TSides<TVector<TType*>> MakeHashJoinUserTypes(const TSides<TVector<TType*>>& itemTypes, TPhysicalJoin join,
-                                                    const TTypeEnvironment& env) {
+inline TSides<TVector<TType*>> MakeHashJoinUserTypes(const TSides<TVector<TType*>>& itemTypes, EJoinKind kind,
+                                                    ESide preserved, const TTypeEnvironment& env) {
     TSides<TVector<TType*>> userTypes;
     for (ESide side : EachSide) {
         for (TType* thisType : itemTypes.SelectSide(side)) {
-            if (join.PadsWithNulls(side) && !thisType->IsOptional() && !thisType->IsNull()) {
+            if (PadsWithNulls(kind, preserved, side) && !thisType->IsOptional() && !thisType->IsNull()) {
                 userTypes.SelectSide(side).push_back(TOptionalType::Create(thisType, env));
             } else {
                 userTypes.SelectSide(side).push_back(thisType);
@@ -1811,7 +1814,7 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
     void InitNullRows(const TSides<TVector<TType*>>& types, auto pack) {
         if constexpr (Outer) {
             for (const auto side : EachSide) {
-                if (!Join.PadsWithNulls(side)) {
+                if (!PadsWithNulls(Join.Kind, Join.Preserved, side)) {
                     continue;
                 }
                 const auto& columns = types.SelectSide(side);

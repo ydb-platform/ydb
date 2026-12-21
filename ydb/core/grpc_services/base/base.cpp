@@ -1,6 +1,7 @@
 #include "base.h"
 
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_status.h>
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
@@ -8,30 +9,6 @@
 
 namespace NKikimr::NGRpcService {
 namespace {
-
-// Prefer the innermost coded error over the context that wraps it.
-struct TErrorCodeSelector {
-    NYql::TIssueCode Code = NYql::DEFAULT_ERROR;
-    size_t Depth = 0;
-
-    void Consider(NYql::TIssueCode code, ui32 severity, size_t depth) {
-        if (severity <= NYql::TSeverityIds::S_ERROR && code != NYql::DEFAULT_ERROR
-            && (Code == NYql::DEFAULT_ERROR || depth > Depth)) {
-            Code = code;
-            Depth = depth;
-        }
-    }
-};
-
-NYql::TIssueCode GetAuditIssueCode(const NYql::TIssues& issues) {
-    TErrorCodeSelector selector;
-    for (const auto& issue : issues) {
-        NYql::WalkThroughIssues(issue, /*leafOnly=*/false, [&](const NYql::TIssue& current, ui16 level) {
-            selector.Consider(current.GetCode(), current.GetSeverity(), level);
-        });
-    }
-    return selector.Code;
-}
 
 TString AuditIssueName(NYql::TIssueCode code) {
     if (const auto& name = NYql::TIssuesIds::EIssueCode_Name(code); !name.empty()) {
@@ -49,28 +26,9 @@ TString AuditIssueName(NYql::TIssueCode code) {
 } // namespace
 
 void TAuditIssue::Capture(const TMessages& issues) {
-    // Visit the protobuf in place, keeping only one cursor per nesting level.
-    struct TCursor {
-        const TMessages* Issues;
-        int Next = 0;
-    };
-    TErrorCodeSelector selector;
-    TStackVec<TCursor, 8> stack;
-    stack.push_back({&issues});
-    while (!stack.empty()) {
-        auto& cursor = stack.back();
-        if (cursor.Next == cursor.Issues->size()) {
-            stack.pop_back();
-            continue;
-        }
-        const auto& issue = cursor.Issues->Get(cursor.Next++);
-        selector.Consider(issue.issue_code(), issue.severity(), stack.size());
-        if (!issue.issues().empty()) {
-            stack.push_back({&issue.issues()});
-        }
-    }
-    if (selector.Code != NYql::DEFAULT_ERROR) {
-        Code = selector.Code;
+    const auto result = NYql::ResolveYdbIssues(issues);
+    if (result.Code != NYql::DEFAULT_ERROR) {
+        Code = result.Code;
     }
 }
 
@@ -84,7 +42,7 @@ void TAuditIssue::AddReason(TAuditLogParts& parts, Ydb::StatusIds::StatusCode st
     }
 
     // Free-form diagnostics can contain passwords, query parameters or rejected data rows.
-    const auto code = Code != NYql::DEFAULT_ERROR ? Code : GetAuditIssueCode(manager.GetIssues());
+    const auto code = Code != NYql::DEFAULT_ERROR ? Code : NYql::ResolveYdbIssues(manager.GetIssues()).Code;
     if (code != NYql::DEFAULT_ERROR) {
         reason = AuditIssueName(code);
     } else {

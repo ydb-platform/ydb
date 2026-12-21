@@ -10,6 +10,7 @@ PEERDIR(
     ydb/core/grpc_services/local_rpc
     ydb/core/protos
     ydb/core/testlib
+    ydb/core/testlib/grpc_request
     yql/essentials/sql/pg_dummy
 )
 

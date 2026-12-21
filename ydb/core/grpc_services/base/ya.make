@@ -15,6 +15,7 @@ PEERDIR(
     ydb/core/path_aliasing
     ydb/library/grpc/server
     ydb/library/ydb_issue/proto
+    ydb/library/yql/public/ydb_issue
     library/cpp/string_utils/quote
     ydb/core/base
     ydb/core/grpc_services/counters

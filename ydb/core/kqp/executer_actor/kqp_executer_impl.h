@@ -1185,7 +1185,7 @@ protected:
         }
     }
 
-    bool BuildPlannerAndSubmitTasks() {
+    [[nodiscard]] bool BuildPlannerAndSubmitTasks() {
         Planner = CreateKqpPlanner({
             .TasksGraph = TasksGraph,
             .TxId = TxId,
@@ -1215,9 +1215,10 @@ protected:
             .EnableWatermarks = Request.QueryPhysicalGraph && Request.QueryPhysicalGraph->GetPreparedQuery().GetPhysicalQuery().GetEnableWatermarks(),
         });
 
-        auto err = Planner->PlanExecution();
-        if (err) {
-            TlsActivationContext->Send(err.release());
+        if (auto err = Planner->PlanExecution()) {
+            // Enter shutdown before processing any queued state from a local compute actor.
+            const auto* abort = err->Get<TEvKqp::TEvAbortExecution>();
+            HandleAbortExecution(abort->Record.GetStatusCode(), abort->GetIssues(), false);
             return false;
         }
 

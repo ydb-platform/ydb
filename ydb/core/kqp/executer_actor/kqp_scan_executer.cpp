@@ -225,7 +225,9 @@ private:
             (trace_id, TraceId()));
 
         ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::ScanExecuterRunTasks, ExecuterSpan.GetTraceId(), "RunTasks", NWilson::EFlags::AUTO_END);
-        ExecuteScanTx();
+        if (!ExecuteScanTx()) {
+            return;
+        }
 
         if (CheckExecutionComplete()) {
             return;
@@ -252,12 +254,13 @@ public:
     }
 
 private:
-    void ExecuteScanTx() {
-
-        if (!BuildPlannerAndSubmitTasks())
-            return;
+    [[nodiscard]] bool ExecuteScanTx() {
+        if (!BuildPlannerAndSubmitTasks()) {
+            return false;
+        }
 
         LWTRACK(KqpScanExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, Planner->GetnComputeTasks(), Planner->GetnComputeTasks());
+        return true;
     }
 
 private:

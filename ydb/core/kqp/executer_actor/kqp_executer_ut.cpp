@@ -197,6 +197,10 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         const auto oldLimit = GetMaxStartKqpTasksRequestSize();
         SetMaxStartKqpTasksRequestSize(largestTask);
         Y_DEFER { SetMaxStartKqpTasksRequestSize(oldLimit); };
+        const auto abortObserver = runtime.AddObserver<TEvKqp::TEvAbortExecution>([](auto& ev) {
+            UNIT_ASSERT_C(ev->Sender != ev->GetRecipientRewrite() || ev->Get()->Record.GetStatusCode() != NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
+                "A local actor could report EXECUTING before a self-sent planning error");
+        });
         remoteRequests = 0;
         const auto startedAt = runtime.GetCurrentTime();
         reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(StartDistributedCount(runtime), TDuration::Seconds(10));
@@ -205,6 +209,23 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
         UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), "TEvStartKqpTasksRequest size limit exceeded");
         UNIT_ASSERT_VALUES_EQUAL(remoteRequests, 0u);
+    }
+
+    Y_UNIT_TEST(OversizedStartKqpTasksRequestScan) {
+        TKikimrRunner kikimr(RemoteTaskSettings());
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto oldLimit = GetMaxStartKqpTasksRequestSize();
+        SetMaxStartKqpTasksRequestSize(1);
+        Y_DEFER { SetMaxStartKqpTasksRequestSize(oldLimit); };
+
+        // Scan has no local actors to keep CheckExecutionComplete from reporting premature success.
+        const auto client = runtime.AllocateEdgeActor();
+        auto query = NDataShard::NKqpHelpers::MakeStreamRequest(client, "SELECT COUNT(*) FROM `/Root/EightShard`;");
+        NDataShard::NKqpHelpers::SendRequest(runtime, client, std::move(query));
+        auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::Seconds(5));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), "TEvStartKqpTasksRequest size limit exceeded");
     }
 
     Y_UNIT_TEST(OversizedStartKqpTasksRequestOnRetry) {

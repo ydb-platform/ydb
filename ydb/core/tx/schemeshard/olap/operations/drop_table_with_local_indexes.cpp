@@ -12,7 +12,9 @@ TVector<ISubOperation::TPtr> DropColumnTableWithLocalIndexes(TOperationId nextId
     const TString& parentPathStr = tx.GetWorkingDir();
     const TString& tableName = tx.GetDrop().GetName();
 
-    TPath tablePath = TPath::Resolve(parentPathStr, context.SS).Dive(tableName);
+    TPath tablePath = tx.GetDrop().HasId()
+        ? TPath::Init(context.SS->MakeLocalId(tx.GetDrop().GetId()), context.SS)
+        : TPath::Resolve(parentPathStr, context.SS).Dive(tableName);
     if (!tablePath.IsResolved() || tablePath.IsDeleted() || !tablePath->IsColumnTable()) {
         result.push_back(CreateDropColumnTable(NextPartId(nextId, result), tx));
         return result;
@@ -39,7 +41,7 @@ TVector<ISubOperation::TPtr> DropColumnTableWithLocalIndexes(TOperationId nextId
 
         // Create sub-operation to drop the local index
         auto dropIndexScheme = TransactionTemplate(
-            parentPathStr + "/" + tableName,
+            tablePath.PathString(),
             NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndex);
         dropIndexScheme.SetInternal(true);
         dropIndexScheme.MutableDrop()->SetName(childName);

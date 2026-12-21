@@ -901,45 +901,60 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     return propose;
 }
 
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
-    TSchemeShard* ss,
-    TTxId txId,
-    const TExportInfo& exportInfo,
-    ui32 itemIdx
-) {
-    auto propose = MakeModifySchemeTransaction(ss, txId, exportInfo);
-    auto& record = propose->Record;
-
-    auto& modifyScheme = *record.AddTransaction();
-    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
-    modifyScheme.SetInternal(true);
+static TPathId FindExportCopyToDrop(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
+    const auto& item = exportInfo.Items.at(itemIdx);
+    // Dropping the parent copy also drops its index implementation tables.
+    if (!IsPathTypeTable(item) || item.ParentIdx != Max<ui32>()) {
+        return InvalidPathId;
+    }
 
     const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
-    modifyScheme.SetWorkingDir(exportPath.PathString());
+    if (!exportPath.IsResolved() || exportPath.IsDeleted()) {
+        return InvalidPathId;
+    }
 
-    auto& drop = *modifyScheme.MutableDrop();
-    drop.SetName(ToString(itemIdx));
+    const TPath copyPath = exportPath.Child(ToString(itemIdx));
+    if (!copyPath.IsResolved() || copyPath.IsDeleted() || copyPath->PathType != item.SourcePathType) {
+        return InvalidPathId;
+    }
 
-    return propose;
+    // Exports made before CopyTxId was persisted can still identify backup copies.
+    const bool isOwnedCopy = exportInfo.CopyTxId != InvalidTxId
+        ? copyPath->CreateTxId == exportInfo.CopyTxId
+        : copyPath.IsBackupTable() || copyPath.IsReadOnlyColumnTable();
+    return isOwnedCopy ? copyPath->PathId : InvalidPathId;
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     TSchemeShard* ss,
     TTxId txId,
-    const TExportInfo& exportInfo
+    TExportInfo& exportInfo,
+    ui32 itemIdx
 ) {
+    const bool dropTable = itemIdx < exportInfo.Items.size();
+    TPathId pathId = exportInfo.ExportPathId;
+    if (dropTable) {
+        auto& item = exportInfo.Items.at(itemIdx);
+        if (!item.DropPathId) {
+            item.DropPathId = FindExportCopyToDrop(ss, exportInfo, itemIdx);
+        }
+        pathId = item.DropPathId;
+    }
+
+    const TPath path = TPath::Init(pathId, ss);
+    if (!path.IsResolved() || (!dropTable && path->GetAliveChildren())) {
+        return nullptr;
+    }
+
     auto propose = MakeModifySchemeTransaction(ss, txId, exportInfo);
-    auto& record = propose->Record;
-
-    auto& modifyScheme = *record.AddTransaction();
-    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpRmDir);
+    auto& modifyScheme = *propose->Record.AddTransaction();
+    modifyScheme.SetOperationType(dropTable ? NKikimrSchemeOp::ESchemeOpDropTable : NKikimrSchemeOp::ESchemeOpRmDir);
     modifyScheme.SetInternal(true);
-
-    const TPath domainPath = TPath::Init(exportInfo.DomainPathId, ss);
-    modifyScheme.SetWorkingDir(domainPath.PathString());
+    modifyScheme.SetWorkingDir(path.Parent().PathString());
 
     auto& drop = *modifyScheme.MutableDrop();
-    drop.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
+    drop.SetName(path.LeafName());
+    drop.SetId(pathId.LocalPathId);
 
     return propose;
 }
@@ -987,8 +1002,8 @@ void PrepareDropping(
 
         item.WaitTxId = InvalidTxId;
         item.State = TExportInfo::EState::Dropped;
-        const TPath itemPath = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
-        if (IsPathTypeTable(item) && itemPath.IsResolved() && !itemPath.IsDeleted()) {
+        item.DropPathId = FindExportCopyToDrop(ss, exportInfo, itemIdx);
+        if (item.DropPathId) {
             item.State = TExportInfo::EState::Dropping;
             if (exportInfo.State == TExportInfo::EState::AutoDropping) {
                 func(itemIdx);

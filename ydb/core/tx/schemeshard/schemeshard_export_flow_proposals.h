@@ -33,14 +33,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     TSchemeShard* ss,
     TTxId txId,
-    const TExportInfo& exportInfo,
+    TExportInfo& exportInfo,
     ui32 itemIdx
-);
-
-THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
-    TSchemeShard* ss,
-    TTxId txId,
-    const TExportInfo& exportInfo
 );
 
 THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(

@@ -4015,6 +4015,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
         EState State = EState::Waiting;
         ESubState SubState = ESubState::AllocateTxId;
         TTxId ProposedBackupTxId = InvalidTxId; // Volatile backup proposal awaiting a response.
+        TPathId DropPathId = InvalidPathId; // Keep drop retries tied to the selected copy.
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeUploader;
         TString Issue;

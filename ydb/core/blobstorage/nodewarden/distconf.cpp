@@ -637,6 +637,7 @@ namespace NKikimr::NStorage {
             hFunc(TEvPrivate::TEvStorageConfigLoaded, Handle);
             hFunc(TEvPrivate::TEvStorageConfigStored, Handle);
             hFunc(TEvNodeWardenWriteMetadataResult, Handle);
+            hFunc(TEvPDiskRestarted, [&](auto& ev) { CheckVoterAfterRestart(ev->Get()->Path); });
             hFunc(TEvPrivate::TEvScatterTaskTimeout, Handle);
             fFunc(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, HandleConfigConfirm);
             hFunc(TEvNodeWardenDynamicConfigSubscribe, Handle);

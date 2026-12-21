@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/scheme/scheme_type_info.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>

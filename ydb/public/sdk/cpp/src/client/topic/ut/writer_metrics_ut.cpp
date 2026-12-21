@@ -7,7 +7,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/deferred_publication_ack_tracker.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
-#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
@@ -236,6 +235,9 @@ public:
         }
         size_t ackEach = 0;
         while (stream->Read(&request) && request.has_write_request()) {
+            if (producerId == "retry-write" && ++RetryWrites == 1) {
+                return {grpc::StatusCode::UNAVAILABLE, "Disconnect without ACK"};
+            }
             response.Clear();
             response.set_status(Ydb::StatusIds::SUCCESS);
             for (const auto& message : request.write_request().messages()) {
@@ -264,8 +266,7 @@ public:
                         return {grpc::StatusCode::INVALID_ARGUMENT, "Split child should receive only the unconfirmed suffix"};
                     }
                     SuffixResentAt.store(std::chrono::steady_clock::now());
-                } else if ((producerId == "retry-write" && ++RetryWrites == 1)
-                    || (producerId == "reconnect-written" && reconnectStream == 1)) {
+                } else if (producerId == "reconnect-written" && reconnectStream == 1) {
                     return {grpc::StatusCode::UNAVAILABLE, "Disconnect without ACK"};
                 } else if (producerId == "withhold-ack") {
                     WithheldWrite.TrySetValue();
@@ -273,12 +274,6 @@ public:
                 }
                 auto* ack = response.mutable_write_response()->add_acks();
                 ack->set_seq_no(seqNo);
-                if (request.write_request().codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
-                    // As the server does: a Kafka batch record is acknowledged by its first sequence number.
-                    if (const auto header = NKafka::ReadKafkaBatchHeader(message.data())) {
-                        ack->set_seq_no(header->BaseSequence);
-                    }
-                }
                 if (producerId == "kafka-packed") {
                     // One wire record carries both writes (seqNo 7 and 8).
                     ++WireAcks;
@@ -297,6 +292,18 @@ public:
                     }
                     response.Clear();
                     response.set_status(Ydb::StatusIds::SUCCESS);
+                }
+            }
+            for (const auto& batch : request.write_request().encoded_batch()) {
+                auto* ack = response.mutable_write_response()->add_acks();
+                ack->set_seq_no(batch.min_seq_no());
+                if (producerId == "kafka-packed") {
+                    ++WireAcks;
+                    ack->mutable_written()->set_offset(0);
+                } else if (request.write_request().has_tx()) {
+                    ack->mutable_written_in_tx();
+                } else {
+                    ack->mutable_written()->set_offset(batch.min_seq_no());
                 }
             }
             if (producerId.starts_with("terminal") && ReleaseAcks.GetFuture().Wait(Timeout)) {
@@ -873,6 +880,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         TTopicClient client(driver);
         // The three messages leave in one write request, so all of them are in flight when the stream breaks.
         auto writer = client.CreateWriteSession(WriteSettings("retry-write", "retry")
+            .Codec(ECodec::KAFKA_BATCH)
             .BatchFlushInterval(TDuration::Hours(1)).BatchFlushMessageCount(3)
             .RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::Hours(1), TDuration::Hours(1))));
 
@@ -1736,7 +1744,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         UNIT_ASSERT_GE(processing[0] - compression[0], gap);
     }
 
-    Y_UNIT_TEST(KafkaBatchWithDefaultBatchingIsTimedUnderItsCodec) {
+    Y_UNIT_TEST(KafkaBatchWithDefaultBatchingTimesProcessingOnly) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
         TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
@@ -1748,13 +1756,12 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         writer->Write(WaitForToken(*writer), TWriteMessage("a"));
         const auto labels = DurationLabels("kafka", "kafka_batch");
         WaitDurations(*registry, ProcessingDuration, labels, 1);
-        WaitDurations(*registry, CompressionDuration, labels, 1);
         Flush(*writer);
         UNIT_ASSERT(writer->Close(Timeout));
         driver.Stop(true);
 
         UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(ProcessingDuration), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(registry->CountRegistrations(CompressionDuration), 0u);
     }
 
     Y_UNIT_TEST(CompressionTimingRecordsEachOutcome) {

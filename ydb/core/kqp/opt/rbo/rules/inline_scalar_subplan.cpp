@@ -131,20 +131,24 @@ bool TInlineScalarSubplanRule::MatchAndApply(TIntrusivePtr<IOperator> &input, TR
         auto leftJoin = MakeIntrusive<TOpJoin>(joinLeftInput, joinRightInput, subplan->Pos, "Left", joinKeys);
 
         attachSubplanResult(leftJoin, rightResIU);
-    }
-    // Otherwise we assume an uncorrelated supbplan
-    else {
+    } else {
+        const bool exactlyOne = subplan->Props.Metadata->LogicalCard == ELogicalCardinality::One;
         TIntrusivePtr<IOperator> checkedInput = subplan;
         TInfoUnitId checkedResIU = subplanResIU;
-
-        if (subplan->Props.Metadata->LogicalCard != ELogicalCardinality::One) {
-            const auto & pair =  MakeAtMostOneRowPerGroup(subplan, {}, subplanResIU, subplanResType, subplan->Pos, ctx, props);
+        if (!exactlyOne) {
+            const auto& pair = MakeAtMostOneRowPerGroup(subplan, {}, subplanResIU, subplanResType, subplan->Pos, ctx, props);
             checkedInput = pair.first;
             checkedResIU = pair.second;
         }
 
+        // A cross join preserves the input type. Keep the scalar optional when we skip the aggregate.
+        auto value = MakeColumnAccess(checkedResIU, subplan->Pos, &ctx.ExprCtx, &props);
+        if (exactlyOne && subplanResType && !subplanResType->IsOptionalOrNull()) {
+            value = MakeUnaryCallable("Just", value);
+        }
+
         TMapIUs renameElements;
-        renameElements.Add(scalarIU, MakeColumnAccess(checkedResIU, subplan->Pos, &ctx.ExprCtx, &props));
+        renameElements.Add(scalarIU, std::move(value));
         auto rename = MakeIntrusive<TOpMap>(checkedInput, subplan->Pos, renameElements);
 
         TJoinIUs joinKeys;

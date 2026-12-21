@@ -2619,7 +2619,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         UNIT_ASSERT(result->Get()->CheckpointRetry == ERetry::RetryAccepted);
     }
 
-    enum class EReplicaState { Empty, MissedPublications, ConflictingAccept };
+    enum class EReplicaState { Empty, EmptyVoter, MissedPublications, ConflictingAccept };
 
     void CheckReplicaRequiresFreshPublicationBeforeCAS(EReplicaState state) {
         using TWrite = NStorage::TEvNodeWardenWriteMetadata;
@@ -2631,7 +2631,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const TString path = "/tmp/scripted-metadata-device";
         const ui32 id = 2095;
         AddMetadataTestPDisk(runtime, warden, id, path);
-        const auto pdisk = runtime.AllocateEdgeActor(1);
+        auto pdisk = runtime.AllocateEdgeActor(1);
         runtime.RegisterService(MakeBlobStoragePDiskID(1, id), pdisk);
 
         NKikimrBlobStorage::TPDiskMetadataRecord checkpoint;
@@ -2662,7 +2662,25 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
 
         NKikimrBlobStorage::TPDiskMetadataRecord previous;
-        if (state != EReplicaState::Empty) {
+        const bool voter = state == EReplicaState::EmptyVoter;
+        if (voter) {
+            disk->SetPath(path);
+            disk->SetPDiskID(id);
+            disk->SetPDiskGuid(id);
+            location->SetPDiskID(id);
+            location->SetPDiskGuid(id);
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
+            for (std::optional<ui64> guid : {std::optional<ui64>{}, std::optional<ui64>{id + 1}}) {
+                const auto client = runtime.AllocateEdgeActor(1);
+                runtime.Send(new IEventHandle(warden, client, new TWrite(path, checkpoint, true)), 1);
+                const auto read = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
+                runtime.Send(new IEventHandle(read->Sender, pdisk,
+                    new NPDisk::TEvReadMetadataResult(EOutcome::NO_METADATA, guid)), 1);
+                const auto failed = runtime.WaitForEdgeActorEvent<TResult>(client);
+                UNIT_ASSERT(failed->Get()->Outcome == EOutcome::ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Rejected, guid.has_value());
+            }
+        } else if (state != EReplicaState::Empty) {
             auto* base = previous.MutableCommittedStorageConfig();
             *base = *config;
             base->SetGeneration(1);
@@ -2699,25 +2717,42 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             }
         }
         const TString original = previous.SerializeAsString();
-        enum class EReply { Unavailable, NotFresh, Newer, Confirmed };
-        for (auto reply : {EReply::Unavailable, EReply::NotFresh, EReply::Newer, EReply::Confirmed}) {
+        enum class EReply { Unavailable, NotFresh, Newer, Advance, Confirmed };
+        bool restarted = false;
+        for (auto reply : {EReply::Unavailable, EReply::NotFresh, EReply::Newer, EReply::Advance, EReply::Advance, EReply::Confirmed}) {
+            if (!voter && reply == EReply::Advance) {
+                continue;
+            }
             const auto client = runtime.AllocateEdgeActor(1);
             runtime.Send(new IEventHandle(warden, client, new TWrite(path, checkpoint, true)), 1);
             const auto read = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
             bool queried = false;
+            bool advanced = false;
+            NKikimrBlobStorage::TConfigBallot ballot;
+            ballot.SetRound(10);
+            ActorIdToProto(warden, ballot.MutableRootId());
             runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
                 if (ev->GetTypeRewrite() != TQuery::EventType || ev->Sender != read->Sender) {
                     return true;
                 }
-                UNIT_ASSERT(ev->Get<TQuery>()->Record.GetQueryConfig().GetRequireFresh());
-                queried = true;
                 auto result = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
                 auto& record = result->Record;
                 using TResponse = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
                 record.SetStatus(reply == EReply::Unavailable ? TResponse::NO_QUORUM : TResponse::OK);
                 record.MutableScepter()->SetNodeId(1);
+                const auto& request = ev->Get<TQuery>()->Record;
+                if (request.HasAdvanceGeneration()) {
+                    UNIT_ASSERT(queried && !advanced && reply == EReply::Advance);
+                    UNIT_ASSERT(request.GetAdvanceGeneration().GetRestoreVoterBase().GetFingerprint() == config->GetFingerprint());
+                    advanced = true;
+                    runtime.Send(new IEventHandle(ev->Sender, warden, result.release()), node);
+                    return false;
+                }
+                UNIT_ASSERT(request.GetQueryConfig().GetRequireFresh());
+                queried = true;
                 auto* query = record.MutableQueryConfig();
                 query->SetFresh(reply != EReply::NotFresh);
+                *query->MutableBallot() = ballot;
                 *query->MutableConfig() = *config;
                 if (reply == EReply::Newer) {
                     query->MutableConfig()->SetGeneration(config->GetGeneration() + 1);
@@ -2735,7 +2770,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 const auto& write = *event->Get<NPDisk::TEvWriteMetadata>();
                 UNIT_ASSERT(write.ExpectedMetadata && TStringBuf(*write.ExpectedMetadata) == original);
                 auto expected = checkpoint;
-                if (state != EReplicaState::Empty) {
+                if (voter) {
+                    *expected.MutablePromisedBallot() = ballot;
+                } else if (state != EReplicaState::Empty) {
                     *expected.MutablePromisedBallot() = previous.GetPromisedBallot();
                 }
                 UNIT_ASSERT(TStringBuf(write.Metadata) == expected.SerializeAsString());
@@ -2745,12 +2782,27 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 UNIT_ASSERT_VALUES_EQUAL(event->GetTypeRewrite(), TResult::EventType);
                 UNIT_ASSERT(event->Get<TResult>()->Outcome == EOutcome::ERROR);
                 UNIT_ASSERT_VALUES_EQUAL(event->Get<TResult>()->Rejected, reply == EReply::Newer);
+                if (reply == EReply::Advance) {
+                    UNIT_ASSERT(advanced);
+                    const auto parent = *config;
+                    config->SetGeneration(parent.GetGeneration() + 1);
+                    NStorage::SetStorageConfigParent(*config, parent);
+                    NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
+                    if (!std::exchange(restarted, true)) {
+                        pdisk = runtime.AllocateEdgeActor(1);
+                        runtime.RegisterService(MakeBlobStoragePDiskID(1, id), pdisk);
+                    }
+                }
             }
         }
     }
 
     CUSTOM_UNIT_TEST(EmptyReplicaRequiresFreshPublicationBeforeCAS) {
         CheckReplicaRequiresFreshPublicationBeforeCAS(EReplicaState::Empty);
+    }
+
+    CUSTOM_UNIT_TEST(EmptyVoterRequiresNewGenerationBeforeCAS) {
+        CheckReplicaRequiresFreshPublicationBeforeCAS(EReplicaState::EmptyVoter);
     }
 
     CUSTOM_UNIT_TEST(RetiredVoterRequiresFreshPublicationBeforeCAS) {

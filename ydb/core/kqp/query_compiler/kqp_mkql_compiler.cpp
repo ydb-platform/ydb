@@ -222,6 +222,8 @@ THashJoinKind ParseHashJoinKind(const TExprNode& joinKindNode) {
         return {NMiniKQL::EJoinKind::Inner};
     } else if (joinKindStr == "Left") {
         return {NMiniKQL::EJoinKind::Left};
+    } else if (joinKindStr == "Full") {
+        return {NMiniKQL::EJoinKind::Full};
     } else if (joinKindStr == "LeftSemi") {
         return {NMiniKQL::EJoinKind::LeftSemi};
     } else if (joinKindStr == "LeftOnly") {

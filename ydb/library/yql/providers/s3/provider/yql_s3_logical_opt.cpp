@@ -28,9 +28,43 @@ struct TPushdownSettings: public NPushdown::TSettings {
     TPushdownSettings()
         : NPushdown::TSettings(NLog::EComponent::ProviderS3)
     {
+    }
+
+    bool Configure(const TS3Settings& config, const TExprNode& predicate, const TExprNode& arg) {
+        const bool pushdownNonUuid = config.UsePredicatePushdown.GetOrDefault();
+        const bool pushdownUuid = config.UseUuidPredicatePushdown.GetOrDefault();
+        if (!pushdownNonUuid && !pushdownUuid) {
+            return false;
+        }
+
         using EFlag = NPushdown::TSettings::EFeatureFlag;
-        Enable(EFlag::ExpressionAsPredicate | EFlag::ArithmeticalExpressions | EFlag::ImplicitConversionToInt64 | EFlag::DateTimeTypes |
-               EFlag::TimestampCtor | EFlag::UuidType);
+        if (pushdownNonUuid) {
+            Enable(EFlag::ExpressionAsPredicate | EFlag::ArithmeticalExpressions | EFlag::ImplicitConversionToInt64 | EFlag::DateTimeTypes |
+                   EFlag::TimestampCtor);
+        }
+        Enable(EFlag::UuidType, pushdownUuid);
+        if (pushdownNonUuid && pushdownUuid) {
+            return true;
+        }
+
+        bool hasEnabledMember = false;
+        VisitExpr(predicate, [&](const TExprNode& node) {
+            if (!node.IsCallable("Member") || &node.Head() != &arg) {
+                return true;
+            }
+            const auto* type = RemoveOptionalType(node.GetTypeAnn());
+            if (!type) {
+                return false;
+            }
+            const bool isUuid = type->GetKind() == ETypeAnnotationKind::Data && type->Cast<TDataExprType>()->GetSlot() == NUdf::EDataSlot::Uuid;
+            if (isUuid ? pushdownUuid : pushdownNonUuid) {
+                EnableMember(TString(node.Tail().Content()));
+                hasEnabledMember = true;
+            }
+            return false;
+        });
+        // An empty member allowlist would allow every column.
+        return hasEnabledMember;
     }
 };
 
@@ -198,10 +232,6 @@ public:
     }
 
     TMaybeNode<TExprBase> PushFilterToS3ReadObject(TExprBase node, TExprContext& ctx) const {
-        if (!State_->Configuration->UsePredicatePushdown.GetOrDefault()) {
-            return node;
-        }
-
         auto flatmap = node.Cast<TCoFlatMap>();
         auto maybeRight = flatmap.Input().Maybe<TCoRight>();
         if (!maybeRight) {
@@ -238,10 +268,6 @@ public:
     }
 
     TMaybeNode<TExprBase> PushFilterToDqSourceWrap(TExprBase node, TExprContext& ctx) const {
-        if (!State_->Configuration->UsePredicatePushdown.GetOrDefault()) {
-            return node;
-        }
-
         auto flatmap = node.Cast<TCoFlatMap>();
         auto maybeSourceWrap = flatmap.Input().Maybe<TDqSourceWrap>();
         if (!maybeSourceWrap) {
@@ -302,19 +328,22 @@ public:
     }
 
     TMaybeNode<TCoLambda> MakePushdownPredicate(const TCoLambda& lambda, TExprContext& ctx, const TPositionHandle& pos) const {
-        auto lambdaArg = lambda.Args().Arg(0).Ptr();
-
-        YQL_CLOG(TRACE, ProviderS3) << "Push filter. Initial filter lambda: " << NCommon::ExprToPrettyString(ctx, lambda.Ref());
-
         auto maybeOptionalIf = lambda.Body().Maybe<TCoOptionalIf>();
         if (!maybeOptionalIf.IsValid()) {   // Nothing to push
             return {};
         }
 
+        const auto lambdaArg = lambda.Args().Arg(0).Ptr();
         TCoOptionalIf optionalIf = maybeOptionalIf.Cast();
+        TPushdownSettings settings;
+        if (!settings.Configure(*State_->Configuration, optionalIf.Predicate().Ref(), *lambdaArg)) {
+            return {};
+        }
+
+        YQL_CLOG(TRACE, ProviderS3) << "Push filter. Initial filter lambda: " << NCommon::ExprToPrettyString(ctx, lambda.Ref());
+
         NPushdown::TPredicateNode predicateTree(optionalIf.Predicate());
-        NPushdown::CollectPredicates(
-            ctx, optionalIf.Predicate(), predicateTree, TExprBase(lambdaArg), TExprBase(lambdaArg), TPushdownSettings());
+        NPushdown::CollectPredicates(ctx, optionalIf.Predicate(), predicateTree, TExprBase(lambdaArg), TExprBase(lambdaArg), settings);
         YQL_ENSURE(predicateTree.IsValid(), "Collected filter predicates are invalid");
 
         NPushdown::TPredicateNode predicateToPush = SplitForPartialPushdown(predicateTree, ctx, pos);

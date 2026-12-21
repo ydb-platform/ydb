@@ -475,6 +475,93 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST(HideRowIdInStarProjection) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE docs (
+                key Uint64 NOT NULL, value Utf8 NOT NULL, __ydb_row_id Uint64,
+                PRIMARY KEY (key)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        for (ui64 key : {1, 2}) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("key").Uint64(key)
+                .AddMember("value").Utf8(ToString(key))
+                .AddMember("__ydb_row_id").OptionalUint64(30 - 10 * key)
+                .EndStruct();
+        }
+        const auto seed = db.BulkUpsert("/Root/docs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const auto check = [&](const TString& query, const TVector<TString>& names, const TString& expected) {
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + 1, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, query);
+            const auto resultSet = result.GetResultSet(0);
+            const auto& columns = resultSet.GetColumnsMeta();
+            UNIT_ASSERT_VALUES_EQUAL_C(columns.size(), names.size(), query);
+            for (size_t i = 0; i < names.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL_C(columns[i].Name, names[i], query);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(resultSet), expected, query);
+        };
+        check("SELECT * FROM docs ORDER BY __ydb_row_id;", {"key", "value"}, R"([[2u;"2"];[1u;"1"]])");
+        check("SELECT d.* FROM docs AS d ORDER BY d.key;", {"key", "value"}, R"([[1u;"1"];[2u;"2"]])");
+        // Both fields have the same type, so a positional mix-up can silently return the row ID.
+        check("SELECT d.* FROM (SELECT Just(key) AS key, __ydb_row_id FROM docs) AS d ORDER BY d.key;",
+            {"key"}, "[[[1u]];[[2u]]]");
+        check("PRAGMA OrderedColumns; SELECT d.*, d.__ydb_row_id AS rid FROM docs AS d ORDER BY d.key;",
+            {"key", "value", "rid"}, R"([[1u;"1";[20u]];[2u;"2";[10u]]])");
+        check("SELECT * WITHOUT value FROM docs ORDER BY key;", {"key"}, "[[1u];[2u]]");
+        check("PRAGMA OrderedColumns; SELECT d.*, d.__ydb_row_id AS rid WITHOUT d.value FROM docs AS d ORDER BY d.key;",
+            {"key", "rid"}, "[[1u;[20u]];[2u;[10u]]]");
+        check("PRAGMA OrderedColumns; SELECT d.__ydb_row_id AS rid, d.* WITHOUT d.value FROM docs AS d ORDER BY d.key;",
+            {"rid", "key"}, "[[[20u];1u];[[10u];2u]]");
+        check("SELECT __ydb_row_id WITHOUT value FROM docs ORDER BY key;", {"__ydb_row_id"}, "[[[20u]];[[10u]]]");
+        check("SELECT * WITHOUT value FROM (SELECT * FROM docs) AS d ORDER BY key;", {"key"}, "[[1u];[2u]]");
+        check("SELECT * FROM (SELECT key, __ydb_row_id FROM docs) AS d "
+              "UNION ALL SELECT * WITHOUT value FROM docs ORDER BY key;", {"key"}, "[[1u];[1u];[2u];[2u]]");
+        check("SELECT key, __ydb_row_id FROM docs ORDER BY key;", {"key", "__ydb_row_id"}, "[[1u;[20u]];[2u;[10u]]]");
+        check("SELECT key AS __ydb_row_id FROM docs ORDER BY key;", {"__ydb_row_id"}, "[[1u];[2u]]");
+        check("SELECT * FROM (SELECT 1 AS k, 2 AS __ydb_offset) AS d;", {"k"}, "[[1]]");
+        check("SELECT * FROM (SELECT * FROM docs) AS d ORDER BY key;", {"key", "value"}, R"([[1u;"1"];[2u;"2"]])");
+        check("$d = SELECT key, __ydb_row_id FROM docs; SELECT __ydb_row_id FROM $d ORDER BY key;",
+            {"__ydb_row_id"}, "[[[20u]];[[10u]]]");
+        // The second d names a separate table, so its row ID is still visible.
+        check("SELECT d.key FROM (SELECT * FROM docs) AS d "
+              "WHERE EXISTS (SELECT __ydb_row_id FROM docs AS d WHERE d.key = 1) ORDER BY d.key;",
+            {"key"}, "[[1u];[2u]]");
+
+        for (const auto& query : {
+            "SELECT d.__ydb_row_id FROM (SELECT * FROM docs) AS d;",
+            "SELECT d.__ydb_row_id FROM (SELECT * WITHOUT value FROM docs) AS d;",
+            "SELECT * FROM (SELECT d.__ydb_row_id FROM (SELECT * FROM docs) AS d) AS s;",
+            "SELECT EXISTS (SELECT d.__ydb_row_id FROM (SELECT * FROM docs) AS d);",
+            "SELECT d.key FROM (SELECT * FROM docs) AS d "
+            "WHERE EXISTS (SELECT e.key FROM docs AS e WHERE d.__ydb_row_id = e.__ydb_row_id);"
+        }) {
+            const auto hidden = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(hidden.GetStatus(), EStatus::GENERIC_ERROR, query << ": " << hidden.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(hidden.GetIssues().ToString(), "Member not found: __ydb_row_id");
+        }
+    }
+
     Y_UNIT_TEST(TopSortPushedToRowRead) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -2423,6 +2510,93 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             const auto& newRows = outcomes[1][i].Rows;
             if (probes[i].CompareRows && oldRows && newRows) {
                 CompareYsonUnordered(*oldRows, *newRows, probes[i].Query);
+            }
+        }
+    }
+
+    // A top sort over an ordered index lookup with a residual filter: each lookup task applies the limit and a merge
+    // connection orders the tasks. The index range spans three index shards, in both directions.
+    Y_UNIT_TEST(OrderedIndexLookupMergesShards) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto splitPoint = [](i64 doc, i64 line) {
+            return TValueBuilder().BeginTuple()
+                .AddElement().OptionalInt64(doc)
+                .AddElement().OptionalInt64(line)
+            .EndTuple().Build();
+        };
+        TGlobalIndexSettings indexSettings;
+        indexSettings.Partitions = TExplicitPartitions{}.AppendSplitPoints(splitPoint(1, 20)).AppendSplitPoints(splitPoint(1, 40));
+        auto table = TTableBuilder()
+            .AddNonNullableColumn("id", EPrimitiveType::Int64)
+            .AddNullableColumn("doc", EPrimitiveType::Int64)
+            .AddNullableColumn("line", EPrimitiveType::Int64)
+            .AddNullableColumn("flag", EPrimitiveType::Int64)
+            .AddNullableColumn("payload", EPrimitiveType::String)
+            .SetPrimaryKeyColumn("id")
+            .AddSecondaryIndex(NYdb::NTable::TIndexDescription("idx_doc_line", EIndexType::GlobalSync, {"doc", "line"}, {}, {indexSettings}))
+            .Build();
+        auto createResult = session.CreateTable("/Root/moves", std::move(table)).GetValueSync();
+        UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
+
+        // Document 1 has lines 1..60, every third line has flag 1. The primary key does not follow the line order.
+        // BulkUpsert does not accept tables with a synchronous index.
+        TStringBuilder upsert;
+        upsert << "UPSERT INTO `/Root/moves` (id, doc, line, flag, payload) VALUES ";
+        for (i64 line = 1; line <= 60; ++line) {
+            upsert << (line > 1 ? ", " : "") << "(" << (line * 37) % 61 << ", 1, " << line << ", " << (line % 3 == 0 ? 1 : 0)
+                << ", \"p" << line << "\")";
+        }
+        auto upsertSession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto rowsResult = upsertSession.ExecuteQuery(upsert, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(rowsResult.IsSuccess(), rowsResult.GetIssues().ToString());
+
+        struct TCase {
+            TString Query;
+            TString Expected;
+            bool Ascending;
+        };
+        const std::vector<TCase> cases = {
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 1 and line > 10 and flag = 1 order by line limit 5",
+             "[[[12];[\"p12\"]];[[15];[\"p15\"]];[[18];[\"p18\"]];[[21];[\"p21\"]];[[24];[\"p24\"]]]", true},
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 1 and line < 50 and flag = 1 order by line desc limit 5",
+             "[[[48];[\"p48\"]];[[45];[\"p45\"]];[[42];[\"p42\"]];[[39];[\"p39\"]];[[36];[\"p36\"]]]", false},
+        };
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& testCase : cases) {
+            for (const bool ordered : {false, true}) {
+                const TString query = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
+                    << "PRAGMA ydb.EnableOrderPreservingLookupJoin = \"" << (ordered ? "true" : "false") << "\"; "
+                    << testCase.Query << ";";
+                const auto plan = ExecuteExplain(querySession, query);
+                NJson::TJsonValue planJson;
+                UNIT_ASSERT_C(NJson::ReadJsonTree(plan, &planJson, true), plan);
+                if (ordered) {
+                    const auto* merge = FindConnectionNode(planJson, "Merge");
+                    UNIT_ASSERT_C(merge, query << ": expected a merge connection, plan: " << plan);
+                    const auto& sortColumns = (*merge)["SortColumns"].GetArraySafe();
+                    UNIT_ASSERT_VALUES_EQUAL_C(sortColumns.size(), 1, plan);
+                    UNIT_ASSERT_VALUES_EQUAL_C(sortColumns[0]["Ascending"].GetBooleanSafe(), testCase.Ascending, plan);
+                    UNIT_ASSERT_C(!plan.Contains("\"TopSort\""), query << ": expected no top sort, plan: " << plan);
+                    UNIT_ASSERT_C(plan.Contains("IndexLookupJoin"), query << ": expected an index lookup join, plan: " << plan);
+                }
+
+                auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+                if (ordered) {
+                    // One lookup task per index shard, so the merge connection really orders several streams.
+                    const TString statsPlan{*result.GetStats()->GetPlan()};
+                    UNIT_ASSERT_C(statsPlan.Contains("\"Tasks\":3"), query << ": expected three lookup tasks, plan: " << statsPlan);
+                }
             }
         }
     }

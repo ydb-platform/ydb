@@ -267,17 +267,19 @@ public:
     }
 
     void ReplyWithRpcStatus(grpc::StatusCode status, const TString& reason, const TString& details) override {
-        if (auto issue = NGRpcService::TryGetGrpcIssue(status, details)) {
-            RaiseIssue(*issue);
-        } else {
-            if (reason) {
-                RaiseIssue(NYql::TIssue(reason));
-            }
-            if (details) {
-                RaiseIssue(NYql::TIssue(TStringBuilder() << "gRPC Details: " << details));
-            }
+        if (reason) {
+            TBase::IssueManager.RaiseIssue(NYql::TIssue(reason));
         }
 
+        if (details) {
+            TBase::IssueManager.RaiseIssue(NYql::TIssue(TStringBuilder() << "gRPC Details: " << details));
+        }
+
+        ReplyWithYdbStatus(GrpcStatusToYdbStatus(status));
+    }
+
+    void ReplyWithRpcError(grpc::StatusCode status, const TString& reason, const NYdbGrpc::TGrpcErrorDetails& details) override {
+        RaiseIssue(NGRpcService::NLocalGrpc::MakeLocalIssue(reason, details));
         ReplyWithYdbStatus(GrpcStatusToYdbStatus(status));
     }
 

@@ -6,6 +6,14 @@
 
 namespace NKikimr::NGRpcService::NLocalGrpc {
 
+inline NYql::TIssue MakeLocalIssue(const TString& message, const NYdbGrpc::TGrpcErrorDetails& details) {
+    NYql::TIssue issue(message);
+    if (details.IssueCode) {
+        issue.SetCode(*details.IssueCode, NYql::TSeverityIds::S_ERROR);
+    }
+    return issue;
+}
+
 class TContextBase: public NYdbGrpc::IRequestContextBase {
 public:
     TContextBase(std::shared_ptr<IRequestCtx> baseRequest)
@@ -25,13 +33,14 @@ public:
     }
 
     void ReplyError(grpc::StatusCode code, const TString& msg, const TString& details = "") override {
-        if (auto issue = TryGetGrpcIssue(code, details)) {
-            RaiseIssue(*issue);
-        } else {
-            NYql::TIssue fallback{ TStringBuilder() << "grpc code: " << static_cast<i32>(code) << ", msg: " << msg << " (" << details << ")" };
-            fallback.SetCode(code, NYql::ESeverity::TSeverityIds_ESeverityId_S_ERROR);
-            RaiseIssue(fallback);
-        }
+        NYql::TIssue issue{ TStringBuilder() << "grpc code: " << static_cast<i32>(code) << ", msg: " << msg << " (" << details << ")" };
+        issue.SetCode(code, NYql::ESeverity::TSeverityIds_ESeverityId_S_ERROR);
+        RaiseIssue(issue);
+        ReplyWithYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
+    }
+
+    void ReplyWithRpcError(grpc::StatusCode, const TString& msg, const NYdbGrpc::TGrpcErrorDetails& details) override {
+        RaiseIssue(MakeLocalIssue(msg, details));
         ReplyWithYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
     }
 

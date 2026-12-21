@@ -10,8 +10,6 @@ SRCS(
 )
 
 PEERDIR(
-    contrib/libs/googleapis-common-protos
-    ydb/library/yql/public/ydb_issue
     ydb/core/audit
     ydb/core/path_aliasing
     ydb/library/grpc/server

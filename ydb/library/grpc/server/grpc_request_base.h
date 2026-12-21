@@ -94,6 +94,10 @@ public:
     //! Send grpc error
     virtual void ReplyError(grpc::StatusCode code, const TString& msg, const TString& details = "") = 0;
 
+    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const TGrpcErrorDetails& details) {
+        ReplyError(code, msg, details.Serialize(code, msg));
+    }
+
     //! Returns deadline (server epoch related) if peer set it on its side, or Instanse::Max() otherwise
     virtual TInstant Deadline() const = 0;
 

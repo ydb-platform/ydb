@@ -70,6 +70,25 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
         UNIT_ASSERT_VALUES_EQUAL(response.operation().issues(1).message(), "gRPC Details: details");
     }
 
+    Y_UNIT_TEST(LegacyRpcStatusTreatsSerializedDetailsAsText) {
+        const NYdbGrpc::TGrpcErrorDetails hint{.RetryDelay = TDuration::Seconds(1)};
+        const auto details = hint.Serialize(grpc::StatusCode::UNAVAILABLE, "try later");
+        TResponse response;
+        auto reply = [&](const TResponse& value) { response = value; };
+        auto local = std::make_shared<TContext>(TRequest{}, reply, TContext::TSettings{});
+        local->ReplyWithRpcStatus(grpc::StatusCode::UNAVAILABLE, "try later", details);
+        UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(response.operation().issues(0).message(), "try later");
+        UNIT_ASSERT_VALUES_EQUAL(response.operation().issues(1).message(), "gRPC Details: " + details);
+
+        auto grpcContext = MakeIntrusive<TGrpcContext>(TRequest{}, local, reply);
+        TRpc wrapped(grpcContext.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
+        wrapped.ReplyWithRpcStatus(grpc::StatusCode::UNAVAILABLE, "try later", details);
+        UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 1);
+        UNIT_ASSERT(response.operation().issues(0).issue_code() == grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(response.operation().issues(0).message(), "grpc code: 14, msg: try later (" + details + ")");
+    }
+
     Y_UNIT_TEST(PreservesOriginalPeerAcrossWrappers) {
         for (const TString& peer : {TString("ipv4:192.0.2.1:2135"), TString("ipv6:[2001:db8::1]:2135"),
                 TString("2001:db8::2"), TString()}) {

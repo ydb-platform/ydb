@@ -83,6 +83,13 @@ public:
         Replied = true;
     }
 
+    const grpc::Status& ReplyWithRpcError(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details) {
+        Request->ReplyWithRpcError(code, message, details);
+        Replied = true;
+        Finish();
+        return ClientStatus;
+    }
+
     void Finish() {
         if (!Replied) {
             Reply();
@@ -198,7 +205,8 @@ Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
     }
 
     Y_UNIT_TEST(OptionalRpcDetails) {
-        const auto unavailable = MakeGrpcStatus(grpc::StatusCode::UNAVAILABLE, "try later", {
+        TRequestFixture fixture;
+        const auto& unavailable = fixture.ReplyWithRpcError(grpc::StatusCode::UNAVAILABLE, "try later", {
             .RetryDelay = TDuration::MilliSeconds(1250),
         });
         google::rpc::Status details;

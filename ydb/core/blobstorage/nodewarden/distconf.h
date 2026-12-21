@@ -163,6 +163,7 @@ namespace NKikimr::NStorage {
                EvLeasesRetired,
                EvBeat,
                EvPileLeaseGate,
+               EvPDiskRestarted,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -614,6 +615,12 @@ namespace NKikimr::NStorage {
 
     public:
         class TDistconfBridgeConnectionCheckerActor;
+
+        struct TEvPDiskRestarted : TEventLocal<TEvPDiskRestarted, TEvPrivate::EvPDiskRestarted> {
+            TString Path;
+            explicit TEvPDiskRestarted(const TString& path) : Path(path) {}
+        };
+        void CheckVoterAfterRestart(const TString& path);
 
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {

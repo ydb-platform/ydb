@@ -106,9 +106,6 @@ public:
             }
             if (object) {
                 // Only this object fails: schema-sync rounds go on.
-                object->Issue = target->GetIssue();
-                NIceDb::TNiceDb db(txc.DB);
-                PersistSchemaObject(db, rid, *object);
                 // This target may have been the last one a resume waited for.
                 if (Replication->GetState() != desired && desired == TReplication::EState::Ready
                     && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())

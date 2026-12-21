@@ -563,7 +563,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // before all destination shards finish ProposedWaitParts. The
             // persisted TxId may still own an in-flight DDL after recovery.
             // A fresh TxId that was never proposed has nothing to wait for.
-            if (!AlterCompletionConfirmed && !RecoveredTxWaited && (StartedWithTxId || MayHaveProposedTxId)) {
+            if (!AlterCompletionConfirmed && (MayHaveProposedTxId || (StartedWithTxId && !RecoveredTxWaited))) {
                 return SubscribeTx(TxId);
             }
 

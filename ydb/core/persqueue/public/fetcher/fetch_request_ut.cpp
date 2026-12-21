@@ -494,6 +494,225 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
         UNIT_ASSERT_VALUES_EQUAL(ev->Response.GetPartResult(0).GetReadResult().ResultSize(), 1);
         AssertErrorCode(ev->Response.GetPartResult(1), ::NPersQueue::NErrorCode::READ_NOT_DONE);
     }
+<<<<<<< HEAD
+=======
+
+    Y_UNIT_TEST(MultiPartitionSameTopic) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        setup->CreateTopic("topic1", "dc1", 2);
+        setup->Write("/Root/topic1", "p0", 0);
+        setup->Write("/Root/topic1", "p1", 1);
+
+        auto ev = Fetch(runtime, MakeSettings({
+            {"/Root/topic1", 0, 0, 10000},
+            {"/Root/topic1", 1, 0, 10000},
+        }));
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.PartResultSize(), 2);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+        AssertErrorCode(ev->Response.GetPartResult(1), ::NPersQueue::NErrorCode::OK);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.GetPartResult(0).GetReadResult().GetMaxOffset(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.GetPartResult(1).GetReadResult().GetMaxOffset(), 1);
+    }
+
+    Y_UNIT_TEST(MaxWaitCapped30s) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        setup->CreateTopic("topic1", "dc1", 1);
+        const ui64 tabletId = GetPartitionTabletId(*setup, "/Root/topic1", 0);
+
+        // Actor caps wait at 30s. Pass 60s and ensure we can still finish quickly via pipe error
+        // (i.e. we are not stuck for the full uncapped client wait).
+        auto settings = MakeSettings({{"/Root/topic1", 0, 0, 1_KB}}, /*maxWaitTimeMs=*/60'000, /*totalMaxBytes=*/100);
+        auto edgeId = runtime.AllocateEdgeActor();
+        RegisterFetchActor(runtime, settings, edgeId);
+
+        runtime.DispatchEvents(TDispatchOptions{}, TDuration::Seconds(1));
+        const auto killAt = TInstant::Now();
+        setup->GetServer().AnnoyingClient->KillTablet(*setup->GetServer().CleverServer, tabletId);
+
+        auto ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::Seconds(30));
+        UNIT_ASSERT(ev);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        UNIT_ASSERT_LT(TInstant::Now() - killAt, TDuration::Seconds(20));
+    }
+
+    // ---- P2: flags / RL / consumer ----
+
+    Y_UNIT_TEST(ReadTimestampMsAndSupportedBatchCodecs) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        setup->CreateTopic("topic1", "dc1", 1);
+        setup->Write("/Root/topic1", "data", 0);
+
+        const ui64 readTs = 123456;
+        TPartitionFetchRequest part{"/Root/topic1", 0, 0, 10000, readTs};
+        auto settings = MakeSettings({part});
+        settings.SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA};
+
+        auto ev = Fetch(runtime, settings);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+        // ReadTimestampMs is reflected in CmdReadResult.ReadFromTimestampMs.
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.GetPartResult(0).GetReadResult().GetReadFromTimestampMs(), readTs);
+    }
+
+    Y_UNIT_TEST(TimestampType) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        CreateTopicWithAttrs(*setup, "/Root/topic1", 1, {{"_timestamp_type", "LogAppendTime"}});
+        setup->Write("/Root/topic1", "data", 0);
+
+        auto ev = Fetch(runtime, MakeSettings({{"/Root/topic1", 0, 0, 10000}}));
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        UNIT_ASSERT(ev->Response.HasTimestampType());
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.GetTimestampType(), "LogAppendTime");
+    }
+
+    Y_UNIT_TEST(ConsumerPropagated) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        const TString consumer = "fetch-consumer";
+        setup->CreateTopic("topic1", consumer, 1);
+        setup->Write("/Root/topic1", "data", 0);
+
+        auto settings = MakeSettings({{"/Root/topic1", 0, 0, 10000}});
+        settings.Consumer = consumer;
+
+        // Reading with a real consumer must succeed (ClientId is required by the tablet read path).
+        auto ev = Fetch(runtime, settings);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+        UNIT_ASSERT_GE(ev->Response.GetPartResult(0).GetReadResult().ResultSize(), 1);
+    }
+
+    Y_UNIT_TEST(PathCanonization) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        setup->CreateTopic("topic1", "dc1", 1);
+        setup->Write("/Root/topic1", "data", 0);
+
+        // Double slash must resolve via CanonizePath (actor + describer key alignment).
+        auto ev = Fetch(runtime, MakeSettings({{"//Root/topic1", 0, 0, 10000}}));
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+    }
+
+    Y_UNIT_TEST(QuotaAllowedWithRlCtx) {
+        auto settingsServer = MakeMeteringServerSettings();
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, settingsServer, false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        CreateTopicWithAttrs(*setup, "/Root/topic1", 2, {}, EMeteringMode::RequestUnits);
+        setup->Write("/Root/topic1", "p0", 0);
+        setup->Write("/Root/topic1", "p1", 1);
+
+        // Non-existent RL path → acquire fails with non-TIMEOUT → fallback onSuccess (RlAllowed).
+        // Functional check: multi-partition fetch completes under REQUEST_UNITS + RlCtx + RuPerRequest.
+        auto settings = MakeSettings({
+            {"/Root/topic1", 0, 0, 10000},
+            {"/Root/topic1", 1, 0, 10000},
+        });
+        settings.RlCtx = TRlContext("/Root/nonexistent-coordination", "ru", "/Root", "");
+        settings.RuPerRequest = true;
+
+        auto ev = Fetch(runtime, settings, TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.PartResultSize(), 2);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+        AssertErrorCode(ev->Response.GetPartResult(1), ::NPersQueue::NErrorCode::OK);
+    }
+
+    Y_UNIT_TEST(QuotaNoResourceThenAllowed) {
+        auto settingsServer = MakeMeteringServerSettings();
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, settingsServer, false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        CreateTopicWithAttrs(*setup, "/Root/topic1", 2, {}, EMeteringMode::RequestUnits);
+        setup->Write("/Root/topic1", "p0", 0);
+        setup->Write("/Root/topic1", "p1", 1);
+
+        auto edgeId = runtime.AllocateEdgeActor();
+        auto settings = MakeSettings({
+            {"/Root/topic1", 0, 0, 10000},
+            {"/Root/topic1", 1, 0, 10000},
+        });
+        settings.RlCtx = TRlContext("/Root/nonexistent-coordination", "ru", "/Root", "");
+        settings.RuPerRequest = true;
+
+        auto fetchId = RegisterFetchActor(runtime, settings, edgeId);
+
+        // Periodically inject RlNoResource while the fetch is running. When the actor is waiting
+        // for quota this re-triggers RequestDataQuota; otherwise the wakeup is ignored safely.
+        THolder<TEvPQ::TEvFetchResponse> ev;
+        for (ui32 i = 0; i < 200 && !ev; ++i) {
+            runtime.Send(new IEventHandle(fetchId, fetchId, new TEvents::TEvWakeup(RlNoResourceTag)), 0, true);
+            runtime.DispatchEvents(TDispatchOptions{}, TDuration::MilliSeconds(50));
+            ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::MilliSeconds(1));
+        }
+        UNIT_ASSERT_C(ev, "Timed out waiting for TEvFetchResponse");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.PartResultSize(), 2);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+        AssertErrorCode(ev->Response.GetPartResult(1), ::NPersQueue::NErrorCode::OK);
+    }
+
+    // ---- Lifecycle ----
+
+    Y_UNIT_TEST(StaleReadResponseIgnored) {
+        auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        EnableFetchLogs(*setup);
+        auto& runtime = setup->GetRuntime();
+        StartSchemeCache(runtime);
+
+        setup->CreateTopic("topic1", "dc1", 1);
+        setup->Write("/Root/topic1", "data", 0);
+
+        auto edgeId = runtime.AllocateEdgeActor();
+        auto settings = MakeSettings({{"/Root/topic1", 0, 0, 10000}});
+        auto fetchId = RegisterFetchActor(runtime, settings, edgeId);
+
+        // Reach StateWork, then inject a response with a foreign cookie / no active read.
+        runtime.DispatchEvents(TDispatchOptions{}, TDuration::Seconds(1));
+        {
+            auto stale = MakeHolder<TEvPersQueue::TEvResponse>();
+            stale->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+            auto* part = stale->Record.MutablePartitionResponse();
+            part->SetCookie(999);
+            runtime.Send(new IEventHandle(fetchId, fetchId, stale.Release()), 0, true);
+        }
+
+        auto ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::Seconds(30));
+        UNIT_ASSERT(ev);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Response.PartResultSize(), 1);
+        AssertErrorCode(ev->Response.GetPartResult(0), ::NPersQueue::NErrorCode::OK);
+    }
+
+>>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 };
 
 } // namespace NKikimr::NPQ

@@ -235,6 +235,9 @@ private:
         mutable std::vector<std::string_view> OriginalDataRefs;
         mutable std::vector<TInstant> CreatedAt;
         mutable std::vector<std::optional<std::string>> MessageKeys;
+        mutable std::vector<std::vector<std::pair<std::string, std::string>>> MessageMetadata;
+        mutable std::vector<uint64_t> MessageSeqNos;
+        mutable std::vector<std::string> PartitionKeysSample;
         mutable TBuffer Data;
         bool Compressed = false;
         mutable bool Valid = true;
@@ -254,6 +257,9 @@ private:
             OriginalDataRefs.swap(rhs.OriginalDataRefs);
             CreatedAt.swap(rhs.CreatedAt);
             MessageKeys.swap(rhs.MessageKeys);
+            MessageMetadata.swap(rhs.MessageMetadata);
+            MessageSeqNos.swap(rhs.MessageSeqNos);
+            PartitionKeysSample.swap(rhs.PartitionKeysSample);
             Data.Swap(rhs.Data);
             Compressed = rhs.Compressed;
 
@@ -261,6 +267,9 @@ private:
             rhs.OriginalDataRefs.clear();
             rhs.CreatedAt.clear();
             rhs.MessageKeys.clear();
+            rhs.MessageMetadata.clear();
+            rhs.MessageSeqNos.clear();
+            rhs.PartitionKeysSample.clear();
         }
     };
 

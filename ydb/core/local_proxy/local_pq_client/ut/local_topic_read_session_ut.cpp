@@ -72,7 +72,43 @@ Y_UNIT_TEST_SUITE(TLocalTopicReadSession) {
         UNIT_ASSERT_VALUES_EQUAL(messages[0].GetData(), "remaining-1");
         UNIT_ASSERT_VALUES_EQUAL(messages[1].GetOffset(), 2);
         UNIT_ASSERT_VALUES_EQUAL(messages[1].GetData(), "remaining-2");
+<<<<<<< HEAD
         CloseSession(*session);
+=======
+        if constexpr (NativeSdk) {
+            UNIT_ASSERT(session->Close(TEST_TIMEOUT));
+        } else {
+            CloseSession(*session);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN_F(ResumeConsumerInsideKafkaBatch, NativeSdk, TLocalTopicClientFixture) {
+        Kikimr->GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableTopicMessagesBatching(true);
+        Kikimr->GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableTopicWriteOffsetDeltaInKeys(true);
+        constexpr char topicPath[] = "/Root/kafka-validation";
+        CreateTopic(topicPath);
+        const auto altered =
+            TopicClient->AlterTopic(topicPath, TAlterTopicSettings().SetSupportedCodecs({ ECodec::KAFKA_BATCH })).GetValue(TEST_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL_C(altered.GetStatus(), EStatus::SUCCESS, altered.GetIssues().ToString());
+        WriteTopicMessages({ "committed", "remaining" },
+            WriteSettings(topicPath).Codec(ECodec::KAFKA_BATCH).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1)));
+        AssertTopicEndOffset(2, topicPath);
+        const auto committed = TopicClient->CommitOffset(topicPath, 0, CONSUMER, 1).GetValue(TEST_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL_C(committed.GetStatus(), EStatus::SUCCESS, committed.GetIssues().ToString());
+        auto session = NativeSdk ? TopicClient->CreateReadSession(ReadSettings(topicPath)) : CreateReadSession(ReadSettings(topicPath));
+        auto data = WaitForReadEvent<TReadSessionEvent::TDataReceivedEvent>(*session);
+        UNIT_ASSERT_VALUES_EQUAL(data.GetMessagesCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(data.GetMessages()[0].GetOffset(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(data.GetMessages()[0].GetData(), "remaining");
+        data.Commit();
+        const auto ack = WaitForReadEvent<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(*session);
+        UNIT_ASSERT_VALUES_EQUAL(ack.GetCommittedOffset(), 2);
+        if constexpr (NativeSdk) {
+            UNIT_ASSERT(session->Close(TEST_TIMEOUT));
+        } else {
+            CloseSession(*session);
+        }
+>>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
     }
 
     Y_UNIT_TEST_F(CommitDataEventAndRequestPartitionStatus, TLocalTopicClientFixture) {

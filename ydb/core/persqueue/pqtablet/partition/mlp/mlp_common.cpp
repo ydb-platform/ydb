@@ -1,5 +1,6 @@
 #include "mlp_common.h"
 
+#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
 
 #include <cmath>
@@ -30,8 +31,12 @@ std::unique_ptr<TEvPersQueue::TEvRequest> MakeEvPQRead(
     read->SetClientId(consumerName);
     read->SetOffset(startOffset);
     read->SetTimeoutMs(0);
+<<<<<<< HEAD
     read->SetCanReadBatches(true);
     read->SetReadToBlobEnd(false);
+=======
+    read->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
+>>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
     if (count) {
         read->SetCount(count.value());
     }

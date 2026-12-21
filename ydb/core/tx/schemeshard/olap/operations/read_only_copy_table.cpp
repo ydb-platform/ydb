@@ -575,15 +575,14 @@ public:
             tableInfo->AlterVersion += 1;
             tableInfo->IsReadOnly = true;
             tableInfo->Stats = {};
-
-            if (captureTableSchemeSnapshot) {
-                context.SS->TableSchemeSnapshots.emplace(dstPath.Base()->PathId, std::move(tableSchemeSnapshot));
-                context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
-            }
-
-            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr(), context.OnComplete);
+            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
         }
         context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "copy table info");
+
+        if (captureTableSchemeSnapshot) {
+            context.SS->TableSchemeSnapshots.emplace(dstPath.Base()->PathId, std::move(tableSchemeSnapshot));
+            context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
+        }
 
         const auto tabletType = ETabletType::ColumnShard;
         const auto dstPathId = dstPath.Base()->PathId;

@@ -172,8 +172,7 @@ void ApplyPartitioning(TTxId txId,
                        TTxState& txState,
                        const TChannelsBindings& bindedChannels,
                        TSchemeShard* ss,
-                       TVector<TTableShardInfo>& partitions,
-                       TSideEffects& onComplete) {
+                       TVector<TTableShardInfo>& partitions) {
     TShardInfo datashardInfo = TShardInfo::DataShardInfo(txId, pathId);
     datashardInfo.BindedChannels = bindedChannels;
 
@@ -185,7 +184,7 @@ void ApplyPartitioning(TTxId txId,
         partitions[i].ShardIdx = idx;
     }
 
-    ss->SetPartitioning(pathId, tableInfo, std::move(partitions), onComplete);
+    ss->SetPartitioning(pathId, tableInfo, std::move(partitions));
 }
 
 std::optional<TString> InferDefaultPoolKind(const TStoragePools& storagePools, const NKikimrSchemeOp::TPartitionConfig& changes) {
@@ -806,7 +805,7 @@ public:
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxCreateTable, newTable->PathId);
 
-        ApplyPartitioning(OperationId.GetTxId(), newTable->PathId, tableInfo, txState, channelsBinding, context.SS, partitions, context.OnComplete);
+        ApplyPartitioning(OperationId.GetTxId(), newTable->PathId, tableInfo, txState, channelsBinding, context.SS, partitions);
 
         Y_ABORT_UNLESS(tableInfo->GetPartitions().back()->EndOfRange.empty(), "End of last range must be +INF");
 

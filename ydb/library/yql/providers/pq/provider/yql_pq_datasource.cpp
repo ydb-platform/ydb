@@ -157,10 +157,6 @@ public:
 
         auto consumerName = State_->Configuration->Consumer.Get();
         if (auto consumer = topicKeyParser.GetConsumer()) {
-            if (!State_->EnableConsumerHint && !State_->IsYtflowEngine()) {
-                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER hint is not supported"));
-                return nullptr;
-            }
             if (!EnsureTupleSize(*consumer, 2, ctx) || !EnsureAtom(*consumer->Child(1), ctx)) {
                 return nullptr;
             }

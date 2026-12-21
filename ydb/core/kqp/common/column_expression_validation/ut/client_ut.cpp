@@ -6,6 +6,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/ydb_convert/table_description.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -42,6 +43,25 @@ public:
         }
     }
 };
+
+void AddDefaultColumn(NKikimrSchemeOp::TTableDescription& schema) {
+    auto& column = *schema.AddColumns();
+    column.SetName("v");
+    column.SetType("Uint64");
+    auto& expression = *column.MutableDefaultFromExpression();
+    expression.SetWritable(true);
+    expression.SetStored(true);
+    expression.SetExprText("RandomNumber(1)");
+}
+
+THolder<TResponse> MakeDefaultValidationSuccess() {
+    auto response = MakeHolder<TResponse>();
+    response->Record.SetStatus(StatusIds::SUCCESS);
+    auto& column = *response->Record.MutableResult()->AddColumns();
+    column.SetName("v");
+    column.MutableDefaultFromExpression();
+    return response;
+}
 
 class TFixture {
 public:
@@ -81,12 +101,7 @@ public:
         const THashSet<TString>* targets = nullptr)
     {
         NKikimrSchemeOp::TTableDescription schema;
-        auto& column = *schema.AddColumns();
-        column.SetName("v");
-        column.SetType("Uint64");
-        auto& expression = *column.MutableDefaultFromExpression();
-        expression.SetWritable(true);
-        expression.SetExprText("RandomNumber(1)");
+        AddDefaultColumn(schema);
         return Run([&](const auto& ctx) { return Client.Begin(ctx, {database, Deadline, cookie, mode}, schema, targets); });
     }
 
@@ -110,13 +125,8 @@ public:
         return Run([&](const auto& ctx) { return Client.Handle(ctx, handle); });
     }
 
-    TClient::TStep Respond(ui64 cookie, StatusIds::StatusCode status = StatusIds::SUCCESS, bool hasResult = true) {
-        auto response = MakeHolder<TResponse>();
-        response->Record.SetStatus(status);
-        if (status == StatusIds::SUCCESS && hasResult) {
-            response->Record.MutableResult()->AddColumns()->SetName("v");
-        }
-        return Deliver(LocalCompiler, response.Release(), cookie);
+    TClient::TStep Respond(ui64 cookie) {
+        return Deliver(LocalCompiler, MakeDefaultValidationSuccess().Release(), cookie);
     }
 
     TEvNavigate::TPtr GrabNavigation() {
@@ -182,20 +192,72 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
             UNIT_ASSERT_VALUES_UNEQUAL(message->Type, TRequest::EventType);
         }
         fixture.Runtime.PushEventsFront(queued);
-        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Record.GetInput().GetArbitraryDefaults(0).GetDefaultFromExpression().GetExprText(),
-            "RandomNumber(1)");
+        const auto& definition = event->Get()->Record.GetInput().GetArbitraryDefaults(0).GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(definition.GetExprText(), "RandomNumber(1)");
+        UNIT_ASSERT(definition.GetWritable());
+        UNIT_ASSERT(definition.GetStored());
+        UNIT_ASSERT_VALUES_EQUAL(definition.DependencyColumnNamesSize(), 0);
 
         const auto outcome = fixture.Respond(41);
         const auto& success = std::get<TClient::TSuccess>(outcome);
         UNIT_ASSERT_VALUES_EQUAL(success.Cookie, 41u);
         UNIT_ASSERT(success.Route.Origin == TClient::ERouteOrigin::DirectLocal);
         UNIT_ASSERT(success.Route.IsLocal);
-        UNIT_ASSERT_VALUES_EQUAL(success.Columns.GetColumns(0).GetName(), "v");
+        UNIT_ASSERT_VALUES_EQUAL(success.Columns.ColumnsSize(), 1);
+        const auto& column = success.Columns.GetColumns(0);
+        UNIT_ASSERT_VALUES_EQUAL(column.GetName(), "v");
+        UNIT_ASSERT(column.HasDefaultFromExpression());
+        UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromExpression().ByteSizeLong(), 0u);
         UNIT_ASSERT(!fixture.Client.IsActive());
 
         CheckStep<TClient::TReadyToSend>(fixture.Begin(42, "/Root", TClient::ERouteMode::PreferLocal, &filter));
         fixture.Dispatch();
         fixture.CheckRequest(fixture.LocalService(), "/Root", "/Root", 42, 0);
+    }
+
+    Y_UNIT_TEST(CompactResultAppliesDependenciesByColumnName) {
+        TFixture fixture;
+        NKikimrSchemeOp::TTableDescription schema;
+        auto& key = *schema.AddColumns();
+        key.SetName("key");
+        key.SetType("Uint64");
+        key.SetNotNull(true);
+        auto& generated = *schema.AddColumns();
+        generated.SetName("derived");
+        generated.SetType("Uint64");
+        auto& expression = *generated.MutableDefaultFromExpression();
+        expression.SetExprText("key + 1ul");
+        expression.SetExprTextVersion(1);
+        expression.SetStored(true);
+        expression.SetWritable(false);
+        expression.AddDependencyColumnNames("obsolete");
+        AddDefaultColumn(schema);
+
+        CheckStep<TClient::TReadyToSend>(fixture.Run([&](const auto& ctx) {
+            return fixture.Client.Begin(ctx, {"/Root", fixture.Deadline, 1, TClient::ERouteMode::PreferLocal}, schema);
+        }));
+        fixture.Dispatch();
+        const auto request = fixture.CheckRequest(fixture.LocalService(), "/Root", "/Root", 1);
+        const auto& input = request->Get()->Record.GetInput();
+        UNIT_ASSERT_VALUES_EQUAL(input.GeneratedSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(input.GetGenerated(0).GetName(), "derived");
+        UNIT_ASSERT_VALUES_EQUAL(input.ContextColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(input.GetContextColumns(0).GetName(), "key");
+
+        auto response = MakeDefaultValidationSuccess();
+        auto& validated = *response->Record.MutableResult()->AddColumns();
+        validated.SetName("derived");
+        validated.MutableDefaultFromExpression()->AddDependencyColumnNames("key");
+        const auto outcome = fixture.Deliver(fixture.LocalCompiler, response.Release(), 1);
+        const auto& success = std::get<TClient::TSuccess>(outcome);
+
+        auto expected = schema;
+        auto& expectedExpression = *expected.MutableColumns(1)->MutableDefaultFromExpression();
+        expectedExpression.ClearDependencyColumnNames();
+        expectedExpression.AddDependencyColumnNames("key");
+        TString error;
+        UNIT_ASSERT_C(ApplyColumnExpressionValidationResult(schema, success.Columns, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(schema.SerializeAsString(), expected.SerializeAsString());
     }
 
     Y_UNIT_TEST(DiscoveredRoutesKeepLogicalAndComputeDatabases) {
@@ -245,10 +307,7 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
                 fixture.CheckRequest(*forwards.front(), service, database, scenario.Compute, 1, 1);
             }
 
-            auto response = MakeHolder<TResponse>();
-            response->Record.SetStatus(StatusIds::SUCCESS);
-            response->Record.MutableResult();
-            const auto outcome = fixture.Deliver(compiler, response.Release(), 1);
+            const auto outcome = fixture.Deliver(compiler, MakeDefaultValidationSuccess().Release(), 1);
             const auto& success = std::get<TClient::TSuccess>(outcome);
             UNIT_ASSERT(success.Route.Origin == scenario.Origin);
             UNIT_ASSERT_VALUES_EQUAL(success.Route.IsLocal, scenario.Local);
@@ -321,7 +380,9 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
         CheckStep<TClient::TPending>(fixture.Timeout(1));
         CheckStep<TClient::TPending>(fixture.Respond(1));
         UNIT_ASSERT(fixture.Client.IsActive());
-        CheckFailure(fixture.Respond(2, StatusIds::SUCCESS, false), TClient::EFailure::MissingResult, StatusIds::UNAVAILABLE);
+        auto missingResult = MakeHolder<TResponse>();
+        missingResult->Record.SetStatus(StatusIds::SUCCESS);
+        CheckFailure(fixture.Deliver(fixture.LocalCompiler, missingResult.Release(), 2), TClient::EFailure::MissingResult, StatusIds::UNAVAILABLE);
         CheckStep<TClient::TPending>(fixture.Respond(2));
     }
 

@@ -5,6 +5,7 @@ SRCS(client_ut.cpp)
 PEERDIR(
     ydb/core/testlib/basics/core
     ydb/core/tx/scheme_cache
+    ydb/core/ydb_convert
     yql/essentials/sql/pg_dummy
 )
 

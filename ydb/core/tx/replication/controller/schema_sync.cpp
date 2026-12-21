@@ -60,15 +60,6 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
 }
 
-bool TSchemaSyncState::IsAdopting() const {
-    if (SourceDatabaseIdentity || !SourceRootIdentities.empty()) {
-        return false;
-    }
-    return InitialRoundDone || AnyOf(Objects, [](const auto& object) {
-        return object.second.State == ESchemaObjectState::Active && object.second.TargetId;
-    });
-}
-
 THashMap<ui64, TString> TSchemaSyncState::CollectTopicIssues() const {
     THashMap<ui64, TString> issues;
     for (const auto& [_, object] : Objects) {

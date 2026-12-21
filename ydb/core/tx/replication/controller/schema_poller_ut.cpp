@@ -335,16 +335,6 @@ const TResult::TSeenObject& FindTable(const TResult& result, const TString& path
     return *it;
 }
 
-TString MissingStreams(const TResult& result) {
-    TVector<TString> missing;
-    for (const auto& seen : result.Objects) {
-        if (seen.MissingStream) {
-            missing.push_back(seen.MissingStream);
-        }
-    }
-    return JoinSeq("; ", missing);
-}
-
 const TResult::TSeenObject* FindSeen(const TResult& result, const TString& path) {
     const auto it = FindIf(result.Objects, [&](const auto& t) { return t.SrcPath == path; });
     return it == result.Objects.end() ? nullptr : &*it;
@@ -2099,33 +2089,6 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         return desc;
     }
 
-    // With EnableTopicReplication off, a legacy mirror without an identity is still checked by its consumer.
-    Y_UNIT_TEST(UnidentifiedTopicCheckedWhenTopicReplicationIsOff) {
-        TFixture f;
-        f.State->Paths["/Root/app/topic"] = EType::Topic;
-        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 30)};
-        auto topic = CreatedAt(TopicProto(1), 30);
-        topic.add_consumers()->set_name("consumer");
-        f.State->Topics["/Root/app/topic"] = topic;
-        auto request = f.TopicRequest({{"/Root/app/topic", "", TReplication::ETargetKind::Topic, "consumer"}});
-        request.JoinNewTopics = false;
-
-        auto result = f.Run(request);
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 1);
-        const auto* seen = FindSeen(*result, "/Root/app/topic");
-        UNIT_ASSERT(seen && seen->StreamVerified);
-        UNIT_ASSERT(result->NotReplicated.empty());
-
-        // Without the consumer it is a replacement: retired, nothing new joins.
-        f.State->Topics["/Root/app/topic"] = CreatedAt(TopicProto(1), 30);
-        result = f.Run(request);
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
-        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
-    }
-
     // Dropped, re-created and split between walks: the replacement is skipped and the known topic retires.
     Y_UNIT_TEST(SkippedReplacementRetiresKnownTopic) {
         TFixture f;
@@ -2193,201 +2156,12 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
         UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
         UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
 
         f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 10);
         result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/topic").Issue, "merges");
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
-    }
-
-    // A describe error on a retry does not erase the creation dispute an earlier describe found.
-    Y_UNIT_TEST(DisputedCreationSurvivesDescribeErrorsOnRetry) {
-        TFixture f;
-        f.State->Paths["/Root/app/topic"] = EType::Topic;
-        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
-        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 99);
-        f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::SUCCESS};
-        f.State->Errors["topic:/Root/app/topic"].insert(f.State->Errors["topic:/Root/app/topic"].end(), 40, NYdb::EStatus::SCHEME_ERROR);
-
-        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
-        UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
-        UNIT_ASSERT(result->Objects[0].Undescribed);
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
-        UNIT_ASSERT(f.Calls("topic:/Root/app/topic") > 2);
-        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
-    }
-
-    // A dispute in one round, only describe errors in the next: no round ties the followed topic to its listing.
-    Y_UNIT_TEST(DescribeErrorsAfterDisputeLeaveTopicUndescribed) {
-        TFixture f;
-        f.State->Paths["/Root/app/topic"] = EType::Topic;
-        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
-        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 99);
-
-        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/topic");
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/topic");
-
-        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::SCHEME_ERROR);
-        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
-        UNIT_ASSERT_C(!result->Objects[0].Issue && result->Objects[0].Targets.empty(), "the topic is not decided on this round");
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/topic");
-
-        f.State->Errors.erase("topic:/Root/app/topic");
-        f.State->Topics["/Root/app/topic"] = CreatedAt(MergedTopicProto(), 20, 10);
-        result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(!result->Objects[0].Undescribed);
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
-    }
-
-    // Before a first identity is adopted, a followed object must carry the stream the controller made on it.
-    Y_UNIT_TEST(FirstAdoptionChecksExpectedStream) {
-        using EKind = TReplication::ETargetKind;
-        TFixture f;
-        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20), Entry("topic", EType::Topic, 10, 30)};
-        f.State->Tables["/Root/app/t"] = TableProto(false);
-        f.State->Topics["/Root/app/topic"] = CreatedAt(TopicProto(1), 30);
-
-        // Steady state: a known table is not described.
-        auto result = f.Run(f.TopicRequest({{"/Root/app/t", "20"}, {"/Root/app/topic", "30", EKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 0);
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
-
-        const TVector<TSchemaRoundRequest::TKnown> adopting = {
-            {"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "30", EKind::Topic, "consumer"}};
-        result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "/Root/app/t lacks changefeed feed; /Root/app/topic lacks consumer consumer");
-        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
-
-        f.State->Tables["/Root/app/t"].add_changefeeds()->set_name("feed");
-        result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "/Root/app/topic lacks consumer consumer");
-
-        f.State->Topics["/Root/app/topic"].add_consumers()->set_name("consumer");
-        result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
-        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
-        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").Targets.size(), 1);
-
-        // A table that cannot be described proves nothing either.
-        f.State->Errors["table:/Root/app/t"] = {NYdb::EStatus::SCHEME_ERROR};
-        result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
-        UNIT_ASSERT(FindTable(*result, "/Root/app/t").SrcPath);
-    }
-
-    // A partial round left by exhausted describe retries or timeouts adopts no identity on a followed object.
-    Y_UNIT_TEST(PartialRoundDescribeErrorsLeaveFollowedUndescribed) {
-        using EKind = TReplication::ETargetKind;
-        TFixture f;
-        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20), Entry("topic", EType::Topic, 10, 30)};
-        f.State->Tables["/Root/app/t"] = TableProto(false);
-        f.State->Topics["/Root/app/topic"] = CreatedAt(TopicProto(1), 30);
-        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
-
-        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "30", EKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/topic");
-        UNIT_ASSERT(FindTable(*result, "/Root/app/topic").Undescribed);
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/topic");
-
-        f.State->Errors.erase("topic:/Root/app/topic");
-        f.State->Silent.insert("table:/Root/app/t");
-        result = f.Run(f.TopicRequest({{"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "30", EKind::Topic}}));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
-        UNIT_ASSERT(!result->Error);
-    }
-
-    // A legacy topic without an identity whose consumer check did not finish defers the adoption.
-    Y_UNIT_TEST(UncheckedUnidentifiedTopicDefersAdoption) {
-        using EKind = TReplication::ETargetKind;
-        TFixture f;
-        f.State->Paths["/Root/app/topic"] = EType::Topic;
-        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20), Entry("topic", EType::Topic, 10, 30)};
-        auto table = TableProto(false);
-        table.add_changefeeds()->set_name("feed");
-        f.State->Tables["/Root/app/t"] = table;
-        auto topic = CreatedAt(TopicProto(1), 30);
-        topic.add_consumers()->set_name("consumer");
-        f.State->Topics["/Root/app/topic"] = topic;
-        const TVector<TSchemaRoundRequest::TKnown> adopting = {
-            {"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "", EKind::Topic, "consumer"}};
-
-        auto check = [&](TStringBuf what) {
-            auto result = f.Run(f.TopicRequest(adopting));
-            UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_C(FindTable(*result, "/Root/app/t").StreamVerified, what);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->UndescribedFollowed, "/Root/app/topic", what);
-            UNIT_ASSERT_C(FindTable(*result, "/Root/app/topic").Undescribed, what);
-            UNIT_ASSERT_C(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }), what);
-            return result;
-        };
-
-        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
-        UNIT_ASSERT_STRING_CONTAINS(check("exhausted retries")->Error, "/Root/app/topic");
-
-        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::SCHEME_ERROR);
-        check("not describable");
-
-        f.State->Errors.erase("topic:/Root/app/topic");
-        f.State->Topics["/Root/app/topic"] = CreatedAt(topic, 30, 99);
-        UNIT_ASSERT_VALUES_EQUAL(check("disputed")->DisputedCreation, "/Root/app/topic");
-
-        f.State->Topics["/Root/app/topic"] = topic;
-        auto result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
-        UNIT_ASSERT(FindTable(*result, "/Root/app/topic").StreamVerified);
-    }
-
-    // B lists the table, A answers DescribeTable with the changefeed: same TxId, another plan step proves nothing.
-    Y_UNIT_TEST(ExpectedChangefeedCountsOnlyOnTheListedCreation) {
-        TFixture f;
-        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20)};
-        auto table = TableProto(false);
-        table.add_changefeeds()->set_name("feed");
-        table.mutable_self()->mutable_created_at()->set_plan_step(99);
-        table.mutable_self()->mutable_created_at()->set_tx_id(20);
-        f.State->Tables["/Root/app/t"] = table;
-
-        const TVector<TSchemaRoundRequest::TKnown> adopting = {{"/Root/app/t", "20", TReplication::ETargetKind::Table, "feed"}};
-        auto result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(f.Calls("table:/Root/app/t") > 1);
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
-        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
-        UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
-
-        f.State->Tables["/Root/app/t"].mutable_self()->mutable_created_at()->set_plan_step(10);
-        result = f.Run(f.TopicRequest(adopting));
-        UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
-        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
-        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
     }
 
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {
@@ -2452,7 +2226,6 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT(!result->Version);
             UNIT_ASSERT(!IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/known"));
             UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/known"; }));
-            UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/known");
             UNIT_ASSERT(f.Calls("topic:/Root/app/known") > describes + 1);
         }
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/known"), 0);

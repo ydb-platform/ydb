@@ -414,8 +414,6 @@ struct TEvPrivate {
             TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
             TString Issue; // a known topic that can no longer be followed, or why a new object waits
             bool Undescribed = false; // Issue and PartitionCount were not checked this round
-            bool StreamVerified = false; // the expected stream was found on the listed creation
-            TString MissingStream; // "<path> lacks changefeed|consumer <name>": the expected stream is not there
         };
 
         struct TGoneCheck {
@@ -442,8 +440,6 @@ struct TEvPrivate {
         TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
         ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
         TString SourceDatabaseIdentity; // empty: unknown
-        TString DisputedCreation; // a followed topic whose listing and describe disagree on its creation
-        TString UndescribedFollowed; // a followed object no describe matched to its listed creation
         TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);

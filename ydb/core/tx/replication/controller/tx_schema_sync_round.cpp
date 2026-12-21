@@ -1,6 +1,5 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
-#include "target_with_stream.h"
 #include "util.h"
 
 #include <ydb/core/base/path.h>
@@ -90,15 +89,6 @@ public:
             return true;
         }
 
-        if (const auto conflict = AdoptionConflict(result, state, *Replication)) {
-            YDB_LOG_ERROR_CTX(ctx, "Source identity not adopted", {"rid", rid}, {"conflict", conflict});
-            Replication->RevokeSourceVerified();
-            Replication->FinishSchemaRound(ctx.Monotonic(), false); // retry like a failed round
-            Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
-            state.RoundIssue = conflict;
-            PersistSchemaSyncState(db, rid, state);
-            return true;
-        }
         Replication->SetSourceVerified();
 
         if (result.LastScanCheck) {
@@ -111,29 +101,11 @@ public:
             }
         }
 
-        if (result.Walked && !state.SourceDatabaseIdentity && state.SourceRootIdentities.empty()) {
-            // The stream the controller made is on the listed object: the same incarnation, not one to replace.
-            THashMap<TString, const TSeenObject*> seenByPath;
-            for (const auto& seen : result.Objects) {
-                seenByPath[seen.SrcPath] = &seen;
-            }
-            for (auto& [_, object] : state.Objects) {
-                const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
-                if (object.State == ESchemaObjectState::Active && object.TargetId && !object.SrcIdentity
-                    && IsStreamVerified(object, seen))
-                {
-                    object.SrcIdentity = seen->Identity;
-                    PersistSchemaObject(db, rid, object);
-                }
-            }
-        }
         if (result.Walked) {
             if (!state.SourceDatabaseIdentity) {
                 state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
             }
             state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
-        }
-        if (result.Walked) {
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {
@@ -391,91 +363,6 @@ private:
         PersistSchemaObject(db, rid, object);
         db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
-    }
-
-    // A catalog filled before any identity was stored (an upgrade) adopts one only from a source holding its objects.
-    static TString AdoptionConflict(const TEvPrivate::TEvSchemaRoundResult& result, const TSchemaSyncState& state,
-            const TReplication& replication)
-    {
-        if (!result.Walked || !state.IsAdopting() || (!result.SourceDatabaseIdentity && result.SourceRootIdentities.empty())) {
-            return {};
-        }
-        if (result.DisputedCreation) {
-            // A TxId match is cluster-local: while the creation step is disputed it proves nothing.
-            return TStringBuilder() << "Source identity not adopted: listing and describe disagree on the creation of "
-                << result.DisputedCreation;
-        }
-        if (result.UndescribedFollowed) {
-            // Without a describe matching the listed creation step, the TxId match is cluster-local too.
-            return TStringBuilder() << "Source identity not adopted: " << result.UndescribedFollowed << " could not be described";
-        }
-        THashMap<TString, const TSeenObject*> seenByPath;
-        for (const auto& seen : result.Objects) {
-            seenByPath[seen.SrcPath] = &seen;
-        }
-        // Creation TxIds can repeat across clusters: every replicated object must match in kind and TxId.
-        bool linked = false;
-        bool verified = false;
-        TString missing; // the stream name is not cluster-local: without it an object proves nothing
-        TString pending; // a stream create waits for a verified source, so it cannot be the evidence
-        TString shared;
-        for (const auto& [_, object] : state.Objects) {
-            if (object.State != ESchemaObjectState::Active || !object.TargetId) {
-                continue;
-            }
-            linked = true;
-            const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
-            const auto* target = replication.FindTarget(object.TargetId);
-            if (target && target->GetStreamState() == TReplication::EStreamState::Creating) {
-                if (!IsStreamVerified(object, seen) && !pending) {
-                    pending = object.SrcPath;
-                }
-            } else if (seen && seen->MissingStream && !missing) {
-                missing = seen->MissingStream;
-            }
-            if (!object.SrcIdentity) {
-                // A legacy target adopted without an identity: only its stream on the listed object proves anything.
-                verified |= IsStreamVerified(object, seen);
-                continue;
-            }
-            if (!seen) {
-                return TStringBuilder() << "Source identity not adopted: the replicated " << ObjectNoun(object) << ' '
-                    << object.SrcPath << " is not in the source";
-            }
-            if ((seen->Kind == TReplication::ETargetKind::Topic) != (object.Kind == TReplication::ETargetKind::Topic)) {
-                return TStringBuilder() << "Source identity not adopted: " << object.SrcPath << " is not a "
-                    << ObjectNoun(object) << " in the source";
-            }
-            if (seen->Identity != object.SrcIdentity) {
-                return TStringBuilder() << "Source identity not adopted: " << object.SrcPath
-                    << " is another " << ObjectNoun(object) << " than the replicated one";
-            }
-            verified |= seen->StreamVerified;
-            if (target && target->GetKind() == TReplication::ETargetKind::Topic
-                && target->GetStreamConsumerName() == ReplicationConsumerName)
-            {
-                shared = object.SrcPath;
-            }
-        }
-        if (linked && !verified && missing) {
-            return TStringBuilder() << "Source identity not adopted: " << missing;
-        }
-        if (linked && !verified) {
-            TStringBuilder issue;
-            issue << "Source identity not adopted: no replicated object was verified at the source";
-            if (pending) {
-                issue << " (" << pending << " waits for its stream to be created)";
-            } else if (shared) {
-                issue << " (" << shared << " reads through the shared consumer " << ReplicationConsumerName << ')';
-            }
-            return issue;
-        }
-        return {};
-    }
-
-    static bool IsStreamVerified(const TSchemaObject& object, const TSeenObject* seen) {
-        return seen && seen->StreamVerified
-            && (seen->Kind == TReplication::ETargetKind::Topic) == (object.Kind == TReplication::ETargetKind::Topic);
     }
 
     static TStringBuf ObjectNoun(const TSchemaObject& object) {

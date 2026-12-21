@@ -279,24 +279,10 @@ class TReplication::TImpl: public TLagProvider {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
         THashSet<ui64> linked;
-        const bool adopting = SchemaSync.IsAdopting();
         for (const auto& [_, object] : SchemaSync.Objects) {
             linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
-                auto& known = request.Known.back();
-                const auto* target = adopting && object.TargetId ? FindTarget(object.TargetId) : nullptr;
-                if (target && (target->GetStreamState() == EStreamState::Ready
-                    || target->GetStreamState() == EStreamState::Creating))
-                {
-                    // Creating: a create that ran before the upgrade left its stream. A topic's stream is its consumer:
-                    // an adopted legacy one may predate the stream-named consumer.
-                    known.StreamName = target->GetKind() == ETargetKind::Topic
-                        ? target->GetStreamConsumerName() : target->GetStreamName();
-                    if (known.StreamName == ReplicationConsumerName) {
-                        known.StreamName.clear(); // every legacy replication shares it: it identifies no source
-                    }
-                }
             }
         }
         for (const auto& [tid, target] : Targets) {

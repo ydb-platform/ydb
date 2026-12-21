@@ -865,11 +865,7 @@ public:
             }
         }
         for (const auto& op : metadata.TableOperations) {
-            auto& access = *queryProto.AddTableOps();
-            access = op;
-            if (TablesData->HasTableSlots()) {
-                access.SetTable(TablesData->ResolveTableSlotPath(op.GetTable()));
-            }
+            *queryProto.AddTableOps() = op;
             const auto& desc = TablesData->GetTable(Cluster, op.GetTable());
             TableDescriptionToTableInfo(desc, static_cast<TYdbOperation>(op.GetOperation()), *queryProto.MutableTableInfos());
         }

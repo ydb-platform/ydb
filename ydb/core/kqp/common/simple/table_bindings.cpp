@@ -89,7 +89,7 @@ TMaybe<TTableBindings::TLocation> TTableBindings::Locate(TStringBuf path) const 
         const auto name = path.Tail(pos + Prefix.size()).Before('/');
         const size_t end = pos + Prefix.size() + name.size();
         if (const auto* physical = ByLogical.FindPtr(path.SubStr(pos, end - pos))) {
-            return TLocation{end, physical};
+            return TLocation{pos, end, physical};
         }
     }
     return Nothing();

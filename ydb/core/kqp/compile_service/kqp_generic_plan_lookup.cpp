@@ -2,7 +2,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
-#include <ydb/core/kqp/opt/rbo/explain/kqp_explain_json.h>
+#include <ydb/core/kqp/host/kqp_table_parameters.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/kqp/sql/translator.h>
 #include <ydb/core/protos/kqp.pb.h>
@@ -10,8 +10,6 @@
 
 #include <yql/essentials/utils/log/log.h>
 
-#include <library/cpp/json/json_reader.h>
-#include <library/cpp/json/writer/json.h>
 #include <library/cpp/threading/future/wait/wait.h>
 
 #include <util/stream/str.h>
@@ -25,52 +23,7 @@ namespace {
 
 using namespace NYql;
 
-// A bound table or one of its index tables: its slot in a plan and its identity in a request.
-struct TBoundTable {
-    TString Slot;
-    TString Path;
-    ui64 OwnerId = 0;
-    ui64 TableId = 0;
-    ui64 SchemaVersion = 0;
-};
-
-class TBoundTables {
-public:
-    // Two slots of one physical table could not be told apart in a plan.
-    bool Add(const TString& slot, const TKikimrTableMetadata& meta) {
-        TBoundTable table{slot, CanonizePath(meta.Name), meta.PathId.OwnerId(), meta.PathId.TableId(), meta.SchemaVersion};
-        return SlotByPath.emplace(table.Path, slot).second && BySlot.emplace(slot, std::move(table)).second;
-    }
-
-    const TBoundTable* FindSlot(const TString& slot) const {
-        return BySlot.FindPtr(slot);
-    }
-
-    const TBoundTable* FindPath(const TString& path) const {
-        const auto* slot = SlotByPath.FindPtr(CanonizePath(path));
-        return slot ? BySlot.FindPtr(*slot) : nullptr;
-    }
-
-    THashSet<TKikimrPathId> PhysicalIds() const {
-        THashSet<TKikimrPathId> ids;
-        for (const auto& [_, table] : BySlot) {
-            ids.emplace(table.OwnerId, table.TableId);
-        }
-        return ids;
-    }
-
-    const THashMap<TString, TBoundTable>& All() const {
-        return BySlot;
-    }
-
-private:
-    THashMap<TString, TBoundTable> BySlot;
-    THashMap<TString, TString> SlotByPath;
-};
-
-bool IsSlot(const TString& path) {
-    return path.StartsWith(TTableBindings::Prefix);
-}
+using TTableArguments = TTableParameters::TArguments;
 
 bool DescribeTable(const TKikimrTableMetadata& meta, TStringOutput& out) {
     if (!meta.DoesExist || meta.Kind != EKikimrTableKind::Datashard || meta.TableType != ETableType::Table
@@ -93,14 +46,17 @@ bool DescribeTable(const TKikimrTableMetadata& meta, TStringOutput& out) {
 
 // The schema of a bound table with its index tables. An index table gets the slot of its table
 // followed by the same tail as its physical path.
-bool DescribeBinding(const TString& logical, const TKikimrTableMetadata& root, TStringOutput& out, TBoundTables& tables) {
+bool DescribeBinding(const TString& logical, const TKikimrTableMetadataPtr& metadata, TStringOutput& out,
+        TTableArguments& arguments, THashSet<TKikimrPathId>& identities) {
+    const auto& root = *metadata;
     if (root.IsIndexImplTable || root.ImplTables.size() != root.Indexes.size()) {
         return false;
     }
     ::Save(&out, logical);
-    if (!DescribeTable(root, out) || !tables.Add(logical, root)) {
+    if (!DescribeTable(root, out) || !identities.insert(root.PathId).second) {
         return false;
     }
+    arguments.emplace(logical, metadata);
     ::Save(&out, root.Indexes.size());
     const auto rootPath = CanonizePath(root.Name);
     for (size_t i = 0; i < root.Indexes.size(); ++i) {
@@ -118,14 +74,13 @@ bool DescribeBinding(const TString& logical, const TKikimrTableMetadata& root, T
         proto.ClearSchemaVersion();
         ::Save(&out, TString(proto.SerializeAsString()));
         const auto slot = TTableBindings::IndexSlot(logical, rootPath, CanonizePath(impl->Name));
-        if (!slot || !DescribeTable(*impl, out) || !tables.Add(*slot, *impl)) {
+        if (!slot || !DescribeTable(*impl, out) || !identities.insert(impl->PathId).second) {
             return false;
         }
+        arguments.emplace(*slot, impl);
     }
     return true;
 }
-
-using TLoadedTables = THashMap<TString, const TKikimrTableMetadata*>;
 
 bool AppendSize(const TKikimrTableMetadata& meta, TVector<TGenericPlanTableStats>& sizes) {
     if (!meta.StatsLoaded || !meta.MultiColumnStatistics.empty()) {
@@ -136,12 +91,12 @@ bool AppendSize(const TKikimrTableMetadata& meta, TVector<TGenericPlanTableStats
 }
 
 // The schema of the bound tables in the order of their logical names: the table part of a plan key.
-bool DescribeBindings(const TTableBindings& bindings, const TLoadedTables& loaded, TString& signature, TBoundTables& tables,
-        TVector<TGenericPlanTableStats>* sizes = nullptr) {
+bool DescribeBindings(const TTableBindings& bindings, const TTableArguments& loaded, TString& signature,
+        TTableArguments& arguments, THashSet<TKikimrPathId>& identities, TVector<TGenericPlanTableStats>* sizes = nullptr) {
     TStringOutput out(signature);
-    for (const auto& [logical, physical] : bindings.Entries()) {
-        const auto* meta = loaded.Value(CanonizePath(physical), nullptr);
-        if (!meta || !DescribeBinding(logical, *meta, out, tables)) {
+    for (const auto& [logical, _] : bindings.Entries()) {
+        const auto meta = loaded.Value(logical, nullptr);
+        if (!meta || !DescribeBinding(logical, meta, out, arguments, identities)) {
             return false;
         }
         if (sizes) {
@@ -163,178 +118,6 @@ TGenericPlanKey MakeKey(const TGenericPlanSettings& settings, const TString& log
     TStringOutput out(data);
     ::SaveMany(&out, logicalText, signature);
     return TGenericPlanKey(settings.QueryContext, settings.DisablePgCompatibility, settings.ConfigGeneration, std::move(data));
-}
-
-// Every native table operand of a physical query has this message type. External provider payloads are opaque.
-bool VisitTableIds(google::protobuf::Message& message, const std::function<bool(NKqpProto::TKqpPhyTableId&)>& visit) {
-    if (message.GetDescriptor() == NKqpProto::TKqpPhyTableId::descriptor()) {
-        return visit(static_cast<NKqpProto::TKqpPhyTableId&>(message));
-    }
-    if (message.GetDescriptor() == google::protobuf::Any::descriptor()) {
-        return false;
-    }
-    const auto* reflection = message.GetReflection();
-    std::vector<const google::protobuf::FieldDescriptor*> fields;
-    reflection->ListFields(message, &fields);
-    for (const auto* field : fields) {
-        if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
-            continue;
-        }
-        if (field->is_repeated()) {
-            for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
-                if (!VisitTableIds(*reflection->MutableRepeatedMessage(&message, field, i), visit)) {
-                    return false;
-                }
-            }
-        } else if (!VisitTableIds(*reflection->MutableMessage(&message, field), visit)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-using TReplacePath = std::function<const TString*(const TString&)>;
-
-void ReplaceJsonStrings(NJson::TJsonValue& value, const TReplacePath& replace) {
-    switch (value.GetType()) {
-        case NJson::JSON_STRING:
-            if (const auto* next = replace(value.GetStringSafe())) {
-                value = *next;
-            }
-            break;
-        case NJson::JSON_ARRAY:
-            for (auto& item : value.GetArraySafe()) {
-                ReplaceJsonStrings(item, replace);
-            }
-            break;
-        case NJson::JSON_MAP: {
-            auto& fields = value.GetMapSafe();
-            // RBO read operators also display a short table name derived from Path.
-            const auto* path = fields.FindPtr("Path");
-            const auto* table = fields.FindPtr("Table");
-            if (path && path->IsString() && table && *path != *table) {
-                if (const auto* next = replace(path->GetStringSafe())) {
-                    SetRboReadTable(value, *next);
-                }
-            }
-            for (auto& [_, item] : fields) {
-                ReplaceJsonStrings(item, replace);
-            }
-            break;
-        }
-        default:
-            break;
-    }
-}
-
-// Progress updates use the transaction plans independently of the query plan.
-bool ReplacePlanPaths(NKqpProto::TKqpPhyQuery& query, const TReplacePath& replace) {
-    // New RBO attaches the same plan to every transaction. Rewrite consecutive copies once.
-    TString previous;
-    TString rewritten;
-    auto rewrite = [&](TString& json) {
-        if (json == previous) {
-            json = rewritten;
-            return true;
-        }
-        NJson::TJsonValue plan;
-        if (!NJson::ReadJsonTree(json, &plan)) {
-            return false;
-        }
-        ReplaceJsonStrings(plan, replace);
-        NJsonWriter::TBuf writer;
-        writer.WriteJsonValue(&plan, /*sortKeys=*/true, PREC_NDIGITS, 17);
-        previous = std::move(json);
-        rewritten = writer.Str();
-        json = rewritten;
-        return true;
-    };
-    for (auto& tx : *query.MutableTransactions()) {
-        if (!tx.GetPlan().empty() && !rewrite(*tx.MutablePlan())) {
-            return false;
-        }
-    }
-    return query.GetQueryPlan().empty() || rewrite(*query.MutableQueryPlan());
-}
-
-// The stored form of a plan names the bound tables by their slots.
-bool UnbindTables(NKqpProto::TKqpPhyQuery& query, const TBoundTables& tables) {
-    const bool unbound = VisitTableIds(query, [&](NKqpProto::TKqpPhyTableId& id) {
-        const auto* table = tables.FindPath(id.GetPath());
-        if (!table) {
-            return true; // a fixed table keeps its identity
-        }
-        if (id.GetOwnerId() != table->OwnerId || id.GetTableId() != table->TableId || id.GetVersion() != table->SchemaVersion) {
-            return false;
-        }
-        id.Clear();
-        id.SetPath(table->Slot);
-        return true;
-    });
-    if (!unbound) {
-        return false;
-    }
-    for (auto& op : *query.MutableTableOps()) {
-        if (const auto* table = tables.FindPath(op.GetTable())) {
-            op.SetTable(table->Slot);
-        }
-    }
-    for (auto& info : *query.MutableTableInfos()) {
-        if (const auto* table = tables.FindPath(info.GetTableName())) {
-            info.SetTableName(table->Slot);
-            info.ClearTableId();
-            info.ClearSchemaVersion();
-        }
-    }
-    return ReplacePlanPaths(query, [&](const TString& value) {
-        const auto* table = tables.FindPath(value);
-        return table ? &table->Slot : nullptr;
-    });
-}
-
-bool BindTables(NKqpProto::TKqpPhyQuery& query, const TBoundTables& tables) {
-    const bool bound = VisitTableIds(query, [&](NKqpProto::TKqpPhyTableId& id) {
-        if (!IsSlot(id.GetPath())) {
-            return true;
-        }
-        const auto* table = tables.FindSlot(id.GetPath());
-        if (!table) {
-            return false;
-        }
-        id.SetPath(table->Path);
-        id.SetOwnerId(table->OwnerId);
-        id.SetTableId(table->TableId);
-        id.SetVersion(table->SchemaVersion);
-        return true;
-    });
-    if (!bound) {
-        return false;
-    }
-    for (auto& op : *query.MutableTableOps()) {
-        if (IsSlot(op.GetTable())) {
-            const auto* table = tables.FindSlot(op.GetTable());
-            if (!table) {
-                return false;
-            }
-            op.SetTable(table->Path);
-        }
-    }
-    for (auto& info : *query.MutableTableInfos()) {
-        if (IsSlot(info.GetTableName())) {
-            const auto* table = tables.FindSlot(info.GetTableName());
-            if (!table) {
-                return false;
-            }
-            info.SetTableName(table->Path);
-            info.MutableTableId()->SetOwnerId(table->OwnerId);
-            info.MutableTableId()->SetTableId(table->TableId);
-            info.SetSchemaVersion(table->SchemaVersion);
-        }
-    }
-    return ReplacePlanPaths(query, [&](const TString& value) {
-        const auto* table = IsSlot(value) ? tables.FindSlot(value) : nullptr;
-        return table ? &table->Path : nullptr;
-    });
 }
 
 } // namespace
@@ -408,16 +191,17 @@ private:
                 return NotFinished(BoundLoads);
             }
             case EState::Bound: {
-                TLoadedTables loaded;
-                for (const auto& future : BoundLoads) {
-                    const auto& result = future.GetValue();
+                TTableArguments loaded;
+                auto it = BoundLoads.begin();
+                for (const auto& [logical, _] : Lookup->Bindings->Entries()) {
+                    const auto& result = (it++)->GetValue();
                     if (!result.Success() || !result.Metadata) {
                         return std::nullopt;
                     }
-                    loaded.emplace(CanonizePath(result.Metadata->Name), result.Metadata.Get());
+                    loaded.emplace(logical, result.Metadata);
                 }
                 TString signature;
-                if (!DescribeBindings(*Lookup->Bindings, loaded, signature, Tables)) {
+                if (!DescribeBindings(*Lookup->Bindings, loaded, signature, Arguments, BoundIds)) {
                     return std::nullopt;
                 }
                 Key.emplace(MakeKey(settings, Lookup->LogicalText, signature));
@@ -439,9 +223,8 @@ private:
                     return std::nullopt;
                 }
                 if (!plan->FixedTables.empty()) {
-                    const auto boundIds = Tables.PhysicalIds();
                     for (const auto& table : plan->FixedTables) {
-                        if (boundIds.contains(TKikimrPathId(table.OwnerId, table.TableId))) {
+                        if (BoundIds.contains(TKikimrPathId(table.OwnerId, table.TableId))) {
                             // This binding can introduce a read-after-write dependency. Keep the plan for other bindings.
                             return std::nullopt;
                         }
@@ -500,8 +283,12 @@ private:
                     State = EState::Lookup;
                     return Candidate.Apply([](const TGenericPlanFuture&) { return false; });
                 }
-                auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>();
-                if (!prepared->ParseFromString(Plan->PreparedQuery) || !BindTables(*prepared->MutablePhysicalQuery(), Tables)) {
+                if (!Plan->PreparedQuery || !Plan->TableParameters) {
+                    settings.Reject(*Plan);
+                    return std::nullopt;
+                }
+                auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>(*Plan->PreparedQuery);
+                if (!Plan->TableParameters->Bind(*prepared->MutablePhysicalQuery(), *Lookup->Bindings, Arguments)) {
                     settings.Reject(*Plan);
                     return std::nullopt;
                 }
@@ -531,7 +318,8 @@ private:
     EState State = EState::Start;
     TVector<NThreading::TFuture<TMetadata>> BoundLoads;
     TVector<NThreading::TFuture<TMetadata>> Checks;
-    TBoundTables Tables;
+    TTableArguments Arguments;
+    THashSet<TKikimrPathId> BoundIds;
     TVector<TGenericPlanTableStats> Sizes;
     std::optional<TGenericPlanKey> Key;
     TGenericPlanFuture Candidate;
@@ -547,7 +335,8 @@ TIntrusivePtr<TGenericPlanLookup::TAsyncQueryResult> TGenericPlanLookup::ReuseOr
     return MakeIntrusive<TReuse>(std::move(lookup), std::move(loader), sql, std::move(trace), std::move(prepare));
 }
 
-void TGenericPlanLookup::StorePlan(const NKikimrKqp::TPreparedQuery& query, const TKikimrTablesData& tables, bool allowCache,
+void TGenericPlanLookup::StorePlan(const NKikimrKqp::TPreparedQuery& query, const TKikimrTablesData& tables,
+        const TTableParameters& parameters, bool allowCache,
         const TMaybe<TString>& commandTagName, bool compareStatistics) {
     // The full proto includes diagnostics stripped below. Only count bytes that survive binding.
     size_t minBytes = LogicalText.size() + Settings->QueryContext.size();
@@ -559,21 +348,15 @@ void TGenericPlanLookup::StorePlan(const NKikimrKqp::TPreparedQuery& query, cons
             }
         }
     }
-    TLoadedTables loaded;
-    for (const auto& [_, desc] : tables.GetTables()) {
-        if (desc.Metadata && !desc.Metadata->IsIndexImplTable) {
-            loaded.emplace(CanonizePath(desc.Metadata->Name), desc.Metadata.Get());
-        }
-    }
-    TBoundTables bound;
+    TTableArguments arguments;
+    THashSet<TKikimrPathId> boundIds;
     TString signature;
     TVector<TGenericPlanTableStats> sizes;
-    if (!DescribeBindings(*Bindings, loaded, signature, bound, compareStatistics ? &sizes : nullptr)
+    if (!DescribeBindings(*Bindings, tables.GetTableArguments(), signature, arguments, boundIds, compareStatistics ? &sizes : nullptr)
         || minBytes + signature.size() > TGenericPlan::MaxBytes) {
         return;
     }
 
-    const auto boundIds = bound.PhysicalIds();
     TVector<TGenericPlanFixedTable> fixed;
     THashSet<TString> fixedPaths;
     for (const auto& [key, desc] : tables.GetTables()) {
@@ -582,7 +365,7 @@ void TGenericPlanLookup::StorePlan(const NKikimrKqp::TPreparedQuery& query, cons
             continue;
         }
         if (boundIds.contains(meta->PathId)) {
-            // A bound table read under its own path as well would follow the binding in the plan.
+            // Rebinding must not change read-after-write dependencies with a fixed table.
             if (!tables.IsBoundPath(key.second)) {
                 return;
             }
@@ -601,9 +384,9 @@ void TGenericPlanLookup::StorePlan(const NKikimrKqp::TPreparedQuery& query, cons
         }
     }
 
-    auto stored = query;
-    stored.ClearText();
-    auto& physical = *stored.MutablePhysicalQuery();
+    auto stored = std::make_shared<NKikimrKqp::TPreparedQuery>(query);
+    stored->ClearText();
+    auto& physical = *stored->MutablePhysicalQuery();
     // Diagnostics name the tables of this request; a hit leaves them empty.
     physical.ClearQueryAst();
     physical.ClearQueryDiagnostics();
@@ -612,18 +395,30 @@ void TGenericPlanLookup::StorePlan(const NKikimrKqp::TPreparedQuery& query, cons
             stage.ClearProgramAst();
         }
     }
-    if (!UnbindTables(physical, bound)) {
+    if (!parameters.PrepareTemplate(physical, arguments)) {
         return;
     }
-    auto bytes = stored.SerializeAsString();
-    for (const auto& [_, table] : bound.All()) {
-        // A literal or an operand we do not rebind still names a table of this request.
-        if (bytes.Contains(table.Path)) {
+    const size_t templateBytes = stored->SpaceUsedLong() + parameters.ByteSize();
+    if (templateBytes > TGenericPlan::MaxBytes) {
+        return;
+    }
+    const auto bytes = stored->SerializeAsString();
+    for (const auto& [_, table] : arguments) {
+        // A literal or an opaque operand must not leak the first execution's path.
+        if (bytes.Contains(table->Name)) {
             return;
         }
     }
-    auto plan = std::make_unique<TGenericPlan>(TGenericPlan{MakeKey(*Settings, LogicalText, signature), std::move(sizes),
-        std::move(bytes), std::move(fixed), allowCache, commandTagName});
+    auto plan = std::make_unique<TGenericPlan>(TGenericPlan{
+        .Key = MakeKey(*Settings, LogicalText, signature),
+        .Sizes = std::move(sizes),
+        .PreparedQuery = std::move(stored),
+        .TableParameters = std::make_shared<const TTableParameters>(parameters),
+        .TemplateBytes = templateBytes,
+        .FixedTables = std::move(fixed),
+        .AllowCache = allowCache,
+        .CommandTagName = commandTagName,
+    });
     if (plan->ByteSize() <= TGenericPlan::MaxBytes) {
         Result.Captured = std::move(plan);
     }

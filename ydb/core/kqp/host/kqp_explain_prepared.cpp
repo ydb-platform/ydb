@@ -5,7 +5,6 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
-#include <ydb/core/kqp/opt/rbo/explain/kqp_explain_json.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 
 namespace NKikimr::NKqp {
@@ -180,9 +179,6 @@ public:
             const bool enableCompilerOptimizations = config->GetEnableCompilerOptimizations();
             auto copiedPlan = enableCompilerOptimizations ? NJson::TJsonValue() : TransformCtx->PlanJson.value();
             auto& plan = enableCompilerOptimizations ? TransformCtx->PlanJson.value() : copiedPlan;
-            if (const auto* bindings = tablesData->GetBindings()) {
-                BindRboPlanTables(plan, *bindings);
-            }
             plan["tables"] = PhyQueryGetTableSummary(queryProto, query, peepHoleOptimizedQuery,
                 std::move(pureTxResults), ctx, database, cluster, tablesData, config, typeCtx, optCtx);
             NJsonWriter::TBuf txWriter;

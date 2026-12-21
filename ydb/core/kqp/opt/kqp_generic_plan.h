@@ -5,6 +5,8 @@
 
 namespace NKikimr::NKqp {
 
+class TTableParameters;
+
 namespace NOpt {
 struct TKqpOptimizeContext;
 }
@@ -17,11 +19,13 @@ public:
 
     void SetProgram(const NYql::TExprNode::TPtr& program);
     static void CheckOptimizerInput(NOpt::TKqpOptimizeContext& opt, const NYql::TTypeAnnotationContext& types);
-    void Capture(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables, bool allowCache,
+    void Capture(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables,
+        const TTableParameters& parameters, bool allowCache,
         const TMaybe<TString>& commandTagName);
 
 private:
-    virtual void StorePlan(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables, bool allowCache,
+    virtual void StorePlan(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables,
+        const TTableParameters& parameters, bool allowCache,
         const TMaybe<TString>& commandTagName, bool compareStatistics) = 0;
 
     bool ProgramFits = false;
@@ -29,9 +33,5 @@ private:
     bool CompareStatistics = false;
     const NYql::TTypeAnnotationContext* Types = nullptr;
 };
-
-// Bind storage operands before the physical build. Row member names remain stable across tables.
-TAutoPtr<NYql::IGraphTransformer> CreateKqpBindTableSlotsTransformer(
-    TIntrusivePtr<NYql::TKikimrSessionContext> session);
 
 } // namespace NKikimr::NKqp

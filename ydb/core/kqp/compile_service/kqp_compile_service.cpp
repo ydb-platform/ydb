@@ -1923,7 +1923,7 @@ void TKqpQueryCacheV1::ForgetLocked(const TItem& unlinked) {
         DecBytes((*plan)->ByteSize());
     } else {
         const auto& result = *std::get<TKqpCompileResult::TConstPtr>(entry.Body);
-        DecBytes(result.PreparedQuery->ByteSize() + entry.ReplayMessage.size());
+        DecBytes(result.PreparedQuery->ByteSize());
         CacheView.Erase(result.Uid);
         EraseQueryIndex(result);
     }
@@ -2000,6 +2000,7 @@ bool TKqpQueryCacheV1::EraseByUidImpl(const TString& uid) {
 
     TItem* item = &const_cast<TItem&>(*it);
     List.Erase(item);
+    DecBytes(item->Value.ReplayMessage.size());
     ForgetLocked(*item);
     return true;
 }
@@ -2010,9 +2011,9 @@ void TKqpQueryCacheV1::ReplaceLocked(TItem& item, const TKqpCompileResult::TCons
         // Preserve the existing text lookup when this prepared UID changes mode.
         QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
         EraseQueryIndex(previous);
+        DecBytes(previous.PreparedQuery->ByteSize());
+        IncBytes(compileResult->PreparedQuery->ByteSize());
     }
-    DecBytes(previous.PreparedQuery->ByteSize());
-    IncBytes(compileResult->PreparedQuery->ByteSize());
     CacheView.Erase(previous.Uid);
     item.Value.Body = compileResult;
     CacheView.Insert(compileResult->Uid, compileResult, TInstant::Now());
@@ -2103,6 +2104,7 @@ size_t TKqpQueryCacheV1::EraseExpiredQueries() {
     while (List.GetSize() && List.GetOldest()->Value.ExpiredAt <= now) {
         auto* oldest = List.GetOldest();
         List.Erase(oldest);
+        DecBytes(oldest->Value.ReplayMessage.size());
         ForgetLocked(*oldest);
     }
 

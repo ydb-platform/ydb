@@ -41,7 +41,8 @@ public:
 private:
     class TReuse;
 
-    void StorePlan(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables, bool allowCache,
+    void StorePlan(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables,
+        const TTableParameters& parameters, bool allowCache,
         const TMaybe<TString>& commandTagName, bool compareStatistics) override;
 
     const std::shared_ptr<const TGenericPlanSettings> Settings;

@@ -562,7 +562,7 @@ public:
                         ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Cannot bind a session temporary table"));
                         return TStatus::Error;
                     }
-                    res.Metadata = SessionCtx->Tables().RegisterTableSlot(cluster, tablePath, *res.Metadata);
+                    res.Metadata = SessionCtx->Tables().RegisterTableArgument(tablePath, res.Metadata);
                 } else if (res.Metadata->Temporary) {
                     tablePath = *res.Metadata->QueryName;
                 }

@@ -12,7 +12,13 @@
 #include <memory>
 #include <utility>
 
+namespace NKikimrKqp {
+class TPreparedQuery;
+}
+
 namespace NKikimr::NKqp {
+
+class TTableParameters;
 
 // The query cache also holds short UIDs. Keep its key small and share the immutable
 // signature between the plan, the LRU and the in-flight compilation.
@@ -98,7 +104,9 @@ struct TGenericPlan {
     // The query text after the bindings pragma and the schema of the bound tables.
     TGenericPlanKey Key;
     TVector<TGenericPlanTableStats> Sizes;
-    TString PreparedQuery; // serialized NKikimrKqp::TPreparedQuery with logical table references
+    std::shared_ptr<const NKikimrKqp::TPreparedQuery> PreparedQuery;
+    std::shared_ptr<const TTableParameters> TableParameters = {};
+    size_t TemplateBytes = 0;
     TVector<TGenericPlanFixedTable> FixedTables;
     bool AllowCache = false;
     TMaybe<TString> CommandTagName;
@@ -107,7 +115,7 @@ struct TGenericPlan {
     static constexpr size_t MaxBytes = 256 * 1024;
 
     size_t ByteSize() const {
-        size_t bytes = Key.ByteSize() + PreparedQuery.size() + Sizes.size() * sizeof(TGenericPlanTableStats);
+        size_t bytes = Key.ByteSize() + TemplateBytes + Sizes.size() * sizeof(TGenericPlanTableStats);
         for (const auto& table : FixedTables) {
             bytes += sizeof(table) + table.Path.size();
         }

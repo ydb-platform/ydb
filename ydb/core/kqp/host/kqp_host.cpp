@@ -5,6 +5,7 @@
 #include "kqp_host_impl.h"
 #include "lazy_provider/kqp_lazy_provider.h"
 #include "kqp_native_metadata.h"
+#include "kqp_table_parameters.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/opt/kqp_generic_plan.h>
@@ -439,6 +440,14 @@ public:
 
         YQL_ENSURE(ExecuteCtx.QueryResults.size() == 1);
         queryResult = std::move(ExecuteCtx.QueryResults[0]);
+        const auto& tables = SessionCtx->Tables();
+        if (tables.HasTableArguments()) {
+            auto& query = *queryResult.PreparingQuery->MutablePhysicalQuery();
+            const auto& bindings = *tables.GetBindings();
+            const TTableParameters parameters(query, bindings);
+            YQL_ENSURE(parameters.Bind(query, bindings, tables.GetTableArguments()),
+                "Cannot bind physical query table parameters");
+        }
         queryResult.QueryPlan = queryResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
 
         FillColumnMeta(queryResult.PreparingQuery->GetPhysicalQuery(), queryResult);
@@ -486,9 +495,16 @@ public:
 
         prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
         prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
-        if (const auto& planner = QueryCtx->GenericPlanner) {
-            planner->Capture(*QueryCtx->PreparingQuery, *TransformCtx->Tables,
-                prepareResult.AllowCache, prepareResult.CommandTagName);
+        const auto& tables = *TransformCtx->Tables;
+        if (tables.HasTableArguments()) {
+            auto& query = *QueryCtx->PreparingQuery;
+            const auto& bindings = *tables.GetBindings();
+            const TTableParameters parameters(query.GetPhysicalQuery(), bindings);
+            if (const auto& planner = QueryCtx->GenericPlanner) {
+                planner->Capture(query, tables, parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
+            }
+            YQL_ENSURE(parameters.Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments()),
+                "Cannot bind physical query table parameters");
         }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 

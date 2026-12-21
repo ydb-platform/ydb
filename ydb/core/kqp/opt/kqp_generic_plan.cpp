@@ -54,7 +54,7 @@ void TGenericPlanner::CheckOptimizerInput(NOpt::TKqpOptimizeContext& opt, const 
         return;
     }
     const auto& user = opt.UserRequestContext;
-    planner->InputFits = opt.Tables->HasTableSlots() && !(user && (user->IsStreamingQuery || user->StreamingDisposition))
+    planner->InputFits = opt.Tables->HasTableArguments() && !(user && (user->IsStreamingQuery || user->StreamingDisposition))
         && !opt.OptimizerInput.PreCboGraph && !opt.OptimizerInput.PeepholeLookup && !opt.GetOverrideStatistics();
     // At level 3 and above large changes in estimates can change the best join strategy.
     planner->CompareStatistics = opt.Config->CostBasedOptimizationLevel.Get()
@@ -62,7 +62,8 @@ void TGenericPlanner::CheckOptimizerInput(NOpt::TKqpOptimizeContext& opt, const 
     planner->Types = &types;
 }
 
-void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKikimrTablesData& tables, bool allowCache,
+void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKikimrTablesData& tables,
+        const TTableParameters& parameters, bool allowCache,
         const TMaybe<TString>& commandTagName) {
     if (!ProgramFits || !InputFits || query.GetPhysicalQuery().ViewInfosSize()) {
         return;
@@ -72,34 +73,7 @@ void TGenericPlanner::Capture(const NKikimrKqp::TPreparedQuery& query, const TKi
     if (CompareStatistics && Types && HasColumnStatistics(*Types)) {
         return;
     }
-    StorePlan(query, tables, allowCache, commandTagName, CompareStatistics);
-}
-
-TAutoPtr<NYql::IGraphTransformer> CreateKqpBindTableSlotsTransformer(TIntrusivePtr<TKikimrSessionContext> session) {
-    return CreateSinglePassFunctorTransformer([session](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-        output = input;
-        auto& tables = session->Tables();
-        if (!tables.HasTableSlots()) {
-            return IGraphTransformer::TStatus::Ok;
-        }
-        tables.BindTableSlots();
-        TNodeOnNodeOwnedMap replace;
-        VisitExpr(input, [&](const TExprNode::TPtr& node) {
-            if (const auto table = TMaybeNode<TKqpTable>(node)) {
-                const auto path = table.Cast().Path();
-                const auto real = tables.ResolveTableSlotPath(path.Value());
-                if (real != path.Value()) {
-                    replace[node.Get()] = ctx.ChangeChild(*node, TKqpTable::idx_Path, ctx.NewAtom(path.Pos(), real, path.Ref().Flags()));
-                }
-                return false;
-            }
-            return true;
-        });
-        if (!replace.empty()) {
-            output = ctx.ReplaceNodes(TExprNode::TPtr(input), replace);
-        }
-        return IGraphTransformer::TStatus::Ok;
-    }).Release();
+    StorePlan(query, tables, parameters, allowCache, commandTagName, CompareStatistics);
 }
 
 } // namespace NKikimr::NKqp

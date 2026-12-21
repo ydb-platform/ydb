@@ -205,21 +205,20 @@ void TKikimrQueryContext::Reset() {
 
 namespace {
 
-const TString* FindTempTableKey(const NKikimr::NKqp::TKqpTempTablesState::TConstPtr& state, TStringBuf table) {
-    if (state) {
-        const auto it = state->FindInfo(table, true);
-        if (it != state->TempTables.end()) {
-            return &it->first;
-        }
-    }
-    return nullptr;
-}
-
-// tablePath is the key of the table in tables: temporary tables and table slots are already resolved.
 template <typename TTables>
-auto FindExistingTable(TTables& tables, const TString& cluster, const TString& tablePath, TPositionHandle pos, TExprContext& ctx,
+auto FindExistingTable(TTables& tables, const NKikimr::NKqp::TKqpTempTablesState::TConstPtr& tempTablesState,
+    const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx,
     const NKikimr::NKqp::TTableBindings* bindings)
 {
+    auto tablePath = table;
+    if (tempTablesState) {
+        auto tempTableInfoIt = tempTablesState->FindInfo(table, true);
+
+        if (tempTableInfoIt != tempTablesState->TempTables.end()) {
+            tablePath = tempTableInfoIt->first;
+        }
+    }
+
     auto* desc = tables.FindPtr(std::make_pair(cluster, tablePath));
     if (!desc || (desc->GetTableType() == ETableType::Table && !desc->DoesExist())) {
         TStringBuilder message;
@@ -240,21 +239,25 @@ auto FindExistingTable(TTables& tables, const TString& cluster, const TString& t
 TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
     TPositionHandle pos, TExprContext& ctx)
 {
-    return FindExistingTable(Tables, cluster, TableKey(cluster, table), pos, ctx, Bindings.get());
+    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx, Bindings.get());
 }
 
 const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
     TPositionHandle pos, TExprContext& ctx) const
 {
-    return FindExistingTable(Tables, cluster, TableKey(cluster, table), pos, ctx, Bindings.get());
+    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx, Bindings.get());
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster, const TString& database,
         const TString& table, ETableType tableType, bool sysViewRewritten) {
-    // Registration must keep direct and logical references distinct, including index tables.
-    // Resolving a physical path to a slot here would make metadata depend on load order.
-    const auto* temp = FindTempTableKey(TempTablesState, table);
-    const auto& tablePath = temp ? *temp : table;
+    auto tablePath = table;
+    if (TempTablesState) {
+        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+
+        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
+            tablePath = tempTableInfoIt->first;
+        }
+    }
 
     if (!Tables.FindPtr(std::make_pair(cluster, tablePath))) {
         auto& desc = Tables[std::make_pair(cluster, tablePath)];
@@ -275,7 +278,16 @@ TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetTable(const TString& cluster, const TString& table) {
-    auto desc = Tables.FindPtr(std::make_pair(cluster, TableKey(cluster, table)));
+    auto tablePath = table;
+    if (TempTablesState) {
+        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+
+        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
+            tablePath = tempTableInfoIt->first;
+        }
+    }
+
+    auto desc = Tables.FindPtr(std::make_pair(cluster, tablePath));
     YQL_ENSURE(desc, "Unexpected empty metadata, cluster '" << cluster << "', table '" << table << "'");
 
     return *desc;
@@ -308,81 +320,58 @@ bool TKikimrTablesData::IsTableImmutable(const TStringBuf& cluster, const TStrin
 const TKikimrTableDescription& TKikimrTablesData::ExistingTable(const TStringBuf& cluster,
     const TStringBuf& table) const
 {
-    const auto* alias = FindTableAlias(cluster, table);
-    auto desc = Tables.FindPtr(std::make_pair(TString(cluster), alias ? *alias : TString(table)));
+    auto tablePath = table;
+    if (TempTablesState) {
+        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+
+        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
+            tablePath = tempTableInfoIt->first;
+        }
+    }
+
+    auto desc = Tables.FindPtr(std::make_pair(TString(cluster), TString(tablePath)));
     YQL_ENSURE(desc);
     YQL_ENSURE(desc->DoesExist());
 
     return *desc;
 }
 
-const TString* TKikimrTablesData::FindTableAlias(TStringBuf cluster, TStringBuf table) const {
-    if (const auto* temp = FindTempTableKey(TempTablesState, table)) {
-        return temp;
-    }
-    return HasTableSlots() ? FindTableSlot(cluster, table) : nullptr;
-}
-
-const TString* TKikimrTablesData::FindTableSlot(TStringBuf cluster, TStringBuf table) const {
-    if (Tables.contains(std::make_pair(TString(cluster), TString(table)))) {
-        return nullptr;
-    }
-    return TableSlots.FindPtr(std::make_pair(TString(cluster), NKikimr::CanonizePath(TString(table))));
-}
-
-bool TKikimrTablesData::IsSlotTable(const TString& cluster, TStringBuf path) const {
-    return !TableSlots.empty() && (IsBoundPath(path)
-        || TableSlots.contains(std::make_pair(cluster, NKikimr::CanonizePath(TString(path)))));
-}
-
 TString TKikimrTablesData::DependencyKey(const TString& cluster, const TString& table) const {
-    const auto* desc = Tables.FindPtr(std::make_pair(cluster, TableKey(cluster, table)));
+    const TString* tablePath = &table;
+    if (TempTablesState) {
+        const auto it = TempTablesState->FindInfo(table, true);
+        if (it != TempTablesState->TempTables.end()) {
+            tablePath = &it->first;
+        }
+    }
+    const auto* desc = Tables.FindPtr(std::make_pair(cluster, *tablePath));
     if (desc && desc->Metadata && desc->Metadata->PathId != TKikimrPathId{}) {
         return desc->Metadata->PathId.ToString();
     }
     // Some index operations are synthesized before the implementation table is registered.
-    return NKikimr::CanonizePath(ResolveTableSlotPath(table));
+    return NKikimr::CanonizePath(Bindings->Resolve(table));
 }
 
-TString TKikimrTablesData::ResolveTableSlotPath(TStringBuf path) const {
-    if (!Bindings) {
-        return TString(path);
-    }
-    return Bindings->Resolve(path);
-}
-
-TKikimrTableMetadataPtr TKikimrTablesData::RegisterTableSlot(const TString& cluster, const TString& slotPath,
-        const TKikimrTableMetadata& loaded) {
-    // Metadata can be shared with a direct read or another slot. Rename only our copies.
-    auto table = MakeIntrusive<TKikimrTableMetadata>(loaded);
-    const auto realPath = NKikimr::CanonizePath(loaded.Name);
-    table->Name = slotPath;
-    TableSlots.emplace(std::make_pair(cluster, realPath), slotPath);
+TKikimrTableMetadataPtr TKikimrTablesData::RegisterTableArgument(const TString& logicalPath,
+        const TKikimrTableMetadataPtr& loaded) {
+    // Metadata can be shared with a direct read or another parameter. Only the compiler's copy
+    // carries the SQL name. Keep the original identity for binding after physical compilation.
+    auto table = MakeIntrusive<TKikimrTableMetadata>(*loaded);
+    const auto realPath = NKikimr::CanonizePath(loaded->Name);
+    table->Name = logicalPath;
+    TableArguments[TString(Bindings->ParameterName(logicalPath))] = loaded;
     for (auto& impl : table->ImplTables) {
         for (auto* link = &impl; *link; link = &(*link)->Next) {
             auto copy = MakeIntrusive<TKikimrTableMetadata>(**link);
             const auto implPath = NKikimr::CanonizePath(copy->Name);
-            if (auto slot = NKikimr::NKqp::TTableBindings::IndexSlot(slotPath, realPath, implPath)) {
-                copy->Name = std::move(*slot);
-                TableSlots.emplace(std::make_pair(cluster, implPath), copy->Name);
+            if (auto indexPath = NKikimr::NKqp::TTableBindings::IndexSlot(logicalPath, realPath, implPath)) {
+                copy->Name = std::move(*indexPath);
+                TableArguments[TString(Bindings->ParameterName(copy->Name))] = *link;
             }
             *link = std::move(copy);
         }
     }
     return table;
-}
-
-void TKikimrTablesData::BindTableSlots() {
-    if (!Bindings) {
-        return;
-    }
-    for (auto& [key, desc] : Tables) {
-        if (desc.Metadata && Bindings->IsBound(key.second)) {
-            desc.Metadata->Name = Bindings->Resolve(key.second);
-            // The old relative path still names the logical slot. EXPLAIN uses the bound path.
-            desc.RelativePath.Clear();
-        }
-    }
 }
 
 void TKikimrTablesData::AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable) {

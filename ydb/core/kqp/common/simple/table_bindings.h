@@ -49,12 +49,19 @@ public:
         return Locate(path).Defined();
     }
 
+    // Strip the SQL path prefix, preserving the index suffix of a table parameter.
+    TStringBuf ParameterName(TStringBuf path) const {
+        const auto location = Locate(path);
+        return location ? path.Tail(location->Begin) : TStringBuf{};
+    }
+
     // The physical path of a bound path or of a path under it; any other path unchanged.
     // `<prefix>/__ydb_bind/0/by_v/indexImplTable` becomes `/Root/_temp/_pool_17/by_v/indexImplTable`.
     TString Resolve(TStringBuf path) const;
 
 private:
     struct TLocation {
+        size_t Begin;
         size_t End; // offset right after the logical name
         const TString* Physical;
     };

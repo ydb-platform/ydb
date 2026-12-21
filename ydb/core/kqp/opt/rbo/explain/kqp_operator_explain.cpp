@@ -5,7 +5,6 @@
 #include "kqp_read_ranges_explain.h"
 
 #include <ydb/core/base/table_index.h>
-#include <ydb/core/kqp/common/simple/table_bindings.h>
 
 #include <util/string/vector.h>
 
@@ -94,31 +93,6 @@ void SetRboReadTable(NJson::TJsonValue& res, const TString& path) {
             res["Table"] = path.substr(tableSlash == TString::npos ? 0 : tableSlash + 1);
             res["Index"] = path.substr(indexSlash + 1, slash - indexSlash - 1);
         }
-    }
-}
-
-// Both views of an RBO plan are built before slots are bound. The cache keeps
-// that logical plan and each request binds only the table operands of its copy.
-void BindRboPlanTables(NJson::TJsonValue& plan, const TTableBindings& bindings) {
-    auto& node = plan.GetMapSafe();
-    if (auto* operators = node.FindPtr("Operators")) {
-        for (auto& op : operators->GetArraySafe()) {
-            auto& fields = op.GetMapSafe();
-            if (auto* path = fields.FindPtr("Path")) {
-                SetRboReadTable(op, bindings.Resolve(path->GetStringSafe()));
-            } else if (auto* table = fields.FindPtr("Table")) {
-                // A lookup stores the full path in Table.
-                *table = bindings.Resolve(table->GetStringSafe());
-            }
-        }
-    }
-    if (auto* plans = node.FindPtr("Plans")) {
-        for (auto& child : plans->GetArraySafe()) {
-            BindRboPlanTables(child, bindings);
-        }
-    }
-    if (auto* simplified = node.FindPtr("SimplifiedPlan")) {
-        BindRboPlanTables(*simplified, bindings);
     }
 }
 

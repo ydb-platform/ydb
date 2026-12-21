@@ -515,6 +515,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto client = kikimr.GetQueryClient();
         TKqpCompileResult::TConstPtr compiled;
+        TGenericPlanPtr cached;
         bool hasReplay = false;
         size_t statsRequests = 0;
         const auto statsObserver = runtime.AddObserver<NStat::TEvStatistics::TEvGetStatistics>([&](auto& ev) {
@@ -524,6 +525,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         });
         const auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
             compiled = ev->Get()->CompileResult;
+            if (ev->Get()->CapturedGenericPlan) {
+                cached = ev->Get()->CapturedGenericPlan;
+            }
             // The service forwards a second response without the actor's replay payload.
             hasReplay |= ev->Get()->ReplayMessage.has_value();
         });
@@ -543,6 +547,19 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             // At CBO 0 the cold compile can fetch statistics, but reuse needs only the schema.
             UNIT_ASSERT_VALUES_EQUAL(statsRequests == 0, hit);
             const auto& holder = *compiled->PreparedQuery;
+            // The first execution and subsequent hits must bind a private copy. The template
+            // remains independent of the current table even after the second request.
+            UNIT_ASSERT(cached && cached->PreparedQuery);
+            const auto& physical = holder.GetPhysicalQuery();
+            const auto& prototype = cached->PreparedQuery->GetPhysicalQuery();
+            UNIT_ASSERT(physical.TransactionsSize() && prototype.TransactionsSize());
+            UNIT_ASSERT(physical.GetTransactions(0).TablesSize() && prototype.GetTransactions(0).TablesSize());
+            const auto& actual = physical.GetTransactions(0).GetTables(0).GetId();
+            const auto& slot = prototype.GetTransactions(0).GetTables(0).GetId();
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetPath(), path);
+            UNIT_ASSERT(actual.GetTableId());
+            UNIT_ASSERT_VALUES_EQUAL(slot.GetPath(), "__ydb_bind/0");
+            UNIT_ASSERT(!slot.GetOwnerId() && !slot.GetTableId() && !slot.GetVersion());
             UNIT_ASSERT(holder.GetUseKqpTasksGraphV2());
             UNIT_ASSERT(holder.GetLlvmSettings().GetUseLlvmExternalDirective() == false);
         };
@@ -587,9 +604,8 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 if (!plan) {
                     return;
                 }
-                NKikimrKqp::TPreparedQuery proto;
-                UNIT_ASSERT(proto.ParseFromString(plan->PreparedQuery));
-                for (auto& tx : *proto.MutablePhysicalQuery()->MutableTransactions()) {
+                auto proto = std::make_shared<NKikimrKqp::TPreparedQuery>(*plan->PreparedQuery);
+                for (auto& tx : *proto->MutablePhysicalQuery()->MutableTransactions()) {
                     for (auto& result : *tx.MutableResults()) {
                         if (result.HasQueryResultIndex()) {
                             result.AddColumnHints("__missing_column");
@@ -598,7 +614,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                     }
                 }
                 auto broken = std::make_shared<TGenericPlan>(*plan);
-                UNIT_ASSERT(proto.SerializeToString(&broken->PreparedQuery));
+                broken->PreparedQuery = std::move(proto);
                 plan = std::move(broken);
             });
             check(false);

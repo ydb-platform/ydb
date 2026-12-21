@@ -479,12 +479,9 @@ private:
                 .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery")
                 .Build(false));
 
-            TTransformationPipeline buildTxs(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()));
-            buildTxs.AddServiceTransformers().Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs");
-            if (sessionCtx->Tables().HasTableSlots()) {
-                buildTxs.Add(CreateKqpBindTableSlotsTransformer(sessionCtx), "BindTableSlots");
-            }
-            auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(buildTxs
+            auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                .AddServiceTransformers()
+                .Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs")
                 .AddTypeAnnotationTransformer()
                 .AddPostTypeAnnotation(/* forSubgraph */ true)
                 .Add(
@@ -601,18 +598,13 @@ private:
                 .Add(traced(std::move(rewriteSelect), "Restore snapshot or rewrite select",
                     TCompileTraceLevels::Step), "RewriteSelect");
             }
-            nativePipeline
+            auto newRBOPhysicalOptimizeTransformer = nativePipeline
                 .Add(traced(TAutoPtr<IGraphTransformer>(rboTransformer.Release()),
                     "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
                 .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),
-                    "TraceEndOptimizeQuery");
-            if (sessionCtx->Tables().HasTableSlots()) {
-                // Replacing table paths invalidates type annotations.
-                nativePipeline.Add(CreateKqpBindTableSlotsTransformer(sessionCtx), "BindTableSlots")
-                    .AddTypeAnnotationTransformer();
-            }
-            auto newRBOPhysicalOptimizeTransformer = nativePipeline
+                    "TraceEndOptimizeQuery")
+
                 //.Add(CreatePhysicalDataProposalsInspector(*typesCtx), "ProvidersPhysicalOptimize")
                 //.Add(CreateKqpFinalizingOptTransformer(OptimizeCtx), "FinalizingOptimize")
                 //.Add(CreateKqpQueryPhasesTransformer(), "QueryPhases")

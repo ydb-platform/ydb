@@ -1217,7 +1217,7 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
     TKiExploreTxResults txExplore;
     txExplore.ConcurrentResults = concurrentResults;
     txExplore.IsolateEffects = isolateEffects;
-    if (tablesData && tablesData->HasTableSlots()) {
+    if (tablesData && tablesData->HasTableArguments()) {
         txExplore.BoundTables = tablesData.Get();
         txExplore.Cluster = kiDataSink.Cluster().StringValue();
     }

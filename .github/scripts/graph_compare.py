@@ -92,6 +92,10 @@ def main(ya_make_command: str, graph_path: str, context_path: str, base_commit: 
     with open(selected_graph) as stream:
         graph = json.load(stream)
     log(f'Using directory outputs for {use_directory_outputs(graph)} test nodes')
+    for node in graph['graph']:
+        if node.get('node-type') == 'test':
+            archives = [o for o in node['outputs'] if 'testing_out_stuff.tar' in o]
+            log(f"Test outputs: {node.get('dir_outputs')}, archives: {archives}")
     with open(graph_path, 'w') as stream:
         json.dump(graph, stream, separators=(',', ':'))
     del graph

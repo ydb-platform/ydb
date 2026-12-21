@@ -395,6 +395,7 @@ private:
     bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
     void UpdateDoneWait(ui64 replicationId, const TActorContext& ctx);
+    void ResumeGlobalCommit(const TActorContext& ctx);
     bool CanProposeGlobalCommit(const TReplication& replication) const;
     std::optional<TAssignedWriteTx> FindGlobalWriteTxToCommit(const TReplication& replication) const;
     bool ShouldRetryGlobalCommit(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) const;

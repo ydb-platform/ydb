@@ -185,7 +185,7 @@ public:
     explicit TCommitProposals(TTransactionsEnv& env)
         : Env(env)
         , Observer(env.GetRuntime().AddObserver<TEvTxUserProxy::TEvProposeTransaction>([this](auto& ev) {
-            if (ev->Sender == Env.Controller && ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
                 ProposedAt.push_back(Env.GetRuntime().GetCurrentTime());
                 ev.Reset();
             }
@@ -527,6 +527,36 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL_C(proposals, proposedBeforeStop, "A failed GLOBAL commit was retried after DONE resumed");
     }
 
+    Y_UNIT_TEST(ShouldNotProposeGlobalCommitAfterRestartWhenDoneHasResumed) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        size_t proposals = 0;
+        auto failCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ++proposals;
+                env.CommitStatus(ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardOverloaded);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("commit retry backoff longer than the DONE timeout", [&] { return proposals >= 11; });
+        env.RequestDone();
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after its GLOBAL commit timeout");
+        const auto proposedBeforeRestart = proposals;
+
+        // when
+        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
+        runtime.SimulateSleep(TDuration::Seconds(20));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(proposals, proposedBeforeRestart,
+            "A GLOBAL commit was proposed after restart although DONE had resumed");
+    }
+
     Y_UNIT_TEST(ShouldRetryGlobalCommitWithUnknownOutcomeAfterDoneTimeout) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);
@@ -615,7 +645,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 1);
     }
 
-    Y_UNIT_TEST(ShouldStopWorkersWhenCommitProposedBeforeRestartIsRejectedAfterDoneTimeout) {
+    Y_UNIT_TEST(ShouldRetryCommitProposedBeforeRestartWhenRetryIsRejectedAfterDoneTimeout) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
@@ -634,9 +664,16 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
 
         // then
+        proposals.WaitForProposals(3);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(5)),
+            "DONE stopped workers while the outcome of a GLOBAL commit proposed before restart was unknown");
+
+        // when
+        env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
         UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
-            "DONE did not resume after a GLOBAL commit was rejected past the timeout following a restart");
-        UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 2);
+            "DONE did not resume after the GLOBAL commit proposed before restart completed");
     }
 
     Y_UNIT_TEST(ShouldWaitForHeartbeatsOfAllWorkersWhenControllerRestartsDuringDone) {

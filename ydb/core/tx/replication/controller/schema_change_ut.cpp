@@ -7163,7 +7163,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForPaused(env, info);
     }
 
-    Y_UNIT_TEST(ShouldFinishDoneWhenSourceChangesSchemaWhileDoneWaitsForGlobalCommit) {
+    Y_UNIT_TEST(ShouldIgnoreSchemaReportWhileDoneWaitsForGlobalCommit) {
         // given
         TEnv env;
         const auto info = StartReplication(env, 1, "root@builtin", true);
@@ -7176,37 +7176,30 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
         runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        const auto firstTxId = env.Send<TEvService::TEvTxIdResult>(controllerId,
+        const auto txId = env.Send<TEvService::TEvTxIdResult>(controllerId,
             new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
         SendHeartbeat(env, controllerId, worker, TRowVersion(10000, 0));
-        const auto firstCommit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
         const auto done = env.Send<TEvController::TEvAlterReplicationResult>(controllerId, MakeDoneRequest(info, 3000));
         UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
-        const auto secondTxId = env.Send<TEvService::TEvTxIdResult>(controllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
-        UNIT_ASSERT_VALUES_UNEQUAL(secondTxId, firstTxId);
-
-        const auto schema = MakeSchemaChange();
-        env.SendAsync(controllerId, MakeSchemaChangeReport(worker, schema));
-        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        WaitForColumnCount(env, "/Root/replica1", 3);
-        CompleteSchemaChange(env, controllerId, worker, schema);
 
         // when
-        auto firstSuccess = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
-        firstSuccess->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-        runtime.Send(new IEventHandle(firstCommit->Sender, env.GetSender(), firstSuccess.Release(), 0, firstTxId));
-        SendHeartbeat(env, controllerId, worker, TRowVersion(30000, 0));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(worker, MakeSchemaChange()));
+        const auto sameTxId = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
+        UNIT_ASSERT_VALUES_EQUAL(sameTxId, txId);
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, txId));
 
         // then
-        const auto secondCommit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL(secondCommit->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), secondTxId);
-        auto secondSuccess = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
-        secondSuccess->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-        runtime.Send(new IEventHandle(secondCommit->Sender, env.GetSender(), secondSuccess.Release(), 0, secondTxId));
-        runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvService::TEvSchemaChangeResult>(env, TDuration::Seconds(1)),
+            "DONE started a schema barrier while it waited only for a GLOBAL commit");
+        UNIT_ASSERT_C(GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30)),
+            "DONE did not stop workers after the GLOBAL commit completed");
         SendWorkerStopped(env, controllerId, worker);
         AssertEventuallyDone(env, info);
+        WaitForColumnCount(env, "/Root/replica1", 2);
     }
 
     Y_UNIT_TEST(ShouldCommitReadyGroupBeforeDoneWhenSchemaBarrierOutlastsDoneTimeout) {

@@ -37,6 +37,7 @@ struct TControllerSchema: NIceDb::Schema {
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct FirstCommitProposed: Column<16, NScheme::NTypeIds::Bool> { static constexpr bool Default = true; };
+        struct CommittingTxId: Column<17, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -53,7 +54,8 @@ struct TControllerSchema: NIceDb::Schema {
             CommittedStep,
             CommittedTxId,
             SourceOffsetMismatch,
-            FirstCommitProposed
+            FirstCommitProposed,
+            CommittingTxId
         >;
     };
 

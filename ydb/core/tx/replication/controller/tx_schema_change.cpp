@@ -382,6 +382,16 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
         auto it = Self->SchemaBarriers.find(key);
         const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
+        const auto replication = Self->Find(key.first);
+        if ((canReplace || it == Self->SchemaBarriers.end()) && Self->DeferredAlters.contains(key.first)
+            && replication && replication->GetDesiredState() == TReplication::EState::Done
+            && IsGlobalConsistency(*replication)
+            && !Self->HasWorkBeforeAlter(key.first))
+        {
+            YDB_LOG_NOTICE_CTX(ctx, "Ignore new schema report while DONE waits for GLOBAL commits",
+                {"worker", id});
+            return nullptr;
+        }
         if ((canReplace || it == Self->SchemaBarriers.end()) && DropsCancellingIndex(key, schema)) {
             YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
                 {"worker", id});

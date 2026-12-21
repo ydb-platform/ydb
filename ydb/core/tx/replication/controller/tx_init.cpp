@@ -92,6 +92,10 @@ class TController::TTxInit: public TTxBase {
             if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
                 Self->DeferredAlters.insert(rid);
             }
+            if (const auto committingTxId = rowset.GetValueOrDefault<Schema::Replications::CommittingTxId>(0)) {
+                Self->CommittingTxId = committingTxId;
+                Self->CommitOutcomeUnknown = true;
+            }
 
             if (!rowset.Next()) {
                 return false;

@@ -285,6 +285,8 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
+        db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(Self->CommittingTxId));
         if (Self->ReplicationsWithProposedFirstCommit.insert(replication->GetId()).second) {
             db.Table<Schema::Replications>().Key(replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(true));
@@ -376,6 +378,7 @@ public:
 
         const auto& record = Status->Get()->Record;
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
+        NIceDb::TNiceDb db(txc.DB);
         if (status != TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             YDB_LOG_WARN_CTX(ctx, "Error committing changes",
                 {"writeTxId", Self->CommittingTxId},
@@ -391,11 +394,11 @@ public:
                 Self->CommittingTxId = 0;
                 Self->CommitOutcomeUnknown = false;
                 Self->RestartOutcomeUnknown = false;
+                db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+                    NIceDb::TUpdate<Schema::Replications::CommittingTxId>(0));
             }
             return true;
         }
-
-        NIceDb::TNiceDb db(txc.DB);
 
         for (auto& [key, build] : Self->IndexBuilds) {
             const bool joining = build.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING;
@@ -408,7 +411,8 @@ public:
         frontier = Max(frontier, writeTxEnd);
         db.Table<Schema::Replications>().Key(replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
-            NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
+            NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId),
+            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(0)
         );
         Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
         Self->SaveGlobalWriteTxs(db);
@@ -427,6 +431,8 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
+        db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(Self->CommittingTxId));
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;

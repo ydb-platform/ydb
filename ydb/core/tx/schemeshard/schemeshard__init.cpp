@@ -5417,6 +5417,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     item.State = static_cast<TExportInfo::EState>(rowset.GetValue<Schema::ExportItems::State>());
                     item.WaitTxId = rowset.GetValueOrDefault<Schema::ExportItems::BackupTxId>(InvalidTxId);
                     item.Issue = rowset.GetValueOrDefault<Schema::ExportItems::Issue>(TString());
+                    item.BackupRetryPathId = TPathId(
+                        rowset.GetValueOrDefault<Schema::ExportItems::BackupRetryOwnerPathId>(InvalidOwnerId),
+                        rowset.GetValueOrDefault<Schema::ExportItems::BackupRetryPathId>(InvalidLocalPathId)
+                    );
 
                     if (item.State <= TExportInfo::EState::Transferring && item.WaitTxId == InvalidTxId) {
                         exportInfo->PendingItems.push_back(itemIdx);

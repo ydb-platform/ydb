@@ -1296,14 +1296,21 @@ private:
         TVector<ui32> schemeItems;
         TDeque<ui32> pendingTables;
         for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
-            const auto& item = exportInfo.Items.at(itemIdx);
+            auto& item = exportInfo.Items.at(itemIdx);
             if (item.State == EState::Done || item.State == EState::Cancelled) {
                 continue;
             }
 
-            RecoverActiveBackup(Self, exportInfo, itemIdx, db);
+            const auto blockingBackup = RecoverActiveBackup(Self, exportInfo, itemIdx, db);
             if (item.WaitTxId != InvalidTxId) {
                 SubscribeTx(exportInfo, itemIdx);
+            } else if (blockingBackup) {
+                if (!item.BackupRetryPathId) {
+                    item.BackupRetryPathId = blockingBackup->TargetPathId;
+                    Self->PersistExportItemState(db, exportInfo, itemIdx);
+                }
+                Self->TxIdToDependentExport[blockingBackup->TxId].emplace(exportInfo.Id, itemIdx);
+                SubscribeTx(blockingBackup->TxId);
             } else if (IsPathTypeTransferrable(item) && item.State <= EState::Transferring) {
                 pendingTables.emplace_back(itemIdx);
             } else {
@@ -1648,7 +1655,7 @@ private:
                                 SubscribeTx(path->LastTxId);
 
                                 Y_DEBUG_ABORT_UNLESS(itemIdx == Max<ui32>());
-                                Self->TxIdToDependentExport[path->LastTxId].insert(exportInfo->Id);
+                                Self->TxIdToDependentExport[path->LastTxId].emplace(exportInfo->Id, Max<ui32>());
                             }
                         }
 
@@ -1887,8 +1894,22 @@ private:
         }
 
         if (Self->TxIdToDependentExport.contains(txId)) {
-            for (const auto id : Self->TxIdToDependentExport.at(txId)) {
-                OnNotifyResult(txId, id, Max<ui32>(), txc, ctx);
+            for (const auto& [id, itemIdx] : Self->TxIdToDependentExport.at(txId)) {
+                if (itemIdx == Max<ui32>()) {
+                    OnNotifyResult(txId, id, itemIdx, txc, ctx);
+                    continue;
+                }
+
+                const auto exportInfo = Self->Exports.Value(id, nullptr);
+                if (!exportInfo || !exportInfo->IsWorking()) {
+                    continue;
+                }
+
+                const auto& item = exportInfo->Items.at(itemIdx);
+                if (item.State == EState::Transferring && item.WaitTxId == InvalidTxId && item.ProposedBackupTxId == InvalidTxId) {
+                    exportInfo->PendingItems.emplace_back(itemIdx);
+                    AllocateTxId(*exportInfo, itemIdx);
+                }
             }
 
             Self->TxIdToDependentExport.erase(txId);

@@ -49,7 +49,14 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
 );
 
 TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
-void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db);
+
+struct TBlockingExportBackup {
+    TTxId TxId;
+    TPathId TargetPathId;
+};
+
+// Returns an unverified legacy backup to wait for without recording it as this item's backup.
+TMaybe<TBlockingExportBackup> RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db);
 TString RestoreExportBackupEncoding(
     const TExportInfo& exportInfo,
     ui32 itemIdx,

@@ -519,6 +519,26 @@ TVector<ui64> ReadExportBackupTxIds(TExportEnv& test, ui64 exportId) {
     return txIds;
 }
 
+void WaitForBackupPlanWithoutSettings(TExportEnv& test, ui64 exportId, ui64 backupTxId) {
+    const auto pathId = test.TableCopyPathId(exportId);
+    test.Runtime.WaitFor("backup plan persisted and settings removed", [&] {
+        const auto result = LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
+            (
+                (let txKey '('('TxId (Uint64 '%lu)) '('TxPartId (Uint32 '0))))
+                (let tableKey '('('PathId (Uint64 '%lu))))
+                (return (AsList
+                    (SetResult 'Transaction (SelectRow 'TxInFlightV2 txKey '('State)))
+                    (SetResult 'Settings (SelectRow 'BackupSettings tableKey '('PathId)))
+                ))
+            )
+        )", backupTxId, pathId));
+        const auto values = NClient::TValue::Create(result);
+        const auto state = values["Transaction"]["State"];
+        return state.HaveValue() && static_cast<ui8>(state) == NSchemeShard::TTxState::ProposedWaitParts
+            && values["Settings"].IsNull();
+    }, TDuration::Seconds(10));
+}
+
 void EmulateLegacyExportWithLostBackupReply(TExportEnv& test, ui64 exportId) {
     // Older SchemeShards had no copy ID and saved ordinary backup IDs after processing their replies.
     LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
@@ -2025,27 +2045,31 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
-    Y_UNIT_TEST_QUAD(LegacyActiveBackupWithLostReplyAfterRestart, IsFs, Cancel) {
+    Y_UNIT_TEST_OCTET(LegacyActiveBackupWithLostReplyAfterRestart, IsFs, Cancel, Planned) {
         TExportEnv test(IsFs);
         test.CreateTable();
         TDelayedCopy copy(test);
         TBackupReplies backups(test);
+        TDelayedDataUpload upload(test);
         TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(test.Runtime, [&](const auto& ev) {
-            return backups.TxIds.contains(ev->Get()->Record.GetTxId());
+            return !Planned && backups.TxIds.contains(ev->Get()->Record.GetTxId());
         });
 
         const ui64 exportId = test.Export();
         copy.WaitForCopy(ESnapshotCapture::Disabled);
         copy.Resume();
         test.Runtime.WaitFor("accepted active backup without reply", [&] {
-            return backups.Replies.size() == 1 && !tasks.empty();
+            return backups.Replies.size() == 1 && (Planned ? !upload.Requests.empty() : !tasks.empty());
         });
         backups.CheckAccepted();
         const ui64 backupTxId = backups.Replies.front()->Get()->Record.GetTxId();
         backups.CheckSavedTxIds(exportId);
+        if (Planned) {
+            WaitForBackupPlanWithoutSettings(test, exportId, backupTxId);
+        }
 
         TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
-        if (Cancel) {
+        if (Cancel && !Planned) {
             TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
             test.Runtime.WaitFor("original backup cancellation", [&] {
                 return GetCancellationTargets(cancellations).contains(backupTxId);
@@ -2056,28 +2080,122 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         EmulateLegacyExportWithLostBackupReply(test, exportId);
         backups.DiscardReplies();
         tasks.clear();
-        test.Reboot();
-        test.Runtime.WaitFor("legacy active backup recovered or export cancelled", [&] {
-            return ReadExportBackupTxIds(test, exportId).front() != 0
-                || ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled;
-        }, TDuration::Seconds(10));
-        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{backupTxId}));
 
-        if (Cancel) {
-            test.Runtime.WaitFor("recovered legacy backup cancellation", [&] {
-                return GetCancellationTargets(cancellations).contains(backupTxId);
+        bool subscribedToBackup = false;
+        auto subscriptions = test.Runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([&](const auto& ev) {
+            if (ev->Get()->Record.GetTxId() == backupTxId) {
+                subscribedToBackup = true;
+            }
+        });
+        TBackupReplies retriedBackups(test, false);
+        bool requestedRetry = false;
+        auto retryAllocations = test.Runtime.AddObserver<TEvTxAllocatorClient::TEvAllocate>([&](const auto& ev) {
+            if (ev->Cookie == exportId) {
+                requestedRetry = true;
+            }
+        });
+        test.Reboot();
+        if (Planned) {
+            test.Runtime.WaitFor("legacy backup dependency or cancellation", [&] {
+                return subscribedToBackup || ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled;
             }, TDuration::Seconds(10));
-            UNIT_ASSERT_VALUES_EQUAL(GetCancellationTargets(cancellations).size(), 1);
-            cancellations.Stop().Unblock();
-        } else {
+            UNIT_ASSERT(subscribedToBackup);
+            UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0}));
             UNIT_ASSERT(cancellations.empty());
+            UNIT_ASSERT(!requestedRetry);
+            UNIT_ASSERT(retriedBackups.TxIds.empty());
+            UNIT_ASSERT(!test.HasExportCompletionMarker());
+            if (Cancel) {
+                TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
+                test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+                UNIT_ASSERT(cancellations.empty());
+            }
+        } else {
+            test.Runtime.WaitFor("legacy active backup recovered or export cancelled", [&] {
+                return ReadExportBackupTxIds(test, exportId).front() != 0
+                    || ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled;
+            }, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{backupTxId}));
+
+            if (Cancel) {
+                test.Runtime.WaitFor("recovered legacy backup cancellation", [&] {
+                    return GetCancellationTargets(cancellations).contains(backupTxId);
+                }, TDuration::Seconds(10));
+                UNIT_ASSERT_VALUES_EQUAL(GetCancellationTargets(cancellations).size(), 1);
+                cancellations.Stop().Unblock();
+            } else {
+                UNIT_ASSERT(cancellations.empty());
+            }
         }
         tasks.Stop().Unblock();
+        upload.Requests.Stop().Unblock();
         test.WaitForExport(exportId, Cancel ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
+        if (Planned && !Cancel) {
+            UNIT_ASSERT_VALUES_EQUAL(retriedBackups.TxIds.size(), 1);
+            UNIT_ASSERT(!retriedBackups.TxIds.contains(backupTxId));
+        }
         if (!Cancel) {
             UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
         }
         test.Env.TestWaitNotification(test.Runtime, backupTxId);
+        if (Planned && Cancel) {
+            test.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!requestedRetry);
+            UNIT_ASSERT(retriedBackups.TxIds.empty());
+            UNIT_ASSERT(cancellations.empty());
+        }
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_QUAD(ReplacedLegacyCopyAfterBackupDependencyCancelsExport, IsFs, Restart) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+        TDelayedCopy copy(test);
+        TBackupReplies backups(test);
+        TDelayedDataUpload upload(test);
+
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy(ESnapshotCapture::Disabled);
+        copy.Resume();
+        test.Runtime.WaitFor("backup uploading without an acceptance reply", [&] {
+            return backups.Replies.size() == 1 && !upload.Requests.empty();
+        });
+        backups.CheckAccepted();
+        const ui64 backupTxId = backups.Replies.front()->Get()->Record.GetTxId();
+        WaitForBackupPlanWithoutSettings(test, exportId, backupTxId);
+        EmulateLegacyExportWithLostBackupReply(test, exportId);
+        backups.DiscardReplies();
+
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> dependencies(test.Runtime, [backupTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == backupTxId;
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(test.Runtime, [exportId](const auto& ev) {
+            return ev->Cookie == exportId;
+        });
+        TBackupReplies retriedBackups(test, false);
+        test.Reboot();
+        test.Runtime.WaitFor("waiting for the original backup", [&] { return !dependencies.empty(); });
+        dependencies.Stop().Unblock();
+
+        upload.Requests.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, backupTxId);
+        test.Runtime.WaitFor("new backup allocation", [&] { return !allocations.empty(); });
+        const auto pendingEntry = test.GetExportEntry(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(pendingEntry.ItemsProgressSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pendingEntry.GetItemsProgress(0).parts_completed(), 0);
+        ReplaceExportCopy(test, exportId);
+        if (Restart) {
+            allocations.clear();
+            allocations.Stop();
+            test.Reboot();
+        } else {
+            allocations.Stop().Unblock();
+        }
+
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Export table copy changed");
+        UNIT_ASSERT(retriedBackups.TxIds.empty());
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
         test.Forget(exportId);
     }
 

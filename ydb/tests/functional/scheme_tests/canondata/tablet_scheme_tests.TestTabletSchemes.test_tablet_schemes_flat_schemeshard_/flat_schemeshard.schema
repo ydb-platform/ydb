@@ -3497,6 +3497,16 @@
                 "ColumnId": 10,
                 "ColumnName": "ParentIndex",
                 "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "BackupRetryOwnerPathId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 12,
+                "ColumnName": "BackupRetryPathId",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -3512,7 +3522,9 @@
                     7,
                     8,
                     9,
-                    10
+                    10,
+                    11,
+                    12
                 ],
                 "RoomID": 0,
                 "Codec": 0,

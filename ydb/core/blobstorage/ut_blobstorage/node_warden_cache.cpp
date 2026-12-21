@@ -5,6 +5,18 @@
 
 Y_UNIT_TEST_SUITE(NodeWardenCache) {
 
+    // Synthetic registration replies must echo the cookie of the current RegisterNode.
+    auto TrackRegistrationCookies(std::map<ui32, ui64>& cookies) {
+        return [&cookies](TTestActorSystem& runtime) {
+            runtime.FilterEnqueue = [&cookies](ui32 nodeId, std::unique_ptr<IEventHandle>& ev, ISchedulerCookie*, TInstant) {
+                if (ev->Type == TEvBlobStorage::EvControllerRegisterNode && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                    cookies[nodeId] = ev->Cookie;
+                }
+                return true;
+            };
+        };
+    }
+
     bool TryReadBlob(TEnvironmentSetup& env, ui32 groupId, const TLogoBlobID& blobId, ui32 senderNodeId) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(senderNodeId, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(sender, [&] {
@@ -99,11 +111,70 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
         UNIT_ASSERT(TryReadBlob(env, groupId, blobId, readerNodeId));
     }
 
+    Y_UNIT_TEST(StaleRegistrationReplyDoesNotReplaceNewerDisks) {
+        TEnvironmentSetup env{{
+            .NodeCount = 2,
+            .Erasure = TBlobStorageGroupType::ErasureNone,
+            .ControllerNodeId = 2,
+            .Cache = true,
+        }};
+        env.Sim(TDuration::Seconds(10));
+
+        // Delay a real registration reply from before the storage pool was created.
+        std::unique_ptr<IEventHandle> delayed;
+        bool receivedNewConfig = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId == 1 && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record;
+                if (record.GetComprehensive()) {
+                    if (!delayed) {
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetServiceSet().PDisksSize(), 0);
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetServiceSet().VDisksSize(), 0);
+                        delayed = std::move(ev);
+                        return false;
+                    }
+                    UNIT_ASSERT(ev->Cookie != delayed->Cookie);
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetServiceSet().VDisksSize(), 1);
+                    receivedNewConfig = true;
+                }
+            }
+            return true;
+        };
+        env.RestartNode(2);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(delayed);
+        env.CreateBoxAndPool(/*numDrivesPerNode=*/1, /*numGroups=*/1, /*numStorageNodes=*/1);
+        env.RestartNode(2);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(receivedNewConfig);
+        env.Runtime->FilterFunction = {};
+
+        const ui32 groupId = env.GetGroups().front();
+        const TLogoBlobID blobId(1, 1, 1, 0, 4, 0);
+        env.PutBlob(groupId, blobId, "test");
+        auto checkDisks = [&](const char* phase) {
+            NKikimrBlobStorage::TNodeWardenCache cache;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(env.Cache.at(1), &cache));
+            const auto& ss = cache.GetServiceSet();
+            const bool readable = TryReadBlob(env, groupId, blobId, 2);
+            UNIT_ASSERT_C(ss.PDisksSize() == 1 && ss.VDisksSize() == 1 && readable,
+                phase << " cached PDisks# " << ss.PDisksSize() << " VDisks# " << ss.VDisksSize() << " readable# " << readable);
+            UNIT_ASSERT_VALUES_EQUAL(ss.GetVDisks(0).GetVDiskID().GetGroupID(), groupId);
+        };
+        checkDisks("Before stale reply");
+        UNIT_ASSERT(env.Runtime->Send(std::move(delayed), 1));
+        env.Sim(TDuration::Seconds(10));
+        checkDisks("After stale reply");
+    }
+
     Y_UNIT_TEST(EmptyComprehensiveResponseSupersedesCache) {
         for (const bool replayCacheFirst : {false, true}) {
+            std::map<ui32, ui64> cookies;
             TEnvironmentSetup env{{
                 .NodeCount = 3,
                 .Erasure = TBlobStorageGroupType::ErasureNone,
+                .PrepareRuntime = TrackRegistrationCookies(cookies),
                 .ControllerNodeId = 3,
                 .Cache = true,
             }};
@@ -118,6 +189,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             env.PutBlob(groupId, blobId, "test");
             env.StopNode(3);
             env.RestartNode(nodeId);
+            env.Runtime->Sim([&] { return env.Runtime->HasImmediateEvents(); });
             if (replayCacheFirst) {
                 env.Sim(TDuration::Seconds(30));
                 UNIT_ASSERT(TryReadBlob(env, groupId, blobId, readerNodeId));
@@ -129,7 +201,8 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
             update->Record.SetComprehensive(true);
             UNIT_ASSERT(!update->Record.HasServiceSet());
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, update.release()), nodeId);
+            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, update.release(),
+                0, cookies.at(nodeId)), nodeId);
             env.Sim(TDuration::Seconds(30));
 
             env.Runtime->Send(new IEventHandle(vdisk, edge,
@@ -187,9 +260,11 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             EDelayedControllerUpdate delayedUpdate = EDelayedControllerUpdate::None, bool stopController = true) {
         TFeatureFlags flags;
         flags.SetForceDistconfDisable(true); // this test delivers static configurations itself
+        std::map<ui32, ui64> cookies;
         TEnvironmentSetup env{{
             .NodeCount = 3,
             .Erasure = TBlobStorageGroupType::ErasureNone,
+            .PrepareRuntime = TrackRegistrationCookies(cookies),
             .ControllerNodeId = 3,
             .Cache = true,
             .FeatureFlags = flags,
@@ -229,7 +304,8 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
                 vdisk->CopyFrom(cache.GetServiceSet().GetVDisks(0));
                 vdisk->SetReadOnly(true);
             }
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
+            const ui64 cookie = update->Record.GetComprehensive() ? cookies.at(nodeId) : 0;
+            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {}, update.release(), 0, cookie), nodeId);
             env.Sim(TDuration::Seconds(1));
             UNIT_ASSERT(delayedCacheResult);
         }
@@ -436,11 +512,13 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
     }
 
     Y_UNIT_TEST(StaticReplacementCancelsCachedPDiskWaitingForMetadataReader) {
+        std::map<ui32, ui64> cookies;
         TFeatureFlags flags;
         flags.SetForceDistconfDisable(true); // this test delivers static configurations itself
         TEnvironmentSetup env{{
             .NodeCount = 3,
             .Erasure = TBlobStorageGroupType::ErasureNone,
+            .PrepareRuntime = TrackRegistrationCookies(cookies),
             .ControllerNodeId = 3,
             .Cache = true,
             .FeatureFlags = flags,
@@ -505,7 +583,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
         auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
         update->Record.SetComprehensive(true);
         update->Record.MutableServiceSet()->CopyFrom(reused);
-        env.Runtime->Send(new IEventHandle(warden, edge, update.release()), nodeId);
+        env.Runtime->Send(new IEventHandle(warden, edge, update.release(), 0, cookies.at(nodeId)), nodeId);
         checkVDiskResponds(reused);
     }
 }

@@ -455,6 +455,15 @@ namespace NKikimr::NBsController {
                 TGroupInfo *group = state.Groups.FindForUpdate(groupId);
                 Y_ABORT_UNLESS(group);
                 ++group->Generation;
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
+                    if (config.GetRecommissionGeneration()) {
+                        config.SetRecommissionGeneration(group->Generation);
+                        group->BlobDepotConfig = config.SerializeAsString();
+                        group->NeedAlter = true;
+                    }
+                }
                 if (group->IsBackupPileMember()) {
                     NKikimrBlobDepot::TBlobDepotConfig config;
                     Y_ABORT_UNLESS(group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig));
@@ -784,6 +793,9 @@ namespace NKikimr::NBsController {
                     }
                     db.Table<Schema::Group>().Key(overlay->first.GetRawId())
                         .Update<Schema::Group::FailRealmStates>(states);
+                    if (base && base->second->GroupMetrics && !overlay->second->GroupMetrics) {
+                        db.Table<Schema::Group>().Key(overlay->first.GetRawId()).UpdateToNull<Schema::Group::Metrics>();
+                    }
                 }
             }
 
@@ -2043,6 +2055,25 @@ namespace NKikimr::NBsController {
                     vgi->SetErrorReason(*group.ErrorReason);
                 }
                 vgi->SetDecommitStatus(group.DecommitStatus);
+                using D = NKikimrBlobStorage::TGroupDecommitStatus;
+                if (group.DecommitStatus == D::DONE && !group.NeedAlter.GetOrElse(false)) {
+                    vgi->SetRecommissionPhase("decommitted");
+                } else if (group.BlobDepotConfig && (group.DecommitStatus == D::DONE ||
+                        group.DecommitStatus == D::RECOMMISSIONING ||
+                        group.VirtualGroupState == NKikimrBlobStorage::EVirtualGroupState::DELETING)) {
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    if (config.ParseFromString(*group.BlobDepotConfig) && config.GetRecommissionGeneration()) {
+                        if (group.IsPhysicalGroup()) {
+                            vgi->SetRecommissionPhase("retiring");
+                        } else if (config.GetCancelRecommission()) {
+                            vgi->SetRecommissionPhase("cancelling");
+                        } else if (config.GetPrepareRecommission()) {
+                            vgi->SetRecommissionPhase("preparing");
+                        } else {
+                            vgi->SetRecommissionPhase(group.IsRecommissionTargetReady() ? "copying" : "waiting for slots");
+                        }
+                    }
+                }
             }
         }
 

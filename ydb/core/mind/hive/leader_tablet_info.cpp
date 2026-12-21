@@ -398,6 +398,18 @@ void TLeaderTabletInfo::ActualizeTabletStatistics(TInstant now) {
     }
 }
 
+void TLeaderTabletInfo::NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects) {
+    if (ActorsToNotify.empty()) {
+        return;
+    }
+    for (const TActorId& actor : ActorsToNotify) {
+        sideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, Id));
+    }
+    ActorsToNotify.clear();
+    NIceDb::TNiceDb db(txc.DB);
+    db.Table<Schema::Tablet>().Key(Id).UpdateToNull<Schema::Tablet::ActorsToNotify, Schema::Tablet::ActorToNotify>();
+}
+
 void TLeaderTabletInfo::RestoreDeletedHistory(TTransactionContext& txc) {
     NIceDb::TNiceDb db(txc.DB);
     while (!DeletedHistory.empty()) {

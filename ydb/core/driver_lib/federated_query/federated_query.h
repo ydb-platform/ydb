@@ -11,8 +11,6 @@ namespace NKikimr {
     struct TFederatedQueryGrpcConfig {
         bool Public = false;
         bool Private = false;
-        bool Table = false;
-        bool Scheme = false;
     };
 
     class IFederatedQueryGrpcServicesFactory {

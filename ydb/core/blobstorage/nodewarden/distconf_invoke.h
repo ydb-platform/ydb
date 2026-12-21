@@ -267,7 +267,7 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Configuration proposition
 
-        void AdvanceGeneration();
+        void AdvanceGeneration(const TQuery::TAdvanceGeneration& request);
         bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
         void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,

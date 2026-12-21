@@ -55,6 +55,8 @@ class TGetImpl {
     const TString RequestPrefix;
 
     const bool PhantomCheck;
+    const std::optional<ui32> ReplicationTarget;
+    const std::shared_ptr<const TReplicationQueues> ReplicationQueues;
     const bool Decommission;
 
     std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
@@ -90,6 +92,8 @@ public:
         , Blackboard(info, groupQueues, NKikimrBlobStorage::AsyncBlob, ev->GetHandleClass)
         , RequestPrefix(requestPrefix)
         , PhantomCheck(ev->PhantomCheck)
+        , ReplicationTarget(ev->ReplicationTarget)
+        , ReplicationQueues(std::move(ev->ReplicationQueues))
         , Decommission(ev->Decommission)
         , ReaderTabletData(ev->ReaderTabletData)
         , AccelerationParams(accelerationParams)
@@ -104,12 +108,21 @@ public:
             ReportDetailedPartMap);
         ev->RestartCounter = counter;
         ev->PhantomCheck = PhantomCheck;
+        ev->ReplicationTarget = ReplicationTarget;
+        ev->ReplicationQueues = ReplicationQueues;
         ev->Decommission = Decommission;
         ev->ReaderTabletData = ReaderTabletData;
         return ev;
     }
 
     ui32 CountRequestBytes() const {
+        if (ReplicationTarget) {
+            ui32 size = 0;
+            for (ui32 i = 0; i < QuerySize; ++i) {
+                size += Info->Type.PartSize(Queries[i].Id);
+            }
+            return size;
+        }
         return TEvBlobStorage::TEvGet::CountRequestBytes({Queries.Get(), QuerySize});
     }
 
@@ -170,7 +183,7 @@ public:
         return Info->GetOrderNumber(vdiskId);
     }
 
-    void GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets);
+    TAutoPtr<TEvBlobStorage::TEvGetResult> GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets);
 
     void OnVGetResult(TLogContext &logCtx, TEvBlobStorage::TEvVGetResult &ev,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
@@ -219,6 +232,13 @@ public:
                 replyStatus = NKikimrProto::ERROR;
                 errorReason = "buffer checksum mismatch";
                 mutableResult->SetStatus(replyStatus);
+            }
+
+            if (ReplicationTarget && replyStatus == NKikimrProto::OK
+                    && (resultShift || resultBuffer.size() != Info->Type.PartSize(blobId))) {
+                replyStatus = NKikimrProto::ERROR;
+                errorReason = "incomplete replication part";
+                ev.Record.MutableResult(i)->SetStatus(replyStatus);
             }
 
             // Currently CRC can be checked only if blob part is fully read

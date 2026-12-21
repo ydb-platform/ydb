@@ -269,11 +269,27 @@ class TReplication::TImpl: public TLagProvider {
         for (const auto& target : Config.GetSpecific().GetTargets()) {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
+        THashSet<ui64> linked;
         for (const auto& [_, object] : SchemaSync.Objects) {
+            linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
             }
         }
+        for (const auto& [tid, target] : Targets) {
+            if (linked.contains(tid) || target->GetKind() == ETargetKind::IndexTable) {
+                continue;
+            }
+            if (target->GetKind() == ETargetKind::Table) {
+                request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
+            } else if (target->GetKind() == ETargetKind::Topic) {
+                request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
+            }
+            if (target->GetStreamState() == EStreamState::Ready) {
+                request.LegacyReadyStreams.insert(tid);
+            }
+        }
+        request.Database = Database;
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
@@ -1092,6 +1108,11 @@ bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
 
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetSchemaSync().GetEnabled();
+}
+
+bool FailsReplicationOnObjectError() {
+    return AppData()->ReplicationConfig.GetSchemaSyncErrorPolicy()
+        == NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION;
 }
 
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {

@@ -160,6 +160,9 @@ class TController::TTxInit: public TTxBase {
             object.RemovalRetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryAfter>());
             object.RemovalRetryDelay = TDuration::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryDelay>());
             object.RemovalAttemptDelayed = rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalAttemptDelayed>();
+            if (object.TargetId && object.SrcIdentity) {
+                replication->GetSchemaSync().Identified.insert(object.TargetId);
+            }
             replication->GetSchemaSync().Objects[object.Id] = std::move(object);
 
             if (!rowset.Next()) {
@@ -243,6 +246,7 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                barrier.DstAlterBuildIndex = rowset.GetValueOrDefault<Schema::Targets::DstAlterBuildIndex>(TString());
                 NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
                 Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));

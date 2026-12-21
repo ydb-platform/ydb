@@ -1324,6 +1324,9 @@ public:
     TString GetExplainName() const override { return IsTopSort() ? "TopSort" : "Sort"; }
 
     std::optional<TExpression> LimitCond;
+    // The input yields the rows in the sort order within each task (an ordered index lookup stream). Once a merge
+    // connection orders the tasks, each task only has to apply the limit.
+    bool InputOrdered = false;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1436,6 +1439,7 @@ public:
 
     TString JoinKind;
     TJoinIUs JoinKeys;
+    const IOperator* SatisfiesTopSort = nullptr;
 };
 
 /***

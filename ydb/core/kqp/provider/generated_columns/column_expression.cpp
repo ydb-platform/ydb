@@ -82,7 +82,7 @@ TString AssembleBatchQuery(TConstArrayRef<TString> exprBodies, TStringBuf source
 }   // namespace
 
 TString AssembleDefaultQuery(const TString& exprBody) {
-    return TStringBuilder() << "SELECT " << exprBody << ";";
+    return TStringBuilder() << "SELECT " << exprBody << NColumnExpression::DefaultSourceClause << ";";
 }
 
 TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
@@ -91,7 +91,7 @@ TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
         return AssembleDefaultQuery(exprBodies.front());
     }
 
-    return AssembleBatchQuery(exprBodies, {});
+    return AssembleBatchQuery(exprBodies, NColumnExpression::DefaultSourceClause);
 }
 
 bool CanEvaluateDefaultAtCompileTime(const TExprNode& expression) {
@@ -423,7 +423,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, 
 
     TNodeSet visited;
     // TypeOf still needs named column dependencies to recompile after schema changes.
-    if (lambda->Head().ChildrenSize() != 1 || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited)) {
+    if (lambda->Head().ChildrenSize() != 1 || (generated && UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited))) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << diagnostics.Subject << " must reference columns by name,"
             << " but it uses the whole row (for example TableRow() or JoinTableRow())"));
@@ -495,16 +495,79 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sql
 
 namespace {
 
-bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& columnName, TExprContext& ctx) {
-    THashSet<TString> refs;
-    CollectColumnRefs(lambda.Tail(), &lambda.Head().Head(), refs);
-    if (refs.empty()) {
+// Match the spelling emitted by TTableRow and RemoveSystemColumns before type annotation.
+bool IsDirectDefaultRow(const TExprNode& arg, const TExprNode* row, TConstArrayRef<TString> prefixes) {
+    if (&arg == row) {
         return true;
     }
 
-    ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
-        << DefaultDiagnostics(columnName).Subject << " cannot reference table columns: " << *refs.begin()));
+    const auto* input = &arg;
+    if (!prefixes.empty()) {
+        if (!arg.IsCallable("RemovePrefixMembers") || arg.ChildrenSize() != 2
+            || !arg.Tail().IsList() || arg.Tail().ChildrenSize() != prefixes.size()) {
+            return false;
+        }
+        for (ui32 i = 0; i < prefixes.size(); ++i) {
+            if (!arg.Tail().Child(i)->IsAtom(prefixes[i])) {
+                return false;
+            }
+        }
+        input = arg.Child(0);
+    }
+    return input->IsCallable("RemoveSystemMembers") && input->ChildrenSize() == 1 && input->Child(0) == row;
+}
+
+bool UsesDefaultRowAsValue(const TExprNode& node, const TExprNode* row, TConstArrayRef<TString> prefixes, TNodeSet& visited) {
+    if (&node == row) {
+        return true;
+    }
+    if (!visited.insert(&node).second) {
+        return false;
+    }
+
+    const bool nonDeterministic = TCoNonDeterministicBase::Match(&node);
+    const ui32 dependencyStart = TCoTzTimeBase::Match(&node) ? 1 : 0;
+
+    for (ui32 i = 0; i < node.ChildrenSize(); ++i) {
+        const auto& child = *node.Child(i);
+        if (nonDeterministic && i >= dependencyStart && child.IsCallable("DependsOn") && child.ChildrenSize() == 1) {
+            if (!IsDirectDefaultRow(child.Head(), row, prefixes) && FindNode(child.HeadPtr(), [row](const TExprNode::TPtr& n) { return n.Get() == row; })) {
+                return true;
+            }
+            continue;
+        }
+
+        if (UsesDefaultRowAsValue(child, row, prefixes, visited)) {
+            return true;
+        }
+    }
+
     return false;
+}
+
+bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& columnName,
+    TConstArrayRef<TString> prefixes, TExprContext& ctx)
+{
+    const auto* row = &lambda.Head().Head();
+
+    THashSet<TString> refs;
+    CollectColumnRefs(lambda.Tail(), row, refs);
+
+    if (!refs.empty()) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
+            << DefaultDiagnostics(columnName).Subject << " cannot reference table columns: " << *refs.begin()));
+        return false;
+    }
+
+    TNodeSet visited;
+    if (UsesDefaultRowAsValue(lambda.Tail(), row, prefixes, visited)) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
+            << DefaultDiagnostics(columnName).Subject
+            << " may use TableRow() or JoinTableRow() only as a dependency argument on its own, without field access or other expressions"));
+        return false;
+    }
+
+    return true;
 }
 
 }   // namespace
@@ -621,8 +684,8 @@ TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersi
         return nullptr;
     }
 
-    // A FROM-less SELECT already rejects column references while parsing; this is the backstop
-    if (!ValidateDefaultColumnReferences(*lambda, columnName, ctx)) {
+    // DEFAULT may use its row as a dependency, but cannot read table columns
+    if (!ValidateDefaultColumnReferences(*lambda, columnName, sql.Settings.ExtraSystemColumnPrefixes, ctx)) {
         return nullptr;
     }
 
@@ -758,7 +821,18 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TStrin
         return Nothing();
     }
     const auto diagnostics = columnNames.size() == 1 ? DefaultDiagnostics(columnNames.front()) : BatchDiagnostics(/*generated=*/false);
-    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics, ctx, sql);
+    auto lambdas = CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics, ctx, sql);
+    if (!lambdas) {
+        return Nothing();
+    }
+
+    for (size_t i = 0; i < lambdas->size(); ++i) {
+        if (!ValidateDefaultColumnReferences(*(*lambdas)[i], columnNames[i], sql.Settings.ExtraSystemColumnPrefixes, ctx)) {
+            return Nothing();
+        }
+    }
+
+    return lambdas;
 }
 
 }   // namespace NYql

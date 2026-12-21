@@ -19,29 +19,32 @@ ImagingFlipLeftRight(Imaging imOut, Imaging imIn) {
     ImagingSectionCookie cookie;
     int x, y, xr;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->xsize || imIn->ysize != imOut->ysize) {
+
+    int xsize = imIn->xsize, ysize = imIn->ysize;
+    if (xsize != imOut->xsize || ysize != imOut->ysize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
-#define FLIP_LEFT_RIGHT(INT, image)               \
-    for (y = 0; y < imIn->ysize; y++) {           \
-        INT *in = (INT *)imIn->image[y];          \
-        INT *out = (INT *)imOut->image[y];        \
-        xr = imIn->xsize - 1;                     \
-        for (x = 0; x < imIn->xsize; x++, xr--) { \
-            out[xr] = in[x];                      \
-        }                                         \
+#define FLIP_LEFT_RIGHT(INT, image)         \
+    for (y = 0; y < ysize; y++) {           \
+        INT *in = (INT *)imIn->image[y];    \
+        INT *out = (INT *)imOut->image[y];  \
+        xr = xsize - 1;                     \
+        for (x = 0; x < xsize; x++, xr--) { \
+            out[xr] = in[x];                \
+        }                                   \
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
-        if (strncmp(imIn->mode, "I;16", 4) == 0) {
+        if (isModeI16(imIn->mode)) {
             FLIP_LEFT_RIGHT(UINT16, image8)
         } else {
             FLIP_LEFT_RIGHT(UINT8, image8)
@@ -50,6 +53,7 @@ ImagingFlipLeftRight(Imaging imOut, Imaging imIn) {
         FLIP_LEFT_RIGHT(INT32, image32)
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef FLIP_LEFT_RIGHT
@@ -62,22 +66,26 @@ ImagingFlipTopBottom(Imaging imOut, Imaging imIn) {
     ImagingSectionCookie cookie;
     int y, yr;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->xsize || imIn->ysize != imOut->ysize) {
+
+    int ysize = imIn->ysize;
+    if (imIn->xsize != imOut->xsize || ysize != imOut->ysize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
-    yr = imIn->ysize - 1;
-    for (y = 0; y < imIn->ysize; y++, yr--) {
+    yr = ysize - 1;
+    for (y = 0; y < ysize; y++, yr--) {
         memcpy(imOut->image[yr], imIn->image[y], imIn->linesize);
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
     return imOut;
@@ -89,45 +97,48 @@ ImagingRotate90(Imaging imOut, Imaging imIn) {
     int x, y, xx, yy, xr, xxsize, yysize;
     int xxx, yyy, xxxsize, yyysize;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->ysize || imIn->ysize != imOut->xsize) {
+
+    int xsize = imIn->xsize, ysize = imIn->ysize;
+    if (xsize != imOut->ysize || ysize != imOut->xsize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
-#define ROTATE_90(INT, image)                                                         \
-    for (y = 0; y < imIn->ysize; y += ROTATE_CHUNK) {                                 \
-        for (x = 0; x < imIn->xsize; x += ROTATE_CHUNK) {                             \
-            yysize = y + ROTATE_CHUNK < imIn->ysize ? y + ROTATE_CHUNK : imIn->ysize; \
-            xxsize = x + ROTATE_CHUNK < imIn->xsize ? x + ROTATE_CHUNK : imIn->xsize; \
-            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {                     \
-                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {                 \
-                    yyysize = yy + ROTATE_SMALL_CHUNK < imIn->ysize                   \
-                                  ? yy + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->ysize;                                      \
-                    xxxsize = xx + ROTATE_SMALL_CHUNK < imIn->xsize                   \
-                                  ? xx + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->xsize;                                      \
-                    for (yyy = yy; yyy < yyysize; yyy++) {                            \
-                        INT *in = (INT *)imIn->image[yyy];                            \
-                        xr = imIn->xsize - 1 - xx;                                    \
-                        for (xxx = xx; xxx < xxxsize; xxx++, xr--) {                  \
-                            INT *out = (INT *)imOut->image[xr];                       \
-                            out[yyy] = in[xxx];                                       \
-                        }                                                             \
-                    }                                                                 \
-                }                                                                     \
-            }                                                                         \
-        }                                                                             \
+#define ROTATE_90(INT, image)                                             \
+    for (y = 0; y < ysize; y += ROTATE_CHUNK) {                           \
+        for (x = 0; x < xsize; x += ROTATE_CHUNK) {                       \
+            yysize = y + ROTATE_CHUNK < ysize ? y + ROTATE_CHUNK : ysize; \
+            xxsize = x + ROTATE_CHUNK < xsize ? x + ROTATE_CHUNK : xsize; \
+            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {         \
+                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {     \
+                    yyysize = yy + ROTATE_SMALL_CHUNK < ysize             \
+                                  ? yy + ROTATE_SMALL_CHUNK               \
+                                  : ysize;                                \
+                    xxxsize = xx + ROTATE_SMALL_CHUNK < xsize             \
+                                  ? xx + ROTATE_SMALL_CHUNK               \
+                                  : xsize;                                \
+                    for (yyy = yy; yyy < yyysize; yyy++) {                \
+                        INT *in = (INT *)imIn->image[yyy];                \
+                        xr = xsize - 1 - xx;                              \
+                        for (xxx = xx; xxx < xxxsize; xxx++, xr--) {      \
+                            INT *out = (INT *)imOut->image[xr];           \
+                            out[yyy] = in[xxx];                           \
+                        }                                                 \
+                    }                                                     \
+                }                                                         \
+            }                                                             \
+        }                                                                 \
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
-        if (strncmp(imIn->mode, "I;16", 4) == 0) {
+        if (isModeI16(imIn->mode)) {
             ROTATE_90(UINT16, image8);
         } else {
             ROTATE_90(UINT8, image8);
@@ -136,6 +147,7 @@ ImagingRotate90(Imaging imOut, Imaging imIn) {
         ROTATE_90(INT32, image32);
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef ROTATE_90
@@ -149,44 +161,47 @@ ImagingTranspose(Imaging imOut, Imaging imIn) {
     int x, y, xx, yy, xxsize, yysize;
     int xxx, yyy, xxxsize, yyysize;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->ysize || imIn->ysize != imOut->xsize) {
+
+    int xsize = imIn->xsize, ysize = imIn->ysize;
+    if (xsize != imOut->ysize || ysize != imOut->xsize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
-#define TRANSPOSE(INT, image)                                                         \
-    for (y = 0; y < imIn->ysize; y += ROTATE_CHUNK) {                                 \
-        for (x = 0; x < imIn->xsize; x += ROTATE_CHUNK) {                             \
-            yysize = y + ROTATE_CHUNK < imIn->ysize ? y + ROTATE_CHUNK : imIn->ysize; \
-            xxsize = x + ROTATE_CHUNK < imIn->xsize ? x + ROTATE_CHUNK : imIn->xsize; \
-            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {                     \
-                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {                 \
-                    yyysize = yy + ROTATE_SMALL_CHUNK < imIn->ysize                   \
-                                  ? yy + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->ysize;                                      \
-                    xxxsize = xx + ROTATE_SMALL_CHUNK < imIn->xsize                   \
-                                  ? xx + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->xsize;                                      \
-                    for (yyy = yy; yyy < yyysize; yyy++) {                            \
-                        INT *in = (INT *)imIn->image[yyy];                            \
-                        for (xxx = xx; xxx < xxxsize; xxx++) {                        \
-                            INT *out = (INT *)imOut->image[xxx];                      \
-                            out[yyy] = in[xxx];                                       \
-                        }                                                             \
-                    }                                                                 \
-                }                                                                     \
-            }                                                                         \
-        }                                                                             \
+#define TRANSPOSE(INT, image)                                             \
+    for (y = 0; y < ysize; y += ROTATE_CHUNK) {                           \
+        for (x = 0; x < xsize; x += ROTATE_CHUNK) {                       \
+            yysize = y + ROTATE_CHUNK < ysize ? y + ROTATE_CHUNK : ysize; \
+            xxsize = x + ROTATE_CHUNK < xsize ? x + ROTATE_CHUNK : xsize; \
+            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {         \
+                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {     \
+                    yyysize = yy + ROTATE_SMALL_CHUNK < ysize             \
+                                  ? yy + ROTATE_SMALL_CHUNK               \
+                                  : ysize;                                \
+                    xxxsize = xx + ROTATE_SMALL_CHUNK < xsize             \
+                                  ? xx + ROTATE_SMALL_CHUNK               \
+                                  : xsize;                                \
+                    for (yyy = yy; yyy < yyysize; yyy++) {                \
+                        INT *in = (INT *)imIn->image[yyy];                \
+                        for (xxx = xx; xxx < xxxsize; xxx++) {            \
+                            INT *out = (INT *)imOut->image[xxx];          \
+                            out[yyy] = in[xxx];                           \
+                        }                                                 \
+                    }                                                     \
+                }                                                         \
+            }                                                             \
+        }                                                                 \
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
-        if (strncmp(imIn->mode, "I;16", 4) == 0) {
+        if (isModeI16(imIn->mode)) {
             TRANSPOSE(UINT16, image8);
         } else {
             TRANSPOSE(UINT8, image8);
@@ -195,6 +210,7 @@ ImagingTranspose(Imaging imOut, Imaging imIn) {
         TRANSPOSE(INT32, image32);
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef TRANSPOSE
@@ -208,46 +224,49 @@ ImagingTransverse(Imaging imOut, Imaging imIn) {
     int x, y, xr, yr, xx, yy, xxsize, yysize;
     int xxx, yyy, xxxsize, yyysize;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->ysize || imIn->ysize != imOut->xsize) {
+
+    int xsize = imIn->xsize, ysize = imIn->ysize;
+    if (xsize != imOut->ysize || ysize != imOut->xsize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
-#define TRANSVERSE(INT, image)                                                        \
-    for (y = 0; y < imIn->ysize; y += ROTATE_CHUNK) {                                 \
-        for (x = 0; x < imIn->xsize; x += ROTATE_CHUNK) {                             \
-            yysize = y + ROTATE_CHUNK < imIn->ysize ? y + ROTATE_CHUNK : imIn->ysize; \
-            xxsize = x + ROTATE_CHUNK < imIn->xsize ? x + ROTATE_CHUNK : imIn->xsize; \
-            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {                     \
-                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {                 \
-                    yyysize = yy + ROTATE_SMALL_CHUNK < imIn->ysize                   \
-                                  ? yy + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->ysize;                                      \
-                    xxxsize = xx + ROTATE_SMALL_CHUNK < imIn->xsize                   \
-                                  ? xx + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->xsize;                                      \
-                    yr = imIn->ysize - 1 - yy;                                        \
-                    for (yyy = yy; yyy < yyysize; yyy++, yr--) {                      \
-                        INT *in = (INT *)imIn->image[yyy];                            \
-                        xr = imIn->xsize - 1 - xx;                                    \
-                        for (xxx = xx; xxx < xxxsize; xxx++, xr--) {                  \
-                            INT *out = (INT *)imOut->image[xr];                       \
-                            out[yr] = in[xxx];                                        \
-                        }                                                             \
-                    }                                                                 \
-                }                                                                     \
-            }                                                                         \
-        }                                                                             \
+#define TRANSVERSE(INT, image)                                            \
+    for (y = 0; y < ysize; y += ROTATE_CHUNK) {                           \
+        for (x = 0; x < xsize; x += ROTATE_CHUNK) {                       \
+            yysize = y + ROTATE_CHUNK < ysize ? y + ROTATE_CHUNK : ysize; \
+            xxsize = x + ROTATE_CHUNK < xsize ? x + ROTATE_CHUNK : xsize; \
+            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {         \
+                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {     \
+                    yyysize = yy + ROTATE_SMALL_CHUNK < ysize             \
+                                  ? yy + ROTATE_SMALL_CHUNK               \
+                                  : ysize;                                \
+                    xxxsize = xx + ROTATE_SMALL_CHUNK < xsize             \
+                                  ? xx + ROTATE_SMALL_CHUNK               \
+                                  : xsize;                                \
+                    yr = ysize - 1 - yy;                                  \
+                    for (yyy = yy; yyy < yyysize; yyy++, yr--) {          \
+                        INT *in = (INT *)imIn->image[yyy];                \
+                        xr = xsize - 1 - xx;                              \
+                        for (xxx = xx; xxx < xxxsize; xxx++, xr--) {      \
+                            INT *out = (INT *)imOut->image[xr];           \
+                            out[yr] = in[xxx];                            \
+                        }                                                 \
+                    }                                                     \
+                }                                                         \
+            }                                                             \
+        }                                                                 \
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
-        if (strncmp(imIn->mode, "I;16", 4) == 0) {
+        if (isModeI16(imIn->mode)) {
             TRANSVERSE(UINT16, image8);
         } else {
             TRANSVERSE(UINT8, image8);
@@ -256,6 +275,7 @@ ImagingTransverse(Imaging imOut, Imaging imIn) {
         TRANSVERSE(INT32, image32);
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef TRANSVERSE
@@ -268,30 +288,33 @@ ImagingRotate180(Imaging imOut, Imaging imIn) {
     ImagingSectionCookie cookie;
     int x, y, xr, yr;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->xsize || imIn->ysize != imOut->ysize) {
+
+    int xsize = imIn->xsize, ysize = imIn->ysize;
+    if (xsize != imOut->xsize || ysize != imOut->ysize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
-#define ROTATE_180(INT, image)                    \
-    for (y = 0; y < imIn->ysize; y++, yr--) {     \
-        INT *in = (INT *)imIn->image[y];          \
-        INT *out = (INT *)imOut->image[yr];       \
-        xr = imIn->xsize - 1;                     \
-        for (x = 0; x < imIn->xsize; x++, xr--) { \
-            out[xr] = in[x];                      \
-        }                                         \
+#define ROTATE_180(INT, image)              \
+    for (y = 0; y < ysize; y++, yr--) {     \
+        INT *in = (INT *)imIn->image[y];    \
+        INT *out = (INT *)imOut->image[yr]; \
+        xr = xsize - 1;                     \
+        for (x = 0; x < xsize; x++, xr--) { \
+            out[xr] = in[x];                \
+        }                                   \
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
-    yr = imIn->ysize - 1;
+    yr = ysize - 1;
     if (imIn->image8) {
-        if (strncmp(imIn->mode, "I;16", 4) == 0) {
+        if (isModeI16(imIn->mode)) {
             ROTATE_180(UINT16, image8)
         } else {
             ROTATE_180(UINT8, image8)
@@ -300,6 +323,7 @@ ImagingRotate180(Imaging imOut, Imaging imIn) {
         ROTATE_180(INT32, image32)
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef ROTATE_180
@@ -313,45 +337,48 @@ ImagingRotate270(Imaging imOut, Imaging imIn) {
     int x, y, xx, yy, yr, xxsize, yysize;
     int xxx, yyy, xxxsize, yyysize;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
         return (Imaging)ImagingError_ModeError();
     }
-    if (imIn->xsize != imOut->ysize || imIn->ysize != imOut->xsize) {
+
+    int xsize = imIn->xsize, ysize = imIn->ysize;
+    if (xsize != imOut->ysize || ysize != imOut->xsize) {
         return (Imaging)ImagingError_Mismatch();
     }
 
     ImagingCopyPalette(imOut, imIn);
 
-#define ROTATE_270(INT, image)                                                        \
-    for (y = 0; y < imIn->ysize; y += ROTATE_CHUNK) {                                 \
-        for (x = 0; x < imIn->xsize; x += ROTATE_CHUNK) {                             \
-            yysize = y + ROTATE_CHUNK < imIn->ysize ? y + ROTATE_CHUNK : imIn->ysize; \
-            xxsize = x + ROTATE_CHUNK < imIn->xsize ? x + ROTATE_CHUNK : imIn->xsize; \
-            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {                     \
-                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {                 \
-                    yyysize = yy + ROTATE_SMALL_CHUNK < imIn->ysize                   \
-                                  ? yy + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->ysize;                                      \
-                    xxxsize = xx + ROTATE_SMALL_CHUNK < imIn->xsize                   \
-                                  ? xx + ROTATE_SMALL_CHUNK                           \
-                                  : imIn->xsize;                                      \
-                    yr = imIn->ysize - 1 - yy;                                        \
-                    for (yyy = yy; yyy < yyysize; yyy++, yr--) {                      \
-                        INT *in = (INT *)imIn->image[yyy];                            \
-                        for (xxx = xx; xxx < xxxsize; xxx++) {                        \
-                            INT *out = (INT *)imOut->image[xxx];                      \
-                            out[yr] = in[xxx];                                        \
-                        }                                                             \
-                    }                                                                 \
-                }                                                                     \
-            }                                                                         \
-        }                                                                             \
+#define ROTATE_270(INT, image)                                            \
+    for (y = 0; y < ysize; y += ROTATE_CHUNK) {                           \
+        for (x = 0; x < xsize; x += ROTATE_CHUNK) {                       \
+            yysize = y + ROTATE_CHUNK < ysize ? y + ROTATE_CHUNK : ysize; \
+            xxsize = x + ROTATE_CHUNK < xsize ? x + ROTATE_CHUNK : xsize; \
+            for (yy = y; yy < yysize; yy += ROTATE_SMALL_CHUNK) {         \
+                for (xx = x; xx < xxsize; xx += ROTATE_SMALL_CHUNK) {     \
+                    yyysize = yy + ROTATE_SMALL_CHUNK < ysize             \
+                                  ? yy + ROTATE_SMALL_CHUNK               \
+                                  : ysize;                                \
+                    xxxsize = xx + ROTATE_SMALL_CHUNK < xsize             \
+                                  ? xx + ROTATE_SMALL_CHUNK               \
+                                  : xsize;                                \
+                    yr = ysize - 1 - yy;                                  \
+                    for (yyy = yy; yyy < yyysize; yyy++, yr--) {          \
+                        INT *in = (INT *)imIn->image[yyy];                \
+                        for (xxx = xx; xxx < xxxsize; xxx++) {            \
+                            INT *out = (INT *)imOut->image[xxx];          \
+                            out[yr] = in[xxx];                            \
+                        }                                                 \
+                    }                                                     \
+                }                                                         \
+            }                                                             \
+        }                                                                 \
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
-        if (strncmp(imIn->mode, "I;16", 4) == 0) {
+        if (isModeI16(imIn->mode)) {
             ROTATE_270(UINT16, image8);
         } else {
             ROTATE_270(UINT8, image8);
@@ -360,6 +387,7 @@ ImagingRotate270(Imaging imOut, Imaging imIn) {
         ROTATE_270(INT32, image32);
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef ROTATE_270
@@ -474,40 +502,41 @@ nearest_filter32(void *out, Imaging im, double xin, double yin) {
     return 1;
 }
 
-#define XCLIP(im, x) (((x) < 0) ? 0 : ((x) < im->xsize) ? (x) : im->xsize - 1)
-#define YCLIP(im, y) (((y) < 0) ? 0 : ((y) < im->ysize) ? (y) : im->ysize - 1)
+#define XCLIP(x) (((x) < 0) ? 0 : ((x) < xsize) ? (x) : xsize - 1)
+#define YCLIP(y) (((y) < 0) ? 0 : ((y) < ysize) ? (y) : ysize - 1)
 
 #define BILINEAR(v, a, b, d) (v = (a) + ((b) - (a)) * (d))
 
-#define BILINEAR_HEAD(type)                                               \
-    int x, y;                                                             \
-    int x0, x1;                                                           \
-    double v1, v2;                                                        \
-    double dx, dy;                                                        \
-    type *in;                                                             \
-    if (xin < 0.0 || xin >= im->xsize || yin < 0.0 || yin >= im->ysize) { \
-        return 0;                                                         \
-    }                                                                     \
-    xin -= 0.5;                                                           \
-    yin -= 0.5;                                                           \
-    x = FLOOR(xin);                                                       \
-    y = FLOOR(yin);                                                       \
-    dx = xin - x;                                                         \
+#define BILINEAR_HEAD(type)                                       \
+    int x, y;                                                     \
+    int x0, x1;                                                   \
+    double v1, v2;                                                \
+    double dx, dy;                                                \
+    type *in;                                                     \
+    int xsize = im->xsize, ysize = im->ysize;                     \
+    if (xin < 0.0 || xin >= xsize || yin < 0.0 || yin >= ysize) { \
+        return 0;                                                 \
+    }                                                             \
+    xin -= 0.5;                                                   \
+    yin -= 0.5;                                                   \
+    x = FLOOR(xin);                                               \
+    y = FLOOR(yin);                                               \
+    dx = xin - x;                                                 \
     dy = yin - y;
 
-#define BILINEAR_BODY(type, image, step, offset)       \
-    {                                                  \
-        in = (type *)((image)[YCLIP(im, y)] + offset); \
-        x0 = XCLIP(im, x + 0) * step;                  \
-        x1 = XCLIP(im, x + 1) * step;                  \
-        BILINEAR(v1, in[x0], in[x1], dx);              \
-        if (y + 1 >= 0 && y + 1 < im->ysize) {         \
-            in = (type *)((image)[y + 1] + offset);    \
-            BILINEAR(v2, in[x0], in[x1], dx);          \
-        } else {                                       \
-            v2 = v1;                                   \
-        }                                              \
-        BILINEAR(v1, v1, v2, dy);                      \
+#define BILINEAR_BODY(type, image, step, offset)    \
+    {                                               \
+        in = (type *)((image)[YCLIP(y)] + offset);  \
+        x0 = XCLIP(x + 0) * step;                   \
+        x1 = XCLIP(x + 1) * step;                   \
+        BILINEAR(v1, in[x0], in[x1], dx);           \
+        if (y + 1 >= 0 && y + 1 < ysize) {          \
+            in = (type *)((image)[y + 1] + offset); \
+            BILINEAR(v2, in[x0], in[x1], dx);       \
+        } else {                                    \
+            v2 = v1;                                \
+        }                                           \
+        BILINEAR(v1, v1, v2, dy);                   \
     }
 
 static int
@@ -565,55 +594,56 @@ bilinear_filter32RGB(void *out, Imaging im, double xin, double yin) {
 #undef BILINEAR_HEAD
 #undef BILINEAR_BODY
 
-#define BICUBIC(v, v1, v2, v3, v4, d)              \
-    {                                              \
-        double p1 = v2;                            \
-        double p2 = -v1 + v3;                      \
-        double p3 = 2 * (v1 - v2) + v3 - v4;       \
-        double p4 = -v1 + v2 - v3 + v4;            \
-        v = p1 + (d) * (p2 + (d) * (p3 + (d)*p4)); \
+#define BICUBIC(v, v1, v2, v3, v4, d)                \
+    {                                                \
+        double p1 = v2;                              \
+        double p2 = -v1 + v3;                        \
+        double p3 = 2 * (v1 - v2) + v3 - v4;         \
+        double p4 = -v1 + v2 - v3 + v4;              \
+        v = p1 + (d) * (p2 + (d) * (p3 + (d) * p4)); \
     }
 
-#define BICUBIC_HEAD(type)                                                \
-    int x = FLOOR(xin);                                                   \
-    int y = FLOOR(yin);                                                   \
-    int x0, x1, x2, x3;                                                   \
-    double v1, v2, v3, v4;                                                \
-    double dx, dy;                                                        \
-    type *in;                                                             \
-    if (xin < 0.0 || xin >= im->xsize || yin < 0.0 || yin >= im->ysize) { \
-        return 0;                                                         \
-    }                                                                     \
-    xin -= 0.5;                                                           \
-    yin -= 0.5;                                                           \
-    x = FLOOR(xin);                                                       \
-    y = FLOOR(yin);                                                       \
-    dx = xin - x;                                                         \
-    dy = yin - y;                                                         \
-    x--;                                                                  \
+#define BICUBIC_HEAD(type)                                        \
+    int x = FLOOR(xin);                                           \
+    int y = FLOOR(yin);                                           \
+    int x0, x1, x2, x3;                                           \
+    double v1, v2, v3, v4;                                        \
+    double dx, dy;                                                \
+    type *in;                                                     \
+    int xsize = im->xsize, ysize = im->ysize;                     \
+    if (xin < 0.0 || xin >= xsize || yin < 0.0 || yin >= ysize) { \
+        return 0;                                                 \
+    }                                                             \
+    xin -= 0.5;                                                   \
+    yin -= 0.5;                                                   \
+    x = FLOOR(xin);                                               \
+    y = FLOOR(yin);                                               \
+    dx = xin - x;                                                 \
+    dy = yin - y;                                                 \
+    x--;                                                          \
     y--;
 
 #define BICUBIC_BODY(type, image, step, offset)              \
     {                                                        \
-        in = (type *)((image)[YCLIP(im, y)] + offset);       \
-        x0 = XCLIP(im, x + 0) * step;                        \
-        x1 = XCLIP(im, x + 1) * step;                        \
-        x2 = XCLIP(im, x + 2) * step;                        \
-        x3 = XCLIP(im, x + 3) * step;                        \
+        in = (type *)((image)[YCLIP(y)] + offset);           \
+        x0 = XCLIP(x + 0) * step;                            \
+        x1 = XCLIP(x + 1) * step;                            \
+        x2 = XCLIP(x + 2) * step;                            \
+        x3 = XCLIP(x + 3) * step;                            \
         BICUBIC(v1, in[x0], in[x1], in[x2], in[x3], dx);     \
-        if (y + 1 >= 0 && y + 1 < im->ysize) {               \
+        if (y + 1 >= 0 && y + 1 < ysize) {                   \
             in = (type *)((image)[y + 1] + offset);          \
             BICUBIC(v2, in[x0], in[x1], in[x2], in[x3], dx); \
         } else {                                             \
             v2 = v1;                                         \
         }                                                    \
-        if (y + 2 >= 0 && y + 2 < im->ysize) {               \
+        if (y + 2 >= 0 && y + 2 < ysize) {                   \
             in = (type *)((image)[y + 2] + offset);          \
             BICUBIC(v3, in[x0], in[x1], in[x2], in[x3], dx); \
         } else {                                             \
             v3 = v2;                                         \
         }                                                    \
-        if (y + 3 >= 0 && y + 3 < im->ysize) {               \
+        if (y + 3 >= 0 && y + 3 < ysize) {                   \
             in = (type *)((image)[y + 3] + offset);          \
             BICUBIC(v4, in[x0], in[x1], in[x2], in[x3], dx); \
         } else {                                             \
@@ -713,15 +743,8 @@ getfilter(Imaging im, int filterid) {
                 switch (im->type) {
                     case IMAGING_TYPE_UINT8:
                         return nearest_filter8;
-                    case IMAGING_TYPE_SPECIAL:
-                        switch (im->pixelsize) {
-                            case 1:
-                                return nearest_filter8;
-                            case 2:
-                                return nearest_filter16;
-                            case 4:
-                                return nearest_filter32;
-                        }
+                    case IMAGING_TYPE_I16:
+                        return nearest_filter16;
                 }
             } else {
                 return nearest_filter32;
@@ -770,7 +793,7 @@ getfilter(Imaging im, int filterid) {
 
 /* transformation engines */
 
-Imaging
+int
 ImagingGenericTransform(
     Imaging imOut,
     Imaging imIn,
@@ -781,7 +804,8 @@ ImagingGenericTransform(
     ImagingTransformMap transform,
     void *transform_data,
     int filterid,
-    int fill) {
+    int fill
+) {
     /* slow generic transformation.  use ImagingTransformAffine or
        ImagingScaleAffine where possible. */
 
@@ -790,18 +814,21 @@ ImagingGenericTransform(
     char *out;
     double xx, yy;
 
-    ImagingTransformFilter filter = getfilter(imIn, filterid);
-    if (!filter) {
-        return (Imaging)ImagingError_ValueError("bad filter number");
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
+        ImagingError_ModeError();
+        return -1;
     }
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
-        return (Imaging)ImagingError_ModeError();
+    ImagingTransformFilter filter = getfilter(imIn, filterid);
+    if (!filter) {
+        ImagingError_ValueError("bad filter number");
+        return -1;
     }
 
     ImagingCopyPalette(imOut, imIn);
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (x0 < 0) {
         x0 = 0;
@@ -829,21 +856,16 @@ ImagingGenericTransform(
         }
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
-    return imOut;
+    return 0;
 }
 
-static Imaging
+static int
 ImagingScaleAffine(
-    Imaging imOut,
-    Imaging imIn,
-    int x0,
-    int y0,
-    int x1,
-    int y1,
-    double a[6],
-    int fill) {
+    Imaging imOut, Imaging imIn, int x0, int y0, int x1, int y1, double a[6], int fill
+) {
     /* scale, nearest neighbour resampling */
 
     ImagingSectionCookie cookie;
@@ -853,8 +875,9 @@ ImagingScaleAffine(
     int xmin, xmax;
     int *xintab;
 
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
-        return (Imaging)ImagingError_ModeError();
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
+        ImagingError_ModeError();
+        return -1;
     }
 
     ImagingCopyPalette(imOut, imIn);
@@ -865,18 +888,21 @@ ImagingScaleAffine(
     if (y0 < 0) {
         y0 = 0;
     }
-    if (x1 > imOut->xsize) {
-        x1 = imOut->xsize;
+
+    int in_xsize = imIn->xsize, in_ysize = imIn->ysize;
+    int out_xsize = imOut->xsize, out_ysize = imOut->ysize;
+    if (x1 > out_xsize) {
+        x1 = out_xsize;
     }
-    if (y1 > imOut->ysize) {
-        y1 = imOut->ysize;
+    if (y1 > out_ysize) {
+        y1 = out_ysize;
     }
 
     /* malloc check ok, uses calloc for overflow */
-    xintab = (int *)calloc(imOut->xsize, sizeof(int));
+    xintab = (int *)calloc(out_xsize, sizeof(int));
     if (!xintab) {
-        ImagingDelete(imOut);
-        return (Imaging)ImagingError_MemoryError();
+        ImagingError_MemoryError();
+        return -1;
     }
 
     xo = a[2] + a[0] * 0.5;
@@ -888,7 +914,7 @@ ImagingScaleAffine(
     /* Pretabulate horizontal pixel positions */
     for (x = x0; x < x1; x++) {
         xin = COORD(xo);
-        if (xin >= 0 && xin < (int)imIn->xsize) {
+        if (xin >= 0 && xin < (int)in_xsize) {
             xmax = x + 1;
             if (x < xmin) {
                 xmin = x;
@@ -906,7 +932,7 @@ ImagingScaleAffine(
         if (fill && x1 > x0) {                              \
             memset(out + x0, 0, (x1 - x0) * sizeof(pixel)); \
         }                                                   \
-        if (yi >= 0 && yi < imIn->ysize) {                  \
+        if (yi >= 0 && yi < in_ysize) {                     \
             in = imIn->image[yi];                           \
             for (x = xmin; x < xmax; x++) {                 \
                 out[x] = in[xintab[x]];                     \
@@ -916,6 +942,7 @@ ImagingScaleAffine(
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
         AFFINE_SCALE(UINT8, image8);
@@ -923,23 +950,25 @@ ImagingScaleAffine(
         AFFINE_SCALE(INT32, image32);
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef AFFINE_SCALE
 
     free(xintab);
 
-    return imOut;
+    return 0;
 }
 
 static inline int
 check_fixed(double a[6], int x, int y) {
     return (
         fabs(x * a[0] + y * a[1] + a[2]) < 32768.0 &&
-        fabs(x * a[3] + y * a[4] + a[5]) < 32768.0);
+        fabs(x * a[3] + y * a[4] + a[5]) < 32768.0
+    );
 }
 
-static inline Imaging
+static inline int
 affine_fixed(
     Imaging imOut,
     Imaging imIn,
@@ -949,7 +978,8 @@ affine_fixed(
     int y1,
     double a[6],
     int filterid,
-    int fill) {
+    int fill
+) {
     /* affine transform, nearest neighbour resampling, fixed point
        arithmetics */
 
@@ -966,7 +996,7 @@ affine_fixed(
     ysize = (int)imIn->ysize;
 
 /* use 16.16 fixed point arithmetics */
-#define FIX(v) FLOOR((v)*65536.0 + 0.5)
+#define FIX(v) FLOOR((v) * 65536.0 + 0.5)
 
     a0 = FIX(a[0]);
     a1 = FIX(a[1]);
@@ -1002,6 +1032,7 @@ affine_fixed(
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
         AFFINE_TRANSFORM_FIXED(UINT8, image8)
@@ -1009,14 +1040,15 @@ affine_fixed(
         AFFINE_TRANSFORM_FIXED(INT32, image32)
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef AFFINE_TRANSFORM_FIXED
 
-    return imOut;
+    return 0;
 }
 
-Imaging
+int
 ImagingTransformAffine(
     Imaging imOut,
     Imaging imIn,
@@ -1026,7 +1058,8 @@ ImagingTransformAffine(
     int y1,
     double a[6],
     int filterid,
-    int fill) {
+    int fill
+) {
     /* affine transform, nearest neighbour resampling, floating point
        arithmetics*/
 
@@ -1037,18 +1070,20 @@ ImagingTransformAffine(
     double xx, yy;
     double xo, yo;
 
-    if (filterid || imIn->type == IMAGING_TYPE_SPECIAL) {
+    if (!imOut || !imIn || imIn->mode != imOut->mode) {
+        ImagingError_ModeError();
+        return -1;
+    }
+
+    if (filterid || imIn->type == IMAGING_TYPE_I16) {
         return ImagingGenericTransform(
-            imOut, imIn, x0, y0, x1, y1, affine_transform, a, filterid, fill);
+            imOut, imIn, x0, y0, x1, y1, affine_transform, a, filterid, fill
+        );
     }
 
     if (a[1] == 0 && a[3] == 0) {
         /* Scaling */
         return ImagingScaleAffine(imOut, imIn, x0, y0, x1, y1, a, fill);
-    }
-
-    if (!imOut || !imIn || strcmp(imIn->mode, imOut->mode) != 0) {
-        return (Imaging)ImagingError_ModeError();
     }
 
     if (x0 < 0) {
@@ -1109,6 +1144,7 @@ ImagingTransformAffine(
     }
 
     ImagingSectionEnter(&cookie);
+    MUTEX_LOCK(&imIn->mutex);
 
     if (imIn->image8) {
         AFFINE_TRANSFORM(UINT8, image8)
@@ -1116,14 +1152,30 @@ ImagingTransformAffine(
         AFFINE_TRANSFORM(INT32, image32)
     }
 
+    MUTEX_UNLOCK(&imIn->mutex);
     ImagingSectionLeave(&cookie);
 
 #undef AFFINE_TRANSFORM
 
-    return imOut;
+    return 0;
 }
 
-Imaging
+/**
+ * Runs a transformation over the data from imIn, placing the result in imOut.
+ *
+ * @param imOut     Existing image to write into
+ * @param imIn      Source image to transform
+ * @param method    Which method to use
+ * @param x0        The left co-ordinate of the area to transform
+ * @param y0        The upper co-ordinate of the area to transform
+ * @param x1        The right co-ordinate of the area to transform
+ * @param y1        The lower co-ordinate of the area to transform
+ * @param a         An array of extra data for the transformation method
+ * @param filterid  Which filter to use
+ * @param fill      1 to fill the area with zeros
+ * @return          -1 in case of an error, 0 otherwise
+ */
+int
 ImagingTransform(
     Imaging imOut,
     Imaging imIn,
@@ -1134,13 +1186,15 @@ ImagingTransform(
     int y1,
     double a[8],
     int filterid,
-    int fill) {
+    int fill
+) {
     ImagingTransformMap transform;
 
     switch (method) {
         case IMAGING_TRANSFORM_AFFINE:
             return ImagingTransformAffine(
-                imOut, imIn, x0, y0, x1, y1, a, filterid, fill);
+                imOut, imIn, x0, y0, x1, y1, a, filterid, fill
+            );
             break;
         case IMAGING_TRANSFORM_PERSPECTIVE:
             transform = perspective_transform;
@@ -1149,9 +1203,11 @@ ImagingTransform(
             transform = quad_transform;
             break;
         default:
-            return (Imaging)ImagingError_ValueError("bad transform method");
+            ImagingError_ValueError("bad transform method");
+            return -1;
     }
 
     return ImagingGenericTransform(
-        imOut, imIn, x0, y0, x1, y1, transform, a, filterid, fill);
+        imOut, imIn, x0, y0, x1, y1, transform, a, filterid, fill
+    );
 }

@@ -1,9 +1,19 @@
 #include "schema_sync.h"
 #include "schema_sync_ut_env.h"
 
+#include <ydb/core/base/path.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
+#include <ydb/library/testlib/helpers.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -34,6 +44,324 @@ void AlterSourceEndpoint(TSchemaSyncEnv& env) {
     UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), TSchemaSyncEnv::UnreachableEndpoint);
 }
 
+// Edits only the controller's copy of the config.
+void SetControllerSchemaSync(TSchemaSyncEnv& env, bool enabled, ui64 rid = 0, bool followTopics = false) {
+    rid = rid ? rid : env.GetReplicationId();
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+    ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+    NKikimrReplication::TReplicationConfig config;
+    UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+    UNIT_ASSERT_VALUES_EQUAL(config.GetSchemaSync().GetEnabled(), !enabled);
+    config.MutableSchemaSync()->SetEnabled(enabled);
+    if (followTopics) {
+        config.MutableSchemaSync()->SetFollowTopics(true);
+    }
+    TStringBuilder escaped;
+    for (const unsigned char c : config.SerializeAsString()) {
+        escaped << Sprintf("\\x%02x", c);
+    }
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+    ))", rid, escaped.c_str()));
+}
+
+
+// A controller without the catalog makes the targets: unmarked destinations, no catalog rows.
+TSchemaSyncEnv::TFeatureFlags LegacyFlags() {
+    auto flags = TSchemaSyncEnv::DefaultFlags();
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+    flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+    flags.FeatureFlags.SetEnableAsyncIndexReplication(false);
+    return flags;
+}
+
+TSchemaSyncEnv::TFeatureFlags LegacyTopicFlags() {
+    auto flags = TSchemaSyncEnv::TopicFlags();
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+    flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+    return flags;
+}
+
+const TString SrcTopic = "/Root/src/topic";
+const TString DstTopic = "/Root/dst/topic";
+
+std::optional<ui64> DstEndOffset(TSchemaSyncEnv& env, ui32 partition = 0) {
+    const auto desc = env.DescribeTopic(env.Destination, DstTopic);
+    if (!desc || desc->GetPartitions().size() <= partition || !desc->GetPartitions()[partition].GetPartitionStats()) {
+        return std::nullopt;
+    }
+    return desc->GetPartitions()[partition].GetPartitionStats()->GetEndOffset();
+}
+
+size_t DstPartitions(TSchemaSyncEnv& env) {
+    const auto desc = env.DescribeTopic(env.Destination, DstTopic);
+    return desc ? desc->GetPartitions().size() : 0;
+}
+
+size_t SrcPartitions(TSchemaSyncEnv& env) {
+    const auto desc = env.DescribeTopic(env.Source, SrcTopic);
+    return desc ? desc->GetPartitions().size() : 0;
+}
+
+void SplitSrcPartition(TSchemaSyncEnv& env, ui32 partition) {
+    env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
+        .BeginAlterPartitioningSettings()
+            .MaxActivePartitions(4)
+            .BeginAlterAutoPartitioningSettings()
+                .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings());
+    const ui64 balancer = env.Source.GetDescription(SrcTopic).GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+    env.Source.GetRuntime().SendToPipe(balancer, env.Source.GetSender(),
+        new TEvPQ::TEvPartitionScaleStatusChanged(partition, NKikimrPQ::EScaleStatus::NEED_SPLIT));
+    env.WaitFor([&] { return SrcPartitions(env) > 1; }, "source partition split");
+}
+
+bool HasTargetIssue(const NKikimrReplication::TEvDescribeReplicationResult& desc, const TString& srcPath, TStringBuf reason) {
+    for (const auto& target : desc.GetTargets()) {
+        if (target.GetSrcPath() == srcPath) {
+            for (const auto& issue : target.GetIssues()) {
+                if (TStringBuf(issue.message()).Contains(reason)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+    THashSet<ui64> ids;
+    for (const auto& target : desc.GetTargets()) {
+        ids.insert(target.GetId());
+    }
+    return ids;
+}
+
+bool DstExists(TSchemaSyncEnv& env, const TString& path) {
+    return env.Destination.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
+}
+
+bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
+    return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
+}
+
+// Lists each topic consumer by its public name with no _ydb_replication_consumer marker, as a federated source may.
+class TUnmarkTopicConsumers: public TDecorator {
+public:
+    using TDecorator::TDecorator;
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() == TEvPrivate::TEvSchemaRoundResult::EventType) {
+            for (auto& seen : ev->Get<TEvPrivate::TEvSchemaRoundResult>()->Objects) {
+                if (seen.Kind == TReplication::ETargetKind::Topic) {
+                    for (auto& consumer : seen.Streams) {
+                        consumer = NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer));
+                    }
+                    seen.ReplicationConsumer.clear();
+                }
+            }
+        }
+        return true;
+    }
+};
+
+class TDecoratorInstaller: public TActorRunnableItem::TImpl<TDecoratorInstaller> {
+public:
+    explicit TDecoratorInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {}
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TDecoratorInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Swaps the decorator in on the controller's mailbox: observers miss its self-sent events on real threads.
+template <typename TDecoratorType>
+void DecorateController(TSchemaSyncEnv& env) {
+    auto& runtime = env.Destination.GetRuntime();
+    const auto controller = ResolveTablet(runtime, env.ControllerId);
+    const auto installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller] {
+        auto& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> decorator(new TDecoratorType(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
+        DoActorInit(TActivationContext::ActorSystem(), decorator.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), decorator.Release());
+    }, installed));
+    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TDecoratorInstaller(std::move(installer));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
+}
+
+// Holds the table navigates of one path (the poller's destination describe) while closed;
+// fails the first ones while the fail count lasts.
+class TSchemeCacheGate: public TActor<TSchemeCacheGate> {
+public:
+    static constexpr ui64 ReleaseTag = 0x5c4e;
+
+    TSchemeCacheGate(const TActorId& cache, const TString& path, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> held, std::shared_ptr<std::atomic<ui32>> fail = {})
+        : TActor(&TThis::StateWork)
+        , Cache(cache)
+        , Path(path)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+        , FailCount(fail ? std::move(fail) : std::make_shared<std::atomic<ui32>>(0))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Cache);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet) {
+            auto& request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
+            const bool matches = AnyOf(request->ResultSet, [&](const auto& entry) {
+                return entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
+                    && CanonizePath(entry.Path) == Path;
+            });
+            if (matches && FailCount->load() > 0) {
+                --*FailCount;
+                for (auto& entry : request->ResultSet) {
+                    entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
+                }
+                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+                return;
+            }
+            if (matches && Closed->load()) {
+                Held.push_back(ev);
+                ++*HeldCount;
+                return;
+            }
+        }
+        TActivationContext::Forward(ev, Cache);
+    }
+
+private:
+    const TActorId Cache;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    std::shared_ptr<std::atomic<ui32>> FailCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
+
+struct TGate {
+    TActorId Id;
+    std::shared_ptr<std::atomic<bool>> Closed = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<ui32>> Held = std::make_shared<std::atomic<ui32>>(0);
+    std::shared_ptr<std::atomic<ui32>> Fail = std::make_shared<std::atomic<ui32>>(0);
+
+    void Open(TSchemaSyncEnv& env) {
+        Closed->store(false);
+        env.Destination.GetRuntime().Send(new IEventHandle(Id, env.Destination.GetSender(),
+            new TEvents::TEvWakeup(TSchemeCacheGate::ReleaseTag)));
+    }
+};
+
+// Gates the poller's describe of a legacy destination.
+TGate GateDestinationDescribe(TSchemaSyncEnv& env, const TString& path) {
+    TGate gate;
+    auto& runtime = env.Destination.GetRuntime();
+    gate.Id = runtime.Register(new TSchemeCacheGate(runtime.GetLocalServiceId(MakeSchemeCacheID()), path,
+        gate.Closed, gate.Held, gate.Fail));
+    runtime.RegisterService(MakeSchemeCacheID(), gate.Id);
+    return gate;
+}
+
+// Fails the source's table describes of one path with an unresolved path while closed, as a lagging scheme cache.
+class TSourceDescribeGate: public TActor<TSourceDescribeGate> {
+public:
+    TSourceDescribeGate(const TActorId& cache, const TString& path, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> failed)
+        : TActor(&TThis::StateWork)
+        , Cache(cache)
+        , Path(path)
+        , Closed(std::move(closed))
+        , Failed(std::move(failed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet && Closed->load()) {
+            auto& request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
+            if (request->ResultSet.size() == 1 && request->ResultSet[0].Operation == NSchemeCache::TSchemeCacheNavigate::OpList
+                && CanonizePath(request->ResultSet[0].Path) == Path)
+            {
+                ++*Failed;
+                request->ResultSet[0].Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+                request->ErrorCount = 1;
+                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+                return;
+            }
+        }
+        TActivationContext::Forward(ev, Cache);
+    }
+
+private:
+    const TActorId Cache;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> Failed;
+};
+
+std::optional<TString> HeldError(TSchemaSyncEnv& env, ui64 tid) {
+    const auto rid = env.GetReplicationId();
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Targets t '('HeldError)))))
+    ))", rid, tid)).GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional();
+    if (!row.HasText()) {
+        return std::nullopt;
+    }
+    return row.GetText();
+}
+
+// Pauses the legacy replication; then resumes it in the controller's tables with schema sync on, for the next boot.
+// An ALTER would restore the SchemeShard config without schema sync.
+template <typename TChange>
+void UpgradeWhilePaused(TSchemaSyncEnv& env, ui64 tid, TChange&& change, const TString& extra = {}) {
+    NKikimrSchemeOp::TReplicationDescription state;
+    state.MutableState()->MutablePaused();
+    UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(state), NKikimrScheme::StatusAccepted);
+    env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+    change();
+    const auto rid = env.GetReplicationId();
+    env.LocalQuery(Sprintf(R"((
+        (let r '('('Id (Uint64 '%lu))))
+        (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+        (let s '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+        (return (AsList
+            (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))
+            (UpdateRow 'Targets t '('('DstState (Uint8 '%u))))
+            %s))
+    ))", rid, rid, tid, rid, tid, static_cast<ui32>(TReplication::EState::Ready),
+        static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EDstState::Alter), extra.c_str()));
+    SetControllerSchemaSync(env, true);
+}
+
+// The upgrade: the catalog starts on the next controller boot.
+void StartCatalog(TSchemaSyncEnv& env, bool followTopics = false) {
+    SetControllerSchemaSync(env, true, 0, followTopics);
+    env.RebootController();
+    env.WaitRound();
+    env.WaitRound();
+}
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -224,29 +552,585 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/t1");
         PauseBeforeFirstRound(env);
 
-        const auto rid = env.GetReplicationId();
-        const auto row = env.LocalQuery(Sprintf(R"((
-            (let key '('('Id (Uint64 '%lu))))
-            (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
-        ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
-        NKikimrReplication::TReplicationConfig config;
-        UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
-        UNIT_ASSERT(config.GetSchemaSync().GetEnabled());
-        config.MutableSchemaSync()->SetEnabled(false);
-        TStringBuilder escaped;
-        for (const unsigned char c : config.SerializeAsString()) {
-            escaped << Sprintf("\\x%02x", c);
-        }
-        env.LocalQuery(Sprintf(R"((
-            (let key '('('Id (Uint64 '%lu))))
-            (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
-        ))", rid, escaped.c_str()));
+        SetControllerSchemaSync(env, false);
         UNIT_ASSERT(StoredSchemaSync(env));
 
         env.RebootController();
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
         env.WaitFor([&] { return !StoredSchemaSync(env); }, "fallback reported after the restart");
         AlterSourceEndpoint(env);
+    }
+
+    // A legacy worker error held before the first walk: the fallback leaves no round to decide it.
+    Y_UNIT_TEST(FallbackFailsHeldWorkerError) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1}, "/Root/src/t1");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst"); }, "legacy target");
+        const auto tid = *TargetIds(env.Describe()).begin();
+        env.LocalQuery(Sprintf(R"((
+            (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets t '('('HeldError (Utf8 '"held worker error"))))))
+        ))", env.GetReplicationId(), tid));
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        env.WaitFor([&] { return !env.Describe().HasSchemaSync(); }, "fallback to the plain mode");
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(desc.ShortDebugString(), "held worker error");
+        UNIT_ASSERT(!HeldError(env, tid));
+        const auto state = env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'Replications r '('State)))))
+        ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetUint32();
+        UNIT_ASSERT_VALUES_EQUAL(state, static_cast<ui32>(TReplication::EState::Error)); // durable for the next boot
+    }
+
+    // One held index error among many unadoptable legacy tables: only its own base table confirms it.
+    Y_UNIT_TEST(LegacyHeldIndexErrorAmongUnadoptable) {
+        TVector<TString> creates;
+        for (int i = 1; i <= 5; ++i) {
+            creates.push_back(Sprintf("CREATE TABLE `/Root/src/t%d` (key Uint32, value Utf8, PRIMARY KEY (key),"
+                " INDEX by_value GLOBAL SYNC ON (value));", i));
+        }
+        TSchemaSyncEnv env(false, LegacyFlags(), creates);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 10; }, "legacy targets");
+        ui64 heldTid = 0;
+        const auto legacy = env.Describe();
+        for (const auto& target : legacy.GetTargets()) {
+            if (target.GetSrcPath().StartsWith("/Root/src/t3/")) {
+                heldTid = target.GetId();
+            }
+        }
+        UNIT_ASSERT(heldTid);
+
+        // Paused: no worker runs on the dropped sources.
+        NKikimrSchemeOp::TReplicationDescription paused;
+        paused.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(paused), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        for (int i = 2; i <= 5; ++i) {
+            env.Exec(env.Source, Sprintf("DROP TABLE `/Root/src/t%d`;", i));
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets t '('('HeldError (Utf8 '"held worker error"))))))
+        ))", env.GetReplicationId(), heldTid));
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError();
+        }, "held error confirmed");
+        UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), "held worker error");
+        UNIT_ASSERT_STRING_CONTAINS(desc.GetState().GetError().ShortDebugString(), Sprintf("target #%lu", heldTid));
+        UNIT_ASSERT(!HeldError(env, heldTid));
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString()); // t1 adopted
+    }
+
+    // A controller without the catalog made the targets (rolling upgrade): unmarked destinations, no catalog rows.
+    Y_UNIT_TEST(LegacyTargetsAreAdopted) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key),"
+            " INDEX by_value GLOBAL SYNC ON (value), INDEX by_async GLOBAL ASYNC ON (value));",
+        });
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 2);
+        UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
+
+        StartCatalog(env);
+
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), desc.ShortDebugString());
+
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "later writes");
+
+        // The unmarked destination may be shared with another replication: it is detached, not dropped.
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0;
+        }, "adopted targets follow the source drop");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(DstExists(env, "/Root/dst/t1"));
+    }
+
+    // The legacy discoverer joins child names to the configured root as is: /Root/src//t1.
+    Y_UNIT_TEST(LegacyTargetUnderSlashedRootIsAdopted) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1}, "/Root/src/");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetTargets(0).GetSrcPath(), "/Root/src//t1", desc.ShortDebugString());
+        const auto legacy = TargetIds(desc);
+
+        StartCatalog(env);
+
+        desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+    }
+
+    // The source was re-created while the old controller ran: the legacy target's changefeed is gone.
+    // Without a persisted capability the stream probe would fail on the missing feed before adoption,
+    // which the failed destination describe of the first walk defers past that walk.
+    Y_UNIT_TEST_TWIN(LegacyTargetOfRecreatedSourceIsDetached, UnknownCapability) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+
+        // Paused: the old controller does not fail on the dropped stream.
+        UpgradeWhilePaused(env, *legacy.begin(), [&] {
+            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+            env.Exec(env.Source, CreateT1);
+            env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "new"u);)");
+        }, UnknownCapability ? "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))" : "");
+        auto gate = GateDestinationDescribe(env, "/Root/dst/t1");
+        gate.Fail->store(1);
+        env.RebootController();
+
+        // The stale target leaves; the kept unmarked destination blocks the new table's join.
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || (!AnyOf(desc.GetTargets(), [&](const auto& t) { return legacy.contains(t.GetId()); })
+                && desc.GetSchemaSync().ObjectsSize() == 1
+                && desc.GetSchemaSync().GetObjects(0).GetIssue().Contains("owned by another replication"));
+        }, "the stale target detached");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(gate.Fail->load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+        UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
+    }
+
+    // The first walks list the re-created source but cannot describe it yet: they must not release the stream probe.
+    Y_UNIT_TEST(LegacyTargetWaitsForUndescribedSource) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+
+        UpgradeWhilePaused(env, *legacy.begin(), [&] {
+            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+            env.Exec(env.Source, CreateT1);
+        }, "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))");
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto failed = std::make_shared<std::atomic<ui32>>(0);
+        auto& source = env.Source.GetRuntime();
+        source.RegisterService(MakeSchemeCacheID(), source.Register(new TSourceDescribeGate(
+            source.GetLocalServiceId(MakeSchemeCacheID()), "/Root/src/t1", closed, failed)));
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || desc.GetSchemaSync().GetInitialRoundDone();
+        }, "first walk");
+        for (int i = 0; i < 2 && !desc.GetState().HasError(); ++i) {
+            desc = env.WaitRound();
+        }
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_GT(failed->load(), 0);
+
+        closed->store(false);
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || !AnyOf(desc.GetTargets(), [&](const auto& t) { return legacy.contains(t.GetId()); });
+        }, "the stale target detached");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+    }
+
+    // Adoption deferred by a source index build: Describe names the index.
+    // Paused, so the legacy worker does not fail on the sync index add in ROW mode; the initial walk still runs.
+    Y_UNIT_TEST(LegacyAdoptionShowsBuildingIndex) {
+        using namespace NResourceBroker;
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const auto legacy = TargetIds(env.Describe());
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+
+        // A task holding the whole build queue keeps the source index build from filling.
+        auto& source = env.Source.GetRuntime();
+        const auto edge = source.AllocateEdgeActor();
+        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+        const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(edge)->Get()->QueueConfig;
+        UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
+        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvSubmitTask(
+            "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+        const auto hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(edge)->Get()->TaskId;
+        NYdb::NTable::TTableClient client(env.Source.GetDriver());
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        auto build = session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/t1` ADD INDEX by_value GLOBAL SYNC ON (value);");
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().TableIndexesSize() == 1;
+        }, "source index under build");
+
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || desc.GetSchemaSync().GetInitialRoundDone();
+        }, "initial walk");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const TString issue = desc.GetSchemaSync().GetObjects(0).GetIssue();
+        UNIT_ASSERT_STRING_CONTAINS_C(issue, "by_value", desc.ShortDebugString());
+        UNIT_ASSERT(!build.HasValue());
+
+        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvFinishTask(hold)));
+        const auto built = build.GetValueSync();
+        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
+    }
+
+    // A running table worker fails on the feed of a re-created source before the catalog has classified its target.
+    // A missing feed at worker boot never gets this far: the registar stops on it.
+    Y_UNIT_TEST(LegacyWorkerErrorWaitsForAdoption) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+        const auto tid = *legacy.begin();
+
+        auto gate = GateDestinationDescribe(env, "/Root/dst/t1");
+        gate.Closed->store(true);
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        // The walk is done and waits for the destination describe; the worker still runs.
+        env.WaitFor([&] { return gate.Held->load() > 0; }, "destination describe held");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "old"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]];[[2u];["old"]]])";
+        }, "the worker runs");
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Exec(env.Source, CreateT1);
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || HeldError(env, tid).has_value();
+        }, "worker error held");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(!desc.GetSchemaSync().GetInitialRoundDone(), desc.ShortDebugString());
+
+        gate.Open(env);
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || !AnyOf(desc.GetTargets(), [&](const auto& t) { return t.GetId() == tid; });
+        }, "the stale target detached");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]];[[2u];["old"]]])");
+    }
+
+    // An unanswered destination describe ends with the round's timeout; adoption waits for a later round.
+    Y_UNIT_TEST(LegacyDestinationDescribeTimeoutEndsRound) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const auto legacy = TargetIds(env.Describe());
+
+        auto gate = GateDestinationDescribe(env, "/Root/dst/t1");
+        gate.Closed->store(true);
+        SetControllerSchemaSync(env, true);
+        env.RebootController();
+
+        env.WaitFor([&] { return gate.Held->load() >= 2; }, "a round after the unanswered one", TDuration::Seconds(120));
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(desc.GetSchemaSync().GetInitialRoundDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString()); // pending
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+
+        gate.Open(env);
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetSchemaSync().GetObjectCount() == 1 && desc.GetSchemaSync().ObjectsSize() == 0;
+        }, "adopted", TDuration::Seconds(90));
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+    }
+
+    // A stream created between the poller's describe and its result must not read as a re-created source.
+    Y_UNIT_TEST(LegacyStreamCreatedDuringRoundIsAdopted) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+        const auto tid = *legacy.begin();
+
+        // The legacy controller stopped before creating its stream: the next boot creates it.
+        UpgradeWhilePaused(env, tid, [&] {
+            const auto feed = env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().GetCdcStreams(0).GetName();
+            env.Exec(env.Source, Sprintf("ALTER TABLE `/Root/src/t1` DROP CHANGEFEED `%s`;", feed.c_str()));
+        }, Sprintf("(UpdateRow 'SrcStreams s '('('State (Uint8 '%u))))", static_cast<ui32>(TReplication::EStreamState::Creating)));
+
+        auto gate = GateDestinationDescribe(env, "/Root/dst/t1");
+        gate.Closed->store(true);
+        env.SetCreateStreamLimit(0);
+        env.RebootController();
+
+        // The destination describe follows the source walk: held, the source was described without the stream.
+        env.WaitFor([&] { return gate.Held->load() > 0; }, "destination describe held");
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        const auto rid = env.GetReplicationId();
+        env.WaitFor([&] {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let s '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'SrcStreams s '('State)))))
+            ))", rid, tid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+            return row.GetStruct(0).GetOptional().GetUint32() == static_cast<ui32>(TReplication::EStreamState::Ready);
+        }, "stream ready");
+        gate.Open(env);
+
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.GetSchemaSync().GetObjectCount() == 1 && desc.GetSchemaSync().ObjectsSize() == 0;
+        }, "adopted");
+        env.WaitRound();
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]];[[2u];["b"]]])";
+        }, "the destination kept");
+    }
+
+    // Async indexes the destination lacks are reported whatever the flag says at adoption.
+    Y_UNIT_TEST_TWIN(LegacySkippedIndexesComeFromDestination, IndexReplicatedBefore) {
+        auto flags = LegacyFlags();
+        flags.FeatureFlags.SetEnableAsyncIndexReplication(IndexReplicatedBefore);
+        TSchemaSyncEnv env(false, flags, {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));",
+        });
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const bool dstHasIndex = env.Destination.GetDescription("/Root/dst/t1").GetPathDescription().GetTable().TableIndexesSize() == 1;
+        UNIT_ASSERT_VALUES_EQUAL(dstHasIndex, IndexReplicatedBefore);
+        env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableAsyncIndexReplication(!IndexReplicatedBefore);
+
+        StartCatalog(env);
+
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), !IndexReplicatedBefore,
+            desc.ShortDebugString());
+    }
+
+    // Two legacy replications share an unmarked destination: a source drop of one must not remove it.
+    Y_UNIT_TEST(LegacySharedDestinationSurvivesSourceDrop) {
+        TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
+        const auto rid = env.GetReplicationId();
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src2"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, "CREATE TABLE `/Root/src2/t1` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.CreateLegacyReplication("replication2", "/Root/src2");
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src2/t1` (key, value) VALUES (2u, "b"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["b"]]])"; }, "second replication");
+        UNIT_ASSERT(!HasOwnerMark(env, "/Root/dst/t1"));
+
+        SetControllerSchemaSync(env, true, rid);
+        env.RebootController();
+        env.WaitRound();
+        auto desc = env.WaitRound();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || (desc.TargetsSize() == 0 && desc.GetSchemaSync().GetObjectCount() == 0);
+        }, "source drop followed");
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(DstExists(env, "/Root/dst/t1"));
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src2/t1` (key, value) VALUES (3u, "c"u);)");
+        env.WaitFor([&] {
+            return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["b"]];[[3u];["c"]]])";
+        }, "the other replication still writes");
+    }
+
+    // The legacy controller does not follow partitions: adoption must not take the source count as applied.
+    // A federated source may list our consumer as shared/<name> with the marker cleared: not proof of a new source.
+    Y_UNIT_TEST(LegacyTopicWithUnmarkedPrefixedConsumerKeepsDestination) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+
+        // No adoption until the decorator is in: the controller boots straight into a round.
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto failed = std::make_shared<std::atomic<ui32>>(0);
+        auto& source = env.Source.GetRuntime();
+        source.RegisterService(MakeSchemeCacheID(), source.Register(new TSourceDescribeGate(
+            source.GetLocalServiceId(MakeSchemeCacheID()), SrcTopic, closed, failed)));
+        StartCatalog(env, true);
+        {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 0, desc.ShortDebugString());
+            UNIT_ASSERT_GT(failed->load(), 0);
+        }
+        DecorateController<TUnmarkTopicConsumers>(env);
+        closed->store(false);
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "unrelated"), NMsgBusProxy::MSTATUS_OK); // a new version walks
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        for (int i = 0; i < 600; ++i) {
+            desc = env.Describe();
+            if (desc.GetSchemaSync().ObjectsSize() == 1
+                && desc.GetSchemaSync().GetObjects(0).GetIssue().Contains("Cannot tell whether the source topic"))
+            {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_C(desc.GetSchemaSync().ObjectsSize() == 1
+            && desc.GetSchemaSync().GetObjects(0).GetIssue().Contains("Cannot tell whether the source topic"), desc.ShortDebugString());
+        env.WaitRound();
+        env.WaitRound();
+        desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_C(desc.GetSchemaSync().GetObjects(0).GetState() != NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING,
+            desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+        env.WriteTopic(env.Source, SrcTopic, {"b"});
+        env.WaitFor([&] { return DstEndOffset(env) == 2u; }, "mirror still running");
+    }
+
+    // A source split before the first walk: the legacy mirror is adopted and PQ keeps replaying splits.
+    Y_UNIT_TEST(LegacyTopicSplitBeforeAdoptionIsFollowed) {
+        auto flags = LegacyTopicFlags();
+        flags.FeatureFlags.SetEnableTopicSchemaReplication(true);
+        TSchemaSyncEnv env(false, flags, {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+        SplitSrcPartition(env, 0);
+
+        StartCatalog(env, true);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 1; }, "adopted");
+        env.WriteTopic(env.Source, SrcTopic, {"child"}, 1);
+        env.WaitFor([&] { return DstEndOffset(env, 1) == 1u; }, "child partition mirrored");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+        UNIT_ASSERT_C(!HasTargetIssue(desc, SrcTopic, ""), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+    }
+
+    // Without split replay the poller still describes the legacy topic, so adoption reports why it cannot be followed.
+    Y_UNIT_TEST(LegacyTopicSplitWithoutReplayReportsIssue) {
+        auto flags = LegacyTopicFlags();
+        flags.FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
+        TSchemaSyncEnv env(false, flags, {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
+        SplitSrcPartition(env, 0);
+
+        StartCatalog(env, true);
+        env.WaitFor([&] { return HasTargetIssue(env.Describe(), SrcTopic, "split replay is disabled"); }, "split issue");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+        UNIT_ASSERT_C(HasTargetIssue(desc, SrcTopic, "Source topic cannot be followed"), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
+    }
+
+    Y_UNIT_TEST(LegacyTopicPartitionGrowthFollowedOnAdoption) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(3, 3));
+        UNIT_ASSERT_VALUES_EQUAL(DstPartitions(env), 1);
+
+        StartCatalog(env, true);
+        env.WaitFor([&] { return DstPartitions(env) == 3; }, "destination partitions");
+        env.WriteTopic(env.Source, SrcTopic, {"p2-a"}, 2);
+        env.WaitFor([&] { return DstEndOffset(env, 2) == 1u; }, "new partition mirrored");
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"p2-a"}));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+    }
+
+    // EnableTopicReplication off stops new topic mirrors only: a running legacy mirror is still adopted and followed.
+    Y_UNIT_TEST(LegacyTopicAdoptedWithTopicReplicationDisabled) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings().AlterPartitioningSettings(3, 3));
+        UNIT_ASSERT_VALUES_EQUAL(DstPartitions(env), 1);
+
+        env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableTopicReplication(false);
+        StartCatalog(env, true);
+        env.WaitFor([&] { return DstPartitions(env) == 3; }, "destination partitions");
+        env.WriteTopic(env.Source, SrcTopic, {"p2-a"}, 2);
+        env.WaitFor([&] { return DstEndOffset(env, 2) == 1u; }, "new partition mirrored");
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1, 2), (TVector<TString>{"p2-a"}));
+        env.Exec(env.Source, "CREATE TOPIC `/Root/src/fresh`;");
+        env.WaitRound();
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
+    }
+
+    // A first walk that leaves a table undescribed is not the discovery: rounds go on while paused and it joins.
+    Y_UNIT_TEST(PartialFirstWalkKeepsDiscoveryWhilePaused) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/d");
+        PauseBeforeFirstRound(env);
+
+        auto& runtime = env.Source.GetRuntime();
+        auto armed = std::make_shared<std::atomic<bool>>(true);
+        const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TDescribeGate(proxy, "/Root/src/d/t2", armed)));
+        env.Exec(env.Source, CreateDir);
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Cannot describe /Root/src/d/t2");
+        }, "partial round", TDuration::Seconds(120));
+
+        armed->store(false);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetSchemaSync().GetInitialRoundDone();
+        }, "table joined while paused", TDuration::Seconds(120));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasPaused(), desc.ShortDebugString());
+        UNIT_ASSERT_C(!desc.GetSchemaSync().HasRoundIssue(), desc.ShortDebugString());
     }
 }
 

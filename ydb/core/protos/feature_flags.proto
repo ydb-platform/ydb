@@ -489,10 +489,7 @@ message TFeatureFlags {
     optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
     optional bool EnableAsyncReplicationChecksumCheck = 392 [default = false];
     optional bool EnableIndexShadowDataRepair = 393 [default = false];
-    // (LOGBROKER-10680). Default false is
-    // the legacy zeroing behaviour that undercounted the consumed
-    // write quota.
-    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = true, deprecated = true]; // deprecated: always true
     optional bool EnableColumnShardStats = 395 [default = false];
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool EnableRebuildIndex = 397 [default = false];
@@ -573,4 +570,9 @@ message TFeatureFlags {
     // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
     // Until either layout is complete, handoffs can also restore a missing copy.
     optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Enable only after all nodes support restoring a decommitted group to physical storage.
+    optional bool EnableGroupRecommission = 440 [default = false];
+    // PersQueue cluster discovery returns only the local cluster.
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
 }

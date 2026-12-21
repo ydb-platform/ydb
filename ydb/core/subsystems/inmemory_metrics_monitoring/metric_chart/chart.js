@@ -107,7 +107,12 @@ function formatAxisTime(time,step){const ms=step<MILLISECOND_TICK_MS;return new 
 function formatTooltipTime(time,step){const ms=step<MILLISECOND_TICK_MS,options=timeOptions(ms);return new Date(ms?Math.round(time):Math.floor(time)).toLocaleString(undefined,options&&{year:'numeric',month:'numeric',day:'numeric',...options});}
 export function createMetricChart(chart,options={}){
  const hidden=new Set();
- if(!document.querySelector('link[data-metric-chartkit]')){const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';document.head.append(link);}
+ if(!document.querySelector('link[data-metric-chartkit]')){
+  const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';
+  // A failed link must not prevent a later chart from loading the stylesheet.
+  link.addEventListener('error',()=>link.remove(),{once:true});
+  document.head.append(link);
+ }
  let unmount=null,generation=0;
  let settings={...defaultChartSettings,...options.settings};
  const format=value=>formatMetricValue(value,settings);

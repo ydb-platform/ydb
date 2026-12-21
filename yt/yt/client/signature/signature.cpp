@@ -1,5 +1,7 @@
 #include "signature.h"
 
+#include <yt/yt_proto/yt/client/misc/proto/signature.pb.h>
+
 #include <yt/yt/core/yson/consumer.h>
 
 #include <yt/yt/core/ytree/fluent.h>

@@ -107,9 +107,22 @@ static TString GetTabletInfoUrl(ui64 hiveId, TTabletId tabletId) {
     return TStringBuilder() << "?TabletID=" << hiveId << "&page=TabletInfo&tablet=" << tabletId << "&format=html";
 }
 
+static TString GetFollowerSectionId(TFollowerId followerId) {
+    return TStringBuilder() << "follower-" << followerId;
+}
+
+static TString GetTabletInfoUrl(ui64 hiveId, TFullTabletId tabletId) {
+    TStringBuilder url;
+    url << GetTabletInfoUrl(hiveId, tabletId.first);
+    if (tabletId.second != 0) {
+        url << '#' << GetFollowerSectionId(tabletId.second);
+    }
+    return url;
+}
+
 static TString GetTabletInfoLink(ui64 hiveId, TFullTabletId tabletId) {
     TStringBuilder str;
-    str << "<a href='" << GetTabletInfoUrl(hiveId, tabletId.first) << "'>" << tabletId.first;
+    str << "<a href='" << GetTabletInfoUrl(hiveId, tabletId) << "'>" << tabletId.first;
     if (tabletId.second != 0) {
         str << "." << tabletId.second;
     }
@@ -464,7 +477,7 @@ public:
                 << tabletId.first << "\">"
                 << TTabletTypes::TypeToStr(x.GetLeader().Type)
                 << "</a></td>";
-            out << "<td><a href='" << GetTabletInfoUrl(Self->TabletID(), tabletId.first) << "'>" << tabletId.first << '.' << tabletId.second << "</a></td>";
+            out << "<td><a href='" << GetTabletInfoUrl(Self->TabletID(), tabletId) << "'>" << tabletId.first << '.' << tabletId.second << "</a></td>";
             out << "<td style='text-align:right'>" << x.GetLeader().KnownGeneration << "</td>";
             out << "<td";
             if (x.NodeId == 0) {
@@ -546,7 +559,7 @@ public:
             out << "<td>" << x.Local << "</td>";
             out << "<td>" << x.ServicedDomains << "</td>";
             out << "<td>" << x.GetTabletsScheduled() << "</td>";
-            out << "<td>" << x.GetTabletsTotal() - x.GetTabletsScheduled() << "</td>";
+            out << "<td>" << x.GetTabletsRunning() << "</td>";
             out << "<td>" << GetResourceValuesText(x.ResourceValues) << "</td>";
             out << "<td>" << GetResourceValuesText(x.ResourceTotalValues) << "</td>";
             out << "<td>" << x.NodeTotalUsage << "</td>";
@@ -589,6 +602,7 @@ public:
         TInstant aliveLine = TInstant::Now() - TDuration::Minutes(10);
 
         NJson::TJsonValue& jsonNodes = jsonData["Nodes"];
+        jsonNodes.SetType(NJson::JSON_ARRAY);
         for (TNodeInfo* nodeInfo : nodeInfos) {
             TNodeInfo& node = *nodeInfo;
             TNodeId id = node.Id;
@@ -777,17 +791,34 @@ public:
         out << "</thead>";
 
         out << "<tbody>";
-        for (const auto& pr : Self->Tablets) {
-            TTabletId id = pr.first;
-            const TTabletInfo& tablet = pr.second;
+        const auto renderTablet = [&](const TTabletInfo& tablet) {
+            const auto [tabletId, followerId] = tablet.GetFullTabletId();
+            TStringBuilder id;
+            id << tabletId;
+            if (followerId != 0) {
+                id << "." << followerId;
+            }
 
             out << "<tr>";
-            out << "<td data-text='" << id << "'><a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << id << "'>" << id << "</a>" << GetTabletInfoIcon(Self->TabletID(), id) << "</td>";
+            out << "<td data-text='" << id << "'>";
+            if (followerId == 0) {
+                out << "<a href='" << GetTabletMonRoot(Event.Get()) << "tablets?TabletID=" << tabletId << "'>" << id << "</a>"
+                    << GetTabletInfoIcon(Self->TabletID(), tabletId);
+            } else {
+                out << GetTabletInfoLink(Self->TabletID(), tablet.GetFullTabletId());
+            }
+            out << "</td>";
             out << GetResourceValuesHtml(tablet.GetResourceValues());
             out << "<td>" << tablet.GetUsageImpact() << "</td>";
             out << "<td>" << (tablet.IsPinnedToNode() ? "pinned" : (tablet.IsHighImpact() ? "high-impact" : "")) << "</td>";
             out << "<td>" << EncodeHtmlPcdata(tablet.GetResourceValues().NamedResources.ToString()) << "</td>";
             out << "</tr>";
+        };
+        for (const auto& [id, leader] : Self->Tablets) {
+            renderTablet(leader);
+            for (const auto& follower : leader.Followers) {
+                renderTablet(follower);
+            }
         }
         out <<"</tbody>";
         out << "</table>";
@@ -5808,6 +5839,7 @@ public:
         NJson::TJsonValue result;
         result = MakeFrom(static_cast<const TTabletInfo&>(tablet)); // base properties
         result["Id"] = TStringBuilder() << tablet.GetFullTabletId();
+        result["FollowerId"] = tablet.Id;
         result["FollowerGroupId"] = tablet.FollowerGroup.Id;
         return result;
     }
@@ -5858,11 +5890,15 @@ public:
         "Statistics", "FollowerGroups", "ActorsToNotify", "ActorsToNotifyOnRestart",
     };
     // Id and Type are in the header, Node duplicates NodeId for a running tablet, Events and Followers are rendered as sections
-    static constexpr TStringBuf HIDDEN_FIELDS[] = {"Id", "Type", "Node", "Events", "Followers"};
+    static constexpr TStringBuf HIDDEN_FIELDS[] = {"Id", "FollowerId", "Type", "Node", "Events", "Followers"};
 
     // scalar fields as a two-column table, Events as an event table, Followers as nested sections
     void RenderFields(IOutputStream& out, const NJson::TJsonValue& fields, const TString& title) const {
-        out << "<h4>" << EncodeHtmlPcdata(title) << "</h4>";
+        out << "<h4";
+        if (fields.Has("FollowerId")) {
+            out << " id='" << GetFollowerSectionId(fields["FollowerId"].GetUInteger()) << "'";
+        }
+        out << ">" << EncodeHtmlPcdata(title) << "</h4>";
         out << "<table class='table simple-table2'><tbody>";
         auto renderField = [&](TStringBuf key) {
             out << "<tr><th>" << EncodeHtmlPcdata(TString(key)) << "</th><td>";
@@ -7041,6 +7077,7 @@ public:
                     jsonInfo[name] = value;
                 }
                 NJson::TJsonValue& jsonTablets = json["Tablets"];
+                jsonTablets.SetType(NJson::JSON_MAP);
                 for (const auto& [type, tablets] : node->TabletsRunningByType) {
                     if (tablets.empty()) {
                         continue;
@@ -7058,6 +7095,7 @@ public:
                         jsonTablet["TabletId"] = tablet->GetFullTabletId().first;
                         jsonTablet["TabletIdString"] = ToString(tablet->GetFullTabletId().first);
                         jsonTablet["FollowerId"] = tablet->GetFullTabletId().second;
+                        jsonTablet["State"] = TTabletInfo::EVolatileStateName(tablet->GetVolatileState());
                     }
                 }
                 NJson::TJsonValue& events = json["Events"];
@@ -7101,7 +7139,7 @@ public:
             out << "</tbody>";
             out << "</table>";
             out << "<h4>Tablets</h4>";
-            out << "<p>Running tablets of this node by type, at most " << MaxTablets << " per type are listed in no particular order (use &tablets=N to change).</p>";
+            out << "<p>Starting and running tablets of this node by type (TabletsRunningByType above), at most " << MaxTablets << " per type are listed in no particular order (use &tablets=N to change).</p>";
             out << "<table class='table simple-table2'>";
             out << "<thead><tr><th>Type</th><th>Count</th><th>Tablets</th></tr></thead>";
             out << "<tbody>";
@@ -7116,7 +7154,8 @@ public:
                         out << ", ... " << (tablets.size() - MaxTablets) << " more";
                         break;
                     }
-                    out << (listed++ ? ", " : "") << GetTabletInfoLink(Self->TabletID(), tablet->GetFullTabletId());
+                    out << (listed++ ? ", " : "") << GetTabletInfoLink(Self->TabletID(), tablet->GetFullTabletId())
+                        << " (" << TTabletInfo::EVolatileStateName(tablet->GetVolatileState()) << ")";
                 }
                 out << "</td></tr>";
             }

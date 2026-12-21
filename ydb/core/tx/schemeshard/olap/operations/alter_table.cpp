@@ -294,6 +294,11 @@ public:
             }
         }
 
+        if (auto check = CheckCompactionResourcePool(Transaction.GetAlterColumnTable().GetAlterSchema().GetOptions(), path, context.SS); !check) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, check.GetErrorMessage());
+            return result;
+        }
+
         TProposeErrorCollector errors(*result);
         TEntityInitializationContext iContext(&context);
         std::shared_ptr<ISSEntity> originalEntity = ISSEntity::GetEntityVerified(context, path);

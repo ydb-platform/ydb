@@ -43,6 +43,20 @@ bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) cons
     return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
 }
 
+std::optional<NResourcePool::TPoolSettings> NPrivate::TWorkloadManagerGateway::GetPoolSettings(const TString& databaseId, const TString& poolId) {
+    TSnapshotPtr snapshot = Snapshot_;
+    if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
+        return std::nullopt;
+    }
+    if (snapshot->Pools) {
+        if (const auto it = snapshot->Pools->find(GetPoolKey(databaseId, poolId)); it != snapshot->Pools->end()) {
+            return it->second.Config;
+        }
+    }
+    NActors::TActivationContext::Send(new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, poolId)));
+    return std::nullopt;
+}
+
 NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
     TSnapshotPtr snapshot = Snapshot_;
     if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {

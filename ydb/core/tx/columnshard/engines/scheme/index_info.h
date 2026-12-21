@@ -106,6 +106,7 @@ private:
     std::shared_ptr<NStorageOptimizer::IOptimizerPlannerConstructor> CompactionPlannerConstructor;
     std::shared_ptr<NDataAccessorControl::IManagerConstructor> MetadataManagerConstructor;
     std::optional<TString> ScanReaderPolicyName;
+    TString CompactionResourcePool;
     std::optional<bool> DeduplicationEnabled;
     bool CacheBlobsAfterWrite = false;
     TInsertOptionsPolicy InsertOptions;
@@ -255,6 +256,10 @@ public:
 
     const std::optional<TString>& GetScanReaderPolicyName() const {
         return ScanReaderPolicyName;
+    }
+
+    const TString& GetCompactionResourcePool() const {
+        return CompactionResourcePool;
     }
 
     const std::optional<bool>& GetDeduplicationEnabled() const {

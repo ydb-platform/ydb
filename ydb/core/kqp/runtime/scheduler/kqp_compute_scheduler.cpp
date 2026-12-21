@@ -168,7 +168,8 @@ TQueryPtr TComputeScheduler::EnsureReadQuery(const TPoolPtr& pool, const NHdrf::
     return query;
 }
 
-TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId) {
+TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId,
+    bool requireConfiguredPool) {
     Y_ENSURE(!poolId.empty());
 
     TWriteGuard lock(Mutex);
@@ -185,6 +186,9 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
     } else {
         const auto tree = GetStaticTree();
         const auto configuredPool = NHdrf::NStatic::GetPool(NHdrf::NStatic::GetDatabase(tree, databaseId), poolId);
+        if (requireConfiguredPool && (!configuredPool || !configuredPool->IsLeaf())) {
+            return {};
+        }
         auto database = Root->GetDatabase(databaseId);
         auto pool = database ? std::static_pointer_cast<TPool>(database->GetPool(poolId)) : nullptr;
         Y_ENSURE(pool || configuredPool, "Pool not configured: " << databaseId << "/" << poolId);
@@ -202,7 +206,7 @@ TQueryPtr TComputeScheduler::AddOrUpdateQuery(const NHdrf::TDatabaseId& database
     if (const auto snapshot = Root->GetSnapshot()) {
         if (const auto databaseSnapshot = snapshot->GetDatabase(databaseId)) {
             if (const auto poolSnapshot = databaseSnapshot->GetPool(poolId)) {
-                if (MemoryEnabled && !query->GetSnapshot()) {
+                if ((MemoryEnabled || requireConfiguredPool) && !query->GetSnapshot()) {
                     query->InitSnapshot(*std::static_pointer_cast<NHdrf::NSnapshot::TPool>(poolSnapshot));
                 }
                 return query;

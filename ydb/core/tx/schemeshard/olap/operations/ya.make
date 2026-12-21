@@ -19,6 +19,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/mind/hive
+    ydb/core/resource_pools
     ydb/services/bg_tasks
     ydb/core/tx/schemeshard/olap/operations/alter
 )

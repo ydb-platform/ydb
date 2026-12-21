@@ -16,6 +16,7 @@ private:
     YDB_ACCESSOR(bool, SchemeNeedActualization, false);
     YDB_ACCESSOR_DEF(std::optional<bool>, TieringNeedActualization);
     YDB_ACCESSOR_DEF(std::optional<TString>, ScanReaderPolicyName);
+    YDB_ACCESSOR_DEF(std::optional<TString>, CompactionResourcePool);
     YDB_ACCESSOR_DEF(std::optional<bool>, DeduplicationEnabled);
     YDB_ACCESSOR_DEF(std::optional<bool>, CacheBlobsAfterWrite);
     YDB_ACCESSOR_DEF(std::optional<bool>, InsertOptionsBuildIndexesEnabled);
@@ -33,6 +34,13 @@ public:
 
         if (alterRequest.GetOptions().HasScanReaderPolicyName()) {
             ScanReaderPolicyName = alterRequest.GetOptions().GetScanReaderPolicyName();
+        }
+        if (alterRequest.GetOptions().HasCompactionResourcePool()) {
+            CompactionResourcePool = alterRequest.GetOptions().GetCompactionResourcePool();
+            if (CompactionResourcePool->empty()) {
+                errors.AddError(NKikimrScheme::StatusInvalidParameter, "COMPACTION_RESOURCE_POOL must be nonempty");
+                return false;
+            }
         }
         if (alterRequest.GetOptions().HasDeduplicationEnabled()) {
             DeduplicationEnabled = alterRequest.GetOptions().GetDeduplicationEnabled();
@@ -78,6 +86,9 @@ public:
 
         if (ScanReaderPolicyName) {
             alterRequest.MutableOptions()->SetScanReaderPolicyName(*ScanReaderPolicyName);
+        }
+        if (CompactionResourcePool) {
+            alterRequest.MutableOptions()->SetCompactionResourcePool(*CompactionResourcePool);
         }
         if (DeduplicationEnabled) {
             alterRequest.MutableOptions()->SetDeduplicationEnabled(*DeduplicationEnabled);

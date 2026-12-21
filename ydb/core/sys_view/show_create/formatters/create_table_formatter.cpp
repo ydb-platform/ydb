@@ -2369,6 +2369,13 @@ void TCreateTableFormatter::FormatUpsertOptions(const TString& fullPath, const N
         EscapeValue(options.GetCacheBlobsAfterWrite(), paramsStr);
         del = ", ";
     }
+    if (options.HasCompactionResourcePool()) {
+        paramsStr << del;
+        EscapeName("COMPACTION_RESOURCE_POOL", paramsStr);
+        paramsStr << "=";
+        EscapeString(options.GetCompactionResourcePool(), paramsStr);
+        del = ", ";
+    }
     if (options.HasCompactionPlannerConstructor()) {
         const auto& compactionPlannerConstructor = options.GetCompactionPlannerConstructor();
         if (compactionPlannerConstructor.HasClassName() && !compactionPlannerConstructor.GetClassName().empty()) {

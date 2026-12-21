@@ -1099,67 +1099,6 @@ Y_UNIT_TEST_SUITE(MoveData) {
             NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch);
     }
 
-    Y_UNIT_TEST(MoveCurrentGroupWithFutureAssignment) {
-        struct TStarter : NFake::TStarter {
-            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32) override {
-                auto* info = NFake::TStarter::MakeTabletInfo(tablet, 3);
-                // At generation 2, channel 2 still writes to group 2.
-                info->Channels[2].History.emplace_back(3, 3);
-                return info;
-            }
-        } starter;
-
-        TMyEnvBase env;
-        env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
-            return new NFake::TDummy(tablet, info, env.Edge, TestTabletFlags);
-        }, 0, &starter);
-        env.WaitFor<NFake::TEvReady>();
-
-        UNIT_ASSERT_EQUAL(MoveData(env, {2}), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch);
-        UNIT_ASSERT_EQUAL(MoveData(env, {3}), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch);
-    }
-
-    Y_UNIT_TEST(MoveIntermediateFutureGroup) {
-        struct TStarter : NFake::TStarter {
-            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32) override {
-                auto* info = NFake::TStarter::MakeTabletInfo(tablet, 3);
-                auto& history = info->Channels[2].History;
-                // Group 2 is historical at generation 2 but returns at generation 3.
-                history.emplace_back(2, 3);
-                history.emplace_back(3, 2);
-                history.emplace_back(4, 1);
-                return info;
-            }
-        } starter;
-
-        TMyEnvBase env;
-        auto boot = [&] {
-            env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
-                return new NFake::TDummy(tablet, info, env.Edge, TestTabletFlags);
-            }, 0, &starter);
-            env.WaitFor<NFake::TEvReady>();
-        };
-        auto checkWriteGroup = [&](i64 key, const TString& value, ui32 group, ui32 generation) {
-            env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, key, value)});
-            env.SendSync(new NFake::TEvCompact(101));
-            env.WaitFor<NFake::TEvCompacted>();
-            const auto blobs = LiveExternalBlobs(env, group, value);
-            UNIT_ASSERT_VALUES_EQUAL(blobs.size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(blobs.front().Generation(), generation);
-        };
-
-        boot();
-        // Keep the values inline in the redo log and externalize them during compaction.
-        env.SendSync(new NFake::TEvExecute{new TTxConfigureExternalBlobs(101, 64)});
-        checkWriteGroup(1, TString(300, 'a'), 3, 2);
-        UNIT_ASSERT_EQUAL(MoveData(env, {2}), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch);
-
-        env.SendSync(new TEvents::TEvPoison, false, true);
-        boot();
-        checkWriteGroup(2, TString(300, 'b'), 2, 3);
-        UNIT_ASSERT_EQUAL(MoveData(env, {3}), NKikimrTabletBase::TEvMoveDataResponse::Success);
-    }
-
     Y_UNIT_TEST(DropTableWithPendingCompaction) {
         TMyEnvBase env;
         env.FireDummyTablet(TestTabletFlags);

@@ -64,7 +64,7 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
 }
 
 std::optional<TString> TVacuumLogic::ValidateMoveDataGroups(const THashSet<ui32>& groups) const {
-    return NKikimr::ValidateMoveDataGroups(*Owner->Info(), Executor->Generation(), groups);
+    return NKikimr::ValidateMoveDataGroups(*Owner->Info(), groups);
 }
 
 void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups, bool hasPendingPartSwitches) {

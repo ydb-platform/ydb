@@ -955,7 +955,7 @@ public:
     }
 
     bool ValidateMoveDataGroups(const TSet<ui32>& moveDataGroups, const TActorId& sender) const {
-        if (auto error = NKikimr::ValidateMoveDataGroups(*Info(), Executor()->Generation(), moveDataGroups)) {
+        if (auto error = NKikimr::ValidateMoveDataGroups(*Info(), moveDataGroups)) {
             Send(sender, new TEvTablet::TEvMoveDataResponse(
                 TabletID(), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch, *error));
             return false;

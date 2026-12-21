@@ -9,26 +9,15 @@
 namespace NKikimr {
 
 template<class TGroupSet>
-std::optional<TString> ValidateMoveDataGroups(const TTabletStorageInfo& info, ui32 generation, const TGroupSet& groups) {
+std::optional<TString> ValidateMoveDataGroups(const TTabletStorageInfo& info, const TGroupSet& moveDataGroups) {
+    ui32 channelId = 0;
     for (const auto& channel : info.Channels) {
-        for (auto it = channel.History.rbegin(); it != channel.History.rend(); ++it) {
-            if (groups.contains(it->GroupID)) {
-                TStringBuilder error;
-                error << "Group " << it->GroupID;
-                if (it == channel.History.rbegin()) {
-                    error << " is in latest history entry";
-                } else if (it->FromGeneration > generation) {
-                    error << " is assigned from generation " << it->FromGeneration;
-                } else {
-                    error << " is in use at generation " << generation;
-                }
-                return error << " in channel " << channel.Channel << " for tablet " << info.TabletID;
-            }
-            // Earlier assignments are retired once we reach the effective entry.
-            if (it->FromGeneration <= generation) {
-                break;
-            }
+        if (moveDataGroups.contains(channel.LatestEntry()->GroupID)) {
+            return TStringBuilder() << "Group " << channel.LatestEntry()->GroupID
+                << " is in latest history entry in channel " << channelId
+                << " for tablet " << info.TabletID;
         }
+        ++channelId;
     }
     return std::nullopt;
 }

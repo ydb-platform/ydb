@@ -23,8 +23,11 @@ bool HasParentPathComponent(TStringBuf path) {
 }
 
 TStatus DescribeTable(TTableClient& tableClient, const TString& path, TMaybe<TTableDescription>& out) {
-    auto func = [&path, &out](TSession session) {
-        auto settings = TDescribeTableSettings().WithKeyShardBoundary(true);
+    return DescribeTable(tableClient, path, out, TDescribeTableSettings().WithKeyShardBoundary(true));
+}
+
+TStatus DescribeTable(TTableClient& tableClient, const TString& path, TMaybe<TTableDescription>& out, const TDescribeTableSettings& settings) {
+    auto func = [&path, &out, &settings](TSession session) {
         auto result = session.DescribeTable(path, settings).ExtractValueSync();
 
         if (result.IsSuccess()) {

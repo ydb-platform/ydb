@@ -1933,7 +1933,8 @@ TRestoreResult TRestoreClient::CheckSchema(const TString& dbPath, const TTableDe
     LOG_I("Check schema of " << dbPath.Quote());
 
     TMaybe<TTableDescription> actualDesc;
-    auto descResult = DescribeTable(TableClient, dbPath, actualDesc);
+    const auto settings = TDescribeTableSettings().WithKeyShardBoundary(true).RequestType("dump");
+    auto descResult = DescribeTable(TableClient, dbPath, actualDesc, settings);
     if (!descResult.IsSuccess()) {
         return Result<TRestoreResult>(dbPath, std::move(descResult));
     }

@@ -13105,8 +13105,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const TString headerSectorBefore = image.substr(reuser->Get()->Offset, BlockSize);
         writer.Persist(*reuser->Get(), reuser->Get()->Data.size());
         writer.CompleteWrite(*reuser, false);
-        if (scenario == ESectorReuseScenario::BarrierErase) {
-            // Move the header so the first record is intact and only the barrier suppresses it.
+        if (scenario != ESectorReuseScenario::Rewrite) {
+            // Place the new header outside the batch. With zeroing, only the write sequence
+            // decides who owns the second block. With a barrier, the first record still validates.
             char* chunk = image.Detach();
             memcpy(chunk + TTestContext::ChunkSize - BlockSize, chunk + reuser->Get()->Offset, BlockSize);
             memcpy(chunk + reuser->Get()->Offset, headerSectorBefore.data(), BlockSize);

@@ -94,9 +94,9 @@ class TestSimulator(unittest.TestCase):
     def test_memory_quota(self):
         self.check_transcript(
             [
-                ("limits 4 1000", "ok"),
+                ("limits 4 1000 20", "ok"),
                 ("pool batch 500", "ok"),
-                ("query 1 batch 80", "ok"),
+                ("query 1 batch", "ok"),
                 ("update", "ok"),
                 ("avail 1", "400"),
                 ("mem 1 401 1", "no"),
@@ -130,7 +130,7 @@ class TestSimulator(unittest.TestCase):
             [
                 ("limits 1 1000", "ok"),
                 ("pool batch 500", "ok"),
-                ("query 1 batch 100", "ok"),
+                ("query 1 batch", "ok"),
                 ("task 10 1", "ok"),
                 ("task 20 1", "ok"),
                 ("update", "ok"),
@@ -153,7 +153,7 @@ class TestSimulator(unittest.TestCase):
     def test_memory_demand_precedes_headroom(self):
         self.check_transcript([
             ("limits 1 600", "ok"), ("pool batch 600", "ok"),
-            ("query 1 batch 100", "ok"), ("query 2 batch 100", "ok"),
+            ("query 1 batch", "ok"), ("query 2 batch", "ok"),
             ("demand 1 500", "ok"), ("demand 2 100", "ok"), ("update", "ok"),
             ("avail 1", "500"), ("avail 2", "100"),
             ("demand 1 150", "ok"), ("demand 1 -1", "error .*nonnegative.*"),
@@ -164,9 +164,9 @@ class TestSimulator(unittest.TestCase):
     def test_memory_usage_floors_demand(self):
         self.check_transcript([
             ("limits 1 600", "ok"), ("pool batch 600", "ok"),
-            ("query 1 batch 100", "ok"), ("update", "ok"),
+            ("query 1 batch", "ok"), ("update", "ok"),
             ("demand 1 10", "ok"), ("mem 1 400 0", "ok"),
-            ("query 2 batch 100", "ok"), ("demand 2 600", "ok"), ("update", "ok"),
+            ("query 2 batch", "ok"), ("demand 2 600", "ok"), ("update", "ok"),
             # query 1 holds 400 -> effective demand is 400, so both queries split 600 as 300 / 300
             ("avail 1", "-100"), ("avail 2", "200"),
             ("free 1 350", "ok"), ("update", "ok"),
@@ -176,18 +176,18 @@ class TestSimulator(unittest.TestCase):
 
     def test_idle_pools_do_not_starve_active_headroom(self):
         self.check_transcript([
-            ("limits 4 1000", "ok"),
+            ("limits 4 1000 20", "ok"),
             ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p2 1000", "ok"),
             ("pool p3 1000", "ok"), ("pool p4 1000", "ok"),
-            ("query 1 p0 80", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
+            ("query 1 p0", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
             # Active p0 gets all 1000 instead of splitting headroom with 4 idle pools
             ("avail 1", "800"),
             ("mem 1 500 1", "ok"),
             ("avail 1", "300"),
-            # Second active pool (small demand=10) splits remaining 490 headroom with p0 -> 745 / 255; idle p2..p4 get 0
-            ("query 2 p1 80", "ok"), ("demand 2 10", "ok"), ("update", "ok"),
-            ("avail 1", "96"), ("avail 2", "204"),
-            ("state", r"ok p0:\d+:745:500 p1:\d+:255:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
+            # Second active pool (small demand=10 -> inflated 13) splits remaining 362 headroom with p0 (inflated 625) -> 806 / 194
+            ("query 2 p1", "ok"), ("demand 2 10", "ok"), ("update", "ok"),
+            ("avail 1", "144"), ("avail 2", "155"),
+            ("state", r"ok p0:\d+:806:500 p1:\d+:194:0 p2:\d+:0:0 p3:\d+:0:0 p4:\d+:0:0"),
             # When p1 demands 600, active pools split 500 / 500 while idle p2..p4 stay at 0
             # (query 2 stays isolated from p0's 500 usage and sees its full 80% * 500 = 400 elastic share)
             ("demand 2 600", "ok"), ("update", "ok"),
@@ -200,42 +200,42 @@ class TestSimulator(unittest.TestCase):
 
     def test_cold_start_with_zero_pool_fair_share(self):
         self.check_transcript([
-            ("limits 4 1000", "ok"),
+            ("limits 4 1000 20", "ok"),
             ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p_zero 0", "ok"),
-            ("query 1 p0 80", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
-            # S3.1: idle p1 has MemoryFairShare=0 after B2, but gets MemoryStartShare=500 -> cold start works before update
-            ("query 2 p1 80", "ok"),
+            ("query 1 p0", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
+            # S3.1: idle p1 has AllMemoryFairShare=0 after B2, but gets AllMemoryStartShare=500 (Elastic=400) -> cold start works before update
+            ("query 2 p1", "ok"),
             ("avail 2", "400"),
             ("mem 2 50 0", "ok"),
             ("query_end 2", "ok"),
             # S3.2: saturated p0 (demand=1000, usage=200) -> cold start in p1 works before update
             ("demand 1 1000", "ok"), ("mem 1 200 0", "ok"), ("update", "ok"),
-            ("query 3 p1 80", "ok"),
+            ("query 3 p1", "ok"),
             ("avail 3", "400"),
             ("mem 3 50 0", "ok"),
             ("query_end 3", "ok"),
-            # S3.3: saturated p0 + update ticks BEFORE q4 allocates -> initial demand 300 keeps q4 alive
+            # S3.3: saturated p0 + update ticks BEFORE q4 allocates -> initial demand 300 inflates leaf pool to 375 -> full 300 elastic share
             ("update", "ok"),
-            ("query 4 p1 80 300", "ok"),
+            ("query 4 p1 300", "ok"),
             ("update", "ok"),
-            ("avail 4", "240"),
+            ("avail 4", "300"),
             ("mem 4 50 0", "ok"),
             ("query_end 4", "ok"),
             # S3.4: hard MemoryLimit=0 pool stays strictly refused
-            ("query 5 p_zero 80", "ok"),
+            ("query 5 p_zero", "ok"),
             ("avail 5", "0"),
             ("mem 5 1 0", "no"),
         ])
 
     def test_default_pool_queries_do_not_split_memory_share(self):
         self.check_transcript([
-            ("limits 4 1000", "ok"),
+            ("limits 4 1000 20", "ok"),
             # Configured MemoryLimit=100 on default is ignored; queries share the full node limit
             ("pool default 100", "ok"),
             ("pool p1 1000", "ok"),
-            ("query 1 default 80", "ok"),
-            ("query 2 default 80", "ok"),
-            ("query 3 p1 80", "ok"),
+            ("query 1 default", "ok"),
+            ("query 2 default", "ok"),
+            ("query 3 p1", "ok"),
             ("demand 1 1000", "ok"),
             ("mem 1 200 0", "ok"),
             ("demand 3 100", "ok"),
@@ -257,9 +257,9 @@ class TestSimulator(unittest.TestCase):
 
     def test_default_pool_query_without_prior_pool_command(self):
         self.check_transcript([
-            ("limits 4 1000", "ok"),
-            ("query 2 missing 80", "error .*Pool not configured.*"),
-            ("query 1 default 80 300", "ok"),
+            ("limits 4 1000 20", "ok"),
+            ("query 2 missing", "error .*Pool not configured.*"),
+            ("query 1 default 300", "ok"),
             ("avail 1", "800"),
             ("mem 1 200 0", "ok"),
             ("task 10 1", "ok"),
@@ -276,14 +276,14 @@ class TestSimulator(unittest.TestCase):
             [
                 ("limits 1 500", "ok"),
                 ("pool batch 500", "ok"),
-                ("query 1 batch 100", "ok"),
+                ("query 1 batch", "ok"),
                 ("mem 1 500 0", "ok"),
                 ("free 1 501", "error .*Cannot free 501 bytes: query holds 500.*"),
                 ("free 1 -1", "error .*Bytes must be nonnegative.*"),
                 ("avail 1", "0"),
                 ("query_end 1", "ok"),
                 ("query_end 1", "ok"),
-                ("query 2 batch 100", "ok"),
+                ("query 2 batch", "ok"),
                 ("avail 2", "500"),
                 ("mem 2 500 0", "ok"),
             ]
@@ -294,8 +294,8 @@ class TestSimulator(unittest.TestCase):
             [
                 ("limits 1 1000", "ok"),
                 ("pool batch 1000", "ok"),
-                ("query 1 batch 100", "ok"),
-                ("query 2 batch 100", "ok"),
+                ("query 1 batch", "ok"),
+                ("query 2 batch", "ok"),
                 ("task 10 1", "ok"),
                 ("task 11 1", "ok"),
                 ("task 20 2", "ok"),
@@ -323,9 +323,9 @@ class TestSimulator(unittest.TestCase):
                 ("pool first 500", "ok"),
                 ("pool second 400", "ok"),
                 ("query 1 first invalid", "error .*"),
-                ("query 1 second 100", "ok"),
-                ("query 2 second 101", "error .*Elastic percent must be between 0 and 100.*"),
-                ("query 2 first 100", "ok"),
+                ("query 1 second", "ok"),
+                ("limits 1 1000 101", "error .*MandatoryMemoryReservePercent should be in \\[0, 100\\].*"),
+                ("query 2 first", "ok"),
                 ("at -1", "error .*Timestamp must be nonnegative.*"),
                 ("at 10", "ok"),
                 ("task 10 1", "ok"),
@@ -342,7 +342,7 @@ class TestSimulator(unittest.TestCase):
 
     def test_eof_with_active_tasks(self):
         commands = [
-            "limits 1 1000", "pool batch 500", "query 1 batch 100",
+            "limits 1 1000", "pool batch 500", "query 1 batch",
             "task 10 1", "task 20 1", "update", "start 10", "start 20",
         ]
         replies = self.compare_transports(commands)
@@ -353,7 +353,7 @@ class TestSimulator(unittest.TestCase):
     def test_seed_and_virtual_execution_time(self):
         def delays(duration, seed):
             commands = [
-                "limits 1 1000", "pool batch 500", "query 1 batch 100",
+                "limits 1 1000", "pool batch 500", "query 1 batch",
                 "task 10 1", "task 20 1", "update", "start 10",
                 f"at {duration}", "stop 10", "start 10",
             ]
@@ -374,7 +374,7 @@ class TestSimulator(unittest.TestCase):
         with self.api.instance(17) as first, self.api.instance(17) as second:
             self.assertEqual(first("limits 1 1000"), "ok")
             self.assertEqual(first("pool batch 500"), "ok")
-            self.assertEqual(first("query 1 batch 100"), "ok")
+            self.assertEqual(first("query 1 batch"), "ok")
             self.assertEqual(first("at 100"), "ok")
             self.assertEqual(second("at 50"), "ok")
             self.assertRegex(second("avail 1"), "^error .*Unknown query 1.*$")
@@ -383,16 +383,16 @@ class TestSimulator(unittest.TestCase):
     def test_extended_protocol_pool_attrs_default_mem_force_and_states(self):
         self.check_transcript(
             [
-                ("limits 10 1000", "ok"),
+                ("limits 10 1000 20", "ok"),
                 # Weighted pools with CPU limit & guarantee
                 ("pool heavy 1000 3.0 8 2", "ok"),
                 ("pool light 1000 1.0 4 1", "ok"),
-                ("query 1 heavy 80", "ok"),
-                ("query 2 light 80", "ok"),
+                ("query 1 heavy", "ok"),
+                ("query 2 light", "ok"),
                 ("demand 1 1000", "ok"),
                 ("demand 2 1000", "ok"),
                 # Pool-level default memory consumer without TQuery
-                ("default_mem 10 80", "ok"),
+                ("default_mem 10", "ok"),
                 ("mem 10 200 0", "ok"),
                 ("update", "ok"),
                 # Remaining 800 split 3:1 -> heavy=600, light=200

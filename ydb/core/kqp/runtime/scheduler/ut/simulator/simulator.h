@@ -106,6 +106,9 @@ public:
             auto config = Scheduler.GetStaticTree()->Clone();
             config->TotalCpuLimit = num(1);
             config->TotalMemoryLimit = num(2);
+            if (args.size() > 3) {
+                config->MandatoryMemoryReservePercent = FromString<double>(arg(3));
+            }
             Scheduler.UpdateConfiguration(std::move(config));
             reply << "ok";
         } else if (cmd == "pool") {
@@ -140,14 +143,10 @@ public:
         } else if (cmd == "query") {
             const auto qid = num(1);
             Y_ENSURE(!Memories.contains(qid), "Query already exists " << qid);
-            const auto elasticPercent = FromString<double>(arg(3));
-            Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
-                "Elastic percent must be between 0 and 100");
-            const ui64 initialDemand = args.size() > 4 ? nonNegative(4, "InitialDemand") : 0;
+            const ui64 initialDemand = args.size() > 3 ? nonNegative(3, "InitialDemand") : 0;
             if (arg(2) == NResourcePool::DEFAULT_POOL_ID) {
                 DefaultPool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, arg(2)).get();
             }
-            (void)elasticPercent;
             auto [query, initialMemory] = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
             Memories[qid] = TMemoryEntry{
                 .Memory = std::make_shared<TSchedulableMemory>(query),
@@ -162,10 +161,6 @@ public:
         } else if (cmd == "default_mem") {
             const auto qid = num(1);
             Y_ENSURE(!Memories.contains(qid), "Memory consumer already exists " << qid);
-            const auto elasticPercent = FromString<double>(arg(2));
-            Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
-                "Elastic percent must be between 0 and 100");
-            (void)elasticPercent;
             const TString defaultPoolId(NResourcePool::DEFAULT_POOL_ID);
             auto pool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, defaultPoolId);
             DefaultPool = pool.get();

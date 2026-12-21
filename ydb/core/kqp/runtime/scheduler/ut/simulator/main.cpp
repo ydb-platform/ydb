@@ -2,10 +2,10 @@
 // The clock, the random delays and the wake-ups of the tasks come from the simulation - no actor system.
 //
 // Commands (ids are given by the simulation, bytes and microseconds are integers):
-//   limits <cpu> <bytes>                                   the total limits of the node
+//   limits <cpu> <bytes> [reserve %]                       the total limits and mandatory reserve percent of the node
 //   pool <pool> <bytes | -1> [weight] [cpu_lim | -1] [cpu_guar]  a pool of the only database, -1 = unlimited
-//   query <qid> <pool> <elastic %> [demand]                a query and the memory of its tx (SpillingPercent, optional initial demand)
-//   default_mem <qid> <elastic %>                          a pool-level memory consumer in the default pool without TQuery
+//   query <qid> <pool> [demand]                            a query and the memory of its tx (optional initial demand)
+//   default_mem <qid>                                      a pool-level memory consumer in the default pool without TQuery
 //   query_end <qid>
 //   task <tid> <qid>                                       a schedulable task, woken up by the callback
 //   task_end <tid>                                         stops the task if it executes or is throttled - like PassAway

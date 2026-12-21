@@ -666,7 +666,7 @@ def s16_local_cold_start_across_tick(lib: Path, update_us: int) -> ScenarioMetri
             self.sim.outcomes[self.qid] = self.outcome
             self.sim.active_agents[self.qid] = self
             # Executer registers at HandleReady with InitialMemoryDemand = 0 before shard resolve.
-            self.sim.client.query(self.qid, self.pool, self.elastic_pct, 0)
+            self.sim.client.query(self.qid, self.pool, 0)
             self.sim.schedule_after(self.resolve_delay_us, self._start_local_tasks)
 
         def _start_local_tasks(self) -> None:
@@ -800,8 +800,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("scenarios", nargs="*", help="Scenario keys (e.g. S1 S5 S6). Defaults to all S1-S9.")
     parser.add_argument("--lib", type=Path, default=None, help="Path to libsimulator_api.so")
     parser.add_argument("--update-ms", type=int, default=100, help="UpdateFairShare period in ms (default: 100)")
+    parser.add_argument("--reserve-pct", type=float, default=20.0, help="MandatoryMemoryReservePercent (default: 20)")
     parser.add_argument("--json", type=Path, default=None, help="Optional JSON output path")
     args = parser.parse_args(argv)
+
+    DiscreteEventSim.DEFAULT_MANDATORY_RESERVE_PCT = args.reserve_pct
 
     lib_path = args.lib or find_default_library()
     keys = [k.upper() for k in args.scenarios] if args.scenarios else list(SCENARIOS.keys())

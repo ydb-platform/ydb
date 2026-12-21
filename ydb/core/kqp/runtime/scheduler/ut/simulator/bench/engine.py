@@ -94,8 +94,16 @@ class SimClient:
         self.last_woken = woken
         return reply, woken
 
-    def limits(self, cpu: int, mem_bytes: int) -> None:
-        self.exec(f"limits {cpu} {mem_bytes}", count_call=False)
+    def limits(
+        self,
+        cpu: int,
+        mem_bytes: int,
+        mandatory_reserve_pct: Optional[float] = None,
+    ) -> None:
+        if mandatory_reserve_pct is not None:
+            self.exec(f"limits {cpu} {mem_bytes} {mandatory_reserve_pct:g}", count_call=False)
+        else:
+            self.exec(f"limits {cpu} {mem_bytes}", count_call=False)
 
     def pool(
         self,
@@ -110,11 +118,11 @@ class SimClient:
             count_call=False,
         )
 
-    def query(self, qid: int, pool_id: str, elastic_pct: float = 80.0, initial_demand: int = 0) -> None:
-        self.exec(f"query {qid} {pool_id} {elastic_pct:g} {initial_demand}", count_call=False)
+    def query(self, qid: int, pool_id: str, initial_demand: int = 0) -> None:
+        self.exec(f"query {qid} {pool_id} {initial_demand}", count_call=False)
 
-    def default_mem(self, qid: int, elastic_pct: float = 80.0) -> None:
-        self.exec(f"default_mem {qid} {elastic_pct:g}", count_call=False)
+    def default_mem(self, qid: int) -> None:
+        self.exec(f"default_mem {qid}", count_call=False)
 
     def query_end(self, qid: int) -> list[int]:
         _, woken = self.exec(f"query_end {qid}", count_call=False)
@@ -312,6 +320,8 @@ class ScenarioMetrics:
 class DiscreteEventSim:
     """Deterministic virtual-time discrete-event simulator over SimClient."""
 
+    DEFAULT_MANDATORY_RESERVE_PCT: float = 20.0
+
     def __init__(
         self,
         lib_path: Path | str,
@@ -319,12 +329,16 @@ class DiscreteEventSim:
         total_cpu: int = 8,
         total_memory: int = 1000 * MiB,
         update_period_us: int = 100 * MS,
+        mandatory_reserve_pct: Optional[float] = None,
         seed: int = 17,
     ):
         self.client = SimClient(lib_path, seed=seed)
         self.total_cpu = total_cpu
         self.total_memory = total_memory
         self.update_period_us = update_period_us
+        self.mandatory_reserve_pct = (
+            self.DEFAULT_MANDATORY_RESERVE_PCT if mandatory_reserve_pct is None else mandatory_reserve_pct
+        )
         self.now_us = 0
         self._seq = 0
         self._heap: list[tuple[int, int, Callable[[], None]]] = []
@@ -342,7 +356,11 @@ class DiscreteEventSim:
         self._conv_pred: Optional[Callable[[Sample], bool]] = None
         self.convergence_time_ms: Optional[float] = None
 
-        self.client.limits(total_cpu, total_memory)
+        self.client.limits(
+            total_cpu,
+            total_memory,
+            mandatory_reserve_pct=self.mandatory_reserve_pct,
+        )
 
     def close(self) -> None:
         self.client.close()
@@ -645,7 +663,7 @@ class BaseQueryAgent:
         )
         self.sim.outcomes[self.qid] = self.outcome
         self.sim.active_agents[self.qid] = self
-        self.sim.client.query(self.qid, self.pool, self.elastic_pct, self.initial_demand)
+        self.sim.client.query(self.qid, self.pool, self.initial_demand)
         if self.declared_demand > 0:
             self.sim.client.demand(self.qid, self.declared_demand)
         if self.use_cpu_task:
@@ -1098,9 +1116,9 @@ class DefaultPoolBurst:
         )
         self.sim.outcomes[self.qid] = outcome
         if self.use_query_node:
-            self.sim.client.query(self.qid, "default", self.elastic_pct, 0)
+            self.sim.client.query(self.qid, "default", 0)
         else:
-            self.sim.client.default_mem(self.qid, self.elastic_pct)
+            self.sim.client.default_mem(self.qid)
 
         if self.sim.client.mem(self.qid, self.burst_bytes, optional=False):
             outcome.peak_usage = self.burst_bytes

@@ -1439,7 +1439,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
     }
 
-    Y_UNIT_TEST(RetryGlobalSyncRebuildCancellation) {
+    void TestRetryGlobalSyncRebuildFillingCleanup(bool rejectBackfill) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto schemeShard = TTestTxConfig::SchemeShard;
@@ -1456,7 +1456,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
         TString replacementName;
         size_t cleanupAttempts = 0;
-        auto rejectFirstCancel = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+        auto rejectFirstCleanup = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
             const auto& record = ev->Get()->Record;
             if (ev->Cookie != buildId || record.TransactionSize() != 1 || !record.GetTransaction(0).HasCancelIndexBuild()) {
                 return;
@@ -1472,18 +1472,40 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             ev.Reset();
         });
 
-        TestCancelBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+        auto failBackfill = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (rejectBackfill && record.GetId() == buildId) {
+                record.SetStatus(NKikimrIndexBuilder::EBuildStatus::BUILD_ERROR);
+            }
+        });
+        if (!rejectBackfill) {
+            TestCancelBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+        }
+
         scanBlocker.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);
 
-        const auto cancelled = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
-        UNIT_ASSERT_VALUES_EQUAL_C(cancelled.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED, cancelled.DebugString());
+        const auto failed = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        const auto expectedState = rejectBackfill ? Ydb::Table::IndexBuildState::STATE_REJECTED : Ydb::Table::IndexBuildState::STATE_CANCELLED;
+        UNIT_ASSERT_VALUES_EQUAL_C(failed.GetIndexBuild().GetState(), expectedState, failed.DebugString());
+        if (rejectBackfill) {
+            UNIT_ASSERT_STRING_CONTAINS(failed.DebugString(), "at Filling stage");
+        }
+
         UNIT_ASSERT_VALUES_EQUAL(cleanupAttempts, 2);
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacementName), {NLs::PathNotExist});
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
 
         const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
         UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+    }
+
+    Y_UNIT_TEST(RetryGlobalSyncRebuildCancellation) {
+        TestRetryGlobalSyncRebuildFillingCleanup(/* rejectBackfill */ false);
+    }
+
+    Y_UNIT_TEST(RetryGlobalSyncRebuildAfterBackfillError) {
+        TestRetryGlobalSyncRebuildFillingCleanup(/* rejectBackfill */ true);
     }
 
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {

@@ -5585,13 +5585,14 @@ public:
             const bool waitForCopy = shouldRetry();
             const auto status = record.GetStatus();
             const bool rejected = buildInfo.State == TIndexBuildInfo::EState::Rejection_Applying;
-            const bool canRetryCleanup = rejected
-                ? status != NKikimrScheme::StatusAccepted && buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
-                : buildInfo.IsGlobalSyncRebuild() && (status == NKikimrScheme::StatusResourceExhausted
-                    || status == NKikimrScheme::StatusMultipleModifications);
+            const bool retryTransientFailure = buildInfo.IsGlobalSyncRebuild()
+                && (status == NKikimrScheme::StatusResourceExhausted || status == NKikimrScheme::StatusMultipleModifications);
+            const bool retryReplacementDrop = rejected
+                && buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+                && status != NKikimrScheme::StatusAccepted;
 
             bool retryCleanup = false;
-            if (!waitForCopy && canRetryCleanup) {
+            if (!waitForCopy && (retryTransientFailure || retryReplacementDrop)) {
                 // Keep the build active while the replacement still exists.
                 const auto replacement = TPath::Init(buildInfo.TablePathId, Self).Child(buildInfo.RebuildIndexName);
                 retryCleanup = replacement.IsResolved() && !replacement.IsDeleted() && Self->IsActiveIndexRebuildReplacement(*replacement.Base());

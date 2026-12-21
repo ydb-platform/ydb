@@ -528,17 +528,25 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
             guest = src.read()
         with open(yatest.common.source_path(base + "_manifest.json")) as src:
             functions = json.load(src)["functions"]
-        for length in (251, 252):
-            provider = "a" * length
+
+        def upload_long_provider(provider):
             upload_provider(
                 "native_math",
                 _write_manifest(
                     provider,
-                    file_stem=f"provider_{length}",
+                    file_stem=f"provider_{len(provider)}",
                     module_kind="native",
                     host_exports=[dict(name="host_add", symbol="native_add", params=["i64", "i64"], results=["i64"])],
                 ),
             )
+
+        # The longest temporary KV key must fit even with the part suffix.
+        max_length = 4000 - len("_part_18446744073709551615")
+        with pytest.raises(RuntimeError, match="invalid or reserved native host module name"):
+            upload_long_provider("a" * (max_length + 1))
+        for length in (251, 252, max_length):
+            provider = "a" * length
+            upload_long_provider(provider)
             name = "LongProvider" + str(length)
             wat = yatest.common.output_path(name + ".wat")
             with open(wat, "w") as out:

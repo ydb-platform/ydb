@@ -65,15 +65,19 @@ TUdfStoreService::TUdfStoreService(
 {
 }
 
-bool TUdfStoreService::IsNamePending(const TString& name, EUdfType type) const {
-    auto pred = [&](const TPendingUdf& pending) {
-        return pending.Name == name;
-    };
-    if (type == EUdfType::WASM) {
-        return std::any_of(PendingWasmCompile.begin(), PendingWasmCompile.end(), pred) ||
-               std::any_of(PendingWasmLoad.begin(), PendingWasmLoad.end(), pred);
+bool TUdfStoreService::IsPending(const TUdfModule& udf) const {
+    if (udf.GetType() == EUdfType::WASM) {
+        // A ready replacement can queue behind a loader for the old UID.
+        const auto sameUpload = [&](const TPendingUdf& pending) {
+            return pending.Name == udf.GetName() && pending.Uid == udf.GetUid();
+        };
+        return std::any_of(PendingWasmCompile.begin(), PendingWasmCompile.end(), sameUpload) ||
+               std::any_of(PendingWasmLoad.begin(), PendingWasmLoad.end(), sameUpload);
     }
-    return std::any_of(PendingNativeUdfs.begin(), PendingNativeUdfs.end(), pred);
+    // Native KV reads are keyed by name, independently of the upload UID.
+    return std::any_of(PendingNativeUdfs.begin(), PendingNativeUdfs.end(), [&](const TPendingUdf& pending) {
+        return pending.Name == udf.GetName();
+    });
 }
 
 bool TUdfStoreService::IsLibraryPending(const TString& name) const {
@@ -143,7 +147,7 @@ void TUdfStoreService::EnqueueNativeUdfIfNeeded(const TUdfModule& udf) {
             {"name", name});
         return;
     }
-    if (LoadedUdfs.contains(name) || IsNamePending(name, EUdfType::NATIVE_UNSAFE)) {
+    if (LoadedUdfs.contains(name) || IsPending(udf)) {
         return;
     }
     const bool host = IsNativeHost(udf.GetManifest());
@@ -170,7 +174,7 @@ void TUdfStoreService::EnqueueWasmCompileIfNeeded(const TUdfModule& udf, const T
     if (!AreLibraryDependenciesReady(udf.GetManifest(), snapshot)) {
         return;
     }
-    if (IsNamePending(udf.GetName(), EUdfType::WASM)) {
+    if (IsPending(udf)) {
         return;
     }
     // This node does not decide to compile anything on its own: it reports the
@@ -181,7 +185,7 @@ void TUdfStoreService::EnqueueWasmCompileIfNeeded(const TUdfModule& udf, const T
 
 void TUdfStoreService::EnqueueWasmLoadIfNeeded(const TUdfModule& udf, const TSnapshot* snapshot) {
     const TString& name = udf.GetName();
-    if (LoadedUdfs.contains(name) || IsNamePending(name, EUdfType::WASM)) {
+    if (LoadedUdfs.contains(name) || IsPending(udf)) {
         return;
     }
     // Same snapshot the refresh is applying: CurrentSnapshot is still the previous
@@ -539,6 +543,15 @@ void TUdfStoreService::FetchNextWasmCompile() {
 }
 
 void TUdfStoreService::FetchNextWasmLoad() {
+    // A queued version can be superseded before the active loader finishes.
+    while (!PendingWasmLoad.empty() && CurrentSnapshot) {
+        const auto& pending = PendingWasmLoad.front();
+        const auto* current = CurrentSnapshot->GetUdfByName(pending.Name);
+        if (current && current->GetType() == EUdfType::WASM && current->GetUid() == pending.Uid) {
+            break;
+        }
+        PendingWasmLoad.pop_front();
+    }
     if (PendingWasmLoad.empty()) {
         WasmLoadInProgress = false;
         return;
@@ -678,9 +691,6 @@ void TUdfStoreService::Handle(TEvReadBodyResponse::TPtr& ev) {
             // snapshot changed. Never mark the new version loaded by name or
             // retry the old one. Only one WASM loader runs at a time.
             UnloadWasmUdf(pending.Name);
-            if (current && current->GetType() == EUdfType::WASM) {
-                EnqueueWasmCompileIfNeeded(*current);
-            }
             FetchNextWasmLoad();
             return;
         }

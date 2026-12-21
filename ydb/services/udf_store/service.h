@@ -118,7 +118,7 @@ private:
     THashMap<TString, TString> GapsWithoutController;
     NMonitoring::TDynamicCounters::TCounterPtr GapsWithoutControllerGauge;
 
-    bool IsNamePending(const TString& name, EUdfType type) const;
+    bool IsPending(const TUdfModule& udf) const;
     bool IsLibraryPending(const TString& name) const;
     void EnqueueNativeUdfIfNeeded(const TUdfModule& udf);
     void EnqueueWasmCompileIfNeeded(const TUdfModule& udf, const TSnapshot* snapshot = nullptr);

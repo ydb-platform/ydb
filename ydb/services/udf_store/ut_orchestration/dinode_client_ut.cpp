@@ -357,7 +357,7 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
     }
 
-    Y_UNIT_TEST(LateWasmLoadDoesNotHideReplacement) {
+    void CheckWasmReplacement(bool compileFirst) {
         TDinodeEnv env;
         env.InitializeService();
         const auto manifest = MakeManifest("M");
@@ -369,15 +369,20 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         // The metadata update overtakes the old loader's response.
         env.SendSnapshot({ { .Name = "M", .Uid = "u2" } });
         env.SendAssignment("M", "u2", 43, TestCpuSpec, false, Nothing(), manifest);
-        UNIT_ASSERT_VALUES_EQUAL(env.Failed().size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(env.Failed().front().GetAssignmentId(), 43);
-        UNIT_ASSERT(env.Failed().front().GetStale());
+        UNIT_ASSERT(env.Failed().empty());
 
+        if (compileFirst) {
+            env.ReportCompileResult("M", true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        }
         env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
         env.Settle();
-        env.SendAssignment("M", "u2", 44, TestCpuSpec, false, Nothing(), manifest);
-        env.ReportCompileResult("M", true);
+        if (!compileFirst) {
+            env.ReportCompileResult("M", true);
+        }
         UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().back().GetAssignmentId(), 43);
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
 
         env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
@@ -389,6 +394,36 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         key.SetUid("u2");
         key.SetCpuSpec(TestCpuSpec);
         env.SendToService(ready.release());
+        env.Settle();
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+    }
+
+    Y_UNIT_TEST(LateWasmLoadDoesNotHideReplacement) {
+        CheckWasmReplacement(false);
+    }
+
+    Y_UNIT_TEST(WasmReplacementCompilesWhilePreviousVersionLoads) {
+        CheckWasmReplacement(true);
+    }
+
+    Y_UNIT_TEST(SupersededQueuedWasmLoadIsSkipped) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const auto manifest = MakeManifest("M");
+        for (ui64 id = 1; id <= 3; ++id) {
+            const TString uid = TStringBuilder() << "u" << id;
+            env.SendSnapshot({ { .Name = "M", .Uid = uid } });
+            env.SendAssignment("M", uid, id, TestCpuSpec, false, Nothing(), manifest);
+            env.ReportCompileResult("M", true);
+        }
+        UNIT_ASSERT(env.Failed().empty());
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        // Once u1 finishes, only u3 is still current.
+        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
+        env.Settle();
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
         env.Settle();
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
     }

@@ -40,6 +40,8 @@ from ydb.tests.functional.udf_store.lib.constants import (
 )
 
 _HASH_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
+# kv_volume_tool appends "_part_" and a decimal uint64 for multipart uploads.
+_MAX_PROVIDER_NAME = 4000 - len("_part_") - 20
 
 
 def _uint64(value: int):
@@ -387,7 +389,8 @@ def _do_upload(args) -> str:
             raise RuntimeError("expected a native library manifest with host_exports")
         if (
             udf_name != manifest["module_name"]
-            or not re.fullmatch(r"[a-zA-Z0-9_]{1,4000}", udf_name)
+            or len(udf_name) > _MAX_PROVIDER_NAME
+            or not re.fullmatch(r"[a-zA-Z0-9_]+", udf_name)
             or udf_name in ("env", "wasi_snapshot_preview1")
         ):
             raise RuntimeError("invalid or reserved native host module name")

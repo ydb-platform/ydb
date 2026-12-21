@@ -63,7 +63,9 @@ EWebAssemblyValueType ParseType(const NJson::TJsonValue& value) {
 
 bool IsValidNativeModuleName(TStringBuf name) {
     constexpr size_t MaxKvKeySize = 4000;   // ydb/core/keyvalue/keyvalue_state.cpp
-    return name.size() <= MaxKvKeySize && IsIdentifier(name) && name != "env" && name != "wasi_snapshot_preview1";
+    // kv_volume_tool appends "_part_" and a decimal ui64 to multipart keys.
+    constexpr size_t MaxPartSuffixSize = sizeof("_part_") - 1 + 20;
+    return name.size() <= MaxKvKeySize - MaxPartSuffixSize && IsIdentifier(name) && name != "env" && name != "wasi_snapshot_preview1";
 }
 
 void ValidateNativeModuleName(TStringBuf name) {

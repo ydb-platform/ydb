@@ -314,12 +314,6 @@ void TUdfStoreService::Handle(TEvCompileController::TEvAssignCompile::TPtr& ev) 
         // The same id twice is just a re-delivery and is already accounted for.
         return;
     }
-    if (!isLibrary && IsNamePending(name, EUdfType::WASM)) {
-        // A previous generation is still loading. Claiming an assignment
-        // without queuing a compile would keep its controller slot forever.
-        RejectAssignment(record, "a module of the same name is still loading");
-        return;
-    }
     assignments[name] = TActiveAssignment{
         .AssignmentId = record.GetAssignmentId(),
         .Key = key,
@@ -345,7 +339,8 @@ void TUdfStoreService::Handle(TEvCompileController::TEvAssignCompile::TPtr& ev) 
     for (const auto& libraryUid : record.GetLibraryUids()) {
         libraryUids[libraryUid.GetName()] = libraryUid.GetUid();
     }
-    // Compile the upload chosen by the controller even if our snapshot is behind.
+    // A load of an older version does not occupy a compile slot. Always
+    // enqueue the controller's upload once its assignment has been accepted.
     PendingWasmCompile.push_back(TPendingUdf{
         .Name = name,
         .Uid = key.GetUid(),
@@ -370,7 +365,7 @@ void TUdfStoreService::Handle(TEvCompileController::TEvArtifactReady::TPtr& ev) 
         return;
     }
     const auto* udf = CurrentSnapshot->GetUdfByName(key.GetName());
-    if (!udf || udf->GetUid() != key.GetUid()) {
+    if (!udf || udf->GetType() != EUdfType::WASM || udf->GetUid() != key.GetUid()) {
         // The snapshot has not caught up with the compile that just finished;
         // the next refresh enqueues the load anyway. This event only shortens
         // the wait when the snapshot is already current.

@@ -1569,7 +1569,9 @@ public:
         if (TString tooltip = BuildParamTooltip(field)) {
             // the tooltip is HTML, so it is escaped twice: entities decoded on attribute parsing
             // are rendered as HTML by the bootstrap tooltip (data-html)
-            descriptionIcon = TStringBuilder() << " <span style='cursor:help' data-toggle='tooltip' data-html='true' title='" << EncodeHtmlPcdata(tooltip) << "'>&#9432;</span>";
+            descriptionIcon = TStringBuilder() << " <button type='button' aria-label='Help for " << EncodeHtmlPcdata(field->name())
+                << "' style='cursor:help;border:0;background:transparent;padding:0;font:inherit' data-toggle='tooltip' data-html='true' title='"
+                << EncodeHtmlPcdata(tooltip) << "'>&#9432;</button>";
         }
         return descriptionIcon;
     }
@@ -1920,7 +1922,13 @@ public:
                }
 
                $(function() {
-                   $("[data-toggle='tooltip']").tooltip({container: 'body'});
+                   $("[data-toggle='tooltip']").tooltip({container: 'body'}).on('click', function() {
+                       $(this).tooltip('show');
+                   }).on('keydown', function(event) {
+                       if (event.key === 'Escape') {
+                           $(this).tooltip('hide');
+                       }
+                   });
                    $.each(initialSettings.settings, function(name) {
                        var input = $('#' + name);
                        if (input.length) {
@@ -3512,11 +3520,11 @@ $(document).on('show.bs.modal', '.modal', function() {
 });
 
 function showConfirmationModal(message, onConfirm, onDismiss) {
-    var modal = $('<div class="modal fade" tabindex="-1" role="dialog" data-backdrop="static">'
+    var modal = $('<div class="modal fade" tabindex="-1" role="dialog" aria-label="Confirmation" data-backdrop="static">'
         + '<div class="modal-dialog" role="document">'
         + '<div class="modal-content">'
         + '<div class="modal-header">'
-        + '<button type="button" class="close" data-dismiss="modal">&times;</button>'
+        + '<button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button>'
         + '<h4 class="modal-title">Confirmation</h4>'
         + '</div>'
         + '<div class="modal-body">' + message + '</div>'
@@ -7331,10 +7339,10 @@ public:
                     <div class="key-value-pair">
                         <input type="text" name="key[]" placeholder="key">
                         <input type="text" name="value[]" placeholder="value">
-                        <button type='button' class='glyphicon glyphicon-remove-sign' onclick='removeKeyValuePair(this)' style='border:none'></button>
+                        <button type='button' aria-label='Remove custom parameter' class='glyphicon glyphicon-remove-sign' onclick='removeKeyValuePair(this)' style='border:none'></button>
                     </div>
                 </div>
-                <button type='button' class='glyphicon glyphicon-plus' onclick='addKeyValuePair()' style='border:none'></button>
+                <button type='button' aria-label='Add custom parameter' class='glyphicon glyphicon-plus' onclick='addKeyValuePair()' style='border:none'></button>
             </div>
         )";
 
@@ -7374,7 +7382,7 @@ public:
                     newPair.innerHTML = `
                         <input type="text" name="key[]" placeholder="key">
                         <input type="text" name="value[]" placeholder="value">
-                        <button type='button' class='glyphicon glyphicon-remove-sign' style='border:none' onclick='removeKeyValuePair(this)'></button>
+                        <button type='button' aria-label='Remove custom parameter' class='glyphicon glyphicon-remove-sign' style='border:none' onclick='removeKeyValuePair(this)'></button>
                     `;
                     container.appendChild(newPair);
                 }

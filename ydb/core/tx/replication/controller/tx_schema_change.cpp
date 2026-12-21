@@ -1294,7 +1294,7 @@ public:
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
                 Self->SaveNotReplicatedIndexes(db, key.first, *base, SrcPaths(Event->Get()->NotReplicatedIndexes), ctx);
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
-                    if (index.GetType() != "GlobalSync" || IsIn(Event->Get()->NotReplicatedIndexes, index.GetName())) {
+                    if (index.GetType() != "GlobalSync" || IsIn(SrcPaths(Event->Get()->NotReplicatedIndexes), index.GetName())) {
                         continue;
                     }
 

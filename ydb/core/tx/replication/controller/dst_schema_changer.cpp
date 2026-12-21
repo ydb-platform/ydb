@@ -417,15 +417,22 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 // after a recovered tx keep a recorded index deferred, unless that tx was saved for its build
                 const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name)
                     && name != RecoveredBuildIndex;
-                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name) || recorded
-                        || recoveredBuildPresent)) {
-                    NotReplicatedIndexes.push_back(name);
+                if (skipUnsupported && !syncIndexSupported) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX replication requires global consistency"});
                     continue;
                 }
-                if (skipUnsupported && (added || dropped || HasTableChanges())) {
+                if (skipUnsupported && recorded) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX was left out of an earlier schema change"});
+                    continue;
+                }
+                if (skipUnsupported && recoveredBuildPresent) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX waits for another index build"});
+                    continue;
+                }
+                if (skipUnsupported && (added || dropped || HasTableChanges() || DeferredSyncIndexes.contains(name))) {
                     // e.g. skipped before the row sync index flag: the other changes go on without it
                     DeferredSyncIndexes.insert(name);
-                    NotReplicatedIndexes.push_back(name);
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX combined with other schema changes is not replicated"});
                     continue;
                 }
                 if (added || dropped || HasTableChanges()) {
@@ -447,7 +454,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 return false;
             }
 
-            NotReplicatedIndexes.push_back({name, type == "GlobalAsync"
+            NotReplicatedIndexes.push_back({name, type == "GlobalAsync" && !asyncReplication
                 ? TString("Async index replication is not enabled")
                 : TString(TStringBuilder() << "ADD INDEX of type " << type << " is not replicated")});
         }

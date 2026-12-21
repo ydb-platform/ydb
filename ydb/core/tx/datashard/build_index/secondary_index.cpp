@@ -968,34 +968,41 @@ public:
         const ui64 buildId = request.GetId();
         const ui64 seqNoGeneration = request.GetSeqNoGeneration();
         const ui64 seqNoRound = request.GetSeqNoRound();
-
-        NIceDb::TNiceDb db(txc.DB);
+        const TScanRecord::TSeqNo requested = {seqNoGeneration, seqNoRound};
 
         const auto& scans = Self->BuildIndexScanManager.GetScans();
         if (const auto* old = scans.FindPtr(buildId)) {
             const TScanRecord::TSeqNo current = {old->SeqNoGeneration, old->SeqNoRound};
-            const TScanRecord::TSeqNo requested = {seqNoGeneration, seqNoRound};
             if (requested < current) {
                 return true;
             }
-            if (requested > current) {
-                Self->BuildIndexScanManager.PersistRemove(db, buildId, old->SeqNoGeneration, old->SeqNoRound);
-                Self->PendingBuildIndexFinalResponses.erase(buildId);
-            } else if (old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal)) {
+            if (requested == current
+                && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
+            {
                 FinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
                 FinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
                 return true;
             }
         }
 
-        Self->BuildIndexScanManager.PersistAdd(db, buildId, seqNoGeneration, seqNoRound,
-            static_cast<ui32>(EBuildIndexEventType::SecondaryIndexProgressResponse));
-
         Self->HandleSafe(Ev, ctx);
 
-        if (Ev && !Self->GetScanManager().Has(buildId)) {
-            Self->BuildIndexScanManager.PersistRemove(db, buildId, seqNoGeneration, seqNoRound);
+        // A volatile snapshot wait consumes Ev. Rejected requests leave it intact,
+        // and may leave an older scan running under the same build id.
+        const auto& scanManager = Self->GetScanManager();
+        if (Ev && (!scanManager.Has(buildId) || scanManager.Get(buildId)->SeqNo != requested)) {
+            return true;
         }
+
+        NIceDb::TNiceDb db(txc.DB);
+        if (const auto* old = scans.FindPtr(buildId)) {
+            if (requested > TScanRecord::TSeqNo{old->SeqNoGeneration, old->SeqNoRound}) {
+                Self->BuildIndexScanManager.PersistRemove(db, buildId, old->SeqNoGeneration, old->SeqNoRound);
+                Self->PendingBuildIndexFinalResponses.erase(buildId);
+            }
+        }
+        Self->BuildIndexScanManager.PersistAdd(db, buildId, seqNoGeneration, seqNoRound,
+            static_cast<ui32>(EBuildIndexEventType::SecondaryIndexProgressResponse));
 
         return true;
     }

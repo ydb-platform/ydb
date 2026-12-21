@@ -619,6 +619,74 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.ExpectRows({{100, 93}});
     }
 
+    Y_UNIT_TEST_TWIN(RejectedGeneratedRoundPreservesScanAndTerminal, PreparationError) {
+        TGeneratedColumnScanTest test;
+        auto& runtime = test.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        auto& shard = test.FirstShard();
+        TBlockEvents<TUpload> uploads(runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        runtime.SendToPipe(test.GetShardId(), client, test.MakeScan().Release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("original generated scan upload", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+
+        auto rejectReplacement = [&](ui64 round) {
+            auto request = test.MakeScan(round);
+            auto* column = request->Record.MutableColumnBuildSettings()->mutable_column(0);
+            auto& config = *runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild();
+            const auto maxProgramBytes = config.GetMaxProgramBytes();
+            if (PreparationError) {
+                config.SetMaxProgramBytes(1);
+            } else {
+                column->SetColumnId(3);
+                column->SetColumnName("a");
+            }
+            const auto response = test.SendAndWait(std::move(request));
+            config.SetMaxProgramBytes(maxProgramBytes);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(),
+                PreparationError ? NKikimrIndexBuilder::BUILD_ERROR : NKikimrIndexBuilder::BAD_REQUEST,
+                response.DebugString());
+        };
+
+        rejectReplacement(2);
+        const auto* active = shard.GetScanManager().Get(TGeneratedColumnScanTest::BuildId);
+        UNIT_ASSERT(active);
+        UNIT_ASSERT_VALUES_EQUAL(active->SeqNo.Round, 1u);
+        const auto& durable = shard.GetBuildIndexScanManager().GetScans().at(TGeneratedColumnScanTest::BuildId);
+        UNIT_ASSERT_VALUES_EQUAL(durable.SeqNoRound, 1u);
+
+        // A retry of the original request must leave its one uploader running.
+        runtime.SendToPipe(test.GetShardId(), client, test.MakeScan().Release(), 0, GetPipeConfigWithRetries());
+        rejectReplacement(2);
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        uploads.Stop().Unblock();
+        runtime.WaitFor("original terminal response persisted", [&] {
+            const auto& info = shard.GetBuildIndexScanManager().GetScans().at(TGeneratedColumnScanTest::BuildId);
+            return info.ResponseType == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
+        }, TDuration::Seconds(10));
+        const auto terminal = shard.GetBuildIndexScanManager().GetScans()
+            .at(TGeneratedColumnScanTest::BuildId).FinalProgressRecordSerialized;
+        const auto replay = test.SendAndWait(test.MakeScan());
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrIndexBuilder::DONE);
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetRequestSeqNoRound(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetLastKeyAck(), TSerializedCellVec::Serialize({TCell::Make<ui32>(100)}));
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetMeteringStats().GetUploadRows(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(replay.SerializeAsString(), terminal);
+
+        // Rejection must also preserve an already retained terminal response.
+        rejectReplacement(2);
+        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeScan()).SerializeAsString(), terminal);
+        test.RestartShard();
+        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeScan()).SerializeAsString(), terminal);
+        test.ExpectRows({{100, 93}});
+
+        const auto replacement = test.SendAndWait(test.MakeScan(3));
+        UNIT_ASSERT_VALUES_EQUAL_C(replacement.GetStatus(), NKikimrIndexBuilder::DONE, replacement.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(replacement.GetRequestSeqNoRound(), 3u);
+        test.ExpectRows({{100, 93}});
+    }
+
     Y_UNIT_TEST(FillsUnsetCellsOfExistingRows) {
         TFillIfUnsetTest test;
         test.UpsertRows({{1, 11}, {2, std::nullopt}});

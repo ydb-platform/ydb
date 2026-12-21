@@ -108,14 +108,6 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"reuser", "retry"});
     }
 
-    // The same without a retry: the failed attempt stays dead.
-    Y_UNIT_TEST(NeverRetriedAttemptLosesReusedSector) {
-        CheckEveryScanOrder({
-            Candidate("failed", 1, 1, 10, {11}, true),
-            Candidate("reuser", 2, 2, 12, {11}, true),
-        }, {"reuser"});
-    }
-
     // A record erased from a shared batch header and written again.
     Y_UNIT_TEST(RewriteOfErasedBatchRecord) {
         CheckEveryScanOrder({

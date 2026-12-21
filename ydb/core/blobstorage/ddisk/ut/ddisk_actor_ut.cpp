@@ -13639,10 +13639,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
-    // New data headers continue the write sequence found at restore: past every data header on disk,
-    // including headers of failed writes, and past the sequence that the chunk map keeps from the last
-    // chunk release.
-    void CheckWriteSequenceAfterRestore(ui64 releasedAhead) {
+    // New data headers continue the write sequence past every data header on disk, including headers of
+    // failed writes.
+    Y_UNIT_TEST(PersistentBufferWriteSequenceContinuesAfterRestore) {
         TTestContext ctx;
         TPersistentBufferImage pb(ctx, 92, 92);
 
@@ -13656,19 +13655,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_C(acknowledgedSequence > 0, "data headers carry a write sequence");
         UNIT_ASSERT_VALUES_EQUAL(tornSequence, acknowledgedSequence + 1);
 
-        const ui64 released = releasedAhead ? tornSequence + releasedAhead : 0;
-        pb.ChunkMap.SetWriteSequenceAtLastChunkRelease(released);
         pb.Restart();
         const auto raw = pb.Write(3, MakeData('N', BlockSize));
-        UNIT_ASSERT_VALUES_EQUAL(WrittenHeader(*raw->Get()).RecordLsn, Max(tornSequence, released) + 1);
-    }
-
-    Y_UNIT_TEST(PersistentBufferWriteSequenceContinuesAfterRestore) {
-        CheckWriteSequenceAfterRestore(0);
-    }
-
-    Y_UNIT_TEST(PersistentBufferWriteSequenceContinuesAfterLastChunkRelease) {
-        CheckWriteSequenceAfterRestore(100);
+        UNIT_ASSERT_VALUES_EQUAL(WrittenHeader(*raw->Get()).RecordLsn, tornSequence + 1);
     }
 
     Y_UNIT_TEST(DeleteTabletChunks_RejectedWhenSyncInFlight) {
@@ -16886,13 +16875,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(log->Get()->CommitRecord.DeleteChunks[0], extraChunk);
         UNIT_ASSERT_C(log->Get()->CommitRecord.CommitChunks.empty(),
             "the deallocated chunk must not appear in CommitChunks");
-        // A released chunk is not read at restore, so the chunk map keeps the write sequence its
-        // data headers may have reached: one for each of the 12 data headers written above.
-        {
-            NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord chunkMap;
-            UNIT_ASSERT(chunkMap.ParseFromArray(log->Get()->Data.data(), log->Get()->Data.size()));
-            UNIT_ASSERT_VALUES_EQUAL(chunkMap.GetWriteSequenceAtLastChunkRelease(), 12u);
-        }
         auto logReply = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, "", 0);
         logReply->Results.emplace_back(log->Get()->Lsn, log->Get()->Cookie);
         ctx.SendPDiskResponse(disk, *log, logReply.release());

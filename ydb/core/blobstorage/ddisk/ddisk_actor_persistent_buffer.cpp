@@ -816,8 +816,6 @@ namespace NKikimr::NDDisk {
             // When BatchSize > 1, multiple records share the same header sector (Sectors[0]).
             // MarkOccupied must be called for that sector only once; subsequent records in the
             // same batch must only mark their data sectors.
-            // Header ownership is built from the kept records only: a header whose records were
-            // dropped or replaced by another candidate must not keep its sector referenced.
             for (const auto& [id, pb] : PersistentBuffers) {
                 for (const auto& [lsn, record] : pb.Records) {
                     Y_ABORT_UNLESS(!record.Sectors.empty());

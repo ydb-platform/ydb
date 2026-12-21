@@ -1012,23 +1012,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(copied.GetWritable());
     }
 
-    enum class EProxyChangeStage { Discovery, InFlight, Backoff };
-
-    void CheckProxyReplacementDuringValidation(EProxyChangeStage stage) {
-        using TValidationRequest = NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest;
-        using TValidationResponse = NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse;
-        using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableDefaultFromExpression(true);
-        TEnv env(flags, true, ERuntimeMode::Simulated);
-        auto& runtime = env.GetRuntime();
-        const auto oldProxy = runtime.AllocateEdgeActor();
-        const auto newProxy = runtime.AllocateEdgeActor();
-        TBlockEvents<TValidationRequest> requests(runtime);
-        const auto creator = runtime.Register(CreateDstCreator({
+    TActorId StartExpressionCreator(TEnv<>& env, const TActorId& proxy) {
+        return env.GetRuntime().Register(CreateDstCreator({
             .Parent = env.GetSender(),
             .SchemeShardId = env.GetSchemeshardId("/Root"),
-            .Proxy = oldProxy,
+            .Proxy = proxy,
             .Database = "/Root",
             .PathId = env.GetPathId("/Root"),
             .ReplicationId = 1,
@@ -1037,24 +1025,48 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .SrcPath = "/Root/Source",
             .DstPath = "/Root/Replica",
         }));
+    }
+
+    Ydb::Table::DescribeTableResult MakeSourceWithExpressionDefault(const char* expression) {
+        Ydb::Table::DescribeTableResult table;
+        auto& key = *table.add_columns();
+        key.set_name("key");
+        key.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        table.add_primary_key("key");
+        auto& value = *table.add_columns();
+        value.set_name("value");
+        value.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
+        value.mutable_default_from_expression()->set_expression(expression);
+        return table;
+    }
+
+    enum class EProxyChangeStage { Discovery, InFlight, Backoff };
+
+    void CheckProxyReplacementDuringValidation(EProxyChangeStage stage) {
+        using TValidationRequest = NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest;
+        using TValidationResponse = NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse;
+        using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
+        using TDescribeRequest = TEvYdbProxy::TEvDescribeTableRequest;
+        constexpr auto oldExpression = "RandomNumber(1) * 0ul + 10ul";
+        constexpr auto newExpression = "RandomNumber(1) * 0ul + 20ul";
+
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableDefaultFromExpression(true);
+        TEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto oldProxy = runtime.AllocateEdgeActor();
+        const auto newProxy = runtime.AllocateEdgeActor();
+        TBlockEvents<TValidationRequest> requests(runtime);
+        const auto creator = StartExpressionCreator(env, oldProxy);
         runtime.EnableScheduleForActor(creator);
 
-        const auto describe = [&](TActorId proxy, const char* text) {
-            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
-            Ydb::Table::DescribeTableResult table;
-            auto& key = *table.add_columns();
-            key.set_name("key");
-            key.mutable_type()->set_type_id(Ydb::Type::UINT64);
-            table.add_primary_key("key");
-            auto& value = *table.add_columns();
-            value.set_name("value");
-            value.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
-            value.mutable_default_from_expression()->set_expression(text);
+        const auto replyDescribe = [&](const TDescribeRequest::TPtr& request, const TActorId& proxy, const char* expression) {
             const auto& settings = std::get<NYdb::NTable::TDescribeTableSettings>(request->Get()->GetArgs());
             runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), settings), 0, request->Cookie));
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), MakeSourceWithExpressionDefault(expression), settings), 0, request->Cookie));
         };
-        describe(oldProxy, "RandomNumber(1) * 0ul + 10ul");
+        const auto oldDescribe = runtime.GrabEdgeEvent<TDescribeRequest>(oldProxy);
+        replyDescribe(oldDescribe, oldProxy, oldExpression);
         runtime.WaitFor("old validation request", [&] { return !requests.empty(); });
         const auto cookie = requests.front()->Cookie;
         const auto compiler = requests.front()->Recipient;
@@ -1076,9 +1088,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
 
         runtime.Send(new IEventHandle(creator, env.GetSender(), new TEvPrivate::TEvUpdateYdbProxy(newProxy)));
-        describe(newProxy, "RandomNumber(1) * 0ul + 20ul");
+        const auto newDescribe = runtime.GrabEdgeEvent<TDescribeRequest>(newProxy);
+        if (stage == EProxyChangeStage::InFlight) {
+            TBlockEvents<TDescribeRequest> repeated(runtime, [creator, newProxy](const auto& ev) {
+                return ev->Sender == creator && ev->GetRecipientRewrite() == newProxy;
+            });
+            runtime.Send(new IEventHandle(creator, compiler,
+                new TEvents::TEvUndelivered(TValidationRequest::EventType, TEvents::TEvUndelivered::Disconnected), 0, cookie));
+            runtime.SimulateSleep(TDuration::Seconds(11));
+            UNIT_ASSERT_C(repeated.empty(), "Old validation undelivery restarted the new description");
+        }
+
+        replyDescribe(newDescribe, newProxy, newExpression);
         retry.Stop().Unblock();
         discovery.Stop().Unblock();
+
         auto stale = MakeHolder<TValidationResponse>();
         stale->Record.SetStatus(Ydb::StatusIds::SUCCESS);
         stale->Record.MutableResult()->AddColumns()->SetName("value");
@@ -1097,7 +1121,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto& columns = replica.GetPathDescription().GetTable().GetColumns();
         const auto* value = FindIfPtr(columns, [](const auto& column) { return column.GetName() == "value"; });
         UNIT_ASSERT(value && value->HasDefaultFromExpression());
-        UNIT_ASSERT_VALUES_EQUAL(value->GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 20ul");
+        UNIT_ASSERT_VALUES_EQUAL(value->GetDefaultFromExpression().GetExprText(), newExpression);
     }
 
     Y_UNIT_TEST(ProxyReplacementDuringValidationDiscovery) {
@@ -1118,18 +1142,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         TEnv env(flags);
         auto& runtime = env.GetRuntime();
         const auto proxy = runtime.AllocateEdgeActor();
-        const auto creator = runtime.Register(CreateDstCreator({
-            .Parent = env.GetSender(),
-            .SchemeShardId = env.GetSchemeshardId("/Root"),
-            .Proxy = proxy,
-            .Database = "/Root",
-            .PathId = env.GetPathId("/Root"),
-            .ReplicationId = 1,
-            .TargetId = 1,
-            .Kind = TReplication::ETargetKind::Table,
-            .SrcPath = "/Root/Source",
-            .DstPath = "/Root/Replica",
-        }));
+        const auto creator = StartExpressionCreator(env, proxy);
         const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
 
         Ydb::Table::DescribeTableResult source;

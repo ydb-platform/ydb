@@ -15,6 +15,7 @@
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/console_config.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -437,7 +438,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         ctx.Schedule(deadline, new TEvColumnExpressionTimeout(cookie));
 
         using EMode = TValidationClient::ERouteMode;
-        const auto mode = std::exchange(DiscoverColumnExpressionService, false) ? EMode::BoardOnly : EMode::PreferLocal;
+        const auto mode = std::exchange(ForceBoardLookupOnRetry, false) ? EMode::BoardOnly : EMode::PreferLocal;
         HandleColumnExpressionStep(ctx, ColumnExpressionValidation.Begin(ctx, {CanonizePath(Database), deadline, cookie, mode}, schema));
     }
 
@@ -447,6 +448,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
             return HandleColumnExpressionStep(ctx, std::move(step));
         }
+
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvColumnExpressionTimeout, HandleColumnExpressionTimeout);
             hFunc(TEvents::TEvWakeup, Handle);
@@ -464,12 +466,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
             step = ColumnExpressionValidation.Dispatch(ctx);
         }
+
         if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
-            DiscoverColumnExpressionService = failure->IsLocalKqpUnavailable();
+            ForceBoardLookupOnRetry = failure->IsLocalKqpUnavailable();
             const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
                 ? TString("No KQP node found for replication database") : failure->GetErrorMessage();
             return RetryColumnExpressions(failure->Status, error);
         }
+
         if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
             ++RetryGeneration;
             PrepareCreateTable(std::move(PendingTableScheme), &success->Columns);
@@ -1397,6 +1401,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        // The validation state consumes delivery failures for its own attempt.
+        if (ev->Get()->SourceType == NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest::EventType) {
+            return;
+        }
+
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
         Retry();
@@ -1528,7 +1537,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             ColumnExpressionValidation.Stop(TActivationContext::AsActorContext());
             ++RetryGeneration;
             ColumnExpressionValidationBackoff.Reset();
-            DiscoverColumnExpressionService = false;
+            ForceBoardLookupOnRetry = false;
             PendingTableScheme.Clear();
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
@@ -1726,7 +1735,7 @@ private:
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
     TValidationClient ColumnExpressionValidation;
-    bool DiscoverColumnExpressionService = false;
+    bool ForceBoardLookupOnRetry = false;
     TBackoff ColumnExpressionValidationBackoff{TDuration::Seconds(10), TDuration::Minutes(1)};
     Ydb::Table::CreateTableRequest PendingTableScheme;
     NKikimrSchemeOp::TModifyScheme TxBody;

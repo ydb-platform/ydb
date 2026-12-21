@@ -61,8 +61,8 @@ public:
         return Controller->GetTheOnlyShard()->GetOperationsManager().GetLockVerified(lockId);
     }
 
-    std::unique_ptr<TShardReader> StartLockingScan(ui64 lockId, ui64 tableId = TableId) {
-        auto reader = std::make_unique<TShardReader>(Runtime, TTestTxConfig::TxTablet0, tableId, Snapshot);
+    std::unique_ptr<TShardReader> RegisterLockingScan(ui64 lockId, const NOlap::TSnapshot& snapshot, ui64 tableId = TableId) {
+        auto reader = std::make_unique<TShardReader>(Runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
         reader->SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
         reader->AddRange(MakeTestRange({ 1, 1 }, true, true, Table.Pk));
         const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId](const auto& ev) {
@@ -71,11 +71,28 @@ public:
             ev->Get()->Record.SetLockTxId(lockId);
         });
         reader->StartScanner();
+        Runtime.WaitFor("scan registered its read range", [&] {
+            const auto* lock = Controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId);
+            return lock && lock->HasReadLockForTable(TSchemeShardLocalPathId::FromRawValue(tableId));
+        }, TDuration::Seconds(10));
+        return reader;
+    }
+
+    std::unique_ptr<TShardReader> StartLockingScan(ui64 lockId, ui64 tableId = TableId) {
+        auto reader = RegisterLockingScan(lockId, Snapshot, tableId);
         UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
         UNIT_ASSERT(!reader->IsError());
-        UNIT_ASSERT(GetLock(lockId).HasReadLockForTable(TSchemeShardLocalPathId::FromRawValue(tableId)));
         UNIT_ASSERT(!GetLock(lockId).IsBroken());
         return reader;
+    }
+
+    bool ReadLockBrokenAt(const NOlap::TSnapshot& snapshot, ui64 tableId = TableId) {
+        const auto lockId = TxId++;
+        auto reader = RegisterLockingScan(lockId, snapshot, tableId);
+        UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
+        UNIT_ASSERT(!reader->IsError());
+        ReadRows(*reader);
+        return GetLock(lockId).IsBroken();
     }
 
     void WriteUnderLock(ui64 lockId) {
@@ -269,6 +286,59 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         shard.ReadRows(*shard.StartLockingScan(lockId, copyId));
         shard.Truncate(3);
         UNIT_ASSERT(!shard.GetLock(lockId).IsBroken());
+    }
+
+    Y_UNIT_TEST(LateReadLockAtTruncateBoundary) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto truncate = shard.Truncate();
+        UNIT_ASSERT(shard.ReadLockBrokenAt(truncate.GetPreviousSnapshot()));
+        UNIT_ASSERT(shard.ReadLockBrokenAt(truncate));
+        UNIT_ASSERT(!shard.ReadLockBrokenAt({ truncate.GetPlanStep(), truncate.GetTxId() + 1 }));
+    }
+
+    Y_UNIT_TEST(LateReadLockOnEmptyTruncatedTable) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        const ui64 emptyTable = TableId + 1;
+        const auto create = TTestSchema::CreateTableTxBody(emptyTable, shard.Table.Standalone, shard.Table.Schema, shard.Table.Pk, {}, 1);
+        Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, create, shard.TxId++));
+        const auto txId = shard.TxId++;
+        const auto step = SetupSchema(shard.Runtime, shard.Sender, TruncateTableTxBody(emptyTable, 2), txId);
+        UNIT_ASSERT(shard.ReadLockBrokenAt({ step, txId }, emptyTable));
+    }
+
+    Y_UNIT_TEST(LateReadLockBeforeTruncateComplete) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto truncate = shard.ProposeTruncate();
+        auto commits = shard.BlockCommitCompletion();
+        shard.ExecutePlannedTruncate(truncate);
+
+        const auto lockId = shard.TxId++;
+        auto reader = shard.RegisterLockingScan(lockId, shard.Snapshot);
+        UNIT_ASSERT(shard.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastCompletedTx() < truncate);
+        UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
+        commits.Stop().Unblock();
+        UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
+        UNIT_ASSERT(!reader->IsError());
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 1);
+    }
+
+    Y_UNIT_TEST(LateReadLockAfterTruncateRestart) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        shard.Truncate();
+        shard.WriteAndCommit(TableId, { 600, 610 });
+        shard.Truncate(3);
+        shard.Reboot();
+        UNIT_ASSERT(shard.ReadLockBrokenAt(shard.Snapshot));
+    }
+
+    Y_UNIT_TEST(LateReadLockOnCopySurvivesSourceTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const ui64 copyId = TableId + 1;
+        Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, TTestSchema::CopyTableTxBody(TableId, copyId, 2), shard.TxId++));
+        const auto truncate = shard.Truncate(3);
+        UNIT_ASSERT(!shard.ReadLockBrokenAt(truncate, copyId));
     }
 
     Y_UNIT_TEST(FullLoadRestoresVisibilityBetweenTruncates) {

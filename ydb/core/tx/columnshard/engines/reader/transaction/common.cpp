@@ -17,10 +17,22 @@ const TVersionedPresetSchemas& GetVersionedSchemas(NColumnShard::TColumnShard& s
 
 void RegisterScanReadRange(NColumnShard::TColumnShard& shard, ui64 lockId, const TScanTarget& target) {
     const auto& table = *target.TableMetadataAccessor;
+    const auto pathId = table.GetPathIdVerified();
     const auto schema = table.GetSnapshotSchemaVerified(GetVersionedSchemas(shard), target.Snapshot);
-    auto event = std::make_shared<NTxInteractions::TEvReadStartWriter>(
-        table.GetPathIdVerified(), schema->GetIndexInfo().GetPrimaryKey(), target.PKRangesFilter);
-    shard.GetOperationsManager().AddEventForLock(lockId, event);
+    auto event = std::make_shared<NTxInteractions::TEvReadStartWriter>(pathId, schema->GetIndexInfo().GetPrimaryKey(), target.PKRangesFilter);
+    auto& operations = shard.GetOperationsManager();
+    operations.AddEventForLock(lockId, event);
+
+    const auto& tables = shard.GetTablesManager();
+    const auto* index = tables.GetPrimaryIndexAsOptional<TColumnEngineForLogs>();
+    const auto granule = index ? index->GetGranuleOptional(pathId.InternalPathId) : nullptr;
+    if (!granule) {
+        return;
+    }
+    const auto truncate = granule->GetLastTruncate();
+    if (truncate && target.Snapshot <= *truncate && !tables.GetCopyVersionOptional(pathId.SchemeShardLocalPathId)) {
+        operations.GetLockVerified(lockId).SetBroken();
+    }
 }
 
 bool IsScanLockActive(const NColumnShard::TColumnShard& shard, ui64 lockId, const std::shared_ptr<NColumnShard::TLockSharingInfo>& scanLock) {

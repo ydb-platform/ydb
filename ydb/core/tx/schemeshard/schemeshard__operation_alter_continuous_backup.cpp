@@ -222,9 +222,9 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
 
         const auto pqParams = NCdc::MakeCdcPqPartParams(createCdcStreamOp, partitions.size(),
             newStreamPath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
-        quota.Add(0, 0); // stream
-        quota.Add(TTableInfo::ShardsToCreate(schema), 0);
-        quota.Add(pqParams.ShardsToCreate(), pqParams.TotalGroupCount);
+        quota.Add(newStreamPath, 0, 0);
+        quota.Add(backupTablePath, TTableInfo::ShardsToCreate(schema), 0);
+        quota.Add(newTopicPath, pqParams.ShardsToCreate(), pqParams.TotalGroupCount);
     } else if (cbOp.GetActionCase() == NKikimrSchemeOp::TAlterContinuousBackup::kStop) {
         NKikimrSchemeOp::TAlterCdcStream alterCdcStreamOp;
         alterCdcStreamOp.SetTableName(tableName);
@@ -237,14 +237,15 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
     return true;
 }
 
-void TIncrBackupQuota::Add(ui64 shards, ui64 pqPartitions) {
+void TIncrBackupQuota::Add(const TPath& path, ui64 shards, ui64 pqPartitions) {
     ++Paths;
+    ++NewChildren[path.Parent().PathString()];
     Shards += shards;
     PqPartitions += pqPartitions;
     MaxPathShards = Max(MaxPathShards, shards);
 }
 
-bool CheckIncrBackupQuota(TOperationId opId, const TPath& path, const TIncrBackupQuota& quota, TVector<ISubOperation::TPtr>& result) {
+bool CheckIncrBackupQuota(TOperationId opId, const TPath& path, const TIncrBackupQuota& quota, TOperationContext& context, TVector<ISubOperation::TPtr>& result) {
     // Parts make direct writes on propose, so a limit hit by a later part cannot be undone
     const auto checks = path.Check();
     checks
@@ -267,6 +268,26 @@ bool CheckIncrBackupQuota(TOperationId opId, const TPath& path, const TIncrBacku
         return false;
     }
 
+    // Tables of a collection share destination dirs, and MkDir parts already created them
+    const ui64 maxChildren = path.DomainInfo()->GetSchemeLimits().MaxChildrenInDir;
+    for (const auto& [parent, delta] : quota.NewChildren) {
+        const auto parentPath = TPath::Resolve(parent, context.SS);
+        ui64 children = 0;
+        if (parentPath.IsResolved() && !parentPath.IsDeleted()) {
+            children = parentPath.Base()->GetAliveChildren() - parentPath.Base()->GetBackupChildren();
+        }
+
+        if (children + delta > maxChildren) {
+            result = {CreateReject(opId, NKikimrScheme::StatusResourceExhausted, TStringBuilder()
+                << "children count limit exceeded"
+                << ", path: " << parent
+                << ", limit: " << maxChildren
+                << ", children: " << children
+                << ", delta: " << delta)};
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -279,7 +300,7 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
 
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
     const auto tablePath = workingDirPath.Child(tx.GetAlterContinuousBackup().GetTableName(), TPath::TSplitChildTag{});
-    return CheckIncrBackupQuota(opId, tablePath, quota, result);
+    return CheckIncrBackupQuota(opId, tablePath, quota, context, result);
 }
 
 TVector<ISubOperation::TPtr> CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TOperationContext& context) {

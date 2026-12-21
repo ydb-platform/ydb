@@ -307,7 +307,7 @@ TVector<ISubOperation::TPtr> CreateBackupIncrementalBackupCollection(TOperationI
         }
     }
 
-    if (!CheckIncrBackupQuota(opId, bcPath, quota, result)) {
+    if (!CheckIncrBackupQuota(opId, bcPath, quota, context, result)) {
         return result;
     }
 

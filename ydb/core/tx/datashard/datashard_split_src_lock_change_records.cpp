@@ -64,22 +64,17 @@ ui64 FindRecordDstTabletId(
         primaryKey.push_back(cells.GetCells()[it - tags.begin()]);
     }
 
-    for (const auto& dst : dstRanges) {
-        if (ComparePrefixBorders(table.KeyColumnTypes,
+    const auto owner = FindIf(dstRanges, [&](const TSplitDstRange& dst) {
+        return ComparePrefixBorders(table.KeyColumnTypes,
                 primaryKey, PrefixModeLeftBorderInclusive,
-                dst.Range.From.GetCells(), PrefixModeLeftBorderInclusive) < 0)
-        {
-            continue;
-        }
-        if (!dst.Range.To.GetCells()
-            || ComparePrefixBorders(table.KeyColumnTypes,
-                primaryKey, PrefixModeLeftBorderInclusive,
-                dst.Range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0)
-        {
-            return dst.TabletId;
-        }
-    }
-    return 0;
+                dst.Range.From.GetCells(), PrefixModeLeftBorderInclusive) >= 0
+            && (!dst.Range.To.GetCells()
+                || ComparePrefixBorders(table.KeyColumnTypes,
+                    primaryKey, PrefixModeLeftBorderInclusive,
+                    dst.Range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0);
+    });
+    Y_ENSURE(owner != dstRanges.end(), "Staged index record key is outside of all split destination ranges");
+    return owner->TabletId;
 }
 
 NKikimrTxDataShard::TLockChangeRecordsPage BuildLockChangeRecordsPage(TSelectedLockChangeRecords selected) {
@@ -116,7 +111,7 @@ public:
         , DstRanges(BuildSplitDstRanges(*ds->SrcSplitDescription))
     {}
 
-    TTxType GetTxType() const override { return TXTYPE_SPLIT_REPLICATION_SOURCE_OFFSETS; }
+    TTxType GetTxType() const override { return TXTYPE_READ_LOCK_CHANGE_RECORDS_PAGE; }
     bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
@@ -126,7 +121,7 @@ public:
             return true;
         }
         const ui64 maxBytes = request.HasMaxBytes()
-            ? Min(MaxLockChangeRecordsPageBytes, request.GetMaxBytes())
+            ? Min(MaxLockChangeRecordsPageBytes, Max<ui64>(1, request.GetMaxBytes()))
             : MaxLockChangeRecordsPageBytes;
         auto selected = SelectLockChangeRecordsForDst(*Self, txc.DB, DstRanges, request.GetDstTabletId(), request.GetCursor(), maxBytes);
         if (!selected) {

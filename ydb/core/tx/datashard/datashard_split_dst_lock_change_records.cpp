@@ -108,7 +108,7 @@ public:
         , Continuation(std::move(continuation))
     {}
 
-    TTxType GetTxType() const override { return TXTYPE_SPLIT_REPLICATION_SOURCE_OFFSETS; }
+    TTxType GetTxType() const override { return TXTYPE_SAVE_LOCK_CHANGE_RECORDS_PAGE; }
     bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
@@ -140,7 +140,8 @@ void TDataShard::TransferLockChangeRecords(ui64 srcTabletId) {
             Execute(new TTxSaveLockChangeRecordsPage(this, srcTabletId, std::move(page), std::move(continuation)));
         });
         if (IsLockChangeRecordsTransferFinished(srcTabletId)) {
-            ApplySplitSnapshot(std::move(LockChangeRecordsTransfers.at(srcTabletId).Snapshot), ActorContext());
+            auto snapshot = std::move(LockChangeRecordsTransfers.at(srcTabletId).Snapshot);
+            ApplySplitSnapshot(std::move(snapshot), ActorContext());
             co_return;
         }
     }

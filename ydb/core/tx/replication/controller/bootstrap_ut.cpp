@@ -267,7 +267,7 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 }
 
 Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
-    Y_UNIT_TEST_QUAD(ShouldRejectInitialScanWhenReplicaLeftByDrop, ByDirectory, Global) {
+    Y_UNIT_TEST_TWIN(ShouldRejectGlobalInitialScanWhenReplicaLeftByDrop, ByDirectory) {
         // given
         NTestHelpers::TFeatureFlags flags;
         flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
@@ -284,9 +284,9 @@ Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
             const char* suffix = ByDirectory ? "" : "/t";
             return Sprintf(R"(
                 CREATE ASYNC REPLICATION `/Root/%s` FOR `/Root/src%s` AS `/Root/copy%s`
-                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin", INITIAL_SCAN=TRUE, %s);
-            )", name, suffix, suffix, env.GetEndpoint().c_str(),
-                Global ? R"(CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"))" : R"(CONSISTENCY_LEVEL="ROW")");
+                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin", INITIAL_SCAN=TRUE,
+                    CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"));
+            )", name, suffix, suffix, env.GetEndpoint().c_str());
         };
         const auto execute = [&](const TString& query) {
             std::optional<NYdb::NTable::TDataQueryResult> result;

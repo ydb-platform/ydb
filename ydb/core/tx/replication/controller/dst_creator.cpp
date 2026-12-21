@@ -835,7 +835,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         if (config.HasOwnerPathId()) {
             return TPathId::FromProto(config.GetOwnerPathId()) == PathId;
         }
-        if (InitialScan) {
+        if (InitialScan && Consistency == EConsistencyLevel::Global) {
             return IsCreatedAfterReplication(tablePathId);
         }
         // Tables without an owner keep the legacy behavior.

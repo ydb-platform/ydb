@@ -273,3 +273,5 @@ Y_UNIT_TEST_SUITE(CpuLoadLog) {
     Y_UNIT_TEST(ConcurrentPushPop_1thread) { DoConcurrentPushPop_3times(1, PER_THREAD_COUNT); }
     */
 }
+
+// Include a passing suite in the initial selection for #64142.

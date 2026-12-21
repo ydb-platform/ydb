@@ -2,6 +2,7 @@
 
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>

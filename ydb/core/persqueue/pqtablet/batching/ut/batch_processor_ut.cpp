@@ -709,7 +709,6 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         const auto actor = env.RegisterConsumer();
 
         env.Send(actor, new TEvents::TEvPing());
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")})));
         const auto ev = env.Grab<TEvProcessBatchResult>();
@@ -815,10 +814,8 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         env.Grab<TEvProcessBatchKeysResult>();
 
         env.Send(actor, new TEvPQ::TEvConsumerRemoved("nobody"));
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvPQ::TEvConsumerRemoved("alice"));
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvProcessBatch(MakeReadContext(
             env.Edge,
@@ -840,7 +837,6 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         const auto actor = env.RegisterBatchProcessor();
 
         env.Send(actor, new TEvents::TEvPing());
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")}, "user")));
         UNIT_ASSERT_VALUES_EQUAL(GetCmdReadResult(env.Grab<TEvProcessBatchResult>()->Get()->Context).GetResult().size(), 1);

@@ -51,6 +51,12 @@ public:
         UpdateConfiguration(std::move(config));
     }
 
+    void SetMandatoryMemoryReserve(double percent) {
+        auto config = GetStaticTree()->Clone();
+        config->MandatoryMemoryReservePercent = percent;
+        UpdateConfiguration(std::move(config));
+    }
+
     void AddOrUpdateDatabase(const NHdrf::TDatabaseId& databaseId, const NHdrf::TStaticAttributes& attrs) {
         auto config = GetStaticTree()->Clone();
         config->GetOrCreateDatabase(databaseId).SetAttributes(attrs);

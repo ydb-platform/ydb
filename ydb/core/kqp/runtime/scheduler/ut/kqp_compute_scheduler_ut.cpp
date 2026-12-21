@@ -4727,6 +4727,127 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
     }
 
+    Y_UNIT_TEST(LeafPoolMandatoryReserveIsolationAndDemandInflation) {
+        /*
+            Scenario:
+            - Intermediate nodes (Root, Database) carry ElasticMemoryFairShare == AllMemoryFairShare
+              without cascading reserves; only leaf pools and queries carve out MandatoryMemoryReservePercent.
+            - Demand inflation protects both cross-pool and same-pool queries from the 0.8^n contraction
+              spiral without inflating external GetTotalMemoryDemand().
+            - Inside a leaf pool, AllMemoryFairShare is split fairly without overcommit (sum of children's
+              AllMemoryFairShare equals the pool's AllMemoryFairShare), while each query's ElasticMemoryFairShare
+              leaves its own mandatory reserve headroom.
+            - Cold start in an idle pool and default-pool shares propagate both All* and Elastic*.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
+        scheduler->AddOrUpdatePool("db1", "pA", {});
+        scheduler->AddOrUpdatePool("db1", "pB", {});
+        scheduler->AddOrUpdatePool("db1", "pIdle", {});
+        UNIT_ASSERT(scheduler->GetReadQuery("db1", "pIdle"));
+
+        UNIT_ASSERT_EXCEPTION(scheduler->SetMandatoryMemoryReserve(-1.0), yexception);
+        UNIT_ASSERT_EXCEPTION(scheduler->SetMandatoryMemoryReserve(100.1), yexception);
+        UNIT_ASSERT_EXCEPTION(scheduler->SetMandatoryMemoryReserve(std::numeric_limits<double>::quiet_NaN()), yexception);
+
+        auto qA = scheduler->AddOrUpdateQuery("db1", "pA", 1);
+        auto qB = scheduler->AddOrUpdateQuery("db1", "pB", 2);
+        TSchedulableMemory mA(qA);
+        TSchedulableMemory mB(qB);
+
+        // 1. Cross-pool: qA wants 400 while qB wants 1000 -> pA inflates demand to 400 / 0.8 = 500 -> gets All=500, Elastic=400.
+        mA.IncreaseDemand(400);
+        mB.IncreaseDemand(1'000);
+        scheduler->UpdateFairShare();
+
+        // External TotalMemoryDemand stays the uninflated sum of query demands (400 + 1000 = 1400).
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 1'400);
+
+        const auto dbSnap = scheduler->GetSnapshotDatabase("db1");
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->AllMemoryFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(dbSnap->ElasticMemoryFairShare, 1'000);
+
+        const auto pASnap = scheduler->GetSnapshotPool("db1", "pA");
+        const auto pBSnap = scheduler->GetSnapshotPool("db1", "pB");
+        const auto pIdleSnap = scheduler->GetSnapshotPool("db1", "pIdle");
+        UNIT_ASSERT_VALUES_EQUAL(pASnap->AllMemoryDemand, 500);
+        UNIT_ASSERT_VALUES_EQUAL(pASnap->AllMemoryFairShare, 500);
+        UNIT_ASSERT_VALUES_EQUAL(pASnap->ElasticMemoryFairShare, 400);
+        UNIT_ASSERT_VALUES_EQUAL(pBSnap->AllMemoryFairShare, 500);
+        UNIT_ASSERT_VALUES_EQUAL(pBSnap->ElasticMemoryFairShare, 400);
+
+        UNIT_ASSERT_VALUES_EQUAL(qA->GetSnapshot()->AllMemoryDemand, 400);
+        UNIT_ASSERT_VALUES_EQUAL(qA->GetSnapshot()->AllMemoryFairShare, 500);
+        UNIT_ASSERT_VALUES_EQUAL(qA->GetSnapshot()->ElasticMemoryFairShare, 400);
+        UNIT_ASSERT_VALUES_EQUAL(qA->AllMemoryFairShare.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(qA->ElasticMemoryFairShare.load(), 400);
+
+        // 2. Idle pool cold-start: pIdle has 0 fair share, weighted AllMemoryStartShare = 1000 / 3 = 333, Elastic = 266.
+        UNIT_ASSERT_VALUES_EQUAL(pIdleSnap->AllMemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pIdleSnap->ElasticMemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pIdleSnap->AllMemoryStartShare, 333);
+        UNIT_ASSERT_VALUES_EQUAL(pIdleSnap->ElasticMemoryStartShare, 266);
+
+        auto qCold = scheduler->AddOrUpdateQuery("db1", "pIdle", 3);
+        UNIT_ASSERT_VALUES_EQUAL(qCold->AllMemoryFairShare.load(), 333);
+        UNIT_ASSERT_VALUES_EQUAL(qCold->ElasticMemoryFairShare.load(), 266);
+        UNIT_ASSERT(scheduler->RemoveQuery(3));
+
+        // 3. Small growing demand 28 in pA vs 1000 in pB -> ceil(28 / 0.8) = 35 -> pA gets All=35, Elastic=28; pB gets All=965, Elastic=772.
+        mA.DecreaseDemand(372); // 400 -> 28
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pA")->AllMemoryFairShare, 35);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pA")->ElasticMemoryFairShare, 28);
+        UNIT_ASSERT_VALUES_EQUAL(qA->AllMemoryFairShare.load(), 35);
+        UNIT_ASSERT_VALUES_EQUAL(qA->ElasticMemoryFairShare.load(), 28);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pB")->AllMemoryFairShare, 965);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "pB")->ElasticMemoryFairShare, 772);
+
+        // 4. Constrained pool (400) on a large node (4000): All=400 splits fairly as 200 + 200 (no overcommit),
+        //    each query getting Elastic=160 + 40 mandatory cushion, and same-pool inflation prevents 0.8^n contraction.
+        mA.DecreaseDemand(28);
+        mB.DecreaseDemand(1'000);
+        UNIT_ASSERT(scheduler->RemoveQuery(1));
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+
+        scheduler->SetTotalMemoryLimit(4'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
+        scheduler->AddOrUpdatePool("db1", "pSmall", {.MemoryLimit = 400});
+        auto qS1 = scheduler->AddOrUpdateQuery("db1", "pSmall", 10);
+        auto qS2 = scheduler->AddOrUpdateQuery("db1", "pSmall", 11);
+        scheduler->UpdateFairShare();
+
+        const auto pSmallSnap = scheduler->GetSnapshotPool("db1", "pSmall");
+        UNIT_ASSERT_VALUES_EQUAL(pSmallSnap->AllMemoryFairShare, 400);
+        UNIT_ASSERT_VALUES_EQUAL(pSmallSnap->ElasticMemoryFairShare, 320);
+        UNIT_ASSERT_VALUES_EQUAL(qS1->AllMemoryFairShare.load(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(qS1->ElasticMemoryFairShare.load(), 160);
+        UNIT_ASSERT_VALUES_EQUAL(qS2->AllMemoryFairShare.load(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(qS2->ElasticMemoryFairShare.load(), 160);
+
+        TSchedulableMemory mS1(qS1);
+        TSchedulableMemory mS2(qS2);
+        mS1.IncreaseDemand(160);
+        mS2.IncreaseDemand(400);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(qS1->AllMemoryFairShare.load(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(qS1->ElasticMemoryFairShare.load(), 160);
+        UNIT_ASSERT_VALUES_EQUAL(qS2->AllMemoryFairShare.load(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(qS2->ElasticMemoryFairShare.load(), 160);
+        mS1.DecreaseDemand(160);
+        mS2.DecreaseDemand(400);
+
+        // 5. Default pool and NDynamic::TRoot carry node-level All=4000 and Elastic=3200.
+        auto defaultPool = scheduler->GetOrCreateMemoryPool("db1", "");
+        auto* root = defaultPool->GetParent()->GetParent();
+        UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryFairShare.load(), 4'000);
+        UNIT_ASSERT_VALUES_EQUAL(root->ElasticMemoryFairShare.load(), 3'200);
+        auto qDef = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 12);
+        scheduler->UpdateFairShare();
+        UNIT_ASSERT_VALUES_EQUAL(qDef->AllMemoryFairShare.load(), 4'000);
+        UNIT_ASSERT_VALUES_EQUAL(qDef->ElasticMemoryFairShare.load(), 3'200);
+    }
+
 }
 
 } // namespace NKikimr::NKqp::NScheduler

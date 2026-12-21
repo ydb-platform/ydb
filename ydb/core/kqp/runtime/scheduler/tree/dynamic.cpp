@@ -49,6 +49,7 @@ TQuery::TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initial
 {
     if (ReadOnly) {
         AllMemoryFairShare = 0;
+        ElasticMemoryFairShare = 0;
     }
 }
 
@@ -90,10 +91,17 @@ void TQuery::CreateSnapshot(const NSnapshot::TPool& pool) {
     if (ReadOnly) {
         snapshot->MemoryLimit = 0;
         AllMemoryFairShare = 0;
+        ElasticMemoryFairShare = 0;
     } else {
-        const ui64 share = pool.AllMemoryFairShare > 0 ? pool.AllMemoryFairShare : pool.AllMemoryStartShare;
-        snapshot->AllMemoryFairShare = share;
-        AllMemoryFairShare = share;
+        const bool hasActiveShare = pool.AllMemoryFairShare > 0;
+        const ui64 allMemoryShare = hasActiveShare ? pool.AllMemoryFairShare : pool.AllMemoryStartShare;
+        const ui64 elasticMemoryShare = hasActiveShare ? pool.ElasticMemoryFairShare : pool.ElasticMemoryStartShare;
+        snapshot->AllMemoryFairShare = allMemoryShare;
+        snapshot->AllMemoryStartShare = allMemoryShare;
+        snapshot->ElasticMemoryFairShare = elasticMemoryShare;
+        snapshot->ElasticMemoryStartShare = elasticMemoryShare;
+        AllMemoryFairShare = allMemoryShare;
+        ElasticMemoryFairShare = elasticMemoryShare;
     }
 
     SetSnapshot(snapshot);

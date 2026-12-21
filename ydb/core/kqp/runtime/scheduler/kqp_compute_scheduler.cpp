@@ -71,6 +71,10 @@ TComputeScheduler::TComputeScheduler(const NMonitoring::TDynamicCounterPtr& coun
 bool TComputeScheduler::UpdateConfiguration(std::unique_ptr<NHdrf::NStatic::TRoot> tree) {
     Y_ENSURE(tree, "Static tree is required");
     NHdrf::NStatic::TRootPtr candidate(std::move(tree));
+    Y_ENSURE(std::isfinite(candidate->MandatoryMemoryReservePercent)
+        && candidate->MandatoryMemoryReservePercent >= 0.0
+        && candidate->MandatoryMemoryReservePercent <= 100.0,
+        "MandatoryMemoryReservePercent should be in [0, 100]");
     const bool supportsGuarantees = candidate->SupportsGuarantees();
     candidate->ForEachChild<NHdrf::NStatic::TDatabase>([&](const NHdrf::NStatic::TDatabase* database, size_t) {
         // Registration addresses a pool by (databaseId, poolId), not by a nested path.

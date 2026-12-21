@@ -22,7 +22,9 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 CpuBurstThrottle = 0;
 
         ui64 AllMemoryFairShare = 0;
+        ui64 ElasticMemoryFairShare = 0;
         ui64 AllMemoryStartShare = 0; // fallback weighted share for cold-starting a query when AllMemoryFairShare is 0
+        ui64 ElasticMemoryStartShare = 0;
         ui64 AllMemoryDemand = 0;
         ui64 ElasticMemoryDemand = 0;
         ui64 AllMemoryUsage = 0;
@@ -38,13 +40,14 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         virtual void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period);
         void UpdateCpuTopDown();
         // Returns unclamped memory demand of the subtree (including default pools).
-        virtual ui64 UpdateMemoryBottomUp();
-        void UpdateMemoryTopDown();
+        virtual ui64 UpdateMemoryBottomUp(double reservePercent);
+        void UpdateMemoryTopDown(double reservePercent);
         void PublishQuerySnapshots(TQueriesToResume& queriesToResume);
 
     protected:
+        virtual void PrepareMemoryFairShare(double) {}
         virtual void PublishMemoryFairShare();
-        virtual void DistributeMemoryFairShare();
+        virtual void DistributeMemoryFairShare(double reservePercent);
 
     private:
         void DistributeFairShare();
@@ -55,7 +58,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         explicit TQuery(const NDynamic::TQueryPtr& origin);
 
         void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
-        ui64 UpdateMemoryBottomUp() override;
+        ui64 UpdateMemoryBottomUp(double reservePercent) override;
         NDynamic::TQueryPtr PublishSnapshot();
 
         bool IsDetached() const {
@@ -90,10 +93,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         bool ResumeOne(NDynamic::TQuery* preferred = nullptr) const;
         void AccountSnapshotDuration(TDuration period) override;
         void UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) override;
-        ui64 UpdateMemoryBottomUp() override;
+        ui64 UpdateMemoryBottomUp(double reservePercent) override;
 
     protected:
-        void DistributeMemoryFairShare() override;
+        void PrepareMemoryFairShare(double reservePercent) override;
+        void DistributeMemoryFairShare(double reservePercent) override;
     };
 
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.
@@ -101,16 +105,20 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     public:
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
 
-        ui64 UpdateMemoryBottomUp() override;
+        ui64 UpdateMemoryBottomUp(double reservePercent) override;
 
     protected:
+        void PrepareMemoryFairShare(double) override {}
         void PublishMemoryFairShare() override {}
-        void DistributeMemoryFairShare() override;
+        void DistributeMemoryFairShare(double reservePercent) override;
     };
 
     class TDatabase : public TPool {
     public:
         explicit TDatabase(const NDynamic::TPoolPtr& origin, const NStatic::TPoolPtr& pool = {});
+
+    protected:
+        void PrepareMemoryFairShare(double) override {}
     };
 
     class TRoot : public TPool {
@@ -129,8 +137,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TQueriesToResume Update(const TRootPtr& previous);
 
     protected:
-        // NDynamic::TRoot::AllMemoryFairShare holds the node total limit directly (updated by SetStaticTree),
-        // whereas snapshot AllMemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
+        // NDynamic::TRoot::*MemoryFairShare holds the node total limits directly (updated by SetStaticTree),
+        // whereas snapshot *MemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
         void PublishMemoryFairShare() override {}
 
     public:

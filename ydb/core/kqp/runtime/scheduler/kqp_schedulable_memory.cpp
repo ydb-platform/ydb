@@ -113,6 +113,15 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
     TTreeElement* leaf = GetLeaf();
     TTreeElement* failed = nullptr;
     if (optional && !SkippedDatabase) {
+        // TODO: While MKQL operators still allocate elastic pages with optional = false via
+        // IncreaseMemoryLimitCallback and rely on GetAvailability() < 0 to start spilling,
+        // AllMemoryUsage must be compared against ElasticMemoryFairShare. Once operators switch
+        // elastic allocations to optional = true, already-spent MandatoryMemoryUsage should
+        // consume the mandatory reserve (AllMemoryFairShare - ElasticMemoryFairShare) first instead
+        // of eating into ElasticMemoryFairShare:
+        //   check ElasticMemoryUsage + bytes <= ElasticMemoryFairShare && AllMemoryUsage + bytes <= AllMemoryFairShare
+        //   (see GetAvailability() TODO below).
+        //
         // Check ElasticMemoryPercent on the leaf's own share and on any ancestor subtree whose
         // nominal share is compressed by sibling overshoot or an unpropagated limit shrink, while
         // keeping compliant subtrees isolated from peers using their own mandatory cushions.
@@ -239,6 +248,12 @@ void TSchedulableMemory::ClearElasticMemoryDemand() {
 }
 
 i64 TSchedulableMemory::GetAvailability() const {
+    // TODO: Once MKQL operators switch elastic allocations to optional = true (and no longer rely on
+    // AllMemoryUsage crossing ElasticMemoryFairShare with optional = false to trigger spilling),
+    // change availability so already-spent MandatoryMemoryUsage consumes the mandatory reserve
+    // (AllMemoryFairShare - ElasticMemoryFairShare) rather than ElasticMemoryFairShare:
+    //   Min(CalculateAvailability(node->ElasticMemoryUsage, node->ElasticMemoryFairShare),
+    //       CalculateAvailability(node->AllMemoryUsage, node->AllMemoryFairShare))
     const TTreeElement* boundedChild = GetLeaf();
     if (SkippedDatabase) {
         i64 availability = std::numeric_limits<i64>::max();

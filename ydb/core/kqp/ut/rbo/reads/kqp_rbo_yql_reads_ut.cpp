@@ -475,6 +475,93 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST(HideRowIdInStarProjection) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE docs (
+                key Uint64 NOT NULL, value Utf8 NOT NULL, __ydb_row_id Uint64,
+                PRIMARY KEY (key)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        for (ui64 key : {1, 2}) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("key").Uint64(key)
+                .AddMember("value").Utf8(ToString(key))
+                .AddMember("__ydb_row_id").OptionalUint64(30 - 10 * key)
+                .EndStruct();
+        }
+        const auto seed = db.BulkUpsert("/Root/docs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const auto check = [&](const TString& query, const TVector<TString>& names, const TString& expected) {
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + 1, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, query);
+            const auto resultSet = result.GetResultSet(0);
+            const auto& columns = resultSet.GetColumnsMeta();
+            UNIT_ASSERT_VALUES_EQUAL_C(columns.size(), names.size(), query);
+            for (size_t i = 0; i < names.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL_C(columns[i].Name, names[i], query);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(resultSet), expected, query);
+        };
+        check("SELECT * FROM docs ORDER BY __ydb_row_id;", {"key", "value"}, R"([[2u;"2"];[1u;"1"]])");
+        check("SELECT d.* FROM docs AS d ORDER BY d.key;", {"key", "value"}, R"([[1u;"1"];[2u;"2"]])");
+        // Both fields have the same type, so a positional mix-up can silently return the row ID.
+        check("SELECT d.* FROM (SELECT Just(key) AS key, __ydb_row_id FROM docs) AS d ORDER BY d.key;",
+            {"key"}, "[[[1u]];[[2u]]]");
+        check("PRAGMA OrderedColumns; SELECT d.*, d.__ydb_row_id AS rid FROM docs AS d ORDER BY d.key;",
+            {"key", "value", "rid"}, R"([[1u;"1";[20u]];[2u;"2";[10u]]])");
+        check("SELECT * WITHOUT value FROM docs ORDER BY key;", {"key"}, "[[1u];[2u]]");
+        check("PRAGMA OrderedColumns; SELECT d.*, d.__ydb_row_id AS rid WITHOUT d.value FROM docs AS d ORDER BY d.key;",
+            {"key", "rid"}, "[[1u;[20u]];[2u;[10u]]]");
+        check("PRAGMA OrderedColumns; SELECT d.__ydb_row_id AS rid, d.* WITHOUT d.value FROM docs AS d ORDER BY d.key;",
+            {"rid", "key"}, "[[[20u];1u];[[10u];2u]]");
+        check("SELECT __ydb_row_id WITHOUT value FROM docs ORDER BY key;", {"__ydb_row_id"}, "[[[20u]];[[10u]]]");
+        check("SELECT * WITHOUT value FROM (SELECT * FROM docs) AS d ORDER BY key;", {"key"}, "[[1u];[2u]]");
+        check("SELECT * FROM (SELECT key, __ydb_row_id FROM docs) AS d "
+              "UNION ALL SELECT * WITHOUT value FROM docs ORDER BY key;", {"key"}, "[[1u];[1u];[2u];[2u]]");
+        check("SELECT key, __ydb_row_id FROM docs ORDER BY key;", {"key", "__ydb_row_id"}, "[[1u;[20u]];[2u;[10u]]]");
+        check("SELECT key AS __ydb_row_id FROM docs ORDER BY key;", {"__ydb_row_id"}, "[[1u];[2u]]");
+        check("SELECT * FROM (SELECT 1 AS k, 2 AS __ydb_offset) AS d;", {"k"}, "[[1]]");
+        check("SELECT * FROM (SELECT * FROM docs) AS d ORDER BY key;", {"key", "value"}, R"([[1u;"1"];[2u;"2"]])");
+        check("$d = SELECT key, __ydb_row_id FROM docs; SELECT __ydb_row_id FROM $d ORDER BY key;",
+            {"__ydb_row_id"}, "[[[20u]];[[10u]]]");
+        // The second d names a separate table, so its row ID is still visible.
+        check("SELECT d.key FROM (SELECT * FROM docs) AS d "
+              "WHERE EXISTS (SELECT __ydb_row_id FROM docs AS d WHERE d.key = 1) ORDER BY d.key;",
+            {"key"}, "[[1u];[2u]]");
+
+        for (const auto& query : {
+            "SELECT d.__ydb_row_id FROM (SELECT * FROM docs) AS d;",
+            "SELECT d.__ydb_row_id FROM (SELECT * WITHOUT value FROM docs) AS d;",
+            "SELECT * FROM (SELECT d.__ydb_row_id FROM (SELECT * FROM docs) AS d) AS s;",
+            "SELECT EXISTS (SELECT d.__ydb_row_id FROM (SELECT * FROM docs) AS d);",
+            "SELECT d.key FROM (SELECT * FROM docs) AS d "
+            "WHERE EXISTS (SELECT e.key FROM docs AS e WHERE d.__ydb_row_id = e.__ydb_row_id);"
+        }) {
+            const auto hidden = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(hidden.GetStatus(), EStatus::GENERIC_ERROR, query << ": " << hidden.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(hidden.GetIssues().ToString(), "Member not found: __ydb_row_id");
+        }
+    }
+
     Y_UNIT_TEST(TopSortPushedToRowRead) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

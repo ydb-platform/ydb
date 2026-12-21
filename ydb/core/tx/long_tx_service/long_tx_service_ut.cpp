@@ -1032,7 +1032,8 @@ Y_UNIT_TEST_SUITE(SnapshotsMonPage) {
         TLocalSnapshotsStorage localStorage;
         {
             // Promoted (below cutoff) and below border: must be listed as registry input.
-            localStorage.Insert(TLocalSnapshotInfo(TRowVersion(8'000'000, 1), localSessionActor, tables));
+            localStorage.Insert(TLocalSnapshotInfo(TRowVersion(8'000'000, 1), localSessionActor, tables,
+                "ydb://session/3?node_id=1&id=abc"));
             // Too fresh for promotion: must not be listed.
             localStorage.Insert(TLocalSnapshotInfo(TRowVersion(9'999'000, 2), localSessionActor, tables));
             // Dead alive flag: must not be listed.
@@ -1077,6 +1078,18 @@ Y_UNIT_TEST_SUITE(SnapshotsMonPage) {
             UNIT_ASSERT_STRING_CONTAINS(page, "[remote]");
             UNIT_ASSERT_STRING_CONTAINS(page, "Registry input on the next maintenance (promoted local + all remote snapshots below border)");
             UNIT_ASSERT_STRING_CONTAINS(page, "Total: 2");
+
+            // Only the two local entries (storage and registry input) carry the query session.
+            size_t sessionCount = 0;
+            TStringBuf rest(page), line;
+            while (rest.NextTok('\n', line)) {
+                if (line.Contains(" SessionId ")) {
+                    UNIT_ASSERT_STRING_CONTAINS(line, "Snapshot [Step 8000000, TxId 1]");
+                    UNIT_ASSERT_STRING_CONTAINS(line, " SessionId ydb://session/3?node_id=1&amp;id=abc");
+                    ++sessionCount;
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(sessionCount, 2u);
         }
 
         {

@@ -1746,6 +1746,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 if (ev->GetTypeRewrite() == NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot::EventType
                         && ev->Sender == snapshotManager) {
                     UNIT_ASSERT(ev->TraceId == snapshotParent);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>()->SessionId, sessionId);
                     snapshotForwarded = true;
                 }
                 if (!blockedSnapshot && ev->GetTypeRewrite() == NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse::EventType) {

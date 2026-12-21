@@ -13,7 +13,6 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/ast/yql_type_string.h>
 
-#include <algorithm>
 #include <array>
 #include <memory>
 
@@ -414,14 +413,14 @@ TWasmManifest ParseManifest(TStringBuf manifestJson) {
     if (root.Has("required_native_modules")) {
         const auto& names = root["required_native_modules"];
         Y_ENSURE(names.IsArray(), "required_native_modules must be an array");
+        const THashSet<TString> libraries(manifest.RequiredLibraries.begin(), manifest.RequiredLibraries.end());
         THashSet<TString> declared;
         for (const auto& entry : names.GetArray()) {
             Y_ENSURE(entry.IsString(), "required_native_modules entries must be strings");
             const auto& name = entry.GetString();
             ValidateNativeModuleName(name);
             Y_ENSURE(declared.insert(name).second, "Duplicate native module: " << name);
-            Y_ENSURE(std::find(manifest.RequiredLibraries.begin(), manifest.RequiredLibraries.end(), name) == manifest.RequiredLibraries.end(),
-                "Ambiguous library dependency: " << name);
+            Y_ENSURE(!libraries.contains(name), "Ambiguous library dependency: " << name);
             manifest.RequiredNativeModules.push_back(name);
         }
     }

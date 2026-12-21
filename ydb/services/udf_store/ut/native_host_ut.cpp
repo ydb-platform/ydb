@@ -3,10 +3,13 @@
 #include <ydb/services/udf_store/native_host_config.h>
 #include <ydb/services/udf_store/wasm/native_host.h>
 
+#include <library/cpp/resource/resource.h>
 #include <library/cpp/testing/common/env.h>
 #include <util/folder/tempdir.h>
 #include <util/system/dynlib.h>
 #include <util/system/fs.h>
+
+#include <cstring>
 
 namespace WAVM::Runtime {
 struct ContextRuntimeData;
@@ -27,12 +30,28 @@ ui64 Subtract(WAVM::Runtime::ContextRuntimeData*, ui64 a, ui64 b) {
     return a - b;
 }
 
-TNativeHostModulePtr MakeProvider(TBinaryOp fn) {
-    auto provider = std::make_shared<TNativeHostModule>();
-    provider->Name = "native_math";
-    provider->Exports.push_back({ "host_add", reinterpret_cast<void*>(fn), { EWebAssemblyValueType::Int64, EWebAssemblyValueType::Int64 },
-        EWebAssemblyValueType::Int64 });
-    return provider;
+TNativeHostModulePtr MakeProvider(TBinaryOp fn, EWebAssemblyValueType result = EWebAssemblyValueType::Int64) {
+    const TNativeHostFunction exports[] = { { "host_add", reinterpret_cast<void*>(fn),
+        { EWebAssemblyValueType::Int64, EWebAssemblyValueType::Int64 }, result } };
+    return std::make_shared<TNativeHostModule>("native_math", exports);
+}
+
+ui64 MockHttp(WAVM::Runtime::ContextRuntimeData*, ui64, ui32, ui64 output, ui32 capacity) {
+    if (capacity < 8) {
+        return 0;
+    }
+    std::memcpy(GetCurrentCompartment()->GetHostPointer(output, 8), "response", 8);
+    return (ui64(200) << 32) | 8;
+}
+
+TWasmModuleArtifactPtr Fixture(const TString& name) {
+    auto artifact = std::make_shared<TWasmModuleArtifact>();
+    artifact->Manifest = ParseManifest(NResource::Find("/" + name + "_manifest.json"));
+    artifact->ModuleName = artifact->Manifest.ModuleName;
+    const auto wat = NResource::Find("/" + name + ".wat");
+    const auto format = EBytecodeFormat::HumanReadable;
+    artifact->ModuleBytecode = MakeModuleBytecode(wat, CompileModuleObjectCode(wat, format), format);
+    return artifact;
 }
 
 constexpr TStringBuf GuestWat = R"((module
@@ -43,7 +62,7 @@ constexpr TStringBuf GuestWat = R"((module
     (func (export "calc") (param i64) (param $r i64) (param $a i64) (param $b i64)
         (i64.store (local.get $r) (call $make (call $add (call $get (local.get $a)) (call $get (local.get $b))))))))";
 
-std::shared_ptr<TWasmModuleArtifact> Guest() {
+std::shared_ptr<TWasmModuleArtifact> Guest(TStringBuf wat = GuestWat) {
     auto artifact = std::make_shared<TWasmModuleArtifact>();
     artifact->ModuleName = "Test";
     artifact->Manifest = ParseManifest(R"({
@@ -51,7 +70,7 @@ std::shared_ptr<TWasmModuleArtifact> Guest() {
         "required_native_modules":["native_math"],
         "functions":[{"name":"calc","argument_types":["Int64","Int64"],"result_type":"Int64"}]})");
     const auto format = EBytecodeFormat::HumanReadable;
-    artifact->ModuleBytecode = MakeModuleBytecode(GuestWat, CompileModuleObjectCode(GuestWat, format), format);
+    artifact->ModuleBytecode = MakeModuleBytecode(wat, CompileModuleObjectCode(wat, format), format);
     return artifact;
 }
 
@@ -141,7 +160,7 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
         auto clone = query->Compartment->Clone();
         catalog.UnregisterNative("native_math");
         query.reset();
-        UNIT_ASSERT(NFs::Exists(path));
+        UNIT_ASSERT(!NFs::Exists(path));
         UNIT_ASSERT(loaded());
         clone.reset();
         UNIT_ASSERT(!NFs::Exists(path));
@@ -159,14 +178,43 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
         other->Manifest.RequiredNativeModules.clear();
         catalog.Register(other);
         UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Test", "Other" }), std::exception, "host_add");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Other", "Test" }), std::exception, "host_add");
+
+        auto reexport = TString(GuestWat);
+        reexport.insert(reexport.rfind(')'), R"((export "host_add" (func $add)))");
+        catalog.Register(Guest(reexport));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Test", "Other" }), std::exception, "Cannot re-export native import");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Other", "Test" }), std::exception, "host_add");
+    }
+
+    Y_UNIT_TEST(HttpOutputDoesNotOverwriteAnotherGuest) {
+        TBridgeEnv env;
+        TWasmModuleCatalog catalog;
+        TWasmCompartmentManager manager(catalog);
+        const TNativeHostFunction exports[] = { { "host_http_get", reinterpret_cast<void*>(&MockHttp),
+            { EWebAssemblyValueType::Int64, EWebAssemblyValueType::Int32, EWebAssemblyValueType::Int64, EWebAssemblyValueType::Int32 },
+            EWebAssemblyValueType::Int64 } };
+        catalog.RegisterNative(std::make_shared<TNativeHostModule>("native_http", exports));
+        catalog.Register(Fixture("local_udf"));
+        catalog.Register(Fixture("with_native_http"));
+        auto query = manager.Acquire({ "LocalUdf", "WithNativeHttp" });
+        TCurrentQueryCompartmentGuard current(query.get());
+        env.State->ModuleName = "WithNativeHttp";
+        auto get = env.Function("http_get", { env.Type("String") }, env.Type("String"));
+        const auto url = env.ValueBuilder.NewString(TStringRef::Of("mock://ok"));
+        const auto response = get->Invoke(&env.ValueBuilder, &url);
+        UNIT_ASSERT_VALUES_EQUAL(response.AsStringRef(), TStringRef::Of("response"));
+        UNIT_ASSERT_VALUES_EQUAL(query->Resident->GuestBytes(), 0);
+
+        env.State->ModuleName = "LocalUdf";
+        auto cookie = env.Function("udf_rodata_cookie", {}, env.Type("Optional<Int64>"));
+        UNIT_ASSERT_VALUES_EQUAL(cookie->Invoke(&env.ValueBuilder, nullptr).Get<i64>(), 0x0102030405060708ll);
     }
 
     Y_UNIT_TEST(WrongSignatureFailsToLink) {
         TWasmModuleCatalog catalog;
         TWasmCompartmentManager manager(catalog);
-        auto bad = std::make_shared<TNativeHostModule>(*MakeProvider(Add));
-        bad->Exports[0].Result = EWebAssemblyValueType::Int32;
-        catalog.RegisterNative(bad);
+        catalog.RegisterNative(MakeProvider(Add, EWebAssemblyValueType::Int32));
         catalog.Register(Guest());
         UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Test" }), std::exception, "host_add");
     }
@@ -182,6 +230,10 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(load(R"([{"name":"a"},{"name":"a"}])"), yexception, "duplicate");
         UNIT_ASSERT_EXCEPTION_CONTAINS(load(R"([{"name":"a","results":["i32","i64"]}])"), yexception, "one native result");
         UNIT_ASSERT_EXCEPTION_CONTAINS(load(R"([{"name":"a","params":["pointer"]}])"), yexception, "Unsupported");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseManifest(R"({
+            "module_name":"Test","module_type":"module","module_kind":"wasm",
+            "required_libraries":["sdk","math"],"required_native_modules":["math"],
+            "functions":[{"name":"f","result_type":"Int64"}]})"), yexception, "Ambiguous library dependency");
         for (auto names : { "false", "[1]", R"(["env"])", R"(["GOT.func"])", R"(["math","math"])" }) {
             UNIT_ASSERT_EXCEPTION(
                 ParseManifest(

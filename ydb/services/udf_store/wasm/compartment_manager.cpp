@@ -31,7 +31,7 @@ void BindExport(TQueryCompartmentHandle& handle, const TString& moduleName, cons
     if (handle.Exports.contains(key)) {
         return;
     }
-    auto* exportPtr = handle.Compartment->GetFunction(std::string(exportName));
+    auto* exportPtr = handle.Compartment->GetFunctionInLastModule(std::string(exportName));
     if (!exportPtr) {
         ythrow yexception() << "Missing WASM export '" << exportName << "' in module '" << moduleName << "'";
     }

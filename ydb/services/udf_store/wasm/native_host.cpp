@@ -12,8 +12,10 @@
 #include <util/string/ascii.h>
 #include <util/system/dynlib.h>
 #include <util/system/fs.h>
+#include <util/system/tempfile.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace NKikimr::NUdfStore::NWasm {
 
@@ -66,10 +68,15 @@ void ValidateNativeModuleName(TStringBuf name) {
 TNativeHostModulePtr LoadNativeHostModule(const TString& path, const TString& name, TStringBuf manifest) {
     // MiniKQL LoadUdfs disables dlclose even when Register is absent. Host
     // libraries have a separate ABI and must never go through that path.
+#ifdef _win32_
     auto library = std::shared_ptr<TDynamicLibrary>(new TDynamicLibrary, [path](TDynamicLibrary* lib) {
         delete lib;
         NFs::Remove(path);
     });
+#else
+    std::optional<TTempFile> file(std::in_place, path);
+    auto library = std::make_shared<TDynamicLibrary>();
+#endif
     const auto common = NYdb::NUdfManifest::Parse(manifest);
     ValidateNativeModuleName(name);
     Y_ENSURE(common.Name == name && common.Type == NYdb::NUdfManifest::EModuleType::Library &&
@@ -79,8 +86,7 @@ TNativeHostModulePtr LoadNativeHostModule(const TString& path, const TString& na
     NJson::ReadJsonTree(manifest, &root, true);
     const auto& exports = root["host_exports"];
     Y_ENSURE(exports.IsArray() && !exports.GetArray().empty(), "host_exports must be a non-empty array");
-    auto module = std::make_shared<TNativeHostModule>();
-    module->Name = name;
+    TVector<TNativeHostFunction> functions;
     THashSet<TString> names;
     TVector<TString> symbols;
     for (const auto& entry : exports.GetArray()) {
@@ -104,21 +110,23 @@ TNativeHostModulePtr LoadNativeHostModule(const TString& path, const TString& na
                 fn.Result = ParseType(entry["results"].GetArray().front());
             }
         }
-        module->Exports.push_back(std::move(fn));
+        functions.push_back(std::move(fn));
     }
 #ifdef _win32_
     library->Open(path.c_str());
 #else
     library->Open(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    // The mapping survives unlink. No generation file is left behind if
+    // the process exits without running library destructors.
+    file.reset();
 #endif
     for (size_t i = 0; i < symbols.size(); ++i) {
-        module->Exports[i].Address = library->Sym(symbols[i].c_str());
+        functions[i].Address = library->Sym(symbols[i].c_str());
     }
     if (void* bind = library->SymOptional("YdbWasmBindMemoryV1")) {
         reinterpret_cast<TYdbWasmBindMemoryV1>(bind)(&GuestMemory);
     }
-    module->Library = std::move(library);
-    return module;
+    return std::make_shared<TNativeHostModule>(name, functions, std::move(library));
 }
 
 }   // namespace NKikimr::NUdfStore::NWasm

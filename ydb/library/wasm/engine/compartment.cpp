@@ -5,6 +5,8 @@
 #include <ydb/library/wasm/api/compartment.h>
 #include <ydb/library/wasm/engine/builtins.h>
 
+#include <WAVM/IR/Operators.h>
+#include <WAVM/Inline/Serialization.h>
 #include <contrib/restricted/wavm_llvm16/Lib/Runtime/RuntimePrivate.h>
 #include <library/cpp/resource/resource.h>
 #include <library/cpp/yt/assert/assert.h>
@@ -357,6 +359,53 @@ auto SaveAndRestoreCompartment(IWebAssemblyCompartment* compartment, const TFunc
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// WAVM's Intrinsics::instantiateModule compiles its thunks on every call.
+// Build the function-only equivalent once, before publishing a generation.
+// Only the instance and its imported addresses need binding per compartment.
+struct TNativeHostModule::TImpl {
+    explicit TImpl(std::span<const TNativeHostFunction> exports) {
+        IR::Module ir(IR::FeatureLevel::wavm);
+        ir.featureSpec.nonWASMFunctionTypes = true;
+        THashSet<TString> names;
+        for (const auto& fn : exports) {
+            THROW_ERROR_EXCEPTION_IF(!fn.Address || fn.Name.empty() || fn.Name.find('\0') != TString::npos || !names.insert(fn.Name).second,
+                "Invalid native host export %v", fn.Name);
+            const auto signature = GetTypeId(true, fn.Result, TRange(fn.Params));
+            const IR::FunctionType intrinsic(IR::FunctionType::Encoding{ std::bit_cast<Uptr>(signature) });
+            const Uptr index = Bindings.size();
+            Bindings.emplace_back(fn.Address);
+            ir.functions.imports.push_back({ { ir.types.size() }, "", std::string(fn.Name) });
+            ir.imports.push_back({ IR::ExternKind::function, index });
+            ir.types.push_back(intrinsic);
+
+            Serialization::ArrayOutputStream code;
+            IR::OperatorEncoderStream encoder(code);
+            for (Uptr param = 0; param < intrinsic.params().size(); ++param) {
+                encoder.local_get({ param });
+            }
+            encoder.call({ index });
+            encoder.end();
+            ir.functions.defs.push_back({ { ir.types.size() }, {}, code.getBytes(), {}, {} });
+            ir.types.emplace_back(intrinsic.results(), intrinsic.params(), IR::CallingConvention::wasm);
+            // The function index space puts all imports before all definitions.
+            ir.exports.push_back({ std::string(fn.Name), IR::ExternKind::function, exports.size() + index });
+        }
+        Compiled = Runtime::compileModule(ir);
+    }
+
+    Runtime::ModuleConstRef Compiled;
+    std::vector<Runtime::FunctionImportBinding> Bindings;
+};
+
+TNativeHostModule::TNativeHostModule(TString name, std::span<const TNativeHostFunction> exports, std::shared_ptr<TDynamicLibrary> library)
+    : Name(std::move(name))
+    , Library_(std::move(library))
+    , Impl_(std::make_unique<TImpl>(exports))
+{
+}
+
+TNativeHostModule::~TNativeHostModule() = default;
+
 class TWebAssemblyCompartment: public IWebAssemblyCompartment {
 public:
     TWebAssemblyCompartment() = default;
@@ -526,6 +575,11 @@ public:
             }
         }
         return nullptr;
+    }
+
+    void* GetFunctionInLastModule(const std::string& name) override {
+        auto* object = Runtime::getInstanceExport(Instances_.back(), name);
+        return object && object->kind == Runtime::ObjectKind::function ? Runtime::asFunction(object) : nullptr;
     }
 
     void* GetFunctionInSameModule(void* exportedFunction, const std::string& name) override {
@@ -750,18 +804,10 @@ private:
             return *Compartment_->instances.get(existing->Id);
         }
 
-        Intrinsics::Module intrinsics;
-        TVector<std::unique_ptr<Intrinsics::Function>> functions;
-        THashSet<TString> names;
-        for (const auto& fn : module->Exports) {
-            // Duplicate names cause a fatal error in WAVM, before linking.
-            THROW_ERROR_EXCEPTION_IF(!fn.Address || fn.Name.empty() || fn.Name.find('\0') != TString::npos || !names.insert(fn.Name).second,
-                "Invalid native host export %v.%v", module->Name, fn.Name);
-            const auto signature = GetTypeId(true, fn.Result, TRange(fn.Params));
-            functions.push_back(std::make_unique<Intrinsics::Function>(
-                &intrinsics, fn.Name.c_str(), fn.Address, IR::FunctionType(IR::FunctionType::Encoding{ std::bit_cast<Uptr>(signature) })));
-        }
-        auto* instance = Intrinsics::instantiateModule(Compartment_, { &intrinsics }, std::string(module->Name));
+        const auto& impl = *module->Impl_;
+        auto bindings = impl.Bindings;
+        auto* instance =
+            Runtime::instantiateModuleInternal(Compartment_, impl.Compiled, std::move(bindings), {}, {}, {}, {}, {}, std::string(module->Name));
         THROW_ERROR_EXCEPTION_IF(!instance, "Failed to instantiate native host module %v", module->Name);
         NativeInstances_.emplace(module->Name, TNativeInstance{ module, instance->id });
         return instance;
@@ -798,6 +844,17 @@ public:
         for (const auto& module : nativeModules) {
             THROW_ERROR_EXCEPTION_IF(!module || module->Name.empty(), "Invalid native host module");
             NativeImports_.emplace(std::string(module->Name), compartment->GetNativeInstance(module));
+        }
+        if (!NativeImports_.empty()) {
+            // A re-export aliases the thunk itself. It would otherwise enter
+            // both the name-based fallback resolver and the shared GOT.
+            for (const auto& item : incomingModule->exports) {
+                if (item.kind == IR::ExternKind::function && item.index < incomingModule->functions.imports.size()) {
+                    const auto& imported = incomingModule->functions.imports[item.index];
+                    THROW_ERROR_EXCEPTION_IF(NativeImports_.contains(imported.moduleName), "Cannot re-export native import %v.%v as %v",
+                        imported.moduleName, imported.exportName, item.name);
+                }
+            }
         }
     }
 

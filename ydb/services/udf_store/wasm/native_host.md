@@ -19,9 +19,15 @@ the loader skips stored host libraries and their WASM consumers. The UDF RPC
 rejects uploads with nonempty `required_native_modules` with `PRECONDITION_FAILED`.
 Ordinary WASM modules and native MiniKQL plugins keep their existing settings.
 
+Enable the WASM compile controller before creating the test database.
+For an existing database, verify that its controller tablet has been provisioned.
+Without it the uploaded guest cannot be compiled.
+
 Example configuration for a dedicated test cluster
 
 ```yaml
+feature_flags:
+  enable_wasm_compile_controller: true
 udf_store_config:
   enabled: true
   enable_wasm_udf: true
@@ -65,7 +71,8 @@ The manifest distinguishes a host provider from a MiniKQL plugin.
 The WASM module manifest adds `"required_native_modules": ["native_math"]`.
 The corresponding WAT import is
 `(import "native_math" "host_add" (func $add (param i64 i64) (result i64)))`.
-Each import must match the declared signature. Supported types are `i32`,
+Each import must match the declared signature. A guest cannot directly
+re-export a native import, including under another name. Supported types are `i32`,
 `i64`, `f32` and `f64`, with zero or one result. A missing `symbol` defaults
 to the export name. The first parameter of each C function is WAVM's implicit
 `ContextRuntimeData*`. Omit it from the manifest.
@@ -79,11 +86,14 @@ The example runs synchronously on the calling thread.
 ## Replacement and deletion
 
 The node verifies the size and MD5 of each download and opens a unique file
-per generation. The catalog resolves the guest and its native imports together
-when creating a query compartment. A metadata change retires the previous
+per generation. On Unix the loader unlinks the file as soon as the library
+is mapped. The node compiles the native wrappers once for each generation
+and instantiates them separately in each compartment. The catalog resolves
+the guest and its native imports together when creating a query compartment.
+A metadata change retires the previous
 generation. New acquisitions fail while a required provider is missing. Once
 the replacement loads, new compartments use it without recompiling the guest.
 Existing compartments and their clones keep their original code until the
-last owner releases it. The loader then closes the library and removes its file.
+last owner releases it. The loader then closes the library.
 Native providers bypass the MiniKQL plugin registry. Ordinary MiniKQL plugins
 retain their existing lifetime rules.

@@ -50,6 +50,10 @@ SRCS(
 )
 
 RESOURCE(
+    ydb/tests/functional/udf_store/data/wasm/local_udf.wat /local_udf.wat
+    ydb/tests/functional/udf_store/data/wasm/local_udf_manifest.json /local_udf_manifest.json
+    ydb/tests/functional/udf_store/data/wasm/with_native_http.wat /with_native_http.wat
+    ydb/tests/functional/udf_store/data/wasm/with_native_http_manifest.json /with_native_http_manifest.json
     ydb/services/udf_store/ut/data/async_coroutine.wasm /async_coroutine.wasm
     ydb/services/udf_store/ut/data/throw_with_dwarf.wasm /throw_with_dwarf.wasm
 )

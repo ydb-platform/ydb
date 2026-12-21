@@ -614,7 +614,13 @@ void TUdfStoreService::Handle(TEvWasmCompileResponse::TPtr& ev) {
             {"name", name},
             {"errorMessage", ev->Get()->ErrorMessage});
     } else if (ev->Get()->Success) {
-        PendingWasmLoad.push_back(std::move(pending));
+        // The controller can assign builds that this node never requested.
+        // Apply the same local policy as for a ready artifact, and still
+        // acknowledge the build even if the module cannot be loaded here.
+        const auto* udf = CurrentSnapshot ? CurrentSnapshot->GetUdfByName(name) : nullptr;
+        if (udf && udf->GetUid() == pending.Uid && udf->GetType() == EUdfType::WASM) {
+            EnqueueWasmLoadIfNeeded(*udf);
+        }
         YDB_LOG_INFO("TUdfStoreService: WASM UDF compiled for cpu_spec",
             {"name", name},
             {"localCpuSpec", LocalCpuSpec});

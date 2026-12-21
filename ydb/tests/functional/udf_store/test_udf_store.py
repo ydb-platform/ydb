@@ -485,8 +485,8 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         query = "SELECT WithNativeHost::udf_add(20l, 10l) AS value;"
         upload_guest("with_native_host")
         wait_result(query, 30)
-        first_files = set(os.listdir(native_dir))
-        assert first_files
+        # On Linux dlopen keeps the mapping alive after the file is unlinked.
+        assert not os.listdir(native_dir)
 
         upload_provider("native_http")
         upload_guest("with_native_http")
@@ -501,9 +501,13 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         )
         upload_provider("native_math", replacement)
         wait_result(query, 10)
-        assert _wait_for_condition(
-            lambda: first_files.isdisjoint(os.listdir(native_dir)), description="retired native files removed"
-        )
+        # Both modules export udf_add. Each SQL name must bind to its own guest.
+        mixed = _run_query(
+            config,
+            "SELECT LocalUdf::udf_add(20l, 10l) AS local_value, WithNativeHost::udf_add(20l, 10l) AS host_value;",
+        )[0].rows[0]
+        assert (mixed["local_value"], mixed["host_value"]) == (30, 10)
+        assert not os.listdir(native_dir)
         _run_delete_udf(endpoint, database, "native_math", udf_type="NATIVE_UNSAFE")
 
         def missing_provider():

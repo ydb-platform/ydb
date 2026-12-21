@@ -24,9 +24,16 @@ struct TNativeHostFunction {
 
 // An immutable generation. The WAVM thunks call into Library directly.
 struct TNativeHostModule {
-    TString Name;
-    std::shared_ptr<TDynamicLibrary> Library;
-    TVector<TNativeHostFunction> Exports;
+    TNativeHostModule(TString name, std::span<const TNativeHostFunction> exports, std::shared_ptr<TDynamicLibrary> library = {});
+    ~TNativeHostModule();
+
+    const TString Name;
+
+private:
+    friend class TWebAssemblyCompartment;
+    struct TImpl;
+    const std::shared_ptr<TDynamicLibrary> Library_;
+    const std::unique_ptr<const TImpl> Impl_;
 };
 
 using TNativeHostModulePtr = std::shared_ptr<const TNativeHostModule>;
@@ -56,6 +63,8 @@ struct IWebAssemblyCompartment: public TNonCopyable {
 
     //! Returns an opaque pointer to the function with name |name|.
     virtual void* GetFunction(const std::string& functionName) = 0;
+    //! Bind the last added guest without matching an earlier guest or the SDK.
+    virtual void* GetFunctionInLastModule(const std::string& functionName) = 0;
     //! Finds an export in the same module instance as an exported function.
     virtual void* GetFunctionInSameModule(void* exportedFunction, const std::string& functionName) = 0;
     //! Returns an opaque pointer to the function with index |index|.

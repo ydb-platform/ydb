@@ -9,6 +9,7 @@
 #include <ydb/services/udf_store/compile_controller/events.h>
 #include <ydb/services/udf_store/events.h>
 #include <ydb/services/udf_store/service.h>
+#include <ydb/services/udf_store/wasm_artifact_load_actor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
@@ -149,7 +150,7 @@ public:
     //! Hands the service an assignment the way the controller would, without
     //! having to drive the controller into producing exactly this one.
     void SendAssignment(const TString& name, const TString& uid, ui64 assignmentId, const TString& cpuSpec = TestCpuSpec, bool isLibrary = false,
-        TMaybe<ui64> generation = Nothing())
+        TMaybe<ui64> generation = Nothing(), const TString& manifest = "{}")
     {
         auto ev = std::make_unique<TEvCompileController::TEvAssignCompile>();
         auto& record = ev->Record;
@@ -159,7 +160,7 @@ public:
         key.SetUid(uid);
         key.SetCpuSpec(cpuSpec);
         record.SetAssignmentId(assignmentId);
-        record.SetManifest("{}");
+        record.SetManifest(manifest);
         // By default speak for the leader the service actually registered with,
         // so that only the tests about generations have to think about them.
         record.SetControllerGeneration(generation.GetOrElse(SeenGeneration));
@@ -183,6 +184,10 @@ public:
 
     void Settle(TDuration duration = SettleTime) {
         Runtime.SimulateSleep(duration);
+    }
+
+    ui32 ArtifactLoads() const {
+        return SeenArtifactLoads;
     }
 
     ui32 NavigateCount() const {
@@ -226,6 +231,11 @@ public:
 private:
     void Observe(TAutoPtr<IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
+            case NActors::TEvents::TSystem::Bootstrap:
+                if (ev->Sender == ServiceId && dynamic_cast<TWasmArtifactLoadActor*>(Runtime.FindActor(ev->GetRecipientRewrite()))) {
+                    ++SeenArtifactLoads;
+                }
+                break;
             case TEvTxProxySchemeCache::TEvNavigateKeySet::EventType: {
                 // The store initializer navigates too, for the metadata tables
                 // it creates. Only a lookup of the database itself, which is a
@@ -264,6 +274,7 @@ private:
     TActorId Sender;
     TActorId ServiceId;
 
+    ui32 SeenArtifactLoads = 0;
     ui32 SeenNavigates = 0;
     ui64 SeenGeneration = 0;
     TVector<NKikimrUdfStore::TEvRegister> SeenRegisters;
@@ -323,15 +334,27 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
     Y_UNIT_TEST(DisabledNativeImportsSkipPreviouslyStoredConsumers) {
         TDinodeEnv env;
         env.InitializeService();
+        const TString withHost = R"({
+            "module_name":"WithHost","module_type":"module","module_kind":"wasm",
+            "required_native_modules":["native_math"],"functions":[{"name":"f","result_type":"Int64"}]})";
         env.SendSnapshot({
-            { .Name = "WithHost", .Uid = "u1", .Manifest = R"({
-                "module_name":"WithHost","module_type":"module","module_kind":"wasm",
-                "required_native_modules":["native_math"],"functions":[{"name":"f","result_type":"Int64"}]})" },
+            { .Name = "WithHost", .Uid = "u1", .Manifest = withHost },
             { .Name = "Plain", .Uid = "u2" },
         });
 
         UNIT_ASSERT_VALUES_EQUAL(env.NeedArtifacts().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(env.NeedArtifacts().front().GetKey().GetName(), "Plain");
+
+        env.SendAssignment("WithHost", "u1", 42, TestCpuSpec, false, Nothing(), withHost);
+        env.ReportCompileResult("WithHost", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().front().GetAssignmentId(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 0);
+
+        env.SendAssignment("Plain", "u2", 43, TestCpuSpec, false, Nothing(), MakeManifest("Plain"));
+        env.ReportCompileResult("Plain", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
     }
 
     Y_UNIT_TEST(GapIsReportedOncePerUid) {

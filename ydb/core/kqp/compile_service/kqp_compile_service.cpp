@@ -952,7 +952,9 @@ private:
         TString revalidateUid;
         if (request.Uid && !record) {
             const auto previous = QueryCache->LookupByUid(*request.Uid, false);
+            const auto previousPlan = previous.GetPlan();
             if (previous && previous.GetQuery().DisablePgCompatibility() != disablePgCompatibility
+                && (!previousPlan || !previousPlan->PreparedQuery->HasUnsafeTruncate())
                 && previous.GetQuery().UserSid() == userSid
                 && !previous.HasTempTablesNameClashes(request.TempTablesState))
             {
@@ -1206,6 +1208,13 @@ private:
             };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
                 auto waiting = RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
+                const bool hasUnsafeTruncate = compileResult->PreparedQuery->HasUnsafeTruncate();
+                if (hasUnsafeTruncate && !CompileCacheV2) {
+                    // V1 joins by query text even if a temporary table shadows the target in one session.
+                    EraseIf(waiting, [&](auto it) {
+                        return hasTempTablesNameClashes || HasTempTablesNameClashes(compileResult, it->TempTablesState);
+                    });
+                }
                 const auto rule = DecideCachePublication(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
                 if (rule.Write == EWrite::DiscardRejected) {
                     const auto discardRejectedPlan = [&](const TKqpCompileRequest& request) {
@@ -1228,8 +1237,10 @@ private:
                             {"requestGeneration", compileRequest.ConfigGeneration},
                             {"currentGeneration", ConfigGeneration});
                     } else {
-                        auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
-                        if (compileRequest.Attempt.EnablePreCboCache && ev->Get()->PreCboSnapshot) {
+                        // A prepared truncate UID must keep its original table binding.
+                        const bool cacheGraph = compileRequest.Attempt.EnablePreCboCache && !hasUnsafeTruncate;
+                        auto graph = cacheGraph ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
+                        if (cacheGraph && ev->Get()->PreCboSnapshot) {
                             graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));
                         }
                         published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);

@@ -432,6 +432,13 @@ public:
             }
 
             auto fillFromSink = [&addTable](const NKqpProto::TKqpInternalSink& sink) {
+                if (sink.HasTableTruncateSettings()) {
+                    const auto& truncate = sink.GetTableTruncateSettings();
+                    if (truncate.HasTable()) {
+                        addTable(truncate.GetTable());
+                    }
+                    return;
+                }
                 YQL_ENSURE(sink.HasTableSinkSettings());
                 const auto& settings = sink.GetTableSinkSettings();
                 addTable(settings.GetTable());

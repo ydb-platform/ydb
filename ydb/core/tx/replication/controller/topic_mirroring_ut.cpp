@@ -188,16 +188,10 @@ public:
 
     // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
-<<<<<<< HEAD
             TMirrorReaderFactory* mirrorReaderFactory = nullptr,
-            EStart start = EStart::Immediate, ui32 partitionCount = 1)
-        : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
-=======
-            TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
             EStart start = EStart::Immediate, ui32 partitionCount = 1, bool federatedSource = false)
         : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(
             std::in_place, Flags(), true, ERuntimeMode::RealThreads, SourcePqConfig(federatedSource)))
->>>>>>> cb9a8359664 (test)
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
     {
@@ -821,20 +815,8 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         }, "nested destination topic creation and mirroring setup");
     }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, qualifiedName) {
-        const TString name = qualifiedName ? "account/replication-reader" : "replication-reader";
-=======
-    Y_UNIT_TEST_TWIN(NamedConsumerLifecycle, dashedName) {
-        const TString name = dashedName ? "replication-reader" : "replication_reader";
->>>>>>> 29d6f8fd744 (better)
-=======
     void CheckNamedConsumerLifecycle(const TString& requestedName, const TString& name) {
->>>>>>> 96bc0d86bf7 (fix after review)
-        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("localhost", false, nullptr, TTopicMirroringFixture::EStart::Deferred);
         test.Start("localhost", false, requestedName);
 
         const auto config = test.Config();
@@ -884,7 +866,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         const TString requestedName = nestedName ? "/shared/account/reader/" : "/shared/reader/";
         const TString storedName = nestedName ? "account@reader" : "reader";
         const TString publicName = nestedName ? "account/reader" : "shared/reader";
-        TTopicMirroringFixture test("localhost", false, nullptr, {},
+        TTopicMirroringFixture test("localhost", false, nullptr,
             TTopicMirroringFixture::EStart::Deferred, 1, true);
         UNIT_ASSERT(!test.Source.GetRuntime().GetAppData().PQConfig.GetTopicsAreFirstClassCitizen());
 
@@ -925,7 +907,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST_TWIN(NamedConsumerRejectsExistingConsumer, normalizedName) {
-        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("localhost", false, nullptr, TTopicMirroringFixture::EStart::Deferred);
         NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
         const auto added = sourceClient.AlterTopic("/Root/src/topic", NYdb::NTopic::TAlterTopicSettings()
             .BeginAddConsumer("reader").EndAddConsumer()).GetValueSync();
@@ -964,24 +946,6 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(remainingConsumer->SerializeAsString(), originalConsumer->SerializeAsString());
     }
 
-    Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
-        for (const auto* mode : {"unavailable", "prohibited"}) {
-            TTopicMirroringFixture test("localhost", false, nullptr, mode);
-            const auto config = test.Config();
-            UNIT_ASSERT(!config.HasWriteMode());
-            UNIT_ASSERT(config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE);
-
-            NYdb::NTopic::TTopicClient client(test.Destination.GetDriver());
-            const auto description = client.DescribeTopic("/Root/topic").GetValueSync();
-            UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
-            UNIT_ASSERT(!description.GetTopicDescription().GetAttributes().contains("_write_mode"));
-
-            test.SetSourceWriteMode("available");
-            test.WriteAndReadBack("after-reopening-source", 0);
-        }
-    }
-
->>>>>>> 6de15717e68 (add consumer name option to async replication)
     Y_UNIT_TEST(ConsumerCleanupRetriesUnauthorizedAndAcceptsMissing) {
         TConsumerRemovalFixture test;
         test.DenyAndWaitForRetry();

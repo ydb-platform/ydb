@@ -117,33 +117,6 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
     }
 
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST(SchemaSyncModeIsImmutable) {
-        NKikimrReplication::TReplicationConfig config;
-        config.MutableSchemaSync()->SetEnabled(true);
-        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
-        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
-
-        config.ClearSchemaSync();
-        replication->SetConfig(std::move(config));
-        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
-
-        NKikimrReplication::TReplicationConfig plain;
-        auto other = MakeIntrusive<TReplication>(ui64(2), TPathId(1, 3), plain, "/Root/db");
-        plain.MutableSchemaSync()->SetEnabled(true);
-        other->SetConfig(std::move(plain));
-        UNIT_ASSERT(!IsSchemaSync(other->GetConfig()));
-    }
-
-    Y_UNIT_TEST(SchemaSyncDefaults) {
-        const NKikimrReplication::TReplicationDefaults defaults;
-        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
-        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
-        UNIT_ASSERT_EQUAL(defaults.GetSchemaSyncErrorPolicy(),
-            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT);
-    }
-
     Y_UNIT_TEST_TWIN(ConsumerNameIsImmutable, configured) {
         NKikimrReplication::TReplicationConfig config;
         if (configured) {
@@ -163,7 +136,6 @@ Y_UNIT_TEST_SUITE(Replication) {
         }
     }
 
->>>>>>> 6de15717e68 (add consumer name option to async replication)
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
         // A replication that takes over its destination tables must start working, not wait paused
         // for an import that will never come: the tables already hold the data. Getting this wrong

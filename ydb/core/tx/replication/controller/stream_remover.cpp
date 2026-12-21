@@ -189,7 +189,6 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_STREAM_REMOVER;
     }
 
-<<<<<<< HEAD
     explicit TStreamRemover(
             const TActorId& parent,
             const TActorId& proxy,
@@ -205,21 +204,6 @@ public:
         , Kind(kind)
         , SrcPath(srcPath)
         , StreamName(streamName)
-=======
-    explicit TStreamRemover(const TStreamRemoverSettings& settings)
-        : Parent(settings.Parent)
-        , YdbProxy(settings.Proxy)
-        , ReplicationId(settings.ReplicationId)
-        , TargetId(settings.TargetId)
-        , Kind(settings.Kind)
-        , SrcPath(settings.SrcPath)
-        , StreamName(settings.StreamName)
-        , SrcIdentity(settings.SrcIdentity)
-<<<<<<< HEAD
-        , ConsumerReplicationId(settings.ConsumerReplicationId)
->>>>>>> da89d58d62c (add replication id to consumer)
-=======
->>>>>>> 71b796fa056 (better)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -254,14 +238,6 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
-<<<<<<< HEAD
-=======
-    const TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
-<<<<<<< HEAD
-    const TString ConsumerReplicationId;
->>>>>>> da89d58d62c (add replication id to consumer)
-=======
->>>>>>> 71b796fa056 (better)
     TString ChildPath;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -277,21 +253,8 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
-<<<<<<< HEAD
     return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
         replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName());
-=======
-    return CreateStreamRemover({
-        .Parent = ctx.SelfID,
-        .Proxy = replication->GetYdbProxy(),
-        .ReplicationId = replication->GetId(),
-        .TargetId = target->GetId(),
-        .Kind = target->GetKind(),
-        .SrcPath = srcPath,
-        .StreamName = target->GetStreamName(),
-        .SrcIdentity = srcIdentity,
-    });
->>>>>>> da89d58d62c (add replication id to consumer)
 }
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,

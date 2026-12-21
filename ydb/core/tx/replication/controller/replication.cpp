@@ -122,152 +122,6 @@ class TReplication::TImpl: public TLagProvider {
         }
     }
 
-<<<<<<< HEAD
-=======
-    TDuration SchemaPollInterval() const {
-        return TDuration::Seconds(Max<ui32>(1, AppData()->ReplicationConfig.GetSchemaSyncPollIntervalSeconds()));
-    }
-
-    const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const {
-        if (indexTarget.GetKind() != ETargetKind::IndexTable) {
-            return nullptr;
-        }
-
-        const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
-        for (const auto& [_, target] : Targets) {
-            if (target->GetKind() == ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
-                return target.Ptr.Get();
-            }
-        }
-
-        return nullptr;
-    }
-
-    THashSet<ui64> CollectFailedRemovalTables() const {
-        THashSet<ui64> tables;
-        TVector<const ITarget*> failedIndexes;
-        for (const auto& [id, target] : Targets) {
-            if (!IsFailedTargetRemoval(*target.Ptr)) {
-                continue;
-            }
-            if (target->GetKind() != ETargetKind::IndexTable) {
-                tables.insert(id);
-            } else {
-                failedIndexes.push_back(target.Ptr.Get());
-            }
-        }
-        if (failedIndexes.empty()) {
-            return tables;
-        }
-        THashMap<TString, ui64> tableByPath;
-        for (const auto& [id, target] : Targets) {
-            if (target->GetKind() == ETargetKind::Table) {
-                tableByPath.emplace(CanonizePath(target->GetSrcPath()), id);
-            }
-        }
-        for (const auto* index : failedIndexes) {
-            if (const auto* id = tableByPath.FindPtr(CanonizePath(TString(ExtractParent(index->GetSrcIndexPath()))))) {
-                tables.insert(*id);
-            }
-        }
-        return tables;
-    }
-
-    // The version alone may skip the walk only when nothing waits for a round's decision.
-    bool IsWalkDue(TInstant now) const {
-        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
-            || VersionCoversScope != true || SchemaWalkAgain)
-        {
-            return true;
-        }
-        const auto walkInterval = TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncWalkIntervalSeconds());
-        if (IsIntervalDue(SchemaSync.LastWalkTime, now, walkInterval)) {
-            return true;
-        }
-        const auto failedRemovals = CollectFailedRemovalTables();
-        for (const auto& [_, object] : SchemaSync.Objects) {
-            if (object.State == ESchemaObjectState::Blocked && !object.TargetId && !object.MissingCount
-                && !IsBlockedRetryDue(object, now))
-            {
-                continue; // a blocked join waits out its backoff; its cleanup is done
-            }
-            if ((object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked)
-                && IsRemovalBackingOff(object, now, failedRemovals))
-            {
-                continue; // a failed removal waits out its backoff
-            }
-            if (object.State != ESchemaObjectState::Active || object.MissingCount) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void ProgressSchemaSync(const TActorContext& ctx) {
-        if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
-            return;
-        }
-        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
-            return;
-        }
-
-        const auto monotonic = ctx.Monotonic();
-        if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
-            if (!SchemaRoundScheduled) {
-                SchemaRoundScheduled = true;
-                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
-            }
-            return;
-        }
-
-        const auto now = ctx.Now();
-
-        TSchemaRoundRequest request;
-        for (const auto& target : Config.GetSpecific().GetTargets()) {
-            request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
-        }
-        THashSet<ui64> linked;
-        for (const auto& [_, object] : SchemaSync.Objects) {
-            linked.insert(object.TargetId);
-            if (object.State == ESchemaObjectState::Active) {
-                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
-            }
-        }
-        for (const auto& [tid, target] : Targets) {
-            if (linked.contains(tid) || target->GetKind() == ETargetKind::IndexTable) {
-                continue;
-            }
-            if (target->GetKind() == ETargetKind::Table) {
-                request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
-            } else if (target->GetKind() == ETargetKind::Topic) {
-                request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
-            }
-            if (target->GetStreamState() == EStreamState::Ready) {
-                request.LegacyReadyStreams.insert(tid);
-            }
-        }
-        request.Database = Database;
-        request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
-        request.KnownVersion = SchemaSync.Version;
-        request.WalkDue = IsWalkDue(now);
-        request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
-            TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
-        request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
-        request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
-        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
-            == NKikimrReplication::TConsistencySettings::kRow;
-        if (request.FollowTopics) {
-            request.ConsumerName = Config.GetConsumerName();
-            // The consumer name does not affect the check.
-            request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
-        }
-
-        SchemaRoundRequested = false;
-        SchemaPollerRevision = CredentialsRevision;
-        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
-    }
-
->>>>>>> d841671bf08 (fix existing consumer case)
     void ProgressTargets(const TActorContext& ctx) {
         for (auto& [_, target] : Targets) {
             target->Progress(ctx);
@@ -474,19 +328,11 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
-<<<<<<< HEAD
-=======
-        if (Config.HasSchemaSync()) {
-            config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
-        } else {
-            config.ClearSchemaSync();
-        }
         if (Config.HasConsumerName()) {
             config.SetConsumerName(Config.GetConsumerName());
         } else {
             config.ClearConsumerName();
         }
->>>>>>> 6de15717e68 (add consumer name option to async replication)
         if (Config.GetSrcConnectionParams().SerializeAsString() != config.GetSrcConnectionParams().SerializeAsString()) {
             // A deferred ALTER installs the config before ResetCredentials.
             // Invalidate the old callbacks immediately, including A -> B -> A.

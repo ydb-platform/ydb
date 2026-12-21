@@ -189,6 +189,24 @@ private:
     TKqlTransformContext& TransformCtx;
 };
 
+// The provider puts unsafe TRUNCATE in a separate block and can leave empty
+// blocks on either side. Never discard results or effects from a mixed query.
+bool IsStandaloneUnsafeTruncate(const TKiDataQueryBlocks& blocks) {
+    bool found = false;
+    for (const auto& block : blocks) {
+        if (!block.Results().Empty() || !block.Operations().Empty()) {
+            return false;
+        }
+        for (const auto& effect : block.Effects()) {
+            if (found || !effect.Maybe<TKiTruncateTable>()) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    return found;
+}
+
 class TKqpRunner : public IKqpRunner {
 public:
     TKqpRunner(TIntrusivePtr<IKqpGateway> gateway, const TString& cluster,
@@ -352,7 +370,9 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
-        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
+        const bool standaloneTruncate = Config->GetEnableNewRBO() && !Config->OptFallbackToLegacyOptimizer.Get()
+            && IsStandaloneUnsafeTruncate(dataQueryBlocks);
+        CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry, standaloneTruncate);
 
         YQL_ENSURE(cluster == Cluster);
         YQL_ENSURE(!settings.CommitTx);
@@ -421,7 +441,7 @@ private:
     }
 
     void CreateGraphTransformer(const TIntrusivePtr<TTypeAnnotationContext>& typesCtx, const TIntrusivePtr<TKikimrSessionContext>& sessionCtx,
-        const NMiniKQL::IFunctionRegistry& funcRegistry)
+        const NMiniKQL::IFunctionRegistry& funcRegistry, bool standaloneTruncate = false)
     {
         TCompileTraceScope traceScope(sessionCtx->QueryPtr()->CompileTrace.Get(), TCompileTraceLevels::Step,
             "Create transformer pipelines");
@@ -551,27 +571,13 @@ private:
             static const char optimization = 0;
             static const char passes = 0;
             
-            auto newRBOPreparedExplainTransformer = traced(CreateKqpRBOExplainPreparedTransformer(
+            // A standalone truncate has a physical sink but no relational plan to serialize.
+            const auto createExplain = standaloneTruncate
+                ? CreateKqpExplainPreparedTransformer
+                : CreateKqpRBOExplainPreparedTransformer;
+            auto newRBOPreparedExplainTransformer = traced(createExplain(
                 Gateway, Cluster, TransformCtx, &funcRegistry, *typesCtx, OptimizeCtx), "Build explain plan");
 
-            auto rboKqpTypeAnnTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                .Add(TAutoPtr<IGraphTransformer>(new TRboGcTransformer()), "GC")
-                .Add(Log("RBOTypeAnnotator"), "LogRBOTypeAnnotator")
-                .AddTypeAnnotationTransformer()
-                .Build(false);
-
-            // auto newRBOPhysicalBuildQueryTransformer = TTransformationPipeline(typesCtx)
-            //    .AddServiceTransformers()
-            //    .Add(Log("PhysicalBuildQuery"), "LogPhysicalBuildQuery")
-            //    .AddTypeAnnotationTransformer()
-            //    .AddPostTypeAnnotation()
-            //    .Add(CreateKqpBuildPhysicalQueryTransformer(OptimizeCtx, BuildQueryCtx), "BuildPhysicalQuery")
-            //    .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
-            //    .Build(false);
-
-            auto rboTransformer = CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
-                SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx);
-            auto rewriteSelect = CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx, *rboTransformer);
             auto nativePipeline = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddServiceTransformers()
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
@@ -588,16 +594,39 @@ private:
                 //.Add(CreateKqpCheckQueryTransformer(), "CheckKqlQuery")
                 .AddPostTypeAnnotation(/* forSubgraph */ true)
                 .Add(CreateCompileTraceEnd(getTrace, "Annotate KQL query", &passes),
-                    "TraceEndAnnotateKqlQuery")
-                //.AddCommonOptimization()
+                    "TraceEndAnnotateKqlQuery");
+            }
 
-                .Add(traced(std::move(rewriteSelect), "Restore snapshot or rewrite select",
-                    TCompileTraceLevels::Step), "RewriteSelect");
+            if (standaloneTruncate) {
+                // KqlUnsafeTruncate has no input for RewriteSelect. BuildTxs already
+                // knows how to lower it to a dedicated transaction with a truncate sink.
+                nativePipeline
+                    .Add(CreateKqpQueryBlocksTransformer(CreateKqpBuildTxsTransformer(
+                        OptimizeCtx, BuildQueryCtx, *typesCtx, Config)), "BuildTruncateTx")
+                    .Add(CreateKqpBuildPhysicalQueryTransformer(OptimizeCtx, BuildQueryCtx), "BuildPhysicalQuery")
+                    .AddTypeAnnotationTransformer()
+                    .AddPostTypeAnnotation();
+            } else {
+                auto rboKqpTypeAnnTransformer = TTransformationPipeline(typesCtx,
+                    CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                    .Add(TAutoPtr<IGraphTransformer>(new TRboGcTransformer()), "GC")
+                    .Add(Log("RBOTypeAnnotator"), "LogRBOTypeAnnotator")
+                    .AddTypeAnnotationTransformer()
+                    .Build(false);
+
+                auto rboTransformer = CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
+                    SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx);
+                if (!TransformCtx->NativeQuery) {
+                    auto rewriteSelect = CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx, *rboTransformer);
+                    nativePipeline.Add(traced(std::move(rewriteSelect), "Restore snapshot or rewrite select",
+                        TCompileTraceLevels::Step), "RewriteSelect");
+                }
+                nativePipeline
+                    .Add(traced(TAutoPtr<IGraphTransformer>(rboTransformer.Release()),
+                        "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
+                    .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer");
             }
             auto newRBOPhysicalOptimizeTransformer = nativePipeline
-                .Add(traced(TAutoPtr<IGraphTransformer>(rboTransformer.Release()),
-                    "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
-                .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),
                     "TraceEndOptimizeQuery")
 

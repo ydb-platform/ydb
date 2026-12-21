@@ -1,6 +1,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -358,6 +359,41 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         auto result = ExecuteQuery(session, UnsafeTruncateQuery(), AutoCommit<UseQueryService>()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+    }
+
+    Y_UNIT_TEST_QUAD(StandaloneTruncateWithNewRbo, UseQueryService, CompilerOptimizations) {
+        using TTxControl = TTxControlFor<UseQueryService>;
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetNewRBORolloutRatio(1.0);
+        config->SetEnableCompilerOptimizations(CompilerOptimizations);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackToYqlOptimizer(true);
+        TKikimrRunner kikimr(settings);
+        auto client = GetClient<UseQueryService>(kikimr);
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(session);
+
+        auto read = ExecuteQuery(session, CountQuery(), TTxControl::BeginTx()).ExtractValueSync();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(ReadCount(read), 3u);
+        auto tx = read.GetTransaction();
+        UNIT_ASSERT(tx);
+
+        // A successful execution alone would also pass after a legacy retry.
+        const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
+        auto truncate = ExecuteQuery(session, UnsafeTruncateQuery(), TTxControl::Tx(*tx)).ExtractValueSync();
+        UNIT_ASSERT_C(truncate.IsSuccess(), truncate.GetIssues().ToString());
+        const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first > before.first);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+
+        auto rollback = tx->Rollback().ExtractValueSync();
+        UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
     }
 

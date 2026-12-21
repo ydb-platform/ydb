@@ -519,14 +519,20 @@ TVector<ui64> ReadExportBackupTxIds(TExportEnv& test, ui64 exportId) {
     return txIds;
 }
 
-void ClearSavedExportBackupTxId(TExportEnv& test, ui64 exportId) {
+void EmulateLegacyExportWithLostBackupReply(TExportEnv& test, ui64 exportId) {
+    // Older SchemeShards had no copy ID and saved ordinary backup IDs after processing their replies.
     LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
         (
-            (let key '('('ExportId (Uint64 '%lu)) '('Index (Uint32 '0))))
-            (let value '('BackupTxId (Uint64 '0)))
-            (return (AsList (UpdateRow 'ExportItems key '(value))))
+            (let exportKey '('('Id (Uint64 '%lu))))
+            (let itemKey '('('ExportId (Uint64 '%lu)) '('Index (Uint32 '0))))
+            (let copyTxId '('CopyTxId (Uint64 '0)))
+            (let backupTxId '('BackupTxId (Uint64 '0)))
+            (return (AsList
+                (UpdateRow 'Exports exportKey '(copyTxId))
+                (UpdateRow 'ExportItems itemKey '(backupTxId))
+            ))
         )
-    )", exportId));
+    )", exportId, exportId));
 }
 
 enum class ESnapshotCapture {
@@ -2120,12 +2126,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
     Y_UNIT_TEST_QUAD(LegacyActiveBackupWithLostReplyAfterRestart, IsFs, Cancel) {
         TExportEnv test(IsFs);
         test.CreateTable();
+        TDelayedCopy copy(test);
         TBackupReplies backups(test);
         TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(test.Runtime, [&](const auto& ev) {
             return backups.TxIds.contains(ev->Get()->Record.GetTxId());
         });
 
         const ui64 exportId = test.Export();
+        copy.WaitForCopy(ESnapshotCapture::Disabled);
+        copy.Resume();
         test.Runtime.WaitFor("accepted active backup without reply", [&] {
             return backups.Replies.size() == 1 && !tasks.empty();
         });
@@ -2142,8 +2151,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             cancellations.clear();
         }
 
-        // Older SchemeShards saved ordinary backup IDs only after processing the reply.
-        ClearSavedExportBackupTxId(test, exportId);
+        EmulateLegacyExportWithLostBackupReply(test, exportId);
         backups.DiscardReplies();
         tasks.clear();
         test.Reboot();
@@ -2749,7 +2757,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
-    Y_UNIT_TEST_QUAD(UnacceptedCompressedBackupDoesNotOwnExportAfterRestart, IsFs, CancelBeforeRestart) {
+    Y_UNIT_TEST_OCTET(UnacceptedBackupDoesNotOwnExportAfterRestart, IsFs, CancelBeforeRestart, Compressed) {
         TExportEnv test(IsFs);
         test.CreateTable();
 
@@ -2758,7 +2766,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             const auto& record = ev->Get()->Record;
             return record.GetTxId() != unrelatedTxId && record.TransactionSize() == 1 && record.GetTransaction(0).HasBackup();
         });
-        const ui64 exportId = test.Export(R"(compression: "zstd")");
+        const ui64 exportId = test.Export(Compressed ? R"(compression: "zstd")" : "");
         test.Runtime.WaitFor("export backup proposal", [&] { return !proposals.empty(); });
 
         // Keep the copy and destination identical, but accept a plain backup with another transaction ID.
@@ -2794,7 +2802,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT(cancellations.empty());
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
-        UNIT_ASSERT(!test.HasFile("data_00.csv.zst"));
+        UNIT_ASSERT(!test.HasFile(Compressed ? "data_00.csv.zst" : "data_00.csv"));
         UNIT_ASSERT(!test.HasExportCompletionMarker());
 
         unrelatedTasks.Stop().Unblock();
@@ -3190,8 +3198,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
         TDelayedDataUpload upload(test);
         if (RestartAndRepropose) {
-            // Legacy SchemeShards persisted the ID of an ordinary backup only after receiving its reply.
-            ClearSavedExportBackupTxId(test, exportId);
+            EmulateLegacyExportWithLostBackupReply(test, exportId);
             backups.DiscardReplies();
             test.Reboot();
             test.Runtime.WaitFor("replacement backup proposal", [&] {

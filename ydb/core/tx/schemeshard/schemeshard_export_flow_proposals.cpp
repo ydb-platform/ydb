@@ -314,8 +314,10 @@ TConclusion<TString> ComputeIndexItemPath(
 
 void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
     auto& item = exportInfo.Items.at(itemIdx);
-    // Explicit transaction IDs take precedence over evidence from the table's active backup.
-    if (item.WaitTxId != InvalidTxId || item.ProposedBackupTxId != InvalidTxId
+    // A persisted copy ID identifies exports whose accepted backup IDs are saved atomically.
+    // Only older exports could have accepted a backup without recording its ID.
+    if (exportInfo.CopyTxId != InvalidTxId
+        || item.WaitTxId != InvalidTxId || item.ProposedBackupTxId != InvalidTxId
         || item.State != TExportInfo::EState::Transferring
         || (!IsPathTypeTable(item) && item.SourcePathType != NKikimrSchemeOp::EPathTypeTableIndex))
     {
@@ -323,9 +325,7 @@ void RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx
     }
 
     const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
-    if (!path.IsResolved() || path.IsDeleted() || path->PathState != NKikimrSchemeOp::EPathStateBackup
-        || (exportInfo.CopyTxId != InvalidTxId && path->CreateTxId != exportInfo.CopyTxId))
-    {
+    if (!path.IsResolved() || path.IsDeleted() || path->PathState != NKikimrSchemeOp::EPathStateBackup) {
         return;
     }
 

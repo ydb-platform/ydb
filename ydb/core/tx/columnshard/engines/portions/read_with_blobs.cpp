@@ -150,8 +150,7 @@ std::optional<TWritePortionInfoWithBlobsResult> TReadPortionInfoWithBlobs::SyncP
     for (auto&& [indexId, toIndex] : to->GetIndexInfo().GetIndexes()) {
         bool reused = false;
         if (fromIndexInfo.HasIndexId(indexId)) {
-            const bool canTryReuse =
-                sameSchema || fromIndexInfo.GetIndexVerified(indexId)->CheckModificationCompatibility(toIndex.GetObjectPtr()).Ok();
+            const bool canTryReuse = sameSchema || fromIndexInfo.GetIndexVerified(indexId)->CheckReuseCompatibility(toIndex.GetObjectPtr()).Ok();
             if (canTryReuse) {
                 auto existingChunks = source.GetEntityChunks(indexId);
                 if (!existingChunks.empty()) {

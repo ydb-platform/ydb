@@ -2099,6 +2099,33 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         return desc;
     }
 
+    // With EnableTopicReplication off, a legacy mirror without an identity is still checked by its consumer.
+    Y_UNIT_TEST(UnidentifiedTopicCheckedWhenTopicReplicationIsOff) {
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 30)};
+        auto topic = CreatedAt(TopicProto(1), 30);
+        topic.add_consumers()->set_name("consumer");
+        f.State->Topics["/Root/app/topic"] = topic;
+        auto request = f.TopicRequest({{"/Root/app/topic", "", TReplication::ETargetKind::Topic, "consumer"}});
+        request.JoinNewTopics = false;
+
+        auto result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 1);
+        const auto* seen = FindSeen(*result, "/Root/app/topic");
+        UNIT_ASSERT(seen && seen->StreamVerified);
+        UNIT_ASSERT(result->NotReplicated.empty());
+
+        // Without the consumer it is a replacement: retired, nothing new joins.
+        f.State->Topics["/Root/app/topic"] = CreatedAt(TopicProto(1), 30);
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
+    }
+
     // Dropped, re-created and split between walks: the replacement is skipped and the known topic retires.
     Y_UNIT_TEST(SkippedReplacementRetiresKnownTopic) {
         TFixture f;

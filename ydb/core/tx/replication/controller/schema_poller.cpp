@@ -365,7 +365,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 }
                 // A legacy mirror is still described: the round may adopt it, but joins nothing new.
                 if (!Request.JoinNewTopics && !Known.contains(std::make_pair(src, ToString(child.CreatedAt.TxId)))
-                    && !Request.LegacyTopics.contains(src))
+                    && !Request.LegacyTopics.contains(src) && !(IsUnidentified(src) && ExpectedStreams.contains(src)))
                 {
                     if (KnownKinds.contains(src)) {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
@@ -584,6 +584,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 req->ExpectedStream))
             {
                 NoteMissingStream(*req, "consumer");
+                if (!Request.JoinNewTopics && IsUnidentified(req->SrcPath)) {
+                    // Not the mirror: retired like a replacement the listing skipped.
+                    ReplacedPaths.insert(req->SrcPath);
+                    Ineligible.insert(req->ObjectIdx);
+                    SeenObjects.erase(req->SrcPath);
+                    Result->NotReplicated.push_back(req->SrcPath);
+                    return MaybeDone();
+                }
             } else {
                 Result->Objects[req->ObjectIdx].StreamVerified = true;
             }

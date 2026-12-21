@@ -279,7 +279,7 @@ public:
     }
 
     void ReplyWithRpcError(grpc::StatusCode status, const TString& reason, const NYdbGrpc::TGrpcErrorDetails& details) override {
-        RaiseIssue(NGRpcService::NLocalGrpc::MakeLocalIssue(reason, details));
+        RaiseIssue(NYql::IssueFromMessage(details.MakeIssue(reason)));
         ReplyWithYdbStatus(GrpcStatusToYdbStatus(status));
     }
 

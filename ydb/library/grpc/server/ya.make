@@ -16,7 +16,6 @@ PEERDIR(
     library/cpp/monlib/dynamic_counters/percentile
     library/cpp/time_provider
     ydb/public/api/protos
-    yql/essentials/public/issue/protos
 )
 
 END()

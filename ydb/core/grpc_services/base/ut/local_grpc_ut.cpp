@@ -1,6 +1,8 @@
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/public/api/protos/ydb_scheme.pb.h>
 
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NGRpcService {
@@ -19,6 +21,8 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
         }
     };
 
+    static_assert(NYdbGrpc::TGrpcErrorDetails::OverloadedIssueCode == NYql::TIssuesIds::KIKIMR_OVERLOADED);
+
     Y_UNIT_TEST(PreservesRpcIssueAcrossLocalContexts) {
         TResponse response;
         auto reply = [&](const TResponse& value) { response = value; };
@@ -30,12 +34,13 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
             response.Clear();
             request.ReplyWithRpcError(grpc::StatusCode::RESOURCE_EXHAUSTED, "shutting down", {
                 .IssueCode = NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
-                .RetryDelay = TDuration::Seconds(1),
+                .MinimalRetryDelay = TDuration::Seconds(1),
             });
             const auto& operation = response.operation();
             UNIT_ASSERT(operation.status() == expected);
             UNIT_ASSERT_VALUES_EQUAL(operation.issues_size(), 1);
             UNIT_ASSERT(operation.issues(0).issue_code() == NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE);
+            UNIT_ASSERT(operation.issues(0).severity() == NYql::TSeverityIds::S_ERROR);
             UNIT_ASSERT_VALUES_EQUAL(operation.issues(0).message(), "shutting down");
         };
         check(*local, Ydb::StatusIds::OVERLOADED);
@@ -46,7 +51,7 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
         TResponse response;
         TContext local(TRequest{}, [&](const TResponse& value) { response = value; }, TContext::TSettings{});
         local.ReplyWithRpcError(grpc::StatusCode::UNAVAILABLE, "try later", {
-            .RetryDelay = TDuration::MilliSeconds(250),
+            .MinimalRetryDelay = TDuration::MilliSeconds(250),
         });
         UNIT_ASSERT(response.operation().status() == Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(response.operation().issues_size(), 1);
@@ -71,7 +76,7 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
     }
 
     Y_UNIT_TEST(LegacyRpcStatusTreatsSerializedDetailsAsText) {
-        const NYdbGrpc::TGrpcErrorDetails hint{.RetryDelay = TDuration::Seconds(1)};
+        const NYdbGrpc::TGrpcErrorDetails hint{.MinimalRetryDelay = TDuration::Seconds(1)};
         const auto details = hint.Serialize(grpc::StatusCode::UNAVAILABLE, "try later");
         TResponse response;
         auto reply = [&](const TResponse& value) { response = value; };

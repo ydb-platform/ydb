@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yql/essentials/public/issue/protos/issue_id.pb.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <google/protobuf/message.h>
 #include <library/cpp/threading/future/future.h>
@@ -22,9 +22,12 @@ struct ICounterBlock;
 extern const char* GRPC_USER_AGENT_HEADER;
 
 struct TGrpcErrorDetails {
-    std::optional<NYql::TIssuesIds::EIssueCode> IssueCode;
-    std::optional<TDuration> RetryDelay;
+    static constexpr ui32 OverloadedIssueCode = 2006;
 
+    std::optional<ui32> IssueCode;
+    std::optional<TDuration> MinimalRetryDelay;
+
+    Ydb::Issue::IssueMessage MakeIssue(const TString& message) const;
     TString Serialize(grpc::StatusCode code, const TString& message) const;
 };
 

@@ -199,15 +199,15 @@ Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
         UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().seconds(), 1);
         Ydb::Issue::IssueMessage issue;
         UNIT_ASSERT(details.details(1).UnpackTo(&issue));
-        UNIT_ASSERT(issue.issue_code() == NYql::TIssuesIds::KIKIMR_OVERLOADED);
-        UNIT_ASSERT(issue.severity() == NYql::TSeverityIds::S_ERROR);
+        UNIT_ASSERT(issue.issue_code() == 2006);
+        UNIT_ASSERT(issue.severity() == 1);
         UNIT_ASSERT_VALUES_EQUAL(issue.message(), status.error_message());
     }
 
     Y_UNIT_TEST(OptionalRpcDetails) {
         TRequestFixture fixture;
         const auto& unavailable = fixture.ReplyWithRpcError(grpc::StatusCode::UNAVAILABLE, "try later", {
-            .RetryDelay = TDuration::MilliSeconds(1250),
+            .MinimalRetryDelay = TDuration::MilliSeconds(1250),
         });
         google::rpc::Status details;
         UNIT_ASSERT(details.ParseFromString(unavailable.error_details()));
@@ -218,15 +218,16 @@ Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
         UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().seconds(), 1);
         UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().nanos(), 250000000);
 
+        constexpr ui32 testIssueCode = 42;
         const auto invalid = MakeGrpcStatus(grpc::StatusCode::INVALID_ARGUMENT, "invalid", {
-            .IssueCode = NYql::TIssuesIds::KIKIMR_BAD_REQUEST,
+            .IssueCode = testIssueCode,
         });
         UNIT_ASSERT(details.ParseFromString(invalid.error_details()));
         UNIT_ASSERT(details.code() == grpc::StatusCode::INVALID_ARGUMENT);
         UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 1);
         Ydb::Issue::IssueMessage issue;
         UNIT_ASSERT(details.details(0).UnpackTo(&issue));
-        UNIT_ASSERT(issue.issue_code() == NYql::TIssuesIds::KIKIMR_BAD_REQUEST);
+        UNIT_ASSERT(issue.issue_code() == testIssueCode);
 
         UNIT_ASSERT(MakeGrpcStatus(grpc::StatusCode::INTERNAL, "error", {}).error_details().empty());
     }

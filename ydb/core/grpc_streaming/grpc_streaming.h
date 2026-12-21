@@ -268,8 +268,8 @@ private:
         } else {
             // There is no facade, so after finish completes we will be freed
             FinishInternal(NYdbGrpc::MakeGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many requests", {
-                .IssueCode = NYql::TIssuesIds::KIKIMR_OVERLOADED,
-                .RetryDelay = TDuration::Seconds(1),
+                .IssueCode = NYdbGrpc::TGrpcErrorDetails::OverloadedIssueCode,
+                .MinimalRetryDelay = TDuration::Seconds(1),
             }));
         }
     }

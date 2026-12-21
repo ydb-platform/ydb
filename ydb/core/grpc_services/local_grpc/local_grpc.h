@@ -6,14 +6,6 @@
 
 namespace NKikimr::NGRpcService::NLocalGrpc {
 
-inline NYql::TIssue MakeLocalIssue(const TString& message, const NYdbGrpc::TGrpcErrorDetails& details) {
-    NYql::TIssue issue(message);
-    if (details.IssueCode) {
-        issue.SetCode(*details.IssueCode, NYql::TSeverityIds::S_ERROR);
-    }
-    return issue;
-}
-
 class TContextBase: public NYdbGrpc::IRequestContextBase {
 public:
     TContextBase(std::shared_ptr<IRequestCtx> baseRequest)
@@ -40,7 +32,7 @@ public:
     }
 
     void ReplyWithRpcError(grpc::StatusCode, const TString& msg, const NYdbGrpc::TGrpcErrorDetails& details) override {
-        RaiseIssue(MakeLocalIssue(msg, details));
+        RaiseIssue(NYql::IssueFromMessage(details.MakeIssue(msg)));
         ReplyWithYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
     }
 

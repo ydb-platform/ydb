@@ -467,8 +467,8 @@ private:
             //This request has not been counted
             SkipUpdateCountersOnError = true;
             FinishGrpcStatus(MakeGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "no resource", {
-                .IssueCode = NYql::TIssuesIds::KIKIMR_OVERLOADED,
-                .RetryDelay = TDuration::Seconds(1),
+                .IssueCode = TGrpcErrorDetails::OverloadedIssueCode,
+                .MinimalRetryDelay = TDuration::Seconds(1),
             }), true);
         }
         return true;

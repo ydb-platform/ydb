@@ -1031,9 +1031,25 @@ public:
                         return EResult::ProgramError;
                     }
 
-                    THolder<TKeyDesc> desc = ExtractTableKey(*static_cast<TCallable*>(item.GetNode()), Strings, Env);
+                    auto& callable = *static_cast<TCallable*>(item.GetNode());
+                    THolder<TKeyDesc> desc = ExtractTableKey(callable, Strings, Env);
                     Y_ABORT_UNLESS(desc);
                     Y_ABORT_UNLESS(desc->RowOperation == TKeyDesc::ERowOperation::Read);
+                    if (callable.GetType()->GetNameStr() == Strings.SelectRange && desc->TableId.PathId.OwnerId == myShardId) {
+                        const auto* table = Settings.Host->GetTableInfo(desc->TableId);
+                        if (!table) {
+                            AddError("Validate", __LINE__, "Unknown local table in SelectRange");
+                            return EResult::KeyError;
+                        }
+
+                        TTableRange range = desc->Range;
+                        const auto* fromTuple = AS_VALUE(TTupleLiteral, callable.GetInput(3));
+                        range.From = range.From.first(fromTuple->GetValuesCount());
+                        if (const char* reason = range.IsAmbiguousReason(table->KeyColumns.size())) {
+                            AddError("Validate", __LINE__, reason);
+                            return EResult::KeyError;
+                        }
+                    }
                     TValidatedKey validKey(std::move(desc), false);
 
                     auto targetIt = readTargets.find(uniqId);

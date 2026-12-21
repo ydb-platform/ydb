@@ -65,6 +65,41 @@ Y_UNIT_TEST_SUITE(TabletService_ExecuteMiniKQL) {
             result.DebugString());
     }
 
+    Y_UNIT_TEST(ShouldRejectAmbiguousBoundsWhenReadingCompositeKeys) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        server->SetupRootStoragePools(runtime.AllocateEdgeActor());
+        const ui64 tabletId = ChangeStateStorage(Tests::SchemeRoot, server->GetSettings().Domain);
+
+        const auto checkRange = [&](const TString& range, Ydb::StatusIds::StatusCode expected) {
+            const TString program = TStringBuilder()
+                << "((let range '(" << range << "))"
+                << "(return (AsList (SetResult 'rows (SelectRange 'TxDependencies range '('DependentTxId) '())))))";
+
+            // when
+            const auto result = runtime.WaitFuture(ExecuteMiniKQL(runtime, tabletId, program));
+
+            // then
+            UNIT_ASSERT_VALUES_EQUAL_C(result.status(), expected, range << ": " << result.DebugString());
+            if (expected == Ydb::StatusIds::GENERIC_ERROR) {
+                UNIT_ASSERT_C(result.issues_size(), result.DebugString());
+                UNIT_ASSERT_STRING_CONTAINS(result.issues(0).message(), "Ambiguous table range");
+            }
+        };
+
+        checkRange("'('TxId (Uint64 '1) (Uint64 '2))", Ydb::StatusIds::GENERIC_ERROR);
+        checkRange("'('TxId (Uint64 '1) (Uint64 '2)) '('DependentTxId (Void) (Uint64 '3))", Ydb::StatusIds::GENERIC_ERROR);
+        checkRange("'ExcTo '('TxId (Uint64 '1) (Uint64 '2)) '('DependentTxId (Null) (Void))", Ydb::StatusIds::GENERIC_ERROR);
+        checkRange("'ExcFrom 'IncTo '('TxId (Uint64 '1) (Uint64 '2))", Ydb::StatusIds::SUCCESS);
+        checkRange("'ExcFrom '('TxId (Uint64 '1) (Uint64 '2)) '('DependentTxId (Void) (Uint64 '3))", Ydb::StatusIds::SUCCESS);
+        checkRange("'('TxId (Uint64 '1) (Uint64 '2)) '('DependentTxId (Null) (Void))", Ydb::StatusIds::SUCCESS);
+        checkRange("'('TxId (Uint64 '1) (Uint64 '2)) '('DependentTxId (Uint64 '3) (Uint64 '4))", Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(ParamsMiniKQLRead) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));

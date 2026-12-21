@@ -5611,6 +5611,25 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(modify->Record.GetTransaction(0).GetOperationType()),
             static_cast<int>(NKikimrSchemeOp::ESchemeOpCreateIndexBuild));
 
+        // the proposal reply is lost; the retry sees the index while the build tx may still be running
+        env.Runtime.Send(env.Alterer, env.PipeCache,
+            new TEvPipeCache::TEvDeliveryProblem(env.DstPathId.OwnerId, false));
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+        env.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(env.Allocator);
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = env.PipeCache;
+        env.Runtime.Send(env.Alterer, env.Allocator,
+            new TEvTxUserProxy::TEvAllocateTxIdResult(dstAlterTxId + 2, services, {}));
+        env.ReplyMatchingDescription(false, true);
+        TAutoPtr<IEventHandle> handle;
+        const auto [subscription2, early] = env.Runtime.GrabEdgeEvents<TEvPipeCache::TEvForward,
+            TEvPrivate::TEvSchemaChangeDstAlterResult>(handle);
+        UNIT_ASSERT_C(!early, "workers released before build tx " << dstAlterTxId + 1 << " completed");
+        UNIT_ASSERT_VALUES_EQUAL(subscription2->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion*>(
+            subscription2->Ev.Get())->Record.GetTxId(), dstAlterTxId + 1);
+
         env.CompleteAlter(dstAlterTxId + 1);
         env.ReplyMatchingDescription(false, true);
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);

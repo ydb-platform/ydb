@@ -394,11 +394,16 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::SendReply(const IEventHandle& queryEv, std::unique_ptr<IEventBase> replyEv) const {
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(queryEv.Sender, SelfId(), replyEv.release(), 0, queryEv.Cookie);
-        if (queryEv.InterconnectSession) {
-            h->Rewrite(TEvInterconnect::EvForward, queryEv.InterconnectSession);
+        SendReply(queryEv.Sender, queryEv.Cookie, queryEv.InterconnectSession, std::move(replyEv));
+    }
+
+    void TDDiskActor::SendReply(const TActorId& recipient, ui64 cookie, const TActorId& session,
+            std::unique_ptr<IEventBase> replyEv) const {
+        auto handle = IEventHandle::CreateUnique(recipient, SelfId(), replyEv.release(), 0, cookie);
+        if (session) {
+            handle->Rewrite(TEvInterconnect::EvForward, session);
         }
-        TActivationContext::Send(h);
+        TActivationContext::Send(std::move(handle));
     }
 
 } // NKikimr::NDDisk

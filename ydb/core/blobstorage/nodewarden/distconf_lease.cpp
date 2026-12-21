@@ -279,10 +279,10 @@ namespace NKikimr::NStorage {
             if (const auto it = DynamicNodeFeatureLevels.find(actorId.NodeId()); it != DynamicNodeFeatureLevels.end() &&
                     it->second >= BridgeFeatureLevelLocalLeases) {
                 const auto ack = DynamicBeatAcks.find(sessionId);
-                TAutoPtr<IEventHandle> handle = IEventHandle::Create(actorId, SelfId(), make(ack != DynamicBeatAcks.end()
+                auto handle = IEventHandle::CreateUnique(actorId, SelfId(), make(ack != DynamicBeatAcks.end()
                     ? std::make_optional(ack->second) : std::nullopt).release());
                 handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-                TActivationContext::Send(handle);
+                TActivationContext::Send(std::move(handle));
             }
         }
     }

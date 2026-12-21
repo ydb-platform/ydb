@@ -589,13 +589,13 @@ namespace NKikimr::NDDisk {
             error ? std::optional<TString>(std::move(error)) : std::nullopt);
         Counters.Interface.Write.Reply(ok, write.Selector.Size,
             HPMilliSecondsFloat(HPNow() - write.StartTs));
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(write.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto h = IEventHandle::CreateUnique(write.Reply.OriginalRequester, SelfId(), reply.release(),
             0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
         if (write.Reply.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, write.Reply.InterconnectSession);
         }
         write.Span.End();
-        TActivationContext::Send(h);
+        TActivationContext::Send(std::move(h));
     }
 
 	void TDDiskActor::Handle(NPDisk::TEvChunkWriteRawResult::TPtr ev) {
@@ -977,13 +977,13 @@ namespace NKikimr::NDDisk {
             error ? std::optional<TString>(std::move(error)) : std::nullopt,
             ok ? std::move(data) : TRope{}, ok ? TConstArrayRef<ui64>(result.Checksums) : TConstArrayRef<ui64>{});
         Counters.Interface.Read.Reply(ok, result.TotalSize, HPMilliSecondsFloat(HPNow() - read.StartTs));
-        TAutoPtr<IEventHandle> handle = IEventHandle::Create(read.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto handle = IEventHandle::CreateUnique(read.Reply.OriginalRequester, SelfId(), reply.release(),
             0, read.Reply.Cookie, nullptr, read.Span.GetTraceId());
         if (read.Reply.InterconnectSession) {
             handle->Rewrite(TEvInterconnect::EvForward, read.Reply.InterconnectSession);
         }
         read.Span.End();
-        TActivationContext::Send(handle);
+        TActivationContext::Send(std::move(handle));
     }
 
 	void TDDiskActor::Handle(NPDisk::TEvChunkReadRawResult::TPtr ev) {

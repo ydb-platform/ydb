@@ -336,11 +336,11 @@ namespace NKikimr::NStorage {
         // issue it to the sender
         auto& op = std::get<TInvokeExternalOperation>(Query);
         Y_ABORT_UNLESS(op.Command.HasFetchStorageConfig());
-        TAutoPtr<IEventHandle> handle = IEventHandle::Create(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
+        auto handle = IEventHandle::CreateUnique(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
         if (op.SessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, op.SessionId);
         }
-        TActivationContext::Send(handle);
+        TActivationContext::Send(std::move(handle));
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {

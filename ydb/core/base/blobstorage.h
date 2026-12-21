@@ -68,9 +68,7 @@ inline IEventHandle *CreateEventForBSProxy(TActorId sender, TActorId recipient, 
     std::unique_ptr<IEventBase> ptr(ev);
     const ui32 flags = NActors::IEventHandle::FlagTrackDelivery | NActors::IEventHandle::FlagForwardOnNondelivery;
     const TActorId nw = MakeBlobStorageNodeWardenID(sender.NodeId());
-    auto *res = IEventHandle::Create(recipient, sender, ptr.get(), flags, cookie, &nw, std::move(traceId));
-    ptr.release();
-    return res;
+    return IEventHandle::Create(recipient, sender, ptr.release(), flags, cookie, &nw, std::move(traceId));
 }
 
 inline IEventHandle *CreateEventForBSProxy(TActorId sender, ui32 groupId, IEventBase *ev, ui64 cookie, NWilson::TTraceId traceId = {}) {

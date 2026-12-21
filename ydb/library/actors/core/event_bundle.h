@@ -96,9 +96,7 @@ namespace NActors {
         constexpr size_t cookieOffset = AlignOffset(sizeof(TEv), alignof(TCookie));
         auto* allocation = TAllocation::Allocate(cookieOffset + sizeof(TCookie), std::max(alignof(TEv), alignof(TCookie)));
         auto* payload = static_cast<std::byte*>(allocation->Payload());
-        auto* event = ConstructPayload(payload, [&](void* slot) {
-            return ::new (slot) TEv(std::forward<TArgs>(args)...);
-        });
+        auto* event = ConstructPayload<TEv>(payload, std::forward<TArgs>(args)...);
         auto handle = Wrap(std::move(options), event);
         auto* cookie = ::new (payload + cookieOffset) TCookie(allocation);
         allocation->AddBeforePublish(TAllocation::Cookie);

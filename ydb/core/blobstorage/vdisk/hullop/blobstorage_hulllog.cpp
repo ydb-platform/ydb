@@ -50,20 +50,11 @@ namespace NKikimr {
                                              void *cookie,
                                              std::unique_ptr<IEventBase> syncLogMsg,
                                              std::unique_ptr<TEvHullHugeBlobLogged> hugeKeeperNotice,
-                                             TWriteSource writeSource)
+                                             TWriteSource writeSource,
+                                             EHullLogMode mode)
     {
-        auto callback = std::make_unique<THullCallback>(seg, hullLogCtx->VCtx, hullLogCtx->SkeletonId,
-              hullLogCtx->SyncLogId, hullLogCtx->HugeKeeperId, std::move(syncLogMsg),
-              std::move(hugeKeeperNotice));
-
-        return NActors::MakeEventUnique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
-                                  hullLogCtx->PDiskCtx->Dsk->OwnerRound,
-                                  signature,
-                                  TRcBuf(data), //FIXME(innokentii) wrapping
-                                  seg,
-                                  cookie,
-                                  writeSource,
-                                  std::move(callback));
+        return CreateHullUpdate(hullLogCtx, signature, TRcBuf(data), seg, cookie, std::move(syncLogMsg),
+            std::move(hugeKeeperNotice), writeSource, mode);
     }
 
 
@@ -96,20 +87,20 @@ namespace NKikimr {
                                              void *cookie,
                                              std::unique_ptr<IEventBase> syncLogMsg,
                                              std::unique_ptr<TEvHullHugeBlobLogged> hugeKeeperNotice,
-                                             TWriteSource writeSource)
+                                             TWriteSource writeSource,
+                                             EHullLogMode mode)
     {
         auto callback = std::make_unique<THullCallback>(seg, hullLogCtx->VCtx, hullLogCtx->SkeletonId,
               hullLogCtx->SyncLogId, hullLogCtx->HugeKeeperId, std::move(syncLogMsg),
               std::move(hugeKeeperNotice));
 
-        return NActors::MakeEventUnique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
-                                  hullLogCtx->PDiskCtx->Dsk->OwnerRound,
-                                  signature,
-                                  data,
-                                  seg,
-                                  cookie,
-                                  writeSource,
-                                  std::move(callback));
+        const auto& disk = *hullLogCtx->PDiskCtx->Dsk;
+        if (mode == EHullLogMode::MultiLogItem) {
+            return std::make_unique<NPDisk::TEvLog>(disk.Owner, disk.OwnerRound, signature, data, seg, cookie,
+                writeSource, std::move(callback));
+        }
+        return NActors::MakeEventUnique<NPDisk::TEvLog>(disk.Owner, disk.OwnerRound, signature, data, seg, cookie,
+            writeSource, std::move(callback));
     }
 
 

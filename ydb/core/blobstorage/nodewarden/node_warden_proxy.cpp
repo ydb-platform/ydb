@@ -320,11 +320,11 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
     if (!--common.RepliesRemaining) {
         auto ev = std::make_unique<TEvInterpilePutResult>();
         common.Result.Swap(&ev->Record);
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(common.Sender, SelfId(), ev.release(), 0, common.Cookie);
+        auto h = IEventHandle::CreateUnique(common.Sender, SelfId(), ev.release(), 0, common.Cookie);
         if (common.InterconnectSessionId) {
             h->Rewrite(TEvInterconnect::EvForward, common.InterconnectSessionId);
         }
-        TActivationContext::Send(h);
+        TActivationContext::Send(std::move(h));
     }
     InterpileRequests.erase(it);
 }

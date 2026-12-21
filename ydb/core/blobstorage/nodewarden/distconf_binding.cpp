@@ -39,10 +39,10 @@ namespace NKikimr::NStorage {
         void Request() {
             auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableQueryWorkingRoot();
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(MakeBlobStorageNodeWardenID(Binding.NodeId), SelfId(),
+            auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(Binding.NodeId), SelfId(),
                 request.release(), 0, ++RequestCookie);
             handle->Rewrite(TEvInterconnect::EvForward, Binding.SessionId);
-            TActivationContext::Send(handle);
+            TActivationContext::Send(std::move(handle));
             Waiting = true;
             TActivationContext::Schedule(ProbeTimeout,
                 IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));

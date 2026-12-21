@@ -968,11 +968,7 @@ namespace NKikimr::NDDisk {
                 auto& record2 = replyInflight.Records[0];
                 auto replyEv = std::make_unique<TEvWritePersistentBufferResult>(
                     status, errorMessage, GetPersistentBufferFreeSpace(), NormalizedOccupancy);
-                TAutoPtr<IEventHandle> h = IEventHandle::Create(record2.Sender, SelfId(), replyEv.release(), 0, record2.Cookie);
-                if (record2.Session) {
-                    h->Rewrite(TEvInterconnect::EvForward, record2.Session);
-                }
-                TActivationContext::Send(h);
+                SendReply(record2.Sender, record2.Cookie, record2.Session, std::move(replyEv));
                 record2.Span.End();
                 PersistentBufferDiskOperationInflight.erase(replyIt);
             }
@@ -985,11 +981,7 @@ namespace NKikimr::NDDisk {
                 HPMilliSecondsFloat(HPNow() - inflight.StartTs));
             auto replyEv = std::make_unique<TEvWritePersistentBufferResult>(
                 status, errorMessage, GetPersistentBufferFreeSpace(), NormalizedOccupancy);
-            TAutoPtr<IEventHandle> h = IEventHandle::Create(record.Sender, SelfId(), replyEv.release(), 0, record.Cookie);
-            if (record.Session) {
-                h->Rewrite(TEvInterconnect::EvForward, record.Session);
-            }
-            TActivationContext::Send(h);
+            SendReply(record.Sender, record.Cookie, record.Session, std::move(replyEv));
             record.Span.End();
         }
         PersistentBufferDiskOperationInflight.erase(opCookie);
@@ -1054,11 +1046,7 @@ namespace NKikimr::NDDisk {
                     inflight.Status, inflight.ErrorMessage, GetPersistentBufferFreeSpace(), NormalizedOccupancy);
             }
             if (replyEv) {
-                TAutoPtr<IEventHandle> h = IEventHandle::Create(inflightRecord.Sender, SelfId(), replyEv.release(), 0, inflightRecord.Cookie);
-                if (inflightRecord.Session) {
-                    h->Rewrite(TEvInterconnect::EvForward, inflightRecord.Session);
-                }
-                TActivationContext::Send(h);
+                SendReply(inflightRecord.Sender, inflightRecord.Cookie, inflightRecord.Session, std::move(replyEv));
             }
             inflightRecord.Span.End();
             PersistentBufferDiskOperationInflight.erase(opCookie);
@@ -1747,11 +1735,7 @@ namespace NKikimr::NDDisk {
             }
             auto replyEv = std::make_unique<TEvReadPersistentBufferResult>(status, errorMessage,
                 pr.VChunkIndex, pr.OffsetInBytes, pr.Size, std::move(data), checksums);
-            TAutoPtr<IEventHandle> h = IEventHandle::Create(inflightRecord.Sender, SelfId(), replyEv.release(), 0, inflightRecord.Cookie);
-            if (inflightRecord.Session) {
-                h->Rewrite(TEvInterconnect::EvForward, inflightRecord.Session);
-            }
-            TActivationContext::Send(h);
+            SendReply(inflightRecord.Sender, inflightRecord.Cookie, inflightRecord.Session, std::move(replyEv));
 
             const bool ok = (status == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
             Counters.Interface.ReadPersistentBuffer.Reply(ok, inflightRecord.Size,
@@ -1771,11 +1755,7 @@ namespace NKikimr::NDDisk {
         auto& inflightRecord = inflight.Records[0];
 
         auto replyEv = std::make_unique<TEvReadPersistentBufferResult>(inflight.Status, inflight.ErrorMessage);
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(inflightRecord.Sender, SelfId(), replyEv.release(), 0, inflightRecord.Cookie);
-        if (inflightRecord.Session) {
-            h->Rewrite(TEvInterconnect::EvForward, inflightRecord.Session);
-        }
-        TActivationContext::Send(h);
+        SendReply(inflightRecord.Sender, inflightRecord.Cookie, inflightRecord.Session, std::move(replyEv));
 
         Counters.Interface.ReadPersistentBuffer.Reply(false, inflightRecord.Size,
             HPMilliSecondsFloat(HPNow() - inflight.StartTs));

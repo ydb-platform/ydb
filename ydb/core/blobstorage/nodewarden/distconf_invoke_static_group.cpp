@@ -419,11 +419,11 @@ namespace NKikimr::NStorage {
             {"VDiskId", vdiskId},
             {"actorId", actorId});
 
-        TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
+        auto ev = IEventHandle::CreateUnique(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
         if (sessionId) {
             ev->Rewrite(TEvInterconnect::EvForward, sessionId);
         }
-        TActivationContext::Send(ev);
+        TActivationContext::Send(std::move(ev));
     }
 
     void TInvokeRequestHandlerActor::SendPendingVStatusQueries(ui32 nodeId, TActorId sessionId) {

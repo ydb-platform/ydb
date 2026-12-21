@@ -3892,11 +3892,11 @@ void TPDisk::PrepareLogError(TLogWrite *logWrite, TStringStream& err, NKikimrPro
     YDB_LOG_P_LOG(PRI_ERROR, err.Str(),
         {"marker", "BPD01"});
 
-    logWrite->Result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(status,
+    logWrite->Result.emplace(status,
         GetStatusFlags(logWrite->Owner, logWrite->OwnerGroupType), err.Str(),
         Keeper.GetLogChunkCount());
     logWrite->Result->Headroom = Keeper.GetSpaceHeadroom(logWrite->Owner);
-    logWrite->Result->Results.push_back(NPDisk::TEvLogResult::TRecord(logWrite->Lsn, logWrite->Cookie));
+    logWrite->Result->Results.emplace_back(logWrite->Lsn, logWrite->Cookie);
 }
 
 NKikimrProto::EReplyStatus TPDisk::CheckOwnerAndRound(const TRequestBase* req) const {

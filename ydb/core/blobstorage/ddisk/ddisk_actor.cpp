@@ -748,12 +748,12 @@ namespace {
 
         for (const auto& [tabletId, pending] : TabletChunkDeletionReplies) {
             Y_UNUSED(tabletId);
-            TAutoPtr<IEventHandle> reply = IEventHandle::Create(pending.ReplyTo, SelfId(),
+            auto reply = IEventHandle::CreateUnique(pending.ReplyTo, SelfId(),
                 new TEvDeleteTabletChunksResult(status, reason), 0, pending.Cookie);
             if (pending.InterconnectSession) {
                 reply->Rewrite(TEvInterconnect::EvForward, pending.InterconnectSession);
             }
-            TActivationContext::Send(reply);
+            TActivationContext::Send(std::move(reply));
         }
         TabletChunkDeletionReplies.clear();
     }

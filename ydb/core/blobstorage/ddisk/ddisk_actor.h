@@ -1146,6 +1146,8 @@ namespace NKikimr::NDDisk {
 
         // a general way to send reply to any incoming message
         void SendReply(const IEventHandle& queryEv, std::unique_ptr<IEventBase> replyEv) const;
+        void SendReply(const TActorId& recipient, ui64 cookie, const TActorId& session,
+            std::unique_ptr<IEventBase> replyEv) const;
 
         // common function to validate any incoming event's credentials
         template<typename TEvent, typename TCountersPtr>

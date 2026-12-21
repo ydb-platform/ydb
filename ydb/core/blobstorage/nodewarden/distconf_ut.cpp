@@ -175,10 +175,10 @@ namespace {
 
         void RejectBinding(const IEventHandle& request) {
             auto response = NStorage::TEvNodeConfigReversePush::MakeRejected();
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(MakeBlobStorageNodeWardenID(request.Sender.NodeId()), SelfId(),
+            auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(request.Sender.NodeId()), SelfId(),
                                                          response.release(), 0, request.Cookie);
             handle->Rewrite(TEvInterconnect::EvForward, request.InterconnectSession);
-            TActivationContext::Send(handle);
+            TActivationContext::Send(std::move(handle));
         }
 
     public:

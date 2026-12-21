@@ -157,9 +157,9 @@ namespace NKikimr::NStorage {
                 AddCacheUpdate(record.MutableCacheUpdate(), it, true);
             }
         }
-        TAutoPtr<IEventHandle> handle = IEventHandle::Create(actorId, SelfId(), ev.release());
+        auto handle = IEventHandle::CreateUnique(actorId, SelfId(), ev.release());
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-        TActivationContext::Send(handle);
+        TActivationContext::Send(std::move(handle));
     }
 
 } // NKikimr::NStorage

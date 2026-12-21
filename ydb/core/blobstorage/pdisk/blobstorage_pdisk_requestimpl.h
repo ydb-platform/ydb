@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 
 #include <atomic>
+#include <optional>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/crypto/secured_block.h>
 #include <ydb/library/schlab/schine/job_kind.h>
@@ -360,7 +361,8 @@ public:
     void *Cookie;
     TCallback LogCallback;
     NPDisk::TCommitRecord CommitRecord;
-    std::unique_ptr<NPDisk::TEvLogResult> Result;
+    // Keep each record available to its callback. Only completed batches need an envelope.
+    std::optional<NPDisk::TEvLogResult> Result;
     std::function<void()> OnDestroy;
 
     bool Replied = false;

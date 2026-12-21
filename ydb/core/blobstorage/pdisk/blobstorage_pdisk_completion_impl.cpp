@@ -32,8 +32,13 @@ void TCompletionLogWrite::Exec(TActorSystem *actorSystem) {
 
     auto sendResponse = [&] (TLogWrite *evLog) {
         Y_VERIFY_DEBUG(evLog->Result);
-        ui32 results = evLog->Result->Results.size();
-        actorSystem->Send(evLog->Sender, evLog->Result.release());
+        auto& batch = *evLog->Result;
+        const ui32 results = batch.Results.size();
+        auto reply = NActors::MakeEventUnique<TEvLogResult>(batch.Status, batch.StatusFlags,
+            std::move(batch.ErrorReason), batch.LogChunkCount);
+        reply->Headroom = batch.Headroom;
+        reply->Results = std::move(batch.Results);
+        actorSystem->Send(evLog->Sender, reply.release());
         PDisk->Mon.WriteLog.CountMultipleResponses(results);
     };
 

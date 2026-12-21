@@ -1120,12 +1120,11 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
             << " Marker# BPD70";
         YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
             {"marker", "BPD70"});
-        evLog.Result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OUT_OF_SPACE,
+        evLog.Result.emplace(NKikimrProto::OUT_OF_SPACE,
             NotEnoughDiskSpaceStatusFlags(evLog.Owner, evLog.OwnerGroupType), str.Str(),
             Keeper.GetLogChunkCount());
-        Y_VERIFY_S(evLog.Result.get(), PCtx->PDiskLogPrefix);
         evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
-        evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
+        evLog.Result->Results.emplace_back(evLog.Lsn, evLog.Cookie);
         return;
     }
     if (!CommonLogger->NextChunks.empty()) {
@@ -1190,11 +1189,10 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
     }
     Y_VERIFY_S(CommonLogger->NextChunks.empty(), PCtx->PDiskLogPrefix);
 
-    evLog.Result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK,
+    evLog.Result.emplace(NKikimrProto::OK,
         GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount());
-    Y_VERIFY_S(evLog.Result.get(), PCtx->PDiskLogPrefix);
     evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
-    evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
+    evLog.Result->Results.emplace_back(evLog.Lsn, evLog.Cookie);
 }
 
 void TPDisk::LogFlush(TCompletionAction *action, TVector<ui32> *logChunksToCommit, TReqId reqId,

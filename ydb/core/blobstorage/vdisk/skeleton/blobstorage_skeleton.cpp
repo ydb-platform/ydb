@@ -627,7 +627,7 @@ namespace NKikimr {
         template <typename TLoggedRec, typename TResult>
         NPDisk::TEvMultiLog::TItem CreatePutLogEvent(const TActorContext &ctx, TStringBuf evPrefix,
                 NActors::TActorId sender, ui64 cookie, NLWTrace::TOrbit &&orbit, NKikimrBlobStorage::EPutHandleClass handleClass,
-                TVPutInfo &info, TResult result)
+                TVPutInfo &info, TResult result, EHullLogMode mode)
         {
             Y_VERIFY_DEBUG_S(info.HullStatus.Status == NKikimrProto::OK, VCtx->VDiskLogPrefix);
             const TLogoBlobID &id = info.BlobId;
@@ -668,7 +668,7 @@ namespace NKikimr {
             void *loggedRecCookie = reinterpret_cast<void *>(loggedRecId);
             // create log msg
             auto logMsg = CreateHullUpdate(HullLogCtx, TLogSignature::SignatureLogoBlobOpt, dataToWrite,
-                    seg, loggedRecCookie, std::move(syncLogMsg), nullptr, info.WriteSource);
+                    seg, loggedRecCookie, std::move(syncLogMsg), nullptr, info.WriteSource, mode);
             // send prepared message to recovery log
             logMsg->Orbit = std::move(orbit);
             return {std::move(logMsg), loggedRec->GetTraceId()};
@@ -1012,7 +1012,8 @@ namespace NKikimr {
                 info.Lsn = TLsnSeg(lsnBatch.First, lsnBatch.First);
                 lsnBatch.First++;
                 NPDisk::TEvMultiLog::TItem log = CreatePutLogEvent<TLoggedRecVMultiPutItem>(ctx, "TEvVMultiPut", vMultiPutActorId,
-                    cookie, (itemIdx ? NLWTrace::TOrbit{} : std::move(orbit)), record.GetHandleClass(), info, std::move(result));
+                    cookie, (itemIdx ? NLWTrace::TOrbit{} : std::move(orbit)), record.GetHandleClass(), info, std::move(result),
+                    EHullLogMode::MultiLogItem);
                 evLogs->AddLog(std::move(log.Event), std::move(log.TraceId));
             }
 
@@ -1181,7 +1182,7 @@ namespace NKikimr {
 
             if (!info.IsHugeBlob) {
                 NPDisk::TEvMultiLog::TItem log = CreatePutLogEvent<TLoggedRecVPut>(ctx, "TEvVPut", ev->Sender, ev->Cookie,
-                    std::move(ev->Get()->Orbit), handleClass, info, std::move(result));
+                    std::move(ev->Get()->Orbit), handleClass, info, std::move(result), EHullLogMode::Single);
                 ctx.Send(Db->LoggerID, std::move(log.Event), 0, 0, std::move(log.TraceId));
             } else if (info.Buffer) {
                 auto traceId = std::move(info.TraceId);
@@ -1579,7 +1580,7 @@ namespace NKikimr {
                 intptr_t versionLoggedRecId = LoggedRecsVault.Put(versionLoggedRec);
                 versionLogMsg = CreateHullUpdate(HullLogCtx, TLogSignature::SignatureBlock,
                     versionRecord.SerializeAsString(), vSeg, reinterpret_cast<void *>(versionLoggedRecId),
-                    std::move(versionSyncLogMsg), nullptr, writeSource);
+                    std::move(versionSyncLogMsg), nullptr, writeSource, EHullLogMode::MultiLogItem);
 
                 seg = {seg.Last, seg.Last};
             }
@@ -1596,7 +1597,8 @@ namespace NKikimr {
 
             // create log msg
             auto logMsg = CreateHullUpdate(HullLogCtx, TLogSignature::SignatureBlock, ev->GetChainBuffer()->GetString(),
-                seg, loggedRecCookie, std::move(syncLogMsg), nullptr, writeSource);
+                seg, loggedRecCookie, std::move(syncLogMsg), nullptr, writeSource,
+                versionLogMsg ? EHullLogMode::MultiLogItem : EHullLogMode::Single);
 
             // send prepared message to recovery log
             if (versionLogMsg) {

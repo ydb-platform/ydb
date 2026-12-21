@@ -8,8 +8,8 @@
 namespace NActors {
     template <typename TEv, ui32 TEventType>
     class TEventLocal: public TEventBase<TEv, TEventType> {
-        template <class TConstruct>
-        friend auto* NEventBundle::ConstructPayload(void*, TConstruct);
+        template <class T, class... TArgs>
+        friend T* NEventBundle::ConstructPayload(void*, TArgs&&...);
 
         // Only NewEvent and MakeBundledWithCookie reserve an envelope. Plain
         // new, stack objects and externally constructed events have no prefix.

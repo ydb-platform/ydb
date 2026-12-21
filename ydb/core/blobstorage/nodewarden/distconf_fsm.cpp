@@ -1232,10 +1232,10 @@ namespace NKikimr::NStorage {
             validation->MutableConfig()->CopyFrom(Meta);
             validation->SetScatterCookie(ScatterCookie);
             validation->SetTaskId(TaskId);
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(Origin.Sender, SelfId(), request.release(), 0, 1);
+            auto handle = IEventHandle::CreateUnique(Origin.Sender, SelfId(), request.release(), 0, 1);
             Y_ABORT_UNLESS(Origin.InterconnectSessionId);
             handle->Rewrite(TEvInterconnect::EvForward, Origin.InterconnectSessionId);
-            TActivationContext::Send(handle);
+            TActivationContext::Send(std::move(handle));
             Schedule(TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     };

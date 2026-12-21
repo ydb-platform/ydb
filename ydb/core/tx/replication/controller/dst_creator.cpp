@@ -1256,6 +1256,19 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void Success() {
         Y_ABORT_UNLESS(DstPathId);
+
+        // Directory targets are discovered after CREATE. A retry may find its own
+        // unmarked table, but on the same SchemeShard it cannot predate the job.
+        if (InitialScan && Consistency == EConsistencyLevel::Global
+            && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable)
+            && DstPathId.OwnerId == PathId.OwnerId && DstPathId.LocalPathId < PathId.LocalPathId)
+        {
+            return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Table '" << DstPath << "' already existed before this GLOBAL replication. "
+                << "An initial scan does not remove rows deleted from the source. "
+                << "Choose a new destination path.");
+        }
+
         YDB_LOG_INFO("Success",
             {"dstPathId", DstPathId});
 

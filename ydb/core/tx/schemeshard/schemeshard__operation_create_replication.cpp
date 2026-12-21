@@ -553,6 +553,27 @@ public:
                     "BOOTSTRAP = 'SWITCHOVER' requires a cluster administrator");
                 return result;
             }
+            desc.MutableConfig()->SetInitialScan(scans);
+        }
+
+        if (desc.GetConfig().HasTransferSpecific()) {
+            desc.MutableConfig()->ClearInitialScan();
+        } else if (!desc.GetConfig().HasInitialScan()) {
+            desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
+        }
+
+        const auto& config = desc.GetConfig();
+        if (config.GetConsistencySettings().HasGlobal() && config.GetInitialScan()) {
+            for (const auto& target : config.GetSpecific().GetTargets()) {
+                const auto dst = TPath::Resolve(target.GetDstPath(), context.SS);
+                if (dst.IsResolved() && !dst.IsDeleted() && dst->IsTable()) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Table '" << target.GetDstPath() << "' already exists. "
+                        << "A GLOBAL initial scan does not remove rows deleted from the source. "
+                        << "Choose a new destination path.");
+                    return result;
+                }
+            }
         }
 
         path.MaterializeLeaf(owner);
@@ -575,16 +596,6 @@ public:
 
         Strategy->Proccess(*desc.MutableConfig(), owner);
 
-        if (desc.GetConfig().HasBootstrap()) {
-            desc.MutableConfig()->SetInitialScan(
-                desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
-        }
-
-        if (desc.GetConfig().HasTransferSpecific()) {
-            desc.MutableConfig()->ClearInitialScan();
-        } else if (!desc.GetConfig().HasInitialScan()) {
-            desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
-        }
         if (QualifiesForSchemaSync(desc.GetConfig())) {
             auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
             schemaSync.SetEnabled(true);

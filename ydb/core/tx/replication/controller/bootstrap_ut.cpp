@@ -24,6 +24,8 @@
 #include <util/string/builder.h>
 #include <util/string/printf.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NController {
 namespace {
 
@@ -265,6 +267,104 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 }
 
 Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
+    Y_UNIT_TEST_QUAD(ShouldRejectGlobalScanIntoReplicaLeftByDrop, ByDirectory, WithIndex) {
+        // given
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        NTestHelpers::TTestEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
+        auto client = NTestHelpers::CreateTableClient(env);
+        auto session = NTestHelpers::CreateTableSession(env, client);
+        const auto scheme = [&](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto createQuery = [&](const char* name, const char* destination) {
+            const char* suffix = ByDirectory ? "" : "/t";
+            return Sprintf(R"(
+                CREATE ASYNC REPLICATION `/Root/%s` FOR `/Root/src%s` AS `/Root/%s%s`
+                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin",
+                      CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"), %s);
+            )", name, suffix, destination, suffix, env.GetEndpoint().c_str(),
+                WithIndex ? "BOOTSTRAP='SCAN'" : "INITIAL_SCAN=TRUE");
+        };
+        const auto execute = [&](const TString& query) {
+            std::optional<NYdb::NTable::TDataQueryResult> result;
+            const auto status = client.RetryOperationSync([&](NYdb::NTable::TSession retrySession) {
+                result.emplace(retrySession.ExecuteDataQuery(query,
+                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+                return NYdb::TStatus(*result);
+            });
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            return std::move(*result);
+        };
+        const auto read = [&](const TString& path) {
+            const auto result = execute("SELECT key, value FROM `" + path + "` ORDER BY key;");
+            return NYdb::FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto waitForCopy = [&](const TString& path) {
+            const auto expected = read("/Root/src/t");
+            WaitFor([&] {
+                return env.GetDescription(path).GetPathDescription().GetSelf().GetCreateFinished() && read(path) == expected;
+            }, "GLOBAL replica to match the source");
+        };
+        const auto secondState = [&] {
+            NTestHelpers::TReplicationTestInfo info;
+            info.PathId = env.GetPathId("/Root/second");
+            info.ControllerId = env.GetDescription("/Root/second").GetPathDescription()
+                .GetReplicationDescription().GetControllerId();
+            return NTestHelpers::DescribeReplication(env, info)->Get()->Record.GetState();
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(env.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        scheme(Sprintf(R"(
+            CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key)%s);
+        )", WithIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
+        TStringBuilder rows;
+        for (ui32 key = 0; key < 100; ++key) {
+            rows << (key ? ", " : "") << "(" << key << "u, \"old\"u)";
+        }
+        execute(TStringBuilder() << "UPSERT INTO `/Root/src/t` (key, value) VALUES " << rows << ";");
+        scheme(createQuery("first", "copy"));
+        waitForCopy("/Root/copy/t");
+        const auto originalId = env.GetPathId("/Root/copy/t");
+        const auto originalRows = read("/Root/copy/t");
+        scheme("DROP ASYNC REPLICATION `/Root/first`;");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/src/t").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        execute("DELETE FROM `/Root/src/t` WHERE key < 10u;");
+
+        // when
+        const auto repeated = session.ExecuteSchemeQuery(createQuery("second", "copy")).ExtractValueSync();
+
+        // then
+        if (ByDirectory) {
+            // The controller discovers child tables only after the directory replication is created.
+            UNIT_ASSERT_C(repeated.IsSuccess(), repeated.GetIssues().ToString());
+            WaitFor([&] { return secondState().HasError(); }, "existing destination in directory");
+            const auto error = secondState().GetError().ShortDebugString();
+            UNIT_ASSERT_STRING_CONTAINS(error, "/Root/copy/t");
+            UNIT_ASSERT_STRING_CONTAINS(error, "new destination");
+            scheme("DROP ASYNC REPLICATION `/Root/second`;");
+        } else {
+            UNIT_ASSERT(!repeated.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(repeated.GetIssues().ToString(), "/Root/copy/t");
+            UNIT_ASSERT_STRING_CONTAINS(repeated.GetIssues().ToString(), "new destination");
+            UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/second").GetSchemeStatus(),
+                NKikimrScheme::StatusPathDoesNotExist);
+        }
+        scheme(createQuery("second", "fresh"));
+        waitForCopy("/Root/fresh/t");
+        execute(R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1001u, "after-recreate"u);)");
+        waitForCopy("/Root/fresh/t");
+        scheme(R"(ALTER ASYNC REPLICATION `/Root/second` SET (STATE="DONE");)");
+        WaitFor([&] { return secondState().HasDone(); }, "GLOBAL replication to finish");
+        UNIT_ASSERT_VALUES_EQUAL(read("/Root/fresh/t"), read("/Root/src/t"));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/copy/t"), originalId);
+        UNIT_ASSERT_VALUES_EQUAL(read("/Root/copy/t"), originalRows);
+    }
+
     Y_UNIT_TEST_TWIN(LegacyAttachingFailsValidationAndCanBeDropped, MissingConfig) {
         NTestHelpers::TEnv env;
         auto& runtime = env.GetRuntime();

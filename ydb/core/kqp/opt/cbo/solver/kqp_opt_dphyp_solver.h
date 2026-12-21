@@ -6,16 +6,36 @@ namespace NKikimr::NKqp {
 
 // Dynamic Programming Strikes Back (Moerkotte and Neumann). A subgraph is
 // identified by its least vertex. Exclusion sets give each expansion one
-// generator. Emit a whole layer before recursing so both children exist at a cut.
+// generator. Emit a whole layer before recursing so both child frontiers
+// are complete when a cut is consumed.
 template <class TNodeSet, class TSink>
 class TDPHypEnumerator {
+    using TEdge = typename TJoinHypergraph<TNodeSet>::TEdge;
+
+    struct TNeighborhood {
+        TNodeSet Simple;
+        TVector<const TEdge*> Complex;
+    };
+
 public:
     TDPHypEnumerator(TJoinHypergraph<TNodeSet>& graph, TSink& sink)
-        : Graph_(graph), Sink_(sink)
-    {}
+        : Graph_(graph), Sink_(sink), Nodes_(graph.GetNodes().size())
+    {
+        // Index final endpoints, independent of how the graph was built.
+        // A set containing the entire source also contains its least vertex,
+        // so each directed hyperedge needs just one index entry.
+        for (const auto& edge : graph.GetEdges()) {
+            auto& node = Nodes_[GetLowestSetBit(edge.Left)];
+            if (edge.IsSimple()) {
+                node.Simple |= edge.Right;
+            } else {
+                node.Complex.push_back(&edge);
+            }
+        }
+    }
 
     void Enumerate() {
-        for (size_t i = Graph_.GetNodes().size(); i-- > 0;) {
+        for (size_t i = Nodes_.size(); i-- > 0;) {
             TNodeSet singleton;
             singleton.set(i);
             Emit(singleton);
@@ -56,14 +76,13 @@ private:
     TNodeSet Neighbors(const TNodeSet& set, const TNodeSet& excluded) const {
         TNodeSet neighbors;
         for (TSetBitsIt<TNodeSet> bits(set); bits.HasNext();) {
-            const auto& node = Graph_.GetNodes()[bits.Next()];
-            neighbors |= node.SimpleNeighborhood;
-            for (size_t id : node.ComplexEdgesId) {
-                const auto& e = Graph_.GetEdge(id);
+            const auto& node = Nodes_[bits.Next()];
+            neighbors |= node.Simple;
+            for (const auto* edge : node.Complex) {
                 // One representative of a hyperedge endpoint suffices to seed
                 // expansion. The complete endpoints are checked at emission.
-                if (IsSubset(e.Left, set) && !Overlaps(e.Right, excluded | set | neighbors)) {
-                    neighbors.set(GetLowestSetBit(e.Right));
+                if (IsSubset(edge->Left, set) && !Overlaps(edge->Right, excluded | set | neighbors)) {
+                    neighbors.set(GetLowestSetBit(edge->Right));
                 }
             }
         }
@@ -86,7 +105,7 @@ private:
         if (neighbors.none()) {
             return;
         }
-        for (size_t i = Graph_.GetNodes().size(); i-- > 0;) {
+        for (size_t i = Nodes_.size(); i-- > 0;) {
             if (neighbors[i]) {
                 TNodeSet right;
                 right.set(i);
@@ -97,6 +116,8 @@ private:
     }
 
     void EmitPair(const TNodeSet& left, const TNodeSet& right) {
+        // The first bridge proves connectivity. Other edges at the same
+        // cut may contribute predicates and distinct physical choices.
         if (const auto* edge = Graph_.FindEdgeBetween(left, right)) {
             Sink_.Join(left, right, *edge);
         }
@@ -112,8 +133,9 @@ private:
         Subsets(neighbors, [&](const auto& next) { ExpandComplement(left, right | next, excluded | neighbors); });
     }
 
-    TJoinHypergraph<TNodeSet>& Graph_;
+    const TJoinHypergraph<TNodeSet>& Graph_;
     TSink& Sink_;
+    TVector<TNeighborhood> Nodes_;
 };
 
 } // namespace NKikimr::NKqp

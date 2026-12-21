@@ -43,6 +43,14 @@ inline void AddJoinKeys(TJoinOptimizerNode& join, const TVector<TJoinColumn>& le
     }
 }
 
+inline bool IsRemovableCross(const auto& edge) {
+    return edge.JoinKind == Cross && edge.LeftJoinKeys.empty() && edge.IsCommutative && !edge.LeftAny && !edge.RightAny;
+}
+
+inline bool CanBeFilter(const auto& edge) {
+    return edge.JoinKind == InnerJoin && !edge.LeftJoinKeys.empty() && edge.IsCommutative && !edge.LeftAny && !edge.RightAny;
+}
+
 template <typename TNodeSet>
 bool AddEdgeConditions(const TJoinInputs<TNodeSet>& inputs, IBaseOptimizerNode* node, const typename TJoinHypergraph<TNodeSet>::TEdge& edge) {
     const auto required = edge.Left | edge.Right;
@@ -73,8 +81,7 @@ bool AddEdgeConditions(const TJoinInputs<TNodeSet>& inputs, IBaseOptimizerNode* 
         }
         // A displaced INNER equality can filter this output once its eligibility set is present.
         // For ANY this filters the selected row. ANY's own keys must stay in the join.
-        if (edge.JoinKind == EJoinKind::InnerJoin && edge.IsCommutative && !edge.LeftJoinKeys.empty() &&
-            !edge.LeftAny && !edge.RightAny) {
+        if (CanBeFilter(edge)) {
             for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
                 if (!ContainsCondition(join.PostJoinConditions, left, right)) {
                     join.PostJoinConditions.emplace_back(left, right);
@@ -101,8 +108,7 @@ void AddMissingConditions(TJoinHypergraph<TNodeSet>& graph, const std::shared_pt
             continue;
         }
         // Enumeration can eliminate a cartesian product when other joins connect its inputs.
-        if (edge.JoinKind == EJoinKind::Cross && edge.LeftJoinKeys.empty() &&
-            edge.IsCommutative && !edge.LeftAny && !edge.RightAny) {
+        if (IsRemovableCross(edge)) {
             continue;
         }
         Y_ENSURE(AddEdgeConditions(inputs, result.get(), edge), "Cannot place join conditions in the selected tree");

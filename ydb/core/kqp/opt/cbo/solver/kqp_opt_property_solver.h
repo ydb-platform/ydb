@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kqp_opt_dphyp_solver.h"
+#include "kqp_opt_join_cut.h"
 #include "kqp_opt_join_properties.h"
 
 #include <chrono>
@@ -17,6 +18,7 @@ template <class TNodeSet, class... TProperties>
 class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;
     using TEdge = typename TGraph::TEdge;
+    using TOrientation = typename TJoinCut<TNodeSet>::TOrientation;
     using TClock = std::chrono::steady_clock;
 
     struct THints {
@@ -29,7 +31,7 @@ class TPropertyJoinSolver {
         TJoinFrontier& Output;
         THints Hints;
         bool Root;
-        std::tuple<TProperties...> Properties;
+        TJoinKeyBuffer::TKeys Keys;
     };
 
 public:
@@ -95,22 +97,25 @@ private:
 
     void Join(const TNodeSet& a, const TNodeSet& b, const TEdge& witness) {
         CheckTimeout();
+        const TJoinCut inputs(Graph_, a, b, witness);
+        if (!inputs.Forward && !inputs.Reverse) {
+            return;
+        }
         const auto set = a | b;
-        const TCut cut{Memo_[set], GetHints(set), set == Root_,
-            {std::get<TProperties>(Properties_).ForCut(Graph_, a, b)...}};
-        const auto& left = Memo_.at(witness.IsReversed ? b : a);
-        const auto& right = Memo_.at(witness.IsReversed ? a : b);
-        const auto& opposite = Graph_.GetEdge(witness.ReversedEdgeId);
-        const auto& edge = witness.IsReversed ? opposite : witness;
-        const auto& reverse = witness.IsReversed ? witness : opposite;
+        const TCut cut{Memo_[set], GetHints(set), set == Root_, Keys_.Collect(inputs)};
+        const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
+        const auto forward = inputs.Orient(flip);
+        const auto reverse = inputs.Orient(!flip);
+        const auto& left = Memo_.at(forward.Left());
+        const auto& right = Memo_.at(forward.Right());
 
         auto consider = [&](EJoinAlgoType algo, bool forced = false, bool commute = true) {
-            TryAlgorithm(cut, left, right, edge, algo, forced);
-            if (commute && edge.IsCommutative) {
+            TryAlgorithm(cut, left, right, forward, algo, forced);
+            if (commute && inputs.Forward && inputs.Reverse) {
                 TryAlgorithm(cut, right, left, reverse, algo, forced);
             }
         };
-        ForEachAlgorithm(edge.JoinKind, cut.Hints.Algorithm, consider);
+        ForEachAlgorithm(forward.Edge().JoinKind, cut.Hints.Algorithm, consider);
     }
 
     // Preserve the existing algorithm sets, hint orientation and cross-join convention.
@@ -135,31 +140,46 @@ private:
         }
     }
 
+    // A property can bind several rules, each with its own view of which
+    // inputs are useful. Project the frontiers only after all rules are bound.
+    template <class... TRules>
     Y_FORCE_INLINE void TryAlgorithm(const TCut& cut, const TJoinFrontier& left, const TJoinFrontier& right,
-                                     const TEdge& edge, EJoinAlgoType algo, bool forced) {
-        auto visit = [&](const TJoinPlan& lhs, const TJoinPlan& rhs, const auto&... rules) {
-            if (!forced && !Provider_.IsJoinApplicable(lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys, algo, edge.JoinKind)) {
-                return;
-            }
-            auto cost = [&](const TJoinActions& actions) {
-                Cost(cut, lhs, rhs, edge, algo, actions, rules...);
+                                     const TOrientation& inputs, EJoinAlgoType algo, bool forced, const TRules&... rules) {
+        if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
+            std::get<sizeof...(rules)>(Properties_).Bind(inputs, algo, [&](const auto& rule) {
+                TryAlgorithm(cut, left, right, inputs, algo, forced, rules..., rule);
+            });
+        } else {
+            const auto& edge = inputs.Edge();
+            const auto& keys = cut.Keys;
+            const auto& lhsKeys = inputs.Flipped ? keys.Right : keys.Left;
+            const auto& rhsKeys = inputs.Flipped ? keys.Left : keys.Right;
+            auto visit = [&](const TJoinPlan& lhs, const TJoinPlan& rhs, bool alternative) {
+                if (!forced && !Provider_.IsJoinApplicable(lhs, rhs, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
+                    return;
+                }
+                auto cost = [&](const TJoinActions& actions) {
+                    Cost(cut, lhs, rhs, edge, {lhsKeys, rhsKeys}, algo, actions, rules...);
+                };
+                TJoinActions{.Alternative = alternative}.ForEach(lhs->Stats, rhs->Stats, cost, rules...);
             };
-            TJoinActions{}.ForEach(lhs->Stats, rhs->Stats, cost, rules...);
-        };
-        TJoinFrontier::ForEachPair(left, right, visit, std::get<TProperties>(cut.Properties).Bind(edge, algo)...);
+            TJoinFrontier::ForEachPair(left, right, visit, rules...);
+        }
     }
 
     template <class... TRules>
     Y_FORCE_INLINE void Cost(const TCut& cut, const TJoinPlan& lhs, const TJoinPlan& rhs, const TEdge& edge,
-              EJoinAlgoType algo, const TJoinActions& actions, const TRules&... rules) {
+              TJoinKeyBuffer::TKeys keys, EJoinAlgoType algo, const TJoinActions& actions, const TRules&... rules) {
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }
-        auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, edge.LeftJoinKeys, edge.RightJoinKeys,
+        auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, keys.Left, keys.Right,
             algo, edge.JoinKind, cut.Hints.Rows, actions.ShuffleLeft.has_value(), actions.ShuffleRight.has_value(), cut.Hints.Bytes);
         (rules.Deliver(stats, lhs->Stats, rhs->Stats, actions), ...);
 
         auto make = [&] {
+            // Internal nodes borrow graph-owned keys. Completion restores
+            // the remaining predicates on the selected tree.
             auto node = MakeJoinInternal(std::move(stats), lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys,
                 edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
             actions.Apply(*node);
@@ -167,9 +187,9 @@ private:
         };
         // No parent can use a different property at the root.
         if (cut.Root || sizeof...(TProperties) == 0) {
-            cut.Output.KeepCheapest(stats.Cost, make);
+            cut.Output.KeepCheapest(stats.Cost, actions.Alternative, make);
         } else {
-            cut.Output.Insert(stats, [&](const auto& a, const auto& b) {
+            cut.Output.Insert(stats, actions.Alternative, [&](const auto& a, const auto& b) {
                 return (std::get<TProperties>(Properties_).Covers(a, b) && ...);
             }, make);
         }
@@ -179,6 +199,7 @@ private:
     IProviderContext& Provider_;
     std::chrono::milliseconds Timeout_;
     std::tuple<TProperties...> Properties_;
+    TJoinKeyBuffer Keys_;
     THashMap<TNodeSet, TJoinFrontier, std::hash<TNodeSet>> Memo_;
     THashMap<TNodeSet, THints, std::hash<TNodeSet>> Hints_;
     TNodeSet Root_;

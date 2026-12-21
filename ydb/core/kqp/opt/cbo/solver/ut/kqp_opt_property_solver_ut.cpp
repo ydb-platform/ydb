@@ -69,33 +69,46 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         for (size_t i = 0; i < 5; ++i) {
             graph.AddNode(std::make_shared<TRelOptimizerNode>(ToString(i), TOptimizerStatistics{}));
         }
-        for (const auto [l, r] : {std::pair{1, 2}, {4, 8}, {8, 16}, {3, 12}, {2, 16}}) {
+        for (const auto [l, r] : {std::pair{1, 2}, {4, 8}, {8, 16}, {3, 12}, {2, 16}, {1, 4}, {1, 4}}) {
             graph.AddEdge({TSet(l), TSet(r), InnerJoin, false, false, true, {}, {}});
         }
+        // Widen just one of two parallel edges. The other still connects A and C.
+        graph.UpdateEdgeSides(10, TSet(1), TSet(6));
+        graph.UpdateEdgeSides(11, TSet(6), TSet(1));
         struct TSink {
-            std::set<ui64> Sets;
+            std::set<ui64> Sets{1, 2, 4, 8, 16};
             std::set<std::pair<ui64, ui64>> Cuts;
+            size_t Remaining[32]{};
             bool Contains(TSet s) const { return Sets.contains(s.to_ullong()); }
             void CheckTimeout() {}
             void Join(TSet l, TSet r, const TGraph::TEdge&) {
                 UNIT_ASSERT(Contains(l) && Contains(r));
                 const ui64 a = l.to_ullong(), b = r.to_ullong();
-                UNIT_ASSERT(Cuts.emplace(std::min(a, b), std::max(a, b)).second);
+                UNIT_ASSERT_VALUES_EQUAL(Remaining[a], 0);
+                UNIT_ASSERT_VALUES_EQUAL(Remaining[b], 0);
+                UNIT_ASSERT_VALUES_EQUAL(Cuts.erase(std::minmax(a, b)), 1);
+                --Remaining[a | b];
                 Sets.insert(a | b);
             }
-        } sink{{1, 2, 4, 8, 16}, {}};
-        TDPHypEnumerator<TSet, TSink>(graph, sink).Enumerate();
-        std::set<ui64> connected{1, 2, 4, 8, 16};
+        } sink;
+        // Independent subset DP. Count every split before reading either
+        // frontier, including splits that produce a non-cheapest alternative.
+        auto connected = sink.Sets;
         for (ui64 set = 1; set < 32; ++set) {
             for (ui64 left = (set - 1) & set; left; left = (left - 1) & set) {
                 const ui64 right = set ^ left;
+                auto bridges = [&](const auto& edge) {
+                    return (edge.Left & TSet(left)) == edge.Left && (edge.Right & TSet(right)) == edge.Right;
+                };
                 if (left < right && connected.contains(left) && connected.contains(right) &&
-                    graph.FindEdgeBetween(TSet(left), TSet(right))) {
-                    UNIT_ASSERT_VALUES_EQUAL(sink.Cuts.erase({left, right}), 1);
+                    AnyOf(graph.GetEdges(), bridges)) {
+                    sink.Cuts.emplace(left, right);
+                    ++sink.Remaining[set];
                     connected.insert(set);
                 }
             }
         }
+        TDPHypEnumerator(graph, sink).Enumerate();
         UNIT_ASSERT(sink.Cuts.empty());
     }
 
@@ -206,17 +219,15 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 bool Covers(const TStats&, const TStats&) const { return true; }
             } Left, Right;
 
-            bool Reject = false;
-            TFilter ForCut(TGraph&, TSet left, TSet right) const {
-                return {.Reject = (left | right) == TSet(3)};
+            void Bind(const TJoinCut<TSet>::TOrientation& cut, EJoinAlgoType, std::function<void(const TFilter&)> visit) const {
+                if ((cut.Left() | cut.Right()) != TSet(3)) {
+                    visit(*this);
+                }
             }
-            const TFilter& Bind(const TGraph::TEdge&, EJoinAlgoType) const { return *this; }
             bool Covers(const TStats&, const TStats&) const { return true; }
             TStackVec<TJoinActions, 1> Choices(const TStats&, const TStats&, TJoinActions actions) const {
                 TStackVec<TJoinActions, 1> result;
-                if (!Reject) {
-                    result.push_back(actions);
-                }
+                result.push_back(actions);
                 return result;
             }
             void Deliver(TStats&, const TStats&, const TStats&, const TJoinActions&) const {}
@@ -244,6 +255,89 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT(best->Stats.LogicalOrderings.ContainsShuffle(graph.GetEdge(0).LeftJoinKeysShuffleOrderingIdx));
         UNIT_ASSERT(!best->Stats.LogicalOrderings.ContainsShuffle(graph.GetEdge(0).RightJoinKeysShuffleOrderingIdx));
+    }
+
+    Y_UNIT_TEST(CostAllPredicatesAndReuseAnyCrossingKey) {
+        struct TGraceProvider : TProvider {
+            bool IsJoinApplicable(const TJoinPlan& l, const TJoinPlan& r, const TVector<TJoinColumn>& lhs,
+                                  const TVector<TJoinColumn>& rhs, EJoinAlgoType algo, EJoinKind) override {
+                const bool root = l->Kind == JoinNodeType || r->Kind == JoinNodeType;
+                UNIT_ASSERT_VALUES_EQUAL(lhs.size(), root ? 2 : 1);
+                UNIT_ASSERT_VALUES_EQUAL(rhs.size(), lhs.size());
+                return algo == EJoinAlgoType::GraceJoin;
+            }
+        } provider;
+
+        for (bool reverse : {false, true}) {
+            TGraph graph;
+            for (const auto& [name, rows] : {std::pair{"a", 5}, {"b", 5}, {"c", 5000}}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, rows)));
+            }
+            graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, true, {{"a", "ab"}}, {{"b", "ba"}}});
+            TGraph::TEdge ac(TSet(1), TSet(4), InnerJoin, false, false, true, {{"a", "x"}}, {{"c", "x"}});
+            TGraph::TEdge bc(TSet(4), TSet(2), InnerJoin, false, false, true, {{"c", "y"}}, {{"b", "y"}});
+            graph.AddEdge(reverse ? bc : ac);
+            graph.AddEdge(reverse ? ac : bc);
+            auto fsm = ShuffleOrderings(graph);
+            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            const auto& key = graph.GetEdge(reverse ? 4 : 2);
+            graph.GetNodes()[2].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(key.RightJoinKeysShuffleOrderingIdx);
+
+            TPropertyJoinSolver(graph, provider, Timeout).Solve();
+            const auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+            UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 10045);
+            UNIT_ASSERT_VALUES_EQUAL(Order(root->LeftArg), "c");
+            UNIT_ASSERT(root->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
+            UNIT_ASSERT_VALUES_EQUAL(root->ShuffleRightSideByOrderingIdx, key.LeftJoinKeysShuffleOrderingIdx);
+            auto tree = ConvertFromInternal(root, true, &fsm.FDStorage);
+            AddMissingConditions(graph, tree);
+            UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.front().AttributeName, "x");
+        }
+    }
+
+    Y_UNIT_TEST(CostTransitiveEqualitiesOnceAndKeepNullSafePredicates) {
+        TGraph graph;
+        for (auto name : {"a", "b", "c"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 5)));
+        }
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, true, {{"a", "x"}}, {{"b", "x"}}});
+        graph.AddEdge({TSet(2), TSet(4), InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
+        TTransitiveClosureConstructor(graph).Construct();
+        const TSet ab(3), c(4);
+        auto keys = graph.GetEdge(2);
+        keys.LeftJoinKeys.front().EqualNulls = true;
+        keys.RightJoinKeys.front().EqualNulls = true;
+        graph.AddEdge(keys);
+        auto composite = graph.GetEdge(2);
+        composite.RightJoinKeys.front().AttributeName = "y";
+        graph.AddEdge(composite);
+        const TJoinCut cut(graph, ab, c, *graph.FindEdgeBetween(ab, c));
+        UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 4);
+        TJoinKeyBuffer buffer;
+        const auto conditions = buffer.Collect(cut);
+        UNIT_ASSERT_VALUES_EQUAL(conditions.Left.size(), 3);
+        UNIT_ASSERT(!conditions.Left.front().EqualNulls && conditions.Left[1].EqualNulls);
+        UNIT_ASSERT_VALUES_EQUAL(conditions.Right.back().AttributeName, "y");
+    }
+
+    Y_UNIT_TEST(MandatoryOperatorWinsOverResidualEquality) {
+        TGraph graph;
+        for (auto name : {"a", "b"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+        }
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, true, {{"a", "x"}}, {{"b", "x"}}});
+        graph.AddEdge({TSet(2), TSet(1), LeftJoin, false, false, false, {{"b", "y"}}, {{"a", "y"}}});
+        TProvider provider;
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(b,a)");
+        UNIT_ASSERT(plan->JoinType == LeftJoin);
+        auto tree = ConvertFromInternal(plan, false, nullptr);
+        AddMissingConditions(graph, tree);
+        UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.front().AttributeName, "y");
+        UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.size(), 1);
     }
 
     Y_UNIT_TEST(CyclicJoinsDeliverAllCrossingEqualities) {

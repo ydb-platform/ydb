@@ -21,24 +21,6 @@ public:
         , AllowBothSides_(allowBothSides)
     {}
 
-    // Condition completion adds every crossing inner equality. Using just
-    // the witness would make the FD set depend on the spanning tree chosen
-    // by DPHyp, producing many interchangeable states on a clique.
-    template <class TGraph, class TNodeSet>
-    TDistributionProperty ForCut(TGraph& graph, const TNodeSet& left, const TNodeSet& right) const {
-        TDistributionProperty result(FSM_, AllowBothSides_);
-        // On a tree the witness is the only crossing edge.
-        if (graph.GetEdges().size() == 2 * (graph.GetNodes().size() - 1)) {
-            return result;
-        }
-        for (const auto& edge : graph.GetEdges()) {
-            if (edge.JoinKind == InnerJoin && edge.Bridges(left, right)) {
-                result.FDs_ |= edge.FDs;
-            }
-        }
-        return result;
-    }
-
     bool Covers(const TStats& a, const TStats& b) const {
         return CoversState(a.LogicalOrderings, b.LogicalOrderings);
     }
@@ -72,8 +54,10 @@ public:
         TFDSet FDs;
         bool Reversed;
         bool AllowBothSides;
+        bool Alternative = false;
 
         TStackVec<TJoinActions, 2> Choices(const TStats& left, const TStats& right, TJoinActions actions) const {
+            actions.Alternative |= Alternative;
             TStackVec<TJoinActions, 2> result;
             if (Left.Partitioned) {
                 actions.HasShuffleDecision = true;
@@ -147,13 +131,57 @@ public:
             .Partitioned = partitioned,
             .Preserve = ((right || kind == InnerJoin) && partitioned) || ((right || both) && probeRight),
             .UseFDs = right || both};
-        return {lhs, rhs, FSM_, kind == InnerJoin ? edge.FDs | FDs_ : TFDSet{}, edge.IsReversed, AllowBothSides_};
+        return {lhs, rhs, FSM_, kind == InnerJoin ? edge.FDs : TFDSet{}, edge.IsReversed, AllowBothSides_};
+    }
+
+    // Bind before input projection. A plan that matches one exchange key
+    // can be discarded for a different key, without pairing every child
+    // with every other child for every partitioning.
+    template <class TCut, class F>
+    void Bind(const TCut& cut, EJoinAlgoType algo, F visit) const {
+        auto rule = Bind(cut.Edge(), algo);
+        if (cut.Size() == 1) {
+            visit(rule);
+            return;
+        }
+
+        if (cut.Edge().JoinKind == InnerJoin) {
+            for (size_t i = 1; i < cut.Size(); ++i) {
+                rule.FDs |= cut.Edge(i).FDs;
+            }
+        }
+        visit(rule);
+        if (!rule.Left.Partitioned) {
+            return;
+        }
+
+        for (size_t i = 1; i < cut.Size(); ++i) {
+            const auto& edge = cut.Edge(i);
+            // Without a registered ordering the executor falls back to
+            // the operator's own keys, which we already considered.
+            if (edge.LeftJoinKeysShuffleOrderingIdx < 0 || edge.RightJoinKeysShuffleOrderingIdx < 0) {
+                continue;
+            }
+            auto sameKey = [&](const auto& other) {
+                return edge.LeftJoinKeysShuffleOrderingIdx == other.LeftJoinKeysShuffleOrderingIdx &&
+                       edge.RightJoinKeysShuffleOrderingIdx == other.RightJoinKeysShuffleOrderingIdx;
+            };
+            size_t j = 0;
+            while (j < i && !sameKey(cut.Edge(j))) {
+                ++j;
+            }
+            if (j == i) {
+                auto alternate = Bind(edge, algo);
+                alternate.FDs = rule.FDs;
+                alternate.Alternative = true;
+                visit(alternate);
+            }
+        }
     }
 
 private:
     const TOrderingsStateMachine& FSM_;
     bool AllowBothSides_;
-    TFDSet FDs_;
 };
 
 } // namespace NKikimr::NKqp

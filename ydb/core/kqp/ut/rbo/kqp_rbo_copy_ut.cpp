@@ -117,8 +117,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             f.Props.Subplans.Add(outerCall, outer, ESubplanType::EXPR, {}, nested);
             auto producer = f.Copies(MakeIntrusive<TOpEmptySource>(f.Pos), {{result, outerCall}});
 
-            UNIT_ASSERT_VALUES_EQUAL(CanDuplicateSubtree(*producer, f.Props.Subplans, 6), !random);
-            UNIT_ASSERT(!CanDuplicateSubtree(*producer, f.Props.Subplans, 5));
+            UNIT_ASSERT_VALUES_EQUAL(CanDuplicateSubtree(*producer, f.Props.Subplans, nullptr, 6), !random);
+            UNIT_ASSERT(!CanDuplicateSubtree(*producer, f.Props.Subplans, nullptr, 5));
         }
     }
 

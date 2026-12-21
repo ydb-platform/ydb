@@ -106,6 +106,7 @@ PEERDIR(
     ydb/core/kqp/opt/physical
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
+    ydb/core/kqp/provider/generated_columns
 )
 
 END()

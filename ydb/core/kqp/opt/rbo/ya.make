@@ -54,6 +54,7 @@ PEERDIR(
     ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/opt/rbo/rules
     ydb/core/kqp/provider
+    ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/query_plan
     ydb/core/kqp/tracing
     ydb/library/formats/arrow/protos

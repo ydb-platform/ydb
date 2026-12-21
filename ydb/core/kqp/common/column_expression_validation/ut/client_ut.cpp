@@ -255,6 +255,29 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
         }
     }
 
+    Y_UNIT_TEST(DiscoveryErrorsMapToYdbStatusesAndAreTerminal) {
+        using TDiscoveryError = TEvDiscovery::TEvError;
+        struct TScenario {
+            TDiscoveryError::EStatus Error;
+            StatusIds::StatusCode ExpectedStatus;
+        };
+        const TScenario scenarios[] = {
+            {TDiscoveryError::DATABASE_NOT_EXIST, StatusIds::NOT_FOUND},
+            {TDiscoveryError::ACCESS_DENIED, StatusIds::NOT_FOUND},
+            {TDiscoveryError::KEY_PARSE_ERROR, StatusIds::BAD_REQUEST},
+            {TDiscoveryError::RESOLVE_ERROR, StatusIds::UNAVAILABLE},
+        };
+        for (const auto& scenario : scenarios) {
+            TFixture fixture;
+            CheckStep<TClient::TPending>(fixture.Begin(1, "/Root/Tenant"));
+            const auto discoverer = fixture.GrabNavigation()->Sender;
+
+            const auto result = fixture.Deliver(discoverer, new TDiscoveryError(scenario.Error, "discovery failed"));
+            CheckFailure(result, TClient::EFailure::DiscoveryError, scenario.ExpectedStatus);
+            UNIT_ASSERT(!fixture.Client.IsActive());
+        }
+    }
+
     Y_UNIT_TEST(DiscoveryFailureAndEmptyBoardAreTerminal) {
         TFixture fixture;
         size_t sent = 0;

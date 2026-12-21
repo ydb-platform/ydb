@@ -104,12 +104,14 @@ TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Hand
             const auto candidate = std::next(data.InfoEntries.begin(), RandomNumber(data.InfoEntries.size()));
             return SetRoute(ctx, ERouteOrigin::Board, candidate->first.NodeId(), data.Database);
         }
-        case TEvDiscovery::TEvError::EventType:
+        case TEvDiscovery::TEvError::EventType: {
             if (State != EState::Discovering || event.Sender != Discoverer) {
                 return TPending{};
             }
             Discoverer = {};
-            return Fail(ctx, EFailure::DiscoveryError, StatusIds::UNAVAILABLE, event.Get<TEvDiscovery::TEvError>()->Error);
+            const auto& error = *event.Get<TEvDiscovery::TEvError>();
+            return Fail(ctx, EFailure::DiscoveryError, NDiscovery::ErrorToStatusCode(error.Status), error.Error);
+        }
         case TEvents::TEvUndelivered::EventType:
             if (event.Get<TEvents::TEvUndelivered>()->SourceType != TEvValidateColumnExpressionsRequest::EventType) {
                 return TNotHandled{};

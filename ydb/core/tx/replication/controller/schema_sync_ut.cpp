@@ -101,8 +101,9 @@ void CheckUnsupportedAddedIndex(const TString& kind, bool strict = false) {
         return;
     }
     waitFor("the index in not_replicated", [](const auto& desc) {
-        const auto& notReplicated = desc.GetSchemaSync().GetNotReplicated();
-        return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/a/by_value";
+        const auto& notReplicated = desc.GetSchemaSync().GetNotReplicatedObjects();
+        return notReplicated.size() == 1 && notReplicated[0].GetSrcPath() == "/Root/src/a/by_value"
+            && notReplicated[0].GetReason();
     });
     waitFor("post-DDL rows of a", rows("/Root/dst/a", R"([[[1u];["a1"]];[[2u];["a2"]]])"));
     waitFor("post-DDL rows of b", rows("/Root/dst/b", R"([[[1u];["b1"]];[[2u];["b2"]]])"));

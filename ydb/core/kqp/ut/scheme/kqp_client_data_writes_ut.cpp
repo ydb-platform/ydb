@@ -451,5 +451,51 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
         CompareYson("[[1u;42];[3u;42]]", FormatResultSetYson(read.GetResultSet(0)));
     }
+
+    Y_UNIT_TEST(ImportDataRejectsUploadDuringGlobalSyncIndexBuild) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n3,\"three\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> upload(runtime);
+        auto staleImport = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData upload before ADD INDEX", [&] { return !upload.empty(); });
+        upload.Stop();
+
+        // Release the upload after the index scan has passed key 2, while the build is still active.
+        NActors::TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> backfillDone(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE;
+        });
+        auto query = kikimr.GetQueryClient();
+        auto alter = query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD INDEX ValueIndex GLOBAL SYNC ON (Value)",
+            NYdb::NQuery::TTxControl::NoTx());
+        runtime.WaitFor("index backfill scan completion", [&] { return !backfillDone.empty(); });
+
+        upload.Unblock();
+        const auto imported = runtime.WaitFuture(staleImport);
+        backfillDone.Stop().Unblock();
+        const auto altered = runtime.WaitFuture(alter);
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+
+        const auto readKeys = [&](const TString& sql) {
+            const auto result = runtime.WaitFuture(query.ExecuteQuery(sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto tableKeys = readKeys("SELECT Key FROM `/Root/Test` ORDER BY Key");
+        const auto indexKeys = readKeys("SELECT Key FROM `/Root/Test` VIEW ValueIndex WHERE Value IS NOT NULL ORDER BY Key");
+        UNIT_ASSERT_VALUES_EQUAL_C(tableKeys, indexKeys, "ImportData status: " << imported.GetStatus());
+        CompareYson("[[1u];[3u]]", tableKeys);
+        CheckImportDataSchemeError(imported, "Schema version mismatch");
+    }
 }
 } // namespace NKikimr::NKqp

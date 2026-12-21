@@ -1,3 +1,5 @@
+#include "index/index_build_info.h"
+
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
@@ -109,6 +111,13 @@ public:
         }
 
         const auto parentPath = TPath::Resolve(workingDir, context.SS);
+        // Generated-column locks retain their identity guard even after the build is forgotten.
+        const auto* schemaGuard = Transaction.ApplyIfSize() == 1 && Transaction.GetApplyIf(0).GetCheckEntityVersion()
+            ? &Transaction.GetApplyIf(0) : nullptr;
+        if (schemaGuard && (!parentPath.IsResolved() || parentPath.IsDeleted())) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Lock target identity changed (ApplyIf)");
+            return result;
+        }
         {
             const auto checks = parentPath.Check();
             checks
@@ -131,6 +140,12 @@ public:
         }
 
         const auto tablePath = parentPath.Child(op.GetName());
+        if (schemaGuard && (!tablePath.IsResolved() || tablePath.IsDeleted()
+            || tablePath.Base()->PathId != TPathId(schemaGuard->HasPathOwnerId() ? schemaGuard->GetPathOwnerId() : context.SS->TabletID(), schemaGuard->GetPathId())))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Lock target identity changed (ApplyIf)");
+            return result;
+        }
         {
             const auto checks = tablePath.Check();
             checks
@@ -169,9 +184,27 @@ public:
             return result;
         }
         TString errStr;
+        if (!context.SS->CheckApplyIf(Transaction, errStr)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
+            return result;
+        }
         if (!context.SS->CheckLocks(pathId, Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusMultipleModifications, errStr);
             return result;
+        }
+
+        if (schemaGuard && Transaction.GetInternal() && op.HasLockTxId() && lockTxId == OperationId.GetTxId()) {
+            const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(lockTxId);
+            const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+            if (!build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
+                || (*build)->State != TIndexBuildInfo::EState::Locking
+                || (*build)->LockTxId != lockTxId || (*build)->LockTxDone
+                || (*build)->TablePathId != pathId
+                || (*build)->ExpectedTableSchemaVersion != schemaGuard->GetPathVersion())
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Generated-column lock no longer belongs to a live build");
+                return result;
+            }
         }
 
         auto guard = context.DbGuard();

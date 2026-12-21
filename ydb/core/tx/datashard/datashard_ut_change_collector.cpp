@@ -1375,7 +1375,7 @@ Y_UNIT_TEST_SUITE(CdcStreamChangeCollector) {
 
         // Finishing a replacement schema must refresh visibility even at the same version.
         TUserTable::TPtr completed = new TUserTable(*building);
-        UNIT_ASSERT(completed->FinishColumnBuilding());
+        UNIT_ASSERT(completed->FinishUnownedColumnBuilding());
         UNIT_ASSERT_VALUES_EQUAL(completed->GetTableSchemaVersion(), building->GetTableSchemaVersion());
         fixture.SetTable(completed);
 
@@ -1407,7 +1407,7 @@ Y_UNIT_TEST_SUITE(CdcStreamChangeCollector) {
         alter.AddDropColumns()->SetId(BuildingWideTag);
 
         TUserTable::TPtr cancelled = new TUserTable(*building, alter);
-        UNIT_ASSERT(!cancelled->FinishColumnBuilding());
+        UNIT_ASSERT(!cancelled->FinishUnownedColumnBuilding());
         fixture.SetTable(cancelled);
         const auto values = VisibleColumnUpdates();
         const auto updates = MakeColumnUpdates(*cancelled, values);
@@ -1436,7 +1436,7 @@ Y_UNIT_TEST_SUITE(CdcStreamChangeCollector) {
         AssertReadTags(fixture.Db, {NumberTag, TextTag, WideTag});
 
         // The same table object can change its schema version.
-        UNIT_ASSERT(table->FinishColumnBuilding());
+        UNIT_ASSERT(table->FinishUnownedColumnBuilding());
         table->SetTableSchemaVersion(table->GetTableSchemaVersion() + 1);
 
         fixture.ClearResults();

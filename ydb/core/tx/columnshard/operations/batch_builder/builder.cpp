@@ -9,7 +9,6 @@
 #include <ydb/core/tx/columnshard/engines/writer/indexed_blob_constructor.h>
 #include <ydb/core/tx/columnshard/operations/slice_builder/builder.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
-#include <ydb/core/tx/conveyor_composite/usage/service.h>
 #include <ydb/core/tx/data_events/common/modification_type.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -165,7 +164,7 @@ void StartWritingPreparedBatch(
         } else {
             std::shared_ptr<NConveyor::ITask> task =
                 std::make_shared<NOlap::TBuildSlicesTask>(std::move(writeData), batch.GetContainer(), context);
-            NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(task);
+            context.SendTaskToExecute(task);
         }
         return;
     }

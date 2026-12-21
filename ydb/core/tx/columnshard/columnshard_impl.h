@@ -319,7 +319,7 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     void Handle(TEvPrivate::TEvMetadataAccessorsInfo::TPtr& ev, const TActorContext& ctx);
 
     void Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& ev, const TActorContext& ctx);
-    void Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx);
+    void Handle(NOlap::TEvPassWriteGate::TPtr ev, const TActorContext& ctx);
 
     void Handle(TEvPrivate::TEvScanStats::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvReadFinished::TPtr& ev, const TActorContext& ctx);

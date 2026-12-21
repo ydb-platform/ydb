@@ -1,11 +1,11 @@
 #include "builder.h"
 #include "restore.h"
 
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/operations/slice_builder/builder.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
-#include <ydb/core/tx/conveyor_composite/usage/service.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_RESTORE
 
@@ -79,7 +79,7 @@ NKikimr::TConclusionStatus TModificationRestoreTask::DoOnFinished() {
     if (!Context.GetNoTxWrite()) {
         std::shared_ptr<NConveyor::ITask> task =
             std::make_shared<NOlap::TBuildSlicesTask>(std::move(WriteData), batchResult.GetContainer(), Context);
-        NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(task);
+        Context.SendTaskToExecute(task);
     } else {
         NActors::TActivationContext::ActorSystem()->Send(Context.GetBufferizationPortionsActorId(),
             new NWritingPortions::TEvAddInsertedDataToBuffer(

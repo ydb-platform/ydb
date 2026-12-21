@@ -338,7 +338,7 @@ private:
         }
 
         const TString requestType = Request_->GetRequestType().GetOrElse("");
-        if (requestType == "dump" || requestType == "replication" || requestType == "replication-discovery") {
+        if (requestType == "dump" || requestType == "replication" || requestType == "replication-discovery" || requestType == "restore-dry-run") {
             record->MutableOptions()->SetOmitIndexRebuildReplacements(true);
         }
 

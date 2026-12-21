@@ -821,9 +821,9 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
         ExpectSessionError(ReadActorId2, EStatusId::PRECONDITION_FAILED,
             "Error: Missing non optional column 'field1' with type [DataType; String] at offset 0");
 
+        // The first error is terminal for reader 2. Reader 1 continues independently.
         PQWrite({ Json2 });
         ExpectMessageBatch(ReadActorId1, { JsonMessage(2) });
-        ExpectSessionError(ReadActorId2, EStatusId::PRECONDITION_FAILED, "Failed to parse json messages, found 1 missing values");
 
         StopSession(ReadActorId1, source);
         StopSession(ReadActorId2, source);

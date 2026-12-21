@@ -29,6 +29,58 @@ using namespace NKikimr;
 
 namespace {
 
+// The old optimizer folds a projection into the filter's FlatMap. Only a
+// filter that returns its input row unchanged rules out the broad optimization.
+bool HasReadProjection(const TOpRoot& root, const IOperator& op) {
+    if (op.Kind == EOperator::Filter && GetLiveIn(&op, 0) != GetLiveOut(&op)) {
+        return true;
+    }
+    if (root.GetInput().Get() == &op) {
+        // Result aliases are applied when the final stage is narrowed.
+        for (const auto& [id, label] : root.GetColumns().Items()) {
+            if (root.PlanProps.InfoUnitRegistry.Get(id).GetColumnName() != label) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (op.Parents.size() != 1) {
+        return false;
+    }
+    const auto* parent = op.Parents.front().first;
+    return parent && parent->Kind == EOperator::Map && parent->Props.StageId == op.Props.StageId;
+}
+
+THashSet<TStageId> GetSinglePartitionReadStages(TOpRoot& root, const TKikimrConfiguration& config) {
+    THashSet<TStageId> stages;
+    const bool broad = config.GetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms();
+    if (!broad && !config.GetEnableSimpleProgramsSinglePartitionOptimization()) {
+        return stages;
+    }
+
+    // Use the original operators because the physical program renames columns even for a bare read.
+    // Inputs precede consumers, so a later operator can disqualify its own read stage.
+    for (const auto& item : root) {
+        const auto& op = *item.Current;
+        const auto id = *op.Props.StageId;
+        if (op.Kind == EOperator::Source) {
+            const auto& read = CastOperator<TOpRead>(op);
+            if (read.GetTableStorageType() == NYql::EStorageType::RowStorage && read.SortDir == ESortDir::None &&
+                (broad || !HasReadProjection(root, op))) {
+                stages.insert(id);
+            }
+            continue;
+        }
+        if (!stages.contains(id)) {
+            continue;
+        }
+        if (!broad || op.Kind == EOperator::Aggregate || (op.Kind == EOperator::Filter && !HasReadProjection(root, op))) {
+            stages.erase(id);
+        }
+    }
+    return stages;
+}
+
 std::string TraceRootId(const std::string& title) {
     std::string id = "physical-ast";
     for (const char ch : title) {
@@ -225,6 +277,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
     const auto stages = graph.TopologicalOrder();
     auto& ctx = RBOCtx.ExprCtx;
 
+    const auto singlePartitionReads = GetSinglePartitionReadStages(*Roots[rootIdx], *RBOCtx.KqpCtx.Config);
     bool hasMaterializedKeys = false;
     THashMap<ui32, TExprNode::TPtr> finalizedStages;
     for (const auto* graphStage : stages) {
@@ -246,10 +299,14 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
         }
 
         TExprNode::TPtr stage;
-        if ((graphStage->StorageType() == NYql::EStorageType::RowStorage)) {
+        if (graphStage->StorageType() == NYql::EStorageType::RowStorage) {
+            auto stageSettings = NYql::NDq::TDqStageSettings::New(graphStage->Guid());
             auto source = StageSources[rootIdx].at(id);
             auto rowSettingsPtr = FindNode(source, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpReadRangesSourceSettings>(node); });
             if (rowSettingsPtr) {
+                if (singlePartitionReads.contains(id)) {
+                    stageSettings.SetPartitionMode(NYql::NDq::TDqStageSettings::EPartitionMode::Single);
+                }
                 auto rowSettings = TExprBase(rowSettingsPtr).Cast<TKqpReadRangesSourceSettings>();
                 auto ranges = rowSettings.RangesExpr().Ptr();
                 if (!rowSettings.RangesExpr().Maybe<TCoVoid>() && !rowSettings.RangesExpr().Maybe<TKqlKeyRange>()) {
@@ -271,7 +328,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
             }
             // The program of the stage runs the operators over the read, as in the stage of a column read.
             stage = BuildDqPhyStage({source}, StageArgs[rootIdx].at(id), Stages[rootIdx].at(id),
-                NYql::NDq::TDqStageSettings().New(graphStage->Guid()).BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
+                stageSettings.BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
         } else {
             TVector<TExprNode::TPtr> stageInputConnections;
             TVector<TExprNode::TPtr> stageInputArgs;
@@ -353,11 +410,11 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
     const auto finalStage = GetFinalStage(maybeFinalStage);
     const bool needFinalNarrowing = NeedFinalNarrowing(rootIdx);
     const auto finalResultStage = needFinalNarrowing ? BuildFinalNarrowStage(rootIdx, finalStage) : finalStage;
-    if (finalStage.Get() != maybeFinalStage.Get()) {
+    // A single-partition row read can produce the result directly and has no entry in phyStages yet.
+    if (finalStage != maybeFinalStage || phyStages.empty()) {
         phyStages.push_back(finalResultStage);
     } else if (needFinalNarrowing) {
-        Y_ENSURE(!phyStages.empty());
-        Y_ENSURE(phyStages.back().Get() == finalStage.Get());
+        Y_ENSURE(phyStages.back() == finalStage);
         phyStages.back() = finalResultStage;
     }
 
@@ -478,13 +535,18 @@ TExprNode::TPtr TPhysicalQueryBuilder::GetFinalStage(const TExprNode::TPtr& stag
     TExprNode::TPtr finalStage;
     bool needFinalUnionStage = false;
 
-    const auto inputs = TDqPhyStage(stage).Inputs();
+    const auto physicalStage = TDqPhyStage(stage);
+    if (NYql::NDq::TDqStageSettings::Parse(physicalStage).PartitionMode == NYql::NDq::TDqStageSettings::EPartitionMode::Single) {
+        return stage;
+    }
+
+    const auto inputs = physicalStage.Inputs();
     // If no inputs - need a final stage.
     if (inputs.Empty()) {
         needFinalUnionStage = true;
     } else {
         // Final stage, which is input for DqCnResult, should have only one 1 task.
-        for (const auto& input : TDqPhyStage(stage).Inputs()) {
+        for (const auto& input : inputs) {
             if (!IsSingleTaskConnection(input)) {
                 needFinalUnionStage = true;
                 break;

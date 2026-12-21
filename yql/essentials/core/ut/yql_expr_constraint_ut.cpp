@@ -6,7 +6,7 @@
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
-#include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/core/common_opt/yql_co_ifpresent.h>
 #include <yql/essentials/core/yql_expr_constraint_streaming.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
@@ -4229,6 +4229,7 @@ Y_UNIT_TEST(IfPresentConstantEmptyOptimization) {
 }
 
 Y_UNIT_TEST(IfPresentEmptyInputOptimization) {
+    TTypeAnnotationContext types;
     for (const TStringBuf input : {"nothing", "(If (Parameter 'condition (DataType 'Bool)) nothing nothing)", "(Ensure nothing (Bool 'false) (String 'pure_error))"}) {
         for (const bool multiple : {false, true}) {
             for (const TStringBuf fallback : {"nothing", "(Just (Bool 'false))"}) {
@@ -4247,9 +4248,9 @@ Y_UNIT_TEST(IfPresentEmptyInputOptimization) {
                 UNIT_ASSERT(node);
                 UNIT_ASSERT(node->Child(multiple ? 1 : 0)->GetConstraint<TEmptyConstraintNode>());
                 const auto expected = node->TailPtr();
-                UNIT_ASSERT(OptimizeIfPresent<true>(node, exprCtx) == expected);
-                UNIT_ASSERT(OptimizeIfPresent<false>(node, exprCtx) == expected);
-                UNIT_ASSERT((OptimizeIfPresent<false, false>(node, exprCtx) == expected));
+                UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, exprCtx, types) == expected);
+                UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::PullUpIndependentInputs>(node, exprCtx, types) == expected);
+                UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::None>(node, exprCtx, types) == expected);
             }
         }
     }
@@ -4339,6 +4340,7 @@ Y_UNIT_TEST(IfPresentSkipsInputsAfterNothing) {
 }
 
 Y_UNIT_TEST(IfPresentPresentInputConstraints) {
+    TTypeAnnotationContext types;
     for (const TStringBuf input : {
              "(Just nothing)",
              "(Just (List (ListType (DataType 'Bool))))",
@@ -4362,7 +4364,7 @@ Y_UNIT_TEST(IfPresentPresentInputConstraints) {
         const auto node = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("IfPresent"); });
         UNIT_ASSERT(node);
         UNIT_ASSERT_C(!node->Head().GetConstraint<TEmptyConstraintNode>(), input);
-        UNIT_ASSERT(OptimizeIfPresent<true>(node, exprCtx)->IsCallable("If"));
+        UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, exprCtx, types)->IsCallable("If"));
     }
 }
 

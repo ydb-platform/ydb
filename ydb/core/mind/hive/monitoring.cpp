@@ -2567,7 +2567,7 @@ public:
                                        <summary style='display:list-item'> This will restart all tablets. You probably don't want do that on a running production database.</summary>
                                        <label for='tenant_name'> Please enter the tenant name to confirm you know what you are doing</label>
                                        <div in='tenant_name' class='input-group' style='width:100%'>
-                                           <input id='tenant_name' type='text' class='form-control'>
+                                           <input id='tenant_name' type='text' class='form-control' required>
                                        </div>
                                        <br>
                                        <div id='rebalance_error' class='text-danger' role='alert'></div>
@@ -3329,12 +3329,26 @@ function rebalanceTablets() {
     });
 }
 
+var rebalanceDialogGeneration = 0;
+
+$('#rebalance').on('show.bs.modal hide.bs.modal', function() {
+    ++rebalanceDialogGeneration;
+    $('#tenant_name').val('');
+    $('#rebalance_error').text('');
+});
+
 function rebalanceTabletsFromScratch() {
     var button = $('#button_rebalance');
     if (button.prop('disabled')) {
         return;
     }
-    var tenant_name = $('#tenant_name').val();
+    var tenant = document.getElementById('tenant_name');
+    if (!tenant.reportValidity()) {
+        return;
+    }
+    var tenant_name = tenant.value;
+    tenant.value = '';
+    var generation = rebalanceDialogGeneration;
     button.prop('disabled', true);
     $('#rebalance_error').text('');
     $.ajax({
@@ -3342,6 +3356,9 @@ function rebalanceTabletsFromScratch() {
         url: '?TabletID=' + hiveId + '&page=RebalanceFromScratch&tenantName=' + encodeURIComponent(tenant_name),
         dataType: 'json',
         success: function(result) {
+            if (generation !== rebalanceDialogGeneration) {
+                return;
+            }
             if (result && result.status === 'ACCEPTED') {
                 $('#rebalance').modal('hide');
             } else {
@@ -3349,6 +3366,9 @@ function rebalanceTabletsFromScratch() {
             }
         },
         error: function(jqXHR) {
+            if (generation !== rebalanceDialogGeneration) {
+                return;
+            }
             $('#rebalance_error').text((jqXHR.responseJSON && jqXHR.responseJSON.error) || 'Rebalance request failed. Please try again.');
         },
         complete: function() {
@@ -4578,8 +4598,7 @@ public:
         auto domainId = Self->GetMySubDomainKey();
         auto* domainInfo = Self->FindDomain(domainId);
         if (!domainInfo || !domainInfo->Path) {
-            // In the non-normal case of not knowing our domain, allow anything
-            return true;
+            return false;
         }
         return TenantName == domainInfo->Path;
     }

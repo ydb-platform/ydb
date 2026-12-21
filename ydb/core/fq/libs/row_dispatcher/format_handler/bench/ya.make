@@ -3,6 +3,7 @@ PROGRAM(json-projection-bench)
 SRCS(main.cpp)
 
 PEERDIR(
+    ydb/core/fq/libs/row_dispatcher/format_handler
     ydb/core/fq/libs/row_dispatcher/format_handler/parsers
     ydb/core/fq/libs/row_dispatcher/format_handler/ut/common
     ydb/library/yql/dq/actors

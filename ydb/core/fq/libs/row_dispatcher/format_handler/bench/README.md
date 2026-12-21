@@ -141,3 +141,70 @@ narrow-32-8 | 947876 | 247763 | 3.826 | 0.981
 
 Raw repetitions: `/tmp/shared-projection-review-release-results.json` on the
 measurement host. These are quota counters, not RSS measurements.
+
+## Per-client projection errors (2026-12-21)
+
+JSON delivery now opts into dense parsed columns with sparse row-level failures.
+A typed mismatch retries the buffered batch using isolated field decoders. Strict
+mode fails only clients requesting a failed projection at an eligible offset;
+skip mode excludes only those clients' invalid rows before PureCalc evaluation.
+Optional nulls remain valid. Original row indexes and message offsets are retained,
+and message completion no longer depends on an original row that may be skipped.
+The legacy parser consumer contract remains available for consumers that do not
+opt into failure views. No query/wire settings, conversions or ownership checks
+changed. Malformed-message recovery and resource failures keep shared handling.
+
+Successful-input comparison uses the saved pre-change release binary and the new
+release binary, pinned to CPU 1, with seven randomized interleaved repetitions.
+Unique uses 10,000 iterations; other cases use 1,000. No concurrent builds/tests.
+The names and shapes are the same as above; narrow-2 and narrow-8 use two shared
+string fields, and narrow-32 uses eight. Retained quota is unchanged in all six.
+
+| Case | Baseline ns/row | Isolation ns/row | Change |
+| --- | ---: | ---: | ---: |
+| unique | 12465 | 12351 | -0.91% |
+| json-wide | 28884 | 29605 | +2.50% |
+| json-large | 956906 | 961227 | +0.45% |
+| narrow-2 | 16198 | 15821 | -2.33% |
+| narrow-8 | 26920 | 26300 | -2.30% |
+| narrow-32 | 116372 | 118067 | +1.46% |
+
+The full-dispatch benchmark includes two clients requesting Int32 and Int64 plus
+a shared integer filter column. Each message contains 1,000 rows. An exceptional
+message has one Int32 overflow at its first row; the Int64 client accepts it.
+It validates delivered row counts and releases all quota on destruction. Message
+generation, filter compilation and ten warmup messages are outside timing; parsing,
+filtering, serialization and draining output are included.
+
+```bash
+# Arguments: number of messages, pass percentage, error every N messages (0=never).
+taskset -c 1 ydb/core/fq/libs/row_dispatcher/format_handler/bench/json-projection-bench \
+    dispatch 500 10 100
+```
+
+Five interleaved repetitions, 500 messages per repetition:
+
+| Pass percentage | Error every N messages | ns/input row | Retained quota |
+| --- | ---: | ---: | ---: |
+| 100 | never | 172 | 13 MiB |
+| 100 | 100 | 173 | 13 MiB |
+| 100 | 1 | 209 | 13 MiB |
+| 10 | never | 333 | 17 MiB |
+| 10 | 100 | 330 | 17 MiB |
+| 10 | 1 | 363 | 17 MiB |
+
+The 100% scenario has no filter; 10% compiles a simple PureCalc predicate. These
+are different pipelines, not a measurement of the benefit of filtering or sharing.
+One exceptional message in 100 is one bad row in 100,000 input rows: its timing
+impact is within about 1% here. An error in every message costs about 22% or 9%
+respectively. Failed batches deliberately replay all fields, including unique
+ones, so an abandoned decoder cannot affect other projections. Frequent-error
+optimization remains postponed. Failure diagnostics and row selections reserve
+quota only on exceptional paths and release it after use; retained quota is not
+peak allocation or RSS.
+
+Raw samples: `/tmp/projection-isolation-release-results.json`; measurement runner:
+`/tmp/run-isolation-benchmarks.py` on the measurement host (random seed 63523).
+Early sharing of values remains postponed: the current refcount checks are a
+safety net, and preventing PureCalc from retaining the last reference remains the
+lifetime invariant. This stage preserves independently owned outputs.

@@ -749,10 +749,7 @@ void TColumnShard::StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllo
         YDB_LOG_VERIFY(indexChanges);
         auto compaction = std::dynamic_pointer_cast<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>(indexChanges);
         YDB_LOG_VERIFY(compaction);
-        compaction->SetActivityFlag(GetTabletActivity());
-        compaction->SetQueueGuard(guard);
-        compaction->Start(*this);
-        StartCompactionDataFetching(compaction);
+        StartOneCompactionTask(compaction, guard);
     }
 }
 

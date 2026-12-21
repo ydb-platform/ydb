@@ -52,20 +52,21 @@ NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskCountHistogram() {
     for (ui32 i = 1; i <= 8; ++i) {
         bounds.push_back(i);
     }
-    for (double base = 8; base < 16384; base *= 2) {
-        bounds.push_back(base * 1.25);
-        bounds.push_back(base * 1.5);
-        bounds.push_back(base * 2);
+    // Every base is a power of two, so its 1.25 and 1.5 are whole numbers too.
+    for (ui64 base = 8; base < 16384; base *= 2) {
+        bounds.push_back(double(base + base / 4));
+        bounds.push_back(double(base + base / 2));
+        bounds.push_back(double(base * 2));
     }
     return NMonitoring::ExplicitHistogram(bounds);
 }
 
 NMonitoring::IHistogramCollectorPtr THistorgamBorders::TaskBytesHistogram() {
     NMonitoring::TBucketBounds bounds;
-    for (double base = 1 << 20; base <= double(1ull << 35); base *= 2) {
-        bounds.push_back(base);
-        bounds.push_back(base * 1.25);
-        bounds.push_back(base * 1.5);
+    for (ui64 base = 1ull << 20; base <= (1ull << 35); base *= 2) {
+        bounds.push_back(double(base));
+        bounds.push_back(double(base + base / 4));
+        bounds.push_back(double(base + base / 2));
     }
     return NMonitoring::ExplicitHistogram(bounds);
 }

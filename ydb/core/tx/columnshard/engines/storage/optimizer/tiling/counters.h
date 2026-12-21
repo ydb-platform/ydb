@@ -6,7 +6,7 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <util/generic/hash.h>
-#include <util/system/mutex.h>
+#include <util/system/spinlock.h>
 
 #include <array>
 #include <atomic>
@@ -138,7 +138,8 @@ private:
         bool Settled = false;
     };
 
-    TMutex Mutex;
+    /// Short sections: one planner's report replaced in the hash and the ordered sets, then a few counter stores.
+    TAdaptiveLock Mutex;
     THashMap<ui64, TReport> Reports;
     /// The reports in order, so that publishing costs a lookup of the extremes, not a pass over the node's planners.
     std::multiset<ui64> Snapshots;
@@ -192,7 +193,7 @@ public:
     }
 
     void Set(const ui64 plannerId, const ui64 snapshotSeconds, const ui64 nowSeconds, const bool settled = false) {
-        TGuard<TMutex> guard(Mutex);
+        TGuard<TAdaptiveLock> guard(Mutex);
         Forget(plannerId);
         const ui64 seconds = settled ? nowSeconds - std::min(nowSeconds, snapshotSeconds) : snapshotSeconds;
         const TReport report{ .Seconds = seconds, .Settled = settled };
@@ -202,7 +203,7 @@ public:
     }
 
     void Remove(const ui64 plannerId, const ui64 nowSeconds) {
-        TGuard<TMutex> guard(Mutex);
+        TGuard<TAdaptiveLock> guard(Mutex);
         Forget(plannerId);
         Publish(nowSeconds);
     }

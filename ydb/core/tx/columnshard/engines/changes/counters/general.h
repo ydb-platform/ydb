@@ -5,10 +5,10 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/signals/owner.h>
 
+#include <library/cpp/containers/concurrent_hash/concurrent_hash.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
-#include <util/system/mutex.h>
 
 namespace NKikimr::NOlap::NChanges {
 
@@ -115,8 +115,8 @@ private:
     NMonitoring::THistogramPtr HistogramCompactionDuration;
     NMonitoring::THistogramPtr HistogramTaskGenerationDuration;
     NMonitoring::THistogramPtr HistogramTaskGenerationCount;
-    TMutex ReasonsMutex;
-    THashMap<TString, std::shared_ptr<TCompactionTaskReasonCounters>> ByReason;
+    /// An entry is added once per reason and never removed, so a reference to the counters it holds stays valid.
+    TConcurrentHashMap<TString, std::shared_ptr<TCompactionTaskReasonCounters>> ByReason;
 
 public:
     TGeneralCompactionCounters()
@@ -147,18 +147,15 @@ public:
         // Every known reason exists from the start, so that a graph over a reason that has not run yet shows zero
         // instead of no data.
         for (const char* reason : { "accumulator", "level", "snapshot_merge", "snapshot_prefix", "snapshot_move", "generic" }) {
-            ByReason.emplace(reason, std::make_shared<TCompactionTaskReasonCounters>(CreateSubGroup("reason", reason)));
+            ByReason.Insert(reason, std::make_shared<TCompactionTaskReasonCounters>(CreateSubGroup("reason", reason)));
         }
     }
 
     static const TCompactionTaskReasonCounters& ForReason(const TString& reason) {
         auto* self = Singleton<TGeneralCompactionCounters>();
-        TGuard<TMutex> guard(self->ReasonsMutex);
-        auto it = self->ByReason.find(reason);
-        if (it == self->ByReason.end()) {
-            it = self->ByReason.emplace(reason, std::make_shared<TCompactionTaskReasonCounters>(self->CreateSubGroup("reason", reason))).first;
-        }
-        return *it->second;
+        return *self->ByReason.InsertIfAbsentWithInit(reason, [self, &reason]() {
+            return std::make_shared<TCompactionTaskReasonCounters>(self->CreateSubGroup("reason", reason));
+        });
     }
 
     static void OnRepackPortions(const TSimplePortionsGroupInfo& portions) {

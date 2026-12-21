@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/containers/concurrent_hash
     ydb/core/protos
     ydb/library/actors/core
     ydb/core/tablet_flat

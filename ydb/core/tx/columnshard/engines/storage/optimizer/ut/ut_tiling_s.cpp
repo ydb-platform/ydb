@@ -134,7 +134,7 @@ struct TFixture {
     }
 
     ui8 LevelOf(const ui64 id) const {
-        const auto level = Core.GetLevelOf(id);
+        const auto level = Core.GetLayout().GetLevelOf(id);
         UNIT_ASSERT_C(level, "portion " << id << " is not tracked");
         return *level;
     }
@@ -349,10 +349,10 @@ Y_UNIT_TEST_SUITE(TilingSPlacement) {
     Y_UNIT_TEST(EvictedPortionsAreIgnored) {
         TFixture f;
         f.Load({ Portion(1, 0, 9, 10), EvictedPortion(2, 0, 9, 1) });
-        UNIT_ASSERT(!f.Core.GetLevelOf(2));
+        UNIT_ASSERT(!f.Core.GetLayout().GetLevelOf(2));
         f.Add(EvictedPortion(3, 100, 109, 1));
-        UNIT_ASSERT(!f.Core.GetLevelOf(3));
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetRegistrySize(), 1);
+        UNIT_ASSERT(!f.Core.GetLayout().GetLevelOf(3));
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetRegistry().size(), 1);
         f.Remove(EvictedPortion(3, 100, 109, 1));
     }
 
@@ -366,13 +366,13 @@ Y_UNIT_TEST_SUITE(TilingSPlacement) {
         f.Add(small);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 11);
         f.Remove(tree);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 12);
         f.Remove(small);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetOutside().size(), 0);
         UNIT_ASSERT(!f.Core.GetForcedCompactedSnapshot());
         f.Remove(line);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetRegistrySize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetRegistry().size(), 0);
     }
 }
 
@@ -449,10 +449,10 @@ Y_UNIT_TEST_SUITE(TilingSWidth) {
         f.Add(Portion(3, 2, 3, 11));
         f.Add(Portion(4, 4, 5, 11));
         f.Add(Portion(5, 0, 5, 11));
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 4);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 4);
         const TTestPortion probe(999, 0, 9, LARGE, 11);
         ui64 examined = 0;
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(probe, FIRST_TREE_LEVEL, &examined), 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetPlacement().Width(probe, FIRST_TREE_LEVEL, &examined), 3);
         UNIT_ASSERT_VALUES_EQUAL(examined, 4);
     }
 
@@ -464,7 +464,7 @@ Y_UNIT_TEST_SUITE(TilingSWidth) {
         }
         const TTestPortion probe(999, 0, 100, LARGE, 11);
         ui64 examined = 0;
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(probe, FIRST_TREE_LEVEL, &examined), 11);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetPlacement().Width(probe, FIRST_TREE_LEVEL, &examined), 11);
         UNIT_ASSERT_VALUES_EQUAL(examined, 11);
     }
 
@@ -476,10 +476,10 @@ Y_UNIT_TEST_SUITE(TilingSWidth) {
         for (ui64 i = 1; i <= 6; ++i) {
             f.Add(Portion(10 + i, 0, i, 11));
         }
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 6);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 6);
         const TTestPortion probe(999, 0, 10, LARGE, 11);
         ui64 examined = 0;
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(probe, FIRST_TREE_LEVEL, &examined), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetPlacement().Width(probe, FIRST_TREE_LEVEL, &examined), 1);
         UNIT_ASSERT_VALUES_EQUAL(examined, 6);
     }
 
@@ -489,10 +489,10 @@ Y_UNIT_TEST_SUITE(TilingSWidth) {
         f.Add(Portion(2, 0, 100, 11));
         const TTestPortion probe(999, 50, 60, LARGE, 11);
         ui64 examined = 0;
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(probe, FIRST_TREE_LEVEL, &examined), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetPlacement().Width(probe, FIRST_TREE_LEVEL, &examined), 1);
         UNIT_ASSERT_VALUES_EQUAL(examined, 1);
         const TTestPortion outside(998, 200, 210, LARGE, 11);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.MeasureWidth(outside, FIRST_TREE_LEVEL, &examined), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetPlacement().Width(outside, FIRST_TREE_LEVEL, &examined), 0);
         UNIT_ASSERT_VALUES_EQUAL(examined, 0);
     }
 
@@ -507,8 +507,8 @@ Y_UNIT_TEST_SUITE(TilingSWidth) {
         f.Add(Portion(31, 0, 109, 11));
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(30), FIRST_TREE_LEVEL + 1);
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(31), FIRST_TREE_LEVEL + 1);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL + 1), 2);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL + 1), 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 1);
         f.Add(Portion(40, 50, 55, 11));
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(40), FIRST_TREE_LEVEL);
     }
@@ -524,7 +524,7 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
             UNIT_ASSERT(!f.Take());
         }
         f.Add(Portion(19, 0, 10, 20));
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 10);
         UNIT_ASSERT(f.Core.GetTaskPriority());
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTaskPriority()->GetLevel(), 1);
         UNIT_ASSERT(!f.Core.IsOverloaded());
@@ -539,22 +539,22 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         UNIT_ASSERT_VALUES_EQUAL(task->Portions.front()->GetPortionId(), 10);
 
         // Handed out: gone from the unlocked view, still in the registry and in the forced reading of S.
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHandedOut().size(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetOutside().size(), 10);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 11);
         UNIT_ASSERT(!f.Core.GetSchedulingCompactedSnapshot());
         UNIT_ASSERT(!f.Core.GetTaskPriority());
         // While the task runs a request finds its inputs locked: nothing comes back, the priority is remembered.
         UNIT_ASSERT(!f.Take());
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHandedOut().size(), 10);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
 
         // Success: the engine removes the inputs and adds the output.
         f.Finish(*task, { Portion(30, 0, 10, 11) });
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetRegistrySize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHandedOut().size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetRegistry().size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(30), FIRST_TREE_LEVEL);
     }
 
@@ -566,15 +566,15 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         }
         const auto task = f.Take();
         UNIT_ASSERT(task);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 0);
         // The level reports nothing, but the planner remembers the task's priority until its inputs are back or gone,
         // so the scheduling pass after an abort still asks the queue.
         UNIT_ASSERT(!f.Core.GetTaskPriority());
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
         // The task aborted and the engine released its locks: the re-sync puts the inputs back.
         f.Abort(*task);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHeight(FIRST_TREE_LEVEL), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHandedOut().size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 10);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetSchedulingCompactedSnapshot(), 11);
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 1);
         // A task request re-syncs by itself: after a second abort the next request builds the task again.
@@ -584,7 +584,7 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         const auto third = f.Take();
         UNIT_ASSERT(third);
         UNIT_ASSERT_VALUES_EQUAL(third->Portions.size(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetHandedOutSize(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetHandedOut().size(), 10);
         UNIT_ASSERT(!f.Core.GetSchedulingCompactedSnapshot());
         f.Finish(*third, { Portion(30, 0, 10, 11) });
         UNIT_ASSERT(!f.Core.GetSchedulingPriority());
@@ -628,7 +628,7 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
             UNIT_ASSERT_C(task->StopCause == c.Cause, c.Name);
             UNIT_ASSERT_VALUES_EQUAL_C(stops(), stopsBefore + 1, c.Name);
             // What the task left behind is counted anew: fifteen is the overload edge.
-            UNIT_ASSERT_VALUES_EQUAL_C(f.Core.GetHeight(FIRST_TREE_LEVEL), 20 - c.Taken, c.Name);
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Core.GetLayout().GetHeight(FIRST_TREE_LEVEL), 20 - c.Taken, c.Name);
             UNIT_ASSERT_VALUES_EQUAL_C(f.Core.IsOverloaded(), 20 - c.Taken >= 15, c.Name);
         }
     }
@@ -677,7 +677,7 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         UNIT_ASSERT(task);
         UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 9);
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(15), FIRST_TREE_LEVEL);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 1);
     }
 
     Y_UNIT_TEST(TopUpTakesContainedPortionsOfOtherLevels) {
@@ -695,8 +695,8 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         UNIT_ASSERT_VALUES_EQUAL(task->SourceLevel, FIRST_TREE_LEVEL + 1);
         // Ten wide portions, 40 000 bytes, then six contained narrow ones fill the 64 000 budget.
         UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 16);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 5);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL + 1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL + 1).Portions.size(), 0);
     }
 
     Y_UNIT_TEST(AccumulatorTaskAtTrigger) {
@@ -719,7 +719,7 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         UNIT_ASSERT_VALUES_EQUAL(f.Counters.AccumulatorStops->Exhausted->Val(), exhausted + 1);
         // End-key order, so that neighbours meet.
         UNIT_ASSERT_VALUES_EQUAL(task->Portions[1]->GetPortionId(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetAccumulator().size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 11);
         f.Finish(*task, { Portion(5, 0, 51, 11) });
         UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(5), FIRST_TREE_LEVEL);
@@ -742,7 +742,7 @@ Y_UNIT_TEST_SUITE(TilingSTasks) {
         UNIT_ASSERT_VALUES_EQUAL(task->Portions.size(), 2);
         UNIT_ASSERT(task->StopCause == EStopCause::PortionsLimit);
         UNIT_ASSERT_VALUES_EQUAL(f.Counters.AccumulatorStops->PortionsLimit->Val(), portionStops + 1);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetAccumulator().size(), 1);
     }
 
     Y_UNIT_TEST(HigherPriorityUnitWins) {
@@ -1420,13 +1420,13 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
             UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3 }));
             UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
             // Handed-out line portions stay in the line, so that nothing is placed over them.
-            UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetLine().size(), 2);
             const i64 landed = f.Counters.AdvanceMoveLanded->Val();
             f.Finish(*task, { LinePortion(4, 0, std::max<ui64>(29, targetEnd), 10) });
             UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(4), LINE_LEVEL);
             // The output of a merge arrives with the line's level too, and is not a metadata move.
             UNIT_ASSERT_VALUES_EQUAL(f.Counters.AdvanceMoveLanded->Val(), landed);
-            UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetOutside().size(), 0);
         }
     }
 
@@ -1598,7 +1598,7 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
         // Nothing of the line was taken: the output keeps the target's level, with no cut and no remainder.
         UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, FIRST_TREE_LEVEL);
         UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 1);
     }
 
     Y_UNIT_TEST(EveryLevelAndTheLineJoinTheWindow) {
@@ -1617,11 +1617,11 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
         UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
         UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
         UNIT_ASSERT_VALUES_EQUAL(task->IdealBytes, task->Bytes);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetTreeLevelSize(FIRST_TREE_LEVEL + 1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL).Portions.size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetTreeLevel(FIRST_TREE_LEVEL + 1).Portions.size(), 0);
         f.Finish(*task, { LinePortion(40, 0, 109, 11) });
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetOutsideSize(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLineSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetOutside().size(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetLine().size(), 1);
     }
 
     Y_UNIT_TEST(HeldLinePortionBeyondTheLeftBorderCutsTheWindow) {
@@ -1750,7 +1750,7 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
         UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 3, 4 }));
         UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
         UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
-        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetAccumulatorSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetLayout().GetAccumulator().size(), 1);
     }
 
     Y_UNIT_TEST(SmallTargetThatIntersectsNothingTakesTheNearestNeighbour) {
@@ -1948,8 +1948,8 @@ Y_UNIT_TEST_SUITE(TilingSBench) {
             core.ModifyPortions(load, {});
             Cerr << "bootstrap of " << load.size() << " portions: " << timer.Passed() * 1e3 << " ms" << Endl;
         }
-        UNIT_ASSERT_VALUES_EQUAL(core.GetLineSize(), 2'000);
-        UNIT_ASSERT_VALUES_EQUAL(core.GetAccumulatorSize(), 5'600);
+        UNIT_ASSERT_VALUES_EQUAL(core.GetLayout().GetLine().size(), 2'000);
+        UNIT_ASSERT_VALUES_EQUAL(core.GetLayout().GetAccumulator().size(), 5'600);
         THashSet<ui64> locked;
         const auto isLocked = [&locked](const TRowPortion::TConstPtr& p) {
             return locked.contains(p->GetPortionId());

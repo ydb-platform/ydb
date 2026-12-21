@@ -102,7 +102,6 @@ TConclusionStatus TOneCompactionCommand::DoExecute(TKikimrRunner& kikimr) {
     controller->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
     if (Request) {
         // answered once the table is compacted
-        Cerr << "EXECUTE: " << Request << Endl;
         const auto result = kikimr.GetQueryClient().ExecuteQuery(Request, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }

@@ -915,8 +915,9 @@ Y_UNIT_TEST_SUITE(Osiris) {
                     NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
                     TVDiskID peer = VDiskIDFromVDiskID(reply.GetVDiskID());
                     if (withholdQuorum) {
-                        // One legacy peer must not waive the LSN check for the other peers.
-                        if (peer.FailRealm == 1 && peer.FailDomain == 0) {
+                        // Legacy replies may unblock a rolling restart, but cannot confirm a live state change.
+                        if (states.State == NKikimrBlobStorage::TGroupState::DC_FAILURE
+                                || (peer.FailRealm == 1 && peer.FailDomain == 0)) {
                             reply.ClearGenerationStartLsn();
                         } else {
                             reply.SetGenerationStartLsn(Max<ui64>());
@@ -976,6 +977,25 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetDurabilityReplicated(), durabilityReplicated);
             }
         };
+        // NORMAL -> DC_FAILURE changes the metadata quorum, but keeps D=1+1+1.
+        // A pending sync must follow a newer generation, even if its layout is unchanged.
+        osirisDone = replDone = 0;
+        states = {NKikimrBlobStorage::TGroupState::DC_FAILURE,
+            {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::LEAVING}};
+        withholdQuorum = true;
+        applyStates();
+        checkReplicationFlags(false);
+        applyStates();
+        checkReplicationFlags(false);
+        withholdQuorum = false;
+        env.Sim(TDuration::Seconds(30));
+        checkReplicationFlags(true);
+        withholdQuorum = true;
+        applyStates();
+        checkReplicationFlags(true);
+        withholdQuorum = false;
+        UNIT_ASSERT_VALUES_EQUAL(osirisDone, 0);
+        UNIT_ASSERT_VALUES_EQUAL(replDone, 0);
         states = {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1,
             {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}};
         applyStates();
@@ -1018,9 +1038,14 @@ Y_UNIT_TEST_SUITE(Osiris) {
         applyStates();
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 6);
-        // Completing INV2_PENDING changes E, but keeps D=2+2: no new pass is needed.
+        // Completing INV2_PENDING changes the quorum from 3+2 to 2+2 without changing D.
         states.State = NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2;
+        withholdQuorum = true;
         applyStates();
+        checkReplicationFlags(false);
+        withholdQuorum = false;
+        env.Sim(TDuration::Seconds(30));
+        checkReplicationFlags(true);
         UNIT_ASSERT_VALUES_EQUAL(osirisDone, 6);
         UNIT_ASSERT_VALUES_EQUAL(replDone, 6);
         std::array<ui32, 3> copies{};

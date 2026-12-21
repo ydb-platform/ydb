@@ -2233,15 +2233,16 @@ namespace NKikimr {
 
         void Handle(TEvPeerSyncedForGeneration::TPtr& ev, const TActorContext& ctx) {
             TVDiskID peer = ev->Get()->Peer;
-            if (RepeatRecoveryPeers && SelfVDiskId.SameGroupAndGeneration(peer)) {
-                *RepeatRecoveryPeers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), peer);
-                TryRepeatRecovery(ctx);
+            if (GenerationSync && SelfVDiskId.SameGroupAndGeneration(peer)
+                    && (ev->Get()->HasBoundary || GenerationSync->AllowLegacyPeers)) {
+                GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), peer);
+                TryFinishGenerationSync(ctx);
             }
         }
 
-        void TryRepeatRecovery(const TActorContext& ctx) {
+        void TryFinishGenerationSync(const TActorContext& ctx) {
             if (CurrentStateFunc() != &TThis::StateNormal
-                    || !RepeatRecoveryPeers || RepeatOsirisId || !Config->RunRepl || !DbBirthLsn
+                    || !GenerationSync || RepeatOsirisId || !Config->RunRepl || !DbBirthLsn
                     || (Db->ReplID && !DurabilityReplDone)
                     || Config->BaseInfo.ReadOnly || GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
                 return;
@@ -2249,13 +2250,15 @@ namespace NKikimr {
             if (Db->LsnMngr->GetConfirmedLsnForSyncLog() < GenerationStartLsn) {
                 return;
             }
-            *RepeatRecoveryPeers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
-            if (!GInfo->CheckQuorumForConfiguredGroup(*RepeatRecoveryPeers)) {
+            GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
+            if (!GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers)) {
                 return;
             }
-            RepeatRecoveryPeers.reset();
-            ReplOnlyPhantomsRemain = false;
-            RepeatOsirisId = StartOsiris(SelfId(), ctx);
+            if (GenerationSync->RepeatOsiris) {
+                ReplOnlyPhantomsRemain = false;
+                RepeatOsirisId = StartOsiris(SelfId(), ctx);
+            }
+            GenerationSync.reset();
             UpdateReplState();
         }
 
@@ -2264,8 +2267,8 @@ namespace NKikimr {
                 return;
             }
             RepeatOsirisId = {};
-            if (RepeatRecoveryPeers) {
-                TryRepeatRecovery(ctx);
+            if (GenerationSync) {
+                TryFinishGenerationSync(ctx);
                 return;
             }
             DurabilityReplDone = false;
@@ -2371,8 +2374,8 @@ namespace NKikimr {
             if (FreshGate) {
                 FreshGate->Kick(ctx);
             }
-            if (RepeatRecoveryPeers && !(*RepeatRecoveryPeers)[GInfo->GetOrderNumber(SelfVDiskId)]) {
-                TryRepeatRecovery(ctx);
+            if (GenerationSync && !GenerationSync->Peers[GInfo->GetOrderNumber(SelfVDiskId)]) {
+                TryFinishGenerationSync(ctx);
             }
             if (VDiskCompactionState && !results.empty()) {
                 VDiskCompactionState->Logged(ctx, results.back().Lsn);
@@ -2888,12 +2891,16 @@ namespace NKikimr {
                 bool waitForSync = ev->Get()->IntactRestart && Config->RunRepl && !Config->BaseInfo.ReadOnly
                     && GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                     && GInfo->GetTopology().GetTotalFailRealmsNum() == 3 && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
-                if (waitForSync && !RepeatRecoveryPeers) {
-                    RepeatRecoveryPeers.emplace(&GInfo->GetTopology());
+                if (waitForSync) {
+                    if (!GenerationSync) {
+                        // Allow the first upgraded disk to restart while its peers still use the old protocol.
+                        GenerationSync = TGenerationSync{.Peers = &GInfo->GetTopology(), .AllowLegacyPeers = true};
+                    }
+                    GenerationSync->RepeatOsiris = true;
                 }
                 SkeletonIsUpAndRunning(ctx, Config->RunRepl);
                 if (waitForSync) {
-                    TryRepeatRecovery(ctx);
+                    TryFinishGenerationSync(ctx);
                 } else if (Config->RunRepl) {
                     StartReplActor(ctx);
                 }
@@ -3275,8 +3282,16 @@ namespace NKikimr {
             if (msg->NewInfo->GroupGeneration > GInfo->GroupGeneration) {
                 const std::optional<EMirror3dcLayout> previousDurability = GetDurabilityLayout(*GInfo);
                 const std::optional<EMirror3dcLayout> nextDurability = GetDurabilityLayout(*msg->NewInfo);
-                if (RepeatRecoveryPeers || (previousDurability && nextDurability && previousDurability != nextDurability)) {
-                    RepeatRecoveryPeers.emplace(&msg->NewInfo->GetTopology());
+                // Realm roles can change the metadata quorum even when the replication target stays the same.
+                bool stateChanged = previousDurability && nextDurability
+                    && GInfo->GetMirror3dcState() != msg->NewInfo->GetMirror3dcState();
+                if (GenerationSync || (stateChanged && Config->RunRepl && Config->RunSyncer && !Config->BaseInfo.DonorMode)) {
+                    GenerationSync = TGenerationSync{
+                        .Peers = &msg->NewInfo->GetTopology(),
+                        .RepeatOsiris = previousDurability != nextDurability || RepeatOsirisId
+                            || (GenerationSync && GenerationSync->RepeatOsiris),
+                        .AllowLegacyPeers = !stateChanged && GenerationSync && GenerationSync->AllowLegacyPeers,
+                    };
                 }
                 GenerationStartLsn = Db->LsnMngr ? Db->LsnMngr->GetLastAllocatedLsnForSyncLog() : 0;
             }
@@ -3323,10 +3338,10 @@ namespace NKikimr {
                 ctx.Send(Db->SyncFullHandlerID, ev->Get()->Clone());
             }
 
-            if (RepeatRecoveryPeers && CurrentStateFunc() == &TThis::StateNormal) {
+            if (GenerationSync && CurrentStateFunc() == &TThis::StateNormal) {
                 UpdateReplState();
             }
-            TryRepeatRecovery(ctx);
+            TryFinishGenerationSync(ctx);
 
             // FIXME: reconfigure handoff
         }
@@ -3350,7 +3365,7 @@ namespace NKikimr {
                     ReplOnlyPhantomsRemain = false;
                     break;
             }
-            TryRepeatRecovery(TActivationContext::AsActorContext());
+            TryFinishGenerationSync(TActivationContext::AsActorContext());
             UpdateReplState();
         }
 
@@ -3473,7 +3488,7 @@ namespace NKikimr {
         }
 
         bool IsDurabilityReplicated() const {
-            return DurabilityReplDone && !RepeatRecoveryPeers && !RepeatOsirisId && !HasUnreadableBlobs;
+            return DurabilityReplDone && !GenerationSync && !RepeatOsirisId && !HasUnreadableBlobs;
         }
 
         void UpdateReplState() {
@@ -4180,7 +4195,12 @@ namespace NKikimr {
         NMonGroup::TSyncLogIFaceGroup SyncLogIFaceGroup;
         std::shared_ptr<NMonGroup::TVDiskIFaceGroup> IFaceMonGroup;
         std::shared_ptr<NMonGroup::TFullSyncGroup> FullSyncGroup;
-        std::optional<TBlobStorageGroupInfo::TGroupVDisks> RepeatRecoveryPeers;
+        struct TGenerationSync {
+            TBlobStorageGroupInfo::TGroupVDisks Peers;
+            bool RepeatOsiris = false;
+            bool AllowLegacyPeers = false;
+        };
+        std::optional<TGenerationSync> GenerationSync;
         ui64 GenerationStartLsn = 0;
         TActorId RepeatOsirisId;
         bool ReplDone = false;

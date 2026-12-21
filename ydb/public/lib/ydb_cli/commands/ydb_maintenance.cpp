@@ -3,6 +3,7 @@
 
 #include <ydb/public/lib/ydb_cli/common/duration.h>
 #include <ydb/public/lib/ydb_cli/common/pretty_table.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/discovery/discovery.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_maintenance.h>
 
 #include <library/cpp/getopt/small/completer.h>
@@ -17,8 +18,6 @@
 #include <util/system/shellcommand.h>
 
 #include <algorithm>
-#include <set>
-#include <string_view>
 
 namespace NYdb::NConsoleClient::NMaintenance {
 namespace {
@@ -107,19 +106,19 @@ TString TaskCommand(const TClientCommand::TConfig& config, TStringBuf command, T
     return hint;
 }
 
-TMaintenanceTaskResult CreateTask(TMaintenanceClient& client, const TString& taskId,
+TMaintenanceTaskResult CreateTask(TMaintenanceClient& client, TMaintenanceTaskOptions options,
     const std::vector<TActionGroup>& groups, TDuration timeout, const TClientCommand::TConfig& config)
 {
-    TMaintenanceTaskOptions options;
+    const TString taskId = TStringBuilder() << "maint-" << CreateGuidAsString();
     options.TaskUid = taskId;
     auto result = client.CreateMaintenanceTask(options, groups,
         TCreateMaintenanceTaskSettings().ClientTimeout(timeout)).ExtractValueSync();
-    if (!result.IsSuccess() || result.GetTaskUid().empty()) {
+    if (!options.DryRun && (!result.IsSuccess() || result.GetTaskUid().empty())) {
         Cerr << "Task creation was not confirmed. To inspect the task ID, run: "
              << TaskCommand(config, "get", taskId) << Endl;
     }
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
-    if (result.GetTaskUid().empty()) {
+    if (!options.DryRun && result.GetTaskUid().empty()) {
         throw yexception() << "Maintenance service returned no task ID.";
     }
     return result;
@@ -161,16 +160,16 @@ TStringBuf ActionName(EActionType type) {
     Y_UNREACHABLE();
 }
 
-void PrintTask(TStringBuf taskId, const TGroups& groups) {
+void PrintTask(TStringBuf taskId, const TGroups& groups, bool dryRun = false) {
     TPrettyTable table({"ACTION ID", "ACTION", "TARGET", "STATE", "DEADLINE", "REASON", "DETAILS"},
         TPrettyTableConfig().WithoutRowDelimiters());
     for (const auto& group : groups) {
         for (const auto& state : group) {
             auto& row = table.AddRow();
-            row.Column(0, state.ActionUid.ActionId.empty() ? "-" : state.ActionUid.ActionId);
+            row.Column(0, dryRun || state.ActionUid.ActionId.empty() ? "-" : state.ActionUid.ActionId);
             row.Column(1, ActionName(state.Action.Type)).Column(2, ScopeLabel(state.Action.Scope));
             row.Column(3, ToString(state.Status));
-            if (state.Deadline) {
+            if (!dryRun && state.Deadline) {
                 row.Column(4, ToString(*state.Deadline));
             }
             if (state.Reason != EActionReason::UNSPECIFIED && state.Reason != EActionReason::OK) {
@@ -179,55 +178,12 @@ void PrintTask(TStringBuf taskId, const TGroups& groups) {
             row.Column(6, state.Details);
         }
     }
-    Cout << "Task: " << taskId << Endl << table;
-}
-
-using TLockTarget = std::variant<ui32, std::string_view, std::pair<std::string_view, std::string_view>>;
-
-TLockTarget LockTarget(const TActionScope& scope) {
-    if (const auto* node = std::get_if<ui32>(&scope)) {
-        return *node;
+    if (dryRun) {
+        Cout << "Dry run: no task was created and no permissions were granted." << Endl;
+    } else {
+        Cout << "Task: " << taskId << Endl;
     }
-    if (const auto* host = std::get_if<std::string>(&scope)) {
-        return std::string_view(*host);
-    }
-    if (const auto* disk = std::get_if<TPDiskLocation>(&scope)) {
-        return std::pair<std::string_view, std::string_view>{disk->Host, disk->Path};
-    }
-    throw yexception() << "Unexpected lock target in maintenance task.";
-}
-
-bool LocksGranted(const TMaintenanceTaskResult& task, TStringBuf taskId, std::optional<TInstant> created,
-    const TVector<TActionScope>& targets, TDuration duration)
-{
-    if (TStringBuf(task.GetTaskUid()) != taskId || (created && task.GetCreateTime() != created)) {
-        throw yexception() << "Maintenance task " << taskId << " has been replaced.";
-    }
-    // CMS can return pending and granted actions in a different order.
-    std::set<TLockTarget> missing;
-    for (const auto& target : targets) {
-        missing.insert(LockTarget(target));
-    }
-    bool pending = false;
-    for (const auto& group : task.GetActionGroupStates()) {
-        for (const auto& state : group) {
-            if (state.Action.Type != EActionType::Lock || state.Action.Duration != duration ||
-                !missing.erase(LockTarget(state.Action.Scope))) {
-                throw yexception() << "Unexpected lock action in task " << taskId;
-            }
-            if (state.Status == EActionStatus::PENDING) {
-                pending = true;
-            } else if (state.Status != EActionStatus::PERFORMED || state.ActionUid.ActionId.empty()) {
-                throw yexception() << "Could not determine permission status for task " << taskId;
-            } else if (state.Deadline && *state.Deadline <= TInstant::Now()) {
-                throw yexception() << "Permission " << state.ActionUid.ActionId << " in task " << taskId << " has expired.";
-            }
-        }
-    }
-    if (!missing.empty()) {
-        throw yexception() << "Missing requested lock actions in task " << taskId;
-    }
-    return !pending;
+    Cout << table;
 }
 
 TDuration RetryDelay(const TMaintenanceTaskResult& result) {
@@ -267,8 +223,19 @@ private:
     const bool ReadOnly;
 };
 
-TString NewTaskId() {
-    return TStringBuilder() << "maint-" << CreateGuidAsString();
+TStringBuf NodeTypeName(ENodeType type) {
+    switch (type) {
+        case ENodeType::Storage: return "storage";
+        case ENodeType::Dynamic: return "dynamic";
+        case ENodeType::Unknown: return "unknown";
+    }
+    Y_UNREACHABLE();
+}
+
+void AddNodeTypeOption(TClientCommand::TConfig& config, const char* name, TString& value) {
+    config.Opts->AddLongOption(name, "Select only nodes of this type: storage or dynamic")
+        .RequiredArgument("TYPE").StoreResult(&value)
+        .ChoicesWithCompletion({{"storage", "Static storage nodes"}, {"dynamic", "Dynamic compute nodes"}});
 }
 
 enum class ELockScope { Host, Node, PDisk };
@@ -283,11 +250,10 @@ public:
     void Config(TConfig& config) override {
         TMaintenanceCommand::Config(config);
         config.ConnectionHintArgs.emplace();
-        config.Opts->AddLongOption("task-id", "Unique maintenance task ID. Generated by default.")
-            .RequiredArgument("ID").StoreResult(&TaskId);
         config.SetFreeArgsMin(1);
         switch (Scope) {
             case ELockScope::Host:
+                AddNodeTypeOption(config, "node-type", NodeType);
                 SetFreeArgTitle(0, "HOST...", "One or more host names");
                 config.Opts->GetOpts().GetFreeArgSpec(0).Completer(NLastGetopt::NComp::Host());
                 config.Opts->GetOpts().GetTrailingArgSpec()
@@ -308,32 +274,39 @@ public:
         config.Opts->AddLongOption("duration", "How long maintenance work will take, for example 30m or 1h")
             .Required().RequiredArgument("TIME").StoreResult(&DurationText)
             .CompletionArgHelp("Duration (e.g. 30m or 1h)");
-        config.Opts->AddLongOption("independent", "Allow separate grants within one task. "
-            "By default all targets must be granted together (requires composite action support for multiple targets).")
-            .StoreTrue(&Independent);
-        config.Opts->AddLongOption("wait", "Retry until the maintenance permissions are granted")
-            .StoreTrue(&Wait);
-        config.Opts->AddLongOption("wait-timeout", "Maximum time to wait for permission with --wait, for example 10m")
-            .RequiredArgument("TIME").StoreResult(&WaitTimeoutText)
-            .CompletionArgHelp("Maximum wait time (e.g. 10m)");
+        config.Opts->AddLongOption("require-all", "Request all permissions together or none. "
+            "By default each target can be granted independently within the same task.")
+            .StoreTrue(&RequireAll);
+        config.Opts->AddLongOption("dry-run", "Check whether permissions could be granted without creating a task")
+            .StoreTrue(&Options.DryRun);
+        config.Opts->AddLongOption("priority", "Task priority from -100 to 100. Lower numbers have higher priority.")
+            .RequiredArgument("N").DefaultValue("0").StoreResult(&Options.Priority)
+            .CompletionArgHelp("Priority (-100 to 100)");
+        config.Opts->AddLongOption("availability-mode", "Availability checks: strong, weak, smart or force. "
+            "Force skips storage checks and can make data unavailable.")
+            .RequiredArgument("MODE").DefaultValue("strong").StoreResult(&AvailabilityMode)
+            .ChoicesWithCompletion({{"strong", "Strict checks"}, {"weak", "Relaxed checks"},
+                {"smart", "Try strong, then weak"}, {"force", "Skip storage and state storage checks"}});
+        config.Opts->AddLongOption("reason", "Reason for maintenance (up to 128 bytes)")
+            .RequiredArgument("TEXT").StoreResult(&Options.Description)
+            .CompletionArgHelp("Reason for maintenance");
     }
 
     void Parse(TConfig& config) override {
-        if (config.ParseResult->Has("task-id")) {
-            ValidateId(TaskId, "Task ID");
-        } else {
-            TaskId = NewTaskId();
-        }
         Duration = ParsePositiveDuration(DurationText, "--duration");
         const auto args = config.ParseResult->GetFreeArgs();
-        if (config.ParseResult->Has("wait-timeout")) {
-            if (!Wait) {
-                throw TMisuseException() << "--wait-timeout requires --wait.";
-            }
-            WaitTimeout = ParsePositiveDuration(WaitTimeoutText, "--wait-timeout");
+        if (Options.Priority < -100 || Options.Priority > 100) {
+            throw TMisuseException() << "--priority must be between -100 and 100.";
         }
-        if (Wait && Independent && args.size() > 1) {
-            throw TMisuseException() << "--wait and --independent cannot be used together for multiple targets.";
+        if (Options.Description.size() > 128) {
+            throw TMisuseException() << "--reason must not exceed 128 bytes.";
+        }
+        if (AvailabilityMode == "weak") {
+            Options.AvailabilityMode = EAvailabilityMode::WEAK;
+        } else if (AvailabilityMode == "smart") {
+            Options.AvailabilityMode = EAvailabilityMode::SMART;
+        } else if (AvailabilityMode == "force") {
+            Options.AvailabilityMode = EAvailabilityMode::FORCE;
         }
         if (Scope == ELockScope::PDisk) {
             ValidateHost(Host);
@@ -378,42 +351,50 @@ public:
         const TDuration timeout = RequestTimeout();
         auto driver = CreateDriver(config);
         TMaintenanceClient client(driver);
-        std::vector<TActionGroup> groups(Independent ? Targets.size() : 1);
+        if (NodeType) {
+            ResolveNodes(client, timeout);
+        }
+        std::vector<TActionGroup> groups(RequireAll ? 1 : Targets.size());
         for (size_t i = 0; i < Targets.size(); ++i) {
-            groups[Independent ? i : 0].push_back({EActionType::Lock, Targets[i], Duration});
+            groups[RequireAll ? 0 : i].push_back({EActionType::Lock, Targets[i], Duration});
         }
-        auto result = CreateTask(client, TaskId, groups, timeout, config);
-        const TString actualTaskId(result.GetTaskUid());
-        const auto created = result.GetCreateTime();
-        if (Wait && !LocksGranted(result, TaskId, created, Targets, Duration)) {
-            Cerr << "Waiting for permission from task " << actualTaskId.Quote() << ". To cancel the task, run: "
-                 << TaskCommand(config, "drop", actualTaskId) << Endl;
-            const auto deadline = WaitTimeout ? TInstant::Now() + WaitTimeout : TInstant::Max();
-            do {
-                Sleep(Min(RetryDelay(result), deadline - TInstant::Now()));
-                const auto remaining = deadline - TInstant::Now();
-                if (!remaining) {
-                    PrintTask(actualTaskId, result.GetActionGroupStates());
-                    Cerr << "Timed out waiting for permission. The maintenance task was not removed." << Endl;
-                    return EXIT_FAILURE;
-                }
-                result = RefreshTask(client, actualTaskId, Min(timeout, remaining));
-            } while (!LocksGranted(result, TaskId, created, Targets, Duration));
-        }
-        PrintTask(actualTaskId, result.GetActionGroupStates());
+        const auto result = CreateTask(client, Options, groups, timeout, config);
+        PrintTask(result.GetTaskUid(), result.GetActionGroupStates(), Options.DryRun);
         return EXIT_SUCCESS;
     }
 
 private:
+    void ResolveNodes(TMaintenanceClient& client, TDuration timeout) {
+        const auto result = Check(client.ListClusterNodes(TListClusterNodesSettings().ClientTimeout(timeout)));
+        THashMap<TString, TVector<ui32>> byHost;
+        for (const auto& node : result.GetNodes()) {
+            if (NodeTypeName(node.Type) == NodeType) {
+                byHost[TString(node.Host)].push_back(node.NodeId);
+            }
+        }
+        TVector<TActionScope> nodes;
+        for (const auto& target : Targets) {
+            const TString host(std::get<std::string>(target));
+            auto it = byHost.find(host);
+            if (it == byHost.end()) {
+                throw TMisuseException() << "No " << NodeType << " nodes found on host " << host.Quote() << ".";
+            }
+            std::sort(it->second.begin(), it->second.end());
+            for (ui32 id : it->second) {
+                nodes.push_back(id);
+            }
+        }
+        Targets = std::move(nodes);
+    }
+
     const ELockScope Scope;
-    TString TaskId;
+    TMaintenanceTaskOptions Options;
     TString Host;
+    TString NodeType;
     TString DurationText;
-    TString WaitTimeoutText;
+    TString AvailabilityMode;
     TDuration Duration;
-    TDuration WaitTimeout;
-    bool Independent = false;
-    bool Wait = false;
+    bool RequireAll = false;
     TVector<TActionScope> Targets;
 };
 
@@ -431,13 +412,13 @@ public:
 class TListTasksCommand : public TMaintenanceCommand {
 public:
     TListTasksCommand()
-        : TMaintenanceCommand("list", "List maintenance task IDs", true)
+        : TMaintenanceCommand("list", "List your maintenance tasks, targets, states and deadlines", true)
     {}
 
     void Config(TConfig& config) override {
         TMaintenanceCommand::Config(config);
         config.SetFreeArgsNum(0);
-        config.Opts->AddLongOption("user", "Show only tasks created by this user")
+        config.Opts->AddLongOption("user", "List tasks created by this user instead of your own")
             .RequiredArgument("SID").StoreResult(&User)
             .CompletionArgHelp("YDB user SID")
             // A SID is free-form, but completing local files would be misleading.
@@ -451,17 +432,30 @@ public:
     }
 
     int Run(TConfig& config) override {
-        TListMaintenanceTasksSettings settings;
-        settings.ClientTimeout(RequestTimeout());
-        if (!User.empty()) {
-            settings.User(std::string(User));
-        }
+        const auto timeout = RequestTimeout();
         auto driver = CreateDriver(config);
-        TMaintenanceClient client(driver);
-        const auto tasks = Check(client.ListMaintenanceTasks(settings));
-        for (const auto& id : tasks.GetTaskUids()) {
-            Cout << id << Endl;
+        if (User.empty()) {
+            NDiscovery::TDiscoveryClient discovery(driver);
+            User = Check(discovery.WhoAmI(NDiscovery::TWhoAmISettings().ClientTimeout(timeout))).GetUserName();
+            if (User.empty()) {
+                // An empty filter would return tasks belonging to all users.
+                throw yexception() << "Could not determine the current user SID. Specify --user SID.";
+            }
         }
+        TMaintenanceClient client(driver);
+        const auto tasks = Check(client.ListMaintenanceTasks(
+            TListMaintenanceTasksSettings().User(std::string(User)).ClientTimeout(timeout)));
+        TPrettyTable table({"TASK ID", "TARGET", "STATE", "DEADLINE (UTC)"}, TPrettyTableConfig().WithoutRowDelimiters());
+        for (const auto& id : tasks.GetTaskUids()) {
+            const auto task = GetTask(client, TString(id), timeout);
+            for (const auto& group : task.GetActionGroupStates()) {
+                for (const auto& state : group) {
+                    table.AddRow().Column(0, id).Column(1, ScopeLabel(state.Action.Scope))
+                        .Column(2, ToString(state.Status)).Column(3, state.Deadline ? ToString(*state.Deadline) : "-");
+                }
+            }
+        }
+        Cout << table;
         return EXIT_SUCCESS;
     }
 
@@ -483,19 +477,43 @@ public:
         config.SetFreeArgsNum(1);
         SetFreeArgTitle(0, "TASK", "Maintenance task ID");
         if (Command == ETaskCommand::Complete) {
-            config.Opts->AddLongOption("action-id", "ID of a granted permission from 'get' or 'refresh'. Can be repeated.")
-                .Required().RequiredArgument("ID").AppendTo(&ActionIds);
+            config.Opts->AddLongOption("host", "Release a whole-host lock, not locks on individual nodes. Repeatable.")
+                .RequiredArgument("HOST").AppendTo(&Hosts).GetOpt().AllowMultipleCompletion()
+                .CompletionArgHelp("Host name").Completer(NLastGetopt::NComp::Host());
+            config.Opts->AddLongOption("node", "Release a lock on this node. Repeatable.")
+                .RequiredArgument("NODE_ID").AppendTo(&Nodes).GetOpt().AllowMultipleCompletion()
+                .CompletionArgHelp("Numeric node ID");
+            config.Opts->AddLongOption("action-id", "Release a lock by action ID from 'get' or 'refresh'. Use for disks. Repeatable.")
+                .RequiredArgument("ID").AppendTo(&ActionIds).GetOpt().AllowMultipleCompletion()
+                .CompletionArgHelp("Action ID");
         }
     }
 
     void Parse(TConfig& config) override {
         TaskId = config.ParseResult->GetFreeArgs().at(0);
         ValidateId(TaskId, "Task ID");
-        THashSet<TString> seen;
+        if (Command != ETaskCommand::Complete) {
+            return;
+        }
+        if (Hosts.empty() && Nodes.empty() && ActionIds.empty()) {
+            throw TMisuseException() << "Specify at least one of --host, --node or --action-id. "
+                << "Use 'admin cluster maintenance drop' to close the whole task.";
+        }
+        for (const auto& host : Hosts) {
+            ValidateHost(host);
+        }
+        for (auto& node : Nodes) {
+            node = ToString(ParseNodeId(node));
+        }
         for (const auto& id : ActionIds) {
             ValidateId(id, "Action ID");
-            if (!seen.insert(id).second) {
-                throw TMisuseException() << "Action ID " << id.Quote() << " was specified more than once.";
+        }
+        for (const auto* values : {&Hosts, &Nodes, &ActionIds}) {
+            THashSet<TString> seen;
+            for (const auto& value : *values) {
+                if (!seen.insert(value).second) {
+                    throw TMisuseException() << "Target " << value.Quote() << " was specified more than once.";
+                }
             }
         }
     }
@@ -533,29 +551,62 @@ public:
 private:
     int Complete(TMaintenanceClient& client, TDuration timeout) const {
         const auto current = GetTask(client, TaskId, timeout);
-        THashMap<TString, const TActionState*> granted;
+        // Match only the exact scope. A host selector must never release node or
+        // disk permissions just because those resources are on the same machine.
+        using TIndex = THashMap<TString, const TActionState*>;
+        TIndex byHost, byNode, byId;
+        auto index = [](TIndex& map, const TString& key, const TActionState& state) {
+            auto [it, inserted] = map.emplace(key, &state);
+            if (!inserted) {
+                it->second = nullptr; // Ambiguous scope: require an explicit action ID.
+            }
+        };
         for (const auto& group : current.GetActionGroupStates()) {
             for (const auto& state : group) {
                 const auto& uid = state.ActionUid;
-                if (state.Status == EActionStatus::PERFORMED && !uid.ActionId.empty()) {
-                    granted.emplace(TString(uid.ActionId), &state);
+                if (state.Status != EActionStatus::PERFORMED || uid.ActionId.empty()) {
+                    continue;
+                }
+                index(byId, TString(uid.ActionId), state);
+                if (const auto* host = std::get_if<std::string>(&state.Action.Scope)) {
+                    index(byHost, TString(*host), state);
+                } else if (const auto* node = std::get_if<ui32>(&state.Action.Scope)) {
+                    index(byNode, ToString(*node), state);
                 }
             }
         }
+        // Validate the entire selection before releasing any permission.
         std::vector<TActionUid> actions;
-        for (const auto& actionId : ActionIds) {
-            const auto it = granted.find(actionId);
-            if (it == granted.end()) {
-                throw TMisuseException() << "No granted permission " << actionId.Quote() << " in task " << TaskId.Quote() << ".";
+        THashSet<TString> selected;
+        auto select = [&](const TIndex& map, const TVector<TString>& targets) {
+            for (const auto& target : targets) {
+                const auto it = map.find(target);
+                if (it == map.end()) {
+                    throw TMisuseException() << "No granted permission " << target.Quote() << " in task " << TaskId.Quote() << ".";
+                }
+                if (!it->second) {
+                    throw TMisuseException() << "Ambiguous target " << target.Quote() << ". Specify --action-id.";
+                }
+                const auto& state = *it->second;
+                if (state.Action.Type != EActionType::Lock) {
+                    throw TMisuseException() << "Only lock actions can be completed. To undo drain or cordon, "
+                                             << "use 'admin cluster maintenance drop' for the task.";
+                }
+                const auto& uid = state.ActionUid;
+                if (TaskId != uid.TaskUid) {
+                    throw yexception() << "Permission " << uid.ActionId << " does not belong to task " << TaskId.Quote() << ".";
+                }
+                if (!selected.emplace(uid.ActionId).second) {
+                    throw TMisuseException() << "Permission " << uid.ActionId << " was specified more than once.";
+                }
+                actions.push_back(uid);
             }
-            if (it->second->Action.Type != EActionType::Lock) {
-                throw TMisuseException() << "Only lock actions can be completed. To undo drain or cordon, "
-                                         << "use 'admin cluster maintenance drop' for the task.";
-            }
-            actions.push_back(it->second->ActionUid);
-        }
+        };
+        select(byHost, Hosts);
+        select(byNode, Nodes);
+        select(byId, ActionIds);
         const auto result = Check(client.CompleteAction(actions, TCompleteActionSettings().ClientTimeout(timeout)));
-        bool success = result.GetActionStatuses().size() == ActionIds.size();
+        bool success = result.GetActionStatuses().size() == actions.size();
         if (!success) {
             Cerr << "The server did not report a status for every requested action." << Endl;
         }
@@ -571,6 +622,8 @@ private:
 
     const ETaskCommand Command;
     TString TaskId;
+    TVector<TString> Hosts;
+    TVector<TString> Nodes;
     TVector<TString> ActionIds;
 };
 
@@ -583,7 +636,7 @@ public:
         AddCommand(std::make_unique<TListTasksCommand>());
         AddCommand(std::make_unique<TTaskCommand>("get", "Show the current state of a maintenance task", ETaskCommand::Get));
         AddCommand(std::make_unique<TTaskCommand>("refresh", "Retry pending actions and show the result", ETaskCommand::Refresh));
-        AddCommand(std::make_unique<TTaskCommand>("complete", "Release one or more granted locks", ETaskCommand::Complete));
+        AddCommand(std::make_unique<TTaskCommand>("complete", "Release selected locks. Specify --host, --node or --action-id.", ETaskCommand::Complete));
         AddCommand(std::make_unique<TTaskCommand>("drop", "Cancel a maintenance task and release its permissions", ETaskCommand::Drop));
     }
 };
@@ -603,6 +656,7 @@ public:
             SetFreeArgTitle(0, "NODE_ID", "Numeric node ID");
         } else {
             config.SetFreeArgsNum(0);
+            AddNodeTypeOption(config, "type", NodeType);
             config.Opts->AddLongOption("host", "Show only the nodes on this host")
                 .RequiredArgument("HOST").StoreResult(&Host)
                 .CompletionArgHelp("Host name").Completer(NLastGetopt::NComp::Host());
@@ -623,7 +677,8 @@ public:
         const auto result = Check(client.ListClusterNodes(TListClusterNodesSettings().ClientTimeout(RequestTimeout())));
         TVector<const TNode*> nodes;
         for (const auto& node : result.GetNodes()) {
-            if ((!NodeId || NodeId == node.NodeId) && (!Host || Host == node.Host)) {
+            if ((!NodeId || NodeId == node.NodeId) && (!Host || Host == node.Host)
+                && (!NodeType || NodeTypeName(node.Type) == NodeType)) {
                 nodes.push_back(&node);
             }
         }
@@ -634,10 +689,10 @@ public:
         std::sort(nodes.begin(), nodes.end(), [](const TNode* lhs, const TNode* rhs) {
             return lhs->NodeId < rhs->NodeId;
         });
-        TPrettyTable table({"NODE ID", "HOST", "PORT", "STATE"}, TPrettyTableConfig().WithoutRowDelimiters());
+        TPrettyTable table({"NODE ID", "HOST", "PORT", "STATE", "TYPE"}, TPrettyTableConfig().WithoutRowDelimiters());
         for (const auto* node : nodes) {
             table.AddRow().Column(0, node->NodeId).Column(1, node->Host).Column(2, node->Port)
-                .Column(3, ToString(node->State));
+                .Column(3, ToString(node->State)).Column(4, NodeTypeName(node->Type));
         }
         Cout << table;
         return EXIT_SUCCESS;
@@ -647,6 +702,7 @@ private:
     const bool OneNode;
     ui32 NodeId = 0;
     TString Host;
+    TString NodeType;
 };
 
 class TNodeActionCommand : public TMaintenanceCommand {
@@ -692,7 +748,7 @@ public:
         TMaintenanceClient client(driver);
         const ui32 nodeId = Host ? ResolveHost(client, timeout) : NodeId;
         const TAction action{Drain ? EActionType::Drain : EActionType::Cordon, nodeId};
-        auto result = CreateTask(client, NewTaskId(), {{action}}, timeout, config);
+        auto result = CreateTask(client, {}, {{action}}, timeout, config);
         const TString actualTaskId(result.GetTaskUid());
         Cout << actualTaskId << Endl;
         const auto& states = result.GetActionGroupStates();

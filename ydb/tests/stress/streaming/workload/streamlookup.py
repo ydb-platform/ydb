@@ -111,6 +111,7 @@ def validate_result(
 class StreamLookupWorkload:
     def __init__(self, workload: Workload, monitoring_endpoints: Iterable[str] = (), seed: int = 0):
         self.workload = workload
+        self.pool = workload.pool
         self.driver = workload.driver
         self.prefix = workload.prefix
         self.database = workload.database
@@ -161,7 +162,7 @@ class StreamLookupWorkload:
             value = "NULL" if payload is None else json.dumps(payload)
             values.append(f"({tenant}, {key}, {group}, {value})")
         if values:
-            self.workload.execute(f"""
+            self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.table_path(scenario)}` (tenant, id, grp, payload)
                 VALUES {', '.join(values)};
             """)
@@ -219,8 +220,8 @@ class StreamLookupWorkload:
             messages[event["seq"] % len(messages)].append(json.dumps(event))
         for writer, batch in zip(self.writers, messages):
             if batch:
-                writer.write(batch, timeout=self.workload.work_timeout(PROBE_TIMEOUT))
-                writer.flush(timeout=self.workload.work_timeout(PROBE_TIMEOUT))
+                writer.write(batch, timeout=PROBE_TIMEOUT)
+                writer.flush(timeout=PROBE_TIMEOUT)
         return events
 
     def read_result(self) -> Result:
@@ -240,7 +241,7 @@ class StreamLookupWorkload:
         remaining = {
             (s.name, seq): expected_rows(s, event, self.rows) for s in SCENARIOS for seq, event in events.items()
         }
-        deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
+        deadline = time.monotonic() + PROBE_TIMEOUT
         while remaining and time.monotonic() < deadline:
             try:
                 result = self.read_result()
@@ -322,7 +323,7 @@ class StreamLookupWorkload:
         updated[TABLE_ROWS] = (0, TABLE_ROWS // 2, "inserted-128")
         for scenario in self.table_scenarios():
             self.upsert_rows(scenario, {1: updated[1], TABLE_ROWS: updated[TABLE_ROWS]})
-            self.workload.execute(f"DELETE FROM `{self.table_path(scenario)}` WHERE tenant=0 AND id=2;")
+            self.pool.execute_with_retries(f"DELETE FROM `{self.table_path(scenario)}` WHERE tenant=0 AND id=2;")
         self.rows = updated
         self.wait_for_refresh()
         self.probe()
@@ -333,7 +334,7 @@ class StreamLookupWorkload:
         old_rows = table_rows()
         scenarios = {s.name: s for s in SCENARIOS}
         stable_since = None
-        deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
+        deadline = time.monotonic() + PROBE_TIMEOUT
         while time.monotonic() < deadline:
             events = self.send_batch()
             self.remember_batch(events, (old_rows, self.rows))
@@ -386,14 +387,14 @@ class StreamLookupWorkload:
         path = self.query_path(scenario)
 
         def state():
-            rows = self.workload.execute(
+            rows = self.pool.execute_with_retries(
                 f"SELECT RetryCount, Issues FROM `.sys/streaming_queries` WHERE Path='{path}'"
             )[0].rows
             assert len(rows) == 1, rows
             return rows[0]
 
         before = state()
-        self.workload.execute(f"DROP TABLE `{self.table_path(scenario)}`;")
+        self.pool.execute_with_retries(f"DROP TABLE `{self.table_path(scenario)}`;")
         # Consumed output does not imply checkpointed input. Recovery may
         # replay any earlier batch during the CREATE/UPSERT gap, and its output
         # may arrive after the table has been populated again. Scope this
@@ -402,8 +403,7 @@ class StreamLookupWorkload:
             self.batch_history[batch] = (events, versions, scenario.name)
         try:
             events = self.send_batch()
-            deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
-            after = before
+            deadline = time.monotonic() + PROBE_TIMEOUT
             while time.monotonic() < deadline:
                 after = state()
                 table_error = any(
@@ -425,9 +425,7 @@ class StreamLookupWorkload:
         counts: Counter[str] = Counter()
         paths = {self.query_path(s): s.name for s in SCENARIOS}
         for endpoint in self.monitoring_endpoints:
-            with urlopen(
-                endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=self.workload.work_timeout(10)
-            ) as response:
+            with urlopen(endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=10) as response:
                 data = json.load(response)
             for metric in data.get("metrics", data.get("sensors", [])):
                 labels = metric["labels"]
@@ -441,7 +439,7 @@ class StreamLookupWorkload:
         return counts
 
     def retry_counts(self) -> dict[str, int]:
-        rows = self.workload.execute(
+        rows = self.pool.execute_with_retries(
             f"SELECT Path, RetryCount FROM `.sys/streaming_queries` "
             f"WHERE Path LIKE '{self.database}/{self.prefix}/slj_%'"
         )[0].rows
@@ -455,7 +453,7 @@ class StreamLookupWorkload:
         initial = self.completed_checkpoints()
         retries = self.retry_counts()
         assert len(retries) == len(SCENARIOS), retries
-        deadline = min(time.monotonic() + PROBE_TIMEOUT, self.workload.work_deadline)
+        deadline = time.monotonic() + PROBE_TIMEOUT
         while True:
             current = self.completed_checkpoints()
             current_retries = self.retry_counts()
@@ -495,9 +493,7 @@ class StreamLookupWorkload:
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}
         paths = {self.query_path(s): s.name for s in SCENARIOS}
         for endpoint in self.monitoring_endpoints:
-            with urlopen(
-                endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=self.workload.work_timeout(10)
-            ) as response:
+            with urlopen(endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=10) as response:
                 data = json.load(response)
             for metric in data.get("metrics", data.get("sensors", [])):
                 labels = metric["labels"]

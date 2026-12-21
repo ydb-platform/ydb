@@ -3,21 +3,18 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 
 import ydb
-from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool, maybe_extended_retry_settings
+from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionPool
 import time
 import random
 import logging
-from typing import Iterable, Optional
+from typing import Iterable
 
 from .streamlookup import StreamLookupWorkload
 
 logger = logging.getLogger(__name__)
 
 
-# The runner starts its timer before the process starts. Leave time for startup
-# and driver shutdown as well as a separate window for schema cleanup.
-SHUTDOWN_RESERVE = 10
-CLEANUP_RESERVE = 45
+CLEANUP_TIMEOUT_SECONDS = 45
 
 
 class Workload:
@@ -33,15 +30,9 @@ class Workload:
         streamlookup: bool = False,
         row_only_joins: bool = False,
         cleanup_prefix: bool = False,
-        runner_grace_seconds: Optional[int] = None,
     ):
         self.created = {"STREAMING QUERY": [], "TABLE": [], "EXTERNAL DATA SOURCE": [], "TOPIC": []}
         self.cleanup_prefix = cleanup_prefix
-        self.runner_managed = runner_grace_seconds is not None
-        self.cleanup_deadline = float("inf")
-        if self.runner_managed:
-            self.cleanup_deadline = time.monotonic() + duration + runner_grace_seconds - SHUTDOWN_RESERVE
-        self.work_deadline = self.cleanup_deadline - CLEANUP_RESERVE
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -59,45 +50,13 @@ class Workload:
         self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed) if streamlookup else None
         logger.info("Workload::init")
 
-    def work_timeout(self, limit=float("inf")):
-        remaining = self.work_deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Streaming workload deadline reached, reserving time for cleanup")
-        return min(limit, remaining)
-
-    def execute(self, sql):
-        if not self.runner_managed:
-            return self.pool.execute_with_retries(sql)
-
-        # Preserve the stress retry policy while there is room for another
-        # backoff, session checkout and RPC. The SDK calls this hook before sleep.
-        retries = maybe_extended_retry_settings() or ydb.RetrySettings()
-        timeout = self.work_timeout(60) / 2
-        retries.max_session_acquire_timeout = min(5, timeout)
-        attempt = 0
-
-        def check_retry(error):
-            nonlocal attempt
-            backoff = max(
-                policy.slot_duration * (1 << min(attempt, policy.ceiling))
-                for policy in (retries.fast_backoff, retries.slow_backoff)
-            )
-            attempt += 1
-            if time.monotonic() + backoff + retries.max_session_acquire_timeout + timeout >= self.work_deadline:
-                raise error
-
-        retries.on_ydb_error_callback = check_retry
-        return self.pool.execute_with_retries(
-            sql, retry_settings=retries, settings=ydb.BaseRequestSettings().with_timeout(timeout)
-        )
-
     def create_object(self, kind, path, definition):
         # Only drop confirmed topics. In shared directories this applies to every object.
         paths = self.created[kind]
         register_before_create = self.cleanup_prefix and kind != "TOPIC"
         if register_before_create and path not in paths:
             paths.append(path)
-        self.execute(f"CREATE {kind} `{path}` {definition}")
+        self.pool.execute_with_retries(f"CREATE {kind} `{path}` {definition}")
         if not register_before_create and path not in paths:
             paths.append(path)
 
@@ -137,7 +96,7 @@ class Workload:
                 );
             """,
         )
-        self.execute(f"""
+        self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/table_name` (key, value) VALUES ('key1', 'value1');
             """)
 
@@ -165,10 +124,10 @@ class Workload:
                 );
             """,
         )
-        self.execute(f"""
+        self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/join_row_table` (level, descr) VALUES ('error', 'row-descr');
             """)
-        self.execute(f"""
+        self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.lookup_table}` (level, descr) VALUES ('error', 'col-descr');
             """)
 
@@ -237,7 +196,7 @@ class Workload:
         )
 
     def check_status(self):
-        result_sets = self.execute(
+        result_sets = self.pool.execute_with_retries(
             f"SELECT Status FROM `.sys/streaming_queries` WHERE Path LIKE '{self.database}/{self.prefix}/query_name%'"
         )
         assert len(result_sets) == 1
@@ -250,8 +209,6 @@ class Workload:
 
     def write_to_input_topic(self) -> None:
         deadline = time.monotonic() + self.duration
-        if deadline > self.work_deadline:
-            raise TimeoutError("Streaming setup left insufficient time for traffic and cleanup")
         if self.slj is None:
             self.produce_input(deadline)
             return
@@ -280,7 +237,6 @@ class Workload:
 
         try:
             while time.monotonic() < deadline:
-                self.work_timeout()
                 if lookup is not None and lookup.done():
                     lookup.result()
                 for writer in writers:
@@ -290,21 +246,21 @@ class Workload:
                         messages.append(f'{{"time": {int(time.time() * 1000000)}, "level": "{level}"}}')
                     try:
                         writer.write(messages, timeout=0.5)
-                        writer.flush(timeout=self.work_timeout() if self.runner_managed else None)
+                        writer.flush()
                     except Exception:
                         pass
 
                 direct_level = "error" if random.choice([True, False]) else "warn"
                 direct_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{direct_level}"}}'
                 try:
-                    self.execute(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
+                    self.pool.execute_with_retries(f"INSERT INTO `{self.input_topic}` SELECT @@{direct_message}@@;")
                 except Exception as e:
                     logger.error(f"Failed to write into local topic: {e}")
 
                 external_level = "error" if random.choice([True, False]) else "warn"
                 external_message = f'{{"time": {int(time.time() * 1000000)}, "level": "{external_level}"}}'
                 try:
-                    self.execute(
+                    self.pool.execute_with_retries(
                         f"INSERT INTO `{self.prefix}/source_name`.`{self.input_topic}` SELECT @@{external_message}@@;"
                     )
                 except Exception as e:
@@ -312,7 +268,7 @@ class Workload:
 
         finally:
             for writer in writers:
-                writer.close(flush=False, timeout=2 if self.runner_managed else None)
+                writer.close(flush=False)
 
         logger.info("Workload::write_to_input_topic end")
 
@@ -321,9 +277,8 @@ class Workload:
         count = 0
         with self.driver.topic_client.reader(self.output_topic, self.consumer_name) as reader:
             while True:
-                timeout = self.work_timeout(self.receive_message_timeout_sec)
                 try:
-                    reader.receive_message(timeout=timeout)
+                    reader.receive_message(timeout=self.receive_message_timeout_sec)
                     count += 1
                 except TimeoutError:
                     break
@@ -334,7 +289,9 @@ class Workload:
     def check_output_tables(self):
         logger.info("Workload::check_output_tables")
         for suffix in ('ext', 'loc'):
-            result_sets = self.execute(f"SELECT COUNT(*) AS cnt FROM `{self.prefix}/output_table_{suffix}`")
+            result_sets = self.pool.execute_with_retries(
+                f"SELECT COUNT(*) AS cnt FROM `{self.prefix}/output_table_{suffix}`"
+            )
             count = result_sets[0].rows[0].cnt
             expected = self.duration - 30  # Group by HOP 1s - checkpoint duration
             if count < expected * 0.7:
@@ -352,15 +309,12 @@ class Workload:
         if self.slj is not None:
             self.slj.setup()
         self.write_to_input_topic()
-        self.work_timeout()
         if self.slj is not None:
             self.slj.check_lookup_error()
             self.slj.finish()
-            self.work_timeout()
             self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()
-        self.work_timeout()
 
     def cleanup_timeout(self, limit):
         remaining = self.cleanup_deadline - time.monotonic()
@@ -381,6 +335,7 @@ class Workload:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        self.cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
         try:
             first_error = None
             # Stop all queries (including SLJ) before spending time on handles or data.

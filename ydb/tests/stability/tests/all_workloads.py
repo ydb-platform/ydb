@@ -143,7 +143,6 @@ def _init_stress_utils():
                 "--partitions-count", "10",
                 "--path", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}",
                 "--cleanup-prefix",
-                "--runner-grace-seconds", "{workload_timeout_grace}",
                 "--streamlookup",
                 "--mon-endpoint", "http://{node_host}:8765",
             ] + (['--row-only-joins'] if is_bridge else []),

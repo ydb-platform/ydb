@@ -95,7 +95,6 @@ class StressRunExecutor:
         - {timestamp} - run timestamp
         - {database} - run database without leading '/'
         - {uuid} - short UUID
-        - {workload_timeout_grace} - extra seconds allowed beyond the traffic duration
         - {test_run_uuid} - stable UUID shared across all nodes for this test run
 
         Args:
@@ -127,7 +126,6 @@ class StressRunExecutor:
             "{timestamp}": str(timestamp),
             "{uuid}": short_uuid,
             "{global_run_id}": str(self.run_counter),
-            "{workload_timeout_grace}": str(_WORKLOAD_TIMEOUT_GRACE_SECONDS),
             "{test_run_uuid}": self.test_run_uuid or "",
         }
 

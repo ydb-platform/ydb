@@ -910,14 +910,15 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         }
     }
     for (const auto& entry : state.NotReplicatedObjects) {
-        const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
-        if (!entry.Topic || (legacy && legacy->GetKind() == TReplication::ETargetKind::Topic)
-            || !keptPaths.insert(entry.SrcPath).second)
-        {
+        if (!entry.Topic || !keptPaths.insert(entry.SrcPath).second) {
             continue;
         }
+        // An unadopted legacy mirror at the path may still follow an earlier topic there.
+        const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
+        const TStringBuf prefix = legacy && legacy->GetKind() == TReplication::ETargetKind::Topic
+            ? notAdopted : TStringBuf("Not replicated");
         TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .State = ESchemaObjectState::Blocked,
-            .Issue = TStringBuilder() << "Not replicated: " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
+            .Issue = TStringBuilder() << prefix << ": " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
         PersistSchemaObject(db, rid, object);
         kept.emplace(object.Id, std::move(object));
     }

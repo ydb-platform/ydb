@@ -1063,6 +1063,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.WaitFor([&] { return DstEndOffset(env) == 2u; }, "mirror still running");
     }
 
+    // A source topic re-created during a paused upgrade that the walk cannot describe: listed as not replicated.
+    // DONE before adoption keeps it listed: the unadopted legacy mirror may hold the old topic's data only.
+    Y_UNIT_TEST(UndescribedRecreatedLegacyTopicStaysListedAtDone) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "DROP TOPIC `/Root/src/topic`;");
+        env.Exec(env.Source, "CREATE TOPIC `/Root/src/topic`;");
+
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto failed = std::make_shared<std::atomic<ui32>>(0);
+        auto& source = env.Source.GetRuntime();
+        source.RegisterService(MakeSchemeCacheID(), source.Register(new TSourceDescribeGate(
+            source.GetLocalServiceId(MakeSchemeCacheID()), SrcTopic, closed, failed)));
+        // Paused: only the initial round runs.
+        SetControllerSchemaSync(env, true, 0, true);
+        env.RebootController();
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetSchemaSync().GetInitialRoundDone();
+        }, "initial round");
+        UNIT_ASSERT_GT(failed->load(), 0);
+        UNIT_ASSERT_C(IsNotReplicated(desc, SrcTopic), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const auto& object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(object.GetSrcPath(), SrcTopic, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS_C(object.GetIssue(), "DONE before its legacy target was adopted", desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS_C(object.GetIssue(), "Cannot describe topic", desc.ShortDebugString());
+    }
+
     // A source split before the first walk: the legacy mirror is adopted and PQ keeps replaying splits.
     Y_UNIT_TEST(LegacyTopicSplitBeforeAdoptionIsFollowed) {
         auto flags = LegacyTopicFlags();

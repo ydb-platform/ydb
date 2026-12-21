@@ -772,6 +772,58 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
     }
 
+    // A scope root re-created on the same source fails every round; a connection ALTER (only allowed while PAUSED) accepts it.
+    Y_UNIT_TEST(ConnectionAlterAcceptsRecreatedRoot) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && StoredRootIdentities(env).Contains("/Root/src="); },
+            "root identity stored");
+        const auto database = StoredDatabaseIdentity(env);
+        const auto roots = StoredRootIdentities(env);
+        UNIT_ASSERT(database);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        const TString issue = "Source root identity changed: /Root/src";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+
+        // PAUSE and RESUME alone keep the fence.
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1)); // failed rounds repeat every second
+            UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), issue);
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), roots);
+        }
+
+        // The same credentials, specified again while paused: the operator accepts the source as it is now.
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        NKikimrSchemeOp::TReplicationDescription connection;
+        connection.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("root@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(connection), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] {
+            const auto stored = StoredRootIdentities(env);
+            return stored.Contains("/Root/src=") && stored != roots && !env.Describe().GetSchemaSync().HasRoundIssue();
+        }, "new root identity stored");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), database);
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "row replicated",
+            TDuration::Seconds(120));
+    }
+
     // A catalog with no stored identity (made before identities were stored) takes it from its walk, as a new one does.
     Y_UNIT_TEST(CatalogWithoutIdentityStoresItFromItsWalk) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});

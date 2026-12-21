@@ -293,6 +293,8 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedObjects.size() + state.LegacyNotReplicatedCount));
     if (state.SourceDatabaseIdentity) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::SourceDatabaseIdentity>(state.SourceDatabaseIdentity));
+    } else {
+        row.UpdateToNull<Schema::SchemaSync::SourceDatabaseIdentity>();
     }
     if (state.SourceRootIdentities) {
         TStringBuilder roots;
@@ -300,6 +302,8 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
             roots << path << '=' << identity << '\n';
         }
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::SourceRootIdentities>(roots));
+    } else {
+        row.UpdateToNull<Schema::SchemaSync::SourceRootIdentities>();
     }
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));

@@ -289,9 +289,10 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         TTruncateShard shard({ .DeferredLoading = false });
         shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
         const auto truncate = shard.Truncate();
+        shard.Truncate(3);
 
         const auto& portions = shard.Engine().GetTables().begin()->second->GetPortions();
-        UNIT_ASSERT(!portions.empty());
+        UNIT_ASSERT(portions.size() > 1);
         for (const auto& [_, portion] : portions) {
             UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), truncate);
         }

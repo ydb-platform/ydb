@@ -845,15 +845,13 @@ void TTablesManager::TruncateTableOnComplete(
     const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
     YDB_LOG_ENSURE(pathId, {"pathId", schemeShardLocalPathId});
     auto& engine = MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
-    for (const auto& [portionId, portion] : engine.GetGranuleVerified(*pathId).GetPortions()) {
-        if (portion->HasRemoveSnapshot()) {
-            continue;
-        }
+    const auto& index = engine.GetGranuleVerified(*pathId).GetPortionsIndex();
+    index.ForEachActivePortion([&](const auto& portion) {
         const auto& appearance = portion->GetAppearanceSnapshotVerified();
         YDB_LOG_ENSURE(appearance <= version,
-            {"pathId", *pathId}, {"portionId", portionId}, {"appearance", appearance}, {"truncate", version});
+            {"pathId", *pathId}, {"portionId", portion->GetPortionId()}, {"appearance", appearance}, {"truncate", version});
         engine.DeactivatePortionOnComplete(portion, version, &counters);
-    }
+    });
 }
 
 std::vector<TTablesManager::TSchemasChain> TTablesManager::ExtractSchemasToClean() const {

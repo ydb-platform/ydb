@@ -1,5 +1,6 @@
 #include "schema.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
@@ -26,13 +27,26 @@ void CopyExistingType(TColumnDescription& description, const TSysTables::TTableC
     }
 }
 
+void ApplyExpressionChange(TColumnDescription& description, const TColumnDescription& change,
+    const THashMap<TStringBuf, bool>& notNullOverrides)
+{
+    const auto& expression = change.GetDefaultFromExpression();
+    // Generated expressions see the snapshot nullability. SET DEFAULT sees the requested nullability.
+    if (expression.GetWritable()) {
+        if (const auto* notNull = notNullOverrides.FindPtr(change.GetName())) {
+            description.SetNotNull(*notNull);
+        }
+    }
+    *description.MutableDefaultFromExpression() = expression;
+}
+
 } // namespace
 
 TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCacheNavigate::TEntry& snapshot,
     const TTableDescription& alterDelta)
 {
     TAlterValidationInput input;
-    THashMap<TStringBuf, const TColumnDescription*> expressions;
+    THashMap<TStringBuf, const TColumnDescription*> pendingExpressions;
     THashMap<TStringBuf, bool> notNullOverrides;
     bool needsRowContext = false;
     for (const auto& column : alterDelta.GetColumns()) {
@@ -43,24 +57,26 @@ TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCach
         if (!column.HasDefaultFromExpression()) {
             continue;
         }
-        if (!expressions.emplace(name, &column).second) {
+
+        if (!pendingExpressions.emplace(name, &column).second) {
             return Error(StatusIds::BAD_REQUEST, TStringBuilder() << "Duplicate column: " << name);
         }
         input.ColumnsToValidate.insert(name);
         needsRowContext |= !column.GetDefaultFromExpression().GetWritable();
     }
-    if (expressions.empty()) {
+    if (pendingExpressions.empty()) {
         return input;
     }
 
     for (const auto& [_, column] : snapshot.Columns) {
-        const auto* change = expressions.Value(column.Name, nullptr);
+        const auto* change = pendingExpressions.Value(column.Name, nullptr);
         if (!change && !needsRowContext) {
             continue;
         }
         if (change && change->HasType()) {
             return Error(StatusIds::SCHEME_ERROR, TStringBuilder() << "Column already exists: " << column.Name);
         }
+
         auto& description = *input.Schema.AddColumns();
         CopyExistingType(description, column);
         description.SetNotNull(snapshot.NotNullColumns.contains(column.Name));
@@ -71,18 +87,12 @@ TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCach
             }
             continue;
         }
-        const auto& expression = change->GetDefaultFromExpression();
-        // Generated expressions see the snapshot nullability. SET DEFAULT sees the requested nullability.
-        if (expression.GetWritable()) {
-            if (const auto* notNull = notNullOverrides.FindPtr(column.Name)) {
-                description.SetNotNull(*notNull);
-            }
-        }
-        *description.MutableDefaultFromExpression() = expression;
-        expressions.erase(column.Name);
+
+        ApplyExpressionChange(description, *change, notNullOverrides);
+        pendingExpressions.erase(column.Name);
     }
 
-    for (const auto& [name, column] : expressions) {
+    for (const auto& [name, column] : pendingExpressions) {
         if (!column->HasType()) {
             return Error(StatusIds::SCHEME_ERROR, TStringBuilder() << "Unknown column: " << name);
         }

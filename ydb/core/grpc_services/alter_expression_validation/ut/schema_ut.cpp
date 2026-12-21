@@ -1,5 +1,6 @@
 #include <ydb/core/grpc_services/alter_expression_validation/schema.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/protos/type_info.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 
@@ -102,6 +103,7 @@ Y_UNIT_TEST_SUITE(AlterExpressionValidationSchema) {
         UNIT_ASSERT_VALUES_EQUAL(input.ColumnsToValidate.size(), 1u);
         UNIT_ASSERT(input.ColumnsToValidate.contains("v"));
         UNIT_ASSERT(Column(input.Schema, "v").GetNotNull());
+
         const TRequest request(input.Schema, TInstant::Max(), &input.ColumnsToValidate);
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ArbitraryDefaultsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ContextColumnsSize(), 0u);
@@ -156,6 +158,7 @@ Y_UNIT_TEST_SUITE(AlterExpressionValidationSchema) {
         UNIT_ASSERT(marker.HasDefaultFromExpression());
         UNIT_ASSERT(!marker.GetDefaultFromExpression().GetWritable());
         UNIT_ASSERT(!marker.GetDefaultFromExpression().HasExprText());
+
         const TRequest request(input.Schema, TInstant::Max(), &input.ColumnsToValidate);
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().GeneratedSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ContextColumnsSize(), 4u);
@@ -193,6 +196,7 @@ Y_UNIT_TEST_SUITE(AlterExpressionValidationSchema) {
         UNIT_ASSERT_VALUES_EQUAL(decimal.GetDefaultFromExpression().GetExprText(), "value");
         UNIT_ASSERT_STRING_CONTAINS(Column(input.Schema, "w").GetType(), "pgvarchar");
         UNIT_ASSERT_VALUES_EQUAL(Column(input.Schema, "w").GetTypeInfo().GetPgTypeMod(), "(10)");
+
         const TRequest request(input.Schema, TInstant::Max(), &input.ColumnsToValidate);
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ArbitraryDefaultsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().GeneratedSize(), 1u);

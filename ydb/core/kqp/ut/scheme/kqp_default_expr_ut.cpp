@@ -5333,11 +5333,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Ydb::Operations::Operation RunTableRpcWithoutValidation(NActors::TTestActorRuntime& runtime, typename TRpc::TRequest request) {
         TBlockEvents<TValidationRequest> requests(runtime);
         Y_DEFER { requests.Stop().Unblock(); };
+        size_t preparedCount = 0;
+        auto prepared = runtime.AddObserver<NGRpcService::TEvTableExpressionsPrepared>([&](const auto&) { ++preparedCount; });
 
         auto future = StartTableRpc<TRpc>(runtime, std::move(request));
         runtime.WaitFor("table RPC without expression validation", [&] { return future.HasValue() || !requests.empty(); }, TableRpcWait);
         UNIT_ASSERT(requests.empty());
-        return runtime.WaitFuture(future, TableRpcWait).operation();
+        auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
+        UNIT_ASSERT_VALUES_EQUAL(preparedCount, 0u);
+        return operation;
     }
 
     template <class TRpc>
@@ -5505,6 +5509,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 3u);
         UNIT_ASSERT(proposals.back().GetAlterTable().HasPartitionConfig());
         UNIT_ASSERT_VALUES_EQUAL(proposals.back().GetAlterTable().ColumnsSize(), 0u);
+        for (const auto& proposal : proposals) {
+            UNIT_ASSERT_VALUES_EQUAL(proposal.ApplyIfSize(), 0u);
+        }
     }
 
     Y_UNIT_TEST(SequenceDefaultAlterTableRpcSkipsExpressionValidation) {
@@ -5546,6 +5553,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(unrelated));
 
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(proposals.front().ApplyIfSize(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(proposals.front().GetAlterTable().GetColumns(0).GetName(), "other");
         UNIT_ASSERT(fixture.ColumnDesc("/Root/RpcGenerated", "v").HasDefaultFromExpression());
     }
@@ -6115,12 +6123,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const TString name = "RpcValidationOverload";
         TTableProposals proposals;
         auto observer = ObserveTableProposals(runtime, name, proposals);
+
         TBlockedCreateValidation validation(runtime, MakeRpcTableWithExpressions(name), proposals);
         auto& response = validation.ReceiveSuccess();
         const auto compiler = validation.Responses.front()->Sender;
         const auto cookie = validation.Responses.front()->Cookie;
         auto lateSuccess = MakeHolder<TValidationResponse>();
         lateSuccess->Record = response;
+
         response.SetStatus(StatusIds::OVERLOADED);
         response.ClearResult();
         response.AddIssues()->set_message("KQP column expression validation is busy");
@@ -6128,6 +6138,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         duplicate->Record = response;
 
         const auto operation = validation.ReleaseResponseAndWait();
+
         runtime.Send(new IEventHandle(validation.Preparation, compiler, duplicate.Release(), 0, cookie));
         runtime.Send(new IEventHandle(validation.Preparation, compiler, lateSuccess.Release(), 0, cookie));
         runtime.SimulateSleep(TDuration::MilliSeconds(1));

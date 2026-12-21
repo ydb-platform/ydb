@@ -107,6 +107,7 @@ private:
         if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
             return HandleValidationStep(ctx, std::move(step));
         }
+
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSchemaLookup);
             hFunc(TEvents::TEvUndelivered, HandleUndelivered);
@@ -253,10 +254,12 @@ private:
         if (!tableId.SchemaVersion) {
             return Finish(StatusIds::UNAVAILABLE, "Table schema version is unavailable");
         }
+
         auto projected = BuildAlterValidationInput(entry, ModifyScheme().GetAlterTable());
         if (auto* error = std::get_if<TAlterValidationError>(&projected)) {
             return Finish(error->Status, std::move(error->Issues));
         }
+
         AlterValidation = std::get<TAlterValidationInput>(std::move(projected));
         if (AlterValidation->ColumnsToValidate.empty()) {
             return Finish(StatusIds::SUCCESS);
@@ -280,9 +283,11 @@ private:
         if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
             step = Validation.Dispatch(ctx);
         }
+
         if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
             return ApplyValidationResult(success->Columns);
         }
+
         if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
             HandleValidationFailure(std::move(*failure));
         }
@@ -294,10 +299,12 @@ private:
             || (failure.Kind == EFailure::KqpError && failure.DeadlineExpired)) {
             return HandleTimeout();
         }
+
         if (!RetriedViaBoard && failure.IsLocalKqpUnavailable() && failure.Route->Origin != TValidationClient::ERouteOrigin::Board) {
             RetriedViaBoard = true;
             return StartValidation(TValidationClient::ERouteMode::BoardOnly);
         }
+
         switch (failure.Kind) {
             case EFailure::KqpError:
                 return Finish(failure.Status, std::move(failure.Issues));

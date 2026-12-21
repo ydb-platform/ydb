@@ -127,6 +127,11 @@ namespace NKikimr {
         float ApproximateFreeSpaceShare = 0.1;
         ui32 StatusFlags = 1;
 
+        // Response counters of the patch actor; the same ones that the skeleton passes to the actor in production code.
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> PatchCounters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        ::NMonitoring::TDynamicCounters::TCounterPtr PatchResMsgs = PatchCounters->GetCounter("PatchResMsgs");
+        ::NMonitoring::TDynamicCounters::TCounterPtr PatchXorDiffResMsgs = PatchCounters->GetCounter("PatchXorDiffResMsgs");
+
         TVPatchTestGeneralData(const TBlobStorageGroupType &gType, ui32 blobSize, ui32 nodeCount = 1)
             : GType(gType)
             , Runtime(nodeCount, false)
@@ -189,7 +194,7 @@ namespace NKikimr {
             }
 
             THolder<IActor> actor{CreateSkeletonVPatchActor(EdgeActors[nodeId], GType,
-                    ev, TInstant(), nullptr, nullptr, nullptr, nullptr, nullptr, patchCtx, VDiskIds[nodeId].ToString(), 0, nullptr)};
+                    ev, TInstant(), nullptr, nullptr, PatchResMsgs, PatchXorDiffResMsgs, nullptr, nullptr, patchCtx, VDiskIds[nodeId].ToString(), 0, nullptr)};
 
             if constexpr (!std::is_void_v<DecoratorType>) {
                 TVPatchDecoratorArgs args{EdgeActors[nodeId], IsCheckingEventsByDecorator,
@@ -827,6 +832,107 @@ namespace NKikimr {
             diffs.emplace_back("aa", 0, true, false);
             MakeXorDiffFaultToleranceTest(NKikimrProto::ERROR, 100, diffs,
                     std::move(receivingEvents), std::move(sendingEvents));
+        }
+
+        // Checks that responses to TEvVPatchXorDiff are counted as PatchXorDiffResMsgs and the final TEvVPatchResult as
+        // PatchResMsgs; before the fix both were counted as PatchResMsgs.
+        Y_UNIT_TEST(PatchXorDiffResMsgsCountedSeparately) {
+            TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
+            ui32 partSize = 100;
+            TVPatchTestGeneralData testData(type, partSize);
+            TTestActorRuntimeBase &runtime = testData.Runtime;
+            TActorId edgeActor = testData.EdgeActors[0];
+
+            std::unique_ptr<TEvBlobStorage::TEvVPatchStart> start = testData.CreateVPatchStart(0);
+            TEvBlobStorage::TEvVPatchStart::TPtr ev = CreateEventHandle(edgeActor, edgeActor, std::move(start));
+            TActorId vPatchActorId = testData.CreateTVPatchActor<TVPatchDecorator>(std::move(ev));
+
+            ui8 partId = type.DataParts() + 1;
+            bool isKilled = PassFindingParts(testData, NKikimrProto::OK, {partId});
+            UNIT_ASSERT(!isKilled);
+
+            TVector<TDiff> xorDiffs;
+            // Non-empty aligned xor mask (zeros) so that ApplyXorDiff does not hit VERIFY(begin < end);
+            // xoring with zeros leaves the part data unchanged for PassStoringPart.
+            xorDiffs.emplace_back(TString(8, '\0'), 0, true, true);
+            for (ui32 xorIdx = 0; xorIdx < 2; ++xorIdx) {
+                SendXorDiff(testData, xorDiffs, type.DataParts());
+                TEvBlobStorage::TEvVPatchXorDiffResult::TPtr xorResult =
+                    runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchXorDiffResult>({edgeActor});
+                UNIT_ASSERT_VALUES_EQUAL(xorResult->Get()->Record.GetStatus(), NKikimrProto::OK);
+            }
+
+            std::unique_ptr<TEvBlobStorage::TEvVPatchDiff> diff = testData.CreateVPatchDiff(partId, 2, {}, 0);
+            TAutoPtr<IEventHandle> handle;
+            handle = new IEventHandle(vPatchActorId, edgeActor, diff.release());
+            runtime.Send(handle.Release());
+
+            TBlob pullingBlob(testData.OriginalBlobId, partId, partSize);
+            isKilled = PassPullingPart(testData, NKikimrProto::OK, pullingBlob);
+            UNIT_ASSERT(!isKilled);
+
+            // PassStoringPart always returns true; the success is checked by the OK VPatchResult below.
+            TBlob storingBlob(testData.PatchedBlobId, partId, pullingBlob.Buffer);
+            PassStoringPart(testData, NKikimrProto::OK, storingBlob);
+
+            ReceiveVPatchResult(testData, NKikimrProto::OK);
+            TEvVPatchDyingRequest *dying = runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(handle);
+            UNIT_ASSERT(dying->PatchedBlobId == testData.PatchedBlobId);
+            handle = new IEventHandle(vPatchActorId, edgeActor, new TEvVPatchDyingConfirm);
+            runtime.Send(handle.Release());
+            testData.WaitEndTest();
+
+            UNIT_ASSERT_VALUES_EQUAL(testData.PatchResMsgs->Val(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(testData.PatchXorDiffResMsgs->Val(), 2);
+        }
+
+        // A single erroneous response to TEvVPatchXorDiff (the diff arrived when the actor was already in ErrorState)
+        // is counted only as PatchXorDiffResMsgs; the final TEvVPatchResult is counted as PatchResMsgs.
+        Y_UNIT_TEST(PatchXorDiffErrorCountedSeparately) {
+            TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
+            ui32 partSize = 100;
+            TVPatchTestGeneralData testData(type, partSize);
+            TTestActorRuntimeBase &runtime = testData.Runtime;
+            TActorId edgeActor = testData.EdgeActors[0];
+
+            std::unique_ptr<TEvBlobStorage::TEvVPatchStart> start = testData.CreateVPatchStart(0);
+            TEvBlobStorage::TEvVPatchStart::TPtr ev = CreateEventHandle(edgeActor, edgeActor, std::move(start));
+            TActorId vPatchActorId = testData.CreateTVPatchActor<TVPatchDecorator>(std::move(ev));
+
+            ui8 partId = type.DataParts() + 1;
+            bool isKilled = PassFindingParts(testData, NKikimrProto::OK, {partId});
+            UNIT_ASSERT(!isKilled);
+
+            // The diff goes beyond the blob part, so the actor replies with ERROR and falls into ErrorState.
+            TVector<TDiff> badDiffs;
+            badDiffs.emplace_back("", partSize, true, false);
+            std::unique_ptr<TEvBlobStorage::TEvVPatchDiff> diff = testData.CreateVPatchDiff(partId, 0, badDiffs, 0);
+            TAutoPtr<IEventHandle> handle;
+            handle = new IEventHandle(vPatchActorId, edgeActor, diff.release());
+            runtime.Send(handle.Release());
+            ReceiveVPatchResult(testData, NKikimrProto::ERROR);
+            TEvVPatchDyingRequest *dying = runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(handle);
+            UNIT_ASSERT(dying->PatchedBlobId == testData.PatchedBlobId);
+            // The final TEvVPatchResult is already counted, the xor diff response is not counted yet.
+            UNIT_ASSERT_VALUES_EQUAL(testData.PatchResMsgs->Val(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(testData.PatchXorDiffResMsgs->Val(), 0);
+            // The actor stays in ErrorState until TEvVPatchDyingConfirm, do not confirm it yet.
+
+            TVector<TDiff> xorDiffs;
+            // Non-empty aligned xor mask (zeros) so that ApplyXorDiff does not hit VERIFY(begin < end);
+            // xoring with zeros leaves the part data unchanged for PassStoringPart.
+            xorDiffs.emplace_back(TString(8, '\0'), 0, true, true);
+            SendXorDiff(testData, xorDiffs, type.DataParts());
+            TEvBlobStorage::TEvVPatchXorDiffResult *xorResult =
+                runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchXorDiffResult>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(xorResult->Record.GetStatus(), NKikimrProto::ERROR);
+
+            handle = new IEventHandle(vPatchActorId, edgeActor, new TEvVPatchDyingConfirm);
+            runtime.Send(handle.Release());
+            testData.WaitEndTest();
+
+            UNIT_ASSERT_VALUES_EQUAL(testData.PatchResMsgs->Val(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(testData.PatchXorDiffResMsgs->Val(), 1);
         }
 
         void MakeFullVPatchTest(const TBlobStorageGroupType &type, const TString &data, const TVector<TDiff> &diffs,

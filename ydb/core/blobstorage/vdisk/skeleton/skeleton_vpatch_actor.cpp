@@ -89,6 +89,7 @@ namespace NKikimr::NPrivate {
         TActorIDPtr SkeletonFrontIDPtr;
         ::NMonitoring::TDynamicCounters::TCounterPtr VPatchFoundPartsMsgsPtr;
         ::NMonitoring::TDynamicCounters::TCounterPtr VPatchResMsgsPtr;
+        ::NMonitoring::TDynamicCounters::TCounterPtr VPatchXorDiffResMsgsPtr;
         const NVDiskMon::TLtcHistoPtr GetHistogram;
         const NVDiskMon::TLtcHistoPtr PutHistogram;
         const TIntrusivePtr<TVPatchCtx> VPatchCtx;
@@ -135,6 +136,7 @@ namespace NKikimr::NPrivate {
                 TEvBlobStorage::TEvVPatchStart::TPtr &ev, TInstant now, TActorIDPtr skeletonFrontIDPtr,
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchFoundPartsMsgsPtr,
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchResMsgsPtr,
+                const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchXorDiffResMsgsPtr,
                 const NVDiskMon::TLtcHistoPtr &getHistogram, const NVDiskMon::TLtcHistoPtr &putHistogram,
                 const TIntrusivePtr<TVPatchCtx> &vPatchCtx, const TString &vDiskLogPrefix, ui64 incarnationGuid,
                 const TIntrusivePtr<TVDiskContext>& vCtx)
@@ -144,6 +146,7 @@ namespace NKikimr::NPrivate {
             , SkeletonFrontIDPtr(skeletonFrontIDPtr)
             , VPatchFoundPartsMsgsPtr(vPatchFoundPartsMsgsPtr)
             , VPatchResMsgsPtr(vPatchResMsgsPtr)
+            , VPatchXorDiffResMsgsPtr(vPatchXorDiffResMsgsPtr)
             , GetHistogram(getHistogram)
             , PutHistogram(putHistogram)
             , VPatchCtx(vPatchCtx)
@@ -667,7 +670,7 @@ namespace NKikimr::NPrivate {
             NKikimrBlobStorage::TEvVPatchXorDiff &record = ev->Get()->Record;
             TInstant now = TActivationContext::Now();
             auto resultEvent = std::make_unique<TEvBlobStorage::TEvVPatchXorDiffResult>(
-                    NKikimrProto::ERROR, now, &record, SkeletonFrontIDPtr, VPatchResMsgsPtr, PutHistogram);
+                    NKikimrProto::ERROR, now, &record, SkeletonFrontIDPtr, VPatchXorDiffResMsgsPtr, PutHistogram);
             AddMark("Error: HandleError TEvVPatchXorDiff");
 #if VDISK_SKELETON_TRACE
             if (ev->Get()->VDiskSkeletonTrace) {
@@ -704,7 +707,7 @@ namespace NKikimr::NPrivate {
 
             TInstant now = TActivationContext::Now();
             std::unique_ptr<TEvBlobStorage::TEvVPatchXorDiffResult> resultEvent = std::make_unique<TEvBlobStorage::TEvVPatchXorDiffResult>(
-                    NKikimrProto::OK, now, &record, SkeletonFrontIDPtr, VPatchResMsgsPtr, PutHistogram);
+                    NKikimrProto::OK, now, &record, SkeletonFrontIDPtr, VPatchXorDiffResMsgsPtr, PutHistogram);
 
             AddMark("Send xor diff result");
 #if VDISK_SKELETON_TRACE
@@ -856,12 +859,13 @@ namespace NKikimr {
             TEvBlobStorage::TEvVPatchStart::TPtr &ev, TInstant now, TActorIDPtr skeletonFrontIDPtr,
             const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchFoundPartsMsgsPtr,
             const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchResMsgsPtr,
+            const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchXorDiffResMsgsPtr,
             const NVDiskMon::TLtcHistoPtr &getHistogram, const NVDiskMon::TLtcHistoPtr &putHistogram,
             const TIntrusivePtr<TVPatchCtx> &vPatchCtx, const TString &vDiskLogPrefix, ui64 incarnationGuid,
             const TIntrusivePtr<TVDiskContext>& vCtx)
     {
         return new NPrivate::TSkeletonVPatchActor(leaderId, gType, ev, now, skeletonFrontIDPtr,
-                vPatchFoundPartsMsgsPtr, vPatchResMsgsPtr, getHistogram, putHistogram,
+                vPatchFoundPartsMsgsPtr, vPatchResMsgsPtr, vPatchXorDiffResMsgsPtr, getHistogram, putHistogram,
                 vPatchCtx, vDiskLogPrefix, incarnationGuid, vCtx);
     }
 

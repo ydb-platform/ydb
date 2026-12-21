@@ -178,10 +178,8 @@ public:
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
-    // The cache record the plan came from; empty when the cache keeps nothing under its UID.
-    TQueryCacheEntryToken PublishedEntry;
-
-    bool HasCachedQueryId() const { return !PublishedEntry.expired(); }
+    // The cache record the plan came from: a rejected plan invalidates it and nothing else.
+    TQueryCacheEntryToken PlanOrigin;
 
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;

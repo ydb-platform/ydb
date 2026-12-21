@@ -140,7 +140,7 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TEvKqp::TEvCompileResponse* ev) {
     if (!SaveAndCheckCompileResult(ev->CompileResult)) {
         return false;
     }
-    PublishedEntry = ev->PublishedEntry;
+    PlanOrigin = ev->PlanOrigin;
     Orbit = std::move(ev->Orbit);
 
     return true;
@@ -148,7 +148,7 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TEvKqp::TEvCompileResponse* ev) {
 
 bool TKqpQueryState::SaveAndCheckCompileResult(TKqpCompileResult::TConstPtr compileResult) {
     CompilationRunning = false;
-    PublishedEntry = compileResult;
+    PlanOrigin = compileResult;
     CompileResult = compileResult;
     YQL_ENSURE(CompileResult);
     MaxReadType = CompileResult->MaxReadType;
@@ -321,7 +321,7 @@ std::unique_ptr<TEvKqp::TEvRecompileRequest> TKqpQueryState::BuildReCompileReque
     auto request = std::make_unique<TEvKqp::TEvRecompileRequest>(UserToken, ClientAddress, CompileResult->Uid, std::move(query), isQueryActionPrepare,
         compileDeadline, DbCounters, gUCSettingsPtr, ApplicationName, std::move(cookie), UserRequestContext, std::move(Orbit), TempTablesState,
         false, nullptr, nullptr, UsePessimisticLocks(txCtx), GetCollectDiagnostics(), GetDisablePgCompatibility());
-    request->StaleEntry = PublishedEntry;
+    request->StaleEntry = PlanOrigin;
     return request;
 }
 
@@ -376,7 +376,7 @@ bool TKqpQueryState::PrepareNextStatementPart() {
     QueryData = {};
     PreparedQuery = {};
     CompileResult = {};
-    PublishedEntry.reset();
+    PlanOrigin.reset();
     CurrentTx = 0;
     TableVersions = {};
     MaxReadType = ETableReadType::Other;

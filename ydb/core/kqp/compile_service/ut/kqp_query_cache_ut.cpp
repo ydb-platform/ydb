@@ -641,14 +641,14 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         cache.AttachReplayMessage("e", "replay");
         UNIT_ASSERT(!cache.Publish(plan, {.Content = TCacheQuery{}, .ExpectedEntries = {recompiled}}).Record);
         const auto replaced = cache.Publish(plan, {.Content = TCacheQuery{}, .Deliveries = {.Count = 1}, .ExpectedEntries = {plan}});
-        UNIT_ASSERT(replaced.Record.GetSource() && !replaced.Inserted);
+        UNIT_ASSERT(replaced.Record.GetSource() && replaced.Outcome == ECachePublication::Replaced);
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "e").GetAccessCount(), 4);
         clock.Clock->Advance(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(cache.ReplayMessageByUid("e", TDuration::Zero()), "replay");
         const auto token = replaced.Record.GetToken();
-        UNIT_ASSERT(cache.Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1}, .ExpectedEntries = {token}}).Record.Matches(token));
+        UNIT_ASSERT(cache.Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1}, .ExpectedEntries = {token}}).Record.Matches(token));
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "e").GetAccessCount(), 5);
-        UNIT_ASSERT(!cache.Publish(plan, {.Content = TCacheKeep{}, .ExpectedEntries = {plan}}).Record);
+        UNIT_ASSERT(!cache.Publish(plan, {.Content = std::nullopt, .ExpectedEntries = {plan}}).Record);
     }
 
     // Lookup serves sessions (plans only) and the compile service, and counts the accesses.
@@ -731,18 +731,18 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         cache->Publish(plan, {.Content = TCacheGraph{MakePreCboGraph(4)}, .OnMiss = ECacheMissPolicy::Insert});
         const auto first = *cache->LookupByUid("s", false).GetSource();
         clock.Clock->Advance(TDuration::Seconds(6));
-        cache->Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
+        cache->Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
         clock.Clock->Advance(TDuration::Seconds(5));
         UNIT_ASSERT(cache->LookupByUid("s", false).GetSource());
         cache->Publish(plan, {.Content = TCacheGraph{MakePreCboGraph(8)}, .OnMiss = ECacheMissPolicy::Skip});
         const auto replaced = LastTouched(*cache, "s");
         clock.Clock->Advance(TDuration::Seconds(6));
-        cache->Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
+        cache->Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
         // Bound to a source that is gone, a publication writes nothing, not even where a miss would insert.
         TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedEntries = {first.Info}};
         UNIT_ASSERT(!cache->Publish(plan, staleWrite).Record);
         const auto current = *cache->LookupByUid("s", false).GetSource();
-        cache->Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1, .RefreshTtl = false}, .ExpectedEntries = {current.Info}});
+        cache->Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1, .RefreshTtl = false}, .ExpectedEntries = {current.Info}});
         UNIT_ASSERT_VALUES_EQUAL(LastTouched(*cache, "s"), replaced);
         UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "s").GetAccessCount(), 2);
         clock.Clock->Advance(TDuration::Seconds(4));
@@ -826,8 +826,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         cache.Publish(MakeResult("a", "SELECT 1"), {.Content = TCacheGraph{MakePreCboGraph(60_MB)}, .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.LookupByUid("a", false).GetSource());
         auto fallback = cache.Publish(MakeResult("b", "SELECT 2"), {.Content = TCacheGraph{MakePreCboGraph(8_MB)}, .OnMiss = ECacheMissPolicy::Insert});
-        UNIT_ASSERT(fallback.Inserted);
-        UNIT_ASSERT(fallback.BudgetRejected);
+        UNIT_ASSERT(fallback.Outcome == ECachePublication::Inserted);
         UNIT_ASSERT(fallback.Record.GetPlan());
         UNIT_ASSERT_EQUAL(fallback.Record.GetPlan(), cache.LookupByUid("b", false).GetPlan());
 

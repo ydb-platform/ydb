@@ -75,11 +75,13 @@ public:
         Y_ENSURE(result->Query);
         YQL_ENSURE(result->PreparedQuery);
         const auto accepts = [&](const TQueryCacheEntryV2& entry) { return write.Accepts(entry.Record); };
-        if (std::holds_alternative<TCacheKeep>(write.Content)) {
-            Y_ENSURE(!write.ExpectedEntries.empty(), "Keep needs the record to keep");
-            return {.Record = CountDeliveries(result->Uid, write.Deliveries, accepts).value_or(TQueryCacheRecord{})};
+        if (!write.Content) {
+            Y_ENSURE(!write.ExpectedEntries.empty(), "Keeping a record needs the record to keep");
+            auto kept = CountDeliveries(result->Uid, write.Deliveries, accepts);
+            return {.Record = kept.value_or(TQueryCacheRecord{}), .Outcome = kept ? ECachePublication::Kept : ECachePublication::None};
         }
-        if (const auto* graph = std::get_if<TCacheGraph>(&write.Content)) {
+        const auto& content = *write.Content;
+        if (const auto* graph = std::get_if<TCacheGraph>(&content)) {
             Y_ENSURE(graph->Graph);
             // The optimizer returned the graph it resumed from: keep the published metadata and token.
             auto kept = CountDeliveries(result->Uid, write.Deliveries, [&](const TQueryCacheEntryV2& entry) {
@@ -88,27 +90,41 @@ public:
                     && accepts(entry);
             });
             if (kept) {
-                return {.Record = std::move(*kept)};
+                return {.Record = std::move(*kept), .Outcome = ECachePublication::Unchanged};
             }
         }
         const bool canInsert = write.ExpectedEntries.empty() && write.OnMiss != ECacheMissPolicy::Skip
             && (Enabled || write.OnMiss == ECacheMissPolicy::InsertPrepared);
         // A replace-only miss needs neither graph metadata nor a traversal of the physical plan.
-        if (!canInsert && !LookupByUid(result->Uid, false)) {
+        if (!canInsert && !write.Republish && !LookupByUid(result->Uid, false)) {
             return {};
         }
-        auto fresh = MakeEntry(result, write.Content, write.Deliveries.Count);
+        // Built before locking; the republished and the alias entries may go unused.
+        auto fresh = MakeEntry(result, content, write.Deliveries.Count);
+        std::optional<TQueryCacheEntryV2> republished;
+        if (write.Republish) {
+            republished = MakeEntry(write.Republish, content, write.Deliveries.Count);
+        }
+        std::optional<TQueryCacheEntryV2> alias;
+        if (write.TypedAlias) {
+            alias = MakeEntry(write.TypedAlias, TCachePlan{}, 0);
+        }
         const TInstant now = Now();
 
         TQueryCacheRecord rejected;
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
         auto* entry = FindEntryLocked(result->Uid, accepts, now, dropped);
+        if (!entry && republished && !write.ExpectedEntries.empty() && !FindByQueryImpl(*result->Query, false, now, dropped)) {
+            auto [stored, evicted] = InsertNewLocked(write.Republish, std::move(*republished), false, now, dropped);
+            AccountLocked(*stored, write.Republish, rejected);
+            return {.Record = stored->Record, .Outcome = ECachePublication::Republished, .Evicted = evicted};
+        }
         if (entry ? !accepts(*entry) : !canInsert) {
             return {};
         }
         const bool inserted = !entry;
-        bool evicted = false;
+        size_t evicted = 0;
         if (entry && entry->Record.GetQuery() == *result->Query) {
             SubtractEntry(*entry);
             entry->AccessCount += write.Deliveries.Count;
@@ -121,90 +137,27 @@ public:
                 fresh.ReplayMessage = entry->ReplayMessage;
                 fresh.LastReplayTime = entry->LastReplayTime;
             }
-            fresh.Uid = TBlob::Copy(result->Uid.data(), result->Uid.size());
-            const auto uid = fresh.Uid.AsStringBuf();
-            // Drop hooks remove the old text mapping and return the bytes of all retired entries.
-            auto stored = InsertLocked(uid, std::move(fresh), now, dropped);
-            entry = &std::get<TQueryCacheEntryV2>(stored.Value);
-            evicted = stored.Evicted;
-            if (Counters && evicted) {
-                Counters->CompileQueryCacheEvicted->Add(evicted);
-            }
-            if (Enabled) {
-                if (pgModeChanged) {
-                    QueryIndex.try_emplace(*result->Query, result->Uid);
-                } else {
-                    // Older prepared UIDs retain their own LRU lifetime.
-                    QueryIndex[*result->Query] = result->Uid;
-                }
-            }
+            std::tie(entry, evicted) = InsertNewLocked(result, std::move(fresh), pgModeChanged, now, dropped);
         }
+        AccountLocked(*entry, result, rejected);
+        TQueryCachePublication published{
+            .Record = entry->Record,
+            .Outcome = inserted ? ECachePublication::Inserted : ECachePublication::Replaced,
+            .Evicted = evicted,
+        };
 
-        const bool budgetRejected = entry->PreCboGraphBytes() > PreCboGraphBudget - PreCboGraphBytes;
-        if (budgetRejected) {
-            // Release the rejected graph after unlocking.
-            rejected = std::move(entry->Record);
-            entry->Record = result;
-            entry->BodyBytes = result->PreparedQuery->ByteSize();
-            if (Counters) {
-                Counters->PreCboGraphBudgetRejected->Inc();
+        // The alias never evicts the plan it aliases: the plan is the newest record, so a capacity of two
+        // keeps both.
+        if (inserted && alias && Enabled && CapacityLocked() > 1) {
+            if (const TString* aliasUid = QueryIndex.FindPtr(*write.TypedAlias->Query)) {
+                FindByUidImpl(TString(*aliasUid), /*promote=*/true, now, dropped);
+            } else {
+                auto [stored, aliasEvicted] = InsertNewLocked(write.TypedAlias, std::move(*alias), false, now, dropped);
+                AccountLocked(*stored, write.TypedAlias, rejected);
+                published.Evicted += aliasEvicted;
             }
         }
-        CacheBytes += entry->Size();
-        if (entry->Record.GetPreCboEntry()) {
-            PreCboGraphBytes += entry->BodyBytes;
-            ++PreCboGraphs;
-            if (Counters) {
-                Counters->PreCboGraphStored->Inc();
-            }
-        }
-        UpdateCounters();
-        return {.Record = entry->Record, .Inserted = inserted, .Evicted = evicted, .BudgetRejected = budgetRejected};
-    }
-
-    bool PublishGenericPlan(const TGenericPlanPtr& plan) override {
-        if (!Enabled) {
-            return false;
-        }
-        const auto bytes = plan->ByteSize();
-        const auto now = Now();
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        const auto stored = InsertLocked(plan->Key, plan, now, dropped);
-        CacheBytes += bytes;
-        UpdateCounters();
-        return stored.Evicted != 0;
-    }
-
-    TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key,
-        const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) override
-    {
-        build.Finish({});
-        const auto now = Now();
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        TGenericPlanPtr hit;
-        FindEntryLocked(key, [&](const TCacheEntry& entry) {
-            const auto& plan = std::get<TGenericPlanPtr>(entry);
-            if (TGenericPlanTableStats::MayMatch(sizes, plan->Sizes)) {
-                hit = plan;
-            }
-            return bool(hit);
-        }, now, dropped);
-        if (hit) {
-            return NThreading::MakeFuture(std::move(hit));
-        }
-        return GenericBuilds.JoinOrStartLocked(key, sizes, build);
-    }
-
-    void EraseIfCurrent(const TGenericPlan& candidate) override {
-        const auto now = NowFor(false);
-        TDropped dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        auto* entry = FindEntryLocked(candidate.Key, false, now, dropped);
-        if (entry && std::get<TGenericPlanPtr>(*entry).get() == &candidate) {
-            EraseLocked(candidate.Key, dropped);
-        }
+        return published;
     }
 
     void MarkWarmupInsert(const TString& uid) override {
@@ -377,6 +330,35 @@ public:
 private:
     static TInstant Now() {
         return TAppData::TimeProvider->Now();
+    }
+
+    // Stores a new record under the UID of the result; returns it and the records the capacity evicted.
+    std::pair<TQueryCacheEntryV2*, size_t> InsertNewLocked(const TKqpCompileResult::TConstPtr& result,
+        TQueryCacheEntryV2 fresh, bool pgModeChanged, TInstant now, TDropped& dropped)
+    {
+        // Drop hooks remove the old text mapping and return the bytes of all retired entries.
+        auto stored = InsertLocked(result->Uid, std::move(fresh), now, dropped);
+        if (Enabled) {
+            if (pgModeChanged) {
+                QueryIndex.try_emplace(*result->Query, result->Uid);
+            } else {
+                // Older prepared UIDs retain their own LRU lifetime.
+                QueryIndex[*result->Query] = result->Uid;
+            }
+        }
+        return {&stored.Value, stored.Evicted};
+    }
+
+    // Counts a stored record in the totals; a graph over the budget gives way to the plan, released after
+    // unlocking through `rejected`.
+    void AccountLocked(TQueryCacheEntryV2& entry, const TKqpCompileResult::TConstPtr& result, TQueryCacheRecord& rejected) {
+        if (entry.PreCboGraphBytes() > PreCboGraphBudget - PreCboGraphBytes) {
+            rejected = std::move(entry.Record);
+            entry.Record = result;
+            entry.BodyBytes = result->PreparedQuery->ByteSize();
+        }
+        CacheBytes += entry.Size();
+        PreCboGraphBytes += entry.PreCboGraphBytes();
     }
 
     // Adds the deliveries to the record of the UID if it still matches; a TTL refresh also promotes it.

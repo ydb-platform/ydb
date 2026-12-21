@@ -114,6 +114,10 @@ protected:
         return Storage.Size();
     }
 
+    size_t CapacityLocked() const {
+        return Storage.Capacity();
+    }
+
     template <typename F>
     void ForEachLocked(F&& f) const {
         Storage.ForEach(std::forward<F>(f));

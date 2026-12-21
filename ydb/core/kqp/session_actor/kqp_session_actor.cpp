@@ -2785,9 +2785,8 @@ public:
 
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
-            auto invalidateEv = NActors::MakeEventUnique<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
-            invalidateEv->GenericPlan = QueryState->CompileResult->GenericPlan;
+            auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
+                QueryState->CompileResult->Uid, QueryState->PlanOrigin, Settings.DbCounters);
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.release());
         }
@@ -3629,8 +3628,9 @@ public:
                 break;
 
             case NKikimrKqp::QUERY_ACTION_EXECUTE:
-                // A client cache executes the query ID later: only one the compile cache keeps.
-                replyQueryParameters = replyQueryId = QueryState->GetQueryKeepInCache() && QueryState->HasCachedQueryId();
+                // A client cache executes the query ID later: only one the compile cache still keeps.
+                replyQueryParameters = replyQueryId = QueryState->GetQueryKeepInCache() && QueryState->CompileResult
+                    && QueryCache->LookupByUid(QueryState->CompileResult->Uid, /*promote=*/false);
                 break;
 
             case NKikimrKqp::QUERY_ACTION_PARSE:

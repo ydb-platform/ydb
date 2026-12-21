@@ -152,8 +152,9 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     bool TableBindings = false;
     // A joined PREPARE can receive metadata loaded before its request arrived.
     bool CheckTableVersions = false;
-    // The record the cache keeps under the UID of the result; empty if none.
-    TQueryCacheEntryToken PublishedEntry;
+    // The cache record the plan came from, the only one a session that rejects the plan may invalidate; empty
+    // when the plan came from no record. Whether the UID resolves is the cache's to answer.
+    TQueryCacheEntryToken PlanOrigin;
     TOptimizerCacheOutput CacheOutput; // compile actor to compile service only
     std::optional<TString> ReplayMessage;
 
@@ -188,12 +189,11 @@ struct TEvCompileInvalidateRequest: public TEventLocal<TEvCompileInvalidateReque
     TKqpEvents::EvCompileInvalidateRequest> {
     TEvCompileInvalidateRequest(const TString& uid, TQueryCacheEntryToken entry, TKqpDbCountersPtr dbCounters)
         : Uid(uid)
-        , PublishedEntry(std::move(entry))
+        , PlanOrigin(std::move(entry))
         , DbCounters(dbCounters) {}
 
     TString Uid;
-    TQueryCacheEntryToken PublishedEntry;
-    std::weak_ptr<const TGenericPlan> GenericPlan;
+    TQueryCacheEntryToken PlanOrigin;
     TKqpDbCountersPtr DbCounters;
 };
 

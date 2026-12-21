@@ -9,6 +9,8 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <library/cpp/containers/stack_vector/stack_vec.h>
+
 #include <util/generic/algorithm.h>
 #include <util/generic/function_ref.h>
 #include <util/generic/variant.h>
@@ -156,29 +158,44 @@ struct TPlanDeliveries {
 struct TCachePlan {};                           // the physical plan
 struct TCacheGraph { TPreCboGraphPtr Graph; };  // the pre-CBO graph; the same graph keeps its record
 struct TCacheQuery {};                          // only the query of an uncacheable plan: compile from text
-struct TCacheKeep {};                           // nothing new: count the deliveries on the expected record
-using TCacheContent = std::variant<TCachePlan, TCacheGraph, TCacheQuery, TCacheKeep>;
+using TCacheContent = std::variant<TCachePlan, TCacheGraph, TCacheQuery>;
 
 struct TQueryCacheWrite {
-    TCacheContent Content = TCachePlan{};
+    // None leaves the expected record as it is and counts the deliveries on it.
+    std::optional<TCacheContent> Content = TCachePlan{};
     TPlanDeliveries Deliveries = {};
     // When nothing is under the UID. Ignored with expected entries.
     ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
     // If not empty, the write applies only while the UID holds one of these publications: an absent UID,
     // another record or an expired token rejects it. The record is replaced in place: its UID, accesses and
     // replay stay.
-    TVector<TQueryCacheEntryToken> ExpectedEntries = {};
+    TStackVec<TQueryCacheEntryToken, 1> ExpectedEntries = {};
+    // Stored under its own UID instead when the expected entries are gone and nothing answers the query:
+    // a PREPARE compiled from text outlives the source it was to replace.
+    TKqpCompileResult::TConstPtr Republish = {};
+    // The plan under the query key with the parameter types it inferred, stored with a newly inserted plan
+    // unless that key is published already or the cache cannot hold both.
+    TKqpCompileResult::TConstPtr TypedAlias = {};
 
     bool Accepts(const TQueryCacheRecord& current) const {
         return ExpectedEntries.empty() || AnyOf(ExpectedEntries, [&](const auto& token) { return current.Matches(token); });
     }
 };
 
+// What a publication did.
+enum class ECachePublication {
+    None,         // the write did not apply
+    Inserted,     // a new record under the UID
+    Replaced,     // the record under the UID changed in place
+    Unchanged,    // the UID holds this very graph already
+    Kept,         // no content: the expected record counted the deliveries
+    Republished,  // stored under the UID of TQueryCacheWrite::Republish
+};
+
 struct TQueryCachePublication {
-    TQueryCacheRecord Record;
-    bool Inserted = false;
-    size_t Evicted = 0;
-    bool BudgetRejected = false;
+    TQueryCacheRecord Record;  // the record the write left, under the UID of the result or of Republish
+    ECachePublication Outcome = ECachePublication::None;
+    size_t Evicted = 0;        // records the capacity evicted
 };
 
 class TQueryCacheView {

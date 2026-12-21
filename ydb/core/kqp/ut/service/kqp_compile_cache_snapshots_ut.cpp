@@ -653,7 +653,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send();
         auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
         const TString uid = response->Get()->CompileResult->Uid;
-        const auto rejected = response->Get()->PublishedEntry;
+        const auto rejected = response->Get()->PlanOrigin;
         UNIT_ASSERT(!rejected.expired());
 
         // A successful recompile compiles the text, not the rejected graph, and its fresh graph replaces it.
@@ -670,7 +670,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.SendByUid(uid);
         auto fresh = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
         UNIT_ASSERT_EQUAL(lastInput, f.Output);
-        const auto token = fresh->Get()->PublishedEntry;
+        const auto token = fresh->Get()->PlanOrigin;
 
         // A failed recompile from text keeps the graph after an interruption or an unavailable node, and
         // evicts it after any other error.
@@ -788,7 +788,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.SendByUid(uid, "root@builtin", /*usePessimisticLocks=*/true);
         const auto privatePlan = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
         f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
-            uid, privatePlan->Get()->PublishedEntry, nullptr)));
+            uid, privatePlan->Get()->PlanOrigin, nullptr)));
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetCompiledQueryAt(), prepared->CompiledAt.MicroSeconds());
 
         f.SendByUid(uid);
@@ -972,7 +972,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send("root@builtin", nullptr, prepared, /*prepare=*/true, /*keepInCache=*/true, deadline);
         f.Hold();
         f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
-            invalidated, published->Get()->PublishedEntry, nullptr)));
+            invalidated, published->Get()->PlanOrigin, nullptr)));
         f.Runtime.AdvanceCurrentTime(TDuration::Minutes(2));
         f.Release();
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::TIMEOUT);
@@ -1245,8 +1245,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const TString uid = response->Get()->CompileResult->Uid;
 
         auto invalidate = [&](const auto& ev) {
-            f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
-                ev->CompileResult->Uid, ev->PublishedEntry, nullptr)));
+            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+                ev->CompileResult->Uid, ev->PlanOrigin, nullptr)));
         };
 
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
@@ -1340,10 +1340,10 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send();
         auto original = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
         const auto oldUid = original->Get()->CompileResult->Uid;
-        UNIT_ASSERT(!original->Get()->PublishedEntry.expired());
+        UNIT_ASSERT(!original->Get()->PlanOrigin.expired());
 
         f.Output.reset();
-        f.SendRecompile(oldUid, "root@builtin", original->Get()->PublishedEntry, /*prepare=*/true);
+        f.SendRecompile(oldUid, "root@builtin", original->Get()->PlanOrigin, /*prepare=*/true);
         f.Hold();
         const auto compiled = f.Held->Get<TEvKqp::TEvCompileResponse>()->CompileResult->PreparedQuery;
         UNIT_ASSERT(compiled);
@@ -1388,9 +1388,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
         f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
         auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
-        UNIT_ASSERT(!response->Get()->PublishedEntry.expired());
-        f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
-            response->Get()->CompileResult->Uid, response->Get()->PublishedEntry, nullptr)));
+        UNIT_ASSERT(!response->Get()->PlanOrigin.expired());
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            response->Get()->CompileResult->Uid, response->Get()->PlanOrigin, nullptr)));
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 0);
 
         f.Output.reset();

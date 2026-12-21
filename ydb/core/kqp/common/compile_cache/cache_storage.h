@@ -117,6 +117,7 @@ public:
     }
 
     bool HasTtl() const { return Ttl != TDuration::Zero(); }
+    size_t Capacity() const { return List.GetMaxSize(); }
     size_t Size() const { return Index.size(); }
     size_t TotalWeight() const { return List.GetTotalSize(); }
 

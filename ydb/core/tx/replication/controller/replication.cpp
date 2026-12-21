@@ -279,8 +279,7 @@ class TReplication::TImpl: public TLagProvider {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
         THashSet<ui64> linked;
-        const bool adopting = SchemaSync.InitialRoundDone && !SchemaSync.SourceDatabaseIdentity
-            && SchemaSync.SourceRootIdentities.empty();
+        const bool adopting = SchemaSync.IsAdopting();
         for (const auto& [_, object] : SchemaSync.Objects) {
             linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {

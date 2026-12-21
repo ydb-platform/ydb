@@ -82,6 +82,8 @@ struct TSchemaSyncState {
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
     THashMap<ui64, TString> CollectTopicIssues() const;
+    // No identity stored yet, but a first walk ended or an active target exists (an upgrade can come between walks).
+    bool IsAdopting() const;
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 

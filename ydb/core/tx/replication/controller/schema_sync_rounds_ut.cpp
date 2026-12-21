@@ -1103,6 +1103,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "later row replicated");
     }
 
+    // A partial first walk left a target: the upgrade still checks the source before adopting it.
+    Y_UNIT_TEST(UpgradedCatalogAfterPartialFirstWalkNeedsAVerifiedObject) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        const auto rid = env.GetReplicationId();
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaSync key '('('InitialRoundDone (Bool 'false))))))
+        ))", rid));
+        // Another database with another t1 answers at the endpoint; an alter would restore the stored one.
+        env.Exec(env.Destination, CreateT1);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.LocalQuery(Sprintf(R"((
+            (let r '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications r '('('State (Uint8 '%u)) '('DesiredState (Uint8 '%u))))))
+        ))", rid, static_cast<ui32>(TReplication::EState::Ready), static_cast<ui32>(TReplication::EState::Ready)));
+        env.RebootController();
+
+        const TString issue = "Source identity not adopted";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetConnectionParams().GetEndpoint(), env.Destination.GetEndpoint());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+    }
+
     // A cluster-local TxId match is not enough: the object at the path must be of the replicated kind.
     Y_UNIT_TEST(UpgradedCatalogComparesObjectKind) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});

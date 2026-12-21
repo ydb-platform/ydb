@@ -397,9 +397,7 @@ private:
     static TString AdoptionConflict(const TEvPrivate::TEvSchemaRoundResult& result, const TSchemaSyncState& state,
             const TReplication& replication)
     {
-        if (!result.Walked || !state.InitialRoundDone || state.SourceDatabaseIdentity || !state.SourceRootIdentities.empty()
-            || (!result.SourceDatabaseIdentity && result.SourceRootIdentities.empty()))
-        {
+        if (!result.Walked || !state.IsAdopting() || (!result.SourceDatabaseIdentity && result.SourceRootIdentities.empty())) {
             return {};
         }
         if (result.DisputedCreation) {

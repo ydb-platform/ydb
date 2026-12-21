@@ -1,15 +1,49 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/kqp/common/control.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
+
+#include <util/generic/scope.h>
 
 namespace NKikimr::NKqp {
 
 using namespace NYdb;
 using namespace NYdb::NTable;
+
+namespace {
+
+TKikimrSettings RemoteTaskSettings() {
+    auto settings = TKikimrSettings().SetUseRealThreads(false).SetNodeCount(2);
+    auto* config = settings.AppConfig.MutableTableServiceConfig();
+    config->SetDqChannelVersion(2);
+    config->MutableResourceManager()->SetMaxNonParallelDataQueryTasksLimit(0);
+    config->MutableResourceManager()->SetMaxNonParallelTasksExecutionLimit(0);
+    return settings;
+}
+
+TActorId StartDistributedCount(TTestActorRuntime& runtime) {
+    auto edge = runtime.AllocateEdgeActor();
+    auto query = MakeHolder<TEvKqp::TEvQueryRequest>();
+    ActorIdToProto(edge, query->Record.MutableRequestActorId());
+    auto& request = *query->Record.MutableRequest();
+    request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+    request.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+    request.SetDatabase("/Root");
+    request.SetQuery("SELECT COUNT(*) FROM `/Root/EightShard`;");
+    request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+    request.MutableTxControl()->set_commit_tx(true);
+    NDataShard::NKqpHelpers::SendRequest(runtime, edge, std::move(query));
+    return edge;
+}
+
+} // namespace
 
 Y_UNIT_TEST_SUITE(KqpExecuter) {
 
@@ -136,6 +170,94 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         )", NYdb::FormatResultSetYson(result.GetResultSet(0)));
     }
     */
+
+    Y_UNIT_TEST(OversizedStartKqpTasksRequestReturnsLimitExceeded) {
+        auto settings = RemoteTaskSettings();
+        const auto shutdownTimeout = TDuration::Seconds(5);
+        settings.AppConfig.MutableTableServiceConfig()->MutableQueryLimits()->SetWaitCAStatsTimeoutMs(shutdownTimeout.MilliSeconds());
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        size_t largestTask = 0;
+        size_t remoteRequests = 0;
+        const auto observer = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            if (ev->Sender.NodeId() != ev->GetRecipientRewrite().NodeId()) {
+                ++remoteRequests;
+                for (const auto& task : ev->Get()->Record.GetTasks()) {
+                    largestTask = Max(largestTask, task.ByteSizeLong());
+                }
+            }
+        });
+
+        auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(StartDistributedCount(runtime), TDuration::Seconds(10));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_GT(largestTask, 0u);
+
+        // Each task fits individually, but the complete request exceeds the test limit.
+        const auto oldLimit = GetMaxStartKqpTasksRequestSize();
+        SetMaxStartKqpTasksRequestSize(largestTask);
+        Y_DEFER { SetMaxStartKqpTasksRequestSize(oldLimit); };
+        const auto abortObserver = runtime.AddObserver<TEvKqp::TEvAbortExecution>([](auto& ev) {
+            UNIT_ASSERT_C(ev->Sender != ev->GetRecipientRewrite() || ev->Get()->Record.GetStatusCode() != NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
+                "A local actor could report EXECUTING before a self-sent planning error");
+        });
+        remoteRequests = 0;
+        const auto startedAt = runtime.GetCurrentTime();
+        reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(StartDistributedCount(runtime), TDuration::Seconds(10));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_C(runtime.GetCurrentTime() - startedAt < shutdownTimeout, "Executer waited for the shutdown timer");
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), "TEvStartKqpTasksRequest size limit exceeded");
+        UNIT_ASSERT_VALUES_EQUAL(remoteRequests, 0u);
+    }
+
+    Y_UNIT_TEST(OversizedStartKqpTasksRequestScan) {
+        TKikimrRunner kikimr(RemoteTaskSettings());
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto oldLimit = GetMaxStartKqpTasksRequestSize();
+        SetMaxStartKqpTasksRequestSize(1);
+        Y_DEFER { SetMaxStartKqpTasksRequestSize(oldLimit); };
+
+        // Scan has no local actors to keep CheckExecutionComplete from reporting premature success.
+        const auto client = runtime.AllocateEdgeActor();
+        auto query = NDataShard::NKqpHelpers::MakeStreamRequest(client, "SELECT COUNT(*) FROM `/Root/EightShard`;");
+        NDataShard::NKqpHelpers::SendRequest(runtime, client, std::move(query));
+        auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::Seconds(5));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), "TEvStartKqpTasksRequest size limit exceeded");
+    }
+
+    Y_UNIT_TEST(OversizedStartKqpTasksRequestOnRetry) {
+        TKikimrRunner kikimr(RemoteTaskSettings());
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> starts(runtime, [](const auto& ev) {
+            return ev->Sender.NodeId() != ev->GetRecipientRewrite().NodeId();
+        });
+        const auto client = StartDistributedCount(runtime);
+        runtime.WaitFor("remote start request", [&] { return !starts.empty(); }, TDuration::Seconds(10));
+
+        // Force only the rebuilt request to exceed the limit.
+        const auto oldLimit = GetMaxStartKqpTasksRequestSize();
+        SetMaxStartKqpTasksRequestSize(1);
+        Y_DEFER { SetMaxStartKqpTasksRequestSize(oldLimit); };
+        const auto& request = starts.front();
+        const auto abortObserver = runtime.AddObserver<TEvKqp::TEvAbortExecution>([executer = request->Sender](auto& ev) {
+            UNIT_ASSERT_C(ev->Sender != executer || ev->GetRecipientRewrite() != executer,
+                "A queued FINISHED could complete the query before a self-sent abort");
+        });
+        const auto nodeIndex = request->GetRecipientRewrite().NodeId() - runtime.GetFirstNodeId();
+        auto undelivered = MakeHolder<TEvents::TEvUndelivered>(TEvKqpNode::TEvStartKqpTasksRequest::EventType,
+            TEvents::TEvUndelivered::ReasonActorUnknown);
+        runtime.Send(new IEventHandle(request->Sender, request->Recipient, undelivered.Release(), 0, request->Cookie),
+            nodeIndex, true);
+
+        auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::Seconds(5));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetResponse().DebugString(), "TEvStartKqpTasksRequest size limit exceeded");
+        UNIT_ASSERT_VALUES_EQUAL(starts.size(), 1u);
+    }
 }
 
 } // namespace NKikimr::NKqp

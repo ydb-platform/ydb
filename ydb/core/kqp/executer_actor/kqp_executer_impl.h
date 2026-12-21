@@ -972,8 +972,14 @@ protected:
     }
 
     void HandleRetry(typename TEvPrivate::TEvRetry::TPtr& ev) {
-        if (Planner && Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target)) {
-            return;
+        if (Planner) {
+            auto [sent, error] = Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target);
+            if (sent) {
+                return;
+            }
+            if (error) {
+                return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+            }
         }
         InvalidateNode(Target.NodeId());
         return InternalError(TStringBuilder()
@@ -1057,7 +1063,11 @@ protected:
                     auto localNode = MakeKqpNodeServiceID(SelfId().NodeId());
 
                     // changes requests nodeId when redirect tasks on local node: used to check on disconnected
-                    if (!Planner->SendStartKqpTasksRequest(requestId, localNode, true)) {
+                    auto [sent, error] = Planner->SendStartKqpTasksRequest(requestId, localNode, true);
+                    if (!sent) {
+                        if (error) {
+                            return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+                        }
                         ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE,
                             MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE,
                                 "Compute node is unavailable"));
@@ -1175,7 +1185,7 @@ protected:
         }
     }
 
-    bool BuildPlannerAndSubmitTasks() {
+    [[nodiscard]] bool BuildPlannerAndSubmitTasks() {
         Planner = CreateKqpPlanner({
             .TasksGraph = TasksGraph,
             .TxId = TxId,
@@ -1205,9 +1215,10 @@ protected:
             .EnableWatermarks = Request.QueryPhysicalGraph && Request.QueryPhysicalGraph->GetPreparedQuery().GetPhysicalQuery().GetEnableWatermarks(),
         });
 
-        auto err = Planner->PlanExecution();
-        if (err) {
-            TlsActivationContext->Send(err.release());
+        if (auto err = Planner->PlanExecution()) {
+            // Enter shutdown before processing any queued state from a local compute actor.
+            const auto* abort = err->Get<TEvKqp::TEvAbortExecution>();
+            HandleAbortExecution(abort->Record.GetStatusCode(), abort->GetIssues(), false);
             return false;
         }
 

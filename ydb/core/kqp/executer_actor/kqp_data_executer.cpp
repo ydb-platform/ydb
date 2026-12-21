@@ -2345,7 +2345,9 @@ private:
         OnEmptyResult();
 
         StartCheckpointCoordinator();
-        ExecuteTasks();
+        if (!ExecuteTasks()) {
+            return;
+        }
 
         if (CheckExecutionComplete()) {
             return;
@@ -2701,7 +2703,7 @@ private:
         }
     }
 
-    void ExecuteTasks() {
+    [[nodiscard]] bool ExecuteTasks() {
         auto lockTxId = Request.AcquireLocksTxId;
         if (lockTxId.Defined() && *lockTxId == 0) {
             lockTxId = TxId;
@@ -2716,9 +2718,9 @@ private:
         TasksGraph.GetMeta().SinglePartitionOptAllowed = !HasOlapTable && !TasksGraph.GetMeta().UnknownAffectedShardCount && !HasExternalSources && DatashardTxs.empty() && EvWriteTxs.empty();
         TasksGraph.GetMeta().MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
 
-        bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
-        if (!isSubmitSuccessful)
-            return;
+        if (!BuildPlannerAndSubmitTasks()) {
+            return false;
+        }
 
         // then start data tasks with known actor ids of compute tasks
         for (auto& [shardId, shardTx] : DatashardTxs) {
@@ -2765,6 +2767,7 @@ private:
                 Planner->CollectTaskChannelsUpdates(task, updates);
         }
         Planner->PropagateChannelsUpdates(updates);
+        return true;
     }
 
     void ExecuteTopicTabletTransactions(TTopicTabletTxs& topicTxs) {

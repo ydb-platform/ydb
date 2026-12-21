@@ -89,6 +89,7 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        TString DstAlterBuildIndex;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
         const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);

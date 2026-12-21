@@ -297,6 +297,8 @@ struct TEvPrivate {
         const ui64 ReplicationId;
         const ui64 TargetId;
         const ui64 TxId;
+        ui64 ReplacedTxId = 0; // a recovered id this one supersedes
+        TString BuildIndex; // sync index this id builds
 
         TEvSchemaChangeDstAlterTxId(ui64 rid, ui64 tid, ui64 txId);
         TString ToString() const override;
@@ -416,6 +418,7 @@ struct TEvPrivate {
             ui32 PartitionCount = 0; // topics only
             TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
             TString Issue; // a known topic that can no longer be followed, or why a new table waits
+            bool Undescribed = false; // Issue and PartitionCount were not checked this round
         };
 
         struct TGoneCheck {

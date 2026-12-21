@@ -176,7 +176,12 @@ Y_UNIT_TEST_SUITE(Replication) {
         const NKikimrReplication::TReplicationDefaults defaults;
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
+<<<<<<< HEAD
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+        UNIT_ASSERT_EQUAL(defaults.GetSchemaSyncErrorPolicy(),
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT);
+>>>>>>> 5e69c48cc3d (fix: scope schema-sync object failures to the object, with a strict policy (#63122))
     }
 
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {

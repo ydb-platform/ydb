@@ -1,5 +1,6 @@
 #include "shard_with_portions.h"
 
+#include <ydb/core/base/tx_processing.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
@@ -7,6 +8,7 @@
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
 
 #include <algorithm>
+#include <set>
 
 namespace NKikimr {
 
@@ -61,19 +63,22 @@ public:
         return Controller->GetTheOnlyShard()->GetOperationsManager().GetLockVerified(lockId);
     }
 
-    std::unique_ptr<TShardReader> RegisterLockingScan(ui64 lockId, const NOlap::TSnapshot& snapshot, ui64 tableId = TableId) {
+    std::unique_ptr<TShardReader> RegisterLockingScan(ui64 lockId, const NOlap::TSnapshot& snapshot, ui64 tableId = TableId,
+        NKikimrDataEvents::ELockMode mode = NKikimrDataEvents::OPTIMISTIC) {
         auto reader = std::make_unique<TShardReader>(Runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
         reader->SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
         reader->AddRange(MakeTestRange({ 1, 1 }, true, true, Table.Pk));
-        const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId](const auto& ev) {
+        const auto configureScan = Runtime.AddObserver<TEvDataShard::TEvKqpScan>([lockId, mode](const auto& ev) {
             ev->Get()->Record.SetTxId(lockId);
             ev->Get()->Record.SetScanId(1);
             ev->Get()->Record.SetLockTxId(lockId);
+            ev->Get()->Record.SetLockMode(mode);
         });
         reader->StartScanner();
-        Runtime.WaitFor("scan registered its read range", [&] {
+        Runtime.WaitFor("scan registered its lock", [&] {
             const auto* lock = Controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId);
-            return lock && lock->HasReadLockForTable(TSchemeShardLocalPathId::FromRawValue(tableId));
+            return lock && (mode == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION ||
+                               lock->HasReadLockForTable(TSchemeShardLocalPathId::FromRawValue(tableId)));
         }, TDuration::Seconds(10));
         return reader;
     }
@@ -102,6 +107,83 @@ public:
         UNIT_ASSERT(!GetLock(lockId).IsBroken());
     }
 
+    NKikimrDataEvents::TEvWriteResult WaitWriteReply() {
+        const auto result = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        return result->Get()->Record;
+    }
+
+    NKikimrDataEvents::TEvWriteResult::EStatus SnapshotIsolatedReplace(ui64 lockId, ui64 tableId = TableId) {
+        const auto configureWrite = Runtime.AddObserver<NEvents::TDataEvents::TEvWrite>([this](const auto& ev) {
+            auto& record = ev->Get()->Record;
+            record.SetLockMode(NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION);
+            record.MutableMvccSnapshot()->SetStep(Snapshot.GetPlanStep());
+            record.MutableMvccSnapshot()->SetTxId(Snapshot.GetTxId());
+        });
+        UNIT_ASSERT(WriteData(Runtime, Sender, TxId++, tableId, MakeTestBlob({ 600, 610 }, Table.Schema), Table.Schema, false, nullptr,
+            NEvWrite::EModificationType::Replace, lockId));
+        return WaitWriteReply().GetStatus();
+    }
+
+    void CheckCommitAbortsAfterTruncate(ui64 lockId) {
+        const auto txId = TxId++;
+        const auto minStep = ProposeCommit(Runtime, Sender, txId, {}, lockId);
+        UNIT_ASSERT(!GetLock(lockId).IsBroken());
+        const auto truncate = Truncate();
+        PlanWriteTx(Runtime, Sender, { std::max(minStep.Val(), truncate.GetPlanStep() + 1), txId }, false);
+        const auto result = WaitWriteReply();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+    }
+
+    void Plan(ui64 tabletId, ui64 step, std::initializer_list<ui64> txIds) {
+        auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(step, 0, tabletId);
+        for (const auto txId : txIds) {
+            plan->Record.AddTransactions()->SetTxId(txId);
+        }
+        ForwardToTablet(Runtime, tabletId, Sender, plan.Release());
+    }
+
+    void CreatePeer(ui64 tabletId) {
+        CreateTestBootstrapper(Runtime, CreateTestTabletInfo(tabletId, TTabletTypes::ColumnShard), &CreateColumnShard);
+        Runtime.WaitFor("peer started", [&] {
+            return Controller->IsActiveTablet(tabletId);
+        }, TDuration::Seconds(10));
+        const auto txId = TxId++;
+        const auto body = TTestSchema::CreateInitShardTxBody(TableId, true, Table.Schema, Table.Pk);
+        auto create = MakeHolder<TEvColumnShard::TEvProposeTransaction>(NKikimrTxColumnShard::TX_KIND_SCHEMA, 0, Sender, txId, body, 0, 0);
+        *create->Record.MutableProcessingParams() = ExtractProcessingParams(*Runtime.GetAppData().DomainsInfo->GetDomain());
+        ForwardToTablet(Runtime, tabletId, Sender, create.Release());
+        const auto prepared = Runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(prepared);
+        UNIT_ASSERT_EQUAL(prepared->Get()->Record.GetStatus(), NKikimrTxColumnShard::PREPARED);
+        ForwardToTablet(Runtime, tabletId, Sender, new TEvColumnShard::TEvNotifyTxCompletion(txId));
+        Plan(tabletId, prepared->Get()->Record.GetMinStep(), { txId });
+        WaitSchemaTxCompletion(Runtime, Sender, txId);
+    }
+
+    ui64 PrepareParticipant(ui64 tabletId, ui64 lockId, ui64 txId) {
+        UNIT_ASSERT(WriteData(Runtime, Sender, tabletId, TxId++, TableId, MakeTestBlob({ 600, 610 }, Table.Schema), Table.Schema, nullptr,
+            NEvWrite::EModificationType::Replace, lockId));
+        const auto write = WaitWriteReply();
+        UNIT_ASSERT_VALUES_EQUAL(write.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(write.TxLocksSize(), 1);
+
+        auto commit = MakeHolder<NEvents::TDataEvents::TEvWrite>(txId, NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+        auto& locks = *commit->Record.MutableLocks();
+        locks.SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+        *locks.AddLocks() = write.GetTxLocks(0);
+        for (const auto id : { TTestTxConfig::TxTablet0, TTestTxConfig::TxTablet1 }) {
+            locks.AddSendingShards(id);
+            locks.AddReceivingShards(id);
+        }
+        locks.SetArbiterColumnShard(TTestTxConfig::TxTablet1);
+        ForwardToTablet(Runtime, tabletId, Sender, commit.Release());
+        const auto prepared = WaitWriteReply();
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        return prepared.GetMinStep();
+    }
+
     TEvPrivate::TEvWriteIndex::TPtr TakeCompaction() {
         WriteAndCommit(TableId, { 0, 100 });
         TBlockEvents<TEvPrivate::TEvWriteIndex> publication(Runtime, [](const auto& ev) {
@@ -123,13 +205,15 @@ public:
         });
     }
 
-    void ExecutePlannedTruncate(const NOlap::TSnapshot& truncate) {
-        auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(truncate.GetPlanStep(), 0, TTestTxConfig::TxTablet0);
-        plan->Record.AddTransactions()->SetTxId(truncate.GetTxId());
-        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, plan.Release());
+    void WaitTruncateExecuted(const NOlap::TSnapshot& truncate) {
         Runtime.WaitFor("truncate executed", [&] {
             return Engine().GetTables().begin()->second->GetLastTruncate() == truncate;
         }, TDuration::Seconds(10));
+    }
+
+    void ExecutePlannedTruncate(const NOlap::TSnapshot& truncate) {
+        Plan(TTestTxConfig::TxTablet0, truncate.GetPlanStep(), { truncate.GetTxId() });
+        WaitTruncateExecuted(truncate);
     }
 
     void PersistTruncates(const std::vector<NOlap::TSnapshot>& snapshots) {
@@ -339,6 +423,95 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, TTestSchema::CopyTableTxBody(TableId, copyId, 2), shard.TxId++));
         const auto truncate = shard.Truncate(3);
         UNIT_ASSERT(!shard.ReadLockBrokenAt(truncate, copyId));
+    }
+
+    Y_UNIT_TEST(CommitSerializableReadWriteAfterTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId));
+        shard.WriteUnderLock(lockId);
+        shard.CheckCommitAbortsAfterTruncate(lockId);
+    }
+
+    Y_UNIT_TEST(CommitSerializableBlindWriteAfterTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.WriteUnderLock(lockId);
+        shard.Truncate();
+        const auto txId = shard.TxId++;
+        const NOlap::TSnapshot commit(ProposeCommit(shard.Runtime, shard.Sender, txId, {}, lockId), txId);
+        PlanWriteTx(shard.Runtime, shard.Sender, commit);
+        UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(commit), 10);
+    }
+
+    Y_UNIT_TEST(CommitSnapshotIsolatedReadAcrossTruncate) {
+        TTruncateShard shard({ .TableCount = 2, .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        auto reader = shard.RegisterLockingScan(lockId, shard.Snapshot, TableId, NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION);
+        UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
+        UNIT_ASSERT(!reader->IsError());
+        UNIT_ASSERT_VALUES_EQUAL(shard.SnapshotIsolatedReplace(lockId, TableId + 1), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        shard.Truncate();
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 1);
+        const auto txId = shard.TxId++;
+        PlanWriteTx(shard.Runtime, shard.Sender, { ProposeCommit(shard.Runtime, shard.Sender, txId, {}, lockId), txId });
+    }
+
+    Y_UNIT_TEST(CommitSnapshotIsolatedWriteAfterTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        UNIT_ASSERT_VALUES_EQUAL(shard.SnapshotIsolatedReplace(lockId), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        shard.CheckCommitAbortsAfterTruncate(lockId);
+    }
+
+    Y_UNIT_TEST(LateSnapshotIsolatedWriteAfterTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Truncate();
+        UNIT_ASSERT_VALUES_EQUAL(shard.SnapshotIsolatedReplace(shard.TxId++), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+    }
+
+    Y_UNIT_TEST(CommitDecisionSurvivesTruncateBeforeComplete) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId));
+        shard.WriteUnderLock(lockId);
+        const auto txId = shard.TxId++;
+        const auto minStep = ProposeCommit(shard.Runtime, shard.Sender, txId, {}, lockId);
+        const auto truncate = shard.ProposeTruncate();
+        const auto step = std::max(minStep.Val(), truncate.GetPlanStep());
+
+        auto commits = shard.BlockCommitCompletion();
+        shard.Plan(TTestTxConfig::TxTablet0, step, { txId, truncate.GetTxId() });
+        shard.WaitTruncateExecuted({ step, truncate.GetTxId() });
+        UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
+        commits.Stop().Unblock();
+        const auto result = shard.WaitWriteReply();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(CommitDistributedTransactionWithTruncatedSecondary) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        const auto lockId = shard.TxId++;
+        shard.ReadRows(*shard.StartLockingScan(lockId));
+        const ui64 secondary = TTestTxConfig::TxTablet0;
+        const ui64 arbiter = TTestTxConfig::TxTablet1;
+        shard.CreatePeer(arbiter);
+        const auto txId = shard.TxId++;
+        const auto secondaryMin = shard.PrepareParticipant(secondary, lockId, txId);
+        const auto arbiterMin = shard.PrepareParticipant(arbiter, lockId, txId);
+        const auto truncate = shard.Truncate();
+        const auto step = std::max({ secondaryMin, arbiterMin, truncate.GetPlanStep() + 1 });
+        shard.Plan(secondary, step, { txId });
+        shard.Plan(arbiter, step, { txId });
+
+        std::set<ui64> pending = { secondary, arbiter };
+        while (!pending.empty()) {
+            const auto record = shard.WaitWriteReply();
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), txId);
+            UNIT_ASSERT(pending.erase(record.GetOrigin()));
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        }
     }
 
     Y_UNIT_TEST(FullLoadRestoresVisibilityBetweenTruncates) {

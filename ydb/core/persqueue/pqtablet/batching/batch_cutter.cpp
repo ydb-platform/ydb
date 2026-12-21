@@ -140,7 +140,7 @@ std::expected<TVector<TReadResult>, TString> TKafkaBatchCutter::Cut(const TBatch
             }
             itemChunk.ClearMessageMeta();
             for (const auto& header : record.Headers) {
-                if (ydbSeqNo && &header == &record.Headers.back()) {
+                if (NKafka::IsYdbSeqNoHeader(header)) {
                     continue;
                 }
                 auto* meta = itemChunk.AddMessageMeta();

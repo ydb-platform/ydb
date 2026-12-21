@@ -317,6 +317,7 @@ Y_UNIT_TEST_SUITE(TBatchCutterTest) {
         for (size_t i = 0; i < batch.Records.size(); ++i) {
             auto& record = batch.Records[i];
             record.AddHeader(TString{NKafka::YDB_SEQ_NO_HEADER}, ToString(seqNos[i]));
+            record.AddHeader("after", "value");
             record.Length = record.Size(2)
                 - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(record.Length);
         }

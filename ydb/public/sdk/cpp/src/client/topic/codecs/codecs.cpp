@@ -145,7 +145,7 @@ TDecompressionResult TKafkaBatchCodec::DecompressData(const std::string& data) c
         });
         auto& messageMeta = result.Messages.back().MessageMeta;
         for (const auto& header : record.Headers) {
-            if (ydbSeqNo && &header == &record.Headers.back()) {
+            if (IsYdbSeqNoHeader(header)) {
                 continue;
             }
             messageMeta.emplace_back(KafkaBytesToString(header.Key), KafkaBytesToString(header.Value));
@@ -217,7 +217,7 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
         }
         if (!ctx.MessageMetadata.empty()) {
             for (const auto& [key, value] : ctx.MessageMetadata[i]) {
-                if (key != MESSAGE_ATTRIBUTE_KEY) {
+                if (key != MESSAGE_ATTRIBUTE_KEY && key != YDB_SEQ_NO_HEADER) {
                     record.AddHeader(TString{key}, TString{value});
                 }
             }

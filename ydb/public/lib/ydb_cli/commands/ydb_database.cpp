@@ -435,6 +435,10 @@ protected:
         NCms::TCmsClient client(driver);
         const auto& path = TargetDatabase(config);
         const bool removing = request.storage_units_to_remove_size() != 0;
+        // CMS remembers only the last AlterDatabase idempotency key per database.
+        // If a reply is lost, another alter can replace our key before we retry.
+        // Read the generation once and reuse it on every attempt so CMS rejects
+        // a stale retry instead of applying the same storage change twice.
         Ydb::Cms::GetDatabaseStatusResult before;
         const auto initial = client.GetDatabaseStatus(path, FillSettings(NCms::TGetDatabaseStatusSettings())).GetValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(initial);
@@ -447,6 +451,7 @@ protected:
         initial.SerializeTo(before);
         request.set_generation(before.generation());
         if (quotas) {
+            // AlterDatabase replaces the entire quota message. Preserve fields the user didn't set.
             request.mutable_database_quotas()->CopyFrom(before.database_quotas());
             quotas.Apply(*request.mutable_database_quotas());
         } else if (!removing) {

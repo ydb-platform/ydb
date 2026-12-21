@@ -1065,10 +1065,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 MKQL_ENSURE(table, "sanity check");
                 TBucket& buildBucket = state.Spiller.GetBuckets()[*smallestBucket];
 
-                auto pages = buildBucket.ReleaseInMemoryPages();
-                TMKQLVector<TPackResult> buildPages(std::make_move_iterator(pages.begin()),
-                                                   std::make_move_iterator(pages.end()));
-                table->BuildWith(Flatten(std::move(buildPages)));
+                table->BuildWith(Flatten(buildBucket.ReleaseInMemoryPages()));
                 AddBuildTable(*smallestBucket, *table);
                 MKQL_ENSURE(state.Spiller.GetBuckets()[*smallestBucket].Empty(), "this bucket should be empty now");
             }

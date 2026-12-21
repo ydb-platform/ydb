@@ -3459,6 +3459,41 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     }
 
+    Y_UNIT_TEST(TestBucketReleasesPagesInOrder) {
+        TScopedAlloc alloc(__LOCATION__);
+        TBucket bucket;
+        auto addPage = [](TBucket& dst, ui8 value) {
+            dst.BuildingPage.PackedTuples.push_back(value);
+            dst.BuildingPage.NTuples = 1;
+            UNIT_ASSERT(dst.DetatchBuildingPage());
+        };
+        auto checkNextPage = [](TBucket& src, ui8 expected) {
+            auto page = src.ReleaseAtMostOnePage();
+            UNIT_ASSERT(page);
+            UNIT_ASSERT_VALUES_EQUAL(page->PackedTuples.front(), expected);
+        };
+
+        for (ui8 value = 0; value < 6; ++value) {
+            addPage(bucket, value);
+        }
+        checkNextPage(bucket, 0);
+        TBucket moved(std::move(bucket));
+        UNIT_ASSERT(bucket.InMemoryPages().empty());
+        UNIT_ASSERT_VALUES_EQUAL(moved.InMemoryPages().size(), 5);
+        checkNextPage(moved, 1);
+        checkNextPage(moved, 2); // Compacts the vector after releasing half of the pages.
+        checkNextPage(moved, 3);
+        addPage(moved, 6);
+
+        auto remaining = moved.ReleaseInMemoryPages();
+        UNIT_ASSERT_VALUES_EQUAL(remaining.size(), 3);
+        for (size_t i = 0; i < remaining.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(remaining[i].PackedTuples.front(), static_cast<ui8>(i + 4));
+        }
+        UNIT_ASSERT(moved.Empty());
+        UNIT_ASSERT(!moved.ReleaseAtMostOnePage());
+    }
+
     TVector<ui64> FirstKeys(ui64 count) {
         TVector<ui64> keys(count);
         std::iota(keys.begin(), keys.end(), 0);

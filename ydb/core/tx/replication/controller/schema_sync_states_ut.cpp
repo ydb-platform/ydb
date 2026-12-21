@@ -509,7 +509,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         }
     }
 
-    // Index scans are confirmed like table scans; DONE keeps a table whose index scan is not confirmed.
+    // Index scans are confirmed like table scans; DONE lists a table whose finished index scan is not confirmed as not checked.
     Y_UNIT_TEST(DoneListsTableWithUnconfirmedIndexScan) {
         using TObject = NKikimrReplication::TSchemaSyncState;
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
@@ -539,8 +539,32 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             const auto object = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_ACTIVE);
             UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
             UNIT_ASSERT(!object->HasTargetId());
-            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Replica may be incomplete: initial scan not confirmed at DONE");
+            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Initial scan not checked: DONE before its completion was confirmed");
         }
+    }
+
+    // A target from before the upgrade has no InitialSyncDone: DONE before a round checks it lists it as not checked.
+    Y_UNIT_TEST(DoneListsPreUpgradeTargetAsNotChecked) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && env.SyncDoneTargets() == 1; }, "t scanned");
+
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Targets key '('('InitialSyncDone (Null))))))
+        ))", env.GetReplicationId(), TargetId(env, "/Root/src/t")));
+        env.RebootController();
+        UNIT_ASSERT_VALUES_EQUAL(env.SyncDoneTargets(), 0);
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        const auto object = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_ACTIVE);
+        UNIT_ASSERT_C(object.has_value(), env.Describe().ShortDebugString());
+        UNIT_ASSERT(!object->HasTargetId());
+        UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Initial scan not checked: DONE before its completion was confirmed");
     }
 
     // DONE before a round confirmed late's initial scan lists late with the reason; the confirmed t is not listed.
@@ -572,7 +596,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
             const auto object = FindObject(env, "/Root/src/late", TObject::OBJECT_STATE_ACTIVE);
             UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
             UNIT_ASSERT(!object->HasTargetId());
-            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Replica may be incomplete: initial scan not confirmed at DONE");
+            UNIT_ASSERT_VALUES_EQUAL(object->GetIssue(), "Initial scan not checked: DONE before its completion was confirmed");
         }
 
         env.Exec(env.Destination, TStringBuilder() << "DROP ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath << "`;");

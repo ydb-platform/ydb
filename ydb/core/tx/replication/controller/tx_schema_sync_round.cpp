@@ -827,8 +827,8 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     }
     // An object that never joined stays listed with its reason: nothing replicates it.
     static constexpr TStringBuf notJoined = "Not replicated: DONE before the object joined";
-    // A table whose initial scan was not confirmed may be incomplete on the replica: listed, unlinked from its target.
-    static constexpr TStringBuf notScanned = "Replica may be incomplete: initial scan not confirmed at DONE";
+    // Rounds confirm a bounded number of scans and DONE does not check the rest: listed, unlinked from its target.
+    static constexpr TStringBuf notScanned = "Initial scan not checked: DONE before its completion was confirmed";
     static constexpr TStringBuf notAdopted = "Replica may not follow this source: DONE before its legacy target was adopted";
     const auto rid = replication.GetId();
     auto& state = replication.GetSchemaSync();

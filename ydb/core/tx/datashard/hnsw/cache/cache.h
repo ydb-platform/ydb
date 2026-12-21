@@ -9,6 +9,8 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/library/actors/core/actor.h>
 
+#include <util/generic/vector.h>
+
 namespace NKikimr::NDataShard {
 
 struct TEvHnswCache {
@@ -21,6 +23,8 @@ struct TEvHnswCache {
         EvAcquired,
         EvForget,
         EvEvictIdleGraph,
+        EvCheckReclaimable,
+        EvReclaimableChecked,
         EvEnd,
     };
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_HNSW_CACHE));
@@ -66,6 +70,27 @@ struct TEvHnswCache {
         TString Key;
         ui32 LocalTid;
         TPathId IndexId;
+    };
+
+    struct TEvCheckReclaimable : NActors::TEventLocal<TEvCheckReclaimable, EvCheckReclaimable> {
+        struct TGraph {
+            TString Key;
+            ui32 LocalTid;
+            TPathId IndexId;
+        };
+
+        ui64 Sample = 0;
+        TVector<TGraph> Graphs;
+    };
+
+    struct TEvReclaimableChecked : NActors::TEventLocal<TEvReclaimableChecked, EvReclaimableChecked> {
+        struct TGraph {
+            TString Key;
+            bool Reclaimable;
+        };
+
+        ui64 Sample = 0;
+        TVector<TGraph> Graphs;
     };
 };
 

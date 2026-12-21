@@ -10,6 +10,8 @@
 #include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
+#include <yql/essentials/parser/pg_catalog/catalog.h>
+#include <yql/essentials/parser/pg_wrapper/interface/parser.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/v1/format/sql_format.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -434,11 +436,7 @@ using TSql2YqlResult = TTuple<
     /*IsOk=*/bool,
     /*Issues=*/TListType<char*>>;
 
-SIMPLE_UDF_WITH_OPTIONAL_ARGS(TSql2Yql, TSql2YqlResult(TAutoMap<char*>,
-                                                       TAutoMap<char*>,
-                                                       TAutoMap<char*>,
-                                                       TOptional<char*>), 1)
-try {
+static TUnboxedValue RunSql2Yql(const IValueBuilder* valueBuilder, const TUnboxedValuePod* args) try {
     NYqlLangModule::TSql2YqlInput input = {
         .Query = TString(args[0].AsStringRef()),
         .LangVersion = TString(args[1].AsStringRef()),
@@ -467,6 +465,32 @@ try {
     items[0] = TUnboxedValuePod(false);
     items[1] = listBuilder->Build();
     return tuple;
+}
+
+static void EnsurePostgisCatalog(const TStringRef& path) {
+    static const TString catalogPath = [path] {
+        NPg::TExtensionDesc postgis;
+        postgis.Name = "postgis";
+        postgis.InstallName = "$libdir/postgis-3";
+        postgis.SqlPaths.emplace_back(path);
+
+        NPg::SetSqlLanguageParser(NSQLTranslationPG::CreateSqlLanguageParser());
+        NPg::RegisterExtensions({postgis}, /*typesOnly=*/true, *NSQLTranslationPG::CreateExtensionSqlParser(), /*loader=*/nullptr);
+        NPg::GetSqlLanguageParser()->Freeze();
+        return TString(path);
+    }();
+    Y_ENSURE(TStringBuf(path) == catalogPath, "Cannot change the PostGIS catalog in a running job");
+}
+
+SIMPLE_UDF_WITH_OPTIONAL_ARGS(TSql2Yql, TSql2YqlResult(TAutoMap<char*>,
+                                                       TAutoMap<char*>,
+                                                       TAutoMap<char*>,
+                                                       TOptional<char*>,
+                                                       TOptional<char*>), 2) {
+    if (args[4]) {
+        EnsurePostgisCatalog(args[4].AsStringRef());
+    }
+    return RunSql2Yql(valueBuilder, args);
 }
 
 SIMPLE_MODULE(TYqlLangModule,

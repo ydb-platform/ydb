@@ -389,7 +389,7 @@ void VerifyTokenPreparationExpiry(ui64 preparationSeconds) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
-    Y_UNIT_TEST(DiscoverySupportsDedicatedStorageWithoutDowngrade) {
+    Y_UNIT_TEST(DiscoveryRejectsDedicatedStorage) {
         TWireService service;
         service.DedicatedStorage = true;
         TString endpoint;
@@ -399,11 +399,9 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         const auto result = Await<TInventoryResult>([&](auto completed) {
             clients->Discover({endpoint, "a", 1}, std::move(completed));
         });
-        UNIT_ASSERT_C(result.Rpc.Success, result.Rpc.Status);
-        UNIT_ASSERT_VALUES_EQUAL(result.Endpoints.size(), 1);
-        const auto capture = service.ReadCapture();
-        UNIT_ASSERT(!capture.Config.all().has_add_blob_storage_and_domains_config());
-        UNIT_ASSERT_VALUES_EQUAL(capture.Discovery.database(), "/DedicatedRoot");
+        UNIT_ASSERT(result.Rpc.SdkStatus == NYdb::EStatus::PRECONDITION_FAILED);
+        UNIT_ASSERT(result.Endpoints.empty());
+        UNIT_ASSERT(service.ReadCapture().Discovery.database().empty());
         clients->Stop();
     }
 
@@ -578,10 +576,6 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
             "config: {storage_pool_types: [{kind: hdd}], " + names + "}"), "/Modern");
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase(
             "config: {storage_pool_types: [{kind: hdd}], domains_config: {domain: [{name: Old}]}}"), "/Old");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {" + names + "}",
-            "config: {storage_pool_types: [{kind: hdd}]}"), "/Modern");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {storage_pool_types: [], " + names + "}",
-            "config: {storage_pool_types: [{kind: hdd}]}"), "/Old");
     }
 
     Y_UNIT_TEST(DiscoveryIncludesPlaintextIpAliasesAndChecksTheirIdentity) {
@@ -625,11 +619,9 @@ Y_UNIT_TEST_SUITE(TSkipperYdbClients) {
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domains_config: {domain: [{name: Other}]}}"), "/Other");
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {}"), "/Root");
         UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domain_name: Modern}"), "/Modern");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {}", "config: {domain_name: StorageRoot}"), "/StorageRoot");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domain_name: MainRoot}", "config: {domain_name: StorageRoot}"), "/MainRoot");
-        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domains_config: {security_config: {}}}",
-            "config: {domains_config: {domain: [{name: StorageRoot}]}}"), "/Root");
-        for (const TString yaml : {"config: []", "config: {domains_config: {domain: [{name: a}, {name: b}]}}",
+        UNIT_ASSERT_VALUES_EQUAL(DiscoveryDatabase("config: {domains_config: {security_config: {}}}"), "/Root");
+        for (const TString yaml : {"config: []", "config: {}\n---\nconfig: {domain_name: StorageRoot}",
+                "config: {domains_config: {domain: [{name: a}, {name: b}]}}",
                 "config: {domains_config: {domain: [{name: 'bad/path'}]}}", "!!broken secret"})
         {
             UNIT_ASSERT_EXCEPTION_CONTAINS(DiscoveryDatabase(yaml), yexception, "INVALID_DISCOVERY_CONFIG");

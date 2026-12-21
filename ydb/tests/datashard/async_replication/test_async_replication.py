@@ -165,6 +165,10 @@ class TestAsyncReplicationBase(MulticlusterTestBase):
         assert wait_for(lambda: DMLOperations(destination).table_exists(table_name), timeout_seconds=100), \
             "Destination placeholder was not created"
 
+        self.backup_restore_table(table_name, table_path, export_args, import_args)
+        destination.query(f"ALTER ASYNC REPLICATION `replication_{table_name}` SET (STATE = 'STANDBY')")
+
+    def backup_restore_table(self, table_name, table_path, export_args=(), import_args=()):
         bucket = f"replication-{self.hash_short}"
         boto3.client(
             "s3", endpoint_url=os.environ["S3_ENDPOINT"],
@@ -172,7 +176,6 @@ class TestAsyncReplicationBase(MulticlusterTestBase):
         ).create_bucket(Bucket=bucket)
         self.run_s3_operation(self.clusters[0], "export", bucket, table_path, table_name, export_args)
         self.run_s3_operation(self.clusters[1], "import", bucket, table_name, table_path, import_args)
-        destination.query(f"ALTER ASYNC REPLICATION `replication_{table_name}` SET (STATE = 'STANDBY')")
 
 
 class TestAsyncReplication(TestAsyncReplicationBase):
@@ -703,6 +706,105 @@ class TestAsyncReplicationLocalIndex(TestAsyncReplicationBase):
         source.query(f'INSERT INTO `{table_name}` (`key`, `value`) VALUES (1, "a"), (2, "b")')
         assert wait_for(lambda: sorted(row.key for row in destination.query(
             f"SELECT `key` FROM `{table_name}`")) == [1, 2], timeout_seconds=100), "Data was not replicated"
+
+
+class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
+    source_fpp = 0.05
+
+    @classmethod
+    def build_cluster(cls):
+        # SWITCHOVER requires an explicitly configured cluster administrator.
+        return super().build_cluster(default_clusteradmin="root@builtin")
+
+    @classmethod
+    def get_disabled_feature_flags(cls):
+        return super().get_disabled_feature_flags() + ["enable_local_index_as_scheme_object", "enable_async_replication_schema_changes"]
+
+    @classmethod
+    def get_extra_grpc_services(cls):
+        return ["replication"]
+
+    def setup_method(self):
+        super().setup_method()
+        self.table_name = f"bloom_prefix_{self.hash_short}"
+        self.table_path = f"{self.get_database()}/{self.table_name}"
+        self.source = Query.create(self.get_database(), self.get_endpoint(self.clusters[0]))
+        self.destination = Query.create(self.get_database(), self.get_endpoint(self.clusters[1]))
+        self.create_table(self.source, self.source_fpp)
+
+    def create_table(self, db, fpp):
+        db.query(f"""
+            CREATE TABLE `{self.table_path}` (
+                k1 Uint64, k2 Uint64, k3 Uint64,
+                PRIMARY KEY (k1, k2, k3),
+                INDEX bloom_idx LOCAL USING bloom_filter ON (k1, k2)
+                    WITH (false_positive_probability = {fpp})
+            ) WITH (KEY_BLOOM_FILTER = DISABLED)
+        """)
+        db.query(f"INSERT INTO `{self.table_path}` (k1, k2, k3) VALUES (1, 2, 1)")
+
+    def teardown_method(self):
+        for db in (self.source, self.destination):
+            db.pool.stop()
+            db.driver.stop()
+
+    def assert_destination_bloom_filter(self, expected_fpp):
+        description = self.describe(self.clusters[1], self.table_path)
+        assert [
+            (index["name"], index["index_columns"], index["local_bloom_filter_index"].get("false_positive_probability"))
+            for index in description.get("indexes", []) if "local_bloom_filter_index" in index
+        ] == [("idx_bloom_2", ["k1", "k2"], expected_fpp)], description
+        assert description.get("key_bloom_filter") == "DISABLED", description
+
+    def destination_keys(self):
+        return [row.k3 for row in self.destination.query(f"SELECT k3 FROM `{self.table_path}` ORDER BY k3")]
+
+    def test_backup_restore_with_disabled_key_bloom_filter(self):
+        self.backup_restore_table(self.table_name, self.table_path)
+        self.assert_destination_bloom_filter(self.source_fpp)
+        assert self.destination_keys() == [1]
+
+    @pytest.mark.parametrize("bootstrap", ["initial_scan", "backup_restore", "switchover"])
+    def test_async_replication(self, bootstrap):
+        expected_fpp = self.source_fpp
+        if bootstrap == "switchover":
+            expected_fpp = 0.01
+            self.create_table(self.destination, expected_fpp)
+        setting = {
+            "initial_scan": "INITIAL_SCAN = TRUE",
+            "backup_restore": "INITIAL_SCAN = FALSE",
+            "switchover": "BOOTSTRAP = 'SWITCHOVER'",
+        }[bootstrap]
+        statement = f"""
+            CREATE ASYNC REPLICATION `replication_{self.table_name}`
+            FOR `{self.table_path}` AS `{self.table_path}`
+            WITH (
+                CONNECTION_STRING = 'grpc://{self.get_endpoint(self.clusters[0])}/?database={self.get_database()}',
+                {setting}
+            )
+        """
+        if bootstrap == "switchover":
+            cluster = self.clusters[1]
+            with ydb.Driver(endpoint=self.get_endpoint(cluster), database=self.get_database(),
+                            credentials=ydb.AuthTokenCredentials(cluster.config.default_clusteradmin)) as driver:
+                driver.wait(timeout=20)
+                with ydb.QuerySessionPool(driver) as pool:
+                    pool.execute_with_retries(statement)
+        else:
+            self.destination.query(statement)
+        if bootstrap == "backup_restore":
+            self.seed_destination_from_dump(self.table_name, self.table_path, self.source, self.destination)
+        elif bootstrap == "switchover":
+            assert wait_for(lambda: self.describe(self.clusters[0], self.table_path).get("changefeeds"),
+                            timeout_seconds=100), "Source stream was not created"
+        else:
+            destination_dml = DMLOperations(self.destination)
+            assert wait_for(lambda: destination_dml.table_exists(self.table_name), timeout_seconds=100), \
+                "Destination table was not created"
+
+        self.source.query(f"INSERT INTO `{self.table_path}` (k1, k2, k3) VALUES (1, 2, 2)")
+        assert wait_for(lambda: self.destination_keys() == [1, 2], timeout_seconds=100), "Data was not replicated"
+        self.assert_destination_bloom_filter(expected_fpp)
 
 
 class TestPgAsyncReplication(TestPgBase, TestAsyncReplicationBase):

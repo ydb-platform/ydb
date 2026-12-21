@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListFlatMap(values, ($items) -> (YQL::Iterator($items)))) AS value
+FROM
+    Input
+;

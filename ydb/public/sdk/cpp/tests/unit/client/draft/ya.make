@@ -25,6 +25,7 @@ SRCS(
     ydb_keyvalue_ut.cpp
     ydb_replication_ut.cpp
     ydb_scripting_response_headers_ut.cpp
+    ydb_tablet_ut.cpp
     ydb_view_ut.cpp
     ydb_udf_ut.cpp
 )

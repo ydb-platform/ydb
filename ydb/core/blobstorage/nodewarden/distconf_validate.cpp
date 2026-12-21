@@ -578,6 +578,9 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.HasCompressedStorageYaml()) {
+            return UnsupportedStorageYaml;
+        }
         if (config.HasDataCenterStates()) {
             std::expected<TDataCenterStates, TString> states = ParseDataCenterStates(config.GetDataCenterStates());
             if (!states) {

@@ -1,0 +1,5 @@
+SELECT
+    AsDict(AsTuple(0L, 7L), AsTuple(2L, 7L)) AS dictionary
+FROM
+    Input
+;

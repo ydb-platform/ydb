@@ -358,16 +358,19 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(ExportTest) {
-    Y_UNIT_TEST_F(ExpandExternalDataSources, TExportFixture) {
+    Y_UNIT_TEST_F(ExpandExternalDataSourcesAndCoordinationNodes, TExportFixture) {
         for (const bool nfs : {false, true}) {
             Service<TSchemeImpl>()
                 .ExpectListDirectory(GetDatabase())
                 .ExpectChild(GetDatabase(), "nested", Ydb::Scheme::Entry::DIRECTORY)
                 .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE)
+                .ExpectChild(GetDatabase(), "skip_node", Ydb::Scheme::Entry::COORDINATION_NODE)
                 .ExpectListDirectory(GetDatabase() + "/nested")
+                .ExpectChild(GetDatabase() + "/nested", "coord", Ydb::Scheme::Entry::COORDINATION_NODE)
                 .ExpectChild(GetDatabase() + "/nested", "source", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE);
             auto& service = Service<TExportImpl>();
             service.ExpectCommonDstPrefix("/dst")
+                .ExpectItem(GetDatabase() + "/nested/coord", nfs ? "" : "/dst/nested/coord")
                 .ExpectItem(GetDatabase() + "/nested/source", nfs ? "" : "/dst/nested/source");
 
             TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "export"};

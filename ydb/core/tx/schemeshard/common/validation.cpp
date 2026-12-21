@@ -108,7 +108,9 @@ bool IsValidTableKey(TConstArrayRef<TCell> cells, TConstArrayRef<NScheme::TTypeI
         if (NScheme::HasUnexpectedValueSize(cell, type)) {
             return false;
         }
-        if (type.GetTypeId() == NScheme::NTypeIds::Bool && static_cast<ui8>(cell.AsBuf().front()) > 1) {
+        if (type.GetTypeId() == NScheme::NTypeIds::Bool
+            && cell.AsValue<ui8>() > 1)
+        {
             return false;
         }
         if (type.GetTypeId() == NScheme::NTypeIds::Pg

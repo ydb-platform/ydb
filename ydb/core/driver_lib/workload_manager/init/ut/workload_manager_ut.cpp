@@ -4,7 +4,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/library/actors/core/actorsystem.h>
-#include <ydb/services/workload_manager/actors/resource_pool_guard.h>
+#include <ydb/services/workload_manager/actors/resource_pool_registry.h>
 #include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/service/service.h>
 
@@ -61,7 +61,7 @@ namespace NKikimr {
                 UNIT_ASSERT(ids.insert(id).second);
             }
             UNIT_ASSERT(ids.contains(NWorkloadManager::MakeWorkloadManagerStateActorId(nodeId)));
-            UNIT_ASSERT(ids.contains(NWorkloadManager::MakeResourcePoolGuardId(nodeId)));
+            UNIT_ASSERT(ids.contains(NWorkloadManager::MakeResourcePoolRegistryId(nodeId)));
             UNIT_ASSERT(ids.contains(NWorkloadManager::MakeServiceId(nodeId)));
         }
 

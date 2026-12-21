@@ -5,7 +5,7 @@
 #include <ydb/core/testlib/basics/runtime.h>
 
 #include <ydb/services/workload_manager/actors/actors.h>
-#include <ydb/services/workload_manager/actors/resource_pool_guard.h>
+#include <ydb/services/workload_manager/actors/resource_pool_registry.h>
 #include <ydb/services/workload_manager/service/service.h>
 #include <ydb/services/workload_manager/service/workload_service_impl.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
@@ -39,41 +39,41 @@ TEvPrivate::TEvCpuLoadResponse::TPtr FetchCpuInfo(TIntrusivePtr<IYdbSetup> ydb) 
 
 class TSchedulerProbe: public TActor<TSchedulerProbe> {
 public:
-    TSchedulerProbe(TActorId scheduler, TActorId edge, TActorId guard)
+    TSchedulerProbe(TActorId scheduler, TActorId edge, TActorId registry)
         : TActor(&TThis::StateWork)
         , Scheduler(scheduler)
         , Edge(edge)
-        , Guard(guard)
+        , Registry(registry)
     {
     }
 
 private:
     STFUNC(StateWork) {
-        if (ev->Sender == Guard && ev->GetTypeRewrite() == NKqp::NScheduler::TEvAddPool::EventType) {
+        if (ev->Sender == Registry && ev->GetTypeRewrite() == NKqp::NScheduler::TEvAddPool::EventType) {
             const auto* msg = ev->Get<NKqp::NScheduler::TEvAddPool>();
-            Send(Edge, new NKqp::NScheduler::TEvAddPool(msg->DatabaseId, msg->PoolId, msg->StopRemoving));
+            Send(Edge, new NKqp::NScheduler::TEvAddPool(msg->DatabaseId, msg->PoolId, msg->Params));
         }
         Send(ev->Forward(Scheduler));
     }
 
     const TActorId Scheduler;
     const TActorId Edge;
-    const TActorId Guard;
+    const TActorId Registry;
 };
 
 class TDatabaseWatchProbe: public TActor<TDatabaseWatchProbe> {
 public:
-    TDatabaseWatchProbe(TActorId cache, TActorId guard, TActorId edge)
+    TDatabaseWatchProbe(TActorId cache, TActorId registry, TActorId edge)
         : TActor(&TThis::StateWork)
         , Cache(cache)
-        , Guard(guard)
+        , Registry(registry)
         , Edge(edge)
     {
     }
 
 private:
     STFUNC(StateWork) {
-        if (ev->Sender == Guard) {
+        if (ev->Sender == Registry) {
             switch (ev->GetTypeRewrite()) {
                 case TEvTxProxySchemeCache::EvWatchPathId: {
                     const auto* msg = ev->Get<TEvTxProxySchemeCache::TEvWatchPathId>();
@@ -89,7 +89,7 @@ private:
     }
 
     const TActorId Cache;
-    const TActorId Guard;
+    const TActorId Registry;
     const TActorId Edge;
 };
 
@@ -104,24 +104,69 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
         const auto scheduler = NKqp::MakeKqpSchedulerServiceId(node);
         // Observe AddPool at the scheduler boundary. DDL uses the normal query path.
         const auto original = runtime.GetLocalServiceId(scheduler);
-        const auto guard = runtime.Register(CreateResourcePoolGuard());
-        runtime.RegisterService(scheduler, runtime.Register(new TSchedulerProbe(original, edge, guard)));
+        const auto registry = runtime.GetLocalServiceId(MakeResourcePoolRegistryId(node));
+        UNIT_ASSERT(registry);
+        const auto computeScheduler = runtime.GetAppData(0).KqpComputeScheduler;
+        UNIT_ASSERT(computeScheduler);
+        runtime.RegisterService(scheduler, runtime.Register(new TSchedulerProbe(original, edge, registry)));
         const TString databaseId = "/Root";
-        const TString poolId = "guard_test";
-        runtime.Send(guard, edge, new TEvTrackPool(databaseId, poolId));
-        runtime.Send(guard, edge, new TEvTrackPool(databaseId, poolId));
+        const TString poolId = "registry_test";
+        runtime.Send(registry, edge, new TEvTrackPool(databaseId, poolId));
+        runtime.Send(registry, edge, new TEvTrackPool(databaseId, poolId));
 
-        for (size_t i = 0; i < 2; ++i) {
-            TSampleQueries::CheckSuccess(ydb->ExecuteQuery("CREATE RESOURCE POOL guard_test WITH (CONCURRENT_QUERY_LIMIT=1);"));
+        auto expectReadLimit = [&](std::optional<TDuration> expected) {
+            ydb->WaitFor(FUTURE_WAIT_TIMEOUT, "scheduler pool update", [&](TString& error) {
+                const auto tree = computeScheduler->GetStaticTree();
+                const auto* db = tree->GetDatabase(databaseId);
+                const auto* pool = db ? db->GetPool(poolId) : nullptr;
+                if (!expected) {
+                    error = "Pool still registered";
+                    return !pool;
+                }
+                if (!pool) {
+                    error = "Pool not registered";
+                    return false;
+                }
+                error = TStringBuilder() << "Expected read limit " << *expected << ", got " << pool->GetReadLimit();
+                return pool->GetReadLimit() == *expected;
+            });
+        };
+
+        for (const int cpuLimit : { 50, 30 }) {
+            TSampleQueries::CheckSuccess(ydb->ExecuteQuery(
+                TStringBuilder() << "CREATE RESOURCE POOL registry_test WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=" << cpuLimit << ");"));
             auto event = runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(edge, FUTURE_WAIT_TIMEOUT);
             UNIT_ASSERT(event);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->DatabaseId, databaseId);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->PoolId, poolId);
-            UNIT_ASSERT(event->Get()->StopRemoving);
-            TSampleQueries::CheckSuccess(ydb->ExecuteQuery("DROP RESOURCE POOL guard_test;"));
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->Params.TotalCpuLimitPercentPerNode, cpuLimit);
+            expectReadLimit(TDuration::MilliSeconds(cpuLimit * 10));
+            ydb->ExecuteSchemeQuery("ALTER RESOURCE POOL registry_test SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=25);");
+            expectReadLimit(TDuration::MilliSeconds(250));
+            TSampleQueries::CheckSuccess(ydb->ExecuteQuery("DROP RESOURCE POOL registry_test;"));
+            expectReadLimit(std::nullopt);
         }
-        runtime.Send(guard, edge, new TEvents::TEvPoison);
         runtime.RegisterService(scheduler, original);
+    }
+
+    Y_UNIT_TEST(RegistrySubscriptionWithoutTracking) {
+        auto ydb = TYdbSetupSettings().Create();
+        auto& runtime = *ydb->GetRuntime();
+        const auto registry = MakeResourcePoolRegistryId(runtime.GetNodeId(0));
+        const auto edge = runtime.AllocateEdgeActor();
+        auto subscribe = [&] {
+            runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", "ordinary_pool"));
+            return runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+        };
+        auto missing = subscribe();
+        UNIT_ASSERT(missing && !missing->Get()->Config);
+        ydb->ExecuteSchemeQuery("CREATE RESOURCE POOL ordinary_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        auto created = subscribe();
+        UNIT_ASSERT(created && created->Get()->Config);
+        UNIT_ASSERT_VALUES_EQUAL(created->Get()->Config->TotalCpuLimitPercentPerNode, 20);
+        ydb->ExecuteSchemeQuery("DROP RESOURCE POOL ordinary_pool;");
+        auto removed = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(removed && !removed->Get()->Config);
     }
 
     Y_UNIT_TEST(TrackPoolAfterTenantRecreation) {
@@ -138,31 +183,40 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
                        });
         auto& runtime = *ydb->GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        // Keep the guard on the static node across tenant deletion and recreation.
-        const auto guard = runtime.Register(CreateResourcePoolGuard());
+        // Keep the registry on the static node across tenant deletion and recreation.
+        const auto registry = runtime.Register(CreateResourcePoolRegistry());
         const auto cache = runtime.GetLocalServiceId(MakeSchemeCacheID());
-        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TDatabaseWatchProbe(cache, guard, edge)));
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.Register(new TDatabaseWatchProbe(cache, registry, edge)));
 
         ydb->CreateDedicatedTenant(database, unitKind);
         ydb->CreateResourcePool(database, "my_pool", {});
-        runtime.Send(guard, edge, new TEvTrackPool(database, "my_pool"));
+        runtime.Send(registry, edge, new TEvTrackPool(database, "my_pool"));
         auto first = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvWatchPathId>(edge, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(first);
 
+        const auto subscriber = runtime.AllocateEdgeActor();
+        runtime.Send(registry, subscriber, new TEvSubscribeOnPoolChanges(database, "my_pool"));
+        auto created = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(created && created->Get()->Config);
         ydb->DropDedicatedTenant(database);
         auto removed = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvWatchRemove>(edge, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(removed);
         UNIT_ASSERT_VALUES_EQUAL(removed->Get()->Key, first->Get()->Key);
+        auto dropped = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(dropped && !dropped->Get()->Config);
+        runtime.Send(registry, subscriber, new TEvSubscribeOnPoolChanges(database, "my_pool"));
+        auto confirmed = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(confirmed && !confirmed->Get()->Config);
 
         ydb->CreateDedicatedTenant(database, unitKind);
-        runtime.Send(guard, edge, new TEvTrackPool(database, "my_pool"));
+        runtime.Send(registry, edge, new TEvTrackPool(database, "my_pool"));
         auto second = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvWatchPathId>(edge, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(second);
         UNIT_ASSERT_UNEQUAL(second->Get()->PathId, first->Get()->PathId);
         UNIT_ASSERT_UNEQUAL(second->Get()->Key, first->Get()->Key);
 
         runtime.RegisterService(MakeSchemeCacheID(), cache);
-        runtime.Send(guard, edge, new TEvents::TEvPoison);
+        runtime.Send(registry, edge, new TEvents::TEvPoison);
     }
 
     Y_UNIT_TEST(TestPoolFetcher) {

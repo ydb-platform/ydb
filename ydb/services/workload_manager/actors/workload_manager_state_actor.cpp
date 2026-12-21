@@ -1,4 +1,4 @@
-#include "resource_pool_guard.h"
+#include "resource_pool_registry.h"
 #include "workload_manager_state_actor.h"
 
 #include <ydb/core/base/appdata.h>
@@ -48,7 +48,7 @@ void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, con
     if (databaseId && poolId) {
         const auto sender = NActors::TActivationContext::AsActorContext().SelfID;
         NActors::TActivationContext::Send(
-            new NActors::IEventHandle(MakeResourcePoolGuardId(sender.NodeId()), sender, new TEvTrackPool(databaseId, poolId)));
+            new NActors::IEventHandle(MakeResourcePoolRegistryId(sender.NodeId()), sender, new TEvTrackPool(databaseId, poolId)));
     }
 }
 

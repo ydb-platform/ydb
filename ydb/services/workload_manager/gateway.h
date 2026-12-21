@@ -23,18 +23,21 @@ class IGateway {
 public:
     virtual ~IGateway() = default;
 
-    /// Ask WLM to track a resource pool by name on this node. WLM normally starts
-    /// tracking a pool lazily, for example when a user selects it for a query or a
-    /// WLM classifier selects it. A pool used only by background work can therefore
-    /// miss the trigger for registration with the local CPU scheduler.
+    /// Track a resource pool by name in the local resource pool registry.
     ///
-    /// Call once per (databaseId, poolId). The guard watches the pool path and
-    /// requests registration when it discovers the pool, including after deletion
-    /// and recreation. Repeated calls share the same watch. Registration is
-    /// asynchronous, so GetReadQuery may still return an empty result on return.
+    /// Currently, WLM discovers resource pools lazily through user queries
+    /// and classifiers. Until automatic pool discovery is implemented,
+    /// background consumers must explicitly call TrackPool to ensure
+    /// their pools are registered with the local CPU scheduler.
     ///
-    /// TODO: Drive WLM pool discovery from SchemeShard lifecycle notifications
-    /// via SchemeBoard so background consumers no longer need this explicit call.
+    /// Call once per (databaseId, poolId) on each node. Repeated calls
+    /// are idempotent. The registry tracks the pool across deletion
+    /// and recreation.
+    ///
+    /// Registration is asynchronous. GetReadQuery may return an empty
+    /// result until registration completes.
+    ///
+    /// TODO: Remove this method once automatic pool discovery is implemented.
     virtual void TrackPool(const TString& databaseId, const TString& poolId) = 0;
 
     /// Creates a classifier for queries.

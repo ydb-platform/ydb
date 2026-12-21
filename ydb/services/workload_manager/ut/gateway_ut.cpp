@@ -2,7 +2,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 
-#include <ydb/services/workload_manager/actors/resource_pool_guard.h>
+#include <ydb/services/workload_manager/actors/resource_pool_registry.h>
 #include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway.h>
@@ -54,8 +54,8 @@ struct TGatewayFixture: public NUnitTest::TBaseFixture {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(WorkloadManagerGateway) {
-    Y_UNIT_TEST_F(TrackPoolRoutesToLocalGuard, TGatewayFixture) {
-        Runtime.RegisterService(MakeResourcePoolGuardId(Runtime.GetNodeId(0)), StateActorEdge);
+    Y_UNIT_TEST_F(TrackPoolRoutesToLocalRegistry, TGatewayFixture) {
+        Runtime.RegisterService(MakeResourcePoolRegistryId(Runtime.GetNodeId(0)), StateActorEdge);
         Runtime.RunCall([&] {
             Gateway->TrackPool(TEST_DB, "pool");
             return true;

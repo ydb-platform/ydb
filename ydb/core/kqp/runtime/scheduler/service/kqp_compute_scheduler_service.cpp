@@ -167,10 +167,10 @@ public:
 
     void Handle(TEvAddPool::TPtr& ev) {
         const auto& msg = *ev->Get();
-        EnsurePoolRegistered(msg.DatabaseId, msg.PoolId, msg.Params, msg.Weight, msg.StopRemoving);
+        EnsurePoolRegistered(msg.DatabaseId, msg.PoolId, msg.Params, msg.Weight);
     }
 
-    void EnsurePoolRegistered(const TString& databaseId, const TString& poolId, const NResourcePool::TPoolSettings& params = {}, double weight = 1., bool stopRemoving = false) {
+    void EnsurePoolRegistered(const TString& databaseId, const TString& poolId, const NResourcePool::TPoolSettings& params = {}, double weight = 1.) {
         if (!IsValidWeight(weight) || poolId.empty()) {
             YDB_LOG_ERROR("Rejected invalid pool registration", {"database", databaseId}, {"pool", poolId}, {"weight", weight});
             return;
@@ -181,10 +181,6 @@ public:
         const NHdrf::TFullPoolId fullPoolId{databaseId, poolId};
         auto [it, inserted] = PoolSubscriptions.try_emplace(fullPoolId);
         if (!inserted) {
-            if (stopRemoving) {
-                // A pending removal confirmation may refer to a previous pool at the same path.
-                it->second.IsFirstRemoval = false;
-            }
             return;
         }
 
@@ -197,7 +193,7 @@ public:
             {"attrs", attrs});
 
         ApplyPoolConfig(databaseId, poolId, attrs);
-        Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
+        Send(NWorkloadManager::MakeResourcePoolRegistryId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
     }
 
     void Handle(TEvRemovePool::TPtr&) {
@@ -228,9 +224,9 @@ public:
                 {"attrs", attrs});
         } else if (poolIt != PoolSubscriptions.end()) {
             if (!poolIt->second.IsFirstRemoval) {
-                // The first removal - try to re-subscribe in case it's just the pool removal from cache.
+                // Re-subscribe to check whether the pool was recreated.
                 poolIt->second.IsFirstRemoval = true;
-                Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
+                Send(NWorkloadManager::MakeResourcePoolRegistryId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
             } else {
                 // The second removal - the pool was really removed.
                 PoolSubscriptions.erase(poolIt);

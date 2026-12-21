@@ -7946,7 +7946,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     map["PgIsUnknown"] = std::bind(&ExpandPgIsUnknown, _1, _2);
     map["PgCast"] = std::bind(&OptimizePgCastOverPgConst, _1, _2);
 
-    map["Ensure"] = [](const TExprNode::TPtr& node, TExprContext& /*ctx*/, TOptimizeContext& /*optCtx*/) {
+    map["Ensure"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
         TCoEnsure self(node);
         TMaybeNode<TCoBool> pred;
         if (self.Predicate().Maybe<TCoJust>()) {
@@ -7957,7 +7957,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
 
         if (pred && FromString<bool>(pred.Cast().Literal().Value())) {
             YQL_CLOG(DEBUG, Core) << node->Content() << " with literal True";
-            return self.Value().Ptr();
+            return KeepWorld(self.Value().Ptr(), *node, ctx, *optCtx.Types);
         }
         return node;
     };

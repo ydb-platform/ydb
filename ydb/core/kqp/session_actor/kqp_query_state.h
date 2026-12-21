@@ -178,7 +178,11 @@ public:
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
+    // The cache record the plan came from; empty when the cache keeps nothing under its UID.
     TQueryCacheEntryToken PublishedEntry;
+
+    bool HasCachedQueryId() const { return !PublishedEntry.expired(); }
+
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;

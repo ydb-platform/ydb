@@ -462,21 +462,16 @@ private:
 };
 
 class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
-    enum class EWrite { Skip, Publish, DiscardRejected };
     enum class EWaitForUid { None, ClientPrepares, AllPrepares };
 
+    // Everything one compile result does with the cache, decided at once: a single write, applied
+    // atomically by the cache, and how the requests that need a published UID proceed.
     struct TCachePublication {
-        EWrite Write = EWrite::Skip;
-        ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
+        std::optional<TQueryCacheWrite> Write;
         EWaitForUid WaitForUid = EWaitForUid::None;
-        bool KeepSourceIfCurrent = false;
-        // V2: an uncacheable result keeps its query under the UID; see KeepQueryOnly.
-        bool KeepQuery = false;
-        bool ClientGetsUid = false;
         bool ExplicitPrepare = false;
         bool RetryUnpublishedPrepare = false;
         bool AttachReplayWithoutPublication = false;
-        TPlanDeliveries Deliveries;
 
         bool NeedsPublishedUid(const TKqpCompileRequest& request) const {
             return (WaitForUid == EWaitForUid::AllPrepares && request.CompileSettings.IsQueryActionPrepare)
@@ -486,64 +481,100 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
 
     // The V1 compatibility rules can be removed once the V2 rollout is complete.
     TCachePublication DecideCachePublication(const TKqpCompileRequest& active, const TKqpRequestsQueue::TJoinable& waiting,
-        bool allowCache, bool stale, bool tableClash) const
+        const TKqpCompileResult& result, const TOptimizerCacheOutput& output, bool stale, bool tableClash) const
     {
+        const auto& attempt = active.Attempt;
+        const bool allowCache = result.AllowCache;
         TCachePublication rule;
         rule.ExplicitPrepare = active.IsClientPrepare();
         bool insertOnMiss = active.CompileSettings.KeepInCache;
-        if (allowCache && !tableClash) {
-            rule.Write = EWrite::Publish;
-        }
 
-        if (CompileCacheV2) {
-            const auto countDelivery = [&](const TKqpCompileRequest& request) {
-                if (!request.IsRecompile && !request.CompileSettings.IsWarmupCompilation) {
-                    ++rule.Deliveries.Count;
-                    rule.Deliveries.RefreshTtl |= request.CompileSettings.KeepInCache;
-                }
-            };
-            // A PREPARE and an EXECUTE kept in cache return the UID to the client.
-            const auto getsUid = [](const TKqpCompileRequest& request) {
-                return request.IsClientPrepare()
-                    || (request.CompileSettings.KeepInCache && !request.CompileSettings.IsWarmupCompilation);
-            };
-            if (active.IsIntrestedInResult()) {
-                countDelivery(active);
-                rule.ClientGetsUid = getsUid(active);
-            }
-            for (auto it : waiting) {
-                countDelivery(*it);
-                rule.ExplicitPrepare |= it->IsClientPrepare();
-                rule.ClientGetsUid |= getsUid(*it);
-            }
-            insertOnMiss = insertOnMiss || rule.ExplicitPrepare;
-            rule.WaitForUid = EWaitForUid::ClientPrepares;
-            rule.RetryUnpublishedPrepare = active.IsClientPrepare() && (active.Attempt.Source
-                || (stale && allowCache && !tableClash));
-            const bool canShare = active.CanShareCompilation();
-            const bool uncacheable = !allowCache && !tableClash && !active.Attempt.RevalidatePgCompatibility;
-            rule.KeepSourceIfCurrent = !stale && active.Attempt.Source && (!canShare || uncacheable);
-            rule.KeepQuery = !stale && uncacheable && !active.Attempt.HasExecutionSettingsOverride;
-            if (active.Attempt.HasExecutionSettingsOverride) {
-                rule.Write = EWrite::Skip;
-            } else if (!stale && uncacheable && (canShare || (!active.Attempt.Source && !active.Attempt.StaleEntry.expired()))) {
-                rule.Write = EWrite::DiscardRejected;
-            }
-        } else {
+        if (!CompileCacheV2) {
             // V1 may replace a cached UID with an uncacheable plan on an ordinary recompile.
-            if (!tableClash && !active.Attempt.RevalidatePgCompatibility) {
-                rule.Write = EWrite::Publish;
+            if (!stale && !tableClash && (allowCache || !attempt.RevalidatePgCompatibility)) {
+                rule.Write.emplace();
+                if (allowCache && !attempt.RevalidatePgCompatibility && insertOnMiss) {
+                    rule.Write->OnMiss = rule.ExplicitPrepare ? ECacheMissPolicy::InsertPrepared : ECacheMissPolicy::Insert;
+                }
             }
-            if (active.Attempt.RevalidatePgCompatibility) {
+            if (attempt.RevalidatePgCompatibility) {
                 rule.WaitForUid = EWaitForUid::AllPrepares;
             }
-            rule.AttachReplayWithoutPublication = !stale && !active.Attempt.SkipExactCache
-                && !(active.Attempt.RevalidatePgCompatibility && (!allowCache || tableClash));
+            rule.AttachReplayWithoutPublication = !stale && !(attempt.RevalidatePgCompatibility && (!allowCache || tableClash));
+            return rule;
         }
 
-        if (allowCache && !active.Attempt.RevalidatePgCompatibility && insertOnMiss) {
-            rule.OnMiss = rule.ExplicitPrepare ? ECacheMissPolicy::InsertPrepared : ECacheMissPolicy::Insert;
+        TQueryCacheWrite write;
+        // A PREPARE and an EXECUTE kept in cache return the UID to the client.
+        bool clientGetsUid = false;
+        // The publications the sessions rejected after executing their plans.
+        TVector<TQueryCacheEntryToken> rejected;
+        const auto collect = [&](const TKqpCompileRequest& request, bool delivered) {
+            if (delivered && !request.IsRecompile && !request.CompileSettings.IsWarmupCompilation) {
+                ++write.Deliveries.Count;
+                write.Deliveries.RefreshTtl |= request.CompileSettings.KeepInCache;
+            }
+            clientGetsUid |= delivered && (request.IsClientPrepare()
+                || (request.CompileSettings.KeepInCache && !request.CompileSettings.IsWarmupCompilation));
+            if (!request.Attempt.StaleEntry.expired()) {
+                rejected.push_back(request.Attempt.StaleEntry);
+            }
+        };
+        collect(active, active.IsIntrestedInResult());
+        for (auto it : waiting) {
+            collect(*it, true);
+            rule.ExplicitPrepare |= it->IsClientPrepare();
         }
+        insertOnMiss |= rule.ExplicitPrepare;
+        const auto onMiss = rule.ExplicitPrepare ? ECacheMissPolicy::InsertPrepared : ECacheMissPolicy::Insert;
+        const auto& source = attempt.Source;
+        // The optimizer, or the session that executed its plan, rejected the source of this compilation.
+        const bool sourceRejected = source
+            && (output.ShouldInvalidateInputGraph || attempt.StaleEntry.lock() == source->Info);
+        if (sourceRejected) {
+            rejected.push_back(source->Info);
+        }
+        const bool uncacheable = !allowCache && !tableClash && !attempt.RevalidatePgCompatibility;
+
+        rule.WaitForUid = EWaitForUid::ClientPrepares;
+        // A client PREPARE whose UID went away meanwhile compiles its text again under a new UID.
+        rule.RetryUnpublishedPrepare = active.IsClientPrepare()
+            && (source || (uncacheable && !rejected.empty()) || (stale && allowCache && !tableClash));
+        if (stale) {
+            return rule;
+        }
+
+        if (source && (!active.CanShareCompilation() || (uncacheable && !sourceRejected))) {
+            // A private or an uncacheable result leaves the source it compiled from in place.
+            write.Content = TCacheKeep{};
+            write.ExpectedEntries = {source->Info};
+        } else if (attempt.HasExecutionSettingsOverride) {
+            return rule;
+        } else if (uncacheable) {
+            // The query replaces the entry this result rejected, so a client's UID stays valid; a new UID
+            // keeps it only if a client gets it. A UID evicted meanwhile stays dead.
+            write.Content = TCacheQuery{};
+            write.ExpectedEntries = std::move(rejected);
+            if (write.ExpectedEntries.empty()) {
+                if (source || active.IsRecompile || !clientGetsUid) {
+                    return rule;
+                }
+                write.OnMiss = onMiss;
+            }
+        } else if (allowCache && !tableClash) {
+            const auto graph = attempt.EnablePreCboCache ? output.PreCboGraph : nullptr;
+            write.Content = graph ? TCacheContent(TCacheGraph{graph}) : TCacheContent(TCachePlan{});
+            // A cacheable result replaces whatever plan its UID holds, but only the source it compiled from.
+            if (source) {
+                write.ExpectedEntries = {source->Info};
+            }
+            if (!attempt.RevalidatePgCompatibility && insertOnMiss) {
+                write.OnMiss = onMiss;
+            }
+        } else {
+            return rule;
+        }
+        rule.Write = std::move(write);
         return rule;
     }
 
@@ -1284,56 +1315,20 @@ private:
         TQueryCacheRecord published;
 
         try {
-            const auto eraseRejectedGraph = [&] {
-                const auto& attempt = compileRequest.Attempt;
-                if (!attempt.Source) {
-                    return false;
-                }
-                // A recompile from text skips the graph that the session already rejected.
-                const bool failedFromText = compileResult->Status != Ydb::StatusIds::SUCCESS
-                    && compileResult->Status != Ydb::StatusIds::UNAVAILABLE && !IsCompileInterrupted(compileResult->Status)
-                    && attempt.StaleEntry.lock() == attempt.Source->Info;
-                return (ev->Get()->CacheOutput.ShouldInvalidateInputGraph || failedFromText)
-                    && QueryCache->EraseIfCurrent(compileRequest.Uid, attempt.Source->Info);
-            };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
                 auto waiting = RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
-                const bool hasUnsafeTruncate = compileResult->PreparedQuery->HasUnsafeTruncate();
-                if (hasUnsafeTruncate && !CompileCacheV2) {
-                    // V1 joins by query text even if a temporary table shadows the target in one session.
-                    EraseIf(waiting, [&](auto it) {
-                        return hasTempTablesNameClashes || HasTempTablesNameClashes(compileResult, it->TempTablesState);
-                    });
+                const auto rule = DecideCachePublication(compileRequest, waiting, *compileResult, ev->Get()->CacheOutput,
+                    isStale, hasTempTablesNameClashes);
+                if (isStale) {
+                    YDB_LOG_DEBUG_CTX(ctx, "Skipped caching compile result from stale config generation",
+                        {"queryUid", compileResult->Uid},
+                        {"requestGeneration", compileRequest.ConfigGeneration},
+                        {"currentGeneration", ConfigGeneration});
                 }
-                const auto rule = DecideCachePublication(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
-                // This response took the UID away from the entry it rejected.
-                bool rejectedUid = false;
-                if (rule.Write == EWrite::DiscardRejected) {
-                    const auto discardRejectedPlan = [&](const TKqpCompileRequest& request) {
-                        return !request.Attempt.StaleEntry.expired()
-                            && QueryCache->EraseIfCurrent(request.Uid, request.Attempt.StaleEntry);
-                    };
-                    rejectedUid = discardRejectedPlan(compileRequest);
-                    for (auto it : waiting) {
-                        discardRejectedPlan(*it);
-                    }
-                    rejectedUid |= eraseRejectedGraph();
-                }
-                if (rule.KeepSourceIfCurrent) {
-                    QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.Source->Info, rule.Deliveries);
-                } else if (rule.Write == EWrite::Publish) {
-                    if (isStale) {
-                        YDB_LOG_DEBUG_CTX(ctx, "Skipped caching compile result from stale config generation",
-                            {"queryUid", compileResult->Uid},
-                            {"requestGeneration", compileRequest.ConfigGeneration},
-                            {"currentGeneration", ConfigGeneration});
-                    } else {
-                        auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
-                        published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
-                    }
-                }
-                if (rule.KeepQuery && !published) {
-                    published = KeepQueryOnly(compileRequest, compileResult, rule, rejectedUid);
+                bool stored = false;
+                if (rule.Write) {
+                    published = UpdateQueryCache(ctx, compileRequest, compileResult, *rule.Write, rule);
+                    stored = published && !std::holds_alternative<TCacheKeep>(rule.Write->Content);
                 }
 
                 if (!isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
@@ -1346,17 +1341,12 @@ private:
                         *ev->Get()->ReplayMessage = WithReplayQueryId(*ev->Get()->ReplayMessage, compileResult->Uid);
                     }
                     QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
-                    if (published || rule.AttachReplayWithoutPublication) {
+                    if (stored || rule.AttachReplayWithoutPublication) {
                         QueryCache->AttachReplayMessage(compileResult->Uid, *ev->Get()->ReplayMessage);
                     }
                 }
 
-                bool hasPreparedUid = bool(published);
-                if (!hasPreparedUid && rule.ExplicitPrepare && rule.KeepSourceIfCurrent) {
-                    // The result was private, but the original prepared handle may still be live.
-                    const auto current = QueryCache->LookupByUid(compileRequest.Uid, false);
-                    hasPreparedUid = current.Matches(compileRequest.Attempt.Source->Info);
-                }
+                const bool hasPreparedUid = bool(published);
                 if (!hasPreparedUid) {
                     DeferUnpublishedPrepares(waiting, rule);
                 }
@@ -1367,7 +1357,7 @@ private:
                     LinkDependsOn(request.WaitSpan, ev->TraceId);
                     EndQueryTraceSpan(request.WaitSpan, compileResult->Status);
                     Reply(request.Sender, compileResult, compileStats, ctx,
-                        request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetSource(),
+                        request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetToken(),
                         request.IsClientPrepare() && request.Attempt.Source.has_value());
                 }
                 if (!hasPreparedUid && rule.RetryUnpublishedPrepare) {
@@ -1376,8 +1366,13 @@ private:
                     EnqueueCompileRequest(std::move(compileRequest), ctx);
                     return;
                 }
-            } else if (compileRequest.Attempt.Source) {
-                eraseRejectedGraph();
+            } else if (const auto& source = compileRequest.Attempt.Source) {
+                // A failed recompile from text drops the source the session rejected.
+                const bool failedFromText = compileResult->Status != Ydb::StatusIds::UNAVAILABLE
+                    && !IsCompileInterrupted(compileResult->Status) && compileRequest.Attempt.StaleEntry.lock() == source->Info;
+                if (ev->Get()->CacheOutput.ShouldInvalidateInputGraph || failedFromText) {
+                    QueryCache->EraseIfCurrent(compileRequest.Uid, source->Info);
+                }
             } else if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility
                 && !compileRequest.Attempt.HasExecutionSettingsOverride) {
                 if (CompileCacheV2) {
@@ -1394,7 +1389,7 @@ private:
 
             LWTRACK(KqpCompileServiceGetCompilation, compileRequest.Orbit, TString(compileRequest.Query.UserSid()), compileActorId.ToString());
             Reply(compileRequest.Sender, compileResult, compileStats, ctx,
-                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan), published.GetSource(),
+                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan), published.GetToken(),
                 compileRequest.IsClientPrepare() && compileResult->Uid != compileRequest.Uid);
         }
         catch (const std::exception& e) {
@@ -1480,27 +1475,20 @@ private:
     }
 
     TQueryCacheRecord UpdateQueryCache(const TActorContext& ctx, const TKqpCompileRequest& request,
-        TKqpCompileResult::TConstPtr& result, const TPreCboGraphPtr& graph, const TCachePublication& rule)
+        TKqpCompileResult::TConstPtr& result, TQueryCacheWrite write, const TCachePublication& rule)
     {
-        TQueryCacheWrite write{
-            .PreCboGraph = graph,
-            .Deliveries = rule.Deliveries,
-            .OnMiss = rule.OnMiss,
-        };
-        if (request.Attempt.Source) {
-            write.ExpectedSource.emplace(request.Attempt.Source->Info);
-        }
         auto published = QueryCache->Publish(result, write);
         // A PREPARE compiled entirely from text can use that result after eviction. Keep an
         // evicted UID dead and leave any newer publication for the same query untouched.
-        if (!published.Record && write.ExpectedSource && request.IsClientPrepare()
+        const bool plan = std::holds_alternative<TCachePlan>(write.Content) || std::holds_alternative<TCacheGraph>(write.Content);
+        if (!published.Record && plan && request.Attempt.Source && request.IsClientPrepare()
             && write.OnMiss == ECacheMissPolicy::InsertPrepared && !request.Attempt.StartedWithSourceGraph
             && request.Attempt.SourceConfigGeneration == ConfigGeneration && request.CanShareCompilation()
             && request.IsIntrestedInResult() && !request.IsPastDeadline(TAppData::TimeProvider->Now())
             && !QueryCache->LookupByUid(result->Uid, false) && !QueryCache->LookupByQuery(*result->Query, false)) {
             auto copy = WithNewUid(*result, *result->Query);
             copy->CompiledAt = result->CompiledAt;
-            write.ExpectedSource.reset();
+            write.ExpectedEntries.clear();
             published = QueryCache->Publish(copy, write);
             if (published.Record) {
                 result = std::move(copy);
@@ -1520,29 +1508,8 @@ private:
                 ReportLegacyEvictions(InsertPreparingQuery(ctx, result));
             }
         }
-        if (published.Record && request.CompileSettings.IsWarmupCompilation && !request.Attempt.RevalidatePgCompatibility) {
+        if (published.Record && plan && request.CompileSettings.IsWarmupCompilation && !request.Attempt.RevalidatePgCompatibility) {
             QueryCache->MarkWarmupInsert(result->Uid);
-        }
-        return published.Record;
-    }
-
-    // A client may hold or get the UID of an uncacheable result: keep its query under the UID, so that
-    // EXECUTE compiles it again instead of failing with NOT_FOUND. Only in place of the entry this result
-    // rejected or under a new UID; a UID evicted meanwhile stays dead, a live record stays intact.
-    TQueryCacheRecord KeepQueryOnly(const TKqpCompileRequest& request, const TKqpCompileResult::TConstPtr& result,
-        const TCachePublication& rule, bool rejectedUid)
-    {
-        const bool newUid = !request.Attempt.Source && request.Attempt.StaleEntry.expired() && !request.IsRecompile;
-        if (!rejectedUid && !(newUid && rule.ClientGetsUid)) {
-            return {};
-        }
-        const auto published = QueryCache->Publish(result, {
-            .Deliveries = rule.Deliveries,
-            .OnMiss = (rejectedUid || rule.ExplicitPrepare) ? ECacheMissPolicy::InsertPrepared : ECacheMissPolicy::Insert,
-            .QueryOnly = true,
-        });
-        if (published.Evicted) {
-            Counters->CompileQueryCacheEvicted->Inc();
         }
         return published.Record;
     }
@@ -1752,7 +1719,7 @@ private:
 
     void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
         const TKqpStatsCompile& compileStats, const TActorContext& ctx, ui64 cookie,
-        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TQuerySource* source = nullptr, bool checkTableVersions = false)
+        NLWTrace::TOrbit orbit, NWilson::TSpan span, TQueryCacheEntryToken published = {}, bool checkTableVersions = false)
     {
         const auto& query = compileResult->Query;
         LWTRACK(KqpCompileServiceReply,
@@ -1768,9 +1735,8 @@ private:
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(compileResult, std::move(orbit));
         responseEv->Stats = compileStats;
         responseEv->CheckTableVersions = checkTableVersions;
-        if (source) {
-            responseEv->PublishedEntry = source->Info;
-        }
+        // Empty when the cache keeps nothing under the UID: the session must not hand it out.
+        responseEv->PublishedEntry = std::move(published);
 
         if (span) {
             span.Attribute("ydb.actor.type", TString("TKqpCompileService"));
@@ -1794,7 +1760,7 @@ private:
         }
 
         LWTRACK(KqpCompileServiceReplyFromCache, orbit);
-        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span));
+        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span), compileResult);
     }
 
     void ReplyError(const TActorId& sender, const TString& uid, Ydb::StatusIds::StatusCode status,
@@ -1927,17 +1893,26 @@ TVector<TQueryCacheView::TEntry> TQueryCacheView::ListEntries() const {
 // QueryCache
 
 TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) {
-    if (write.ExpectedSource) {
+    // V1 stores plans only (a graph publishes its plan) and counts no deliveries.
+    if (std::holds_alternative<TCacheQuery>(write.Content)) {
         return {};
     }
+    const bool keep = std::holds_alternative<TCacheKeep>(write.Content);
     TGuard<TAdaptiveLock> guard(Lock);
     const TQueryCacheKey key = result->Uid;
     auto it = Index.find(key);
     if (it != Index.end()) {
-        ReplaceLocked(const_cast<TItem&>(*it), result);
+        auto& item = const_cast<TItem&>(*it);
+        if (!write.Accepts(item.Value.CompileResult)) {
+            return {};
+        }
+        if (keep) {
+            return {.Record = item.Value.CompileResult};
+        }
+        ReplaceLocked(item, result);
         return {.Record = result};
     }
-    if (write.OnMiss == ECacheMissPolicy::Skip) {
+    if (keep || !write.ExpectedEntries.empty() || write.OnMiss == ECacheMissPolicy::Skip) {
         return {};
     }
     const auto ts = TInstant::Now();

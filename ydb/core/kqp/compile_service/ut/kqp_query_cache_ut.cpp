@@ -552,7 +552,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
 
         auto compiled = MakeResult("a", "SELECT 1", 40);
         auto graph = MakePreCboGraph(100);
-        cache.Publish(compiled, {.PreCboGraph = graph, .Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(compiled, {.Content = TCacheGraph{graph}, .Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
 
         auto record = cache.LookupByUid("a", false);
         UNIT_ASSERT(record.GetSource());
@@ -577,7 +577,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT_EQUAL(cache.FindByUid("a", false), recompiled);
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), PlanBytes(recompiled));
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "a").GetAccessCount(), 3);
-        cache.Publish(recompiled, {.PreCboGraph = MakePreCboGraph(70), .OnMiss = ECacheMissPolicy::Skip});
+        cache.Publish(recompiled, {.Content = TCacheGraph{MakePreCboGraph(70)}, .OnMiss = ECacheMissPolicy::Skip});
         UNIT_ASSERT(cache.LookupByUid("a", false).GetSource());
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), 70);
 
@@ -586,7 +586,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         cache.Publish(other, {.OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.LookupByUid("a", false).GetSource());
         UNIT_ASSERT_EQUAL(cache.FindByQuery(MakeQueryId("SELECT 1"), false), other);
-        cache.Publish(MakeResult("c", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(MakeResult("c", "SELECT 2"), {.Content = TCacheGraph{MakePreCboGraph(10)}, .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.EraseByUid("c"));
         UNIT_ASSERT(!cache.LookupByQuery(MakeQueryId("SELECT 2"), false));
 
@@ -602,14 +602,30 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         // An uncacheable result keeps only its query: a source record without a graph, which takes no
         // graph budget and leads both lookups to a compilation from text.
         const auto bytes = cache.Bytes();
-        cache.Publish(MakeResult("d", "SELECT 3", 50), {.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert,
-            .QueryOnly = true});
+        cache.Publish(MakeResult("d", "SELECT 3", 50), {.Content = TCacheQuery{}, .Deliveries = {.Count = 1},
+            .OnMiss = ECacheMissPolicy::Insert});
         const auto queryOnly = cache.LookupByUid("d", false);
         UNIT_ASSERT(queryOnly.GetSource() && !queryOnly.GetSource()->PreCboGraph);
         UNIT_ASSERT(!queryOnly.GetPlan());
         UNIT_ASSERT(cache.LookupByQuery(MakeQueryId("SELECT 3"), false).Matches(queryOnly.GetSource()->Info));
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), bytes);
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "d").GetAccessCount(), 1);
+
+        // A write bound to the current publication replaces it in place, plan or source alike: the UID keeps
+        // its accesses and replay. Bound to another publication, it writes nothing; Keep only counts.
+        const auto plan = MakeResult("e", "SELECT 4", 50);
+        cache.Publish(plan, {.Deliveries = {.Count = 3}, .OnMiss = ECacheMissPolicy::Insert});
+        cache.AttachReplayMessage("e", "replay");
+        UNIT_ASSERT(!cache.Publish(plan, {.Content = TCacheQuery{}, .ExpectedEntries = {recompiled}}).Record);
+        const auto replaced = cache.Publish(plan, {.Content = TCacheQuery{}, .Deliveries = {.Count = 1}, .ExpectedEntries = {plan}});
+        UNIT_ASSERT(replaced.Record.GetSource() && !replaced.Inserted);
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "e").GetAccessCount(), 4);
+        clock.Clock->Advance(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(cache.ReplayMessageByUid("e", TDuration::Zero()), "replay");
+        const auto token = replaced.Record.GetToken();
+        UNIT_ASSERT(cache.Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1}, .ExpectedEntries = {token}}).Record.Matches(token));
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "e").GetAccessCount(), 5);
+        UNIT_ASSERT(!cache.Publish(plan, {.Content = TCacheKeep{}, .ExpectedEntries = {plan}}).Record);
     }
 
     // Lookup serves sessions (plans only) and the compile service, and counts the accesses.
@@ -619,7 +635,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         auto cacheHolder = CreateKqpQueryCache(/*compileCacheV2=*/true, /*size=*/10, TDuration::Seconds(10));
         TKqpQueryCache& cache = *cacheHolder;
         cache.Publish(MakeResult("p", "SELECT p"), {.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
-        cache.Publish(MakeResult("s", "SELECT s"), {.PreCboGraph = MakePreCboGraph(10), .Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(MakeResult("s", "SELECT s"), {.Content = TCacheGraph{MakePreCboGraph(10)}, .Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
         const TString user = "user@builtin";
         clock.Clock->Advance(TDuration::Seconds(5));
 
@@ -664,13 +680,13 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         const auto expire = MakeResult("expire", "SELECT 2");
         const auto graph = MakePreCboGraph(4);
         for (const auto& plan : {keep, expire}) {
-            cache->Publish(plan, {.PreCboGraph = graph, .OnMiss = ECacheMissPolicy::Insert});
+            cache->Publish(plan, {.Content = TCacheGraph{graph}, .OnMiss = ECacheMissPolicy::Insert});
         }
         const auto inserted = LastTouched(*cache, "expire");
         clock.Clock->Advance(TDuration::Seconds(5));
         const auto refreshed = clock.Clock->Now();
-        cache->Publish(keep, {.PreCboGraph = graph, .Deliveries = {.Count = 1, .RefreshTtl = true}});
-        cache->Publish(expire, {.PreCboGraph = graph, .Deliveries = {.Count = 1, .RefreshTtl = false}});
+        cache->Publish(keep, {.Content = TCacheGraph{graph}, .Deliveries = {.Count = 1, .RefreshTtl = true}});
+        cache->Publish(expire, {.Content = TCacheGraph{graph}, .Deliveries = {.Count = 1, .RefreshTtl = false}});
         UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "expire").GetAccessCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(LastTouched(*cache, "expire"), inserted);
 
@@ -679,9 +695,9 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(!cache->LookupByUid("expire", false));
         UNIT_ASSERT(cache->LookupByUid("keep", false));
 
-        cache->Publish(keep, {.PreCboGraph = graph});
+        cache->Publish(keep, {.Content = TCacheGraph{graph}});
         UNIT_ASSERT_VALUES_EQUAL(LastTouched(*cache, "keep"), refreshed);
-        cache->Publish(keep, {.PreCboGraph = MakePreCboGraph(4)});
+        cache->Publish(keep, {.Content = TCacheGraph{MakePreCboGraph(4)}});
         UNIT_ASSERT_VALUES_EQUAL(LastTouched(*cache, "keep"), clock.Clock->Now());
     }
 
@@ -689,21 +705,21 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         TClockFixture clock;
         auto cache = CreateKqpQueryCache(true, 2, TDuration::Seconds(10));
         const auto plan = MakeResult("s", "SELECT s");
-        cache->Publish(plan, {.PreCboGraph = MakePreCboGraph(4), .OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(plan, {.Content = TCacheGraph{MakePreCboGraph(4)}, .OnMiss = ECacheMissPolicy::Insert});
         const auto first = *cache->LookupByUid("s", false).GetSource();
         clock.Clock->Advance(TDuration::Seconds(6));
-        cache->CountSourceAccesses("s", first.Info, {.Count = 1, .RefreshTtl = true});
+        cache->Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
         clock.Clock->Advance(TDuration::Seconds(5));
         UNIT_ASSERT(cache->LookupByUid("s", false).GetSource());
-        cache->Publish(plan, {.PreCboGraph = MakePreCboGraph(8), .OnMiss = ECacheMissPolicy::Skip});
+        cache->Publish(plan, {.Content = TCacheGraph{MakePreCboGraph(8)}, .OnMiss = ECacheMissPolicy::Skip});
         const auto replaced = LastTouched(*cache, "s");
         clock.Clock->Advance(TDuration::Seconds(6));
-        cache->CountSourceAccesses("s", first.Info, {.Count = 1, .RefreshTtl = true});
+        cache->Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
         // Bound to a source that is gone, a publication writes nothing, not even where a miss would insert.
-        TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedSource = first.Info};
+        TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedEntries = {first.Info}};
         UNIT_ASSERT(!cache->Publish(plan, staleWrite).Record);
         const auto current = *cache->LookupByUid("s", false).GetSource();
-        cache->CountSourceAccesses("s", current.Info, {.Count = 1, .RefreshTtl = false});
+        cache->Publish(plan, {.Content = TCacheKeep{}, .Deliveries = {.Count = 1, .RefreshTtl = false}, .ExpectedEntries = {current.Info}});
         UNIT_ASSERT_VALUES_EQUAL(LastTouched(*cache, "s"), replaced);
         UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "s").GetAccessCount(), 2);
         clock.Clock->Advance(TDuration::Seconds(4));
@@ -784,26 +800,26 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         auto cacheHolder = CreateKqpQueryCache(/*compileCacheV2=*/true, /*size=*/10, TDuration::Zero());
         TKqpQueryCache& cache = *cacheHolder;
 
-        cache.Publish(MakeResult("a", "SELECT 1"), {.PreCboGraph = MakePreCboGraph(60_MB), .OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(MakeResult("a", "SELECT 1"), {.Content = TCacheGraph{MakePreCboGraph(60_MB)}, .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.LookupByUid("a", false).GetSource());
-        auto fallback = cache.Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert});
+        auto fallback = cache.Publish(MakeResult("b", "SELECT 2"), {.Content = TCacheGraph{MakePreCboGraph(8_MB)}, .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(fallback.Inserted);
         UNIT_ASSERT(fallback.BudgetRejected);
         UNIT_ASSERT(fallback.Record.GetPlan());
         UNIT_ASSERT_EQUAL(fallback.Record.GetPlan(), cache.LookupByUid("b", false).GetPlan());
 
         // A replacement first gives back the share of the graph it replaces.
-        cache.Publish(MakeResult("a", "SELECT 1"), {.PreCboGraph = MakePreCboGraph(64_MB), .OnMiss = ECacheMissPolicy::Skip});
+        cache.Publish(MakeResult("a", "SELECT 1"), {.Content = TCacheGraph{MakePreCboGraph(64_MB)}, .OnMiss = ECacheMissPolicy::Skip});
         UNIT_ASSERT(cache.LookupByUid("a", false).GetSource());
 
         // A dropped graph gives its bytes back.
         UNIT_ASSERT(cache.EraseByUid("a"));
-        cache.Publish(MakeResult("c", "SELECT 3"), {.PreCboGraph = MakePreCboGraph(64_MB), .OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(MakeResult("c", "SELECT 3"), {.Content = TCacheGraph{MakePreCboGraph(64_MB)}, .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(cache.LookupByUid("c", false).GetSource());
 
         auto one = CreateKqpQueryCache(true, 1, TDuration::Zero());
-        one->Publish(MakeResult("a", "SELECT 1"), {.PreCboGraph = MakePreCboGraph(60_MB), .OnMiss = ECacheMissPolicy::Insert});
-        UNIT_ASSERT(one->Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        one->Publish(MakeResult("a", "SELECT 1"), {.Content = TCacheGraph{MakePreCboGraph(60_MB)}, .OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT(one->Publish(MakeResult("b", "SELECT 2"), {.Content = TCacheGraph{MakePreCboGraph(8_MB)}, .OnMiss = ECacheMissPolicy::Insert}).Evicted);
         UNIT_ASSERT(one->LookupByUid("b", false).GetSource());
         UNIT_ASSERT_VALUES_EQUAL(one->Bytes(), 8_MB);
     }
@@ -811,11 +827,11 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
     Y_UNIT_TEST(ReplaceMovesUidToAnOccupiedQueryKey) {
         TClockFixture clock;
         auto cache = CreateKqpQueryCache(true, 2, TDuration::Zero());
-        cache->Publish(MakeResult("a", "SELECT 1"), {.PreCboGraph = MakePreCboGraph(4_MB), .Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
-        cache->Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(60_MB), .Deliveries = {.Count = 9}, .OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(MakeResult("a", "SELECT 1"), {.Content = TCacheGraph{MakePreCboGraph(4_MB)}, .Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(MakeResult("b", "SELECT 2"), {.Content = TCacheGraph{MakePreCboGraph(60_MB)}, .Deliveries = {.Count = 9}, .OnMiss = ECacheMissPolicy::Insert});
 
         auto graph = MakePreCboGraph(64_MB);
-        cache->Publish(MakeResult("a", "SELECT 2"), {.PreCboGraph = graph, .Deliveries = {.Count = 2}, .OnMiss = ECacheMissPolicy::Skip});
+        cache->Publish(MakeResult("a", "SELECT 2"), {.Content = TCacheGraph{graph}, .Deliveries = {.Count = 2}, .OnMiss = ECacheMissPolicy::Skip});
         UNIT_ASSERT(!cache->LookupByQuery(MakeQueryId("SELECT 1"), false));
         UNIT_ASSERT(cache->LookupByUid("b", false).GetSource());
         // The other UID keeps its budget. The moved UID takes text lookup and falls back to a plan.
@@ -835,7 +851,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(!cache.CountsAccesses());
 
         auto compiled = MakeResult("a", "SELECT 1");
-        cache.Publish(compiled, {.PreCboGraph = MakePreCboGraph(10), .Deliveries = {.Count = 5}, .OnMiss = ECacheMissPolicy::Insert});
+        cache.Publish(compiled, {.Content = TCacheGraph{MakePreCboGraph(10)}, .Deliveries = {.Count = 5}, .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT_EQUAL(cache.FindByUid("a", false), compiled);
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "a").GetAccessCount(), 0);
     }

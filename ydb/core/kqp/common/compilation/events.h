@@ -142,7 +142,6 @@ struct TEvRecompileRequest: public TEventLocal<TEvRecompileRequest, TKqpEvents::
 struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::EvCompileResponse> {
     TEvCompileResponse(const TKqpCompileResult::TConstPtr& compileResult, NLWTrace::TOrbit orbit = {})
         : CompileResult(compileResult)
-        , PublishedEntry(compileResult)
         , Orbit(std::move(orbit)) {
     }
 
@@ -153,6 +152,7 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     bool TableBindings = false;
     // A joined PREPARE can receive metadata loaded before its request arrived.
     bool CheckTableVersions = false;
+    // The record the cache keeps under the UID of the result; empty if none.
     TQueryCacheEntryToken PublishedEntry;
     TOptimizerCacheOutput CacheOutput; // compile actor to compile service only
     std::optional<TString> ReplayMessage;

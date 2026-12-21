@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/function_ref.h>
 #include <util/generic/variant.h>
 #include <util/system/spinlock.h>
@@ -84,6 +85,14 @@ public:
         return current && GetPlan() == current;
     }
 
+    // The token that names this publication; empty without a record.
+    TQueryCacheEntryToken GetToken() const {
+        if (const auto* source = GetSource()) {
+            return source->Info;
+        }
+        return GetPlan();
+    }
+
     bool HasTempTablesNameClashes(const TKqpTempTablesState::TConstPtr& tables) const;
 
     explicit operator bool() const { return GetSource() || GetPlan(); }
@@ -143,14 +152,26 @@ struct TPlanDeliveries {
     bool RefreshTtl = false;
 };
 
+// What a publication stores under the UID of a compile result.
+struct TCachePlan {};                           // the physical plan
+struct TCacheGraph { TPreCboGraphPtr Graph; };  // the pre-CBO graph; the same graph keeps its record
+struct TCacheQuery {};                          // only the query of an uncacheable plan: compile from text
+struct TCacheKeep {};                           // nothing new: count the deliveries on the expected record
+using TCacheContent = std::variant<TCachePlan, TCacheGraph, TCacheQuery, TCacheKeep>;
+
 struct TQueryCacheWrite {
-    TPreCboGraphPtr PreCboGraph = {};
+    TCacheContent Content = TCachePlan{};
     TPlanDeliveries Deliveries = {};
+    // When nothing is under the UID. Ignored with expected entries.
     ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
-    // An expired expected token also rejects publication.
-    std::optional<TQueryCacheEntryToken> ExpectedSource = {};
-    // Store only the query of an uncacheable result: its UID stays valid, every lookup compiles again.
-    bool QueryOnly = false;
+    // If not empty, the write applies only while the UID holds one of these publications: an absent UID,
+    // another record or an expired token rejects it. The record is replaced in place: its UID, accesses and
+    // replay stay.
+    TVector<TQueryCacheEntryToken> ExpectedEntries = {};
+
+    bool Accepts(const TQueryCacheRecord& current) const {
+        return ExpectedEntries.empty() || AnyOf(ExpectedEntries, [&](const auto& token) { return current.Matches(token); });
+    }
 };
 
 struct TQueryCachePublication {
@@ -223,18 +244,8 @@ public:
     // V2 owns per-entry access counts and cache metrics. V1 leaves both to its callers.
     virtual bool CountsAccesses() const { return false; }
 
-    // Only completed lookups are reported. A session probe may be retried by the compile service.
-    virtual void ReportLookup(const TKqpDbCountersPtr&, bool /*hit*/) const {}
-
+    // Applies the write to the UID of the result atomically; returns the record left under the UID.
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
-
-    // A candidate or a future of the current build. Empty sizes defer the statistics check to the caller.
-    // An empty future elects the caller to build.
-    virtual TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) = 0;
-    virtual bool PublishGenericPlan(const TGenericPlanPtr& plan) = 0; // true on capacity eviction
-    virtual void EraseIfCurrent(const TGenericPlan& candidate) = 0;
-
-    virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
     // Idempotent; no-op once the window is closed.
     virtual void MarkWarmupInsert(const TString& uid) = 0;

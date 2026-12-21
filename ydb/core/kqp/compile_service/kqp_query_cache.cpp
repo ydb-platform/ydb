@@ -61,39 +61,40 @@ public:
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
         Y_ENSURE(result->Query);
         YQL_ENSURE(result->PreparedQuery);
-        if (write.PreCboGraph) {
+        const auto accepts = [&](const TQueryCacheEntryV2& entry) { return write.Accepts(entry.Record); };
+        if (std::holds_alternative<TCacheKeep>(write.Content)) {
+            Y_ENSURE(!write.ExpectedEntries.empty(), "Keep needs the record to keep");
+            return {.Record = CountDeliveries(result->Uid, write.Deliveries, accepts).value_or(TQueryCacheRecord{})};
+        }
+        if (const auto* graph = std::get_if<TCacheGraph>(&write.Content)) {
+            Y_ENSURE(graph->Graph);
             // The optimizer returned the graph it resumed from: keep the published metadata and token.
             auto kept = CountDeliveries(result->Uid, write.Deliveries, [&](const TQueryCacheEntryV2& entry) {
                 const auto* previous = entry.Record.GetSource();
-                return previous && previous->PreCboGraph == write.PreCboGraph && previous->Info->Query == *result->Query
-                    && (!write.ExpectedSource || entry.Record.Matches(*write.ExpectedSource));
+                return previous && previous->PreCboGraph == graph->Graph && previous->Info->Query == *result->Query
+                    && accepts(entry);
             });
             if (kept) {
                 return {.Record = std::move(*kept)};
             }
         }
-        const bool canInsert = write.OnMiss != ECacheMissPolicy::Skip && (Enabled || write.OnMiss == ECacheMissPolicy::InsertPrepared);
+        const bool canInsert = write.ExpectedEntries.empty() && write.OnMiss != ECacheMissPolicy::Skip
+            && (Enabled || write.OnMiss == ECacheMissPolicy::InsertPrepared);
         // A replace-only miss needs neither graph metadata nor a traversal of the physical plan.
         if (!canInsert && !LookupByUid(result->Uid, false)) {
             return {};
         }
-        auto fresh = MakeEntry(result, write.PreCboGraph, write.Deliveries.Count, write.QueryOnly);
+        auto fresh = MakeEntry(result, write.Content, write.Deliveries.Count);
         const TInstant now = Now();
 
         TQueryCacheRecord rejected;
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
-        const auto matchesSource = [&](const TQueryCacheEntryV2& entry) {
-            return !write.ExpectedSource || entry.Record.Matches(*write.ExpectedSource);
-        };
-        auto* entry = FindEntryLocked(result->Uid, matchesSource, now, dropped);
-        if (write.ExpectedSource && (!entry || !matchesSource(*entry))) {
+        auto* entry = FindEntryLocked(result->Uid, accepts, now, dropped);
+        if (entry ? !accepts(*entry) : !canInsert) {
             return {};
         }
         const bool inserted = !entry;
-        if (inserted && !canInsert) {
-            return {};
-        }
         bool evicted = false;
         if (entry && entry->Record.GetQuery() == *result->Query) {
             SubtractEntry(*entry);
@@ -190,14 +191,6 @@ public:
         auto* entry = FindEntryLocked(candidate.Key, false, now, dropped);
         if (entry && std::get<TGenericPlanPtr>(*entry).get() == &candidate) {
             EraseLocked(candidate.Key, dropped);
-        }
-    }
-
-    void CountSourceAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
-        if (deliveries.Count) {
-            CountDeliveries(uid, deliveries, [&](const TQueryCacheEntryV2& entry) {
-                return entry.Record.Matches(source);
-            });
         }
     }
 
@@ -418,23 +411,25 @@ private:
 
     // Builds an entry without the lock: the plan size is the expensive part.
     static TQueryCacheEntryV2 MakeEntry(const TKqpCompileResult::TConstPtr& compileResult,
-        const TPreCboGraphPtr& graph, ui64 accesses, bool queryOnly) {
-        if (graph || queryOnly) {
-            auto info = std::make_shared<TQuerySourceInfo>(compileResult->Uid, *compileResult->Query,
-                compileResult->CompiledAt, compileResult->CompilationDuration, compileResult->Issues, compileResult->CompileMeta);
-            for (const auto& table : compileResult->PreparedQuery->GetQueryTables()) {
-                info->TablePaths.push_back(table.Path);
-            }
+        const TCacheContent& content, ui64 accesses) {
+        if (std::holds_alternative<TCachePlan>(content)) {
             return TQueryCacheEntryV2{
-                .Record = TQuerySource{std::move(info), queryOnly ? nullptr : graph},
+                .Record = compileResult,
                 .AccessCount = accesses,
-                .BodyBytes = queryOnly ? 0 : graph->ByteSize(),
+                .BodyBytes = compileResult->PreparedQuery->ByteSize(),
             };
         }
+        const auto* graph = std::get_if<TCacheGraph>(&content);
+        Y_ENSURE(graph || std::holds_alternative<TCacheQuery>(content));
+        auto info = std::make_shared<TQuerySourceInfo>(compileResult->Uid, *compileResult->Query,
+            compileResult->CompiledAt, compileResult->CompilationDuration, compileResult->Issues, compileResult->CompileMeta);
+        for (const auto& table : compileResult->PreparedQuery->GetQueryTables()) {
+            info->TablePaths.push_back(table.Path);
+        }
         return TQueryCacheEntryV2{
-            .Record = compileResult,
+            .Record = TQuerySource{std::move(info), graph ? graph->Graph : nullptr},
             .AccessCount = accesses,
-            .BodyBytes = compileResult->PreparedQuery->ByteSize(),
+            .BodyBytes = graph ? graph->Graph->ByteSize() : 0,
         };
     }
 

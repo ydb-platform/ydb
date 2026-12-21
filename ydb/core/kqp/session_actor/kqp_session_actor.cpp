@@ -3629,7 +3629,8 @@ public:
                 break;
 
             case NKikimrKqp::QUERY_ACTION_EXECUTE:
-                replyQueryParameters = replyQueryId = QueryState->GetQueryKeepInCache();
+                // A client cache executes the query ID later: only one the compile cache keeps.
+                replyQueryParameters = replyQueryId = QueryState->GetQueryKeepInCache() && QueryState->HasCachedQueryId();
                 break;
 
             case NKikimrKqp::QUERY_ACTION_PARSE:

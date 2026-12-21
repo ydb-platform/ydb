@@ -347,7 +347,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 }
                 const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
                 const bool known = Known.contains(std::make_pair(table.SrcPath, table.Identity));
-                const auto stream = known ? ExpectedStreams.Value(src, TString()) : TString();
+                const auto stream = known || IsUnidentified(src) ? ExpectedStreams.Value(src, TString()) : TString();
                 if (table.Finished && (!known || stream)) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ListedStep = child.CreatedAt.PlanStep,
@@ -390,7 +390,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     SendRequest(TRequest{.Kind = EKind::DescribeTopic, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ObjectKind = TReplication::ETargetKind::Topic,
                         .ListedStep = child.CreatedAt.PlanStep,
-                        .ExpectedStream = known ? ExpectedStreams.Value(src, TString()) : TString()});
+                        .ExpectedStream = known || IsUnidentified(src)
+                            ? ExpectedStreams.Value(src, TString()) : TString()});
                 } else if (Known.contains(std::make_pair(src, topic.Identity)) && !Result->UndescribedFollowed) {
                     Result->UndescribedFollowed = src;
                 }
@@ -506,6 +507,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             Result->UndescribedFollowed = req.SrcPath;
         }
         MaybeDone();
+    }
+
+    // A followed object adopted without an identity: only its stream can tie it to the listed one.
+    bool IsUnidentified(const TString& src) const {
+        return Known.contains(std::make_pair(src, TString()));
     }
 
     void NoteMissingStream(const TRequest& req, TStringBuf noun) {

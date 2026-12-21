@@ -111,6 +111,22 @@ public:
             }
         }
 
+        if (result.Walked && !state.SourceDatabaseIdentity && state.SourceRootIdentities.empty()) {
+            // The stream the controller made is on the listed object: the same incarnation, not one to replace.
+            THashMap<TString, const TSeenObject*> seenByPath;
+            for (const auto& seen : result.Objects) {
+                seenByPath[seen.SrcPath] = &seen;
+            }
+            for (auto& [_, object] : state.Objects) {
+                const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
+                if (object.State == ESchemaObjectState::Active && object.TargetId && !object.SrcIdentity
+                    && IsStreamVerified(object, seen))
+                {
+                    object.SrcIdentity = seen->Identity;
+                    PersistSchemaObject(db, rid, object);
+                }
+            }
+        }
         if (result.Walked) {
             if (!state.SourceDatabaseIdentity) {
                 state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
@@ -408,12 +424,16 @@ private:
         bool verified = false;
         TString shared;
         for (const auto& [_, object] : state.Objects) {
-            linked |= object.State == ESchemaObjectState::Active && object.TargetId;
-            // No identity: a legacy target adopted from an earlier incarnation, which the next walk replaces.
-            if (object.State != ESchemaObjectState::Active || !object.TargetId || !object.SrcIdentity) {
+            if (object.State != ESchemaObjectState::Active || !object.TargetId) {
                 continue;
             }
+            linked = true;
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
+            if (!object.SrcIdentity) {
+                // A legacy target adopted without an identity: only its stream on the listed object proves anything.
+                verified |= IsStreamVerified(object, seen);
+                continue;
+            }
             if (!seen) {
                 return TStringBuilder() << "Source identity not adopted: the replicated " << ObjectNoun(object) << ' '
                     << object.SrcPath << " is not in the source";
@@ -444,6 +464,11 @@ private:
             return issue;
         }
         return {};
+    }
+
+    static bool IsStreamVerified(const TSchemaObject& object, const TSeenObject* seen) {
+        return seen && seen->StreamVerified
+            && (seen->Kind == TReplication::ETargetKind::Topic) == (object.Kind == TReplication::ETargetKind::Topic);
     }
 
     static TStringBuf ObjectNoun(const TSchemaObject& object) {

@@ -6105,6 +6105,7 @@ public:
     TTabletId OldSchemeShard = 0;
     TObjectId OldPathId = 0;
     bool Success = false;
+    bool ValidParams = false;
 
     TTxMonEvent_SetDomain(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -6113,11 +6114,14 @@ public:
         , Source(source)
     {
         auto cgi = GetParams(Event.Get());
-        TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        SchemeShard = FromStringWithDefault<TTabletId>(cgi.Get("schemeshard"), SchemeShard);
-        PathId = FromStringWithDefault<TObjectId>(cgi.Get("pathid"), PathId);
-        OldSchemeShard = FromStringWithDefault<TTabletId>(cgi.Get("oldSchemeshard"), OldSchemeShard);
-        OldPathId = FromStringWithDefault<TObjectId>(cgi.Get("oldPathid"), OldPathId);
+        auto parse = [&](const TString& name, auto& value, bool required = false) {
+            const auto count = cgi.count(name);
+            return count == 0 ? !required : count == 1 && ParseMonUnsigned(cgi, name, value);
+        };
+        ValidParams = parse("tablet", TabletId, true) && TabletId != 0
+            && parse("schemeshard", SchemeShard, true) && parse("pathid", PathId, true)
+            && parse("oldSchemeshard", OldSchemeShard) && parse("oldPathid", OldPathId)
+            && ((SchemeShard == 0) == (PathId == 0));
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_SET_DOMAIN; }
@@ -6125,6 +6129,11 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidParams) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST,
+                R"json({"status":"ERROR","error":"Invalid tablet or domain parameters; specify both schemeshard and pathid (both zero to reset)"})json"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);

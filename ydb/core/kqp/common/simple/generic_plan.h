@@ -60,7 +60,7 @@ struct TGenericPlanTableStats {
         return current.empty() || Compatible(current, stored);
     }
 
-    // An empty `stored` list means the statistics did not shape the plan (CBO levels 0-2).
+    // CBO levels 0-2 skip the size check.
     static bool Compatible(const TVector<TGenericPlanTableStats>& current, const TVector<TGenericPlanTableStats>& stored) {
         return stored.empty() || std::ranges::equal(current, stored, &TGenericPlanTableStats::Fits);
     }
@@ -93,13 +93,9 @@ struct TGenericPlanExecutionSettings {
     bool UsedNewRbo = false;
 };
 
-// A reusable query plan for compatible temporary tables from a pool.
-// The SQL names a logical slot such as __ydb_bind/0. Each request maps that slot to a physical
-// table via PRAGMA ydb.TableBindings, e.g. /Root/_temp/_pool_17 on one execution and
-// /Root/_temp/_pool_93 on the next.
-//
-// The plan is a prepared query whose bound tables are named by their logical slots. A hit binds a
-// copy to the tables of the request: their physical paths, IDs and schema versions.
+// One template for compatible temporary tables from a pool. A parameter such as
+// __ydb_bind/0 can refer to a different physical table on each execution.
+// Tables referenced directly keep their identity and are validated on every hit.
 struct TGenericPlan {
     // The query text after the bindings pragma and the schema of the bound tables.
     TGenericPlanKey Key;

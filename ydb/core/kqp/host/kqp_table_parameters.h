@@ -5,17 +5,16 @@
 
 namespace NKikimr::NKqp {
 
-// An immutable description of table operands in a physical query. Positions refer to fields
-// in the proto, never to addresses in a particular execution's copy.
+// Record field paths once during compilation so they work on any copy of the plan.
 class TTableParameters {
 public:
     using TArguments = NYql::TKikimrTablesData::TTableArguments;
 
     TTableParameters(const NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings);
 
-    // Keep logical names in the template. The IDs used during optimization belong to the first
-    // execution and must never be inherited by a subsequent request.
+    // Strip the first execution's table IDs and versions before caching.
     bool PrepareTemplate(NKqpProto::TKqpPhyQuery& query, const TArguments& arguments) const;
+    // Bind the compiled query on a miss or a private copy of the template on a hit.
     bool Bind(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings, const TArguments& arguments) const;
     size_t ByteSize() const;
 

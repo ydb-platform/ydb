@@ -26,6 +26,7 @@ using namespace NYql;
 using TTableArguments = TTableParameters::TArguments;
 
 bool DescribeTable(const TKikimrTableMetadata& meta, TStringOutput& out) {
+    // The pool uses row tables. Other storage types bypass generic plan reuse.
     if (!meta.DoesExist || meta.Kind != EKikimrTableKind::Datashard || meta.TableType != ETableType::Table
         || meta.StoreType != EStoreType::Row || meta.Temporary || !meta.SysView.empty()
         || !meta.Attributes.empty() || meta.WritesToTableAreDisabled) {
@@ -44,8 +45,7 @@ bool DescribeTable(const TKikimrTableMetadata& meta, TStringOutput& out) {
     return true;
 }
 
-// The schema of a bound table with its index tables. An index table gets the slot of its table
-// followed by the same tail as its physical path.
+// Include the base table and its index tables in the schema signature.
 bool DescribeBinding(const TString& logical, const TKikimrTableMetadataPtr& metadata, TStringOutput& out,
         TTableArguments& arguments, THashSet<TKikimrPathId>& identities) {
     const auto& root = *metadata;
@@ -231,7 +231,7 @@ private:
                     }
                 }
                 Plan = std::move(plan);
-                // Only the captured plan knows whether statistics influenced optimization.
+                // The captured plan tells us whether to compare table sizes.
                 // Load them by PathId in parallel with checking the fixed tables.
                 for (const auto& table : Plan->FixedTables) {
                     Checks.push_back(Loader.Schema(table.Path));

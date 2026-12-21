@@ -9,21 +9,15 @@
 
 namespace NKikimr::NKqp {
 
-// Logical table names that a client binds to physical paths for one request. The SQL text names
-// the logical tables, so queries that differ only in the bound tables share one text and one plan.
-// A client sends the map as the first statement of the query, other settings may follow on the same line:
+// Map logical SQL names to physical paths for one data query.
 //
-//   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17","__ydb_bind/1":"/Root/_temp/_pool_93"}}';
+//   PRAGMA ydb.TableBindings = '{"version":1,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_17"}}';
+//   SELECT t.id FROM `__ydb_bind/0` AS t;
 //
-// The JSON is an object with the format version (1) and the map `tables`; other top level fields are
-// an error, so that a typo does not pass silently. A logical name is `__ydb_bind/` followed by letters,
-// digits, underscores or hyphens. The __ydb_bind/ prefix denotes logical slots within this request.
-// Bindings are for data queries only. Send scheme operations, SHOW CREATE, TRUNCATE (including
-// the unsafe form) and checksum publication without this pragma, even for physical table names.
-// A physical path replaces the whole translated path, including TablePathPrefix.
-// Result column names keep their SQL qualifiers and aliases across bindings.
-// For generic plan reuse, declare exactly the slots used by the query. Unused bindings are valid
-// but the compiler lacks their table metadata when it captures the plan.
+// For plan reuse, put the pragma first and bind only names used by the query.
+// Each absolute path replaces the entire table path, including TablePathPrefix.
+// Result columns keep their SQL qualifiers and aliases.
+// Send DDL, SHOW CREATE, TRUNCATE and checksum publication without bindings.
 class TTableBindings {
 public:
     static constexpr TStringBuf Prefix = "__ydb_bind/";
@@ -36,7 +30,7 @@ public:
     // Parses the JSON object. On failure returns nothing and describes the problem in `error`.
     static TPtr Parse(TStringBuf json, TString& error);
 
-    // Given canonical physical paths, preserve the index suffix under the logical table slot.
+    // Append the physical index suffix to the logical table name.
     static TMaybe<TString> IndexSlot(TStringBuf slot, TStringBuf tablePath, TStringBuf indexPath);
 
     // Logical name -> physical path, in the order of the logical names.

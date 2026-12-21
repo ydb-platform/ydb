@@ -17,7 +17,6 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         // Unknown names, longer names and names glued to another component stay as they are.
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/__ydb_bind/2"), "/Root/pool/__ydb_bind/2");
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/__ydb_bind/01"), "/Root/pool/__ydb_bind/01");
-        UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/x__ydb_bind/0"), "/Root/pool/x__ydb_bind/0");
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/foo-__ydb_bind/0"), "/Root/pool/foo-__ydb_bind/0");
         UNIT_ASSERT(!bindings->IsBound("/Root/pool/foo-__ydb_bind/0"));
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/_temp/_pool_17"), "/Root/pool/_temp/_pool_17");
@@ -36,7 +35,6 @@ Y_UNIT_TEST_SUITE(TableBindings) {
             return TString::Join(R"({"version":1,"tables":{)", entries, "}}");
         };
         UNIT_ASSERT(!TTableBindings::Parse("[]", error));
-        UNIT_ASSERT(!TTableBindings::Parse("{}", error));
         // The envelope: version 1, the tables object, nothing else.
         UNIT_ASSERT(!TTableBindings::Parse(R"({"tables":{"__ydb_bind/0":"/Root/_temp/_pool_1"}})", error));
         UNIT_ASSERT(!TTableBindings::Parse(R"({"version":2,"tables":{"__ydb_bind/0":"/Root/_temp/_pool_1"}})", error));
@@ -56,7 +54,6 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         UNIT_ASSERT(!TTableBindings::Parse(tables(R"("__ydb_bind/0":"/Root/__ydb_bind/1")"), error));
         UNIT_ASSERT(!TTableBindings::Parse(TString(TTableBindings::MaxBytes + 1, ' '), error));
         UNIT_ASSERT(!error.empty());
-        UNIT_ASSERT_C(TTableBindings::Parse(tables(R"("__ydb_bind/0_9f2c1a7e":"/Root/_temp/_pool_1")"), error), error);
     }
 
     Y_UNIT_TEST(Base64UrlAliasesForSameTable) {

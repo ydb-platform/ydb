@@ -363,6 +363,7 @@ private:
 
     std::function<NWilson::TTraceId()> TraceParentProvider() const {
         if (CompileTrace) {
+            // Bind to this compilation, even if the actor later starts another one.
             return [trace = CompileTrace] { return trace->GetCurrentParent(); };
         }
         return {};
@@ -475,7 +476,7 @@ private:
             NCpuTime::TCpuTimer timer(CompileCpuTime);
             PlanLookup = TGenericPlanLookup::TryCreate(GenericPlan, QueryRef.Text);
         }
-        // Host setup has always been outside the compilation CPU charged to the request.
+        // Keep ordinary host setup outside the compilation CPU timer.
         if (!PlanLookup) {
             CreateHost();
         }

@@ -252,16 +252,15 @@ namespace NKikimr {
 
             TEvBlobStorage::TEvGet::TPtr get = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGet>(edge);
             UNIT_ASSERT(get);
-            std::unique_ptr<TEvBlobStorage::TEvGetResult> reply =
-                    std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, group);
+            auto reply = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, group);
             reply->Responses[0].Status = NKikimrProto::OK;
             reply->Responses[0].Buffer = TRope(TString("aaaa"));
-            runtime.Send(new IEventHandle(actor, edge, reply.release(), 0, get->Cookie));
+            runtime.Send(IEventHandle::Create(actor, edge, reply.release(), 0, get->Cookie));
             TEvBlobStorage::TEvPut::TPtr put = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPut>(edge);
             UNIT_ASSERT(put);
             UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), "baaa");
-            runtime.Send(new IEventHandle(actor, edge, new TEvBlobStorage::TEvPutResult(putStatus,
-                    testData.PatchedBlobId, flags, group, share), 0, put->Cookie));
+            runtime.Send(IEventHandle::Create(actor, edge,
+                    NActors::NewEvent<TEvBlobStorage::TEvPutResult>(putStatus, testData.PatchedBlobId, flags, group, share), 0, put->Cookie));
             TEvBlobStorage::TEvVMovedPatchResult::TPtr result =
                     runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVMovedPatchResult>(edge);
             UNIT_ASSERT(result);
@@ -873,8 +872,7 @@ namespace NKikimr {
 
             std::unique_ptr<TEvBlobStorage::TEvVPatchDiff> diff = testData.CreateVPatchDiff(partId, 2, {}, 0);
             TAutoPtr<IEventHandle> handle;
-            handle = new IEventHandle(vPatchActorId, edgeActor, diff.release());
-            runtime.Send(handle.Release());
+            runtime.Send(IEventHandle::Create(vPatchActorId, edgeActor, diff.release()));
 
             TBlob pullingBlob(testData.OriginalBlobId, partId, partSize);
             isKilled = PassPullingPart(testData, NKikimrProto::OK, pullingBlob);
@@ -887,8 +885,7 @@ namespace NKikimr {
             ReceiveVPatchResult(testData, NKikimrProto::OK);
             TEvVPatchDyingRequest *dying = runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(handle);
             UNIT_ASSERT(dying->PatchedBlobId == testData.PatchedBlobId);
-            handle = new IEventHandle(vPatchActorId, edgeActor, new TEvVPatchDyingConfirm);
-            runtime.Send(handle.Release());
+            runtime.Send(IEventHandle::Create(vPatchActorId, edgeActor, NActors::NewEvent<TEvVPatchDyingConfirm>()));
             testData.WaitEndTest();
 
             UNIT_ASSERT_VALUES_EQUAL(testData.PatchResMsgs->Val(), 1);
@@ -917,8 +914,7 @@ namespace NKikimr {
             badDiffs.emplace_back("", partSize, true, false);
             std::unique_ptr<TEvBlobStorage::TEvVPatchDiff> diff = testData.CreateVPatchDiff(partId, 0, badDiffs, 0);
             TAutoPtr<IEventHandle> handle;
-            handle = new IEventHandle(vPatchActorId, edgeActor, diff.release());
-            runtime.Send(handle.Release());
+            runtime.Send(IEventHandle::Create(vPatchActorId, edgeActor, diff.release()));
             ReceiveVPatchResult(testData, NKikimrProto::ERROR);
             TEvVPatchDyingRequest *dying = runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(handle);
             UNIT_ASSERT(dying->PatchedBlobId == testData.PatchedBlobId);
@@ -936,8 +932,7 @@ namespace NKikimr {
                 runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchXorDiffResult>(handle);
             UNIT_ASSERT_VALUES_EQUAL(xorResult->Record.GetStatus(), NKikimrProto::ERROR);
 
-            handle = new IEventHandle(vPatchActorId, edgeActor, new TEvVPatchDyingConfirm);
-            runtime.Send(handle.Release());
+            runtime.Send(IEventHandle::Create(vPatchActorId, edgeActor, NActors::NewEvent<TEvVPatchDyingConfirm>()));
             testData.WaitEndTest();
 
             UNIT_ASSERT_VALUES_EQUAL(testData.PatchResMsgs->Val(), 1);

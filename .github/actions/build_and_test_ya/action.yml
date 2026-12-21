@@ -535,10 +535,13 @@ runs:
               RERUN_FAILED_OPT="-X --build-only-test-deps --test-blacklist-path $MUTED_YAML_PATH"
               if [ "${{ inputs.increment }}" = "true" ]; then
                 # -X also schedules suites missing from the last run, including those cut by ygdiff.
-                if [ "$RETRY" = 2 ]; then
-                  gzip -dc "$PUBLIC_DIR/try_1/orig_report.json.gz" | jq -ce -f .github/scripts/tests/retry_suites.jq > "$PUBLIC_DIR/retry_suites.json"
-                fi
-                RERUN_FAILED_OPT+=" --test-whitelist-path $PUBLIC_DIR/retry_suites.json"
+                gzip -dc "${PREV_REPORT%/*}/orig_report.json.gz" | jq -ce '
+                  [.results[] | select(.suite == true and (.type == "test" or .type == "style"))]
+                  | group_by(.name)
+                  | map({suite_type: .[0].name, path: (map(.path) | unique)})
+                  | if length == 0 then error("No suites in the previous test report") else . end
+                ' > "$CURRENT_PUBLIC_DIR/retry_suites.json"
+                RERUN_FAILED_OPT+=" --test-whitelist-path $CURRENT_PUBLIC_DIR/retry_suites.json"
               fi
             else
               RERUN_FAILED_OPT=""

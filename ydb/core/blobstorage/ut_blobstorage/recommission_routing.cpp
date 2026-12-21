@@ -3,6 +3,8 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/library/testlib/helpers.h>
 
+#include <set>
+
 Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
     using BS = TEvBlobStorage;
 
@@ -53,6 +55,117 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         for (const auto& item : record.GetItems()) {
             UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::ERROR);
         }
+    }
+
+    Y_UNIT_TEST(RecommissionWithoutBlockLeases) {
+        TRecommissionFixture f;
+        f.Decommit();
+        f.Env.Sim(TDuration::Seconds(65)); // leases from any previous tablet generation have expired
+        const auto started = f.Env.Runtime->GetClock();
+        f.Recommission();
+        f.WaitFor([](const auto& group) { return group.VSlotIdSize(); });
+        UNIT_ASSERT(f.Env.Runtime->GetClock() < started + TDuration::Seconds(15));
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+    }
+
+    Y_UNIT_TEST_TWIN(RecommissionRevokesBlockLeases, legacyAck) {
+        std::set<ui32> queried, notified, acknowledged;
+        std::unique_ptr<IEventHandle> delayed;
+        ui32 ttlMs = 0;
+        ui32 renewedTtlMs = 0;
+        TInstant prepared = TInstant::Max();
+        TRecommissionFixture f;
+        auto& runtime = *f.Env.Runtime;
+        f.Decommit();
+        f.Env.Sim(TDuration::Seconds(65));
+        const auto depot = f.Describe().GetVirtualGroupInfo().GetBlobDepotId();
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvBlockResult && node == 1) {
+                ttlMs = ev->Get<TEvBlobDepot::TEvBlockResult>()->Record.GetTimeToLiveMs();
+            } else if (ev->GetTypeRewrite() == TEvBlobDepot::EvQueryBlocks) {
+                queried.insert(ev->Sender.NodeId());
+            } else if (ev->GetTypeRewrite() == TEvBlobDepot::EvPushNotify &&
+                    ev->Get<TEvBlobDepot::TEvPushNotify>()->Record.GetRevokeBlockLeases()) {
+                notified.insert(node);
+                if (legacyAck && node == 1) {
+                    ev->Get<TEvBlobDepot::TEvPushNotify>()->Record.ClearRevokeBlockLeases();
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobDepot::EvPushNotifyResult &&
+                    ev->Get<TEvBlobDepot::TEvPushNotifyResult>()->Record.GetBlockLeasesRevoked()) {
+                acknowledged.insert(ev->Sender.NodeId());
+            } else if (ev->GetTypeRewrite() == TEvBlobDepot::EvQueryBlocksResult) {
+                if (node == 1) {
+                    renewedTtlMs = ev->Get<TEvBlobDepot::TEvQueryBlocksResult>()->Record.GetTimeToLiveMs();
+                } else if (legacyAck && node == 2 && !notified.contains(2) && !delayed) {
+                    delayed = std::move(ev);
+                    return false;
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                const auto& record = ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
+                if (record.GetTabletId() == depot && record.HasRecommissionBytes()) {
+                    prepared = Min(prepared, runtime.GetClock());
+                }
+            }
+            return true;
+        };
+
+        // Node 1 caches the successful BLOCK itself. Only node 2 gets a lease through QueryBlocks.
+        const auto issued = runtime.GetClock();
+        VerifiedBlock(f.Env, 1, f.Group, f.Tablet, 1, f.State);
+        UNIT_ASSERT_VALUES_EQUAL(f.State[f.Tablet].BlockedGen, 1);
+        UNIT_ASSERT(ttlMs > 0);
+        const auto expires = issued + TDuration::MilliSeconds(ttlMs);
+        auto checkBlock = [&](ui32 node) {
+            const auto result = Query<BS::TEvGetBlockResult>(f,
+                std::make_unique<BS::TEvGetBlock>(f.Tablet, TInstant::Max()), {}, node);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
+        };
+        checkBlock(1);
+        TActorId reader;
+        if (legacyAck) {
+            // Keep a query in flight on the upgraded agent while the other agent delays preparation.
+            reader = runtime.AllocateEdgeActor(2, __FILE__, __LINE__);
+            runtime.WrapInActorContext(reader, [&] {
+                SendToBSProxy(reader, f.Group, new BS::TEvGetBlock(f.Tablet, TInstant::Max()));
+            });
+            f.WaitFor([&](const auto&) { return !!delayed; });
+        } else {
+            checkBlock(2);
+        }
+        UNIT_ASSERT(queried == std::set<ui32>{2});
+
+        f.Env.Sim(TDuration::Seconds(20));
+        const auto started = runtime.GetClock();
+        f.Recommission();
+        if (legacyAck) {
+            // The replacement query must complete without the reply to the revoked query.
+            const auto result = f.Env.WaitForEdgeActorEvent<BS::TEvGetBlockResult>(reader, true,
+                runtime.GetClock() + TDuration::Seconds(10));
+            UNIT_ASSERT(result && result->Get()->Status == NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
+            runtime.Send(delayed.release(), 2);
+
+            f.Env.Sim(TDuration::Seconds(25));
+            UNIT_ASSERT(!f.Describe().VSlotIdSize());
+            // A legacy agent ignores the push and tries to renew its lease in the second half of the TTL.
+            checkBlock(1);
+            f.WaitFor([&](const auto&) { return renewedTtlMs != 0; });
+            UNIT_ASSERT(renewedTtlMs < ttlMs / 2);
+        } else {
+            f.WaitFor([](const auto& group) { return group.VSlotIdSize(); });
+            UNIT_ASSERT(runtime.GetClock() < started + TDuration::Seconds(15));
+        }
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        runtime.FilterFunction = {};
+        UNIT_ASSERT(notified.contains(1) && notified.contains(2));
+        UNIT_ASSERT(acknowledged.contains(2) && acknowledged.contains(1) == !legacyAck);
+        UNIT_ASSERT(prepared != TInstant::Max());
+        UNIT_ASSERT(legacyAck ? prepared >= expires : prepared < expires);
+        UNIT_ASSERT(prepared < expires + TDuration::Seconds(5));
+        checkBlock(1);
+        f.CheckReads();
     }
 
     Y_UNIT_TEST_TWIN(RecommissionRetriesLegacyConfigReply, cancel) {

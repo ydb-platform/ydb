@@ -120,6 +120,8 @@ namespace NKikimr::NBlobDepot {
                 TActorId PipeServerId;
                 TActorId AgentId;
                 ui32 NodeId;
+                TMonotonic BlockLeaseUntil = TMonotonic::Zero();
+                bool GuardedReads = false;
             };
 
             std::optional<TConnection> Connection;
@@ -625,8 +627,11 @@ namespace NKikimr::NBlobDepot {
         NKikimrBlobDepot::ERecommissionAdmission RecommissionAdmission = NKikimrBlobDepot::RECOMMISSION_OPEN;
         bool RecommissionClosing = false;
         bool RecommissionSealed = false;
-        bool RecommissionLeasesExpired = false;
-        void OnRecommissionLeasesExpired();
+        TMonotonic UntrackedBlockLeaseUntil = TMonotonic::Zero();
+        std::set<std::pair<TMonotonic, ui32>> RecommissionLeases;
+        TWakeupTimer RecommissionLeaseTimer;
+        void RevokeBlockLeases();
+        void OnRecommissionLeasesExpired(TAutoPtr<IEventHandle> ev);
         void OnRecommissionCopyComplete();
         TString GetRecommissionPhase() const {
             if (Config.GetPrepareRecommission()) {

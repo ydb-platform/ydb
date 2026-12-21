@@ -215,11 +215,13 @@ message TEvPushNotify {
     optional float ApproximateFreeSpaceShare = 4;
     optional bool RecallHotWriteCredits = 5;
     optional ERecommissionAdmission RecommissionAdmission = 6;
+    optional bool RevokeBlockLeases = 7;
 }
 
 message TEvPushNotifyResult {
     repeated TBlobSeqId WritesInFlight = 1;
     optional uint64 Id = 2; // original request cookie
+    optional bool BlockLeasesRevoked = 3;
 }
 
 message TEvQueryBlocks {

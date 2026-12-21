@@ -526,6 +526,37 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         TestBasicBlock(tenv, 100, tenv.BlobDepot);
     }
 
+    Y_UNIT_TEST(BlockCacheInvalidatedOnUpdateAndReboot) {
+        ui32 seed;
+        LoadSeed(seed);
+        TBlobDepotTestEnvironment tenv(seed);
+        auto& env = *tenv.Env;
+        constexpr ui64 tabletId = 100;
+        auto blockAndRead = [&](ui32 issuerNode, ui32 generation) {
+            const auto issuer = env.Runtime->AllocateEdgeActor(issuerNode);
+            SendTEvBlock(env, issuer, tenv.BlobDepot, tabletId, generation);
+            const auto block = CaptureTEvBlockResult(env, issuer);
+            UNIT_ASSERT_VALUES_EQUAL(block->Get()->Status, NKikimrProto::OK);
+
+            const auto reader = env.Runtime->AllocateEdgeActor(1);
+            env.Runtime->WrapInActorContext(reader, [&] {
+                SendToBSProxy(reader, tenv.BlobDepot, new TEvBlobStorage::TEvGetBlock(tabletId, TInstant::Max()));
+            });
+            const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(reader);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, generation);
+        };
+
+        blockAndRead(1, 1);
+        // A successful BLOCK on node 1 granted a lease even though it never queried the tablet.
+        blockAndRead(2, 2);
+        const auto depot = TryGetBlobDepotTabletId(env, tenv.BlobDepot);
+        UNIT_ASSERT(depot);
+        RebootBlobDepotTablet(env, *depot);
+        // The new depot generation cannot notify node 1 about its QueryBlocks lease from before the reboot.
+        blockAndRead(2, 3);
+    }
+
     Y_UNIT_TEST(StorageInfoVersion) {
         ui32 seed;
         LoadSeed(seed);
@@ -871,6 +902,24 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
             ++tabletId;
         }
+    }
+
+    Y_UNIT_TEST(RecommissionAfterTabletRestart) {
+        TRecommissionFixture f;
+        f.Decommit();
+        f.WriteThroughDepot();
+        const auto restarted = f.Env.Runtime->GetClock();
+        RebootBlobDepotTablet(f.Env, f.Describe().GetVirtualGroupInfo().GetBlobDepotId());
+        // The tablet lost its list of lease holders. Count the unknown lease from restart, even
+        // when the controller asks for preparation later.
+        f.Env.Sim(TDuration::Seconds(25));
+        f.Recommission();
+        f.Env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(!f.Describe().VSlotIdSize());
+        f.WaitFor([](const auto& group) { return group.VSlotIdSize(); });
+        UNIT_ASSERT(f.Env.Runtime->GetClock() < restarted + TDuration::Seconds(75));
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
     }
 
     Y_UNIT_TEST(RecommissionLostForwardReply) {

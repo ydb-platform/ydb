@@ -67,6 +67,9 @@ namespace NKikimr::NBlobDepot {
             // Expiry watermarks belong to one generation; the new tablet starts allocating from step 1 again.
             ExpiredSteps.clear();
         }
+        if (generationChanged || (!Recommissioning && msg.GetRecommissioning())) {
+            BlocksManager.RevokeLeases();
+        }
         ManagedBridgeChild = msg.HasBridgeGroupGeneration();
         Recommissioning = msg.GetRecommissioning();
         RecommissionAdmission = msg.GetRecommissionAdmission();
@@ -457,6 +460,11 @@ namespace NKikimr::NBlobDepot {
         auto response = std::make_unique<TEvBlobDepot::TEvPushNotifyResult>();
         response->Record.SetId(ev->Cookie);
 
+        if (msg.GetRevokeBlockLeases() && IsConnected) {
+            Recommissioning = true;
+            BlocksManager.RevokeLeases();
+            response->Record.SetBlockLeasesRevoked(true);
+        }
         BlocksManager.OnBlockedTablets(msg.GetBlockedTablets());
 
         for (const auto& item : msg.GetInvalidatedSteps()) {

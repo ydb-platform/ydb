@@ -23,9 +23,39 @@ namespace NKikimr::NBlobDepot {
         PendingS3EmptyChecks.clear();
     }
 
-    void TBlobDepot::OnRecommissionLeasesExpired() {
-        RecommissionLeasesExpired = true;
-        ReplyToRecommissionChecks();
+    void TBlobDepot::RevokeBlockLeases() {
+        const auto now = TActivationContext::Monotonic();
+        for (auto& [nodeId, agent] : Agents) {
+            if (!agent.Connection || agent.Connection->GuardedReads) {
+                continue;
+            }
+            const auto& connection = *agent.Connection;
+            if (connection.BlockLeaseUntil > now) {
+                RecommissionLeases.emplace(connection.BlockLeaseUntil, nodeId);
+            }
+
+            // Switch existing connections to the same read checks as new registrations.
+            // Only a holder of an outstanding lease needs to delay preparation.
+            const ui64 id = ++agent.LastRequestId;
+            agent.PushCallbacks.emplace(id, [this](TEvBlobDepot::TEvPushNotifyResult::TPtr ev) {
+                if (ev->Get()->Record.GetBlockLeasesRevoked()) {
+                    auto& connection = *GetAgent(ev->Recipient).Connection;
+                    connection.GuardedReads = true;
+                    if (RecommissionLeases.erase({connection.BlockLeaseUntil, connection.NodeId})) {
+                        ReplyToRecommissionChecks();
+                    }
+                }
+            });
+            auto ev = std::make_unique<TEvBlobDepot::TEvPushNotify>();
+            ev->Record.SetRevokeBlockLeases(true);
+            TActivationContext::Send(new IEventHandle(connection.AgentId, connection.PipeServerId, ev.release(), 0, id));
+        }
+    }
+
+    void TBlobDepot::OnRecommissionLeasesExpired(TAutoPtr<IEventHandle> ev) {
+        if (RecommissionLeaseTimer.Consume(ev->Cookie)) {
+            ReplyToRecommissionChecks();
+        }
     }
 
     void TBlobDepot::OnRecommissionCopyComplete() {
@@ -60,7 +90,10 @@ namespace NKikimr::NBlobDepot {
             return;
         }
         if (Config.GetPrepareRecommission()) {
-            if (!RecommissionLeasesExpired) {
+            const auto deadline = RecommissionLeases.empty() ? UntrackedBlockLeaseUntil :
+                Max(UntrackedBlockLeaseUntil, RecommissionLeases.rbegin()->first);
+            if (deadline > TActivationContext::Monotonic()) {
+                RecommissionLeaseTimer.Schedule(deadline, SelfId(), TEvPrivate::EvRecommissionLeasesExpired);
                 return;
             }
         } else if (!Config.GetCancelRecommission() && !RecommissionSealed) {
@@ -107,6 +140,7 @@ namespace NKikimr::NBlobDepot {
             const bool CheckS3Empty;
             const std::optional<ui64> SealToken;
             bool RestartRequired = false;
+            bool PrepareInPlace = false;
 
         public:
             TTxType GetTxType() const override { return NKikimrBlobDepot::TXTYPE_APPLY_CONFIG; }
@@ -172,6 +206,18 @@ namespace NKikimr::NBlobDepot {
                     table.GetValue<Schema::Config::ConfigProtobuf>() != ConfigProtobuf;
                 if (changed) {
                     RestartRequired = !Self->Config.HasBridgeGroupGeneration() || Self->Config.SerializeAsString() != ConfigProtobuf;
+                    if (Self->DecommitCompleted && Next.GetPrepareRecommission() &&
+                            (!Self->Config.HasRecommissionGeneration() || Self->Config.GetCancelRecommission())) {
+                        // Preserve the lease holders only for a pure transition from DONE to preparation.
+                        auto prepare = Self->Config;
+                        prepare.ClearCancelRecommission();
+                        prepare.SetPrepareRecommission(true);
+                        prepare.SetRecommissionGeneration(Next.GetRecommissionGeneration());
+                        if (prepare.SerializeAsString() == ConfigProtobuf) {
+                            PrepareInPlace = true;
+                            RestartRequired = false;
+                        }
+                    }
                     db.Table<Schema::Config>().Key(Schema::Config::Key::Value).Update(
                         NIceDb::TUpdate<Schema::Config::ConfigProtobuf>(ConfigProtobuf));
                 }
@@ -202,7 +248,10 @@ namespace NKikimr::NBlobDepot {
                     Self->RestartingForConfigChange = true;
                     Self->Send(Self->Tablet(), new TEvents::TEvPoison);
                 } else if (Next.HasRecommissionGeneration()) {
-                    // A changed config restarts the tablet. BSC retries on the new pipe.
+                    if (PrepareInPlace && Next.GetRecommissionGeneration() == Self->RecommissionConfigGeneration) {
+                        Self->Config = Next;
+                        Self->RevokeBlockLeases();
+                    }
                     if (Next.GetRecommissionGeneration() == Self->Config.GetRecommissionGeneration()) {
                         Self->PendingRecommissionChecks.push_back({std::move(Response), SealToken});
                         Self->ReplyToRecommissionChecks();

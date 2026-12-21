@@ -19,6 +19,8 @@ namespace NKikimr::NBlobDepot {
 
         THashMap<ui64, TBlock> Blocks;
 
+        void RefreshBlock(ui64 tabletId, TBlock& block);
+
     public:
         TBlocksManager(TBlobDepotAgent& agent)
             : TRequestSender(agent)
@@ -42,6 +44,7 @@ namespace NKikimr::NBlobDepot {
         void IssueOnUpdateBlock(TBlock& block);
         std::tuple<ui32, ui64> GetBlockForTablet(ui64 tabletId);
         void SetBlockForTablet(ui64 tabletId, ui32 blockedGeneration, TMonotonic timestamp, TDuration timeToLive);
+        void RevokeLeases();
         void OnBlockedTablets(const NProtoBuf::RepeatedPtrField<NKikimrBlobDepot::TEvPushNotify::TBlockedTablet>& tablets);
     };
 

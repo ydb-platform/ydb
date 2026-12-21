@@ -173,7 +173,7 @@ namespace NKikimr::NBlobDepot {
                 cFunc(TEvPrivate::EvKickSpaceMonitor, KickSpaceMonitor);
 
                 hFunc(TEvTablet::TEvMoveData, Handle);
-                cFunc(TEvPrivate::EvRecommissionLeasesExpired, OnRecommissionLeasesExpired);
+                fFunc(TEvPrivate::EvRecommissionLeasesExpired, OnRecommissionLeasesExpired);
                 cFunc(TEvPrivate::EvMoveDataContinue, ContinueMoveData);
                 hFunc(TEvMoveDataBlobCopied, Handle);
 

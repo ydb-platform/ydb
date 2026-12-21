@@ -141,13 +141,9 @@ namespace NKikimr::NBlobDepot {
                 Self->OnUpdateDecommitState();
 
                 if (Self->Configured) {
+                    // We cannot identify holders of leases granted before this tablet restarted.
+                    Self->UntrackedBlockLeaseUntil = TActivationContext::Monotonic() + TBlocksManager::BlockLeaseTime;
                     Self->StartOperation();
-                    if (Self->Config.GetPrepareRecommission()) {
-                        // Registrations on this incarnation validate cached reads. Expire the leases
-                        // issued by the previous incarnation before permitting physical publication.
-                        TActivationContext::Schedule(TBlocksManager::BlockLeaseTime, new IEventHandle(
-                            TEvPrivate::EvRecommissionLeasesExpired, 0, Self->SelfId(), {}, nullptr, 0));
-                    }
                 }
 
                 Self->OnLoadFinished();

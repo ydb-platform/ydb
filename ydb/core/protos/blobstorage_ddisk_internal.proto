@@ -74,7 +74,11 @@ message TChunkMapLogRecord {
 message TPersistentBufferChunkMapLogRecord {
     repeated uint32 ChunkIdxs = 1;
     optional uint64 UniqueId = 2;
-    // Lower bound for the write sequence of new persistent buffer data headers. Released chunks are
-    // not read at restore, so their headers do not raise the sequence found on disk.
-    optional uint64 WriteSequenceFloor = 3;
+    // The persistent buffer write sequence at the last chunk release. New data headers must order after
+    // it: released chunks are not read at restore, so their headers do not raise the sequence found on disk.
+    optional uint64 WriteSequenceAtLastChunkRelease = 3;
+    // Physical chunk index -> WriteSequenceAtLastChunkRelease at the time the chunk was acquired, absent
+    // if zero. Restore ignores data headers of the chunk with a lower or equal write sequence: they were
+    // left there before the chunk was released.
+    map<uint32, uint64> IgnoreHeadersThroughSequence = 4;
 }

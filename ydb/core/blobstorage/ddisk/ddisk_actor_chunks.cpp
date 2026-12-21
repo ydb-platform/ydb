@@ -110,7 +110,7 @@ namespace NKikimr::NDDisk {
         auto it = std::find(PersistentBufferChunks.begin(), PersistentBufferChunks.end(), chunkIdx);
         Y_DEBUG_ABORT_UNLESS(it != PersistentBufferChunks.end());
         PersistentBufferChunks.erase(it);
-        PersistentBufferWriteSequenceFloor = Max(PersistentBufferWriteSequenceFloor, ev->Get()->WriteSequence);
+        PersistentBufferWriteSequenceAtLastChunkRelease = Max(PersistentBufferWriteSequenceAtLastChunkRelease, ev->Get()->WriteSequence);
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap, 0,
             CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
@@ -529,7 +529,7 @@ namespace NKikimr::NDDisk {
             record.AddChunkIdxs(chunkIdx);
         }
         record.SetUniqueId(PersistentBufferUniqueId);
-        record.SetWriteSequenceFloor(PersistentBufferWriteSequenceFloor);
+        record.SetWriteSequenceAtLastChunkRelease(PersistentBufferWriteSequenceAtLastChunkRelease);
         Y_ABORT_UNLESS(PersistentBufferUniqueId != 0);
         return record;
     }

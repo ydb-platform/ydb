@@ -491,7 +491,7 @@ namespace NKikimr::NDDisk {
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
             TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequenceFloor,
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequenceAtLastChunkRelease,
             TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
@@ -1478,9 +1478,9 @@ namespace NKikimr::NDDisk {
         ui32 PersistentBufferRestoreChunksInflight = 0;
         std::vector<ui32> PersistentBufferChunks;
         ui64 PersistentBufferUniqueId = 0;
-        // DDisk: the write sequence floor persisted in the chunk map.
+        // DDisk: persisted in the chunk map.
+        ui64 PersistentBufferWriteSequenceAtLastChunkRelease = 0;
         // PersistentBuffer: the write sequence of the last data header issued or found at restore.
-        ui64 PersistentBufferWriteSequenceFloor = 0;
         ui64 PersistentBufferWriteSequence = 0;
 
         TPersistentBufferSpaceAllocator PersistentBufferSpaceAllocator;

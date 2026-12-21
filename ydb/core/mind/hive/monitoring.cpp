@@ -2,8 +2,9 @@
 #include "hive_log.h"
 #include "hive_schema.h"
 #include "monitoring.h"
-#include "tx__set_down.h"
+#include "monitoring_tablets_count.h"
 #include "tx__reassign_tablets.h"
+#include "tx__set_down.h"
 
 #include <ydb/core/base/mon_auth.h>
 #include <ydb/core/protos/counters_keyvalue.pb.h>
@@ -23,9 +24,6 @@
 
 namespace NKikimr {
 namespace NHive {
-
-static constexpr ui64 MAX_REASSIGNS_WITHOUT_CONFIRMATION = 1000;
-static constexpr i64 REASSIGN_CONFIRMATION_ERROR_MARGIN = 10;
 
 TString GetMonUser(const NMon::TEvRemoteHttpInfo* ev) {
     const auto& query = ev->ExtendedQuery;
@@ -2692,15 +2690,30 @@ function reassignFiltersMatch(filters) {
     return filters !== null && JSON.stringify(filters) === JSON.stringify(getReassignFilters());
 }
 
+function isReassignPreview(result) {
+    return Array.isArray(result) && result.every(function(tablet) {
+        return tablet && typeof tablet.tabletId === 'string'
+            && /^[1-9][0-9]{0,19}$/.test(tablet.tabletId)
+            && (tablet.tabletId.length < 20 || tablet.tabletId <= '18446744073709551615')
+            && Array.isArray(tablet.channels) && tablet.channels.length > 0
+            && tablet.channels.every(function(channel) {
+                return Number.isInteger(channel) && channel >= 0 && channel <= 255;
+            });
+    });
+}
+
 function invalidateReassignQuery() {
     ++reassign_query_id;
     tablets_found = [];
     tablets_found_filters = null;
     updateReassignControls();
     $('#tablets_found_group').parent().css({visibility: 'hidden'});
+    $('#tablets_found').text('-');
     $('#confirm_tablets_group').css({visibility: 'hidden'});
     $('#confirm_tablets').val('');
-    $('#status_text').text('');
+    if (!reassign_operation) {
+        $('#status_text').text('');
+    }
 }
 
 $('#confirm_tablets').on('input', function() { this.setCustomValidity(''); });
@@ -2734,8 +2747,13 @@ function queryTablets() {
     }
     $.ajax({
         url: url,
+        dataType: 'json',
         success: function(result) {
             if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
+                return;
+            }
+            if (!isReassignPreview(result)) {
+                $('#status_text').text(getCommandError({responseJSON: result}, 'invalid preview response'));
                 return;
             }
             tablets_found = result;
@@ -2752,14 +2770,13 @@ function queryTablets() {
             if (reassign_operation || query_id !== reassign_query_id || !reassignFiltersMatch(filters)) {
                 return;
             }
-            $('#status_text').text(status);
+            $('#status_text').text(getCommandError(jqXHR, status));
         }
     });
 }
 
 var tablets_processed = 0;
 var tablets_reassigned = 0;
-var tablets_failed = 0;
 var tablets_skipped = 0;
 var current_inflight = 0;
 var reassign_operation = null;
@@ -2772,10 +2789,10 @@ function updateReassignControls() {
 }
 
 function updateReassignProgress() {
-    var completed = tablets_processed - current_inflight;
+    var completed = tablets_processed - current_inflight - reassign_operation.unknown_tablets.length;
     var total = reassign_operation.tablets.length;
     var value = total ? Math.floor(completed * 100 / total) : 100;
-    $('#tablets_processed').text(tablets_reassigned);
+    $('#tablets_processed').text(completed);
     $('#current_inflight').text(current_inflight);
     $('#progress_bar').css('width', value + '%').attr('aria-valuenow', value).text(value + '%');
 }
@@ -2784,64 +2801,90 @@ function finishReassign(operation) {
     if (reassign_operation !== operation) {
         return;
     }
+    invalidateReassignQuery();
     reassign_operation = null;
-    tablets_found = [];
-    tablets_found_filters = null;
     updateReassignControls();
+}
+
+function reassignStatus(operation) {
+    var unknown = operation.unknown_tablets.length;
+    var status = unknown ? 'Stopped. ' : (operation.cancelled ? 'Cancelled. ' : 'Completed. ');
+    status += 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    if (unknown) {
+        status += ' Unknown outcome for tablets: ' + operation.unknown_tablets.join(', ')
+            + '. These operations may still be running. No more tablets will be started.'
+            + ' Verify their state in Hive before retrying. Not started: '
+            + (operation.tablets.length - tablets_processed) + '.';
+    }
+    return status;
+}
+
+function markReassignUnknown(operation, tablet) {
+    operation.unknown_tablets.push(tablet.tabletId);
+    $('#status_text').text(reassignStatus(operation));
 }
 
 function continueReassign() {
     var operation = reassign_operation;
     while (!operation.cancelled
+        && operation.unknown_tablets.length === 0
         && tablets_processed < operation.tablets.length
-        && current_inflight < operation.max_inflight) {
-        var tablet = operation.tablets[tablets_processed];
+        && current_inflight < operation.max_inflight)
+    {
+        let tablet = operation.tablets[tablets_processed];
         tablets_processed++;
         current_inflight++;
         $('#current_inflight').text(current_inflight);
+        var url = ('?TabletID=' + hiveId
+            + '&page=ReassignTablet&tablet=' + tablet.tabletId
+            + '&channel=' + tablet.channels
+            + '&wait=1'
+            + '&async=' + (operation.async ? '1' : '0'));
+        if (operation.filters.storage_pool) {
+            url += '&storagePool=' + encodeURIComponent(operation.filters.storage_pool);
+        }
+        if (operation.filters.storage_group) {
+            url += '&group=' + operation.filters.storage_group;
+        }
+        // The query already applied percent to the full selection.
         $.ajax({
             type: 'POST',
-            url: ('?TabletID=' + hiveId
-                + '&page=ReassignTablet&tablet=' + tablet.tabletId
-                + '&channel=' + tablet.channels
-                + '&wait=1'
-                + '&async=' + (operation.async ? '1' : '0')),
+            url: url,
             success: function(result) {
-                if (result && result.total === 1) {
+                if (result && result.error === undefined && result.total === 1) {
                     tablets_reassigned++;
-                } else if (result && result.total === 0) {
+                } else if (result && result.error === undefined && result.total === 0) {
                     tablets_skipped++;
                 } else {
-                    tablets_failed++;
+                    markReassignUnknown(operation, tablet);
                 }
             },
             error: function() {
-                tablets_failed++;
+                markReassignUnknown(operation, tablet);
             },
             complete: function() {
                 current_inflight--;
                 updateReassignProgress();
+                if (operation.unknown_tablets.length) {
+                    $('#status_text').text(reassignStatus(operation));
+                }
                 continueReassign();
             }
         });
     }
     if (current_inflight === 0
-        && (operation.cancelled || tablets_processed >= operation.tablets.length)) {
-        $('#status_text').text((operation.cancelled ? 'Cancelled. ' : 'Completed. ')
-            + 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + ', failed: ' + tablets_failed + '.');
+        && (operation.cancelled || operation.unknown_tablets.length || tablets_processed >= operation.tablets.length))
+    {
+        $('#status_text').text(reassignStatus(operation));
         finishReassign(operation);
     }
 }
 
 function cancel() {
     ++reassign_query_id;
-    if (reassign_operation) {
+    if (reassign_operation && reassign_operation.mode === 'browser') {
         reassign_operation.cancelled = true;
-        if (reassign_operation.mode === 'browser') {
-            continueReassign();
-        } else {
-            $('#status_text').text('');
-        }
+        continueReassign();
     }
     $('#tablets_processed_group').parent().css({visibility: 'hidden'});
     $('#current_inflight_group').parent().css({visibility: 'hidden'});
@@ -2887,7 +2930,9 @@ function reassignGroups() {
     if ($('#store_state').val() == 'browser') {
         reassign_operation = {
             mode: 'browser',
+            unknown_tablets: [],
             tablets: tablets_found.slice(),
+            filters: filters,
             max_inflight: max_inflight,
             async: $('#reassign_async')[0].checked,
             cancelled: false
@@ -2900,7 +2945,6 @@ function reassignGroups() {
         $('#status_text').text('');
         tablets_processed = 0;
         tablets_reassigned = 0;
-        tablets_failed = 0;
         tablets_skipped = 0;
         current_inflight = 0;
         updateReassignProgress();
@@ -2939,23 +2983,28 @@ function reassignGroups() {
         }
         url = url + '&inflight=' + max_inflight;
         url = url + '&async=' + (async ? '1' : '0');
-        var operation = {mode: 'actor', cancelled: false};
+        var operation = {mode: 'actor'};
         reassign_operation = operation;
         updateReassignControls();
         $('#status_text').text('Starting reassign actor...');
         $.ajax({
             type: 'POST',
             url: url,
+            dataType: 'json',
             success: function(result) {
-                if (reassign_operation === operation && !operation.cancelled) {
+                if (reassign_operation === operation) {
+                    if (!result || result.error !== undefined || !Number.isSafeInteger(result.tablets) || result.tablets < 0) {
+                        $('#status_text').text(getReassignLaunchError({responseJSON: result}));
+                        return;
+                    }
                     $('#status_text').text(result.tablets > 0
                         ? 'Started reassign actor for ' + result.tablets + ' tablets.'
                         : 'No tablets matched. Query again.');
                 }
             },
             error: function(jqXHR, status) {
-                if (reassign_operation === operation && !operation.cancelled) {
-                    $('#status_text').text(jqXHR.responseJSON && jqXHR.responseJSON.error || status);
+                if (reassign_operation === operation) {
+                    $('#status_text').text(getReassignLaunchError(jqXHR));
                 }
             },
             complete: function() {
@@ -2963,6 +3012,15 @@ function reassignGroups() {
             }
         });
     }
+}
+
+function getReassignLaunchError(jqXHR) {
+    if (jqXHR.status === 400 && jqXHR.responseJSON
+        && typeof jqXHR.responseJSON.error === 'string' && jqXHR.responseJSON.error)
+    {
+        return jqXHR.responseJSON.error;
+    }
+    return 'Reassign actor launch outcome is unknown. Check Subactors before retrying.';
 }
 
 function getMoveDataUrl() {
@@ -4610,10 +4668,10 @@ class TTxMonEvent_ReassignTablet : public TTxMonReassignBase {
 
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool Wait = true;
-    i64 NumTablets = MAX_REASSIGNS_WITHOUT_CONFIRMATION;
+    i64 NumTablets = 0;
 
     bool CheckTabletsCount(ui64 count) override {
-        if (count > MAX_REASSIGNS_WITHOUT_CONFIRMATION && std::abs(static_cast<i64>(count) - NumTablets) > REASSIGN_CONFIRMATION_ERROR_MARGIN) {
+        if (!IsMonitoringTabletsCountConfirmed(count, NumTablets)) {
             Error = "must confirm number of tablets";
             return false;
         }
@@ -4704,7 +4762,7 @@ public:
     bool DryRun = false;
     bool Wait = false;
     ui32 MaxInFlight = 1;
-    i64 NumTablets = MAX_REASSIGNS_WITHOUT_CONFIRMATION;
+    i64 NumTablets = 0;
     ui64 TabletsFound = 0;
 
     TTxMonEvent_MoveData(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
@@ -4787,7 +4845,7 @@ public:
             Wait = false;
             return true;
         }
-        if (TabletsFound > MAX_REASSIGNS_WITHOUT_CONFIRMATION && std::abs(static_cast<i64>(TabletsFound) - NumTablets) > REASSIGN_CONFIRMATION_ERROR_MARGIN) {
+        if (!IsMonitoringTabletsCountConfirmed(TabletsFound, NumTablets)) {
             Error = "must confirm number of tablets";
             return true;
         }

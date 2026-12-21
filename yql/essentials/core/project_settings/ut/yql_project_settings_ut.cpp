@@ -69,7 +69,7 @@ Y_UNIT_TEST(ConversionsPreserveSettings) {
 
 Y_UNIT_TEST(MalformedParametersYsonReportsParserError) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
     auto program = factory.Create("test", "SELECT 1", "parameters");
     program->SetParametersYson("{");
     UNIT_ASSERT(!program->ParseSql());
@@ -104,7 +104,7 @@ Y_UNIT_TEST(InvalidProjectParametersThrowErrorException) {
 
 Y_UNIT_TEST(StrictValidationChecksProjectParameterTypeDescriptors) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
     for (const auto* descriptor : {"[]", "[UnknownType]", "[ListType;[DataType]]"}) {
         TProjectSettings settings;
         settings.Parameters["$x"] = NYT::TNode()("Data", "value")("Type", NYT::NodeFromYsonString(descriptor));
@@ -118,7 +118,7 @@ Y_UNIT_TEST(StrictValidationChecksProjectParameterTypeDescriptors) {
 
 Y_UNIT_TEST(StrictValidationDecodesUnusedProjectParameterDefaults) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
     auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Parameters"={"$n"={"Type"=["DataType";"Int32"];"Data"="abc"}}})"));
     for (bool valid : {false, true}) {
         if (valid) {
@@ -137,7 +137,7 @@ Y_UNIT_TEST(StrictValidationDecodesUnusedProjectParameterDefaults) {
 
 Y_UNIT_TEST(StrictValidationChecksDataValues) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
     for (const TStringBuf typeName : {"DyNumber", "JsonDocument", "Json", "Uuid", "Date"}) {
         const auto scalar = NYT::TNode::CreateList().Add("DataType").Add(typeName);
         for (bool valid : {false, true}) {
@@ -166,7 +166,7 @@ Y_UNIT_TEST(ProjectParametersReachProvidersWithQueryOverrides) {
         actual = *options.ParametersYson;
         return TDataProviderInfo{};
     }};
-    TProgramFactory factory(true, registry.Get(), 0, providers, "test");
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, providers, "test");
     const auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Parameters"={"$x"={"Type"=["DataType";"String"];"Data"="default"};"$K__eep9_"={"Type"=["OptionalType";["DataType";"String"]];"Data"=#}}})"));
     factory.SetProjectSettings(settings);
     for (bool overrideParameter : {false, true}) {

@@ -187,6 +187,22 @@ In the classical version, the result of integer division remains integer (by def
 If disabled, the result is always Double.
 `ClassicDivision` is a [scoped](#pragmascope) setting.
 
+## EmptyStructDistinctFix {#emptystructdistinctfix}
+
+| Arguments | Default | Allowed in project settings |
+| --- | --- | --- |
+| `'legacy'`, `'fail'`, or `'new'` | `'legacy'` before 2026.03, `'new'` starting with 2026.03 | No |
+
+Controls how `SELECT DISTINCT *` handles rows without columns. The pragma applies to the whole query. You can explicitly select any of the three modes in every supported language version.
+
+- `'legacy'` returns one empty row even when the input is empty.
+- `'fail'` raises a type-checking error whenever the input row type has no columns, regardless of the number of rows.
+- `'new'` returns no rows for empty input and one empty row for nonempty input.
+
+```yql
+PRAGMA EmptyStructDistinctFix = 'fail';
+```
+
 ## TestBitStringSemantics {#testbitstringsemantics}
 
 | Arguments | Default | Allowed in project settings |

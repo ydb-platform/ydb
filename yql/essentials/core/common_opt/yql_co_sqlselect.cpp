@@ -18,6 +18,8 @@
 
 #include <library/cpp/iterator/zip.h>
 
+#include <utility>
+
 namespace NYql {
 
 namespace {
@@ -5034,7 +5036,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
 
             if (keyExprsLambda && (groupByExprBeforeWhere || isAnyGroupByAliasPresent)) {
                 // Aggregate arguments can read a named key, including during DISTINCT extraction.
-                list = ctx.NewCallable(node->Pos(), "OrderedMap", {std::move(list), std::move(keyExprsLambda)});
+                list = ctx.NewCallable(node->Pos(), "OrderedMap", {std::move(list), std::exchange(keyExprsLambda, nullptr)});
             }
 
             if (filter && groupByExprBeforeWhere) {

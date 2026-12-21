@@ -225,6 +225,16 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
             ctx.Context().Error() << "Non-empty literal of String type is expected for " << key.Name;
             return false;
         }
+    } else if (!create && keyName == "initial_token_secret_path") {
+        const auto* path = value->GetLiteral("String");
+        if (!path) {
+            ctx.Context().Error(in.GetRule_expr3()) << "Literal of String type is expected for " << key.Name;
+            return false;
+        }
+        if (path->empty() && !out.contains("initial_token_secret_name")) {
+            ctx.Context().Error(in.GetRule_expr3()) << "INITIAL_TOKEN_SECRET_PATH must not be empty in ALTER ASYNC REPLICATION";
+            return false;
+        }
     } else {
         if (!value->IsLiteral() || value->GetLiteralType() != "String") {
             ctx.Context().Error() << "Literal of String type is expected for " << key.Name;

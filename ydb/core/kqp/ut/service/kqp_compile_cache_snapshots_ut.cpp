@@ -695,6 +695,11 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto replacement = f.Receive(false);
         UNIT_ASSERT_VALUES_EQUAL(first->Uid, replacement->Uid);
         UNIT_ASSERT(first != replacement);
+        // A recompile replaces only the plan it rejected, not a newer one.
+        f.SendRecompile(first->Uid, "root@builtin", first);
+        f.Receive(false);
+        f.SendByUid(first->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), replacement);
 
         f.RboHook = [](const TOptimizerInput&, TOptimizerCacheOutput&) {
             ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(Ydb::StatusIds::SCHEME_ERROR)) << "schema changed";
@@ -707,6 +712,19 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         failRecompile(first);
         UNIT_ASSERT_EQUAL(f.Receive(true), replacement);
         failRecompile(replacement);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+
+        // A successful recompile does not bring back a UID erased while it ran.
+        f.RboHook = [](const TOptimizerInput&, TOptimizerCacheOutput&) {};
+        f.Send();
+        const auto current = f.Receive(false);
+        f.SendRecompile(current->Uid, "root@builtin", current);
+        f.Hold();
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            current->Uid, current, nullptr)));
+        f.Release();
+        f.Receive(false);
+        f.SendByUid(current->Uid);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
     }
 
@@ -1064,6 +1082,28 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT(!result.GetQuery());
     }
 
+    // A SPLIT occupies the compilation slot of its query like a COMPILE: when it ends, the request queued
+    // behind it starts.
+    Y_UNIT_TEST(QueueResumesAfterSplit) {
+        TPreCboFixture f(true);
+        // The CTAS rewrite dereferences the temp tables state of the session.
+        auto tempTables = std::make_shared<TKqpTempTablesState>();
+        tempTables->Database = "/Root";
+        tempTables->TempDirName = "split-session";
+        const TString ctas = "CREATE TABLE `/Root/split_target` (PRIMARY KEY (id)) AS SELECT id FROM `/Root/foo`;";
+        auto send = [&](bool split) {
+            TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin", ctas,
+                TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
+            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileRequest(f.Token("root@builtin"), "",
+                Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
+                std::make_shared<std::atomic<bool>>(true), f.Context(), NLWTrace::TOrbit(), tempTables, false, split)));
+        };
+        send(/*split=*/true);
+        send(/*split=*/false);
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<TEvKqp::TEvSplitResponse>(f.Edge, TDuration::Seconds(30)));
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge, TDuration::Seconds(30)));
+    }
+
     Y_UNIT_TEST(JoinedGraphPrepareChecksDroppedTable) {
         TPreCboFixture f(true);
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
@@ -1205,6 +1245,23 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Hold();
         f.ReleaseUncacheable();
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, replacement->Uid);
+
+        // If that UID goes away during the recompile, the PREPARE compiles its text again under a new UID,
+        // which keeps the query even when that result is uncacheable too.
+        f.Send();
+        const auto current = f.Receive(false);
+        f.SendRecompile(current->Uid, "root@builtin", current, /*prepare=*/true, std::make_shared<TGUCSettings>(),
+            false, NTest::SomeTempTables());
+        f.Hold();
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            current->Uid, current, nullptr)));
+        f.ReleaseUncacheable();
+        f.Hold();
+        f.ReleaseUncacheable();
+        const auto retried = f.Receive(false);
+        UNIT_ASSERT_VALUES_UNEQUAL(retried->Uid, current->Uid);
+        f.SendByUid(retried->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, retried->Uid);
     }
 
     Y_UNIT_TEST(UncacheablePrepareKeepsSourceSnapshotUid) {

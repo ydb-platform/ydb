@@ -665,6 +665,13 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(lookup.ByText(cache, "SELECT p", user).GetPlan());
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "p").GetAccessCount(), 2);
 
+        // A hit the filter rejects neither counts nor extends the record.
+        const auto touched = LastTouched(cache, "p");
+        clock.Clock->Advance(TDuration::Seconds(1));
+        UNIT_ASSERT(!lookup.ByUid(cache, "p", "other@builtin"));
+        UNIT_ASSERT_VALUES_EQUAL(LastTouched(cache, "p"), touched);
+        UNIT_ASSERT_VALUES_EQUAL(Row(cache, "p").GetAccessCount(), 2);
+
         // Retrieving a graph by text or UID starts a compilation. Neither lookup delivers a plan.
         UNIT_ASSERT(lookup.ByText(cache, "SELECT s", user).GetSource());
         UNIT_ASSERT(lookup.ByUid(cache, "s", user).GetSource());
